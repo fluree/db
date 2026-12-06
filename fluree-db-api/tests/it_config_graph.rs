@@ -107,7 +107,7 @@ async fn seed_double_shacl_pointer(
 async fn reader_picks_the_non_empty_group_of_a_double_pointer() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-double-pointer:main";
-    seed_double_shacl_pointer(&fluree, genesis_ledger(&fluree, ledger_id)).await;
+    seed_double_shacl_pointer(&fluree, genesis_ledger(&fluree, ledger_id).await).await;
     let view = fluree.db(ledger_id).await.unwrap();
     let shacl = view
         .ledger_config()
@@ -122,7 +122,7 @@ async fn reader_picks_the_non_empty_group_of_a_double_pointer() {
 async fn diagnostics_report_empty_stranded_and_ambiguous_config() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-diagnostics:main";
-    seed_double_shacl_pointer(&fluree, genesis_ledger(&fluree, ledger_id)).await;
+    seed_double_shacl_pointer(&fluree, genesis_ledger(&fluree, ledger_id).await).await;
     assert_eq!(
         config_diagnostic_codes(&fluree, ledger_id).await,
         ["ambiguous-pointer", "empty-group", "stranded-fields"]
@@ -138,7 +138,7 @@ async fn diagnostics_report_an_empty_query_group() {
     let ledger_id = "it/config-diagnostics-query:main";
     commit_unchecked(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &json!({
             "@context": {"f": "https://ns.flur.ee/db#"},
             "@graph": [
@@ -173,7 +173,7 @@ async fn diagnostics_report_shapes_without_enforcement() {
     let ledger_id = "it/config-diagnostics-shapes:main";
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": {"sh": "http://www.w3.org/ns/shacl#", "ex": "http://example.org/"},
                 "@id": "ex:PersonShape",
@@ -209,7 +209,7 @@ async fn diagnostics_report_shapes_without_enforcement() {
     let ledger_id = "it/config-diagnostics-untyped-shape:main";
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": {"sh": "http://www.w3.org/ns/shacl#", "ex": "http://example.org/"},
                 "@id": "ex:PersonShape",
@@ -250,7 +250,7 @@ async fn diagnostics_count_shacl_enabled_for_one_graph() {
     let ledger_id = "it/config-diagnostics-graph-shacl:main";
     fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": {
                     "f": "https://ns.flur.ee/db#",
@@ -290,7 +290,7 @@ async fn diagnostics_report_duplicate_graph_overrides() {
     let ledger_id = "it/config-diagnostics-dup-override:main";
     let cfg = config_graph_iri(ledger_id);
     fluree
-        .stage_owned(genesis_ledger(&fluree, ledger_id))
+        .stage_owned(genesis_ledger(&fluree, ledger_id).await)
         .upsert_turtle(&format!(
             r"
             @prefix f: <https://ns.flur.ee/db#> .
@@ -326,7 +326,7 @@ async fn diagnostics_are_empty_for_a_clean_config() {
     let ledger_id = "it/config-diagnostics-clean:main";
     fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": {"f": "https://ns.flur.ee/db#"},
                 "@id": "urn:it:cfg:ledger",
@@ -370,7 +370,7 @@ async fn config_guard_refuses_a_group_split_across_graphs() {
     let fluree = FlureeBuilder::memory().build_memory();
     let err = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &format!(
             "PREFIX f: <https://ns.flur.ee/db#> \
              INSERT DATA {{ \
@@ -391,7 +391,7 @@ async fn config_guard_refuses_a_group_split_across_graphs() {
 
     let fluree = FlureeBuilder::memory().build_memory();
     let err = fluree
-        .stage_owned(genesis_ledger(&fluree, ledger_id))
+        .stage_owned(genesis_ledger(&fluree, ledger_id).await)
         .upsert_turtle(&format!(
             r"
             @prefix f: <https://ns.flur.ee/db#> .
@@ -412,7 +412,7 @@ async fn config_guard_refuses_a_group_split_across_graphs() {
     let fluree = FlureeBuilder::memory().build_memory();
     let err = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": {"f": "https://ns.flur.ee/db#"},
                 "@id": "urn:config:main",
@@ -445,7 +445,7 @@ async fn config_guard_refuses_a_group_split_across_transactions() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = sparql_update(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &format!(
             "PREFIX f: <https://ns.flur.ee/db#> \
              INSERT DATA {{ GRAPH <{cfg}> {{ \
@@ -475,7 +475,7 @@ async fn config_guard_refuses_a_group_split_across_transactions() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({"@context": f_ctx, "@id": "urn:config:shacl", "f:shaclEnabled": true}),
         )
         .await
@@ -1123,7 +1123,7 @@ async fn config_guard_refuses_a_config_typed_outside_the_config_graph() {
     let ledger_id = "it/config-guard-inert:main";
     let err = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": {"f": "https://ns.flur.ee/db#"},
                 "@id": "urn:config:main",
@@ -1141,7 +1141,7 @@ async fn config_guard_refuses_a_config_typed_outside_the_config_graph() {
 
     let err = fluree
         .insert_turtle(
-            genesis_ledger(&fluree, "it/config-guard-inert-ttl:main"),
+            genesis_ledger(&fluree, "it/config-guard-inert-ttl:main").await,
             "@prefix f: <https://ns.flur.ee/db#> . <urn:config:main> a f:LedgerConfig .",
         )
         .await
@@ -1210,7 +1210,7 @@ async fn config_guard_refuses_a_second_value_for_a_single_valued_setting() {
     };
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": {"f": "https://ns.flur.ee/db#"},
                 "@id": "urn:config:main",
@@ -1275,7 +1275,7 @@ async fn config_guard_checks_the_query_defaults_group() {
     let fluree = FlureeBuilder::memory().build_memory();
     let err = fluree
         .insert(
-            genesis_ledger(&fluree, "it/config-guard-query-split:main"),
+            genesis_ledger(&fluree, "it/config-guard-query-split:main").await,
             &json!({
                 "@context": {"f": "https://ns.flur.ee/db#"},
                 "@id": "urn:config:main",
@@ -1298,7 +1298,7 @@ async fn config_guard_checks_the_query_defaults_group() {
 
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, "it/config-guard-query-values:main"),
+            genesis_ledger(&fluree, "it/config-guard-query-values:main").await,
             &json!({
                 "@context": {"f": "https://ns.flur.ee/db#"},
                 "@id": "urn:config:main",
@@ -2008,7 +2008,7 @@ async fn repair_recipe_restores_a_split_config() {
         // left it, seeded unchecked, as that history reaches a ledger.
         let ledger = commit_unchecked(
             &fluree,
-            genesis_ledger(&fluree, &ledger_id),
+            genesis_ledger(&fluree, &ledger_id).await,
             &json!({
                 "@context": {
                     "f": "https://ns.flur.ee/db#",
@@ -2190,7 +2190,7 @@ async fn config_guard_refuses_the_conventional_config_subject_outside_the_config
     let root = format!("urn:fluree:{ledger_id}:config:ledger");
     commit_unchecked(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &json!({
             "@context": {"f": "https://ns.flur.ee/db#"},
             "@id": root,
@@ -2215,7 +2215,7 @@ async fn diagnostics_report_every_stranded_config_node() {
     let ledger_id = "it/config-diagnostics-override:main";
     commit_unchecked(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &json!({
             "@context": {"f": "https://ns.flur.ee/db#", "ex": "http://example.org/"},
             "@graph": [
@@ -2237,7 +2237,7 @@ async fn diagnostics_report_every_stranded_config_node() {
     let ledger_id = "it/config-diagnostics-partial:main";
     commit_unchecked(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &json!({
             "@context": {"f": "https://ns.flur.ee/db#"},
             "@graph": [
@@ -2264,7 +2264,7 @@ async fn diagnostics_report_every_stranded_config_node() {
 async fn config_graph_reserved_at_gid2() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-gid2:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Transact anything to materialize the ledger
     fluree
@@ -2293,7 +2293,7 @@ async fn config_graph_reserved_at_gid2() {
 async fn config_write_trig_roundtrip() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-trig:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
     let trig = format!(
@@ -2339,7 +2339,7 @@ async fn config_write_trig_roundtrip() {
 async fn config_write_trig_iri_groups() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-jsonld:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
 
@@ -2394,7 +2394,7 @@ async fn config_write_json_ld_nested_groups_land_in_config() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-jsonld-nested:main";
     let config_iri = config_graph_iri(ledger_id);
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let ledger = fluree
         .insert(
             ledger,
@@ -2475,7 +2475,7 @@ async fn config_write_json_ld_nested_groups_land_in_config() {
 async fn config_write_rejects_unknown_reasoning_mode() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-bad-reasoning:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let config_iri = config_graph_iri(ledger_id);
 
     let trig = format!(
@@ -2510,7 +2510,7 @@ async fn config_write_rejects_unknown_reasoning_mode() {
 async fn config_write_accepts_reasoning_modes() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-good-reasoning:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let config_iri = config_graph_iri(ledger_id);
 
     let trig = format!(
@@ -2559,7 +2559,7 @@ async fn config_write_accepts_reasoning_modes() {
 async fn policy_defaults_apply() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-policy-apply:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // 1. Seed data and a policy class in the default graph
     let result = fluree
@@ -2622,7 +2622,7 @@ async fn policy_defaults_apply() {
     //    empty opts → config's defaultAllow and policyClass should be applied
     let resolved = view.resolved_config().expect("resolved config");
     let empty_opts = GovernanceOptions::default();
-    let merged = config_resolver::merge_policy_opts(resolved, &empty_opts);
+    let merged = config_resolver::merge_policy_opts(resolved, &empty_opts).unwrap();
     assert_eq!(
         merged.default_allow,
         Some(false),
@@ -2649,7 +2649,7 @@ async fn policy_class_list_reads_its_members_in_either_shape() {
     ] {
         let fluree = FlureeBuilder::memory().build_memory();
         let ledger_id = format!("it/config-policy-class-{name}:main");
-        let ledger = genesis_ledger(&fluree, &ledger_id);
+        let ledger = genesis_ledger(&fluree, &ledger_id).await;
         let config_iri = config_graph_iri(&ledger_id);
         let trig = format!(
             r"
@@ -2695,7 +2695,7 @@ async fn policy_class_list_reads_its_members_in_either_shape() {
 async fn reasoning_defaults_apply() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-reasoning-apply:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // 1. Seed ontology + data: ex:childName rdfs:subPropertyOf ex:name
     let result = fluree
@@ -2802,7 +2802,7 @@ async fn reasoning_defaults_apply() {
 async fn reasoning_none_disables_by_default() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-reasoning-none:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // 1. Seed ontology + data: ex:childName rdfs:subPropertyOf ex:name
     let result = fluree
@@ -2888,7 +2888,7 @@ async fn reasoning_none_disables_by_default() {
 async fn per_graph_override() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-per-graph:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
 
@@ -2941,7 +2941,7 @@ async fn per_graph_override() {
 async fn override_control_none_blocks() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-override-none:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // 1. Seed data
     let result = fluree
@@ -2989,18 +2989,68 @@ async fn override_control_none_blocks() {
         "config sets defaultAllow=false"
     );
 
-    // 4. Check that merge_policy_opts respects OverrideNone:
-    //    Even with opts specifying default_allow=true, the config should win
+    // 4. Check that merge_policy_opts respects OverrideNone: opts specifying
+    //    default_allow=true are refused, naming the option.
     let opts_with_override = GovernanceOptions {
         default_allow: Some(true),
         ..Default::default()
     };
-    let merged = config_resolver::merge_policy_opts(resolved, &opts_with_override);
-    assert_eq!(
-        merged.default_allow,
-        Some(false),
-        "OverrideNone should block query-time default_allow override"
+    let err = config_resolver::merge_policy_opts(resolved, &opts_with_override)
+        .expect_err("OverrideNone should refuse a query-time default_allow override");
+    assert!(err.to_string().contains("default-allow"), "{err}");
+}
+
+/// A control mode this release does not recognize (one a newer release
+/// wrote) reads as naming no control: the group's configured policy holds,
+/// and a request that would weaken it is refused.
+#[tokio::test]
+async fn an_unrecognized_override_control_mode_names_no_control() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/config-override-unknown:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+
+    let config_iri = config_graph_iri(ledger_id);
+    let trig = format!(
+        r"
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+        GRAPH <{config_iri}> {{
+            <urn:config:main> rdf:type f:LedgerConfig .
+            <urn:config:main> f:policyDefaults <urn:config:policy> .
+            <urn:config:policy> f:defaultAllow false .
+            <urn:config:policy> f:overrideControl <urn:config:oc> .
+            <urn:config:oc> f:controlMode <http://example.org/SomethingNew> .
+        }}
+    "
     );
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("config write");
+
+    let view = fluree.db(ledger_id).await.unwrap();
+    let resolved = view.resolved_config().expect("resolved config");
+    assert!(
+        resolved
+            .policy
+            .as_ref()
+            .expect("policy")
+            .override_control
+            .is_none(),
+        "an unrecognized mode names no control"
+    );
+    let err = config_resolver::merge_policy_opts(
+        resolved,
+        &GovernanceOptions {
+            default_allow: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect_err("an unrecognized control mode lets no request weaken the configured policy");
+    assert!(err.to_string().contains("default-allow"), "{err}");
 }
 
 // =============================================================================
@@ -3011,7 +3061,7 @@ async fn override_control_none_blocks() {
 async fn override_control_identity_restricted() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-identity:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
 
@@ -3047,7 +3097,7 @@ async fn override_control_identity_restricted() {
     assert!(
         matches!(
             &policy.override_control,
-            fluree_db_core::ledger_config::OverrideControl::IdentityRestricted { .. }
+            Some(fluree_db_core::ledger_config::OverrideControl::IdentityRestricted { .. })
         ),
         "override_control should be IdentityRestricted"
     );
@@ -3062,27 +3112,23 @@ async fn override_control_identity_restricted() {
 
     // Admin identity → override permitted (opts.default_allow=true passes through)
     let merged_admin =
-        config_resolver::merge_policy_opts(resolved, &opts_as(Some("did:key:admin")));
+        config_resolver::merge_policy_opts(resolved, &opts_as(Some("did:key:admin"))).unwrap();
     assert_eq!(
         merged_admin.default_allow,
         Some(true),
         "admin identity should be permitted to override"
     );
 
-    // Unknown identity → override denied (config.default_allow=false applied)
-    let merged_user = config_resolver::merge_policy_opts(resolved, &opts_as(Some("did:key:user")));
-    assert_eq!(
-        merged_user.default_allow,
-        Some(false),
-        "non-admin identity should be denied override"
+    // Unknown identity → override refused
+    assert!(
+        config_resolver::merge_policy_opts(resolved, &opts_as(Some("did:key:user"))).is_err(),
+        "non-admin identity should be refused the override"
     );
 
-    // No identity → override denied (config.default_allow=false applied)
-    let merged_none = config_resolver::merge_policy_opts(resolved, &opts_as(None));
-    assert_eq!(
-        merged_none.default_allow,
-        Some(false),
-        "no identity should be denied override"
+    // No identity → override refused
+    assert!(
+        config_resolver::merge_policy_opts(resolved, &opts_as(None)).is_err(),
+        "no identity should be refused the override"
     );
 
     // The allow-listed DID carried only as the policy `identity` (what a
@@ -3091,10 +3137,8 @@ async fn override_control_identity_restricted() {
         identity: Some("did:key:admin".into()),
         ..opts_as(None)
     };
-    let merged_identity_only = config_resolver::merge_policy_opts(resolved, &identity_only);
-    assert_eq!(
-        merged_identity_only.default_allow,
-        Some(false),
+    assert!(
+        config_resolver::merge_policy_opts(resolved, &identity_only).is_err(),
         "opts.identity alone must not authorize an override"
     );
 }
@@ -3124,12 +3168,12 @@ async fn names_through_policy(
 /// The same allow-list driven through `wrap_policy` and a real query. Config
 /// closes policy (`f:defaultAllow false`); a request asking to open it
 /// (`default_allow: true`) is honored only for the allow-listed verified
-/// identity, so the row is visible to it and hidden from everyone else.
+/// identity, so the row is visible to it, and refused for everyone else.
 #[tokio::test]
 async fn policy_override_identity_restricted_end_to_end() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-identity-e2e:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let ledger = fluree
         .insert(
             ledger,
@@ -3181,24 +3225,31 @@ async fn policy_override_identity_restricted_end_to_end() {
         json!(["Alice"]),
         "the allow-listed verified identity may open policy"
     );
-    assert_eq!(
-        names_through_policy(&fluree, ledger_id, opens_as(Some("did:key:other"))).await,
-        json!([]),
-        "a verified identity outside the allow-list is denied; config's closed policy wins"
-    );
-    assert_eq!(
-        names_through_policy(&fluree, ledger_id, opens_as(None)).await,
-        json!([]),
-        "an anonymous request is denied; config's closed policy wins"
-    );
     let identity_only = GovernanceOptions {
         identity: Some("did:key:admin".into()),
         ..opens_as(None)
     };
+    for (opts, why) in [
+        (
+            opens_as(Some("did:key:other")),
+            "a verified identity outside the allow-list",
+        ),
+        (opens_as(None), "an anonymous request"),
+        (identity_only, "opts.identity naming the allow-listed DID"),
+    ] {
+        let view = fluree.db(ledger_id).await.expect("db");
+        let err = fluree.wrap_policy(view, &opts).await.expect_err(why);
+        assert_eq!(err.status_code(), 400, "{why}: {err}");
+    }
+    // Without asking to open it, the same identity reads under config.
+    let closed = GovernanceOptions {
+        identity: Some("did:key:user".into()),
+        ..Default::default()
+    };
     assert_eq!(
-        names_through_policy(&fluree, ledger_id, identity_only).await,
+        names_through_policy(&fluree, ledger_id, closed).await,
         json!([]),
-        "opts.identity naming the allow-listed DID must not open policy"
+        "config's closed policy governs a request that changes nothing"
     );
 }
 
@@ -3211,7 +3262,7 @@ async fn override_monotonicity() {
     // Case A: ledger-wide AllowAll + per-graph OverrideNone → tightened to OverrideNone
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-mono-a:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
     let trig = format!(
@@ -3247,7 +3298,7 @@ async fn override_monotonicity() {
     assert!(
         matches!(
             &policy.override_control,
-            fluree_db_core::ledger_config::OverrideControl::None
+            Some(fluree_db_core::ledger_config::OverrideControl::None)
         ),
         "Case A: per-graph OverrideNone should tighten AllowAll to None"
     );
@@ -3255,7 +3306,7 @@ async fn override_monotonicity() {
     // Case B: ledger-wide OverrideNone + per-graph AllowAll → ledger-wide blocks per-graph entirely
     let fluree_b = FlureeBuilder::memory().build_memory();
     let ledger_id_b = "it/config-mono-b:main";
-    let ledger_b = genesis_ledger(&fluree_b, ledger_id_b);
+    let ledger_b = genesis_ledger(&fluree_b, ledger_id_b).await;
 
     let config_iri_b = config_graph_iri(ledger_id_b);
     let trig_b = format!(
@@ -3292,7 +3343,7 @@ async fn override_monotonicity() {
     assert!(
         matches!(
             &policy_b.override_control,
-            fluree_db_core::ledger_config::OverrideControl::None
+            Some(fluree_db_core::ledger_config::OverrideControl::None)
         ),
         "Case B: ledger-wide OverrideNone should block per-graph override"
     );
@@ -3311,7 +3362,7 @@ async fn override_monotonicity() {
 async fn empty_config_returns_none() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-empty:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Transact data (no config)
     fluree
@@ -3350,7 +3401,7 @@ async fn multiple_configs_lexicographic_tiebreaker() {
     // are seeded the way history written before the guard reaches a ledger.
     commit_unchecked(
         &fluree,
-        genesis_ledger(&fluree, ledger_id),
+        genesis_ledger(&fluree, ledger_id).await,
         &json!({
             "@context": {"f": "https://ns.flur.ee/db#"},
             "@graph": [
@@ -3393,7 +3444,7 @@ async fn multiple_configs_lexicographic_tiebreaker() {
 async fn config_time_travel_consistent() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-timetravel:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // t=1: seed data (no config)
     let result1 = fluree
@@ -3462,7 +3513,7 @@ async fn config_time_travel_consistent() {
 async fn shacl_config_disables_validation() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-disable:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Step 1: Seed a SHACL shape requiring ex:name on ex:Person
     let result = fluree
@@ -3575,7 +3626,7 @@ async fn shacl_config_disables_validation() {
 async fn shacl_config_warn_mode() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-warn:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Seed a SHACL shape
     let result = fluree
@@ -3651,7 +3702,7 @@ async fn shacl_config_warn_mode() {
 async fn shacl_shapes_source_points_to_named_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-shapes-source:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Write the shape into a named graph (ex:shapes), NOT the default graph.
     // Same transaction also writes config pointing `f:shapesSource` at that
@@ -3727,7 +3778,7 @@ async fn shacl_shapes_source_points_to_named_graph() {
 async fn shacl_shapes_source_excludes_default_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-shapes-source-exclusive:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Stash a shape in the DEFAULT graph that would fail the violating data.
     let result = fluree
@@ -3818,7 +3869,7 @@ async fn shacl_shapes_source_excludes_default_graph() {
 async fn shacl_class_value_set_in_shapes_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-class-value-set:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Shapes graph carries BOTH the shape and the value-set vocabulary (the US
     // states). Config points `f:shapesSource` at it.
@@ -3936,7 +3987,7 @@ async fn shacl_class_value_set_in_shapes_graph() {
 async fn shacl_per_graph_disable_honored() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-pergraph-disable:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Seed a shape + enable SHACL ledger-wide, AND disable SHACL for a
     // specific named graph (ex:scratch). Writes that land in ex:scratch
@@ -4034,7 +4085,7 @@ async fn shacl_per_graph_disable_honored() {
 async fn shacl_per_graph_mode_warn_vs_reject() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-pergraph-mode:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Ledger-wide SHACL enabled in Reject mode. Named graph ex:scratch
     // overridden to Warn mode. Shape applies to both.
@@ -4129,7 +4180,7 @@ async fn shacl_per_graph_mode_warn_vs_reject() {
 async fn shacl_per_graph_mode_applies_to_graph_variable_targets() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-pergraph-graph-var:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
     let trig = format!(
@@ -4222,7 +4273,7 @@ async fn shacl_per_graph_mode_applies_to_graph_variable_targets() {
 async fn shacl_per_graph_mode_reaches_a_new_graph_beside_one_only_deleted_from() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-pergraph-delete-only:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
     let trig = format!(
@@ -4298,7 +4349,7 @@ async fn seed_person_shape_and_named_graphs(
     fluree: &fluree_db_api::Fluree,
     ledger_id: &str,
 ) -> fluree_db_api::LedgerState {
-    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = genesis_ledger(fluree, ledger_id).await;
     let config_iri = config_graph_iri(ledger_id);
     let trig = format!(
         r#"
@@ -4454,7 +4505,7 @@ async fn shacl_reads_the_named_graph_the_write_lands_in() {
 async fn shacl_shapes_without_config_do_not_enforce() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-shapes-only:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Seed SHACL shapes — no config graph at all
     let result = fluree
@@ -4592,7 +4643,10 @@ async fn shacl_posture_is_explicit_only() {
         let fluree = FlureeBuilder::memory().build_memory();
         let ledger_id = "it/shacl-explicit-only:main";
         let ledger = fluree
-            .insert(genesis_ledger(&fluree, ledger_id), &person_name_shape())
+            .insert(
+                genesis_ledger(&fluree, ledger_id).await,
+                &person_name_shape(),
+            )
             .await
             .expect("shape insert")
             .ledger;
@@ -4643,7 +4697,7 @@ async fn unknown_local_shapes_source_fails_closed_and_the_config_repair_commits(
     let ledger_id = "it/shacl-unknown-shapes-graph:main";
     let config_iri = config_graph_iri(ledger_id);
     let ledger = fluree
-        .stage_owned(genesis_ledger(&fluree, ledger_id))
+        .stage_owned(genesis_ledger(&fluree, ledger_id).await)
         .upsert_turtle(&format!(
             r"
             @prefix f: <https://ns.flur.ee/db#> .
@@ -4702,7 +4756,7 @@ async fn unknown_local_shapes_source_fails_closed_and_the_config_repair_commits(
 #[tokio::test]
 async fn shacl_turtle_insert_without_config_is_not_validated() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "it/shacl-turtle-no-config:main");
+    let ledger = genesis_ledger(&fluree, "it/shacl-turtle-no-config:main").await;
     let ledger = fluree
         .insert(ledger, &person_name_shape())
         .await
@@ -4739,7 +4793,7 @@ async fn push_validates_only_where_config_enables_shacl() {
         }
         let src = commit_unchecked(
             &source,
-            genesis_ledger(&source, &ledger_id),
+            genesis_ledger(&source, &ledger_id).await,
             &json!({
                 "@context": {"sh": "http://www.w3.org/ns/shacl#", "ex": "http://example.org/"},
                 "@graph": seed
@@ -4807,6 +4861,9 @@ async fn newest_commits(
         blobs: export.blobs,
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -4831,7 +4888,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
 /// receiver is an unindexed copy of the sender. SHACL is on ledger-wide and
 /// off for `ex:a` and for `ex:g7`, which no commit has written before the
 /// push; each pushed commit holds a record the shapes forbid, committed at
-/// the source under a requested warn.
+/// the source under a requested warn the group's `f:OverrideAll` admits.
 #[cfg(feature = "shacl")]
 #[tokio::test]
 async fn push_validates_each_named_graph_under_its_own_config() {
@@ -4858,7 +4915,7 @@ async fn push_validates_each_named_graph_under_its_own_config() {
                  GRAPH <{cfg}> {{
                    <urn:config:main> a f:LedgerConfig ; f:shaclDefaults <urn:config:shacl> ;
                      f:graphOverrides <urn:config:ga>, <urn:config:g7> .
-                   <urn:config:shacl> f:shaclEnabled true .
+                   <urn:config:shacl> f:shaclEnabled true ; f:overrideControl f:OverrideAll .
                    <urn:config:ga> a f:GraphConfig ; f:targetGraph ex:a ;
                      f:shaclDefaults <urn:config:gashacl> .
                    <urn:config:gashacl> f:shaclEnabled false .
@@ -5056,7 +5113,7 @@ async fn push_refuses_a_graph_nothing_registers() {
     let src_id = "it/push-unregistered-src:main";
     commit_unchecked(
         &source,
-        genesis_ledger(&source, src_id),
+        genesis_ledger(&source, src_id).await,
         &json!({
                 "@context": {"ex": "http://example.org/"},
                 "@graph": [
@@ -5160,12 +5217,7 @@ async fn transfer_to_a_new_instance(
         .expect("create target");
     let taken = if pull {
         target
-            .import_commits_incremental(
-                ledger_id,
-                request.commits,
-                request.merged_commits,
-                request.blobs,
-            )
+            .import_commits_incremental(ledger_id, request)
             .await
             .map(|pulled| pulled.imported)
     } else {
@@ -5303,7 +5355,7 @@ async fn a_config_write_pushed_or_pulled_lands_no_forged_commit_record() {
 async fn shacl_no_shapes_no_config_skips() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-noop:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // No shapes, no config — any data should succeed
     fluree
@@ -5333,7 +5385,7 @@ async fn shacl_no_shapes_no_config_skips() {
 async fn shacl_turtle_insert_rejected_when_violating() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-turtle-reject:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Seed a SHACL shape requiring ex:name on every ex:Person.
     let result = fluree
@@ -5390,7 +5442,7 @@ async fn shacl_turtle_insert_rejected_when_violating() {
 async fn shacl_turtle_insert_warn_mode_logs_but_succeeds() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-turtle-warn:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Seed the shape first.
     let result = fluree
@@ -5460,7 +5512,7 @@ async fn shacl_turtle_insert_warn_mode_logs_but_succeeds() {
 async fn datalog_config_disables_reasoning() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/datalog-disable:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Write config: datalog disabled, no overrides permitted
     let config_iri = config_graph_iri(ledger_id);
@@ -5508,7 +5560,7 @@ async fn datalog_config_disables_reasoning() {
 async fn datalog_config_blocks_query_time_rules() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/datalog-no-rules:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Write config: datalog enabled but query-time rules blocked
     let config_iri = config_graph_iri(ledger_id);
@@ -5559,7 +5611,7 @@ async fn datalog_config_blocks_query_time_rules() {
 async fn datalog_enabled_defaults_to_true() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/datalog-enabled-default:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let ledger = fluree
         .insert(
             ledger,
@@ -5634,7 +5686,7 @@ async fn datalog_enabled_defaults_to_true() {
 async fn datalog_override_control_identity_restricted() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/datalog-identity:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Write config: datalog disabled with identity-restricted override
     let config_iri = config_graph_iri(ledger_id);
@@ -5706,7 +5758,7 @@ async fn datalog_override_control_identity_restricted() {
 async fn merge_shacl_opts_unit_test() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/shacl-merge:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Write config with SHACL in Warn mode
     let config_iri = config_graph_iri(ledger_id);
@@ -5734,6 +5786,7 @@ async fn merge_shacl_opts_unit_test() {
     let view = fluree.db(ledger_id).await.unwrap();
     let resolved = view.resolved_config().expect("resolved config");
     let shacl = config_resolver::merge_shacl_opts(resolved, None, None)
+        .expect("no mode was requested")
         .expect("shacl config should be present");
 
     assert!(shacl.enabled, "SHACL should be enabled");
@@ -5781,7 +5834,7 @@ async fn write_unique_config(
 async fn unique_basic_enforcement() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-basic:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Step 1: Add enforceUnique annotation + seed data
     let result = fluree
@@ -5834,7 +5887,7 @@ async fn unique_basic_enforcement() {
 async fn unique_ref_value_reports_its_iri() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-ref:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let result = fluree
         .insert(
             ledger,
@@ -5886,7 +5939,7 @@ async fn unique_enforced_on_turtle_insert() {
     let ledger_id = "it/unique-turtle:main";
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": {"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"},
                 "@graph": [
@@ -5930,7 +5983,7 @@ async fn unique_enforced_on_turtle_insert() {
 async fn unique_not_enabled_no_enforcement() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-not-enabled:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Add enforceUnique annotation + data but NO config enabling it
     let result = fluree
@@ -5970,7 +6023,7 @@ async fn unique_not_enabled_no_enforcement() {
 async fn unique_config_not_retroactive() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-not-retroactive:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Step 1: Add annotation only
     let result = fluree
@@ -6023,7 +6076,7 @@ async fn unique_config_not_retroactive() {
 async fn unique_intra_txn_bulk() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-bulk:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Step 1: Add annotation
     let result = fluree
@@ -6076,7 +6129,7 @@ async fn unique_intra_txn_bulk() {
 async fn unique_different_values_allowed() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-diff-vals:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Add annotation + first subject
     let result = fluree
@@ -6128,7 +6181,7 @@ async fn unique_different_values_allowed() {
 async fn upsert_enforce_unique_self_conflict_should_be_noop() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-self-upsert:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Step 1: Add enforceUnique annotation on ex:userId + seed an entity
     let result = fluree
@@ -6215,7 +6268,7 @@ async fn upsert_enforce_unique_self_conflict_should_be_noop() {
 async fn failed_upsert_does_not_corrupt_in_memory_state() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/unique-no-corrupt:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Step 1: Add enforceUnique annotation + seed two entities with distinct values
     let result = fluree
@@ -6307,7 +6360,7 @@ async fn failed_upsert_does_not_corrupt_in_memory_state() {
 async fn fulltext_defaults_round_trip() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/fulltext-config-rt:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
     let trig = format!(
@@ -6377,7 +6430,7 @@ async fn fulltext_defaults_round_trip() {
 async fn fulltext_defaults_per_graph_override_additive() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/fulltext-config-override:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
     let target_graph = "urn:test:productCatalog";
@@ -6463,7 +6516,7 @@ async fn fulltext_defaults_per_graph_override_additive() {
 async fn fulltext_defaults_override_none_blocks_per_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/fulltext-config-override-none:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
     let target_graph = "urn:test:productCatalog";
@@ -6540,7 +6593,7 @@ async fn configured_fulltext_properties_for_indexer_shape() {
 
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/fulltext-config-indexer-shape:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let config_iri = config_graph_iri(ledger_id);
     let target_graph = "urn:test:productCatalog";
@@ -6681,7 +6734,7 @@ async fn configured_fulltext_properties_for_indexer_shape() {
 async fn policy_source_unknown_graph_fails_closed() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/policy-source-unknown:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Some data in the default graph (irrelevant to the assertion, but proves
     // the fallback would have had something to enforce against).
@@ -6738,6 +6791,75 @@ async fn policy_source_unknown_graph_fails_closed() {
         msg.contains("policySource") && msg.contains("not found"),
         "expected unknown-graph error, got: {msg}"
     );
+}
+
+/// The public builders that take options without a `Fluree` handle read the
+/// ledger's configured policy as every enforcement point does: a request with
+/// no policy inputs is governed by it, and one that would weaken it is
+/// refused.
+#[tokio::test]
+async fn public_policy_builders_apply_the_configured_policy() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/config-public-builders:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    let config_iri = config_graph_iri(ledger_id);
+    let trig = format!(
+        r"
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+        GRAPH <{config_iri}> {{
+            <urn:config:main> rdf:type f:LedgerConfig .
+            <urn:config:main> f:policyDefaults <urn:config:policy> .
+            <urn:config:policy> f:defaultAllow false .
+        }}
+    "
+    );
+    let ledger = fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("config write")
+        .ledger;
+
+    let build = |opts: GovernanceOptions| {
+        let ledger = &ledger;
+        async move {
+            fluree_db_api::build_policy_context(
+                &ledger.snapshot,
+                ledger.novelty.as_ref(),
+                Some(ledger.novelty.as_ref()),
+                ledger.t(),
+                &opts,
+            )
+            .await
+        }
+    };
+    let governed = build(GovernanceOptions::default())
+        .await
+        .expect("the configured policy governs a request with no inputs");
+    assert!(
+        !governed.wrapper().is_root(),
+        "f:defaultAllow false governs, not root"
+    );
+    let err = build(GovernanceOptions {
+        default_allow: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect_err("a group naming no control refuses default-allow: true");
+    assert!(err.to_string().contains("default-allow"), "{err}");
+
+    let wrapped = fluree_db_api::wrap_policy_view(&ledger, &GovernanceOptions::default())
+        .await
+        .expect("wrap");
+    assert!(!wrapped.is_root(), "the wrapped view is governed by config");
+    let err = fluree_db_api::wrap_identity_policy_view(&ledger, "did:example:user", true)
+        .await
+        .err()
+        .expect("an explicit default-allow: true is refused");
+    assert!(err.to_string().contains("default-allow"), "{err}");
 }
 
 /// A governed read as of a `t` before the drop of the `f:policySource` graph
@@ -6927,7 +7049,7 @@ async fn a_governed_read_before_a_drop_of_the_default_graph_is_refused() {
 async fn policy_source_cross_ledger_fails_closed() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/policy-source-xledger:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let r1 = fluree
         .insert(
@@ -7001,7 +7123,7 @@ async fn policy_source_cross_ledger_fails_closed() {
 async fn constraints_source_unknown_graph_fails_closed() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/constraints-source-unknown:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     // Seed annotation + data
     let r1 = fluree
@@ -7076,7 +7198,7 @@ async fn constraints_source_unknown_graph_fails_closed() {
 async fn constraints_source_cross_ledger_fails_closed() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/constraints-source-xledger:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let r1 = fluree
         .insert(
@@ -7155,7 +7277,7 @@ async fn constraints_source_cross_ledger_fails_closed() {
 /// `<urn:config:reasoning>` (plus any list-node triples they need).
 async fn assert_reasoning_modes_shape_engages(ledger_id: &str, modes_stmts: &str) {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let result = fluree
         .insert(
@@ -7258,7 +7380,17 @@ async fn seed_default_allow_ledger(
     ledger_id: &str,
     configured_default_allow: Option<bool>,
 ) {
-    let ledger = genesis_ledger(fluree, ledger_id);
+    seed_default_allow_ledger_with(fluree, ledger_id, configured_default_allow, "").await;
+}
+
+/// [`seed_default_allow_ledger`] with extra triples on the policy group.
+async fn seed_default_allow_ledger_with(
+    fluree: &support::MemoryFluree,
+    ledger_id: &str,
+    configured_default_allow: Option<bool>,
+    policy_group_extra: &str,
+) {
+    let ledger = genesis_ledger(fluree, ledger_id).await;
     let result = fluree
         .insert(
             ledger,
@@ -7287,6 +7419,7 @@ async fn seed_default_allow_ledger(
             <urn:config:main> rdf:type f:LedgerConfig .
             <urn:config:main> f:policyDefaults <urn:config:policy> .
             <urn:config:policy> f:defaultAllow {default_allow} .
+            {policy_group_extra}
         }}
     "
     );
@@ -7358,10 +7491,11 @@ async fn config_default_allow_true_applies_to_identity_only_request() {
     );
 }
 
-/// A request that names `default-allow` explicitly still wins over config —
-/// in both directions.
+/// A request may always narrow with `default-allow: false`; `default-allow:
+/// true` over a configured deny is refused, naming the option, unless the
+/// policy group names a control that permits it.
 #[tokio::test]
-async fn request_default_allow_overrides_config_both_ways() {
+async fn request_default_allow_narrows_freely_and_widens_by_control() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     // Config says allow; request explicitly says deny → deny wins.
@@ -7378,20 +7512,41 @@ async fn request_default_allow_overrides_config_both_ways() {
         "explicit request default-allow:false must override config true; got: {names:?}"
     );
 
-    // Config says deny; request explicitly says allow → allow wins (the config
-    // here uses the default OverrideControl::AllowAll).
+    // Config says deny and names no control; request says allow → refused.
     let closed_ledger = "it/config-default-allow-request-true:main";
     seed_default_allow_ledger(&fluree, closed_ledger, Some(false)).await;
+    let err = fluree
+        .query_connection(&json!({
+            "@context": {"ex": "http://example.org/ns/"},
+            "from": closed_ledger,
+            "select": "?name",
+            "where": {"@id": "?s", "ex:name": "?name"},
+            "opts": {"identity": "did:key:z6MkUnknownIdentity", "default-allow": true}
+        }))
+        .await
+        .expect_err("default-allow:true over config false with no control named");
+    assert_eq!(err.status_code(), 400, "{err}");
+    assert!(err.to_string().contains("default-allow"), "{err}");
+
+    // The same, with the group naming f:OverrideAll → allow wins.
+    let overridable_ledger = "it/config-default-allow-request-true-override-all:main";
+    seed_default_allow_ledger_with(
+        &fluree,
+        overridable_ledger,
+        Some(false),
+        "<urn:config:policy> f:overrideControl f:OverrideAll .",
+    )
+    .await;
     let names = visible_names(
         &fluree,
-        closed_ledger,
+        overridable_ledger,
         json!({"identity": "did:key:z6MkUnknownIdentity", "default-allow": true}),
     )
     .await;
     assert_eq!(
         names,
         vec!["Alice".to_string(), "Bob".to_string()],
-        "explicit request default-allow:true must override config false"
+        "under f:OverrideAll, request default-allow:true must override config false"
     );
 }
 
@@ -7459,7 +7614,7 @@ async fn seed_reasoning_defaults_with(
     extra_stmts: &str,
 ) -> fluree_db_api::Fluree {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
 
     let result = fluree
         .insert(
@@ -7757,7 +7912,7 @@ async fn seed_shacl_mode_ledger(
     ledger_id: &str,
     shacl_group_trig: &str,
 ) -> fluree_db_api::LedgerState {
-    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = genesis_ledger(fluree, ledger_id).await;
     let result = fluree
         .insert(
             ledger,
@@ -7824,19 +7979,53 @@ fn violating_person() -> serde_json::Value {
     })
 }
 
-/// Under the default override control (`f:OverrideAll`), a transaction may
-/// soften a configured `Reject` posture to warn-and-commit for itself only —
-/// the standing posture still rejects other writers.
+/// A SHACL group that names no override control keeps its `Reject` posture:
+/// a transaction-requested warn is denied and the write still rejects.
 #[cfg(feature = "shacl")]
 #[tokio::test]
-async fn shacl_txn_validation_mode_softens_reject_under_default_override() {
+async fn shacl_txn_validation_mode_cannot_soften_reject_with_no_control_named() {
+    use fluree_db_core::ledger_config::ValidationMode;
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_shacl_mode_ledger(
+        &fluree,
+        "it/shacl-mode-no-control:main",
+        "<urn:config:shacl> f:shaclEnabled true .",
+    )
+    .await;
+
+    let opts = fluree_db_transact::TxnOpts {
+        validation_mode: Some(ValidationMode::Warn),
+        ..Default::default()
+    };
+    let err = fluree
+        .stage_owned(ledger)
+        .txn_opts(opts)
+        .insert(&violating_person())
+        .execute()
+        .await
+        .unwrap_err();
+    assert_softening_refused(
+        Err(err),
+        "not named",
+        "with no control named, the configured reject posture must hold",
+    );
+}
+
+/// Under `f:OverrideAll`, a transaction may soften a configured `Reject`
+/// posture to warn-and-commit for itself only — the standing posture still
+/// rejects other writers.
+#[cfg(feature = "shacl")]
+#[tokio::test]
+async fn shacl_txn_validation_mode_softens_reject_under_override_all() {
     use fluree_db_core::ledger_config::ValidationMode;
 
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = seed_shacl_mode_ledger(
         &fluree,
         "it/shacl-mode-soften:main",
-        "<urn:config:shacl> f:shaclEnabled true .",
+        r"<urn:config:shacl> f:shaclEnabled true .
+          <urn:config:shacl> f:overrideControl f:OverrideAll .",
     )
     .await;
 
@@ -7864,7 +8053,7 @@ async fn shacl_txn_validation_mode_softens_reject_under_default_override() {
         .insert(&violating_person())
         .execute()
         .await
-        .expect("warn-mode request under default override control must commit");
+        .expect("warn-mode request under f:OverrideAll must commit");
 }
 
 /// `f:overrideControl f:OverrideNone` pins the configured posture: a
@@ -7894,12 +8083,10 @@ async fn shacl_txn_validation_mode_denied_by_override_none() {
         .execute()
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            fluree_db_api::ApiError::Transact(fluree_db_transact::TransactError::ShaclViolation(_))
-        ),
-        "OverrideNone must pin the configured reject posture: {err:?}"
+    assert_softening_refused(
+        Err(err),
+        "f:OverrideNone",
+        "OverrideNone must pin the configured reject posture",
     );
 }
 
@@ -7939,21 +8126,21 @@ async fn warn_mode_insert_as(
         .map(|_| ())
 }
 
-/// The policy-wrapped staging path reports the violation as an HTTP-shaped
-/// error; the plain path keeps the transact variant. Both are the rejection.
+/// A requested warn the SHACL group's control refuses is refused with the
+/// 400 naming the setting and the control, not validated in `reject`.
 #[cfg(feature = "shacl")]
-fn assert_shacl_rejected(result: fluree_db_api::Result<()>, what: &str) {
+fn assert_softening_refused(result: fluree_db_api::Result<()>, control: &str, what: &str) {
     let err = result.expect_err(what);
-    let rejected = match &err {
-        fluree_db_api::ApiError::Transact(fluree_db_transact::TransactError::ShaclViolation(_)) => {
-            true
-        }
-        fluree_db_api::ApiError::Http { status, message } => {
-            *status == 400 && message.contains("SHACL validation failed")
-        }
-        _ => false,
-    };
-    assert!(rejected, "{what}: expected a SHACL rejection, got {err:?}");
+    assert!(
+        matches!(
+            &err,
+            fluree_db_api::ApiError::Transact(
+                fluree_db_transact::TransactError::RequestOverrideRefused { setting, control: c, .. }
+            ) if setting.starts_with("SHACL validation mode warn") && c == control
+        ),
+        "{what}: expected the softening refused under {control}, got {err:?}"
+    );
+    assert_eq!(err.status_code(), 400, "{what}");
 }
 
 /// An identity-restricted SHACL override is gated on the builder-supplied
@@ -7973,12 +8160,14 @@ async fn shacl_txn_validation_mode_identity_restricted_end_to_end() {
     warn_mode_insert_as(&fluree, ledger.clone(), Some("did:key:remediator"), None)
         .await
         .expect("the allow-listed verified identity may soften the posture");
-    assert_shacl_rejected(
+    assert_softening_refused(
         warn_mode_insert_as(&fluree, ledger.clone(), Some("did:key:other"), None).await,
+        "f:IdentityRestricted",
         "a verified identity outside the allow-list is denied",
     );
-    assert_shacl_rejected(
+    assert_softening_refused(
         warn_mode_insert_as(&fluree, ledger, None, None).await,
+        "f:IdentityRestricted",
         "an anonymous request is denied",
     );
 }
@@ -8020,7 +8209,7 @@ async fn shacl_txn_validation_mode_ignores_policy_identity() {
         .expect("identity is a policy input")
     };
 
-    assert_shacl_rejected(
+    assert_softening_refused(
         warn_mode_insert_as(
             &fluree,
             ledger.clone(),
@@ -8028,6 +8217,7 @@ async fn shacl_txn_validation_mode_ignores_policy_identity() {
             Some(remediator_policy().await),
         )
         .await,
+        "f:IdentityRestricted",
         "a policy context naming the allow-listed DID must not soften the posture",
     );
     // Control: the same policy context plus the verified identity is permitted,
@@ -8392,7 +8582,7 @@ async fn reasoning_override_identity_restricted_explain() {
 async fn datalog_override_identity_restricted_end_to_end() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/config-datalog-identity-e2e:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let ledger = fluree
         .insert(
             ledger,
@@ -8675,7 +8865,7 @@ async fn every_query_surface_refuses_a_mode_the_config_does_not_run() {
     )
     .await;
     let other_id = "it/config-reasoning-refuse-surfaces-other:main";
-    let other = genesis_ledger(&fluree, other_id);
+    let other = genesis_ledger(&fluree, other_id).await;
     fluree
         .insert(
             other,
@@ -8876,7 +9066,7 @@ async fn an_inline_ontology_holds_under_a_configured_default_mode() {
 async fn a_querys_ontology_replaces_the_default_wrappers() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/wrapper-ontology:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     fluree
         .insert(
             ledger,
@@ -9358,7 +9548,10 @@ async fn enable_recipe_enables_shacl_with_or_without_an_existing_config() {
         let fluree = FlureeBuilder::memory().build_memory();
         let ledger_id = format!("it/enable-recipe-{existing}:main");
         let mut ledger = fluree
-            .insert(genesis_ledger(&fluree, &ledger_id), &person_name_shape())
+            .insert(
+                genesis_ledger(&fluree, &ledger_id).await,
+                &person_name_shape(),
+            )
             .await
             .expect("shape insert")
             .ledger;
@@ -9444,7 +9637,7 @@ async fn documented_json_ld_config_forms_write_the_config_graph() {
     let ledger_id = "it/config-doc-forms:main";
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": { "f": "https://ns.flur.ee/db#" },
                 "@id": config_graph_iri(ledger_id),
@@ -9521,7 +9714,7 @@ async fn fulltext_doc_verification_query_reads_the_config_graph() {
     let cfg = config_graph_iri(ledger_id);
     let ledger = fluree
         .insert(
-            genesis_ledger(&fluree, ledger_id),
+            genesis_ledger(&fluree, ledger_id).await,
             &json!({
                 "@context": { "f": "https://ns.flur.ee/db#", "ex": "http://example.org/" },
                 "@graph": [
@@ -10237,7 +10430,7 @@ async fn a_copy_indexed_with_its_sources_config_as_an_ordinary_graph(
         .unwrap()
         .ledger_id;
 
-    let store = fluree.content_store(&id);
+    let store = fluree.content_store(&fluree.storage_namespace(&id).await.unwrap());
     let record = fluree.nameservice().lookup(&id).await.unwrap().unwrap();
     let bytes = store
         .get(record.index_head_id.as_ref().unwrap())
@@ -10281,7 +10474,7 @@ async fn an_index_holding_a_config_graph_as_an_ordinary_graph_keeps_it_until_rei
     let (id, source_config, slot) =
         a_copy_indexed_with_its_sources_config_as_an_ordinary_graph(&fluree).await;
 
-    let store = fluree.content_store(&id);
+    let store = fluree.content_store(&fluree.storage_namespace(&id).await.unwrap());
     let root_iris = || async {
         let record = fluree.nameservice().lookup(&id).await.unwrap().unwrap();
         let bytes = store
@@ -10540,7 +10733,7 @@ async fn build_with_full_text_config(fluree: &fluree_db_api::Fluree, ledger_id: 
         fluree.nameservice(),
         ledger_id,
         fluree_db_indexer::IndexerConfig::default()
-            .with_fulltext_config_provider(fluree.fulltext_config_provider()),
+            .with_ledger_config_provider(fluree.ledger_config_provider()),
     )
     .await
     .expect("index build");

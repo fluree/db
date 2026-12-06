@@ -15,7 +15,9 @@
 //! and the fast-path routing.
 
 use crate::ir::triple::{Ref, Term, TriplePattern};
-use crate::planner::{classify_pattern, estimate_triple_row_count, PatternType};
+use crate::planner::{
+    classify_pattern, estimate_triple_row_count, reorder_patterns_for_goal, PatternType, SeedVars,
+};
 use crate::var_registry::VarId;
 use crate::{
     execute::{
@@ -110,8 +112,33 @@ pub struct ExecutionStrategyHint {
 /// Generate an explanation of pattern optimization
 ///
 /// Analyzes the input patterns and shows how they would be reordered
-/// based on selectivity scores.
+/// based on selectivity scores, for a plan that reads every row.
 pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -> ExplainPlan {
+    explain_patterns_for_goal(patterns, stats, None)
+}
+
+/// [`explain_patterns`] for a plan that needs `row_goal` rows
+/// ([`crate::root_row_goal`]).
+pub fn explain_patterns_for_goal(
+    patterns: &[TriplePattern],
+    stats: Option<&StatsView>,
+    row_goal: Option<usize>,
+) -> ExplainPlan {
+    explain_patterns_of_group(patterns, stats, row_goal, true)
+}
+
+/// [`explain_patterns_for_goal`] for triples collected from a query whose
+/// patterns are `one_group` or not: exactly one group's, one the seed
+/// look-ahead reorders ([`crate::seed_look_ahead_group`]). Triples gathered
+/// from several groups are never ordered as one list, and execution's seed
+/// look-ahead does not run on a group with a BIND, VALUES or other pattern
+/// beside its triples: they get the greedy order.
+pub fn explain_patterns_of_group(
+    patterns: &[TriplePattern],
+    stats: Option<&StatsView>,
+    row_goal: Option<usize>,
+    one_group: bool,
+) -> ExplainPlan {
     // Check both property and class stats
     let statistics_available = stats
         .map(|s| s.has_property_stats() || s.has_class_stats())
@@ -131,7 +158,12 @@ pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -
         patterns.to_vec()
     } else {
         let wrapped: Vec<Pattern> = patterns.iter().cloned().map(Pattern::Triple).collect();
-        reorder_patterns(&wrapped, stats, &HashSet::new())
+        let order = if one_group {
+            reorder_patterns_for_goal(&wrapped, stats, &SeedVars::default(), row_goal)
+        } else {
+            crate::planner::reorder_patterns_greedy(&wrapped, stats, &SeedVars::default())
+        };
+        order
             .into_iter()
             .filter_map(|p| match p {
                 Pattern::Triple(tp) => Some(tp),
@@ -164,11 +196,22 @@ pub fn explain_patterns(patterns: &[TriplePattern], stats: Option<&StatsView>) -
     }
 }
 
+/// Execution-strategy hints over the order planned for every row.
 pub fn explain_execution_hints(
     patterns: &[Pattern],
     stats: Option<&StatsView>,
 ) -> Vec<ExecutionStrategyHint> {
-    let reordered = crate::planner::reorder_patterns(patterns, stats, &HashSet::new());
+    explain_execution_hints_for_goal(patterns, stats, None)
+}
+
+/// [`explain_execution_hints`] over the order planned for `row_goal` rows
+/// ([`crate::root_row_goal`]).
+pub fn explain_execution_hints_for_goal(
+    patterns: &[Pattern],
+    stats: Option<&StatsView>,
+    row_goal: Option<usize>,
+) -> Vec<ExecutionStrategyHint> {
+    let reordered = reorder_patterns_for_goal(patterns, stats, &SeedVars::default(), row_goal);
     let mut hints = Vec::new();
     let mut i = 0usize;
     while i < reordered.len() {
@@ -453,7 +496,7 @@ impl fmt::Display for PatternDisplay {
 // Generalized explain for all pattern types
 // =============================================================================
 
-use crate::planner::{estimate_pattern, reorder_patterns, PatternEstimate};
+use crate::planner::{reorder_patterns, PatternEstimate};
 
 /// Display information for any pattern type (generalized)
 #[derive(Debug, Clone)]
@@ -490,15 +533,16 @@ pub fn explain_all_patterns(patterns: &[Pattern], stats: Option<&StatsView>) -> 
         .map(|s| s.has_property_stats() || s.has_class_stats())
         .unwrap_or(false);
 
+    let pins = crate::planner::link_pins(patterns);
     let original_patterns: Vec<GeneralPatternDisplay> = patterns
         .iter()
-        .map(|p| build_general_pattern_display(p, stats))
+        .map(|p| build_general_pattern_display(p, &pins, stats))
         .collect();
 
     let reordered = reorder_patterns(patterns, stats, &HashSet::new());
     let optimized_patterns: Vec<GeneralPatternDisplay> = reordered
         .iter()
-        .map(|p| build_general_pattern_display(p, stats))
+        .map(|p| build_general_pattern_display(p, &pins, stats))
         .collect();
 
     let optimization = if patterns.len() <= 1 {
@@ -526,9 +570,10 @@ pub fn explain_all_patterns(patterns: &[Pattern], stats: Option<&StatsView>) -> 
 /// Build display info for any pattern type
 fn build_general_pattern_display(
     pattern: &Pattern,
+    pins: &std::collections::HashMap<crate::var_registry::VarId, fluree_db_core::Sid>,
     stats: Option<&StatsView>,
 ) -> GeneralPatternDisplay {
-    let cardinality = estimate_pattern(pattern, &HashSet::new(), stats);
+    let cardinality = crate::planner::estimate_in_group(pattern, pins, &HashSet::new(), stats);
     let variables = pattern.produced_vars();
 
     let triple_detail = if let Pattern::Triple(tp) = pattern {
@@ -579,6 +624,10 @@ pub fn format_general_pattern(pattern: &Pattern) -> String {
             let var_names: Vec<String> = sq.select.iter().map(|v| format!("?v{}", v.0)).collect();
             format!("SUBQUERY SELECT {} {{ ... }}", var_names.join(" "))
         }
+        Pattern::TermComponents(tc) => format!(
+            "TERM COMPONENTS ?v{} ({:?} {:?} {:?})",
+            tc.term.0, tc.subject, tc.predicate, tc.object
+        ),
         Pattern::PropertyPath(pp) => format!(
             "PROPERTY PATH {} {:?}",
             format_ref(&pp.subject),
@@ -619,13 +668,6 @@ pub fn format_general_pattern(pattern: &Pattern) -> String {
         Pattern::EdgeAnnotation { edge, body, .. } => {
             format!(
                 "EDGE-ANNOTATION {{ {} | {} body patterns }}",
-                format_pattern(edge),
-                body.len()
-            )
-        }
-        Pattern::AnnotationTarget { edge, body, .. } => {
-            format!(
-                "ANNOTATION-TARGET {{ {} | {} body patterns }}",
                 format_pattern(edge),
                 body.len()
             )

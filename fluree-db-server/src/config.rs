@@ -36,6 +36,17 @@ pub struct PeerSubscription {
     pub graph_sources: Vec<String>,
 }
 
+impl PeerSubscription {
+    /// Whether the subscription takes in `ledger_id`'s events.
+    pub fn covers_ledger(&self, ledger_id: &fluree_db_api::LedgerId) -> bool {
+        self.all
+            || self
+                .ledgers
+                .iter()
+                .any(|l| fluree_db_api::LedgerId::parse(l).is_ok_and(|l| &l == ledger_id))
+    }
+}
+
 /// Authentication mode for the events endpoint
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum EventsAuthMode {
@@ -441,13 +452,6 @@ pub struct ServerConfig {
     #[arg(skip)]
     pub memory_displaced: Option<String>,
 
-    /// Hold the file storage root's lock while the server runs, so a second
-    /// server or another process cannot open it meanwhile. Set by the CLI's
-    /// `server run` and `server start`; embedders opt in. Not an option.
-    /// Only a server that [owns its root](Self::owns_storage_root) takes it.
-    #[arg(skip)]
-    pub storage_lock: bool,
-
     /// Enable CORS (Cross-Origin Resource Sharing). On by default;
     /// `--cors-enabled=false` turns it off.
     #[arg(
@@ -481,6 +485,15 @@ pub struct ServerConfig {
     /// advances when something calls `POST /v1/fluree/bm25/sync`.
     #[arg(long, env = "FLUREE_BM25_AUTO_SYNC", default_value_t = server_defaults::DEFAULT_BM25_AUTO_SYNC)]
     pub bm25_auto_sync: bool,
+
+    /// Maintain registered reasoning indexes automatically. Without this,
+    /// registrations advance only through the explicit refresh endpoint.
+    #[arg(
+        long,
+        env = "FLUREE_REASONING_INDEX_AUTO_REFRESH",
+        default_value_t = false
+    )]
+    pub reasoning_index_auto_refresh: bool,
 
     /// Novelty size (bytes) that triggers background reindexing (soft threshold)
     #[arg(long, env = "FLUREE_REINDEX_MIN_BYTES", default_value_t = server_defaults::DEFAULT_REINDEX_MIN_BYTES)]
@@ -534,11 +547,96 @@ pub struct ServerConfig {
     #[arg(long, env = "FLUREE_INDEXER_CATCHUP_INTERVAL_SECS", default_value_t = server_defaults::DEFAULT_INDEXER_CATCHUP_INTERVAL_SECS)]
     pub indexer_catchup_interval_secs: u64,
 
+    /// Directory index builds stage in (default: `$TMPDIR/fluree-index`)
+    ///
+    /// A full rebuild stages sorted commit runs, dictionaries and leaves here
+    /// while it runs, and removes them when it ends. They are plaintext even
+    /// when storage is encrypted, so put this directory on an encrypted volume
+    /// in that case. Applies to every build this server runs: background
+    /// indexing, an admin reindex, a bulk import (unless `FLUREE_IMPORT_DIR`
+    /// is set), and under Raft the leader's catch-up sweeps.
+    #[arg(long, env = "FLUREE_INDEX_STAGING_DIR")]
+    pub index_staging_dir: Option<std::path::PathBuf>,
+
+    /// How often to sweep storage for instance folders no ledger or dropped
+    /// ledger references (seconds); `0`, the default, never does
+    ///
+    /// Runs on the indexer's catch-up tick, on the one node that owns it, so
+    /// at most once per `--indexer-catchup-interval-secs` and never on a peer.
+    /// Each sweep lists the whole store, which on a large object store is slow
+    /// and billed per request. `fluree dropped sweep` runs one on demand.
+    #[arg(long, env = "FLUREE_ORPHAN_SWEEP_INTERVAL_SECS", default_value_t = 0)]
+    pub orphan_sweep_interval_secs: u64,
+
+    /// How often to reconcile each ledger's commit and transaction files in
+    /// the background, recording those no branch references as garbage
+    /// (seconds); `0`, the default, never does
+    ///
+    /// A reconciliation lists the ledger's files and reads its references
+    /// whole, which on a large ledger runs past the garbage pass's time
+    /// budget. Garbage already recorded is collected either way, and an
+    /// erasure's purge reconciles what it needs.
+    #[arg(
+        long,
+        env = "FLUREE_GARBAGE_RECONCILE_INTERVAL_SECS",
+        default_value_t = 0
+    )]
+    pub garbage_reconcile_interval_secs: u64,
+
+    /// How often the retention worker runs a pass over TTL-enabled ledgers
+    /// (seconds)
+    ///
+    /// Runs on the node that owns the indexer's catch-up tick, which also
+    /// wakes it. Expired values are retracted within about one interval of
+    /// their deadline, plus processing time. Ledgers without retention
+    /// config or TTL writes are never visited.
+    #[arg(long, env = "FLUREE_RETENTION_INTERVAL_SECS", default_value_t = 15)]
+    pub retention_interval_secs: u64,
+
+    /// The `fluree-prover` binary that proves permanent erasures (default:
+    /// `fluree-prover` beside this binary, else on the PATH)
+    ///
+    /// File storage (`--storage-path`) only: a single node, or a Raft
+    /// cluster whose members share it. Without a prover of this release,
+    /// erasure requests are refused.
+    #[arg(long, env = "FLUREE_ERASURE_PROVER")]
+    pub erasure_prover: Option<PathBuf>,
+
+    /// Refuse permanent erasure requests even where a prover is installed
+    #[arg(long, env = "FLUREE_DISABLE_ERASURE")]
+    pub disable_erasure: bool,
+
+    /// Directory for the prover's temporary files, which hold the plaintext
+    /// of commits being erased (default: a `fluree-erasure` directory under
+    /// the system temp directory)
+    #[arg(long, env = "FLUREE_ERASURE_SCRATCH_DIR")]
+    pub erasure_scratch_dir: Option<PathBuf>,
+
+    /// Threads the prover uses (default: every core); fewer leave the
+    /// transaction path its cores
+    #[arg(long, env = "FLUREE_ERASURE_PROVER_THREADS")]
+    pub erasure_prover_threads: Option<usize>,
+
+    /// A proving step still running after this long is killed and retried
+    /// (seconds)
+    #[arg(
+        long,
+        env = "FLUREE_ERASURE_PROVER_TIMEOUT_SECS",
+        default_value_t = 14_400
+    )]
+    pub erasure_prover_timeout_secs: u64,
+
     /// Global cache budget in MB (default: tiered fraction of system RAM — 30% if <4GB, 40% if 4-8GB, 35% if ≥8GB)
     ///
     /// This controls the shared API-level cache budget used for decoded index artifacts.
     #[arg(long, env = "FLUREE_CACHE_MAX_MB")]
     pub cache_max_mb: Option<usize>,
+
+    /// On encrypted storage, the MB of the cache budget that forward
+    /// dictionary packs may hold decrypted whole (default: 60% of it), given
+    /// back to the leaflet cache if the data cannot use it.
+    #[arg(long, env = "FLUREE_CACHE_DICTIONARY_MAX_MB")]
+    pub cache_dictionary_max_mb: Option<usize>,
 
     /// On-disk cache budget in MB, shared globally across Fluree object storage
     /// and Iceberg data files (default: auto-detect from available disk; `0`
@@ -956,18 +1054,28 @@ impl Default for ServerConfig {
             connection_config: None,
             memory: false,
             memory_displaced: None,
-            storage_lock: false,
             iceberg_local_roots: None,
             cors_enabled: server_defaults::DEFAULT_CORS_ENABLED,
             indexing_enabled: server_defaults::DEFAULT_INDEXING_ENABLED,
             bm25_auto_sync: server_defaults::DEFAULT_BM25_AUTO_SYNC,
+            reasoning_index_auto_refresh: false,
             reindex_min_bytes: server_defaults::DEFAULT_REINDEX_MIN_BYTES,
             reindex_max_bytes: None,
             gc_max_old_indexes: None,
             gc_min_time_mins: None,
             gc_hard_max_old_indexes: None,
             indexer_catchup_interval_secs: server_defaults::DEFAULT_INDEXER_CATCHUP_INTERVAL_SECS,
+            index_staging_dir: None,
+            orphan_sweep_interval_secs: 0,
+            garbage_reconcile_interval_secs: 0,
+            retention_interval_secs: 15,
+            erasure_prover: None,
+            disable_erasure: false,
+            erasure_scratch_dir: None,
+            erasure_prover_threads: None,
+            erasure_prover_timeout_secs: 14_400,
             cache_max_mb: None,
+            cache_dictionary_max_mb: None,
             disk_cache_max_mb: None,
             query_result_cache_max_mb: None,
             body_limit: server_defaults::DEFAULT_BODY_LIMIT,
@@ -1053,15 +1161,76 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// The retention worker's settings (`--retention-interval-secs`).
+    pub fn retention_options(&self) -> fluree_db_api::retention::RetentionOptions {
+        fluree_db_api::retention::RetentionOptions {
+            interval: std::time::Duration::from_secs(self.retention_interval_secs.max(1)),
+            ..Default::default()
+        }
+    }
+
+    /// How this server proves permanent erasures, if it does: with the
+    /// prover `--erasure-prover` names, or one beside this binary or on the
+    /// PATH, once it proves an image this release accepts.
+    pub fn erasure_config(&self) -> Option<fluree_db_api::retention::erasure::ErasureConfig> {
+        use fluree_db_api::retention::erasure::{check_prover, find_prover};
+        if self.disable_erasure {
+            tracing::info!("permanent erasure disabled (--disable-erasure)");
+            return None;
+        }
+        let Some(command) = find_prover(self.erasure_prover.as_deref()) else {
+            tracing::info!(
+                "permanent erasure unavailable: no fluree-prover beside this binary or on the \
+                 PATH (install it with `fluree prover install`)"
+            );
+            return None;
+        };
+        if let Err(why) = check_prover(&command) {
+            tracing::warn!("permanent erasure unavailable: {why}");
+            return None;
+        }
+        tracing::info!(prover = %command.display(), "permanent erasure available");
+        Some(
+            fluree_db_api::retention::erasure::ErasureConfig::subprocess(
+                fluree_db_api::retention::erasure::ProverConfig {
+                    command,
+                    scratch_dir: self
+                        .erasure_scratch_dir
+                        .clone()
+                        .unwrap_or_else(|| std::env::temp_dir().join("fluree-erasure")),
+                    threads: self.erasure_prover_threads,
+                    niceness: 10,
+                    timeout: std::time::Duration::from_secs(self.erasure_prover_timeout_secs),
+                },
+            ),
+        )
+    }
+
+    /// `--orphan-sweep-interval-secs`, `None` when off.
+    pub fn orphan_sweep_interval(&self) -> Option<std::time::Duration> {
+        (self.orphan_sweep_interval_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.orphan_sweep_interval_secs))
+    }
+
+    /// The background housekeeping these settings ask for.
+    pub fn housekeeping_options(&self) -> fluree_db_api::HousekeepingOptions {
+        fluree_db_api::HousekeepingOptions {
+            orphan_sweep_interval: self.orphan_sweep_interval(),
+            reconcile_interval: (self.garbage_reconcile_interval_secs > 0)
+                .then(|| std::time::Duration::from_secs(self.garbage_reconcile_interval_secs)),
+            ..fluree_db_api::HousekeepingOptions::default()
+        }
+    }
+
     /// Create config from CLI args
     pub fn from_args() -> Self {
         Self::parse()
     }
 
     /// Whether this server is the only process meant to open its storage
-    /// root, and so locks it when [`Self::storage_lock`] asks. A
-    /// shared-storage peer reads its transaction server's root, and Raft
-    /// nodes share one payload root, both on purpose.
+    /// root, and so locks it. A shared-storage peer reads its transaction
+    /// server's root, and Raft nodes share one payload root, both on
+    /// purpose.
     pub fn owns_storage_root(&self) -> bool {
         #[cfg(feature = "raft")]
         if self.raft_enabled {
@@ -1250,6 +1419,19 @@ impl ServerConfig {
                  reads the transaction server's storage"
                     .to_string(),
             );
+        }
+
+        // Permanent erasure: over file storage, a single node's or a cluster's
+        // shared one.
+        if self.erasure_prover.is_some() {
+            if self.memory || self.connection_config.is_some() || self.is_proxy_storage_mode() {
+                return Err(
+                    "--erasure-prover needs file storage named by --storage-path".to_string(),
+                );
+            }
+            if self.server_role == ServerRole::Peer {
+                return Err("--erasure-prover is not available on a query peer".to_string());
+            }
         }
 
         // Warn if both connection_config and storage_path are set
@@ -1489,6 +1671,19 @@ mod raft_validation_tests {
         }
     }
 
+    /// A cluster's members prove erasures over their shared file storage:
+    /// a named prover is taken; one over other storage is not.
+    #[test]
+    fn a_cluster_member_takes_a_named_prover_over_file_storage() {
+        let mut cfg = raft_enabled_base();
+        cfg.storage_path = Some(PathBuf::from("/srv/fluree/data"));
+        cfg.raft_storage_path = Some(PathBuf::from("/srv/fluree/raft"));
+        cfg.erasure_prover = Some(PathBuf::from("/opt/fluree/fluree-prover"));
+        cfg.validate().expect("a named prover on a cluster member");
+        cfg.memory = true;
+        cfg.validate().expect_err("not without file storage");
+    }
+
     #[test]
     fn rejects_equal_raft_and_storage_paths() {
         let mut cfg = raft_enabled_base();
@@ -1560,6 +1755,48 @@ mod raft_validation_tests {
         cfg.storage_path = None;
         cfg.validate()
             .expect("missing storage_path should skip the disjoint check");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod erasure_prover_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A stand-in prover printing `id` for `--image-id`.
+    fn fake(dir: &std::path::Path, id: &str) -> PathBuf {
+        let path = dir.join("fluree-prover");
+        std::fs::write(&path, format!("#!/bin/sh\necho '{id}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The server proves with a prover of this release, and with none when
+    /// erasure is disabled, the prover is of another release, or missing.
+    #[test]
+    fn the_server_proves_only_with_a_prover_of_this_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = fluree_db_api::retention::erasure::REDACT_IMAGE_IDS[0]
+            .iter()
+            .map(|w| format!("{w:#010x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let config = |prover: PathBuf, disable_erasure| ServerConfig {
+            erasure_prover: Some(prover),
+            disable_erasure,
+            ..Default::default()
+        };
+        let ours = fake(dir.path(), &pinned);
+        assert!(config(ours.clone(), false).erasure_config().is_some());
+        assert!(config(ours, true).erasure_config().is_none());
+        let other = tempfile::tempdir().unwrap();
+        assert!(config(fake(other.path(), "0x00000001"), false)
+            .erasure_config()
+            .is_none());
+        assert!(config(dir.path().join("missing"), false)
+            .erasure_config()
+            .is_none());
     }
 }
 
@@ -1819,5 +2056,29 @@ mod mcp_auth_tests {
             );
             assert!(guarded.validate(false, &no_events).is_ok());
         }
+    }
+}
+
+#[cfg(test)]
+mod reasoning_worker_flag_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn reasoning_maintenance_is_opt_in() {
+        assert!(!ServerConfig::default().reasoning_index_auto_refresh);
+        let config =
+            ServerConfig::try_parse_from(["fluree-server", "--reasoning-index-auto-refresh"])
+                .unwrap();
+        assert!(config.reasoning_index_auto_refresh);
+        let command = ServerConfig::command();
+        let flag = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "reasoning_index_auto_refresh")
+            .unwrap();
+        assert_eq!(
+            flag.get_env().unwrap(),
+            "FLUREE_REASONING_INDEX_AUTO_REFRESH"
+        );
     }
 }

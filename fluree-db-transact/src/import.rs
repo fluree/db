@@ -57,7 +57,7 @@ mod inner {
         registered: &F,
     ) -> Result<Option<String>>
     where
-        F: Fn(&str) -> Option<u16>,
+        F: Fn(&str) -> Option<fluree_db_core::GraphId>,
     {
         crate::stage::refuse_default_graph_name(iri)?;
         let graph = match fluree_db_core::LedgerId::parse(ledger_id) {
@@ -121,7 +121,7 @@ mod inner {
     /// reserved IRIs, so this is belt-and-braces today; it is what keeps the
     /// guard correct if the seeding ever changes. One integer compare per
     /// graph.
-    fn refuse_reserved_g_id(iri: &str, g_id: u16) -> Result<()> {
+    fn refuse_reserved_g_id(iri: &str, g_id: fluree_db_core::GraphId) -> Result<()> {
         if g_id < fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID {
             return Err(if g_id == fluree_db_core::graph_registry::CONFIG_GRAPH_ID {
                 TransactError::ConfigGraphImportUnsupported {
@@ -218,28 +218,6 @@ mod inner {
         })
     }
 
-    /// Refuse reserved predicates in a chunk as written, expanded as the
-    /// import expands it: the chunk, and each newline-delimited line that does
-    /// not read as a node of it (`shared` is the lines' shared context).
-    fn refuse_reserved_in_chunk(
-        doc: &serde_json::Value,
-        shared: Option<&fluree_graph_json_ld::ParsedContext>,
-    ) -> Result<()> {
-        let expand_error = |e| TransactError::Parse(format!("JSON-LD expand error: {e}"));
-        let expanded = fluree_graph_json_ld::expand(doc).map_err(expand_error)?;
-        crate::parse::edge_annotations::refuse_reserved_iris(&expanded)?;
-        if let Some(shared) = shared {
-            for line in ndjson_lines(doc)? {
-                if !reads_as_a_node(line)? {
-                    let expanded = fluree_graph_json_ld::expand_with_context(line, shared)
-                        .map_err(expand_error)?;
-                    crate::parse::edge_annotations::refuse_reserved_iris(&expanded)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// The top-level context of a newline-delimited `line`: the shared one,
     /// beneath the line's own `@context` if it has one.
     fn line_context<'s>(
@@ -324,7 +302,10 @@ mod inner {
                 crate::parse::jsonld::GraphRole::Data,
                 &mut fluree_db_query::VarRegistry::new(),
             )?,
-            GraphNameRef::NamedGraph(id) => crate::parse::jsonld::named_graph(id, id, ledger_id)?,
+            GraphNameRef::NamedGraph(id) => {
+                let id = fluree_graph_json_ld::iri_named_graph(id).map_err(TransactError::Parse)?;
+                crate::parse::jsonld::named_graph(id, id, ledger_id)?
+            }
         };
         let iri = match &graph {
             GraphName::Default => return Ok(None),
@@ -353,16 +334,16 @@ mod inner {
         pub import_time: String,
         /// Named graph IRI → g_id mapping (stable across chunks).
         /// g_id 0 = default graph, 1 = txn-meta, 2 = config, 3+ = user-defined.
-        pub graph_ids: HashMap<String, u16>,
+        pub graph_ids: HashMap<String, fluree_db_core::GraphId>,
         /// Next available g_id for user-defined named graphs. Only used by the
         /// non-spooling fallback; the spooling path allocates from the shared
         /// graph allocator instead (see `import_trig_commit`).
-        pub next_gid: u16,
+        pub next_gid: fluree_db_core::GraphId,
         /// Accumulated turtle @prefix short names: IRI → short prefix.
         /// Captured from `on_prefix()` calls across all chunks.
         pub prefix_map: HashMap<String, String>,
-        /// The owners whose list a chunk has stored compactly, for chunks
-        /// that do not spool (a spooled chunk shares
+        /// The next list id of each owner a chunk has stored a list on, for
+        /// chunks that do not spool (a spooled chunk shares
         /// `SpoolConfig::list_owners`).
         pub list_owners: crate::lists::ClaimedOwners,
     }
@@ -398,7 +379,7 @@ mod inner {
             t: i64,
             parent: CommitId,
             ns_registry: NamespaceRegistry,
-            graph_ids: HashMap<String, u16>,
+            graph_ids: HashMap<String, fluree_db_core::GraphId>,
         ) -> Self {
             let next_gid = graph_ids
                 .values()
@@ -452,7 +433,7 @@ mod inner {
     /// * `state` — mutable import state (carried across chunks)
     /// * `ttl` — Turtle input text
     /// * `storage` — storage backend for writing commit blobs
-    /// * `ledger_id` — ledger name for storage path construction
+    /// * `namespace` — where the commit blobs are written
     /// * `skolem_base` — document-scoped blank-node key, built by the caller
     ///   via `fluree_db_core::skolem::skolem_base`
     /// * `compress` — whether to zstd-compress the ops stream
@@ -461,7 +442,7 @@ mod inner {
         state: &mut ImportState,
         ttl: &str,
         storage: &S,
-        ledger_id: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         skolem_base: &str,
         compress: bool,
         spool_dir: Option<&std::path::Path>,
@@ -583,7 +564,7 @@ mod inner {
         let write_res = {
             use tracing::Instrument as _;
             storage
-                .content_write_bytes(ContentKind::Commit, ledger_id, &result.bytes)
+                .content_write_bytes(ContentKind::Commit, namespace, &result.bytes)
                 .instrument(tracing::debug_span!("import_store", t = new_t, blob_bytes))
                 .await?
         };
@@ -620,7 +601,7 @@ mod inner {
         ttl: &str,
         prelude: &TurtlePrelude,
         storage: &S,
-        ledger_id: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         skolem_base: &str,
         compress: bool,
         spool_dir: Option<&std::path::Path>,
@@ -746,7 +727,7 @@ mod inner {
         let write_res = {
             use tracing::Instrument as _;
             storage
-                .content_write_bytes(ContentKind::Commit, ledger_id, &result.bytes)
+                .content_write_bytes(ContentKind::Commit, namespace, &result.bytes)
                 .instrument(tracing::debug_span!("import_store", t = new_t, blob_bytes))
                 .await?
         };
@@ -788,7 +769,8 @@ mod inner {
     /// * `state` — mutable import state (carried across chunks)
     /// * `trig` — TriG input text (Turtle-compatible if no GRAPH blocks)
     /// * `storage` — storage backend for writing commit blobs
-    /// * `ledger_id` — ledger name for storage path construction
+    /// * `ledger_id` — the ledger's id, for its system graph IRIs
+    /// * `namespace` — where the commit blobs are written
     /// * `skolem_base` — document-scoped blank-node key, built by the caller
     ///   via `fluree_db_core::skolem::skolem_base`
     /// * `compress` — whether to zstd-compress the ops stream
@@ -798,6 +780,7 @@ mod inner {
         trig: &str,
         storage: &S,
         ledger_id: &str,
+        namespace: &fluree_db_core::StorageNamespace,
         skolem_base: &str,
         compress: bool,
         spool_dir: Option<&std::path::Path>,
@@ -818,7 +801,7 @@ mod inner {
                 state,
                 trig,
                 storage,
-                ledger_id,
+                namespace,
                 skolem_base,
                 compress,
                 spool_dir,
@@ -890,7 +873,7 @@ mod inner {
         // 4. Process named graphs
         // Use session-level graph ID allocation for stability across chunks.
         // Only new mappings (introduced by this commit) go into graph_delta.
-        let mut graph_delta: HashMap<u16, String> = HashMap::new();
+        let mut graph_delta: HashMap<fluree_db_core::GraphId, String> = HashMap::new();
 
         // Reserved system graphs are refused HERE because bulk import bypasses
         // staging entirely: #1838's data-write guard lives in `stage()`
@@ -913,7 +896,7 @@ mod inner {
             let lookup = |iri: &str| state.graph_ids.get(iri).copied();
             let block_graph = import_graph_position(&block.iri, ledger_id, &lookup)?;
 
-            let graph: Option<(u16, Sid)> = match block_graph {
+            let graph: Option<(fluree_db_core::GraphId, Sid)> = match block_graph {
                 None => None,
                 Some(iri) => {
                     // Allocate or reuse g_id for this graph IRI.
@@ -974,7 +957,9 @@ mod inner {
 
                     // Spool the named-graph flake under its g_id (so it enters
                     // the index), then encode it into the commit blob.
-                    if let Some(sc) = spool_ctx.as_mut() {
+                    if let (Some(sc), FlakeValue::TripleTerm(term)) = (spool_ctx.as_mut(), &o) {
+                        sc.push_named_graph_term(g_id, &s, Some(&p), term, new_t)?;
+                    } else if let Some(sc) = spool_ctx.as_mut() {
                         sc.push_named_graph_record(
                             g_id,
                             &block.iri,
@@ -984,7 +969,7 @@ mod inner {
                                 o: &o,
                                 dt: &dt,
                                 lang: lang.as_deref(),
-                                list_index: None,
+                                place: None,
                                 t: new_t,
                             },
                         )?;
@@ -1012,9 +997,7 @@ mod inner {
                 }
             }
 
-            // TriG-star: `f:reifies*` bundles in the same graph as the edge
-            // they reify — the bundle the default-graph `ImportSink` emits,
-            // with `f:reifiesGraph` set.
+            // TriG-star: each reified triple's link, in the triple's graph.
             for r in &block.reified {
                 let ann = expand_term(&r.reifier, &block.prefixes, &mut worker_cache, skolem_base)?;
                 let s = expand_term(&r.subject, &block.prefixes, &mut worker_cache, skolem_base)?;
@@ -1030,7 +1013,7 @@ mod inner {
                     Some(lang) => fluree_db_core::DatatypeConstraint::LangTag(Arc::from(lang)),
                     None => fluree_db_core::DatatypeConstraint::Explicit(dt),
                 };
-                let bundle = crate::generate::flakes::reified_triple_bundle(
+                let link = crate::generate::flakes::reified_triple_link(
                     graph_sid.clone(),
                     s,
                     p,
@@ -1039,27 +1022,13 @@ mod inner {
                     &ann,
                     new_t,
                 )?;
-                for flake in bundle {
-                    if let Some(sc) = spool_ctx.as_mut() {
-                        sc.push_named_graph_record(
-                            g_id,
-                            &block.iri,
-                            crate::import_sink::FlakeRecord {
-                                s: &flake.s,
-                                p: &flake.p,
-                                o: &flake.o,
-                                dt: &flake.dt,
-                                lang: flake.m.as_ref().and_then(|m| m.lang.as_deref()),
-                                list_index: None,
-                                t: new_t,
-                            },
-                        )?;
-                    }
-                    writer.push_flake(&flake).map_err(|e| {
-                        TransactError::Parse(format!("failed to encode reifier bundle flake: {e}"))
-                    })?;
-                    op_count += 1;
+                if let (Some(sc), FlakeValue::TripleTerm(term)) = (spool_ctx.as_mut(), &link.o) {
+                    sc.push_named_graph_term(g_id, &ann, None, term, new_t)?;
                 }
+                writer.push_flake(&link).map_err(|e| {
+                    TransactError::Parse(format!("failed to encode link flake: {e}"))
+                })?;
+                op_count += 1;
             }
         }
 
@@ -1085,6 +1054,9 @@ mod inner {
         } else {
             Vec::new()
         };
+        for entry in &txn_meta {
+            crate::ttl_input::refuse_imported_lifetime(entry.predicate_ns, &entry.predicate_name)?;
+        }
 
         // 6. Build envelope
         let ns_delta = state.ns_registry.take_delta();
@@ -1132,7 +1104,7 @@ mod inner {
         let write_res = {
             use tracing::Instrument as _;
             storage
-                .content_write_bytes(ContentKind::Commit, ledger_id, &result.bytes)
+                .content_write_bytes(ContentKind::Commit, namespace, &result.bytes)
                 .instrument(tracing::debug_span!(
                     "import_trig_store",
                     t = new_t,
@@ -1235,7 +1207,7 @@ mod inner {
                 None,
             )),
             RawObject::Double(n) => Ok((
-                FlakeValue::Double(*n),
+                FlakeValue::double(*n),
                 infer_datatype(&FlakeValue::Double(*n)),
                 None,
             )),
@@ -1257,6 +1229,26 @@ mod inner {
                     LiteralCheck::Lenient,
                 )?;
                 Ok((fv, dt, None))
+            }
+            RawObject::TripleTerm {
+                subject,
+                predicate,
+                object,
+            } => {
+                let s = expand_term(subject, prefixes, ns, skolem_base)?;
+                let p = expand_term(predicate, prefixes, ns, skolem_base)?;
+                let (o, dt, lang) = expand_object(object, prefixes, ns, skolem_base)?;
+                let dtc = match lang {
+                    Some(lang) => fluree_db_core::DatatypeConstraint::LangTag(Arc::from(lang)),
+                    None => fluree_db_core::DatatypeConstraint::Explicit(dt),
+                };
+                let term = crate::flake_sink::triple_term_value(Some(s), Some(p), Some((o, dtc)))
+                    .map_err(|e| TransactError::Parse(e.to_string()))?;
+                Ok((
+                    term,
+                    fluree_db_core::triple_term_datatype_sid().clone(),
+                    None,
+                ))
             }
         }
     }
@@ -1452,57 +1444,6 @@ mod inner {
         })
     }
 
-    /// Extract prefix→IRI mappings from a JSON-LD `@context` and register them
-    /// in the sink's namespace allocator via `on_prefix()`.
-    ///
-    /// JSON-LD `expand()` resolves `@context` prefixes internally, producing
-    /// fully-expanded IRIs that bypass the namespace trie. Pre-registering the
-    /// declared prefixes ensures:
-    /// - The trie has entries for the declared namespaces (optimal code allocation)
-    /// - `sid_for_iri()` hits the trie instead of the split heuristic
-    /// - Namespace codes match the intended prefix boundaries
-    ///
-    /// Handles both inline `@context` objects and arrays of contexts.
-    fn register_jsonld_prefixes(
-        doc: &serde_json::Value,
-        sink: &mut crate::import_sink::ImportSink,
-    ) {
-        use fluree_graph_ir::GraphSink;
-
-        fn visit_context(ctx: &serde_json::Value, sink: &mut crate::import_sink::ImportSink) {
-            match ctx {
-                serde_json::Value::Object(obj) => {
-                    for (key, val) in obj {
-                        // Skip JSON-LD keywords (@base, @language, @vocab, etc.)
-                        if key.starts_with('@') {
-                            continue;
-                        }
-                        // Simple string values are prefix → IRI mappings
-                        if let Some(iri) = val.as_str() {
-                            sink.on_prefix(key, iri);
-                        }
-                        // Object values with @id are also prefix → IRI mappings
-                        else if let Some(obj_val) = val.as_object() {
-                            if let Some(id) = obj_val.get("@id").and_then(|v| v.as_str()) {
-                                sink.on_prefix(key, id);
-                            }
-                        }
-                    }
-                }
-                serde_json::Value::Array(arr) => {
-                    for item in arr {
-                        visit_context(item, sink);
-                    }
-                }
-                _ => {} // String contexts (remote URLs) — can't extract prefixes
-            }
-        }
-
-        if let Some(ctx) = doc.get("@context") {
-            visit_context(ctx, sink);
-        }
-    }
-
     /// Parse a JSON-LD document into a `ParsedChunk` using a shared allocator.
     ///
     /// Analogous to [`parse_chunk`] (Turtle) but for JSON-LD input. Uses
@@ -1562,70 +1503,72 @@ mod inner {
             .map_err(|e| TransactError::Parse(format!("JSON parse error: {e}")))?;
         // A newline-delimited chunk's lines are read under the wrapper's
         // shared context, each as a document of its own.
-        let shared = match shape {
-            JsonLdChunk::Document => {
-                strip_top_level_graph_key(&mut doc, None)?;
-                None
-            }
-            JsonLdChunk::Lines => {
-                let shared = crate::parse::edge_annotations::top_level_context(&doc)?;
-                for line in ndjson_lines_mut(&mut doc)? {
-                    strip_top_level_graph_key(line, Some(&shared))?;
-                }
-                Some(shared)
-            }
-        };
-
-        // Edge annotations: rewrite `@annotation` / `@edge` into the seven-fact
-        // `f:reifies*` encoding before expansion, exactly as the transact path
-        // does — otherwise the JSON-LD expander silently drops them and a bulk
-        // import loses every edge property. RDF mode (lpg_mode=false): a
-        // non-empty `@annotation` lowers to a reifier bundle; the CSV/LPG
-        // loader never emits an empty `@annotation: {}`.
-        //
-        // The lowering is gated on a cheap presence check so the common
-        // (non-annotated) bulk import pays nothing. Reserved predicates are
-        // refused in what the file wrote, by the IRIs the expander resolves:
-        // an annotated chunk's here, as written, before the lowering adds
-        // statements of its own, and any other's by the sink, as each
-        // statement reaches it.
         let expand_error = |e| TransactError::Parse(format!("JSON-LD expand error: {e}"));
-        let needs_lowering = jsonld.contains("@annotation")
-            || jsonld.contains("@edge")
-            || jsonld.contains("@reifies");
-        if needs_lowering {
-            let top_ctx = crate::parse::edge_annotations::top_level_context(&doc)?;
-            let refused = refuse_reserved_in_chunk(&doc, shared.as_ref());
-            crate::parse::edge_annotations::lower_edge_annotations_unchecked(
-                &mut doc, &top_ctx, false,
-            )?;
-            refused?;
-        } else {
-            sink.refuse_reserved_predicates();
+        let root =
+            fluree_graph_json_ld::root_context_for_sink(&doc, &mut sink).map_err(expand_error)?;
+        match shape {
+            JsonLdChunk::Document => strip_top_level_graph_key(&mut doc, None)?,
+            JsonLdChunk::Lines => {
+                for line in ndjson_lines_mut(&mut doc)? {
+                    strip_top_level_graph_key(line, Some(&root))?;
+                }
+            }
         }
 
-        // Register @context prefix→IRI mappings in the namespace trie BEFORE
-        // expansion. JSON-LD expand() resolves prefixes internally, but the
-        // resulting fully-expanded IRIs bypass the trie. Without pre-registration,
-        // every IRI falls through to the split heuristic, potentially allocating
-        // more namespace codes than necessary and losing alignment with the
-        // declared prefixes.
-        register_jsonld_prefixes(&doc, &mut sink);
-
-        match &shared {
-            None => {
-                let expanded = fluree_graph_json_ld::expand(&doc).map_err(expand_error)?;
+        // Every expansion below is the file as written: reserved predicates
+        // are refused in it, by the IRIs the expander resolves, and then its
+        // edge annotations (`@annotation` / `@edge` / `@reifies`, `@ttl` /
+        // `@expiresAt`) are lowered into the `f:reifies*` slots the sink turns
+        // into links, exactly as the transact path does — otherwise a bulk
+        // import loses every edge property. RDF mode: a non-empty
+        // `@annotation` lowers to a reifier; the CSV/LPG loader never emits
+        // an empty `@annotation: {}`. One lowering serves the chunk, so the
+        // nodes it mints are distinct across its lines.
+        //
+        // The lowering is gated on a cheap presence check so the common
+        // (non-annotated) bulk import pays nothing for it. A chunk with no
+        // lowering is checked by the sink, as each statement reaches it, with
+        // no pass of its own; a lowered one on each expansion, before the
+        // lowering adds statements of its own.
+        let needs_lowering = jsonld.contains("@annotation")
+            || jsonld.contains("@edge")
+            || jsonld.contains("@reifies")
+            || jsonld.contains("@ttl")
+            || jsonld.contains("@expiresAt");
+        let mut lowering =
+            needs_lowering.then(|| crate::parse::edge_annotations::Lowering::new(false, 0));
+        if lowering.is_none() {
+            sink.refuse_reserved_predicates();
+        }
+        let mut after_expansion = |expanded: &mut serde_json::Value| -> Result<()> {
+            match lowering.as_mut() {
+                Some(lowering) => {
+                    crate::parse::edge_annotations::refuse_reserved_iris(expanded)?;
+                    crate::parse::edge_annotations::lower_expanded(
+                        expanded,
+                        crate::parse::edge_annotations::Clause::Assert,
+                        None,
+                        lowering,
+                    )
+                }
+                None => Ok(()),
+            }
+        };
+        match shape {
+            JsonLdChunk::Document => {
+                let mut expanded =
+                    fluree_graph_json_ld::expand_with_root_context(&doc, &root, false)
+                        .map_err(expand_error)?;
+                after_expansion(&mut expanded)?;
                 write_jsonld_document(
                     &expanded,
                     &mut sink,
-                    || {
-                        crate::parse::edge_annotations::top_level_context(&doc)
-                            .map(std::borrow::Cow::Owned)
-                    },
+                    || Ok(std::borrow::Cow::Borrowed(&root)),
                     ledger_id,
                 )?;
             }
-            Some(shared) => {
+            JsonLdChunk::Lines => {
+                let shared = &root;
                 // Most lines read the same whether the chunk expands as one
                 // envelope or line by line: those with no `@context` of their
                 // own that are not envelopes. They expand together and are
@@ -1633,7 +1576,10 @@ mod inner {
                 // chunk. Any other line expands, and resolves its graph
                 // names, as the document it is.
                 let lines = ndjson_lines(&doc)?;
-                let expanded = fluree_graph_json_ld::expand(&doc).map_err(expand_error)?;
+                let mut expanded =
+                    fluree_graph_json_ld::expand_with_root_context(&doc, shared, false)
+                        .map_err(expand_error)?;
+                after_expansion(&mut expanded)?;
                 let serde_json::Value::Array(expanded) = expanded else {
                     return Err(not_an_ndjson_chunk());
                 };
@@ -1646,8 +1592,9 @@ mod inner {
                         plain.push(expanded);
                         continue;
                     }
-                    let expanded = fluree_graph_json_ld::expand_with_context(line, shared)
+                    let mut expanded = fluree_graph_json_ld::expand_with_context(line, shared)
                         .map_err(expand_error)?;
+                    after_expansion(&mut expanded)?;
                     write_jsonld_document(
                         &expanded,
                         &mut sink,
@@ -1700,6 +1647,7 @@ mod inner {
         ns_delta: HashMap<u16, String>,
         storage: &S,
         ledger_id: &str,
+        namespace: &fluree_db_core::StorageNamespace,
     ) -> Result<ImportCommitResult>
     where
         S: ContentAddressedWrite,
@@ -1724,7 +1672,7 @@ mod inner {
             // The named graphs this chunk wrote that no earlier commit
             // introduced: this commit's `graph_delta`, under the g_ids the
             // spool assigned (the session counter's, without a spool).
-            let mut graph_delta: HashMap<u16, String> = HashMap::new();
+            let mut graph_delta: HashMap<fluree_db_core::GraphId, String> = HashMap::new();
             for graph in parsed.named_graphs {
                 refuse_reserved_graph_iri(&graph.iri, ledger_id)?;
                 if let Some(&existing) = state.graph_ids.get(&graph.iri) {
@@ -1774,7 +1722,7 @@ mod inner {
             let blob_bytes = result.bytes.len();
 
             let write_res = storage
-                .content_write_bytes(ContentKind::Commit, ledger_id, &result.bytes)
+                .content_write_bytes(ContentKind::Commit, namespace, &result.bytes)
                 .await?;
 
             tracing::debug!(

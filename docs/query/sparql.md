@@ -290,8 +290,11 @@ SELECT (COUNT(*) AS ?n) WHERE { ex:s ex:items ?x }    # 3
 - A solution carries no position. A JSON-LD crawl, [export](../cli/export.md) and the Graph Store `GET` return each list in order.
 - A CONSTRUCT template triple that repeats a triple pattern of its WHERE (including one inside an OPTIONAL, a UNION branch, or a subquery that selects its variables) writes the list entries it reads as the list, in order: `( … )` in Turtle, `{"@list": [...]}` in JSON-LD. DESCRIBE does too. A value stands for every entry holding it, so over the data above, `CONSTRUCT { ex:s ex:items ?x } WHERE { ex:s ex:items ?x FILTER(?x != ex:b) }` writes `ex:s ex:items ( ex:a ex:a )`, and a `LIMIT` keeping one `ex:a` writes both. A value the owner also holds outside the list is written beside it as well, so the output reads back as the data it came from.
 - A template that writes the values under another subject or property, or into a named graph, writes them as values. So does one repeating a triple pattern inside a `GRAPH` block, which reads a named graph. So does a default graph in which more than one graph holds a list on that subject and property.
-- A list's `rdf:first`/`rdf:rest` cells are not triples SPARQL can match, so `ex:items/rdf:rest*/rdf:first` and a `( ?x ?y )` pattern find nothing for it.
+- `ex:items/rdf:rest*/rdf:first` reaches each member of every list `ex:items` holds, once per entry, as the lists' RDF would, in a query and in an update's WHERE. A plain value of `ex:items` is not a member, and the query's other patterns still read members as values. Its solutions carry no order; use `ORDER BY` for one.
+- Over a dataset, the walk reads the lists of each graph it names, in that graph's own ledger and time; under a default graph spanning ledgers it is refused, as any property path is (use `GRAPH`). A history query (a `FROM … TO` range) that walks a compact list is refused with a `400`; lists stored as triples walk in history as before.
+- No other pattern matches a list's `rdf:first`/`rdf:rest` cells: a path through them other than these walks, or a `( ?x ?y )` pattern, finds nothing for a list stored this way. A `( … )` in a `DELETE WHERE` reads its lists so ([Writing lists](#writing-lists)).
 - A list stored as its triples (see [Writing lists](#writing-lists)) reads as those triples: `ex:s ex:items ?x` binds its head, a blank node.
+- A list of lists, `ex:s ex:items ((1 2) 3)`, is one list: `ex:s ex:items ?x` binds `1`, `2` and `3`, and the walk reaches its top-level items, each inner list a blank node. A walk with one `rdf:rest*/rdf:first` per level reaches that level's values: `ex:items/rdf:rest*/rdf:first/rdf:rest*/rdf:first` binds `1` and `2`, in a query and in JSON-LD's `@path`. See [Lists of lists](../concepts/lists.md#lists-of-lists).
 
 ## Query Modifiers
 
@@ -418,6 +421,13 @@ subquery.
   remote `SERVICE`, whose body is sent to the endpoint as written.
 - `INSERT DATA` and `DELETE DATA` take no variables, so no parameters; use
   `INSERT { ... } WHERE { ... }`.
+- A parameter can be an RDF 1.2 triple term (in Python a `fluree.Triple`; in
+  JSON-LD `{"@id": {"@id": s, p: o}}`), so `?claim rdf:reifies $t` finds the
+  reifiers of one triple. It can't be a subject or a reifier.
+- A stored blank node's `_:fdb-…` id, as a query returns it, is that node
+  wherever the parameter stands: in a pattern or in an expression
+  (`FILTER(?s = $s)`), on its own or inside a triple term. Any other
+  blank-node label is refused, since it would match every node.
 
 Embedded, a value is written as in JSON-LD: a JSON string, number or boolean;
 `{"@id": iri}` for an IRI; `{"@value": v, "@type": datatype}` for a typed
@@ -1188,7 +1198,7 @@ SELECT ?ann ?role WHERE {
 }
 ```
 
-A triple term `<<( s p o )>>` is accepted **only** as the object of `rdf:reifies`. The bare (parenthesis-free) `<< s p o >>` form is a separate, Fluree-specific construct for `f:t` / `f:op` flake-metadata extraction (see [Time Travel](#history-queries) above) — the two do not compose.
+Under any other predicate a triple term is an ordinary value: `?d ex:mentions <<( ex:s ?p ?o )>>` matches stored terms by their components, and `INSERT DATA { ex:doc ex:mentions <<( ex:s ex:p ex:o )>> }` stores one without asserting or reifying its triple (see [Triple terms as values](../concepts/edge-annotations.md#triple-terms-as-values)). The bare (parenthesis-free) `<< s p o >>` form is a separate, Fluree-specific construct for `f:t` / `f:op` flake-metadata extraction (see [Time Travel](#history-queries) above) — the two do not compose.
 
 ### Updating with annotations
 
@@ -1201,16 +1211,14 @@ INSERT DATA {
 }
 ```
 
-Annotation tails are supported in `INSERT DATA`, `DELETE DATA`, and `INSERT { } WHERE { }` / `DELETE { } WHERE { }` templates, and in `CONSTRUCT` templates, where they carry reifiers into every result format (see [CONSTRUCT](construct.md#edge-annotations-in-the-template)). Per-operation reifier rules (e.g. variables are template-only; blank/anonymous reifiers are rejected in `DELETE DATA`) are tabulated in the [concept doc](../concepts/edge-annotations.md#sparql-update-rules-by-operation).
+Annotation tails are supported in `INSERT DATA`, `DELETE DATA`, and `INSERT { } WHERE { }` / `DELETE { } WHERE { }` templates, inside `GRAPH { }` blocks and under `WITH <g>` (the link and body land in the triple's graph), and in `CONSTRUCT` templates, where they carry reifiers into every result format (see [CONSTRUCT](construct.md#edge-annotations-in-the-template)). Per-operation reifier rules (e.g. variables are template-only; blank/anonymous reifiers are rejected in `DELETE DATA`) are tabulated in the [concept doc](../concepts/edge-annotations.md#sparql-update-rules-by-operation).
 
 ### Boundaries (rejected at parse / lowering time)
 
-- **Default graph only.** An annotation tail inside an explicit `GRAPH { }` block, or under a `WITH <g>` template, is rejected — SPARQL UPDATE annotations target the default graph. Use the JSON-LD `@annotation` surface to annotate an edge inside a named graph.
 - **Simple-predicate triples only.** `?s ex:p1/ex:p2 ?o {| ... |}` (property-path) is rejected.
-- **Triple terms only as `rdf:reifies` objects**; any other use errors at parse time.
+- **Triple terms in object position only** (a triple term's object may be another one).
 - **No reserved predicates by hand.** The [system predicates](../reference/vocabulary.md#edge-annotation-predicates-reserved) that back annotations are rejected on every UPDATE clause; mint annotations only through the `~` / `{| |}` surface.
-- **`CONSTRUCT` template annotation blocks take simple predicates only**, and a template triple term cannot nest.
-- **SPARQL 1.2 triple-term functions** (`TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, and the `BIND(<<( ?s ?p ?o )>> AS ?t)` constructor) are deferred.
+- **`CONSTRUCT` template annotation blocks take simple predicates only.**
 
 ## SPARQL UPDATE
 
@@ -1381,9 +1389,12 @@ INSERT { ex:t ex:copy ?x } WHERE { ex:s ex:items ?x }  # ex:t ex:copy 2, 3
 ```
 
 - Deleting a value deletes every entry of a list that holds it, and the value where it is also stored beside the list, however the delete is written.
+- A `( … )` in a `DELETE WHERE` matches a list as the RDF list it denotes: the same members in the same order and no more. It deletes each list it matches whole, as a JSON-LD `@list` in a delete does. `DELETE WHERE { ex:s ex:items (1 2) }` deletes the list `(1 2)` and leaves `(1 2 3)`. Like any pattern, a collection that matches no list matches nothing, so the rest of its `DELETE WHERE` deletes nothing either. A member may be a variable: `( ?x 2 )` matches every two-member list that ends in `2`. The rest of the pattern reads members as values. A list stored as its triples matches as those triples, which are deleted. `()` is the IRI `rdf:nil`, a value, and matches and deletes as one, an entry of a list that holds `rdf:nil` included. `DELETE DATA` refuses a `( … )`, as SPARQL refuses blank nodes there.
 - To replace a list, or change one entry of it, upsert the list from JSON-LD or Turtle.
 - `ADD` and `COPY` copy a graph's lists into the destination and leave the source's as they were. `MOVE` moves them.
-- A list whose cells something else names, or that carries other triples, is stored as its triples, and so is a second list on one subject and property, including one `ADD` brings into a graph that holds a list there.
+- A subject can hold several lists on one property, each in order and apart from the others, including one `ADD` brings into a graph that holds a list there. Writing a list the subject and property already hold, the same members in the same order, restates that list rather than adding another.
+- A `( … )` may hold `( … )`s, stored as one [list of lists](../concepts/lists.md#lists-of-lists). In a `DELETE WHERE` one matches a nested list of that shape: `DELETE WHERE { ex:s ex:items ((1 2) 3) }` leaves `(1 (2 3))`. Deleting a value of a nested list keeps the lists around it.
+- A list whose cells something else names, or that carries other triples, is stored as its triples.
 - Under a policy, a change to the cells of a list stored as its triples is judged as a change to its owner's property.
 
 ### Typed Literals
@@ -1457,7 +1468,7 @@ Current restrictions / boundaries:
 - **`COPY` and `MOVE`**: both clear the destination first, keeping its history; `MOVE` then drops its source. A copy or move of a graph onto itself does nothing.
 - **SERVICE**: Only local-ledger endpoints of the form `fluree:ledger:<name>[:<branch>]` are supported; arbitrary remote HTTP `SERVICE` endpoints are not supported.
 - **Property paths**: Supported in `WHERE` (subject to Fluree capability settings).
-- **Edge annotations are default-graph only**: an annotation tail (`{| ... |}`) inside an explicit `GRAPH { }` block or under a `WITH <g>` template is rejected; a blank or anonymous reifier is rejected in `DELETE DATA`. See [Edge annotations](#edge-annotations-sparql-12--rdf-12) for the full boundary list.
+- **Edge annotations**: a blank or anonymous reifier is rejected in `DELETE DATA`. See [Edge annotations](#edge-annotations-sparql-12--rdf-12) for the full boundary list.
 
 ### Endpoint Usage
 

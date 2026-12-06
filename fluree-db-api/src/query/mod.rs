@@ -19,6 +19,7 @@ use crate::{
     PolicyStats, Tracker, TrackingTally, VarRegistry,
 };
 
+use crate::view::ReadView;
 use fluree_db_binary_index::BinaryGraphView;
 use fluree_db_core::{GraphDbRef, LedgerSnapshot};
 
@@ -63,6 +64,12 @@ pub struct QueryExecutionOptions {
     /// Same contract as `GovernanceOptions::server_identity`: set by an auth
     /// layer, never derived from the request body or headers.
     pub server_identity: Option<VerifiedIdentity>,
+    /// A fuel cap the host sets for the request, in micro-fuel (as
+    /// [`TrackingOptions::max_fuel`](fluree_db_core::tracking::TrackingOptions::max_fuel)).
+    /// An untracked query runs under the tighter of this and the cap its own
+    /// text names, so a cap the host sets for its end users holds whatever the
+    /// query says.
+    max_fuel: Option<u64>,
     /// SPARQL parameters: variable name → JSON-LD value, substituted into the
     /// parsed query before lowering (see [`fluree_db_sparql::substitute_params`]).
     params: Option<Arc<fluree_db_sparql::ParamMap>>,
@@ -89,6 +96,7 @@ impl fmt::Debug for QueryExecutionOptions {
             .field("deterministic_scans", &self.deterministic_scans)
             .field("rdf_list_view", &self.rdf_list_view)
             .field("server_identity", &self.server_identity)
+            .field("max_fuel", &self.max_fuel)
             .field("params", &self.params)
             .field("has_sparql_parse", &self.sparql_parse.is_some())
             .field("has_lifecycle_guard", &self.lifecycle_guard.is_some())
@@ -111,6 +119,7 @@ impl QueryExecutionOptions {
             deterministic_scans,
             rdf_list_view,
             server_identity,
+            max_fuel,
             params,
             // Derived from the query text, which the cache keys on already.
             sparql_parse: _,
@@ -125,6 +134,7 @@ impl QueryExecutionOptions {
         deterministic_scans.hash(h);
         rdf_list_view.hash(h);
         view_is_the_dataset.hash(h);
+        max_fuel.hash(h);
         server_identity
             .as_ref()
             .map(VerifiedIdentity::as_str)
@@ -184,6 +194,23 @@ impl QueryExecutionOptions {
     pub fn with_server_identity(mut self, identity: VerifiedIdentity) -> Self {
         self.server_identity = Some(identity);
         self
+    }
+
+    /// Cap the query's fuel at `max_fuel` micro-fuel (see
+    /// [`fluree_db_core::tracking::fuel_to_micro`]), or at the cap the query's
+    /// own text names when that one is tighter.
+    pub fn with_max_fuel(mut self, max_fuel: u64) -> Self {
+        self.max_fuel = Some(max_fuel);
+        self
+    }
+
+    /// The tighter of this request's fuel cap and `named`, the one the
+    /// query's text names.
+    pub(crate) fn fuel_limit(&self, named: Option<u64>) -> Option<u64> {
+        match (self.max_fuel, named) {
+            (Some(cap), Some(named)) => Some(cap.min(named)),
+            (cap, named) => cap.or(named),
+        }
     }
 
     /// Bind SPARQL variables to values for this query: each named variable
@@ -292,13 +319,17 @@ pub struct QueryResult {
     /// VECTOR_ID) through the correct arenas.  When absent, all bindings must
     /// already be fully materialized.
     pub binary_graph: Option<BinaryGraphView>,
-    /// True when this result came from the R2RML / graph-source execution path
-    /// (`query_view_with_r2rml_options`). The `sparql_json` formatter uses this to
-    /// CURIE-compact graph-source raw `Binding::Iri` predicate/type IRIs so virtual
-    /// output matches native's `Binding::Sid` compaction (F9). Native queries and
-    /// mixed-dataset paths not routed through that method leave it false → today's
-    /// raw rendering is unchanged.
-    pub from_graph_source: bool,
+    /// The overlay a Cypher query read when reasoning derived facts: the
+    /// view's own with the derived facts merged over it. The typed formatter
+    /// renders nodes through it, judged as the query's rows were, so a node
+    /// shows the labels and properties the query saw.
+    pub reasoned_overlay: Option<std::sync::Arc<dyn OverlayProvider>>,
+    /// The state the query read, retained for hydration: the snapshot (a
+    /// served generation's, when one answered), the overlay with any derived
+    /// facts, and the policy that judged the rows. The formatters read it in
+    /// place of the `db` and `policy` they are passed, so a result formats
+    /// the same whichever view a caller hands them.
+    pub read_view: Option<ReadView>,
     /// Non-fatal notes about how the query was read (see
     /// [`crate::QueryAdvisory`]). Empty for most queries; never changes the
     /// result.
@@ -449,6 +480,50 @@ impl TrackedErrorResponse {
 }
 
 impl QueryResult {
+    /// This result as one that read `db`, through `overlay` when reasoning
+    /// derived facts.
+    pub(crate) fn with_read_view(
+        mut self,
+        db: &GraphDb,
+        overlay: Option<std::sync::Arc<dyn OverlayProvider>>,
+    ) -> Self {
+        let view = match &overlay {
+            Some(overlay) => ReadView::of(&db.reasoned(Arc::clone(overlay))),
+            None => ReadView::of(db),
+        };
+        self.reasoned_overlay = overlay;
+        self.reading(view)
+    }
+
+    /// This result as one that read `view`.
+    pub(crate) fn reading(mut self, view: ReadView) -> Self {
+        self.novelty = Some(Arc::clone(&view.overlay));
+        self.read_view = Some(view);
+        self
+    }
+
+    pub(crate) fn with_dataset_read_view(
+        self,
+        dataset: &crate::view::DataSetDb,
+        derived: Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+    ) -> Self {
+        if let Some(primary) = dataset.primary() {
+            let base = self
+                .novelty
+                .clone()
+                .or_else(|| dataset.composite_overlay())
+                .unwrap_or_else(|| primary.overlay.clone());
+            let view = match derived {
+                Some(derived) => ReadView::of(&primary.reasoned(Arc::new(
+                    fluree_db_query::ReasoningOverlay::shared(base, derived),
+                ))),
+                None => ReadView::of(primary).reading(base),
+            };
+            return self.reading(view);
+        }
+        self
+    }
+
     /// Get total row count across all batches
     pub fn row_count(&self) -> usize {
         self.batches.iter().map(fluree_db_query::Batch::len).sum()
@@ -808,6 +883,11 @@ impl QueryResult {
     /// When `policy` is provided, hydration queries filter flakes according to
     /// view policies during formatting. This ensures that nested objects fetched
     /// during hydration also respect policy restrictions.
+    ///
+    /// A result of a query on a view with a policy is formatted under that
+    /// policy, the one its rows were judged by, whatever is passed here:
+    /// `policy` applies to a result whose query ran under none. See
+    /// [`format::format_results_async`].
     ///
     /// # Example
     ///

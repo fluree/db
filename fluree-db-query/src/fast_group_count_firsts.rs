@@ -14,15 +14,13 @@ use crate::operator::{Operator, OperatorState};
 use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_binary_index::format::column_block::ColumnId;
-use fluree_db_binary_index::format::leaf::{
-    decode_leaf_dir_v3_with_base, decode_leaf_header_v3, LeafletDirEntryV3,
-};
+use fluree_db_binary_index::format::leaf::LeafletDirEntryV3;
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::{
     cmp_v2_for_order, read_ordered_key_v2, RunRecordV2,
 };
-use fluree_db_binary_index::read::column_loader::{
-    load_leaflet_columns, load_leaflet_columns_cached,
-};
+use fluree_db_binary_index::read::column_loader::load_columns_cached_via_handle;
+use fluree_db_binary_index::read::leaf_access::LeafHandle;
 use fluree_db_binary_index::{
     BinaryCursor, BinaryGraphView, BinaryIndexStore, ColumnBatch, ColumnProjection, ColumnSet,
     RunSortOrder,
@@ -204,6 +202,9 @@ impl Operator for PredicateGroupCountFirstsOperator {
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
+    }
     fn schema(&self) -> &[VarId] {
         &self.schema
     }
@@ -219,17 +220,32 @@ impl Operator for PredicateGroupCountFirstsOperator {
 
         let mut one_graph_answered = false;
         let grouped = match ctx.index_scope() {
-            // One graph whose index alone answers for it. A grouping the V6
-            // path can't give falls back.
-            Some(IndexScope::One(member)) if member.index_is_current() => {
-                let grouped = crate::fast_path_common::answer_or_decline(group_count_v6(
-                    member.store(),
-                    member.g_id(),
-                    &self.predicate,
-                    self.limit,
-                    &ctx.cancellation,
-                    &ctx.tracker,
-                ))?;
+            // One graph whose index alone answers for it, in a tree of its
+            // own. A grouping the V6 path can't give falls back.
+            Some(IndexScope::One(member))
+                if member.index_is_current() && !member.store().is_pooled(member.g_id()) =>
+            {
+                let from_table =
+                    crate::fast_path_common::exact_value_table(ctx, &member, &self.predicate)
+                        .map(|(_, table)| group_count_from_table(&table, self.limit));
+                stamp_fast_path(
+                    GROUP_BY_OBJECT_COUNT_TABLE_SITE,
+                    match from_table {
+                        Some(_) => FastPathOutcome::Proceed,
+                        None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                    },
+                );
+                let grouped = match from_table {
+                    Some(groups) => Some(groups),
+                    None => crate::fast_path_common::answer_or_decline(group_count_v6(
+                        member.store(),
+                        member.g_id(),
+                        &self.predicate,
+                        self.limit,
+                        &ctx.cancellation,
+                        &ctx.tracker,
+                    ))?,
+                };
                 if grouped.is_some() {
                     one_graph_answered = true;
                     self.emit_g_id = member.g_id();
@@ -509,10 +525,31 @@ const GROUP_BY_OBJECT_COUNT_TOPK_SITE: &str = "group_by_object_count_topk";
 
 /// `fast-path outcome` site of the grouped object count over a default graph
 /// of several graphs, or of none.
+/// The one-graph grouped count answered from the entry's exact value table.
+pub(crate) const GROUP_BY_OBJECT_COUNT_TABLE_SITE: &str = "group_by_object_count_table";
+
+/// [`group_count_v6`]'s answer from an exact value table: the `limit`
+/// groups best by (count DESC, `o_type` ASC, `o_key` ASC).
+pub(crate) fn group_count_from_table(
+    table: &fluree_db_core::value_counts::ValueCounts,
+    limit: usize,
+) -> Vec<(u16, u64, i64)> {
+    let mut groups: Vec<(u16, u64, i64)> = table
+        .values()
+        .iter()
+        .map(|v| (v.o_type, v.o_key, v.count as i64))
+        .collect();
+    groups.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+    groups.truncate(limit);
+    groups
+}
+
 pub(crate) const GROUP_BY_OBJECT_COUNT_TOPK_UNION_SITE: &str = "group_by_object_count_topk_union";
 
 /// `fast-path outcome` site of the bound-object count over a default graph of
 /// several graphs, or of none.
+/// The one-graph bound-object count read from the entry's exact value table.
+pub(crate) const PREDICATE_OBJECT_COUNT_TABLE_SITE: &str = "predicate_object_count_table";
 pub(crate) const PREDICATE_OBJECT_COUNT_UNION_SITE: &str = "predicate_object_count_union";
 
 /// The stats view a bound-object count reads observed datatypes from. Built
@@ -538,6 +575,9 @@ impl Operator for PredicateObjectCountFirstsOperator {
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
+    }
     fn schema(&self) -> &[VarId] {
         &self.schema
     }
@@ -554,9 +594,21 @@ impl Operator for PredicateObjectCountFirstsOperator {
         let mut one_graph_answered = false;
         let counted = match ctx.index_scope() {
             // One graph whose index alone answers for it (no novelty, read at
-            // the index's `t`). A count the V6 path can't give falls back.
-            Some(IndexScope::One(member)) if member.index_is_current() => {
+            // the index's `t`), in a tree of its own. A count the V6 path
+            // can't give falls back.
+            Some(IndexScope::One(member))
+                if member.index_is_current() && !member.store().is_pooled(member.g_id()) =>
+            {
                 let stats_view = object_count_stats_view(ctx, member.store(), member.g_id());
+                let table =
+                    crate::fast_path_common::exact_value_table(ctx, &member, &self.predicate);
+                stamp_fast_path(
+                    PREDICATE_OBJECT_COUNT_TABLE_SITE,
+                    match table {
+                        Some(_) => FastPathOutcome::Proceed,
+                        None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                    },
+                );
                 count_bound_object_v6(
                     ctx.active_snapshot,
                     member.store(),
@@ -564,6 +616,7 @@ impl Operator for PredicateObjectCountFirstsOperator {
                     &self.predicate,
                     &self.object,
                     stats_view.as_deref(),
+                    table.as_ref().map(|(_, t)| &**t),
                     &ctx.cancellation,
                     &ctx.tracker,
                 )
@@ -670,16 +723,15 @@ fn pid_prefix_v6_from_entry(entry: &LeafletDirEntryV3) -> (u32, u16, u64) {
 /// and charge `tracker` for the read.
 #[allow(clippy::too_many_arguments)]
 fn load_v6_batch(
-    leaf_bytes: &[u8],
+    handle: &dyn LeafHandle,
     entry: &LeafletDirEntryV3,
-    payload_base: usize,
-    order: RunSortOrder,
     cache: &Option<&Arc<fluree_db_binary_index::LeafletCache>>,
     leaf_id: u128,
     leaflet_idx: u32,
     tracker: &fluree_db_core::Tracker,
 ) -> Result<fluree_db_binary_index::ColumnBatch> {
     crate::fast_path_common::charge_leaflet(tracker)?;
+    let order = handle.dir().order;
     let mut needed = ColumnSet::EMPTY;
     needed.insert(ColumnId::OKey);
     if entry.o_type_const.is_none() {
@@ -691,10 +743,8 @@ fn load_v6_batch(
         needed.insert(ColumnId::PId);
     }
     let batch = match cache {
-        Some(c) => load_leaflet_columns_cached(
-            leaf_bytes,
-            entry,
-            payload_base,
+        Some(c) => load_columns_cached_via_handle(
+            handle,
             c,
             fluree_db_binary_index::read::column_loader::LeafletDecodeSpec {
                 leaf_id,
@@ -708,7 +758,7 @@ fn load_v6_batch(
                 output: ColumnSet::EMPTY,
                 internal: needed,
             };
-            load_leaflet_columns(leaf_bytes, entry, payload_base, &projection, order)
+            handle.load_columns(leaflet_idx as usize, &projection, order)
         }
     };
     batch.map_err(|e| QueryError::from_io("load columns", e))
@@ -738,10 +788,16 @@ fn count_bound_object_v6(
     predicate: &Ref,
     object: &Term,
     stats_view: Option<&fluree_db_core::StatsView>,
+    table: Option<&fluree_db_core::value_counts::ValueCounts>,
     cancellation: &QueryCancellation,
     tracker: &fluree_db_core::Tracker,
 ) -> Result<i64> {
     let p_id = resolve_predicate_id_v6(predicate, store)?;
+    // The exact table, when the entry has one, holds each key's rows.
+    let count_key = |o_type: u16, o_key: u64| match table {
+        Some(t) => Ok(t.count_of(o_type, o_key) as i64),
+        None => count_object_key_v6(store, g_id, p_id, o_type, o_key, cancellation, tracker),
+    };
 
     // A bare number counts every numeric datatype holding an equal value: one
     // (o_type, o_key) per datatype the predicate carries, and the NumBig
@@ -769,15 +825,7 @@ fn count_bound_object_v6(
             let o_key = o_key.ok_or_else(|| {
                 QueryError::Internal("NumBig rows need the decoded-value filter".to_string())
             })?;
-            total += count_object_key_v6(
-                store,
-                g_id,
-                p_id,
-                o_type.as_u16(),
-                o_key,
-                cancellation,
-                tracker,
-            )?;
+            total += count_key(o_type.as_u16(), o_key)?;
         }
         return Ok(total);
     }
@@ -791,15 +839,7 @@ fn count_bound_object_v6(
     else {
         return Ok(0);
     };
-    count_object_key_v6(
-        store,
-        g_id,
-        p_id,
-        target_o_type,
-        target_o_key,
-        cancellation,
-        tracker,
-    )
+    count_key(target_o_type, target_o_key)
 }
 
 /// Rows of predicate `p_id` whose object is exactly `(target_o_type, target_o_key)`.
@@ -813,7 +853,7 @@ fn count_object_key_v6(
     tracker: &fluree_db_core::Tracker,
 ) -> Result<i64> {
     let branch = store
-        .branch_for_order(g_id, RunSortOrder::Post)
+        .dedicated_branch(g_id, RunSortOrder::Post)
         .ok_or_else(|| QueryError::Internal("no POST branch for graph".to_string()))?;
     let cmp = cmp_v2_for_order(RunSortOrder::Post);
 
@@ -831,7 +871,7 @@ fn count_object_key_v6(
         o_key: target_o_key,
         p_id,
         t: 0,
-        o_i: u32::MAX,
+        o_i: LIST_INDEX_NONE,
         o_type: target_o_type,
         g_id,
     };
@@ -844,13 +884,10 @@ fn count_object_key_v6(
     for leaf_idx in leaf_range.clone() {
         check_cancelled(cancellation)?;
         let leaf_entry = &branch.leaves[leaf_idx];
-        let bytes = store
-            .get_leaf_bytes_shared(&leaf_entry.leaf_cid)
-            .map_err(|e| QueryError::Internal(format!("leaf fetch: {e}")))?;
-        let header =
-            decode_leaf_header_v3(&bytes).map_err(|e| QueryError::Internal(e.to_string()))?;
-        let dir = decode_leaf_dir_v3_with_base(&bytes, &header)
-            .map_err(|e| QueryError::Internal(e.to_string()))?;
+        let handle = store
+            .open_leaf_handle(&leaf_entry.leaf_cid, None, false)
+            .map_err(|e| QueryError::Internal(format!("leaf open: {e}")))?;
+        let dir = handle.dir();
         let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_entry.leaf_cid.to_bytes().as_ref());
 
         for (i, entry) in dir.entries.iter().enumerate() {
@@ -931,10 +968,8 @@ fn count_object_key_v6(
             }
 
             let batch = load_v6_batch(
-                &bytes,
+                handle.as_ref(),
                 entry,
-                dir.payload_base,
-                header.order,
                 &cache,
                 leaf_id,
                 u32::try_from(i)
@@ -1039,7 +1074,7 @@ pub(crate) fn group_count_v6(
     }
 
     let branch = store
-        .branch_for_order(g_id, RunSortOrder::Post)
+        .dedicated_branch(g_id, RunSortOrder::Post)
         .ok_or_else(|| QueryError::Internal("no POST branch for graph".to_string()))?;
     let cmp = cmp_v2_for_order(RunSortOrder::Post);
 
@@ -1060,13 +1095,10 @@ pub(crate) fn group_count_v6(
     for leaf_idx in leaf_range.clone() {
         check_cancelled(cancellation)?;
         let leaf_entry = &branch.leaves[leaf_idx];
-        let bytes = store
-            .get_leaf_bytes_shared(&leaf_entry.leaf_cid)
-            .map_err(|e| QueryError::Internal(format!("leaf fetch: {e}")))?;
-        let header =
-            decode_leaf_header_v3(&bytes).map_err(|e| QueryError::Internal(e.to_string()))?;
-        let dir = decode_leaf_dir_v3_with_base(&bytes, &header)
-            .map_err(|e| QueryError::Internal(e.to_string()))?;
+        let handle = store
+            .open_leaf_handle(&leaf_entry.leaf_cid, None, false)
+            .map_err(|e| QueryError::Internal(format!("leaf open: {e}")))?;
+        let dir = handle.dir();
         let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_entry.leaf_cid.to_bytes().as_ref());
 
         for (i, entry) in dir.entries.iter().enumerate() {
@@ -1130,10 +1162,8 @@ pub(crate) fn group_count_v6(
 
             // Decode columns (cached when available).
             let batch = load_v6_batch(
-                &bytes,
+                handle.as_ref(),
                 entry,
-                dir.payload_base,
-                header.order,
                 &cache,
                 leaf_id,
                 u32::try_from(i)
@@ -1361,6 +1391,9 @@ impl Operator for GroupByObjectStarTopKOperator {
             .as_deref()
             .map(|fb| vec![crate::plan_node::PlanChild::fallback(fb)])
             .unwrap_or_default()
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.fallback.iter_mut().collect()
     }
     fn schema(&self) -> &[VarId] {
         &self.schema
@@ -1968,7 +2001,10 @@ fn post_predicate_bounds(g_id: GraphId, p_id: u32) -> (RunRecordV2, RunRecordV2)
         o_type,
         g_id,
     };
-    (key(0, 0, 0, 0), key(u64::MAX, u16::MAX, u64::MAX, u32::MAX))
+    (
+        key(0, 0, 0, 0),
+        key(u64::MAX, u16::MAX, u64::MAX, LIST_INDEX_NONE),
+    )
 }
 
 /// The POST key range of one slice `(p, o_type, o_key)`: every list index and
@@ -1988,7 +2024,7 @@ fn post_slice_bounds(
         o_type,
         g_id,
     };
-    (key(0, 0), key(u64::MAX, u32::MAX))
+    (key(0, 0), key(u64::MAX, LIST_INDEX_NONE))
 }
 
 /// Whether `g_id`'s index may hold rows of a slice: a leaf of its POST branch
@@ -2001,7 +2037,7 @@ fn index_may_hold(
     o_type: u16,
     o_key: u64,
 ) -> bool {
-    let Some(branch) = store.branch_for_order(g_id, RunSortOrder::Post) else {
+    let Some(branch) = store.dedicated_branch(g_id, RunSortOrder::Post) else {
         return false;
     };
     let (min, max) = post_slice_bounds(g_id, p_id, o_type, o_key);
@@ -2257,7 +2293,7 @@ mod union_count_tests {
     const IRI: u16 = OType::IRI_REF.as_u16();
     const BIG: u16 = OType::NUM_BIG_OVERFLOW.as_u16();
 
-    fn holders(o_type: u16, o_key: u64, members: &[u16]) -> SliceHolders {
+    fn holders(o_type: u16, o_key: u64, members: &[fluree_db_core::GraphId]) -> SliceHolders {
         SliceHolders {
             o_type,
             o_key,
@@ -2267,7 +2303,7 @@ mod union_count_tests {
 
     #[test]
     fn slices_and_their_holders() {
-        let all = |_: u16, _: u16, _: u64| true;
+        let all = |_: fluree_db_core::GraphId, _: u16, _: u64| true;
         assert_eq!(
             plan_union_count(vec![(1, vec![]), (2, vec![])], all),
             Ok(vec![])
@@ -2310,7 +2346,7 @@ mod union_count_tests {
 
     #[test]
     fn numbig_slices() {
-        let all = |_: u16, _: u16, _: u64| true;
+        let all = |_: fluree_db_core::GraphId, _: u16, _: u64| true;
         // One member's one handle is a slice like any other.
         assert_eq!(
             plan_union_count(

@@ -45,7 +45,9 @@ use fluree_db_cypher::ast::{
     RemoveItem, SetClause, SetItem, Statement, Update, Variable, WithClause, WriteClause,
 };
 
-use crate::ir::{RelationshipDelete, TemplateTerm, TripleTemplate, Txn, TxnOpts, TxnType};
+use crate::ir::{
+    RelationshipDelete, TemplateTerm, TemplateTripleTerm, TripleTemplate, Txn, TxnOpts, TxnType,
+};
 use crate::namespace::NamespaceRegistry;
 
 /// What a Cypher `CREATE` mints a blank node for.
@@ -117,6 +119,82 @@ pub enum LowerCypherError {
 
     #[error("attempt to use reserved Fluree system predicate: {0}")]
     ReservedPredicate(String),
+}
+
+/// A TTL instruction: its predicate IRI and canonical value.
+type TtlInstruction = (&'static str, FlakeValue);
+
+/// `fluree.ttl(value, lifetime)` / `fluree.expiresAt(value, deadline)` as
+/// the outermost value of a property write: the value, and the TTL
+/// instruction (predicate IRI and canonical value) its annotation carries.
+/// A lifetime is whole seconds or a day/time duration string; a deadline is
+/// an RFC 3339 string or `datetime("...")` with a time zone.
+fn ttl_wrapper(value: &Expr) -> Result<Option<(&Expr, TtlInstruction)>, LowerCypherError> {
+    let Expr::Call(call) = value else {
+        return Ok(None);
+    };
+    let name = call.name.to_ascii_lowercase();
+    let absolute = match name.as_str() {
+        "fluree.ttl" => false,
+        "fluree.expiresat" => true,
+        _ => return Ok(None),
+    };
+    let [inner, lifetime] = call.args.as_slice() else {
+        return Err(LowerCypherError::rejected(format!(
+            "{}(value, {}) takes two arguments",
+            call.name,
+            if absolute { "deadline" } else { "lifetime" }
+        )));
+    };
+    if ttl_wrapper(inner)?.is_some() {
+        return Err(LowerCypherError::rejected(
+            "a value takes one TTL wrapper".to_string(),
+        ));
+    }
+    let instruction = if absolute {
+        let text = match lifetime {
+            Expr::Lit(Literal::String(s, _)) => s.as_str(),
+            Expr::Call(c) if c.name.eq_ignore_ascii_case("datetime") => match c.args.as_slice() {
+                [Expr::Lit(Literal::String(s, _))] => s.as_str(),
+                _ => {
+                    return Err(LowerCypherError::rejected(
+                        "fluree.expiresAt needs a literal deadline: datetime(\"...\") with a time zone"
+                            .to_string(),
+                    ))
+                }
+            },
+            _ => {
+                return Err(LowerCypherError::rejected(
+                    "fluree.expiresAt needs a literal deadline (a string or datetime(\"...\"), or a parameter)"
+                        .to_string(),
+                ))
+            }
+        };
+        let instant = crate::ttl_input::expires_at(text).map_err(LowerCypherError::rejected)?;
+        (
+            fluree_vocab::retention_iris::EXPIRES_AT,
+            FlakeValue::DateTime(Box::new(fluree_db_core::DateTime::from_instant(instant))),
+        )
+    } else {
+        let seconds = match lifetime {
+            Expr::Lit(Literal::Integer(n, _)) => u64::try_from(*n).map_err(|_| {
+                LowerCypherError::rejected("a TTL may not be negative".to_string())
+            })?,
+            Expr::Lit(Literal::String(s, _)) => {
+                crate::ttl_input::duration_seconds(s).map_err(LowerCypherError::rejected)?
+            }
+            _ => {
+                return Err(LowerCypherError::rejected(
+                    "fluree.ttl needs a literal lifetime (whole seconds or a duration such as \"PT1H\", or a parameter)"
+                        .to_string(),
+                ))
+            }
+        };
+        let seconds = i64::try_from(seconds)
+            .map_err(|_| LowerCypherError::rejected("TTL too large".to_string()))?;
+        (fluree_vocab::retention_iris::TTL, FlakeValue::Long(seconds))
+    };
+    Ok(Some((inner, instruction)))
 }
 
 impl LowerCypherError {
@@ -268,6 +346,7 @@ impl<'a> CypherLowering<'a> {
             update_where_default_graph_iris: None,
             update_where_named_graphs: None,
             update_where_names_ledger_default: false,
+            collection_cells: Vec::new(),
             opts: self.opts,
             vars: self.vars,
             txn_meta: Vec::new(),
@@ -1113,16 +1192,9 @@ impl<'a> CypherLowering<'a> {
         //
         // The old-value lookup is collected (not pushed) so `lower_set` can emit
         // all items' lookups as one UNION instead of cross-joining OPTIONALs.
-        let objs = self.expr_to_object_terms(value)?;
         let subj = self.var_term(target);
         old_values.push((target.to_string(), pred_iri, pred_sid.clone()));
-        for obj in objs {
-            self.insert_templates.push(TripleTemplate::new(
-                subj.clone(),
-                TemplateTerm::Sid(pred_sid.clone()),
-                obj,
-            ));
-        }
+        self.emit_value(&subj, &pred_sid, value)?;
         Ok(())
     }
 
@@ -1162,21 +1234,15 @@ impl<'a> CypherLowering<'a> {
     }
 
     /// `SET n = { ... }` — replace all scalar node properties visible to Cypher.
-    /// Labels (`rdf:type`), relationship edges (ref-valued objects), and
-    /// `f:reifies*` sidecar facts are not node properties and are preserved.
+    /// Labels (`rdf:type`), relationship edges (ref-valued objects), and a
+    /// relationship's `rdf:reifies` link are not properties and are preserved.
     fn replace_property_map(&mut self, target: &str, map: &MapLit) -> Result<(), LowerCypherError> {
         self.push_optional_old_data_properties(target);
         for (key, val_expr) in &map.entries {
             let pred_iri = self.resolve_predicate(key)?;
             let pred_sid = self.ns.sid_for_iri(&pred_iri);
             let subj = self.var_term(target);
-            for obj in self.expr_to_object_terms(val_expr)? {
-                self.insert_templates.push(TripleTemplate::new(
-                    subj.clone(),
-                    TemplateTerm::Sid(pred_sid.clone()),
-                    obj,
-                ));
-            }
+            self.emit_value(&subj, &pred_sid, val_expr)?;
         }
         Ok(())
     }
@@ -1623,13 +1689,7 @@ impl<'a> CypherLowering<'a> {
                 let pred_sid = self.ns.sid_for_iri(&pred_iri);
                 // null / empty list → nothing on a new node; a list → one triple
                 // per element (multi-valued predicate).
-                for obj in self.expr_to_object_terms(value)? {
-                    self.insert_templates.push(TripleTemplate::new(
-                        subj.clone(),
-                        TemplateTerm::Sid(pred_sid.clone()),
-                        obj,
-                    ));
-                }
+                self.emit_value(subj, &pred_sid, value)?;
             }
             SetItem::MapMerge { target, map } => {
                 if !target_ok(target) {
@@ -1643,13 +1703,7 @@ impl<'a> CypherLowering<'a> {
                     let pred_sid = self.ns.sid_for_iri(&pred_iri);
                     // null / empty list asserts nothing; a list asserts one
                     // triple per element.
-                    for obj in self.expr_to_object_terms(val)? {
-                        self.insert_templates.push(TripleTemplate::new(
-                            subj.clone(),
-                            TemplateTerm::Sid(pred_sid.clone()),
-                            obj,
-                        ));
-                    }
+                    self.emit_value(subj, &pred_sid, val)?;
                 }
             }
             SetItem::Labels { target, labels } => {
@@ -1693,12 +1747,12 @@ impl<'a> CypherLowering<'a> {
         let p_expr = UnresolvedExpression::var(&p_name);
         let p_str = unresolved_call("str", vec![p_expr.clone()]);
         let old_expr = UnresolvedExpression::var(&old_name);
-        let mut filters = Vec::with_capacity(2 + reifies_iris::ALL.len());
+        let mut filters = Vec::with_capacity(3 + reifies_iris::ALL.len());
         filters.push(unresolved_call(
             "!=",
             vec![p_str.clone(), UnresolvedExpression::string(rdf::TYPE)],
         ));
-        for iri in reifies_iris::ALL {
+        for iri in std::iter::once(rdf::REIFIES).chain(reifies_iris::ALL) {
             filters.push(unresolved_call(
                 "!=",
                 vec![p_str.clone(), UnresolvedExpression::string(iri)],
@@ -1840,7 +1894,7 @@ impl<'a> CypherLowering<'a> {
         ));
 
         // LPG semantics: every Cypher-created relationship gets identity — a
-        // fresh `f:reifies*` reifier bundle — so it is visible to named reads
+        // fresh reifier and its `rdf:reifies` link — so it is visible to named reads
         // (`-[r:T]->`), deletable by `DELETE r`, guarded by bare `DELETE n`,
         // and not collapsed with a parallel edge. The annotation blank node is
         // freshened per WHERE solution (SPARQL §3.1.3), so batched edge inserts
@@ -1863,7 +1917,7 @@ impl<'a> CypherLowering<'a> {
             }
             None => self.fresh_bnode(),
         };
-        self.emit_reifier_bundle(&ann, &s, &type_sid, &o)?;
+        self.emit_reifier_link(&ann, &s, &type_sid, &o);
         if let Some(props) = &rel.props {
             self.emit_property_triples(&ann, props)?;
         }
@@ -1871,32 +1925,57 @@ impl<'a> CypherLowering<'a> {
         Ok(())
     }
 
-    fn emit_reifier_bundle(
+    /// `ann rdf:reifies <<( s p o )>>`.
+    fn emit_reifier_link(
         &mut self,
         ann: &TemplateTerm,
         s: &TemplateTerm,
         p_sid: &Sid,
         o: &TemplateTerm,
-    ) -> Result<(), LowerCypherError> {
-        let subj_pred = self.ns.sid_for_iri(reifies_iris::SUBJECT);
-        let pred_pred = self.ns.sid_for_iri(reifies_iris::PREDICATE);
-        let obj_pred = self.ns.sid_for_iri(reifies_iris::OBJECT);
+    ) {
+        self.insert_templates.push(TripleTemplate::new(
+            ann.clone(),
+            TemplateTerm::Sid(fluree_db_core::rdf_reifies_sid().clone()),
+            TemplateTerm::TripleTerm(Box::new(TemplateTripleTerm {
+                s: s.clone(),
+                p: TemplateTerm::Sid(p_sid.clone()),
+                o: o.clone(),
+                dtc: None,
+            })),
+        ));
+    }
 
-        self.insert_templates.push(TripleTemplate::new(
-            ann.clone(),
-            TemplateTerm::Sid(subj_pred),
-            s.clone(),
-        ));
-        self.insert_templates.push(TripleTemplate::new(
-            ann.clone(),
-            TemplateTerm::Sid(pred_pred),
-            TemplateTerm::Sid(p_sid.clone()),
-        ));
-        self.insert_templates.push(TripleTemplate::new(
-            ann.clone(),
-            TemplateTerm::Sid(obj_pred),
-            o.clone(),
-        ));
+    /// Assert `subj pred value`, one triple per term the value expands to. A
+    /// `fluree.ttl(v, lifetime)` / `fluree.expiresAt(v, deadline)` value
+    /// asserts `v` and gives each asserted term its own TTL annotation; the
+    /// wrapper itself is never stored.
+    fn emit_value(
+        &mut self,
+        subj: &TemplateTerm,
+        pred_sid: &Sid,
+        value: &Expr,
+    ) -> Result<(), LowerCypherError> {
+        let (inner, ttl) = match ttl_wrapper(value)? {
+            Some((inner, ttl)) => (inner, Some(ttl)),
+            None => (value, None),
+        };
+        for obj in self.expr_to_object_terms(inner)? {
+            self.insert_templates.push(TripleTemplate::new(
+                subj.clone(),
+                TemplateTerm::Sid(pred_sid.clone()),
+                obj.clone(),
+            ));
+            if let Some((ttl_iri, ttl_value)) = &ttl {
+                let ann = self.fresh_bnode();
+                self.emit_reifier_link(&ann, subj, pred_sid, &obj);
+                let ttl_sid = self.ns.sid_for_iri(ttl_iri);
+                self.insert_templates.push(TripleTemplate::new(
+                    ann,
+                    TemplateTerm::Sid(ttl_sid),
+                    TemplateTerm::Value(ttl_value.clone()),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1910,13 +1989,7 @@ impl<'a> CypherLowering<'a> {
             let pred_sid = self.ns.sid_for_iri(&pred_iri);
             // Null / empty-list values expand to no term ("no property"); a list
             // value expands to one term per element (multi-valued predicate).
-            for obj in self.expr_to_object_terms(val_expr)? {
-                self.insert_templates.push(TripleTemplate::new(
-                    subj.clone(),
-                    TemplateTerm::Sid(pred_sid.clone()),
-                    obj,
-                ));
-            }
+            self.emit_value(subj, &pred_sid, val_expr)?;
         }
         Ok(())
     }

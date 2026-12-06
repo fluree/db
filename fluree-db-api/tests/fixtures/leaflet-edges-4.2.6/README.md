@@ -1,14 +1,15 @@
 Ledgers indexed by the v4.2.6 engine (`main` at f42ea3784) with tiny leaflets,
 so that retractions sit at leaflet boundaries and every leaflet's routing keys
-can be widened over the history it holds. A leaflet stores no groups of its
-own rows, so a reader judges leaflet boundaries from routing keys and, where a
-leaflet holds history, from its lead column. These indexes were written by an
-earlier release than the code that reads them in the tests.
+can be widened over the history it holds. A v4 leaf stores no live groups, so
+a v5 binary serving these indexes judges leaflet boundaries from routing keys
+and, where a leaflet holds history, from its lead column.
 
 - `v4/edges-full:main`: the seed and retraction below, indexed once, after
   the retraction (a full build).
 - `v4/edges-incr:main`: the same, indexed after the seed and again after the
   retraction (an incremental build).
+- `v4/erase:main`: an email asserted and then retracted, indexed after the
+  retraction, for a history-only erasure.
 
 Each index was built with `leaflet_rows = 2` and `leaflets_per_leaf = 3`.
 `storage/` is the file store the run below wrote, without its lock files.
@@ -61,9 +62,19 @@ fn fx_cases() -> Vec<(&'static str, serde_json::Value, serde_json::Value, bool)>
     let seed = json!({ "@context": fx_ctx(), "@graph": nodes });
     let del = json!({ "@context": fx_ctx(), "delete": del });
 
+    let erase = json!({ "@context": { "ex": "http://example.org/" }, "@graph": [
+        { "@id": "ex:alice", "ex:email": "alice@secret.example", "ex:name": "Alice" },
+        { "@id": "ex:bob", "ex:email": "bob@kept.example" }
+    ]});
+    let erase_del = json!({
+        "@context": { "ex": "http://example.org/" },
+        "delete": [{ "@id": "ex:alice", "ex:email": "alice@secret.example" }]
+    });
+
     vec![
         ("v4/edges-full", seed.clone(), del.clone(), false),
         ("v4/edges-incr", seed, del, true),
+        ("v4/erase", erase, erase_del, false),
     ]
 }
 

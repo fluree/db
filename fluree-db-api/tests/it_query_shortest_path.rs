@@ -14,7 +14,7 @@ fn ctx() -> JsonValue {
 }
 
 async fn seed_graph(fluree: &MemoryFluree, id: &str) -> fluree_db_api::LedgerState {
-    let ledger0 = genesis_ledger(fluree, id);
+    let ledger0 = genesis_ledger(fluree, id).await;
     let txn = json!({
         "@context": ctx(),
         "@graph": [
@@ -221,4 +221,50 @@ async fn shortest_path_merges_novelty_over_index() {
         4,
         "retracted base edges must not traverse: 3-hop path has 4 nodes"
     );
+}
+
+/// Endpoints bound by scans with novelty pending, the start a subject minted
+/// since the last index: the scan binds it by its novelty id.
+#[tokio::test]
+async fn shortest_path_from_a_novelty_only_endpoint() {
+    let fluree = fluree_db_api::FlureeBuilder::memory().build_memory();
+    let id = "it/sp:novelty-endpoint";
+    let seeded = seed_graph(&fluree, id).await;
+    // `ex:tag` is in the index, so a scan of it reads the index's columns.
+    fluree
+        .insert(
+            seeded,
+            &json!({"@context": ctx(), "@id": "ex:z", "ex:tag": "other"}),
+        )
+        .await
+        .expect("indexed tag");
+    rebuild_and_publish_index(&fluree, id).await;
+    let ledger = fluree.ledger(id).await.expect("reload");
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": ctx(),
+                "@graph": [
+                    {"@id": "ex:n", "ex:knows": {"@id": "ex:a"}, "ex:tag": "start"},
+                    {"@id": "ex:d", "ex:tag": "end"}
+                ]
+            }),
+        )
+        .await
+        .expect("novelty")
+        .ledger;
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?len"],
+        "where": [
+            {"@id": "?from", "ex:tag": "start"},
+            {"@id": "?to", "ex:tag": "end"},
+            ["shortestPath", {"from": "?from", "to": "?to", "via": "ex:knows", "bind": "?p"}],
+            ["bind", "?len", "(size (nodes ?p))"]
+        ]
+    });
+    let r = rows(&fluree, &ledger, &q).await;
+    assert_eq!(r.len(), 1, "one path from the novelty-only start");
+    assert_eq!(first_i64(&r[0]), 4, "n, a, b or c, d");
 }

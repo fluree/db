@@ -150,12 +150,12 @@ pub fn unsupported_subscope_error(graph_iris: &[&str], kinds: &[&str]) -> crate:
 /// - `GRAPH` is its own scope — already covered by the rewrite guard;
 /// - `SERVICE` targets another ledger or endpoint, which may have a native
 ///   index, so refusing on its body would reject a query that works;
-/// - the RDF-star `EdgeAnnotation`/`AnnotationTarget` patterns are left
-///   untouched here as the rewriter leaves them, and do not count as reading
-///   this view: a mapping produces no annotation, so they match nothing over a
-///   graph source, which is the answer a ledger holding the mapping's triples
-///   gives too (one refuses a user-written `f:reifies*` triple). Refusing a
-///   sub-select whose body is only annotations would refuse a correct answer.
+/// - the RDF-star `EdgeAnnotation` patterns, and a triple term's
+///   `TermComponents`, are left untouched here as the rewriter leaves them,
+///   and do not count as reading this view: a mapping produces no triple term,
+///   so they match nothing over a graph source, which is the answer a ledger
+///   holding the mapping's triples gives too. Refusing a sub-select whose body
+///   is only annotations would refuse a correct answer.
 pub fn unsupported_outside_graph_scopes(patterns: &[Pattern]) -> Vec<&'static str> {
     let mut kinds = Vec::new();
     collect_unsupported_outside_graph_scopes(patterns, &mut kinds);
@@ -217,7 +217,7 @@ fn collect_unsupported_outside_graph_scopes(
             | Pattern::Graph { .. }
             | Pattern::Service(_)
             | Pattern::EdgeAnnotation { .. }
-            | Pattern::AnnotationTarget { .. } => {}
+            | Pattern::TermComponents(_) => {}
         }
     }
     reads_view
@@ -295,7 +295,30 @@ fn for_each_own_expression(pattern: &Pattern, f: &mut dyn FnMut(&Expression)) {
             }
             sq.order_binds.iter().for_each(|(_, expr)| f(expr));
         }
-        _ => {}
+        // No expression of their own that can embed a pattern: a consumed
+        // R2RML filter holds calls, variables and constants, and a graph
+        // source refuses a shortest path.
+        Pattern::Triple(_)
+        | Pattern::ListView(_)
+        | Pattern::Values { .. }
+        | Pattern::PropertyPath(_)
+        | Pattern::TermComponents(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_)
+        // Their expressions belong to the patterns nested in them.
+        | Pattern::Optional(_)
+        | Pattern::Union(_)
+        | Pattern::Minus(_)
+        | Pattern::Exists(_)
+        | Pattern::NotExists(_)
+        | Pattern::Graph { .. }
+        | Pattern::Service(_)
+        | Pattern::DefaultGraphSource { .. }
+        | Pattern::EdgeAnnotation { .. } => {}
     }
 }
 
@@ -322,7 +345,30 @@ fn for_each_own_expression_mut(pattern: &mut Pattern, f: &mut dyn FnMut(&mut Exp
             }
             sq.order_binds.iter_mut().for_each(|(_, expr)| f(expr));
         }
-        _ => {}
+        // No expression of their own that can embed a pattern: a consumed
+        // R2RML filter holds calls, variables and constants, and a graph
+        // source refuses a shortest path.
+        Pattern::Triple(_)
+        | Pattern::ListView(_)
+        | Pattern::Values { .. }
+        | Pattern::PropertyPath(_)
+        | Pattern::TermComponents(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_)
+        // Their expressions belong to the patterns nested in them.
+        | Pattern::Optional(_)
+        | Pattern::Union(_)
+        | Pattern::Minus(_)
+        | Pattern::Exists(_)
+        | Pattern::NotExists(_)
+        | Pattern::Graph { .. }
+        | Pattern::Service(_)
+        | Pattern::DefaultGraphSource { .. }
+        | Pattern::EdgeAnnotation { .. } => {}
     }
 }
 
@@ -561,13 +607,16 @@ pub fn rewrite_patterns_for_r2rml(
             // IndexSearch/VectorSearch/GeoSearch/S2Search carry their own
             // `graph_source_id` and route independently; `R2rml` is already
             // converted; nested `Graph`/`DefaultGraphSource` re-enter routing
-            // for their own target; the RDF-star `EdgeAnnotation`/
-            // `AnnotationTarget` are expanded during planning and match
-            // nothing here, which is correct: a mapping produces no annotation,
-            // and a ledger holding its triples holds none either. A `ListView`
-            // never reaches here from a graph-source scope: the callers strip
-            // the list view first (`list_view::without_list_view`), since a
-            // mapping holds no list values.
+            // for their own target; the RDF-star `EdgeAnnotation` is expanded
+            // during planning, and a triple term's `TermComponents` reads the
+            // term dictionary, which a graph source has none of: both match
+            // nothing here, which is correct, since a mapping produces no
+            // triple term and a ledger holding its triples holds none either.
+            // The `rdf:reifies` link beside them is a triple, rewritten like
+            // any other, and no map produces it. A `ListView` never reaches here from a
+            // graph-source scope: the callers strip the list view first
+            // (`list_view::without_list_view`), since a mapping holds no list
+            // values.
             Pattern::ListView(_)
             | Pattern::Values { .. }
             | Pattern::IndexSearch(_)
@@ -577,7 +626,7 @@ pub fn rewrite_patterns_for_r2rml(
             | Pattern::S2Search(_)
             | Pattern::Graph { .. }
             | Pattern::EdgeAnnotation { .. }
-            | Pattern::AnnotationTarget { .. }
+            | Pattern::TermComponents(_)
             | Pattern::DefaultGraphSource { .. } => {
                 result_patterns.push(pattern.clone());
                 origins.push(i);

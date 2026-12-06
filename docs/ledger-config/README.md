@@ -41,8 +41,11 @@ Configuration is organized into independent **setting groups**, each governing a
 | [`f:datalogDefaults`](setting-groups.md#datalog-defaults) | Datalog rules | `f:datalogEnabled`, `f:rulesSource` |
 | [`f:transactDefaults`](setting-groups.md#transact-defaults) | Transaction constraints | `f:uniqueEnabled`, `f:constraintsSource` |
 | [`f:fullTextDefaults`](setting-groups.md#full-text-defaults) | Full-text indexing | `f:property`, `f:defaultLanguage` |
+| [`f:retentionDefaults`](setting-groups.md#retention-defaults) | Value lifetimes (TTL) and history retention | `f:property` entries with `f:target`, `f:ttl`, `f:noHistory` |
+| [`f:indexingDefaults`](setting-groups.md#indexing-defaults) | Named-graph index layout | `f:graphPlacement` |
 | [`f:queryDefaults`](setting-groups.md#fquerydefaults--query-defaults) | Query defaults (ledger-scoped) | `f:unionDefaultGraph` |
 | [`f:servingDefaults`](setting-groups.md#fservingdefaults--serving-posture) | Serving posture (ledger-scoped) | `f:serveQuery`, `f:serveBlocks`, `f:publicVisibility` |
+| [`f:dataModel`](setting-groups.md#fdatamodel--data-model) | How the ledger stores data (ledger-scoped, fixed when created) | `f:listStorage` |
 
 Each group is resolved independently — locking down policy does not affect whether reasoning can be overridden.
 
@@ -147,7 +150,7 @@ GRAPH <urn:fluree:mydb:main#config> {
 }
 ```
 
-With `f:OverrideAll` (the default), individual queries can still opt out by passing `"reasoning": "none"`. Where `f:overrideControl` does not allow a request to override, a query that asks for other reasoning is refused with a 400 rather than answered with the configured modes.
+With `f:OverrideAll`, or no `f:overrideControl` on the reasoning group, individual queries can still opt out by passing `"reasoning": "none"`. Where `f:overrideControl` does not allow a request to override, a query that asks for other reasoning is refused with a 400 rather than answered with the configured modes.
 
 ### Different policy per graph
 

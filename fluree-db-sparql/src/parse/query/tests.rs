@@ -2730,7 +2730,7 @@ fn nested_triple_term_in_subject_is_rejected() {
         &format!(
             "{RDF_PREFIX}{EX_PREFIX}SELECT * WHERE {{ ?ann rdf:reifies <<( <<( ex:a ex:b ex:c )>> ex:p ex:o )>> . }}"
         ),
-        "nested triple terms",
+        "cannot be a triple term",
     );
 }
 
@@ -3247,6 +3247,7 @@ fn test_reasoning_pragmas_refused_on_update() {
             "reasoning-max-seconds",
             "reasoning-max-memory-mb",
             "reasoning-time",
+            "reasoning-freshness",
             "rules-from",
         ]
     );
@@ -3255,6 +3256,7 @@ fn test_reasoning_pragmas_refused_on_update() {
             "reasoning" => "datalog",
             "reasoning-time" => "2026-01-01T00:00:00Z",
             "rules-from" => "rules:main#http://example.org/rules",
+            "reasoning-freshness" => "exact",
             _ => "10",
         };
         let update = format!(

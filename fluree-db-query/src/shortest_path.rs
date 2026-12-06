@@ -119,7 +119,6 @@ impl ShortestPathOperator {
         // The path's graphs share one ledger's namespace table; encode IRIs
         // against it (mirrors property_path::resolve_sid).
         let db = ctx.path_snapshot().ok();
-        let binary_store = ctx.binary_store.as_ref();
         match term {
             Ref::Sid(s) => Some(s.clone()),
             Ref::Iri(iri) => db.and_then(|db| db.encode_iri(iri)),
@@ -127,8 +126,11 @@ impl ShortestPathOperator {
                 Binding::Sid { sid, .. } => Some(sid.clone()),
                 Binding::IriMatch { iri, .. } => db.and_then(|db| db.encode_iri(iri)),
                 Binding::Iri(iri) => db.and_then(|db| db.encode_iri(iri)),
-                Binding::EncodedSid { s_id, .. } => binary_store
-                    .and_then(|st| st.resolve_subject_iri(*s_id).ok())
+                // Through the dictionary novelty too: a subject minted since
+                // the last index has no persisted id.
+                Binding::EncodedSid { s_id, .. } => ctx
+                    .store_term_view()
+                    .and_then(|view| view.resolve_subject_iri(*s_id).ok())
                     .and_then(|iri| db.and_then(|db| db.encode_iri(&iri))),
                 _ => None,
             }),
@@ -1205,6 +1207,9 @@ impl IdSearch<'_> {
 impl Operator for ShortestPathOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
 
     fn schema(&self) -> &[VarId] {

@@ -31,7 +31,7 @@ const NAME: &str = "https://www.w3.org/ns/activitystreams#name";
 #[tokio::test]
 async fn per_node_graph_insert_upsert_lands_in_named_graph() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = support::genesis_ledger(&fluree, "mat/named-graph:main");
+    let ledger = support::genesis_ledger(&fluree, "mat/named-graph:main").await;
 
     // The exact shape `nodes_by_graph_to_doc` emits for a named graph: each node
     // carries a per-node `@graph` STRING. `@type` goes via insert (idempotent
@@ -75,7 +75,7 @@ async fn per_node_graph_insert_upsert_lands_in_named_graph() {
 #[tokio::test]
 async fn same_iri_in_two_graphs_stays_isolated_and_unions_types() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = support::genesis_ledger(&fluree, "mat/named-graph-iso:main");
+    let ledger = support::genesis_ledger(&fluree, "mat/named-graph-iso:main").await;
 
     // Same IRI, two graphs — the per-(tenant,user) override boundary. In G1 it is
     // additionally an Announce (a retweet); the additive @type union must hold
@@ -133,7 +133,7 @@ async fn named_graph_object_form_lands_in_the_named_graph() {
     // `nodes_by_graph_to_doc` emits the per-node `@graph` string. The parser
     // now reads named-graph objects: the content lands in `g`.
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = support::genesis_ledger(&fluree, "mat/named-graph-envelope:main");
+    let ledger = support::genesis_ledger(&fluree, "mat/named-graph-envelope:main").await;
     let envelope = json!([{ "@id": G1, "@graph": [{ "@id": S, "@type": [ARTICLE] }] }]);
     let ledger = fluree
         .insert(ledger, &envelope)
@@ -159,7 +159,7 @@ async fn nested_nodes_land_in_the_enclosing_nodes_graph() {
     const AUTHOR: &str = "https://www.w3.org/ns/activitystreams#attributedTo";
     const TAG: &str = "https://www.w3.org/ns/activitystreams#tag";
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = support::genesis_ledger(&fluree, "mat/named-graph-nested:main");
+    let ledger = support::genesis_ledger(&fluree, "mat/named-graph-nested:main").await;
 
     let doc = |s: &str, author: &str| {
         json!([{

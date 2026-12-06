@@ -7,7 +7,7 @@
 //! the rendezvous-hash owner resolves to; each polls its branch's
 //! queue front, restages the commit locally, writes the commit blob
 //! to shared CAS, and publishes the head advance through
-//! [`CommitPublisher::publish_commit`] — which proposes
+//! [`CommitPublisher::publish_commit_fenced`] — which proposes
 //! [`Command::ApplyHead`](crate::raft::state_machine::Command::ApplyHead).
 //! The entry pops and the head advances on that apply.
 //!
@@ -29,6 +29,7 @@
 //!   travel verbatim; redaction is future work.
 
 use async_trait::async_trait;
+use fluree_db_nameservice::WriteBasis;
 
 use crate::local::build_policy_context;
 use crate::raft::ownership::owner;
@@ -48,7 +49,7 @@ use fluree_db_api::{
     StagedRebase, StagedRevert,
 };
 use fluree_db_core::task::panic_message;
-use fluree_db_core::ContentId;
+use fluree_db_core::{ContentId, StorageNamespace};
 use fluree_db_ledger::IndexConfig;
 use fluree_db_nameservice::{CommitPublisher, NameServiceError};
 use futures::FutureExt;
@@ -62,8 +63,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-/// [`Worker`] poll interval when the previous tick found nothing on
-/// its branch queue.
+/// [`Worker`] poll interval while its local state has yet to apply the
+/// pop of the entry it just published.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// [`WorkerSupervisor`] scan interval for branches in
@@ -75,6 +76,10 @@ const SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// retry.
 const RAFT_BACKOFF: Duration = Duration::from_millis(250);
 
+/// How long a [`Worker`] runs with no queue for its branch before it
+/// returns. It returns between entries, never mid-publish; the
+/// supervisor spawns another once the branch queues again.
+const IDLE_EXIT: Duration = Duration::from_secs(30);
 /// How long [`Worker::index_once_applied`] waits for this member to apply
 /// a commit at the staged `t`.
 const APPLY_WAIT_BEFORE_INDEXING: Duration = Duration::from_secs(5);
@@ -89,6 +94,15 @@ const MAX_STAGE_ATTEMPTS: u32 = 3;
 /// case wait before poisoning is `100 + 200 = 300ms`.
 const STAGE_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
 
+/// How often an entry waiting at the queue front
+/// ([`WorkerError::NoveltyFull`], [`WorkerError::AwaitingBinding`]) reads
+/// the replicated state for a change that could let it stage.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Longest such an entry goes without being staged again. Its change may
+/// have landed before it was staged, while this node's view still lagged.
+const WAIT_RESTAGE_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Cross-node propose path for [`SmCommand::PoisonQueueEntry`].
 ///
 /// `Worker`s running on a follower can't propose to raft directly —
@@ -96,10 +110,10 @@ const STAGE_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
 /// — so a deterministic poison (e.g. [`PoisonReason::BodyMalformed`])
 /// would otherwise bounce forever and head-of-line-block the
 /// branch. Implementations dispatch by local-leader status, mirroring
-/// how [`CommitPublisher::publish_commit`] routes `ApplyHead` via
+/// how [`CommitPublisher::publish_commit_fenced`] routes `ApplyHead` via
 /// `RaftNameService::publish_commit_via_leader` on a follower.
 #[async_trait]
-pub trait QueuePoisonPublisher: Send + Sync {
+pub trait QueueOutcomePublisher: Send + Sync {
     /// Propose `PoisonQueueEntry` for the given queue entry. On a
     /// follower, ferries the args to the current leader's
     /// `apply_queue_poison` endpoint; on the leader, calls
@@ -111,6 +125,15 @@ pub trait QueuePoisonPublisher: Send + Sync {
         queue_id: u64,
         reason: PoisonReason,
     ) -> Result<(), QueuePoisonError>;
+
+    /// Propose [`SmCommand::CompleteNoOp`] for an entry that changed
+    /// nothing on a branch with no head, once its receipt is stashed,
+    /// dispatched as [`Self::poison_queue_entry`] is (through the
+    /// `apply_queue_no_op` endpoint on a follower). Fails as
+    /// [`CommitPublisher::publish_commit_fenced`] does for the same
+    /// outcomes.
+    async fn complete_no_op(&self, ref_key: &RefKey, queue_id: u64)
+        -> Result<(), NameServiceError>;
 }
 
 /// Failure modes for [`QueuePoisonPublisher::poison_queue_entry`].
@@ -149,9 +172,10 @@ pub enum QueuePoisonError {
 /// - [`commits`](Self::commits) proposes `ApplyHead` after a
 ///   successful stage. Dispatches via `client_write` on the leader
 ///   and via the `apply_staged_commit` HTTP endpoint on a follower.
-/// - [`poison`](Self::poison) proposes `PoisonQueueEntry` for
-///   deterministic failures, with the same dispatch via the
-///   `apply_queue_poison` endpoint.
+/// - [`outcomes`](Self::outcomes) proposes `PoisonQueueEntry` for
+///   deterministic failures, and `CompleteNoOp` for a no-op on a branch
+///   with no head, with the same dispatch via the `apply_queue_poison`
+///   and `apply_queue_no_op` endpoints.
 /// - [`staged_receipts`](Self::staged_receipts) is the per-leader
 ///   stash the `apply_staged_commit` path reads typed receipt detail
 ///   from. The worker writes to it before proposing through
@@ -161,7 +185,7 @@ pub enum QueuePoisonError {
 #[derive(Clone)]
 pub struct PublishingChannel {
     pub commits: Arc<dyn CommitPublisher>,
-    pub poison: Arc<dyn QueuePoisonPublisher>,
+    pub outcomes: Arc<dyn QueueOutcomePublisher>,
     pub staged_receipts: Arc<StagedReceiptMap>,
 }
 
@@ -182,7 +206,7 @@ pub struct StagingContext {
 ///
 /// Drains a single branch's queue: peeks the front, stages the
 /// commit, writes the commit blob, publishes the head advance through
-/// [`CommitPublisher::publish_commit`], and retires the entry. One
+/// [`CommitPublisher::publish_commit_fenced`], and retires the entry. One
 /// worker runs per active [`RefKey`] on whichever node the rendezvous
 /// owner resolves to; cross-branch concurrency is the supervisor's
 /// responsibility.
@@ -200,6 +224,9 @@ pub struct Worker {
     shared_state: SharedState,
     publishing: PublishingChannel,
     staging: StagingContext,
+    /// Signalled by the supervisor when the branch has a queue, so an
+    /// idle worker takes a new entry without waiting out its poll.
+    wake: Arc<tokio::sync::Notify>,
     unresolved: Arc<std::sync::Mutex<UnresolvedCommits>>,
 }
 
@@ -216,6 +243,70 @@ struct UnresolvedCommits {
 }
 
 impl Worker {
+    /// Where this branch's artifacts live, from its ledger's binding in
+    /// the replicated state.
+    async fn storage_namespace(&self) -> Result<StorageNamespace, WorkerError> {
+        let state = self.shared_state.read().await;
+        crate::raft::nameservice::storage_namespace_in(&state, &self.ref_key)
+            .map_err(|e| WorkerError::Transient(format!("no storage root for the branch: {e}")))
+    }
+
+    /// The fence this branch's writes present, from the replicated state.
+    /// The branch's current fence, and whether its record is frozen.
+    async fn branch_fence(&self) -> Option<(fluree_db_nameservice::Fence, bool)> {
+        let state = self.shared_state.read().await;
+        state
+            .fences
+            .get(&self.ref_key)
+            .map(|f| (fluree_db_nameservice::Fence::from_u64(f.fence), f.frozen))
+    }
+
+    /// Whether the branch is a ledger from before name bindings that a
+    /// leader of this release will bind: the replicated state lists it, not
+    /// dropped, with no binding for its name and no fence, under a name the
+    /// binding accepts. Until then this release cannot resolve it, and only
+    /// a leader can bind it. One that refuses the name never will, and a
+    /// ledger whose branches were all dropped goes to the dropped-ledger
+    /// registry instead.
+    async fn awaits_binding(&self) -> bool {
+        let state = self.shared_state.read().await;
+        let (name, branch) = (&self.ref_key.ledger_name, &self.ref_key.branch);
+        !state.bindings.contains_key(name)
+            && !state.fences.contains_key(&self.ref_key)
+            && !state.retracted.contains(&self.ref_key)
+            && state
+                .ledgers
+                .get(name)
+                .is_some_and(|l| l.branches.contains(branch))
+            && fluree_db_nameservice::lifecycle::migratable(name, branch)
+    }
+
+    /// A revert, push, merge or rebase that failed to stage. Novelty and a
+    /// ledger awaiting its binding wait as they do for a transaction;
+    /// anything else is retried and then poisoned.
+    async fn staging_error(&self, what: &str, err: ApiError) -> WorkerError {
+        if let Some(failure) = novelty_failure(&err) {
+            return failure;
+        }
+        let message = format!("{what} failed: {err}");
+        if self.awaits_binding().await {
+            return WorkerError::AwaitingBinding(message);
+        }
+        stage_failure(&message)
+    }
+
+    /// Whether an erasure activation being prepared holds the branch's
+    /// head, so that a stage now would only be refused.
+    async fn held(&self) -> bool {
+        held_in(&*self.shared_state.read().await, &self.ref_key)
+    }
+
+    async fn wait_out_hold(&self) {
+        while self.held().await {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     fn new(
         ref_key: RefKey,
         shared_state: SharedState,
@@ -227,6 +318,7 @@ impl Worker {
             shared_state,
             publishing,
             staging,
+            wake: Arc::default(),
             unresolved: Arc::default(),
         }
     }
@@ -252,8 +344,10 @@ impl Worker {
     /// state in the queue (advanced or poisoned).
     async fn process_entry(&self, entry: QueueEntry) -> Result<(), WorkerError> {
         let mut attempt: u32 = 0;
+        let mut waits: u32 = 0;
         loop {
             attempt += 1;
+            let staged_at = wait_signal(&*self.shared_state.read().await, &self.ref_key);
             match self.try_advance_head(&entry).await {
                 Ok(()) => return Ok(()),
                 Err(error @ (WorkerError::Transient(_) | WorkerError::PolicyDenied(_))) => {
@@ -272,27 +366,12 @@ impl Worker {
                             "transient staging failure, retrying"
                         );
                         tokio::time::sleep(backoff).await;
-                        // Reconcile cached ledger state with the
-                        // durable head before re-staging — without
-                        // this, conflicts rooted in stale local
-                        // state (`NamespaceConflict` after a
-                        // leader transition is the canonical case)
-                        // reproduce on every attempt and the entry
-                        // poisons.
-                        let ledger_id = self.ref_key.ledger_id();
-                        if let Err(refresh_err) = self
-                            .staging
-                            .fluree
-                            .refresh(&ledger_id, RefreshOpts::default())
-                            .await
-                        {
-                            warn!(
-                                queue_id = entry.queue_id,
-                                attempt,
-                                error = %refresh_err,
-                                "refresh during staging retry failed; retrying anyway"
-                            );
-                        }
+                        // Without the refresh, conflicts rooted in
+                        // stale local state (`NamespaceConflict`
+                        // after a leader transition is the canonical
+                        // case) reproduce on every attempt and the
+                        // entry poisons.
+                        self.refresh_before_restage(entry.queue_id).await;
                         continue;
                     }
                     warn!(
@@ -331,19 +410,41 @@ impl Worker {
                         "staged on a lagging view; refreshing and re-staging"
                     );
                     tokio::time::sleep(RAFT_BACKOFF).await;
-                    let ledger_id = self.ref_key.ledger_id();
-                    if let Err(refresh_err) = self
-                        .staging
-                        .fluree
-                        .refresh(&ledger_id, RefreshOpts::default())
-                        .await
-                    {
-                        warn!(
-                            queue_id = entry.queue_id,
-                            error = %refresh_err,
-                            "refresh after lagged apply failed; retrying anyway"
-                        );
+                    self.wait_out_hold().await;
+                    self.refresh_before_restage(entry.queue_id).await;
+                    continue;
+                }
+                Err(error @ (WorkerError::NoveltyFull(_) | WorkerError::AwaitingBinding(_))) => {
+                    // The entry becomes stageable once something else
+                    // happens: an index build drains novelty (the
+                    // leader's indexer builds whatever this worker does),
+                    // or a leader of this release binds the ledger. So it
+                    // waits at the queue front, holding no write guard,
+                    // and is staged again. Unbounded, as for a lagging
+                    // view: poisoning would record a failure for the
+                    // submission's key that no retry of it could clear.
+                    attempt = 0;
+                    waits += 1;
+                    let waiting_for = match &error {
+                        WorkerError::NoveltyFull(_) => {
+                            "novelty has no room for the entry; waiting for an index build"
+                        }
+                        _ => {
+                            "the ledger is not bound to its name yet; waiting for a leader \
+                             of this release to bind it"
+                        }
+                    };
+                    if waits == 1 {
+                        warn!(queue_id = entry.queue_id, %error, "{waiting_for}");
+                    } else {
+                        debug!(queue_id = entry.queue_id, waits, %error, "still waiting");
                     }
+                    if !self.wait_to_restage(entry.queue_id, staged_at).await {
+                        // Cleared, or its branch dropped: nothing to stage.
+                        return Ok(());
+                    }
+                    self.wait_out_hold().await;
+                    self.refresh_before_restage(entry.queue_id).await;
                     continue;
                 }
                 Err(WorkerError::Stage(reason)) => {
@@ -354,7 +455,66 @@ impl Worker {
         }
     }
 
+    /// Wait until the replicated state has changed since `staged_at` in a way
+    /// that could let entry `queue_id` stage, or [`WAIT_RESTAGE_INTERVAL`]
+    /// passes. Staging a large transaction again on every poll would compete
+    /// with the build it waits for. Returns false once the entry is no longer
+    /// at the queue front.
+    async fn wait_to_restage(&self, queue_id: u64, staged_at: WaitSignal) -> bool {
+        let deadline = tokio::time::Instant::now() + WAIT_RESTAGE_INTERVAL;
+        loop {
+            tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+            let state = self.shared_state.read().await;
+            let front = state
+                .queues
+                .get(&self.ref_key)
+                .and_then(|queue| queue.front())
+                .map(|entry| entry.queue_id);
+            if front != Some(queue_id) {
+                return false;
+            }
+            if wait_signal(&state, &self.ref_key) != staged_at
+                || tokio::time::Instant::now() >= deadline
+            {
+                return true;
+            }
+        }
+    }
+
+    /// Reconcile the cached ledger state with the replicated head before
+    /// re-staging an entry. A failure is logged and the re-stage goes
+    /// ahead.
+    async fn refresh_before_restage(&self, queue_id: u64) {
+        let ledger_id = self.ref_key.ledger_id();
+        if let Err(err) = self
+            .staging
+            .fluree
+            .refresh(&ledger_id, RefreshOpts::default())
+            .await
+        {
+            warn!(queue_id, error = %err, "refresh before re-staging failed; re-staging anyway");
+        }
+    }
+
+    /// Stage `entry` and publish its head in a write scope: what staging
+    /// stores is checked against what collection condemned, and the head
+    /// presents the intents loaded when staging began.
     async fn try_advance_head(&self, entry: &QueueEntry) -> Result<(), WorkerError> {
+        match self.staging.fluree.condemned() {
+            Some(condemned) => {
+                crate::raft::collect::catch_up(
+                    &self.staging.fluree,
+                    &condemned,
+                    &self.shared_state,
+                )
+                .await;
+                condemned.scoped(self.stage_and_advance(entry)).await
+            }
+            None => self.stage_and_advance(entry).await,
+        }
+    }
+
+    async fn stage_and_advance(&self, entry: &QueueEntry) -> Result<(), WorkerError> {
         let envelope = self.load_envelope(entry).await?;
         // The state machine doesn't introspect the envelope at enqueue
         // time, so the inline discriminator could disagree with what
@@ -362,13 +522,25 @@ impl Worker {
         // process under a kind the queue didn't declare.
         check_envelope_kind(entry.body_kind, &envelope)?;
 
-        let StagedOutcome { receipt, install } = match envelope {
+        let staged = match envelope {
             QueuedRequest::Transact(transact) => self.stage_and_persist(*transact).await?,
-            QueuedRequest::Push(push) => self.process_push(*push).await?,
-            QueuedRequest::PushWithMerges(push) => self.process_push_with_merges(*push).await?,
-            QueuedRequest::Revert(revert) => self.process_revert(revert).await?,
-            QueuedRequest::Merge(merge) => self.process_merge(merge).await?,
-            QueuedRequest::Rebase(rebase) => self.process_rebase(rebase).await?,
+            QueuedRequest::Push(push) => Staged::Commit(self.process_push(*push).await?),
+            QueuedRequest::PushWithMerges(push) => {
+                Staged::Commit(self.process_push_with_merges(*push).await?)
+            }
+            QueuedRequest::Revert(revert) => Staged::Commit(self.process_revert(revert).await?),
+            QueuedRequest::Merge(merge) => Staged::Commit(self.process_merge(merge).await?),
+            QueuedRequest::Rebase(rebase) => Staged::Commit(self.process_rebase(rebase).await?),
+        };
+        let StagedOutcome {
+            receipt,
+            install,
+            basis,
+        } = match staged {
+            Staged::Commit(outcome) => outcome,
+            Staged::NoOpWithoutHead(receipt) => {
+                return self.complete_no_op(entry.queue_id, receipt).await;
+            }
         };
         let commit_id = receipt.commit_id().clone();
         let commit_t = receipt.commit_t();
@@ -403,7 +575,10 @@ impl Worker {
             self.ref_key.clone(),
             receipt,
         );
-        match self.publish_head_advance(commit_id.clone(), commit_t).await {
+        match self
+            .publish_head_advance(commit_id.clone(), commit_t, basis)
+            .await
+        {
             Ok(()) => {
                 if let Some(install) = install {
                     self.finalize_after_publish(entry.queue_id, commit_t, install)
@@ -592,8 +767,23 @@ impl Worker {
     /// the worker's retry loop. `ContentStore::release` is
     /// idempotent on non-existent CIDs.
     async fn release_orphaned_commit_blob(&self, commit_id: &ContentId) {
-        let full_ledger_id = self.ref_key.ledger_id();
-        let content_store = self.staging.fluree.content_store(&full_ledger_id);
+        let Ok(namespace) = self.storage_namespace().await else {
+            return;
+        };
+        match self
+            .staging
+            .fluree
+            .leave_for_collection(&namespace, std::slice::from_ref(commit_id))
+            .await
+        {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                warn!(commit_id = %commit_id, error = %err, "could not record an orphaned commit blob");
+                return;
+            }
+        }
+        let content_store = self.staging.fluree.content_store(&namespace);
         if let Err(err) = content_store.release(commit_id).await {
             warn!(
                 commit_id = %commit_id,
@@ -611,12 +801,12 @@ impl Worker {
     /// the operation being staged.
     async fn persist_staged_blobs(
         &self,
-        ledger_id: &str,
+        namespace: &StorageNamespace,
         commit_cid: &ContentId,
         staged: &fluree_db_transact::StagedCommit,
         op: &str,
     ) -> Result<(), WorkerError> {
-        let content_store = self.staging.fluree.content_store(ledger_id);
+        let content_store = self.staging.fluree.content_store(namespace);
         for (cid, bytes) in &staged.referenced_bytes {
             content_store
                 .put_with_id(cid, bytes)
@@ -690,11 +880,10 @@ impl Worker {
     }
 
     async fn load_envelope(&self, entry: &QueueEntry) -> Result<QueuedRequest, WorkerError> {
-        let ledger_id = self.ref_key.ledger_id();
         let bytes = self
             .staging
             .fluree
-            .content_store(&ledger_id)
+            .content_store(&self.storage_namespace().await?)
             .get(&entry.request_cid)
             .await
             .map_err(|e| WorkerError::Transient(format!("CAS read of request_cid failed: {e}")))?;
@@ -710,10 +899,7 @@ impl Worker {
     /// [`StagedOutcome`] carrying the typed receipt plus the
     /// deferred local-state install — `try_advance_head` only
     /// finalizes the install after the publish succeeds.
-    async fn stage_and_persist(
-        &self,
-        transact: QueuedTransact,
-    ) -> Result<StagedOutcome, WorkerError> {
+    async fn stage_and_persist(&self, transact: QueuedTransact) -> Result<Staged, WorkerError> {
         let QueuedTransact {
             body,
             txn_opts,
@@ -733,10 +919,22 @@ impl Worker {
             .ref_key
             .id()
             .map_err(|e| stage_failure(&format!("invalid ledger id: {e}")))?;
-        let ledger_handle = ledger_manager
-            .get_or_load(&typed_id)
-            .await
-            .map_err(|e| stage_failure(&format!("ledger load failed: {e}")))?;
+        let ledger_handle = match ledger_manager.get_or_load(&typed_id).await {
+            Ok(handle) => handle,
+            Err(e) if self.awaits_binding().await => {
+                return Err(WorkerError::AwaitingBinding(format!(
+                    "ledger load failed: {e}"
+                )));
+            }
+            Err(e) => return Err(stage_failure(&format!("ledger load failed: {e}"))),
+        };
+
+        if let TransactionBody::Retention { batch } = &body {
+            return self
+                .stage_retention(&ledger_id, batch)
+                .await
+                .map(Staged::Commit);
+        }
 
         let policy_ctx = build_policy_context(&self.staging.fluree, &ledger_handle, &governance)
             .await
@@ -796,6 +994,9 @@ impl Worker {
                 staged.upsert_turtle(text.as_str())
             }
             TransactionBody::Sparql(query) => staged.sparql_update(query.as_str()),
+            TransactionBody::Retention { .. } => {
+                unreachable!("a retention batch stages before the builder")
+            }
             TransactionBody::Cypher { .. } => {
                 match cypher_txn.expect("cypher_txn is Some for a Cypher body") {
                     crate::local::CypherWriteUnderLock::Resolved(resolved) => {
@@ -835,19 +1036,25 @@ impl Worker {
         let Some((write_guard, staged_commit)) =
             builder.build_commit().await.map_err(build_commit_failure)?
         else {
-            // No-change transaction (e.g. a graph sync whose payload already
-            // matches the graph): mirror the revert NoOp short-circuit —
-            // republish the current head with `install: None` so the queue
-            // entry completes without advancing and the local state is
-            // untouched. A no-op requires an already-registered graph, hence
-            // an existing head.
+            // No-change transaction (e.g. an update whose `where` matched
+            // nothing): mirror the revert NoOp short-circuit — republish the
+            // current head with `install: None` so the queue entry completes
+            // without advancing and the local state is untouched. A ledger
+            // created with no commit has no head to republish; its entry
+            // completes with the no-op receipt a transaction outside a
+            // cluster gets.
             let snap = ledger_handle.snapshot().await;
-            let head_id = snap.head_commit_id.clone().ok_or_else(|| {
-                stage(PoisonReason::WorkerPanic {
-                    message: "no-op transaction on a ledger without a head commit".into(),
-                })
-            })?;
-            return Ok(StagedOutcome {
+            let Some(head_id) = snap.head_commit_id.clone() else {
+                return Ok(Staged::NoOpWithoutHead(AppliedReceipt::Transact(
+                    TransactApplied {
+                        commit_id: fluree_db_transact::CommitReceipt::no_op_commit_id(),
+                        commit_t: 0,
+                        flake_count: 0,
+                        tally: None,
+                    },
+                )));
+            };
+            return Ok(Staged::Commit(StagedOutcome {
                 receipt: AppliedReceipt::Transact(TransactApplied {
                     commit_id: head_id,
                     commit_t: snap.t,
@@ -855,7 +1062,8 @@ impl Worker {
                     tally: None,
                 }),
                 install: None,
-            });
+                basis: snap.write_basis(),
+            }));
         };
 
         let commit_cid = staged_commit.commit.id.clone().ok_or_else(|| {
@@ -871,8 +1079,13 @@ impl Worker {
         // produced.
         let tally = staged_commit.tally.clone();
 
-        self.persist_staged_blobs(&ledger_id, &commit_cid, &staged_commit, "transact")
-            .await?;
+        self.persist_staged_blobs(
+            &self.storage_namespace().await?,
+            &commit_cid,
+            &staged_commit,
+            "transact",
+        )
+        .await?;
 
         // Derive post-commit state but do NOT call finalize_commit
         // here — local install runs after the publish confirms the
@@ -883,13 +1096,72 @@ impl Worker {
             .finalize_state()
             .map_err(|e| stage_failure(&format!("finalize_state failed: {e}")))?;
 
-        Ok(StagedOutcome {
+        Ok(Staged::Commit(StagedOutcome {
             receipt: AppliedReceipt::Transact(TransactApplied {
                 commit_id: commit_cid,
                 commit_t,
                 flake_count: receipt.flake_count,
                 tally,
             }),
+            basis: new_state.write_basis(),
+            install: Some(StagedStateInstall {
+                write_guard,
+                new_state,
+                commit_t,
+            }),
+        }))
+    }
+
+    /// Stage a retention batch: exact retractions committed only against the
+    /// head they were verified at. A moved head, or novelty near its limit,
+    /// poisons the entry at once with a reason the submitting worker reads
+    /// as "recompute" or "defer" (see [`retention_failure`]).
+    async fn stage_retention(
+        &self,
+        ledger_id: &str,
+        batch: &str,
+    ) -> Result<StagedOutcome, WorkerError> {
+        let batch = crate::local::decode_retention_batch(batch).map_err(|e| {
+            stage(PoisonReason::BodyMalformed {
+                error: e.to_string(),
+            })
+        })?;
+        let expected_t = batch.expected_t;
+        let built = self
+            .staging
+            .fluree
+            .build_retention_commit(ledger_id, batch)
+            .await;
+        let (write_guard, staged_commit) = match built {
+            Ok(built) => built,
+            Err(e) => return Err(retention_failure(e, expected_t)),
+        };
+        let write_guard = write_guard
+            .ok_or_else(|| stage_failure("retention batch: the ledger manager holds no lock"))?;
+        let commit_cid = staged_commit.commit.id.clone().ok_or_else(|| {
+            stage(PoisonReason::WorkerPanic {
+                message: "build_retention_commit produced a commit without commit.id".into(),
+            })
+        })?;
+        let commit_t = staged_commit.commit.t;
+        self.persist_staged_blobs(
+            &self.storage_namespace().await?,
+            &commit_cid,
+            &staged_commit,
+            "retention",
+        )
+        .await?;
+        let (receipt, new_state) = staged_commit
+            .finalize_state()
+            .map_err(|e| stage_failure(&format!("finalize_state failed: {e}")))?;
+        Ok(StagedOutcome {
+            receipt: AppliedReceipt::Transact(TransactApplied {
+                commit_id: commit_cid,
+                commit_t,
+                flake_count: receipt.flake_count,
+                tally: None,
+            }),
+            basis: new_state.write_basis(),
             install: Some(StagedStateInstall {
                 write_guard,
                 new_state,
@@ -920,6 +1192,7 @@ impl Worker {
         let ledger_name = self.ref_key.ledger_name.clone();
         let branch = self.ref_key.branch.clone();
         let StagedRevert {
+            branch_namespace,
             reverted_commits,
             conflict_count,
             strategy: applied_strategy,
@@ -927,13 +1200,17 @@ impl Worker {
             current_head_t,
             current_head_id,
             commit,
+            branch_basis,
             ..
-        } = self
+        } = match self
             .staging
             .fluree
             .prepare_revert(&ledger_name, &branch, selection, strategy)
             .await
-            .map_err(|e| stage_failure(&format!("prepare_revert failed: {e}")))?;
+        {
+            Ok(staged) => staged,
+            Err(e) => return Err(self.staging_error("prepare_revert", e).await),
+        };
 
         let Some(GuardedStagedCommit {
             write_guard,
@@ -952,6 +1229,7 @@ impl Worker {
                     strategy: applied_strategy,
                 }),
                 install: None,
+                basis: branch_basis,
             });
         };
 
@@ -962,8 +1240,7 @@ impl Worker {
         })?;
         let commit_t = staged_commit.commit.t;
 
-        let ledger_id = self.ref_key.ledger_id();
-        self.persist_staged_blobs(&ledger_id, &commit_cid, &staged_commit, "revert")
+        self.persist_staged_blobs(&branch_namespace, &commit_cid, &staged_commit, "revert")
             .await?;
 
         let (_receipt, new_state) = staged_commit
@@ -983,6 +1260,7 @@ impl Worker {
                 new_state,
                 commit_t,
             }),
+            basis: branch_basis,
         })
     }
 
@@ -1015,7 +1293,10 @@ impl Worker {
             merged_commit_cids,
         } = push;
         let ledger_id = self.ref_key.ledger_id();
-        let content_store = self.staging.fluree.content_store(&ledger_id);
+        let content_store = self
+            .staging
+            .fluree
+            .content_store(&self.storage_namespace().await?);
         // Read each commit's bytes back from CAS by CID. The
         // transactor wrote them before enqueueing, so a definitive
         // `NotFound` means the blob has been GC'd (or never landed)
@@ -1039,13 +1320,13 @@ impl Worker {
                             ))
                         }
                     })?;
-                    out.push(Base64Bytes(bytes));
+                    out.push(Base64Bytes(bytes.into_vec()));
                 }
                 Ok::<_, WorkerError>(out)
             }
         };
-        let commits = read_commits(commit_cids).await?;
-        let merged_commits = read_commits(merged_commit_cids).await?;
+        let commits = read_commits(commit_cids.clone()).await?;
+        let merged_commits = read_commits(merged_commit_cids.clone()).await?;
         let payload = PushCommitsRequest {
             commits,
             blobs: blobs
@@ -1056,6 +1337,9 @@ impl Worker {
             // could not resolve is not distinguished here yet.
             missing_blobs: Vec::new(),
             merged_commits,
+            commit_ids: commit_cids,
+            merged_commit_ids: merged_commit_cids,
+            ..Default::default()
         };
         let StagedPush {
             accepted,
@@ -1065,12 +1349,15 @@ impl Worker {
             final_state,
             indexing_status,
             ..
-        } = self
+        } = match self
             .staging
             .fluree
             .prepare_push(&ledger_id, payload, &governance, &self.staging.index_config)
             .await
-            .map_err(|e| stage_failure(&format!("prepare_push failed: {e}")))?;
+        {
+            Ok(staged) => staged,
+            Err(e) => return Err(self.staging_error("prepare_push", e).await),
+        };
 
         Ok(StagedOutcome {
             receipt: AppliedReceipt::Push(PushApplied {
@@ -1079,6 +1366,7 @@ impl Worker {
                 accepted,
                 indexing: indexing_status,
             }),
+            basis: final_state.write_basis(),
             install: Some(StagedStateInstall {
                 write_guard,
                 new_state: final_state,
@@ -1104,7 +1392,8 @@ impl Worker {
         let ledger_name = self.ref_key.ledger_name.clone();
         let StagedMerge {
             target,
-            target_id,
+            target_namespace,
+            target_basis,
             fast_forward,
             conflict_count,
             commits_copied,
@@ -1113,7 +1402,7 @@ impl Worker {
             new_head_t,
             commit,
             ..
-        } = self
+        } = match self
             .staging
             .fluree
             .prepare_merge(
@@ -1123,7 +1412,10 @@ impl Worker {
                 strategy,
             )
             .await
-            .map_err(|e| stage_failure(&format!("prepare_merge failed: {e}")))?;
+        {
+            Ok(staged) => staged,
+            Err(e) => return Err(self.staging_error("prepare_merge", e).await),
+        };
 
         // Defensive: if prepare_merge resolves a different target
         // than the queue entry's branch, the transactor and worker
@@ -1154,7 +1446,7 @@ impl Worker {
                     message: "build_merge_general produced staged commit without commit.id".into(),
                 })
             })?;
-            self.persist_staged_blobs(&target_id, &commit_cid, &staged, "merge")
+            self.persist_staged_blobs(&target_namespace, &commit_cid, &staged, "merge")
                 .await?;
             let (_receipt, new_state) = staged
                 .finalize_state()
@@ -1178,6 +1470,7 @@ impl Worker {
                 strategy: applied_strategy.unwrap_or(strategy),
             }),
             install,
+            basis: target_basis,
         })
     }
 
@@ -1195,7 +1488,8 @@ impl Worker {
         let ledger_name = self.ref_key.ledger_name.clone();
         let branch = self.ref_key.branch.clone();
         let StagedRebase {
-            branch_id,
+            branch_namespace,
+            branch_basis,
             source_head_id,
             source_head_t,
             fast_forward,
@@ -1211,12 +1505,15 @@ impl Worker {
             final_state,
             pending_replays,
             ..
-        } = self
+        } = match self
             .staging
             .fluree
             .prepare_rebase(&ledger_name, &branch, strategy)
             .await
-            .map_err(|e| stage_failure(&format!("prepare_rebase failed: {e}")))?;
+        {
+            Ok(staged) => staged,
+            Err(e) => return Err(self.staging_error("prepare_rebase", e).await),
+        };
 
         // No advance: every replay was skipped or had no effect.
         // Republish the pre-rebase head so the queue entry completes
@@ -1235,7 +1532,7 @@ impl Worker {
             }
         };
 
-        let content_store = self.staging.fluree.content_store(&branch_id);
+        let content_store = self.staging.fluree.content_store(&branch_namespace);
         for replay in &pending_replays {
             content_store
                 .put_with_id(&replay.commit_id, &replay.commit_bytes)
@@ -1266,59 +1563,116 @@ impl Worker {
                     new_state: final_state,
                     commit_t: advance_t,
                 }),
+            basis: branch_basis,
         })
     }
 
+    /// Publish the head, presenting `basis`: what the views the commit was
+    /// staged on presented.
     async fn publish_head_advance(
         &self,
         commit_id: ContentId,
         commit_t: i64,
+        basis: WriteBasis,
     ) -> Result<(), WorkerError> {
         let full_ledger_id = self.ref_key.ledger_id();
+        let fence = basis.fence;
         match self
             .publishing
             .commits
-            .publish_commit(&full_ledger_id, commit_t, &commit_id)
+            .publish_commit_fenced(&full_ledger_id, basis, commit_t, &commit_id)
             .await
         {
             Ok(()) => Ok(()),
+            Err(err) => Err(self.publish_failure(err, fence).await),
+        }
+    }
+
+    /// Complete an entry that changed nothing on a branch with no head.
+    /// Nothing was written, so a failure leaves nothing to release.
+    async fn complete_no_op(
+        &self,
+        queue_id: u64,
+        receipt: AppliedReceipt,
+    ) -> Result<(), WorkerError> {
+        let _stash = StashGuard::stash(
+            &self.publishing.staged_receipts,
+            queue_id,
+            self.ref_key.clone(),
+            receipt,
+        );
+        match self
+            .publishing
+            .outcomes
+            .complete_no_op(&self.ref_key, queue_id)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => match self.publish_failure(err, None).await {
+                // The entry left the queue some other way.
+                WorkerError::Stale(_) => Ok(()),
+                err => Err(err),
+            },
+        }
+    }
+
+    /// Classify a failed publish of the queue front for the retry loop.
+    /// `fence` is the activation the write was staged under.
+    async fn publish_failure(
+        &self,
+        err: NameServiceError,
+        fence: Option<fluree_db_nameservice::Fence>,
+    ) -> WorkerError {
+        let full_ledger_id = self.ref_key.ledger_id();
+        match err {
             // Terminal classifications from the publisher (notably
             // the leader-forwarded apply_staged_commit) route into
             // the poison path so the worker doesn't loop a known-
             // unfixable error forever and head-of-line-block the
             // branch's queue.
-            Err(NameServiceError::NotFound(id)) => {
-                Err(stage(PoisonReason::LedgerNotFound { ledger_id: id }))
-            }
+            NameServiceError::NotFound(id) => stage(PoisonReason::LedgerNotFound { ledger_id: id }),
             // Admin-driven retraction. The branch's queue was
             // drained by `RetractLedger` (waiters resolved at drain
             // time), so the staged commit has nowhere to land. Map
             // to `Stale` — same drop-install-and-advance semantics
             // as a queue-front race, no spurious poison record for
             // an entry that's already gone.
-            Err(NameServiceError::Retracted(msg)) => Err(WorkerError::Stale(msg)),
-            Err(NameServiceError::ApplyRejected(msg)) => Err(stage(PoisonReason::WorkerPanic {
-                message: format!("state machine rejected ApplyHead: {msg}"),
-            })),
+            NameServiceError::Retracted(msg) => WorkerError::Stale(msg),
+            NameServiceError::ApplyRejected(msg) => stage(PoisonReason::WorkerPanic {
+                message: format!("state machine rejected the publish: {msg}"),
+            }),
             // The queue front advanced past our queue_id (racing
             // worker or admin clear). Retrying won't help — the
             // caller drops the install and lets the run loop pick
             // up the new queue front once local raft applies the
             // pop.
-            Err(NameServiceError::ApplyStale(msg)) => Err(WorkerError::Stale(msg)),
+            NameServiceError::ApplyStale(msg) => WorkerError::Stale(msg),
             // The entry is still at the queue front, but this
             // worker staged on a local view lagging the replicated
             // head. The retry loop refreshes the local view and
             // re-stages the same entry.
-            Err(NameServiceError::ApplyLagged(msg)) => Err(WorkerError::Lagged(msg)),
-            // Ambiguous outcome — the ApplyHead may have committed
+            NameServiceError::ApplyLagged(msg) => WorkerError::Lagged(msg),
+            // Staged on another activation's state: the branch takes
+            // writes under a fence the cached state does not carry. The
+            // lagged path refreshes the cache, which reloads the current
+            // activation, and re-stages the entry. A branch frozen or gone
+            // since takes no write at all.
+            NameServiceError::Fenced(msg) => match self.branch_fence().await {
+                Some((live, false)) if Some(live) != fence => WorkerError::Lagged(format!(
+                    "staged on another activation of the ledger: {msg}"
+                )),
+                _ => stage(PoisonReason::LedgerNotFound {
+                    ledger_id: full_ledger_id,
+                }),
+            },
+            // Ambiguous outcome — the publish may have committed
             // with only the response lost. `Raft` is not a
             // rejection (see [`WorkerError::is_rejection`]), so the
             // caller keeps the staged blob while it backs off.
-            Err(NameServiceError::ProposeUnresolved(msg)) => Err(WorkerError::Raft(format!(
-                "publish_commit unresolved: {msg}"
-            ))),
-            Err(e) => Err(WorkerError::Raft(format!("publish_commit failed: {e}"))),
+            NameServiceError::ProposeUnresolved(msg) => {
+                WorkerError::Raft(format!("publish_commit unresolved: {msg}"))
+            }
+            e => WorkerError::Raft(format!("publish_commit failed: {e}")),
         }
     }
 
@@ -1330,13 +1684,14 @@ impl Worker {
         // bounce `ForwardToLeader` indefinitely and the branch's
         // queue front would stall on a deterministic poison.
         self.publishing
-            .poison
+            .outcomes
             .poison_queue_entry(&self.ref_key, queue_id, reason)
             .await
             .map_err(|e| WorkerError::Raft(format!("PoisonQueueEntry propose failed: {e}")))
     }
 
-    /// Drain this branch's queue until aborted by the caller.
+    /// Drain this branch's queue until aborted by the caller, or until
+    /// the branch has had no queue for [`IDLE_EXIT`].
     ///
     /// Each tick peeks the front of [`Self::ref_key`]'s queue and
     /// runs it through [`Self::process_entry`]. The per-branch FIFO
@@ -1356,11 +1711,22 @@ impl Worker {
         // *next* entry), so the second ApplyHead carries our body but
         // pops the next entry — silently dropping that entry's work.
         let mut last_committed: Option<u64> = None;
+        let mut idle_since: Option<tokio::time::Instant> = None;
         loop {
-            let Some(entry) = self.snapshot_front().await else {
-                tokio::time::sleep(POLL_INTERVAL).await;
+            let Some((entry, held)) = self.snapshot_front().await else {
+                let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= IDLE_EXIT {
+                    return;
+                }
+                // The supervisor wakes this worker whenever its branch
+                // has a queue; the sleep only bounds the idle exit.
+                tokio::select! {
+                    () = self.wake.notified() => {}
+                    () = tokio::time::sleep_until(since + IDLE_EXIT) => {}
+                }
                 continue;
             };
+            idle_since = None;
             if let Some(last) = last_committed {
                 if entry.queue_id <= last {
                     // Local state hasn't yet observed the pop for the
@@ -1370,6 +1736,10 @@ impl Worker {
                     tokio::time::sleep(POLL_INTERVAL).await;
                     continue;
                 }
+            }
+            if held {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                continue;
             }
             let queue_id = entry.queue_id;
             // Wrap `process_entry` in `catch_unwind` so a panic
@@ -1396,8 +1766,12 @@ impl Worker {
                 Ok(Err(WorkerError::Stale(_))) => {
                     unreachable!("try_advance_head consumes Stale internally and returns Ok")
                 }
-                Ok(Err(WorkerError::Lagged(_))) => {
-                    unreachable!("process_entry consumes Lagged internally and re-stages")
+                Ok(Err(
+                    WorkerError::Lagged(_)
+                    | WorkerError::NoveltyFull(_)
+                    | WorkerError::AwaitingBinding(_),
+                )) => {
+                    unreachable!("process_entry consumes the waits and re-stages")
                 }
                 Ok(Err(WorkerError::Raft(propose_error))) => {
                     // Raft propose failed (leader stepped down, quorum
@@ -1445,13 +1819,43 @@ impl Worker {
         }
     }
 
-    async fn snapshot_front(&self) -> Option<QueueEntry> {
+    /// The front of the branch's queue, and whether an erasure activation
+    /// being prepared holds the branch (see [`Self::held`]), in one read.
+    async fn snapshot_front(&self) -> Option<(QueueEntry, bool)> {
         let state = self.shared_state.read().await;
-        state
+        let entry = state
             .queues
             .get(&self.ref_key)
-            .and_then(|queue| queue.front().cloned())
+            .and_then(|queue| queue.front().cloned())?;
+        Some((entry, held_in(&state, &self.ref_key)))
     }
+}
+
+/// What in the replicated state can let an entry waiting at the queue front
+/// stage: the branch's index time (a build drained novelty), and whether its
+/// ledger is bound, its branch fenced, or dropped.
+type WaitSignal = (Option<i64>, bool, bool, bool);
+
+fn wait_signal(state: &crate::raft::state_machine::NameServiceState, key: &RefKey) -> WaitSignal {
+    (
+        state
+            .refs
+            .get(key)
+            .and_then(|r| r.index.as_ref())
+            .map(|index| index.t),
+        state.bindings.contains_key(&key.ledger_name),
+        state.fences.contains_key(key),
+        state.retracted.contains(key),
+    )
+}
+
+/// Whether an erasure activation being prepared holds `key`'s head.
+fn held_in(state: &crate::raft::state_machine::NameServiceState, key: &RefKey) -> bool {
+    state
+        .erasure
+        .holds
+        .get(key)
+        .is_some_and(|&until| crate::raft::current_millis() < until)
 }
 
 /// Signal `abort` on every handle, then `await` each one. Returns
@@ -1516,7 +1920,9 @@ impl WorkerSupervisor {
     ///    [`NameServiceState::queues`] whose rendezvous owner under
     ///    the current voter set is this node.
     /// 2. Spawn a worker for any newly-desired branch; abort the
-    ///    worker for any branch this node no longer owns.
+    ///    worker for any branch this node no longer owns. A worker
+    ///    whose branch drained its queue keeps running until it exits
+    ///    idle ([`ownership`]).
     /// 3. Sleep until either the metrics watch fires (membership /
     ///    leader changed → recompute ownership), the poll interval
     ///    elapses (queues may have new branches), or the cancel
@@ -1527,11 +1933,13 @@ impl WorkerSupervisor {
     /// supervisor stop only after its children have.
     pub async fn run(self, cancel: CancellationToken) {
         let mut workers: HashMap<RefKey, JoinHandle<()>> = HashMap::new();
+        let mut wakes: HashMap<RefKey, Arc<tokio::sync::Notify>> = HashMap::new();
         let mut metrics_rx = self.raft.metrics();
 
         loop {
-            let desired = self.compute_desired_owners().await;
-            self.reconcile_workers(&mut workers, desired).await;
+            let (desired, kept) = self.compute_ownership(&workers).await;
+            self.reconcile_workers(&mut workers, &mut wakes, desired, kept)
+                .await;
 
             tokio::select! {
                 // Metrics changed (membership, leader, term, index, …).
@@ -1556,16 +1964,21 @@ impl WorkerSupervisor {
         abort_and_await(workers.drain().map(|(_, h)| h)).await;
     }
 
-    async fn compute_desired_owners(&self) -> HashSet<RefKey> {
+    /// [`ownership`] of the queued branches and of the `running`
+    /// workers' branches.
+    async fn compute_ownership(
+        &self,
+        running: &HashMap<RefKey, JoinHandle<()>>,
+    ) -> (HashSet<RefKey>, HashSet<RefKey>) {
         // Steady-state path: one lock acquisition, no allocation.
-        // `desired_owners` iterates `worker_eligible_voters`
+        // `ownership` iterates `worker_eligible_voters`
         // (a `BTreeSet`) through `owner`'s borrowed-iter input, so
         // passing an empty fallback slice costs nothing — it's never
         // consulted when the eligible set is non-empty.
         {
             let state = self.shared_state.read().await;
             if !state.worker_eligible_voters.is_empty() {
-                return desired_owners(&state, self.id, &[]);
+                return ownership(&state, self.id, &[], running.keys());
             }
         }
         // Boot-window fallback: the lock is released before the
@@ -1577,7 +1990,7 @@ impl WorkerSupervisor {
         // between these two acquisitions can't happen in practice.
         let fallback = self.current_voters();
         let state = self.shared_state.read().await;
-        desired_owners(&state, self.id, &fallback)
+        ownership(&state, self.id, &fallback, running.keys())
     }
 
     fn current_voters(&self) -> Vec<NodeId> {
@@ -1591,9 +2004,10 @@ impl WorkerSupervisor {
     }
 
     /// Spawn workers for newly-desired branches; respawn workers
-    /// whose handle has finished (panic outside `catch_unwind`, or
-    /// any other path that exits `Worker::run` unexpectedly); tear
-    /// down workers for branches no longer owned. Without the
+    /// whose handle has finished (an idle exit as the branch queued
+    /// again, a panic outside `catch_unwind`); tear down workers for
+    /// branches no longer owned, and reap finished ones `kept` for a
+    /// drained branch ([`workers_to_tear_down`]). Without the
     /// respawn step, a single panic in an unguarded path
     /// (`unreachable!()` arm, `propose_poison` await, lock
     /// acquisition) would leave a dead handle in the map and stall
@@ -1609,7 +2023,9 @@ impl WorkerSupervisor {
     async fn reconcile_workers(
         &self,
         workers: &mut HashMap<RefKey, JoinHandle<()>>,
+        wakes: &mut HashMap<RefKey, Arc<tokio::sync::Notify>>,
         desired: HashSet<RefKey>,
+        kept: HashSet<RefKey>,
     ) {
         // Drain dead handles for still-desired branches first so the
         // spawn pass below treats them as missing entries. Joining
@@ -1618,9 +2034,10 @@ impl WorkerSupervisor {
         // instead of silently respawning.
         for dead in drain_dead_workers(workers, &desired) {
             match dead.await {
-                Ok(()) => warn!(
-                    "worker task exited cleanly — Worker::run is supposed to loop forever; respawning"
-                ),
+                // `Worker::run` returns only once idle.
+                Ok(()) => {
+                    debug!("commit worker exited idle as its branch queued again; respawning");
+                }
                 Err(err) if err.is_panic() => warn!(
                     panic = %panic_message(err.into_panic()),
                     "worker task panicked outside catch_unwind — respawning"
@@ -1630,22 +2047,30 @@ impl WorkerSupervisor {
         }
         for key in &desired {
             if !workers.contains_key(key) {
-                let handle = tokio::spawn(self.make_worker(key.clone()).run());
-                workers.insert(key.clone(), handle);
+                debug!(
+                    ledger_id = %key.ledger_name,
+                    branch = %key.branch,
+                    "commit worker spawned"
+                );
+                let worker = self.make_worker(key.clone());
+                wakes.insert(key.clone(), Arc::clone(&worker.wake));
+                workers.insert(key.clone(), tokio::spawn(worker.run()));
             }
         }
         // Two-step removal: HashMap::extract_if is unstable, so
         // collect the keys we no longer want first, then pull each
-        // handle out by key. The intermediate Vec is bounded by the
-        // number of branches whose ownership just moved off this
-        // node — small under any realistic deployment.
-        let to_drop: Vec<RefKey> = workers
-            .keys()
-            .filter(|key| !desired.contains(*key))
-            .cloned()
-            .collect();
+        // handle out by key.
+        let to_drop = workers_to_tear_down(workers, &desired, &kept);
         let dropped = to_drop.into_iter().filter_map(|key| workers.remove(&key));
         abort_and_await(dropped).await;
+        wakes.retain(|key, _| workers.contains_key(key));
+        // A worker kept across a drained queue idles until woken; its
+        // branch queuing again wakes it, as a fresh spawn would start.
+        for key in &desired {
+            if let Some(wake) = wakes.get(key) {
+                wake.notify_one();
+            }
+        }
     }
 
     fn make_worker(&self, ref_key: RefKey) -> Worker {
@@ -1659,38 +2084,63 @@ impl WorkerSupervisor {
 }
 
 /// Pure computation of the branches this node owns under
-/// rendezvous-hash assignment. Reads `state.worker_eligible_voters`
-/// when populated (the replicated, monitor-curated voter set);
-/// otherwise uses `fallback_voters` (the raft membership view that
-/// only the boot window sees). Empty voter set under either path
-/// yields no owners.
+/// rendezvous-hash assignment: `desired`, those with a queue, and
+/// `kept`, those of `running` workers without one. Reads
+/// `state.worker_eligible_voters` when populated (the replicated,
+/// monitor-curated voter set); otherwise uses `fallback_voters` (the
+/// raft membership view that only the boot window sees). Empty voter
+/// set under either path yields no owners.
+///
+/// Applying the `ApplyHead` that pops a branch's last entry removes its
+/// queue, while the branch's worker still awaits that propose's
+/// response. Its worker is kept, not aborted, and exits on its own
+/// between entries once idle ([`IDLE_EXIT`]): aborted, it would drop the
+/// response and skip installing the commit it just published.
 ///
 /// Pulled out as a free function so the same logic can be exercised
 /// by unit tests without constructing an `Arc<Raft<TypeConfig>>` —
-/// the async wrapper at
-/// [`WorkerSupervisor::compute_desired_owners`] just supplies the
-/// fallback from `raft.metrics()` when needed.
-fn desired_owners(
+/// the async wrapper at [`WorkerSupervisor::compute_ownership`] just
+/// supplies the fallback from `raft.metrics()` when needed.
+fn ownership<'a>(
     state: &crate::raft::state_machine::NameServiceState,
     id: NodeId,
     fallback_voters: &[NodeId],
-) -> HashSet<RefKey> {
-    if !state.worker_eligible_voters.is_empty() {
-        return state
-            .queues
-            .keys()
-            .filter(|ref_key| owner(ref_key, &state.worker_eligible_voters) == Some(id))
-            .cloned()
-            .collect();
-    }
-    if fallback_voters.is_empty() {
-        return HashSet::new();
-    }
-    state
+    running: impl IntoIterator<Item = &'a RefKey>,
+) -> (HashSet<RefKey>, HashSet<RefKey>) {
+    let owns = |ref_key: &RefKey| {
+        if state.worker_eligible_voters.is_empty() {
+            owner(ref_key, fallback_voters) == Some(id)
+        } else {
+            owner(ref_key, &state.worker_eligible_voters) == Some(id)
+        }
+    };
+    let desired: HashSet<RefKey> = state
         .queues
         .keys()
-        .filter(|ref_key| owner(ref_key, fallback_voters) == Some(id))
+        .filter(|ref_key| owns(ref_key))
         .cloned()
+        .collect();
+    let kept = running
+        .into_iter()
+        .filter(|ref_key| !desired.contains(*ref_key) && owns(ref_key))
+        .cloned()
+        .collect();
+    (desired, kept)
+}
+
+/// The workers to tear down: those for branches this node no longer
+/// owns, and finished ones whose branch has no queue (an idle exit).
+fn workers_to_tear_down(
+    workers: &HashMap<RefKey, JoinHandle<()>>,
+    desired: &HashSet<RefKey>,
+    kept: &HashSet<RefKey>,
+) -> Vec<RefKey> {
+    workers
+        .iter()
+        .filter(|(key, handle)| {
+            !desired.contains(*key) && (!kept.contains(*key) || handle.is_finished())
+        })
+        .map(|(key, _)| key.clone())
         .collect()
 }
 
@@ -1743,15 +2193,19 @@ fn stage_failure(message: &str) -> WorkerError {
 }
 
 /// A `build_commit` failure the request itself caused — malformed input
-/// (400), a delta too large to ever commit (413), or a value that breaks a
-/// constraint the ledger holds (422: the datatype limit, a vector the index
-/// cannot store) — fails the same way on every attempt, so it poisons now
-/// instead of spending the retry budget. A lagging view can only miss such a
-/// constraint, never invent one, so a refusal stands after a refresh.
-/// Anything else can be rooted in this node's view (a commit or namespace
-/// conflict, policy or SHACL over lagging state, an index this node has not
-/// loaded: 503) and stays transient.
+/// (400), a delta too large to ever commit (413, poisoned with its own
+/// reason), or a value that breaks a constraint the ledger holds (422: the
+/// datatype limit, a vector the index cannot store) — fails the same way on
+/// every attempt, so it poisons now instead of spending the retry budget. A
+/// lagging view can only miss such a constraint, never invent one, so a
+/// refusal stands after a refresh. Novelty with no room yet waits for a
+/// build ([`WorkerError::NoveltyFull`]). Anything else can be rooted in this
+/// node's view (a commit or namespace conflict, policy or SHACL over lagging
+/// state, an index this node has not loaded: 503) and stays transient.
 fn build_commit_failure(err: ApiError) -> WorkerError {
+    if let Some(failure) = novelty_failure(&err) {
+        return failure;
+    }
     if matches!(
         &err,
         ApiError::Policy(fluree_db_api::PolicyError::ModifyDenied { .. })
@@ -1768,6 +2222,41 @@ fn build_commit_failure(err: ApiError) -> WorkerError {
             error: err.to_string(),
         }),
         _ => stage_failure(&format!("build_commit failed: {err}")),
+    }
+}
+
+/// A retention batch that failed to build. A batch whose head moved is
+/// recomputed, and one that finds novelty with no room until a build drains
+/// it is deferred, as outside a cluster; either is poisoned at once with the
+/// reason the submitting worker reads. Anything else fails as a transaction
+/// would.
+fn retention_failure(err: ApiError, expected_t: i64) -> WorkerError {
+    use fluree_db_api::retention::{DEFERRED, HEAD_MOVED};
+    if err.is_commit_conflict() {
+        return stage(PoisonReason::BodyMalformed {
+            error: format!("{HEAD_MOVED} (verified at t {expected_t}): {err}"),
+        });
+    }
+    if matches!(
+        crate::local::novelty_refusal(&err),
+        Some(crate::local::NoveltyRefusal::Drainable)
+    ) {
+        return stage(PoisonReason::BodyMalformed {
+            error: DEFERRED.to_string(),
+        });
+    }
+    build_commit_failure(err)
+}
+
+/// A novelty refusal: a delta too large for novelty however far it drains
+/// is poisoned with its own reason, and one that fits once it drains waits
+/// for a build.
+fn novelty_failure(err: &ApiError) -> Option<WorkerError> {
+    match crate::local::novelty_refusal(err)? {
+        crate::local::NoveltyRefusal::TooLarge => Some(stage(PoisonReason::NoveltyDeltaTooLarge {
+            error: err.to_string(),
+        })),
+        crate::local::NoveltyRefusal::Drainable => Some(WorkerError::NoveltyFull(err.to_string())),
     }
 }
 
@@ -1816,6 +2305,17 @@ pub enum WorkerError {
     /// `Transient`, then becomes `PoisonReason::PolicyViolation` if it persists.
     #[error("policy denied during staging: {0}")]
     PolicyDenied(String),
+    /// Novelty has no room for the staged transaction, and an index
+    /// build that drains it makes room: the entry waits at the queue
+    /// front rather than spending its staging attempts.
+    #[error("novelty full: {0}")]
+    NoveltyFull(String),
+    /// The ledger cannot be loaded because it is a ledger from before name
+    /// bindings that no leader of this release has bound yet: an older
+    /// leader is still leading a rolling upgrade. The entry waits at the
+    /// queue front for the binding (see [`Worker::awaits_binding`]).
+    #[error("ledger not bound yet: {0}")]
+    AwaitingBinding(String),
     /// `PoisonReason` is boxed so this enum stays small even though
     /// `PushCasFailed` carries two `Option<ContentId>`s — without
     /// the indirection every `Result<(), WorkerError>` in the worker
@@ -1863,12 +2363,6 @@ impl WorkerError {
     }
 }
 
-/// Output of a per-op staging path before consensus has confirmed
-/// the head advance. Carries the typed receipt the adapter delivers
-/// through the waiter map plus any local state install the worker
-/// should run *after* the publish succeeds — never before, so a
-/// failed publish leaves this node's Fluree cache at its pre-stage
-/// head.
 /// Whether the head an attempt publishes is a commit the attempt itself
 /// wrote, and so one this worker may release if a later attempt lands
 /// instead.
@@ -1883,9 +2377,31 @@ fn wrote_own_commit(installs: bool, receipt: &AppliedReceipt) -> bool {
         && !matches!(receipt, AppliedReceipt::Rebase(r) if r.fast_forward)
 }
 
+/// Output of a per-op staging path before consensus has confirmed
+/// the head advance. Carries the typed receipt the adapter delivers
+/// through the waiter map plus any local state install the worker
+/// should run *after* the publish succeeds — never before, so a
+/// failed publish leaves this node's Fluree cache at its pre-stage
+/// head.
+// Returned once per entry and destructured at once: boxing the commit
+// would allocate per commit for stack nobody keeps.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Staged {
+    /// A commit to publish as the branch head, or a no-op that republishes
+    /// the head the branch has.
+    Commit(StagedOutcome),
+    /// A transaction that changed nothing on a branch with no head:
+    /// completed by [`SmCommand::CompleteNoOp`] with this receipt.
+    NoOpWithoutHead(AppliedReceipt),
+}
+
 pub(crate) struct StagedOutcome {
     receipt: AppliedReceipt,
     install: Option<StagedStateInstall>,
+    /// What the views the commit was staged on present, captured when
+    /// they were read: one taken at publish would label older work with
+    /// a newer erasure generation, or give a branch its source's.
+    basis: WriteBasis,
 }
 
 /// Local state install owed once the publish succeeds. `None` when
@@ -1912,6 +2428,38 @@ mod tests {
 
     fn cid(seed: u8) -> ContentId {
         ContentId::new(ContentKind::Commit, &[seed])
+    }
+
+    /// A retention batch that finds novelty full is deferred whether novelty
+    /// is at its ceiling or the batch would cross it, as outside a cluster;
+    /// one too large for novelty however far it drains is refused.
+    #[test]
+    fn a_retention_batch_defers_on_novelty_that_drains() {
+        use fluree_db_api::{retention::DEFERRED, TransactError};
+        let deferred = |err: TransactError| {
+            let failure = retention_failure(ApiError::Transact(err), 4);
+            matches!(&failure, WorkerError::Stage(reason)
+                if matches!(&**reason, PoisonReason::BodyMalformed { error } if error == DEFERRED))
+        };
+        assert!(deferred(TransactError::NoveltyAtMax));
+        assert!(deferred(TransactError::NoveltyWouldExceed {
+            current_bytes: 60,
+            delta_bytes: 50,
+            max_bytes: 100,
+        }));
+        let too_large = retention_failure(
+            ApiError::Transact(TransactError::NoveltyWouldExceed {
+                current_bytes: 0,
+                delta_bytes: 100,
+                max_bytes: 100,
+            }),
+            4,
+        );
+        assert!(
+            matches!(&too_large, WorkerError::Stage(reason)
+                if matches!(**reason, PoisonReason::NoveltyDeltaTooLarge { .. })),
+            "{too_large:?}"
+        );
     }
 
     #[test]
@@ -2051,6 +2599,59 @@ mod tests {
         assert!(!WorkerError::Transient("backend blip".into()).is_rejection());
     }
 
+    /// Admits a commit only under the branch's live fence, as the raft
+    /// publisher's precheck does, and records every fence presented.
+    #[derive(Debug, Default)]
+    struct FencedPublisher {
+        live: Option<fluree_db_nameservice::Fence>,
+        presented: std::sync::Mutex<Vec<Option<fluree_db_nameservice::Fence>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommitPublisher for FencedPublisher {
+        async fn publish_commit_fenced(
+            &self,
+            ledger_id: &str,
+            basis: WriteBasis,
+            _commit_t: i64,
+            _commit_id: &ContentId,
+        ) -> fluree_db_nameservice::Result<()> {
+            let fence = basis.fence;
+            self.presented.lock().unwrap().push(fence);
+            if fence.is_some() && fence == self.live {
+                Ok(())
+            } else {
+                Err(NameServiceError::fenced(ledger_id))
+            }
+        }
+
+        fn publishing_ledger_id(&self, ledger_id: &str) -> Option<String> {
+            Some(ledger_id.to_string())
+        }
+    }
+
+    struct NoPoison;
+
+    #[async_trait::async_trait]
+    impl QueueOutcomePublisher for NoPoison {
+        async fn poison_queue_entry(
+            &self,
+            _ref_key: &RefKey,
+            _queue_id: u64,
+            _reason: PoisonReason,
+        ) -> Result<(), QueuePoisonError> {
+            Ok(())
+        }
+
+        async fn complete_no_op(
+            &self,
+            _ref_key: &RefKey,
+            _queue_id: u64,
+        ) -> Result<(), NameServiceError> {
+            Ok(())
+        }
+    }
+
     /// A publisher whose first `unanswered` calls end with no outcome, as
     /// when the leader is down, and which records every commit offered.
     #[derive(Debug)]
@@ -2059,11 +2660,12 @@ mod tests {
         offered: std::sync::Mutex<Vec<ContentId>>,
     }
 
-    #[async_trait]
+    #[async_trait::async_trait]
     impl CommitPublisher for UnansweredPublisher {
-        async fn publish_commit(
+        async fn publish_commit_fenced(
             &self,
             _ledger_id: &str,
+            _basis: WriteBasis,
             _commit_t: i64,
             commit_id: &ContentId,
         ) -> fluree_db_nameservice::Result<()> {
@@ -2082,33 +2684,17 @@ mod tests {
         }
     }
 
-    struct NoPoison;
-
-    #[async_trait]
-    impl QueuePoisonPublisher for NoPoison {
-        async fn poison_queue_entry(
-            &self,
-            _ref_key: &RefKey,
-            queue_id: u64,
-            reason: PoisonReason,
-        ) -> Result<(), QueuePoisonError> {
-            panic!("entry {queue_id} poisoned: {reason:?}");
-        }
-    }
-
     /// While the leader is unreachable each pass stages a fresh commit,
     /// whose blob is kept in case it became the head. Once a later
     /// commit takes the entry, the earlier ones can never land and are
     /// released.
     #[tokio::test]
     async fn commits_whose_publish_went_unanswered_are_released_once_one_lands() {
-        let ledger_id = "test/db:main";
         let fluree = Arc::new(fluree_db_api::FlureeBuilder::memory().build_memory());
         fluree
-            .create_ledger(ledger_id)
+            .create_ledger("test/db")
             .await
             .expect("create ledger");
-        let store = fluree.content_store(ledger_id);
         let envelope = QueuedRequest::Transact(Box::new(QueuedTransact {
             body: TransactionBody::JsonLdInsert(json!({
                 "@id": "http://example.org/s",
@@ -2120,29 +2706,36 @@ mod tests {
             governance: GovernanceOptions::default(),
             submission: None,
         }));
-        let request_cid = store
-            .put(ContentKind::Txn, &envelope.to_bytes().expect("encode"))
-            .await
-            .expect("store the envelope");
-        let entry = enqueued_entry(1, request_cid, BodyKind::JsonLdInsert);
         let mut state = NameServiceState::default();
-        install_queue(&mut state, "test/db", "main", vec![entry.clone()]);
         let publisher = Arc::new(UnansweredPublisher {
             unanswered: 2,
             offered: std::sync::Mutex::default(),
         });
+        let state = Arc::new(RwLock::new(std::mem::take(&mut state)));
         let worker = Worker::new(
             RefKey::new("test/db", "main"),
-            SharedState::view_of(Arc::new(RwLock::new(state))),
+            SharedState::view_of(Arc::clone(&state)),
             PublishingChannel {
                 commits: Arc::clone(&publisher) as Arc<dyn CommitPublisher>,
-                poison: Arc::new(NoPoison),
+                outcomes: Arc::new(NoPoison),
                 staged_receipts: Arc::new(StagedReceiptMap::default()),
             },
             StagingContext {
                 fluree: Arc::clone(&fluree),
                 index_config: fluree_db_api::server_defaults::default_index_config(),
             },
+        );
+        let store = fluree.content_store(&worker.storage_namespace().await.unwrap());
+        let request_cid = store
+            .put(ContentKind::Txn, &envelope.to_bytes().expect("encode"))
+            .await
+            .expect("store the envelope");
+        let entry = enqueued_entry(1, request_cid, BodyKind::JsonLdInsert);
+        install_queue(
+            &mut *state.write().await,
+            "test/db",
+            "main",
+            vec![entry.clone()],
         );
 
         for _ in 0..2 {
@@ -2172,28 +2765,400 @@ mod tests {
         }
     }
 
-    /// A fast-forward rebase publishes the source branch's head, which the
-    /// worker never wrote, so a later attempt landing must not release it.
-    #[test]
-    fn a_fast_forward_rebase_publishes_no_commit_of_its_own() {
-        let rebase = |fast_forward| {
-            AppliedReceipt::Rebase(crate::raft::staged_receipt::RebaseApplied {
-                commit_id: cid(2),
-                commit_t: 2,
-                fast_forward,
-                replayed: usize::from(!fast_forward),
-                skipped: 0,
-                conflicts: 0,
-                failures: 0,
-                total_commits: 1,
-                source_head_t: 2,
-                source_head_id: cid(2),
-                strategy: Default::default(),
+    /// A worker over `test/db:main` whose replicated fence is `live`,
+    /// `frozen` or not, publishing through a [`FencedPublisher`].
+    fn fenced_worker(live: u64, frozen: bool) -> (Worker, Arc<FencedPublisher>) {
+        let (worker, publisher, _) = fenced_worker_and_state(live, frozen);
+        (worker, publisher)
+    }
+
+    fn fenced_worker_and_state(
+        live: u64,
+        frozen: bool,
+    ) -> (Worker, Arc<FencedPublisher>, Arc<RwLock<NameServiceState>>) {
+        let key = RefKey::new("test/db", "main");
+        let mut state = NameServiceState::default();
+        state.fences.insert(
+            key.clone(),
+            crate::raft::state_machine::FenceState {
+                fence: live,
+                frozen,
+                source_branch: None,
+                children: 0,
+            },
+        );
+        let publisher = Arc::new(FencedPublisher {
+            live: (!frozen).then(|| fluree_db_nameservice::Fence::from_u64(live)),
+            ..Default::default()
+        });
+        let state = Arc::new(RwLock::new(state));
+        let worker = Worker::new(
+            key,
+            SharedState::view_of(Arc::clone(&state)),
+            PublishingChannel {
+                commits: Arc::clone(&publisher) as _,
+                outcomes: Arc::new(NoPoison),
+                staged_receipts: Arc::new(StagedReceiptMap::default()),
+            },
+            StagingContext {
+                fluree: Arc::new(fluree_db_api::FlureeBuilder::memory().build_memory()),
+                index_config: fluree_db_api::server_defaults::default_index_config(),
+            },
+        );
+        (worker, publisher, state)
+    }
+
+    /// A commit staged on a state cached from another activation of the
+    /// ledger presents that state's fence, is refused, and is re-staged
+    /// rather than published under the live fence.
+    #[tokio::test]
+    async fn a_stage_on_another_activations_state_is_refused_and_restaged() {
+        use fluree_db_nameservice::Fence;
+        let (worker, publisher) = fenced_worker(2, false);
+
+        let stale = worker
+            .publish_head_advance(cid(1), 5, WriteBasis::fenced(Some(Fence::from_u64(1))))
+            .await;
+        assert!(matches!(stale, Err(WorkerError::Lagged(_))), "{stale:?}");
+        assert_eq!(
+            *publisher.presented.lock().unwrap(),
+            [Some(Fence::from_u64(1))]
+        );
+
+        // Restaged on the live activation's state, it lands.
+        worker
+            .publish_head_advance(cid(1), 5, WriteBasis::fenced(Some(Fence::from_u64(2))))
+            .await
+            .unwrap();
+    }
+
+    /// A fast-forward merge installs no state to take what its publish
+    /// presents from, and a rebased state is the source's: each carries its
+    /// target's record as it was prepared against, with the source view's
+    /// generation.
+    #[tokio::test]
+    async fn merges_and_rebases_present_the_target_they_were_prepared_on() {
+        let fluree = Arc::new(fluree_db_api::FlureeBuilder::memory().build_memory());
+        let doc =
+            |id: &str| json!({"@context": {"ex": "http://example.org/"}, "@id": id, "ex:n": 1});
+        let main = fluree.create_ledger("test/db").await.unwrap();
+        fluree.insert(main, &doc("ex:a")).await.unwrap();
+        fluree
+            .create_branch("test/db", "dev", None, None)
+            .await
+            .unwrap();
+        let main = fluree.ledger("test/db:main").await.unwrap();
+        fluree.insert(main, &doc("ex:b")).await.unwrap();
+
+        let ns = fluree.nameservice();
+        let dev = ns.lookup("test/db:dev").await.unwrap().unwrap();
+        let source = ns.lookup("test/db:main").await.unwrap().unwrap();
+        assert_ne!(
+            dev.fence, source.fence,
+            "the branches' fences tell them apart"
+        );
+        let expected = dev
+            .write_basis()
+            .with_source(&source, source.erasure_generation);
+
+        let worker = Worker::new(
+            RefKey::new("test/db", "dev"),
+            SharedState::view_of(Arc::new(RwLock::new(NameServiceState::new()))),
+            PublishingChannel {
+                commits: Arc::new(FencedPublisher::default()),
+                outcomes: Arc::new(NoPoison),
+                staged_receipts: Arc::new(StagedReceiptMap::default()),
+            },
+            StagingContext {
+                fluree: Arc::clone(&fluree),
+                index_config: fluree_db_api::server_defaults::default_index_config(),
+            },
+        );
+
+        let rebased = worker
+            .process_rebase(QueuedRebase {
+                strategy: fluree_db_api::ConflictStrategy::default(),
+                submission: None,
             })
+            .await
+            .unwrap();
+        assert!(
+            matches!(&rebased.receipt, AppliedReceipt::Rebase(r) if r.fast_forward),
+            "a fast-forward rebase"
+        );
+        assert_eq!(rebased.basis, expected);
+        drop(rebased);
+
+        let merged = worker
+            .process_merge(QueuedMerge {
+                source_branch: "main".into(),
+                target_branch: Some("dev".into()),
+                strategy: fluree_db_api::ConflictStrategy::default(),
+                submission: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(&merged.receipt, AppliedReceipt::Merge(m) if m.fast_forward),
+            "a fast-forward merge"
+        );
+        assert!(merged.install.is_none());
+        assert_eq!(merged.basis, expected);
+    }
+
+    /// A ledger an older release created and no leader of this one has bound
+    /// yet cannot be loaded here; the entry waits for the binding instead of
+    /// recording a failure under its key. A ledger this release cannot load
+    /// for any other reason (fenced, bound, dropped, or under a name it
+    /// refuses) fails as before.
+    #[tokio::test]
+    async fn a_ledger_awaiting_its_binding_waits_rather_than_failing() {
+        let stage = |ledger_name: &'static str, prepare: fn(&mut NameServiceState, &RefKey)| async move {
+            let key = RefKey::new(ledger_name, "main");
+            let mut state = NameServiceState::default();
+            state.ledgers.insert(
+                ledger_name.into(),
+                crate::raft::state_machine::LedgerRecord {
+                    created_at_millis: 1,
+                    created_index: 1,
+                    branches: vec!["main".into()],
+                },
+            );
+            prepare(&mut state, &key);
+            let worker = Worker::new(
+                key,
+                SharedState::view_of(Arc::new(RwLock::new(state))),
+                PublishingChannel {
+                    commits: Arc::new(FencedPublisher::default()) as _,
+                    outcomes: Arc::new(NoPoison),
+                    staged_receipts: Arc::new(StagedReceiptMap::default()),
+                },
+                StagingContext {
+                    fluree: Arc::new(fluree_db_api::FlureeBuilder::memory().build_memory()),
+                    index_config: fluree_db_api::server_defaults::default_index_config(),
+                },
+            );
+            let QueuedRequest::Transact(transact) = sample_transact_envelope() else {
+                unreachable!()
+            };
+            match worker.stage_and_persist(*transact).await {
+                Err(e) => e,
+                Ok(_) => panic!("{ledger_name}: the ledger does not load here"),
+            }
         };
-        assert!(!wrote_own_commit(true, &rebase(true)));
-        assert!(wrote_own_commit(true, &rebase(false)), "a replay it wrote");
-        assert!(!wrote_own_commit(false, &rebase(false)), "no install");
+
+        let unbound = stage("test/legacy", |_, _| {}).await;
+        assert!(
+            matches!(unbound, WorkerError::AwaitingBinding(_)),
+            "{unbound:?}"
+        );
+
+        let fenced = stage("test/fenced", |state, key| {
+            state.fences.insert(
+                key.clone(),
+                crate::raft::state_machine::FenceState {
+                    fence: 7,
+                    frozen: false,
+                    source_branch: None,
+                    children: 0,
+                },
+            );
+        })
+        .await;
+        assert!(matches!(fenced, WorkerError::Transient(_)), "{fenced:?}");
+
+        let bound = stage("test/bound", |state, key| {
+            state.bindings.insert(
+                key.ledger_name.clone(),
+                crate::raft::state_machine::VersionedJson {
+                    version: 1,
+                    json: Some(r#"{"instance":"01JB8ZK4X5Y6Z7A8B9C0D1E2F3"}"#.into()),
+                },
+            );
+        })
+        .await;
+        assert!(matches!(bound, WorkerError::Transient(_)), "{bound:?}");
+
+        let refused = stage("test/at@name", |_, _| {}).await;
+        assert!(matches!(refused, WorkerError::Transient(_)), "{refused:?}");
+
+        let dropped = stage("test/dropped", |state, key| {
+            state.retracted.insert(key.clone());
+        })
+        .await;
+        assert!(matches!(dropped, WorkerError::Transient(_)), "{dropped:?}");
+    }
+
+    /// A revert, push, merge or rebase on a ledger awaiting its binding
+    /// waits for it as a transaction does, rather than recording a failure
+    /// under its key.
+    #[tokio::test]
+    async fn every_kind_on_a_ledger_awaiting_its_binding_waits() {
+        let mut state = NameServiceState::default();
+        state.ledgers.insert(
+            "test/legacy".into(),
+            crate::raft::state_machine::LedgerRecord {
+                created_at_millis: 1,
+                created_index: 1,
+                branches: vec!["main".into()],
+            },
+        );
+        let worker = Worker::new(
+            RefKey::new("test/legacy", "main"),
+            SharedState::view_of(Arc::new(RwLock::new(state))),
+            PublishingChannel {
+                commits: Arc::new(FencedPublisher::default()) as _,
+                outcomes: Arc::new(NoPoison),
+                staged_receipts: Arc::new(StagedReceiptMap::default()),
+            },
+            StagingContext {
+                fluree: Arc::new(fluree_db_api::FlureeBuilder::memory().build_memory()),
+                index_config: fluree_db_api::server_defaults::default_index_config(),
+            },
+        );
+        let strategy = fluree_db_api::ConflictStrategy::default;
+        // The node that accepted the push stored its commit before enqueueing.
+        let stored = worker
+            .staging
+            .fluree
+            .content_store(&worker.storage_namespace().await.unwrap())
+            .put(ContentKind::Commit, b"a pushed commit")
+            .await
+            .unwrap();
+        let push = QueuedPush {
+            commit_cids: vec![stored],
+            blobs: HashMap::new(),
+            governance: GovernanceOptions::default(),
+            submission: None,
+        };
+        let outcomes = [
+            (
+                "revert",
+                worker
+                    .process_revert(QueuedRevert {
+                        selection: fluree_db_api::RevertSelection::single(
+                            fluree_db_api::CommitRef::Exact(cid(1)),
+                        ),
+                        strategy: fluree_db_api::ConflictStrategy::Abort,
+                        submission: None,
+                    })
+                    .await
+                    .err(),
+            ),
+            ("push", worker.process_push(push).await.err()),
+            (
+                "merge",
+                worker
+                    .process_merge(QueuedMerge {
+                        source_branch: "dev".into(),
+                        target_branch: Some("main".into()),
+                        strategy: strategy(),
+                        submission: None,
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "rebase",
+                worker
+                    .process_rebase(QueuedRebase {
+                        strategy: strategy(),
+                        submission: None,
+                    })
+                    .await
+                    .err(),
+            ),
+        ];
+        for (kind, outcome) in outcomes {
+            // The ledger does not load, rather than anything about the request.
+            assert!(
+                matches!(&outcome, Some(WorkerError::AwaitingBinding(message))
+                    if message.to_lowercase().contains("not found")),
+                "{kind}: {outcome:?}"
+            );
+        }
+    }
+
+    /// An entry waiting at the queue front is staged again once its branch's
+    /// index moves, and otherwise only every [`WAIT_RESTAGE_INTERVAL`]. It
+    /// stops waiting once it is no longer at the front.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_entry_restages_on_a_new_index_and_stops_once_cleared() {
+        let (worker, _, state) = fenced_worker_and_state(1, false);
+        let key = RefKey::new("test/db", "main");
+        let set_index = |state: &mut NameServiceState, t: i64| {
+            state.refs.insert(
+                key.clone(),
+                crate::raft::state_machine::RefEntry {
+                    head: cid(1),
+                    t: 5,
+                    last_advanced_at_millis: 1,
+                    last_advanced_index: 1,
+                    index: Some(crate::raft::state_machine::IndexState { head: cid(2), t }),
+                    source_branch: None,
+                    branches: 0,
+                },
+            );
+        };
+        {
+            let mut state = state.write().await;
+            set_index(&mut state, 2);
+            state.queues.insert(
+                key.clone(),
+                VecDeque::from([enqueued_entry(7, cid(3), BodyKind::JsonLdInsert)]),
+            );
+        }
+        let signal = || async { wait_signal(&*state.read().await, &key) };
+
+        let started = tokio::time::Instant::now();
+        assert!(worker.wait_to_restage(7, signal().await).await);
+        assert!(
+            started.elapsed() >= WAIT_RESTAGE_INTERVAL,
+            "nothing changed: {:?}",
+            started.elapsed()
+        );
+
+        let staged_at = signal().await;
+        let started = tokio::time::Instant::now();
+        let waiting = worker.wait_to_restage(7, staged_at);
+        let publish = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            set_index(&mut *state.write().await, 4);
+        };
+        let (restage, ()) = tokio::join!(waiting, publish);
+        assert!(restage);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let staged_at = signal().await;
+        let waiting = worker.wait_to_restage(7, staged_at);
+        let clear = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            state.write().await.queues.remove(&key);
+        };
+        let (restage, ()) = tokio::join!(waiting, clear);
+        assert!(!restage, "a cleared entry is not staged again");
+    }
+
+    /// A branch frozen since takes no commit: the entry is poisoned, not
+    /// re-staged forever.
+    #[tokio::test]
+    async fn a_commit_to_a_frozen_branch_is_poisoned() {
+        let (worker, _) = fenced_worker(2, true);
+        let frozen = worker
+            .publish_head_advance(
+                cid(1),
+                5,
+                WriteBasis::fenced(Some(fluree_db_nameservice::Fence::from_u64(2))),
+            )
+            .await;
+        assert!(
+            matches!(&frozen, Err(WorkerError::Stage(reason)) if matches!(**reason, PoisonReason::LedgerNotFound { .. })),
+            "{frozen:?}"
+        );
     }
 
     #[test]
@@ -2241,17 +3206,115 @@ mod tests {
             .and_then(|queue| queue.front().cloned())
     }
 
-    /// Drive [`desired_owners`] through the same lock acquisition the
-    /// supervisor's async wrapper does. Reads `worker_eligible_voters`
-    /// from the shared state when populated; otherwise uses
-    /// `fallback_voters` (the test stand-in for raft membership).
+    /// Drive [`ownership`]'s desired set through the same lock
+    /// acquisition the supervisor's async wrapper does. Reads
+    /// `worker_eligible_voters` from the shared state when populated;
+    /// otherwise uses `fallback_voters` (the test stand-in for raft
+    /// membership).
     async fn desired_owners_under_lock(
         shared: &SharedState,
         id: NodeId,
         fallback_voters: &[NodeId],
     ) -> HashSet<RefKey> {
         let state = shared.read().await;
-        desired_owners(&state, id, fallback_voters)
+        ownership(&state, id, fallback_voters, []).0
+    }
+
+    /// A branch whose queue drained keeps its running worker while this
+    /// node owns it; one owned elsewhere does not. Neither is desired:
+    /// nothing spawns for a branch without a queue.
+    #[tokio::test]
+    async fn a_drained_branch_keeps_its_running_worker_while_owned_here() {
+        let mut state = NameServiceState::default();
+        install_queue(
+            &mut state,
+            "test/db",
+            "queued",
+            vec![enqueued_entry(7, cid(1), BodyKind::JsonLdInsert)],
+        );
+        state.worker_eligible_voters = [1, 2].into_iter().collect();
+        let voters = [1u64, 2];
+        let owned_by = |id: NodeId| {
+            (0..)
+                .map(|i| RefKey::new("test/db", format!("drained-{i}")))
+                .find(|key| owner(key, &voters) == Some(id))
+                .unwrap()
+        };
+        let (mine, theirs) = (owned_by(1), owned_by(2));
+        let queued = RefKey::new("test/db", "queued");
+        let running = [mine.clone(), theirs.clone(), queued.clone()];
+
+        let (desired, kept) = ownership(&state, 1, &[], &running);
+        let (expected_desired, expected_kept) = if owner(&queued, &voters) == Some(1) {
+            (HashSet::from([queued]), HashSet::from([mine]))
+        } else {
+            (HashSet::new(), HashSet::from([mine]))
+        };
+        assert_eq!(desired, expected_desired);
+        assert_eq!(kept, expected_kept, "{theirs:?} is owned elsewhere");
+    }
+
+    /// A worker whose branch has no queue returns once it has stayed
+    /// without one for [`IDLE_EXIT`], and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_returns_once_its_branch_stays_without_a_queue() {
+        let (worker, _) = fenced_worker(1, false);
+        let run = tokio::spawn(worker.run());
+        tokio::time::sleep(IDLE_EXIT - POLL_INTERVAL * 2).await;
+        assert!(!run.is_finished(), "returned before IDLE_EXIT");
+        tokio::time::timeout(POLL_INTERVAL * 4, run)
+            .await
+            .expect("returned once idle")
+            .expect("ran to completion");
+    }
+
+    /// An idle worker waits on its wake and reads no replicated state
+    /// meanwhile: nothing of its is queued on that state's lock, which every
+    /// apply takes for writing.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_worker_reads_no_state_until_woken() {
+        let (worker, _, state) = fenced_worker_and_state(1, false);
+        let run = tokio::spawn(worker.run());
+        tokio::time::sleep(POLL_INTERVAL / 2).await;
+
+        let applying = state.write().await;
+        tokio::time::sleep(IDLE_EXIT / 2).await;
+        // Releasing the lock hands it to a read already queued.
+        drop(applying);
+        assert!(
+            state.try_write().is_ok(),
+            "an idle worker read the state between wakes"
+        );
+        run.abort();
+    }
+
+    /// Teardown takes a worker whose branch moved elsewhere and reaps a
+    /// finished one kept for a drained branch; a live worker kept for a
+    /// drained branch, and a desired one, keep running.
+    #[tokio::test]
+    async fn teardown_spares_a_live_worker_kept_for_a_drained_branch() {
+        use std::future::pending;
+
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let key = |name: &str| RefKey::new("ledger", name);
+        let mut workers = HashMap::new();
+        workers.insert(key("desired"), tokio::spawn(pending::<()>()));
+        workers.insert(key("drained"), tokio::spawn(pending::<()>()));
+        workers.insert(key("idle-exited"), finished);
+        workers.insert(key("moved"), tokio::spawn(pending::<()>()));
+        let desired = HashSet::from([key("desired")]);
+        let kept = HashSet::from([key("drained"), key("idle-exited")]);
+
+        let mut torn_down = super::workers_to_tear_down(&workers, &desired, &kept);
+        torn_down.sort_by(|a, b| a.branch.cmp(&b.branch));
+        assert_eq!(torn_down, [key("idle-exited"), key("moved")]);
+
+        for (_, handle) in workers.drain() {
+            handle.abort();
+        }
     }
 
     /// A worker only ever takes the front of its own branch — never

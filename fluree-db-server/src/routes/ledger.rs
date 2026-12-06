@@ -9,14 +9,16 @@ use crate::telemetry::{
     create_request_span, extract_request_id, extract_trace_id, set_span_error_code,
 };
 use axum::extract::{Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use fluree_db_api::wire::{
-    ReindexRequest, ReindexResponse, SweepPlanResponse, SweepRequest, SweepResponse,
+    IndexRequest, IndexResponse, ReindexRequest, ReindexResponse, SweepPlanResponse, SweepRequest,
+    SweepResponse,
 };
 use fluree_db_api::{
     ApiError, BranchDropReport, DropMode, DropNamedGraphReport, DropReport, DropStatus,
+    DroppedData, DroppedLedgerInfo, DroppedLedgerState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -64,6 +66,9 @@ fn compute_tx_id(body: &JsonValue) -> String {
 ///
 /// Request body:
 /// - `ledger`: Required ledger alias (e.g., "mydb" or "mydb:main")
+/// - `lists`: Optional, `"compact"` (the default) or `"rdf"`: how the ledger
+///   stores lists, fixed for its life. `"rdf"` records it in the ledger's
+///   config by its first transaction, so the ledger starts at `t` 1.
 ///
 /// Returns 201 Created on success, 409 Conflict if ledger already exists.
 /// In peer mode, forwards the request to the transaction server.
@@ -130,13 +135,13 @@ async fn create_local(state: Arc<AppState>, request: Request) -> Result<impl Int
         if let Some(obj) = body.as_object() {
             let unexpected: Vec<&str> = obj
                 .keys()
-                .filter(|k| k.as_str() != "ledger")
+                .filter(|k| !matches!(k.as_str(), "ledger" | "lists"))
                 .map(String::as_str)
                 .collect();
             if !unexpected.is_empty() {
                 let err = ServerError::bad_request(format!(
                     "Unexpected field(s) in create request: {}. \
-                     POST /fluree/create only accepts the `ledger` field and creates an empty ledger. \
+                     POST /fluree/create only accepts the `ledger` and `lists` fields and creates an empty ledger. \
                      To add initial data, use POST /fluree/insert or /fluree/upsert after creation.",
                     unexpected.join(", ")
                 ));
@@ -148,6 +153,20 @@ async fn create_local(state: Arc<AppState>, request: Request) -> Result<impl Int
                 return Err(err);
             }
         }
+
+        let list_storage = match body.get("lists") {
+            None => fluree_db_api::ListStorage::Compact,
+            Some(value) => match value.as_str() {
+                Some("compact") => fluree_db_api::ListStorage::Compact,
+                Some("rdf") => fluree_db_api::ListStorage::Rdf,
+                _ => {
+                    set_span_error_code(&span, "error:BadRequest");
+                    return Err(ServerError::bad_request(
+                        "`lists` is \"compact\" or \"rdf\"".to_string(),
+                    ));
+                }
+            },
+        };
 
         // Compute tx-id from the request body
         let tx_id = compute_tx_id(&body);
@@ -165,14 +184,51 @@ async fn create_local(state: Arc<AppState>, request: Request) -> Result<impl Int
         };
         let ledger_id = ledger.ledger_id().to_string();
 
+        // A ledger storing RDF lists records that by its first transaction,
+        // through the committer, as any write is.
+        let (t, commit) = match fluree_db_api::list_storage_txn(&ledger_id, list_storage) {
+            None => (
+                0,
+                CommitInfo {
+                    commit_id: None, // genesis has no commit
+                    hash: String::new(),
+                },
+            ),
+            Some(txn) => {
+                let request = fluree_db_consensus::TransactionRequest {
+                    idempotency_key: None,
+                    ledger_id: ledger_id.clone(),
+                    body: fluree_db_consensus::TransactionBody::JsonLdInsert(txn),
+                    txn_opts: Default::default(),
+                    commit_opts: Default::default(),
+                    tracking: None,
+                    governance: Default::default(),
+                };
+                let receipt = state.committer.transact(request).await.map_err(|err| {
+                    set_span_error_code(&span, "error:InvalidTransaction");
+                    tracing::error!(error = %err, "recording the list storage failed");
+                    let err = submission_error_to_server_error(err);
+                    ServerError::Api(fluree_db_api::ApiError::http(
+                        err.status_code().as_u16(),
+                        fluree_db_api::list_storage_unrecorded(&ledger_id, &err),
+                    ))
+                })?;
+                let id = receipt.commit.commit_id.to_string();
+                (
+                    receipt.commit.t,
+                    CommitInfo {
+                        commit_id: Some(id.clone()),
+                        hash: id,
+                    },
+                )
+            }
+        };
+
         let response = CreateResponse {
             ledger_id: ledger_id.clone(),
-            t: 0,
+            t,
             tx_id,
-            commit: CommitInfo {
-                commit_id: None, // genesis has no commit
-                hash: String::new(),
-            },
+            commit,
         };
 
         tracing::info!(status = "success", "ledger created");
@@ -210,6 +266,17 @@ pub struct DropResponse {
     /// Warnings (if any)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The dropped ledger's instance, by which a soft-dropped ledger is
+    /// restored or purged. Absent for a graph source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Whether the name is free for a new ledger. Absent for a graph source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_released: Option<bool>,
+    /// What became of the data: `retained`, `deleted`, or `deleting` when a
+    /// purge must be retried to finish.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<&'static str>,
 }
 
 impl From<DropReport> for DropResponse {
@@ -238,6 +305,13 @@ impl From<DropReport> for DropResponse {
             files_deleted,
             branches_dropped,
             warnings: report.warnings,
+            instance: report.instance.map(|i| i.to_string()),
+            name_released: Some(report.name_released),
+            data: report.data.map(|d| match d {
+                DroppedData::Retained => "retained",
+                DroppedData::Deleted => "deleted",
+                DroppedData::Deleting => "deleting",
+            }),
         }
     }
 }
@@ -352,6 +426,9 @@ async fn drop_local(state: Arc<AppState>, request: Request) -> Result<Json<DropR
                 files_deleted,
                 branches_dropped: Vec::new(),
                 warnings: gs_report.warnings,
+                instance: None,
+                name_released: None,
+                data: None,
             }));
         }
 
@@ -360,6 +437,197 @@ async fn drop_local(state: Arc<AppState>, request: Request) -> Result<Json<DropR
     }
     .instrument(span)
     .await
+}
+
+// =============================================================================
+// Dropped ledgers
+// =============================================================================
+
+/// A dropped ledger held in the registry.
+#[derive(Serialize)]
+pub struct DroppedLedgerResponse {
+    /// Restore or purge it by this id.
+    pub instance: String,
+    /// The name it was dropped under.
+    pub name: String,
+    /// Milliseconds since the Unix epoch.
+    pub dropped_at: i64,
+    /// `dropped`, or `restoring` / `purging` when that operation must be
+    /// retried to finish.
+    pub state: &'static str,
+    pub branches: Vec<String>,
+}
+
+impl From<DroppedLedgerInfo> for DroppedLedgerResponse {
+    fn from(info: DroppedLedgerInfo) -> Self {
+        Self {
+            instance: info.instance.to_string(),
+            name: info.name,
+            dropped_at: info.dropped_at,
+            state: match info.state {
+                DroppedLedgerState::Dropped => "dropped",
+                DroppedLedgerState::Restoring => "restoring",
+                DroppedLedgerState::Purging => "purging",
+            },
+            branches: info.branches,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct DroppedListResponse {
+    /// Most recently dropped first.
+    pub dropped: Vec<DroppedLedgerResponse>,
+}
+
+/// Names one dropped ledger.
+#[derive(Deserialize)]
+pub struct DroppedRequest {
+    pub instance: String,
+}
+
+async fn dropped_request(request: Request) -> Result<DroppedRequest> {
+    let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| ServerError::bad_request(format!("Failed to read body: {e}")))?;
+    serde_json::from_slice(&body)
+        .map_err(|e| ServerError::bad_request(format!("Invalid JSON: {e}")))
+}
+
+/// List dropped ledgers
+///
+/// GET /fluree/dropped
+pub async fn list_dropped(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if state.config.server_role == ServerRole::Peer {
+        return forward_write_request(&state, request).await;
+    }
+    async {
+        let dropped = state
+            .fluree
+            .list_dropped()
+            .await
+            .map_err(ServerError::Api)?;
+        Ok::<_, ServerError>(Json(DroppedListResponse {
+            dropped: dropped.into_iter().map(Into::into).collect(),
+        }))
+    }
+    .await
+    .into_response()
+}
+
+/// Restore a dropped ledger under the name it was dropped under
+///
+/// POST /fluree/dropped/restore `{"instance": "..."}`
+pub async fn restore_dropped(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if state.config.server_role == ServerRole::Peer {
+        return forward_write_request(&state, request).await;
+    }
+    async {
+        let req = dropped_request(request).await?;
+        let restored = state
+            .fluree
+            .restore_dropped(&req.instance)
+            .await
+            .map_err(ServerError::Api)?;
+        tracing::info!(ledger = %restored.name, instance = %restored.instance, "dropped ledger restored");
+        Ok::<_, ServerError>(Json(DroppedLedgerResponse::from(restored)))
+    }
+    .await
+    .into_response()
+}
+
+/// Delete a dropped ledger's data
+///
+/// POST /fluree/dropped/purge `{"instance": "..."}`
+pub async fn purge_dropped(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if state.config.server_role == ServerRole::Peer {
+        return forward_write_request(&state, request).await;
+    }
+    async {
+        let req = dropped_request(request).await?;
+        let report = state
+            .fluree
+            .purge_dropped(&req.instance)
+            .await
+            .map_err(ServerError::Api)?;
+        tracing::info!(ledger = %report.ledger_id, instance = %req.instance, "dropped ledger purged");
+        let mut response = DropResponse::from(report);
+        response.status = "purged".to_string();
+        Ok::<_, ServerError>(Json(response))
+    }
+    .await
+    .into_response()
+}
+
+/// Asks for an orphan sweep; `dry_run` only reports what it would delete.
+#[derive(Deserialize, Default)]
+pub struct OrphanSweepRequest {
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Serialize)]
+pub struct OrphanSweepResponse {
+    pub dry_run: bool,
+    /// Each unreferenced instance folder, `{name}/@{instance}`.
+    pub orphans: Vec<OrphanResponse>,
+    pub files_deleted: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct OrphanResponse {
+    pub root: String,
+    pub files: usize,
+}
+
+/// Delete instance folders no ledger or dropped ledger references
+///
+/// POST /fluree/dropped/sweep `{"dry_run": bool}` (body optional)
+///
+/// Runs where the nameservice that owns the storage is: a peer forwards.
+pub async fn sweep_orphans(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if state.config.server_role == ServerRole::Peer {
+        return forward_write_request(&state, request).await;
+    }
+    async {
+        let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
+            .await
+            .map_err(|e| ServerError::bad_request(format!("Failed to read body: {e}")))?;
+        let req: OrphanSweepRequest = if body.is_empty() {
+            OrphanSweepRequest::default()
+        } else {
+            serde_json::from_slice(&body)
+                .map_err(|e| ServerError::bad_request(format!("Invalid JSON: {e}")))?
+        };
+        let report = state
+            .fluree
+            .sweep_orphan_instances(req.dry_run)
+            .await
+            .map_err(ServerError::Api)?;
+        tracing::info!(
+            dry_run = report.dry_run,
+            orphans = report.orphans.len(),
+            files_deleted = report.artifacts_deleted,
+            "orphan sweep"
+        );
+        Ok::<_, ServerError>(Json(OrphanSweepResponse {
+            dry_run: report.dry_run,
+            orphans: report
+                .orphans
+                .into_iter()
+                .map(|o| OrphanResponse {
+                    root: o.root.to_string(),
+                    files: o.artifacts,
+                })
+                .collect(),
+            files_deleted: report.artifacts_deleted,
+            warnings: report.warnings,
+        }))
+    }
+    .await
+    .into_response()
 }
 
 // =============================================================================
@@ -492,6 +760,68 @@ async fn sweep_request_span(
 
 /// Full reindex from commit history.
 ///
+/// POST /fluree/index
+///
+/// Indexes a ledger's pending commits, then folds the pooled tree's delta
+/// runs into their bases: index maintenance a scheduler can call where no
+/// long-running indexer does it. In peer mode, forwards to the transaction
+/// server.
+pub async fn index(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if state.config.server_role == ServerRole::Peer {
+        return forward_write_request(&state, request).await;
+    }
+
+    index_local(state, request).await.into_response()
+}
+
+async fn index_local(state: Arc<AppState>, request: Request) -> Result<Json<IndexResponse>> {
+    let headers = FlureeHeaders::from_headers(request.headers())?;
+
+    let body_bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| ServerError::bad_request(format!("Failed to read body: {e}")))?;
+    let req: IndexRequest = serde_json::from_slice(&body_bytes)
+        .map_err(|e| ServerError::bad_request(format!("Invalid JSON: {e}")))?;
+
+    let request_id = extract_request_id(&headers.raw, &state.telemetry_config);
+    let trace_id = extract_trace_id(&headers.raw);
+
+    let span = create_request_span(
+        "ledger:index",
+        request_id.as_deref(),
+        trace_id.as_deref(),
+        Some(&req.ledger),
+        None,
+        None,
+    );
+    async move {
+        let span = tracing::Span::current();
+        let opts = fluree_db_api::MaintainIndexOptions {
+            timeout_ms: req.timeout_ms,
+            compact: req.compact.unwrap_or(true),
+        };
+        let result = match state.fluree.maintain_index(&req.ledger, opts).await {
+            Ok(r) => r,
+            Err(e) => {
+                let server_error = ServerError::Api(e);
+                set_span_error_code(&span, "error:IndexFailed");
+                tracing::error!(error = %server_error, "ledger index maintenance failed");
+                return Err(server_error);
+            }
+        };
+        tracing::info!(
+            status = "success",
+            index_t = result.index_t,
+            built = result.built,
+            compacted = result.compacted,
+            "ledger index maintenance complete"
+        );
+        Ok(Json(IndexResponse::from(result)))
+    }
+    .instrument(span)
+    .await
+}
+
 /// POST /fluree/reindex
 ///
 /// Rebuilds the binary index for a ledger from scratch using the server's
@@ -573,6 +903,11 @@ pub struct ListEntry {
     /// the staleness check behind `fluree bm25 list` — from this one response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
+    /// A BM25 or vector index whose source ledger was dropped and another
+    /// created under its name: `t` is not comparable with the new ledger's,
+    /// and a sync is refused until the index is recreated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
 }
 
 /// List all ledgers and graph sources
@@ -612,8 +947,24 @@ pub async fn list_ledgers(
             entry_type: "Ledger".to_string(),
             t: r.commit_t,
             dependencies: Vec::new(),
+            suspended: false,
         });
     }
+
+    // A dependency alias may omit the branch, which means `main`.
+    let by_alias: std::collections::HashMap<String, &fluree_db_nameservice::NsRecord> =
+        ledger_records
+            .iter()
+            .filter(|r| !r.retracted)
+            .map(|r| (format!("{}:{}", r.name, r.branch), r))
+            .collect();
+    let source_of = |gs: &fluree_db_nameservice::GraphSourceRecord| {
+        let alias = gs.dependencies.first()?;
+        by_alias
+            .get(alias)
+            .or_else(|| by_alias.get(&format!("{alias}:main")))
+            .copied()
+    };
 
     for gs in &gs_records {
         if gs.retracted || !readable(&gs.graph_source_id) {
@@ -625,6 +976,8 @@ pub async fn list_ledgers(
             entry_type: fluree_db_api::ledger_info::graph_source_type_label(&gs.source_type),
             t: gs.index_t,
             dependencies: gs.dependencies.clone(),
+            suspended: source_of(gs)
+                .is_some_and(|source| fluree_db_api::index_is_suspended(gs, source)),
         });
     }
 
@@ -792,6 +1145,105 @@ pub async fn info_ledger_tail(
 ) -> Result<Response> {
     query.ledger = Some(ledger);
     info(State(state), headers, bearer, axum::extract::Query(query)).await
+}
+
+/// Remove selected occurrences from what a ledger serves: current and
+/// historical application queries stop returning them, and raw commits that
+/// hold them become audit data. Admin-protected; the admin token's identity
+/// is recorded with each removal. A peer forwards it to the transaction
+/// server.
+///
+/// POST /fluree/remove/<ledger...>
+pub async fn remove_occurrences_tail(
+    State(state): State<Arc<AppState>>,
+    Path(ledger): Path<String>,
+    principal: Option<axum::Extension<crate::routes::admin_auth::AdminPrincipal>>,
+    request: Request,
+) -> Result<Response> {
+    if state.config.server_role == ServerRole::Peer {
+        return Ok(forward_write_request(&state, request).await);
+    }
+    let request: fluree_db_api::retention::RemovalRequest = json_body(request).await?;
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let _ = cell.set(Arc::clone(&state.committer));
+    let writer = fluree_db_consensus::retention::CommitterRetentionWriter::new(cell);
+    let requester = principal.map(|axum::Extension(p)| p.identity.unwrap_or(p.issuer));
+    let receipt = state
+        .fluree
+        .remove_occurrences_by(&writer, &ledger, request, requester)
+        .await
+        .map_err(ServerError::Api)?;
+    Ok(Json(receipt).into_response())
+}
+
+/// Erase selected occurrences permanently: they are removed from what every
+/// branch holding them serves at once, the request's authorization is
+/// committed, and the affected commits are replaced by proved redactions in
+/// the background (see the retention status). Admin-protected; the admin
+/// token's identity is recorded as the requester. A peer forwards it to the
+/// transaction server.
+///
+/// POST /fluree/erase/<ledger...>
+pub async fn erase_occurrences_tail(
+    State(state): State<Arc<AppState>>,
+    Path(ledger): Path<String>,
+    principal: Option<axum::Extension<crate::routes::admin_auth::AdminPrincipal>>,
+    request: Request,
+) -> Result<Response> {
+    if state.config.server_role == ServerRole::Peer {
+        return Ok(forward_write_request(&state, request).await);
+    }
+    let request: fluree_db_api::retention::erasure::ErasureRequest = json_body(request).await?;
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let _ = cell.set(Arc::clone(&state.committer));
+    let writer = fluree_db_consensus::retention::CommitterRetentionWriter::new(cell);
+    let requester = principal.map(|axum::Extension(p)| p.identity.unwrap_or(p.issuer));
+    let receipt = state
+        .fluree
+        .erase_occurrences_with(&writer, &ledger, request, requester)
+        .await
+        .map_err(ServerError::Api)?;
+    Ok(Json(receipt).into_response())
+}
+
+/// A branch's retention status: whether it is registered for TTL
+/// processing, its activation boundary and watermark, scheduled and expired
+/// counts, the next due time, problems that block or degrade processing, and
+/// whether this node runs the retention worker. Its removal journal and its
+/// erasures' occurrences and requesters need the audit permission.
+///
+/// GET /fluree/retention/<ledger...>
+pub async fn retention_status_tail(
+    State(state): State<Arc<AppState>>,
+    Path(ledger): Path<String>,
+    headers: HeaderMap,
+    bearer: MaybeDataBearer,
+) -> Result<Response> {
+    let data_auth = state.config.data_auth();
+    if data_auth.mode == crate::config::DataAuthMode::Required && bearer.0.is_none() {
+        return Err(ServerError::unauthorized("Bearer token required"));
+    }
+    let scope = crate::error::scope_id(&ledger)?;
+    if let Some(p) = bearer.0.as_ref() {
+        if !p.can_read(&scope) {
+            return Err(ServerError::not_found("Ledger not found"));
+        }
+    }
+    if state.fluree.nameservice().lookup(&ledger).await?.is_none() {
+        return Err(ServerError::Api(ApiError::NotFound(ledger)));
+    }
+    let status = state
+        .fluree
+        .retention_status(&ledger)
+        .await
+        .map_err(ServerError::Api)?;
+    let audits = crate::routes::audit::may_audit(&state, &headers, bearer.0.as_ref(), &scope).await;
+    let status = if audits {
+        status
+    } else {
+        status.without_audit_data()
+    };
+    Ok(Json(status).into_response())
 }
 
 /// Query parameters for ledger-info
@@ -2049,6 +2501,30 @@ pub async fn merge_preview(
             opts.include_validation = b;
         }
 
+        // Changes and conflict details are commit flakes: audit data on a
+        // branch that suppresses history.
+        if opts.include_changes || opts.include_conflict_details {
+            let name = fluree_db_api::LedgerName::parse(&ledger)?;
+            let source = name.with_branch(&params.source)?;
+            let target = match params.target.as_deref() {
+                Some(t) => Some(name.with_branch(t)?),
+                None => state
+                    .fluree
+                    .nameservice()
+                    .lookup(&source)
+                    .await?
+                    .and_then(|r| r.source_branch)
+                    .map(|b| name.with_branch(&b))
+                    .transpose()?,
+            };
+            for branch in std::iter::once(source).chain(target) {
+                let audit =
+                    |b: &fluree_db_api::LedgerId| bearer.0.as_ref().is_some_and(|p| p.can_audit(b));
+                crate::routes::audit::require_audit(&state, &headers.raw, branch.as_str(), audit)
+                    .await?;
+            }
+        }
+
         let preview = state
             .fluree
             .merge_preview_with(&ledger, &params.source, params.target.as_deref(), opts)
@@ -2235,6 +2711,15 @@ pub async fn revert_preview(
     }
     .instrument(span)
     .await
+}
+
+/// The JSON body of `request`.
+async fn json_body<T: serde::de::DeserializeOwned>(request: Request) -> Result<T> {
+    let bytes = axum::body::to_bytes(request.into_body(), 50 * 1024 * 1024)
+        .await
+        .map_err(|e| ServerError::bad_request(format!("Failed to read body: {e}")))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ServerError::bad_request(format!("Invalid JSON: {e}")))
 }
 
 /// Forward a transaction request to the transaction server (peer mode)

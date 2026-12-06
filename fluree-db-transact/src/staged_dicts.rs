@@ -34,7 +34,7 @@ use fluree_db_query::BinaryRangeProvider;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn provider_of(state: &LedgerState) -> Option<&BinaryRangeProvider> {
+pub(crate) fn provider_of(state: &LedgerState) -> Option<&BinaryRangeProvider> {
     state
         .snapshot
         .range_provider

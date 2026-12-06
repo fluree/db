@@ -179,7 +179,7 @@ fn stats_view_for_db_in(
                 }
             }
             for graph in stats.graphs.iter_mut().flatten() {
-                for property in &mut graph.properties {
+                for property in graph.properties.make_mut() {
                     if licensed {
                         property.observed_datatypes =
                             std::mem::take(&mut property.historical_datatypes);
@@ -191,6 +191,14 @@ fn stats_view_for_db_in(
         }
 
         let mut view = StatsView::from_db_stats_with_namespaces(&stats, db.snapshot);
+        view.value_counts =
+            binary_store.and_then(|store| value_counts_for_root(db.snapshot, store));
+        if let Some(source) =
+            binary_store.and_then(|store| types_per_subject_edge_for_root(db.snapshot, store))
+        {
+            view.types_per_subject_edge =
+                fluree_db_core::stats_view::TypesPerSubjectEdge::from_source(source);
+        }
         // Per-(class, predicate) coverage counts may be consulted for semantic
         // elision of redundant `rdf:type` filters — but only when they are
         // exact for the current state. The query stats cache cannot resolve the
@@ -218,13 +226,6 @@ fn stats_view_for_db_in(
         if !view.class_coverage_trustworthy {
             view.source = None;
         }
-        // Overlay arena-derived stats for `f:reifies*` predicates so the
-        // join planner gets tight selectivity estimates on snapshots
-        // with a built annotation index. See
-        // `StatsView::merge_annotation_stats` for the synthesis rules.
-        if let Some(ann) = db.snapshot.annotation_index.as_ref() {
-            view.merge_annotation_stats(&ann.stats, db.snapshot.namespaces());
-        }
         tracing::debug!(
             stats_view_build_ms = started.elapsed().as_secs_f64() * 1000.0,
             classes = view.classes.len(),
@@ -235,45 +236,17 @@ fn stats_view_for_db_in(
         Arc::new(view)
     };
 
-    // The view is a function of the index root the snapshot's stats, schema
-    // and annotation arena came from, and `(ledger_id, snapshot.t)` doesn't
-    // name that root: a ledger dropped and created again under its name can
-    // reach the same `t` with different data, and the leaflet cache outlives
-    // the drop. The root's content id does name it, and stays the same across
-    // reloads of one root (a historical read loads its store again on every
-    // call). Root-derived content with no root id to name it can't be told
-    // apart from another snapshot's at the same `t`, so it's built rather
-    // than shared.
-    let index_root = db.snapshot.index_root_id();
-    if index_root.is_none()
-        && (db.snapshot.stats.is_some() || db.snapshot.annotation_index.is_some())
-    {
+    // The view is built from the whole ledger, and is costly to build: it is
+    // kept under the name every replay of one state shares. A historical read
+    // loads its store and replays its novelty again on every call.
+    let Ok(state) = fluree_db_core::ReadState::of_ledger_lineage(db) else {
         return Some(build_view());
-    }
+    };
 
-    // epoch() is a monotonic counter incremented on each overlay mutation
-    // (e.g. novelty commit), so the same ledger, root and query `t` with
-    // different overlay contents have different epochs. A replay of the same
-    // commits reaches the same epoch, which keeps historical reads that
-    // replay novelty on every call on one view.
-    //
-    // The fields are hashed as they are rather than formatted into a string:
-    // this runs on every query, hit or miss.
+    // This runs on every query, hit or miss.
     let mut key = Xxh3::new();
     key.update(b"stats-view\0");
-    key.update(db.snapshot.ledger_id.as_str().as_bytes());
-    key.update(&[0]);
-    key.update(&db.snapshot.t.to_le_bytes());
-    key.update(&db.t.to_le_bytes());
-    match index_root {
-        Some(root) => {
-            let digest = root.as_cid().hash().digest();
-            key.update(&[1, digest.len() as u8]);
-            key.update(digest);
-        }
-        None => key.update(&[0]),
-    }
-    key.update(&db.overlay.epoch().to_le_bytes());
+    key.update(&state.digest().to_le_bytes());
     key.update(&[
         u8::from(db.runtime_small_dicts.is_some() || binary_store.is_some()),
         // The vouch only changes the view when the class counts can be
@@ -353,6 +326,211 @@ impl StorelessStatsCache {
         cache.push((cache_key, Arc::clone(&view)));
         view
     }
+}
+
+/// The value tables of `db`'s index root, decoded through `store` into
+/// [`StatsView::value_counts`]: once per root, since a view is rebuilt on
+/// every commit but the tables change only with the root. The root's store
+/// holds them ([`BinaryIndexStore::decoded_value_counts`]), so a process
+/// serving many ledgers decodes each root once; a store loaded afresh for
+/// the same root (a historical read loads its own) takes them from a few
+/// recent roots' kept here. `None` when the root has no tables or no id to
+/// hold them by.
+pub fn value_counts_for_root(
+    snapshot: &fluree_db_core::LedgerSnapshot,
+    store: &Arc<BinaryIndexStore>,
+) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
+    let stats = snapshot.stats.as_deref()?;
+    let graphs = stats.graphs.as_deref()?;
+    if !graphs
+        .iter()
+        .any(|g| g.properties.iter().any(|p| p.values.is_some()))
+    {
+        return None;
+    }
+    let root = snapshot.index_root_id()?;
+    store.decoded_value_counts(root, || {
+        let mut key = Xxh3::new();
+        key.update(b"value-counts\0");
+        key.update(snapshot.ledger_id.as_str().as_bytes());
+        key.update(&[0]);
+        key.update(root.as_cid().hash().digest());
+        Some(
+            RECENT_VALUE_COUNTS
+                .get_or_build(key.digest128(), || decode_value_counts(graphs, store)),
+        )
+    })
+}
+
+static RECENT_VALUE_COUNTS: RecentRoots = RecentRoots::new();
+
+/// Drop the decoded value tables kept for recent roots.
+pub(crate) fn clear_recent_value_counts() {
+    RECENT_VALUE_COUNTS.slots.lock().clear();
+}
+
+/// A few recent roots' decoded value tables, most recent last.
+struct RecentRoots {
+    slots: parking_lot::Mutex<
+        Vec<(
+            u128,
+            Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
+        )>,
+    >,
+}
+
+impl RecentRoots {
+    const CAPACITY: usize = 16;
+
+    const fn new() -> Self {
+        Self {
+            slots: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn get_or_build(
+        &self,
+        key: u128,
+        build: impl FnOnce() -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate>,
+    ) -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate> {
+        if let Some((_, counts)) = self.slots.lock().iter().find(|(k, _)| *k == key) {
+            return Arc::clone(counts);
+        }
+        let counts = build();
+        let mut slots = self.slots.lock();
+        if slots.len() >= Self::CAPACITY {
+            slots.remove(0);
+        }
+        slots.push((key, Arc::clone(&counts)));
+        counts
+    }
+}
+
+/// Types per subject edge for `snapshot`'s index root, read from its
+/// published class tables, since a novelty merge keeps class counts only (an
+/// estimate as of the publish, like the value tables). Derived on the first
+/// read, then shared by every view of the root; `None` without stats or a
+/// root id.
+///
+/// Each view holds its root's cell, so the derivation lives as long as a view
+/// that reads it, and a view outliving its store (a historical read loads a
+/// store of its own each time) still has its ratios; the cell keeps the stats
+/// and predicate table only until it derives. A drop after the index leaves
+/// the ledger-wide tables counting the dropped graphs, so a snapshot carrying
+/// one derives graph by graph, in a cell of its own drops.
+fn types_per_subject_edge_for_root(
+    snapshot: &fluree_db_core::LedgerSnapshot,
+    store: &Arc<BinaryIndexStore>,
+) -> Option<Arc<RootTypesPerSubjectEdge>> {
+    // Weak: a cell lives as long as a view holding it, so live entries are
+    // bounded by live views and need no cap of their own.
+    static CELLS: parking_lot::Mutex<Vec<(u128, std::sync::Weak<RootTypesPerSubjectEdge>)>> =
+        parking_lot::Mutex::new(Vec::new());
+    let stats = snapshot.stats.as_ref()?;
+    let root = snapshot.index_root_id()?;
+    let mut key = Xxh3::new();
+    key.update(b"types-per-subject-edge\0");
+    key.update(snapshot.ledger_id.as_str().as_bytes());
+    key.update(&[0]);
+    key.update(root.as_cid().hash().digest());
+    let mut by_graph = false;
+    for (g_id, drop) in snapshot.graph_registry.graph_drops() {
+        if drop.floor > snapshot.t {
+            by_graph = true;
+            key.update(&g_id.to_le_bytes());
+            key.update(&drop.floor.to_le_bytes());
+        }
+    }
+    let key = key.digest128();
+
+    let mut cells = CELLS.lock();
+    if let Some(cell) = cells
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, cell)| cell.upgrade())
+    {
+        return Some(cell);
+    }
+    let cell = Arc::new(RootTypesPerSubjectEdge {
+        ratios: std::sync::OnceLock::new(),
+        inputs: parking_lot::Mutex::new(Some((Arc::clone(stats), Arc::clone(store.p_sid_table())))),
+        by_graph,
+    });
+    cells.retain(|(k, cell)| *k != key && cell.strong_count() > 0);
+    cells.push((key, Arc::downgrade(&cell)));
+    Some(cell)
+}
+
+/// See [`types_per_subject_edge_for_root`].
+struct RootTypesPerSubjectEdge {
+    ratios: std::sync::OnceLock<HashMap<fluree_db_core::Sid, f64>>,
+    inputs: parking_lot::Mutex<Option<RatioInputs>>,
+    by_graph: bool,
+}
+
+/// What a derivation reads: the root's stats and its predicate table.
+type RatioInputs = (Arc<IndexStats>, Arc<[fluree_db_core::Sid]>);
+
+impl fluree_db_core::stats_view::TypesPerSubjectEdgeSource for RootTypesPerSubjectEdge {
+    fn ratio(&self, property: &fluree_db_core::Sid) -> Option<f64> {
+        use fluree_db_core::stats_view::{
+            derive_types_per_subject_edge, derive_types_per_subject_edge_by_graph,
+        };
+        let ratios = self.ratios.get_or_init(|| {
+            let (stats, sids) = self
+                .inputs
+                .lock()
+                .take()
+                .expect("inputs are held until the one derivation");
+            if self.by_graph {
+                derive_types_per_subject_edge_by_graph(&stats, &sids)
+            } else {
+                derive_types_per_subject_edge(&stats, &sids)
+            }
+        });
+        ratios.get(property).copied()
+    }
+}
+
+/// Each predicate's tables, merged across its graphs, decoded to values. A
+/// predicate any of whose graphs lacks a table, or whose values do not all
+/// decode, is left out.
+fn decode_value_counts(
+    graphs: &[fluree_db_core::GraphStatsEntry],
+    store: &BinaryIndexStore,
+) -> Arc<fluree_db_core::stats_view::ValueCountsByPredicate> {
+    use fluree_db_core::FlakeValue;
+    let mut by_p_id: HashMap<u32, Option<HashMap<FlakeValue, u64>>> = HashMap::new();
+    for g in graphs {
+        for p in &g.properties {
+            let slot = by_p_id
+                .entry(p.p_id)
+                .or_insert_with(|| Some(HashMap::new()));
+            let Some(counts) = slot else {
+                continue;
+            };
+            let Some(table) = &p.values else {
+                *slot = None;
+                continue;
+            };
+            for v in table.counts.values() {
+                match store.decode_value_no_graph(v.o_type, v.o_key) {
+                    Ok(value) => *counts.entry(value).or_insert(0) += v.count,
+                    Err(_) => {
+                        *slot = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let sids = store.p_sid_table();
+    Arc::new(
+        by_p_id
+            .into_iter()
+            .filter_map(|(p_id, counts)| Some((sids.get(p_id as usize)?.clone(), counts?)))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -464,6 +642,7 @@ mod tests {
         let cache = StorelessStatsCache::new();
         let mut snapshot = fluree_db_core::LedgerSnapshot::genesis("test:main");
         snapshot.stats = Some(Arc::new(IndexStats {
+            graph_classes: None,
             flakes: 1,
             size: 10,
             properties: Some(vec![PropertyStatEntry {
@@ -479,6 +658,8 @@ mod tests {
             classes: None,
             graphs: None,
             historical_since_t: None,
+            links: None,
+            class_placement: Default::default(),
         }));
 
         let mut novelty = Novelty::new(1);
@@ -716,6 +897,7 @@ mod tests {
                 historical_datatypes: historical,
             };
             snapshot.stats = Some(Arc::new(IndexStats {
+                graph_classes: None,
                 flakes: 2,
                 size: 20,
                 properties: Some(vec![
@@ -725,6 +907,8 @@ mod tests {
                 classes: None,
                 graphs: None,
                 historical_since_t: since,
+                links: None,
+                class_placement: Default::default(),
             }));
             snapshot
         };

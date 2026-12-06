@@ -263,38 +263,38 @@ pub async fn derive_schema(db: &GraphDb) -> Arc<DerivedSchema> {
 /// Everything the derived schema depends on, reduced to something comparable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SchemaCacheKey {
+    /// Compared exactly, so no digest collision serves one ledger another's
+    /// schema.
     ledger_id: fluree_db_core::LedgerId,
-    /// The view's graph: whether its config enables SHACL decides which
-    /// `sh:minCount` fields are non-null.
-    graph_id: fluree_db_core::GraphId,
-    /// The indexed snapshot: its statistics are the schema's base.
-    index_t: i64,
-    /// The view's as-of time, which bounds the overlay half of the merge.
-    as_of_t: i64,
-    /// The overlay's globally-unique content stamp, so novelty writes invalidate.
-    overlay_version: u64,
+    /// The view's graph (whether its config enables SHACL decides which
+    /// `sh:minCount` fields are non-null), the index whose statistics are the
+    /// schema's base, the overlay merged into them and the as-of time that
+    /// bounds the merge.
+    state: fluree_db_core::ReadState,
     /// The default context decides every name in the schema.
     context: u64,
 }
 
 /// The cache key for a view, or `None` when the derivation must not be reused.
 ///
-/// Two cases decline. An overlay with no `content_version` makes no uniqueness
-/// guarantee, so a stale entry could outlive the data it described. And a
-/// policy-bearing view prunes the schema by identity: reducing an enforcer to a
-/// comparable fingerprint is not something this module can do correctly, and
-/// getting it wrong would leak one identity's schema to another. Both fall back
-/// to deriving afresh, which is what happens today for every request.
+/// Two cases decline. A state with no name could not be told from the one a
+/// stale entry described. And a policy-bearing view prunes the schema by
+/// identity: reducing an enforcer to a comparable fingerprint is not something
+/// this module can do correctly, and getting it wrong would leak one identity's
+/// schema to another. Both fall back to deriving afresh, which is what happens
+/// today for every request.
 fn cache_key(db: &GraphDb) -> Option<SchemaCacheKey> {
     if db.policy_enforcer().is_some_and(|p| !p.is_root()) {
         return None;
     }
+    // A class union the index keeps in its store and that could not be read
+    // derives a schema without types; it is not kept past the union's return.
+    if db.snapshot.needs_class_union() {
+        return None;
+    }
     Some(SchemaCacheKey {
         ledger_id: db.snapshot.ledger_id.clone(),
-        graph_id: db.graph_id,
-        index_t: db.snapshot.t,
-        as_of_t: db.t,
-        overlay_version: db.overlay.content_version()?,
+        state: fluree_db_core::ReadState::of(db.as_graph_db_ref()).ok()?,
         context: hash_context(db.default_context.as_ref()),
     })
 }
@@ -335,7 +335,7 @@ fn hash_context(context: Option<&JsonValue>) -> u64 {
 type SchemaCache = parking_lot::Mutex<lru::LruCache<SchemaCacheKey, Arc<DerivedSchema>>>;
 
 /// Process-wide, and small: entries are only useful while a ledger sits at one
-/// `(index t, overlay version)`, and every write past that makes a new key.
+/// state, and every write past that makes a new key.
 fn schema_cache() -> &'static SchemaCache {
     static CACHE: std::sync::OnceLock<SchemaCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
@@ -349,17 +349,15 @@ fn schema_cache() -> &'static SchemaCache {
 /// `@vocab` that shorten IRIs to the names this ledger's users already write.
 fn namer_for(db: &GraphDb) -> Namer {
     let mut prefixes = Vec::new();
-    let mut vocab = None;
     if let Some(obj) = db.default_context.as_ref().and_then(JsonValue::as_object) {
         for (key, value) in obj {
             let Some(iri) = value.as_str() else { continue };
-            if key == "@vocab" {
-                vocab = Some(iri.to_string());
-            } else if !key.starts_with('@') {
+            if !key.starts_with('@') {
                 prefixes.push((key.clone(), iri.to_string()));
             }
         }
     }
+    let vocab = crate::query::helpers::default_context_vocab(db.default_context.as_ref());
     Namer::new(prefixes, vocab)
 }
 
@@ -814,7 +812,11 @@ async fn shacl_enforced(db: &GraphDb) -> bool {
     };
     resolved
         .as_ref()
-        .and_then(|resolved| crate::config_resolver::merge_shacl_opts(resolved, None, None))
+        .and_then(|resolved| {
+            crate::config_resolver::merge_shacl_opts(resolved, None, None)
+                .ok()
+                .flatten()
+        })
         .is_some_and(|shacl| shacl.enabled)
 }
 
@@ -871,14 +873,12 @@ async fn compile_shapes(db: &GraphDb) -> Option<Arc<fluree_db_shacl::ShaclCache>
 type ShapeCache =
     parking_lot::Mutex<lru::LruCache<ShapeCacheKey, Arc<fluree_db_shacl::ShaclCache>>>;
 
+/// The shapes graphs and the hierarchy the compiled shapes expand targets
+/// with are both read in the view's state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ShapeCacheKey {
     ledger_id: fluree_db_core::LedgerId,
-    index_t: i64,
-    shacl_epoch: u64,
-    /// The compiled shapes bake in subclass expansion, so a hierarchy change
-    /// invalidates them even when no `sh:*` flake moved.
-    schema_epoch: u64,
+    state: fluree_db_core::ReadState,
 }
 
 fn shape_cache() -> &'static ShapeCache {
@@ -891,12 +891,9 @@ fn shape_cache() -> &'static ShapeCache {
 }
 
 fn shape_cache_key(db: &GraphDb) -> Option<ShapeCacheKey> {
-    let novelty = db.novelty_for_stats()?;
     Some(ShapeCacheKey {
         ledger_id: db.snapshot.ledger_id.clone(),
-        index_t: db.snapshot.t,
-        shacl_epoch: novelty.shacl_epoch,
-        schema_epoch: novelty.schema_epoch,
+        state: fluree_db_core::ReadState::of(db.as_graph_db_ref()).ok()?,
     })
 }
 

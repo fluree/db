@@ -57,7 +57,9 @@ The client port is the public surface and behaves identically to a non-Raft `flu
 Everything above is reachable from a process that embeds the engine
 directly. `fluree_db_consensus::raft::integration::RaftIntegration::bootstrap`
 builds the consensus half; `FlureeBuilder::build_client_with_nameservice`
-builds the engine against the replicated nameservice;
+builds the engine against the replicated nameservice, with
+`with_storage_wal_owner(<node id>)` on file storage so the node journals the
+shared store under a log of its own and takes no lock on it;
 `fluree_db_consensus::raft::embedded::EmbeddedRaftNode::attach` wires the
 two and starts the per-node tasks. The routers carry no path prefix, so the
 host nests them wherever it likes — `/raft/nameservice` beside other groups
@@ -81,6 +83,11 @@ Writes follow a four-stage path inside the cluster. Only one of the four is tied
 3. **Stage and commit — on whichever node owns the branch.** Every node runs a worker supervisor. Each branch is assigned to one node by rendezvous hashing its key over the worker-eligible voters (`fluree_raft_core::ownership`), so a follower routinely owns branches. The owning node's worker polls that branch's queue, fetches the envelope from CAS, stages the work via its in-process `Fluree` API, writes the resulting commit blob — which can be large — **directly to the shared CAS**, stashes a typed `AppliedReceipt` in its `StagedReceiptMap`, and publishes the head advance. On the leader that is a local `Command::ApplyHead` proposal; on a follower it is ferried to the leader over `POST /raft/apply_staged_commit`, carrying only the CID.
 4. **Apply and resolve.** The state-machine adapter applies `ApplyHead` on every node (advancing the replicated head), and on the node that armed interest — the one the client's request landed on — signals the waiter with the stashed receipt. The transactor's `await` returns the typed receipt to the client.
 
+A transaction that changes nothing completes its entry without a commit. On a branch with a head the worker republishes that head. On a ledger created with no commit it proposes `Command::CompleteNoOp` (ferried over `POST /raft/apply_queue_no_op` from a follower), and the ledger keeps no commit. Either way the client gets the receipt it would outside a cluster: the ledger's `t`, no flakes.
+
+A transaction, revert or merge that finds novelty full (see `--reindex-max-bytes` in [Configuration](configuration.md)) waits at the front of its branch's queue until the indexer of the member that owns the branch drains novelty, then commits. The client's request stays parked meanwhile, for up to 10 minutes before it is answered `504` with its outcome unknown (the entry still commits once novelty drains), and new submissions are refused with `503` once the branch's queue is full. A transaction whose own novelty reaches the threshold cannot fit however far novelty drains, and is refused with `413` + `err:db/NoveltyDeltaTooLarge`, as outside a cluster.
+
+A parked request waits on the leader, the node the client's follower forwarded it to. If that leader stops, the client gets `502` (or a dropped connection) with the outcome unknown: an entry the log had already committed stays queued and commits under the next leader, and one it had not is gone. Retry with the same `Idempotency-Key`, which returns the queued entry's receipt rather than running it twice, or runs a lost entry afresh. A follower stops waiting on the leader after 60 seconds, so a client it forwarded gets `504` once a parked request waits longer than that; the entry stays queued, and a retry with the same key returns its receipt once it commits.
 A transaction forwarded to a node that has just stopped leading, or whose wait is cut off when a new leader's snapshot replaces this node's state, is answered `503` + `err:db/LeaderChanged` with `Retry-After`. Retry it with the same `Idempotency-Key`: a write cut off by a snapshot may have committed. While the leader is unreachable, the owning worker stages its entry again on each retry, and keeps every commit file it wrote in case one of them committed. It removes them once one of its attempts commits.
 
 Two things are load-bearing here. **Only the leader can propose log entries**, but the heavy work of staging (parsing, policy evaluation, writing the blob) must happen *before* the head moves — so proposal and staging are decoupled, which keeps the openraft commit path free of blocking work, makes idempotent retries cheap (the second `EnqueueCommand` with the same idempotency key hits the cache and skips staging), and lets a leader change abandon in-flight stages without losing the queue. And **the blob never passes through consensus**: the log carries a CID, and the node that staged the commit is the one that wrote the bytes. Distributing staging across nodes is what lets that scale — were staging leader-only, the leader would be the write bottleneck for the whole cluster and the narrow log would buy nothing.
@@ -265,7 +272,14 @@ The Raft log and snapshot encodings (postcard for `Command`, `Response`, and `Na
 3. Repeat for the remaining followers.
 4. Trigger a leadership transfer (stop and restart the current leader); upgrade and restart it.
 
-Skipping versions is not supported, except from v4.2.0, which must go directly to v4.2.10 or a later v4.2 release (see below). Otherwise the safe path is N → N+1; for larger jumps, do them sequentially.
+Skipping versions is not supported, except from v4.2.0, which must go directly to 5.0, or to v4.2.10 or a later v4.2 release (see below). Otherwise the safe path is N → N+1; for larger jumps, do them sequentially.
+
+Permanent erasure is accepted once every member runs a release that supports it, and the first
+erasure request turns on garbage collection; after that, a member of an earlier release cannot
+rejoin. See
+[Garbage collection and permanent erasure](#garbage-collection-and-permanent-erasure).
+
+Release 5.0 binds every ledger to its name (see [Upgrading from 4.2 and earlier](upgrading-from-4.2.md)). A cluster moving from an earlier release does this once, on the first leader elected after the upgrade, through commands an older node cannot read — one more reason to finish the upgrade before a newly upgraded node leads. Until then an upgraded follower cannot resolve the ledgers the older release created: it answers `404` to queries for them, so send reads to the nodes not yet upgraded, and a write whose branch it owns waits at the front of the queue until the new leader binds the ledger, then commits. Two more cases also wait for the leader: a no-op on a ledger with no commit completes through a command and a leader endpoint of the same release, and a transaction refused as too large for novelty (`413`) is recorded with a reason an older leader cannot decode. An upgraded follower whose leader is not yet upgraded keeps such an entry at the front of its branch's queue, blocking that branch, until the leader is upgraded; the client, parked on the leader, gets `502` when the leader restarts and retries by key. If an upgraded node does lead early, the older followers reject its entries, and the cluster may commit nothing until a majority is upgraded, logging every rejected append until then, so finish the upgrade promptly.
 
 Before this release, the leader built every index, after every commit. Upgrade the leader last, as above:
 
@@ -274,7 +288,40 @@ Before this release, the leader built every index, after every commit. Upgrade t
 
 The Raft log's on-disk layout changed in v4.2.1 from one file per entry to append-only segments. A node folds its existing entry files into a segment the first time the new binary opens `--raft-storage-path`; the fold keeps the contiguous run of entries above the purge cutoff (from index 0 on a log never purged) and needs no operator action. From v4.2.10, a node whose fold would drop a committed entry refuses to start and leaves every entry file in place. The fold is per node, so it rolls with the upgrade above. An older binary cannot read segments; downgrading a node means restoring its `--raft-storage-path` from before the upgrade, or letting it rejoin as a fresh node and take a snapshot from the leader.
 
-**Upgrading from v4.2.0 is the one exception to N → N+1.** Releases 4.2.1 through 4.2.9, and 5.0.0-alpha.1 through alpha.4, started that run at index 1, so on a v4.2.0 node whose log was never purged they found no run, deleted every entry file, and failed to start. Such a node has no `last_purged` file in its `--raft-storage-path` and `.entry` files under `log/`. Copy each node's `--raft-storage-path` while it is stopped, then upgrade every node still on v4.2.0 directly to v4.2.10 or a later v4.2 release, one node at a time as above. If a node already failed to start after such an upgrade, its log is gone: a member whose peers still hold theirs recovers as in [Recovering a failed node](#recovering-a-failed-node), and a single node, or a cluster in which every member lost its log, gets those entries back only from a copy of `--raft-storage-path` taken before that upgrade.
+**Upgrading from v4.2.0 is the one exception to N → N+1.** Releases 4.2.1 through 4.2.9, and 5.0.0-alpha.1 through alpha.4, started that run at index 1, so on a v4.2.0 node whose log was never purged they found no run, deleted every entry file, and failed to start. Such a node has no `last_purged` file in its `--raft-storage-path` and `.entry` files under `log/`. Copy each node's `--raft-storage-path` while it is stopped (see [Before you upgrade](upgrading-from-4.2.md#before-you-upgrade)), then upgrade every node still on v4.2.0 directly to 5.0, or to v4.2.10 or a later v4.2 release, one node at a time as above. If a node already failed to start after such an upgrade, its log is gone: a member whose peers still hold theirs recovers as in [Recovering a failed node](#recovering-a-failed-node), and a single node, or a cluster in which every member lost its log, gets those entries back only from a copy of `--raft-storage-path` taken before that upgrade.
+
+## Garbage collection and permanent erasure
+
+The leader collects the commit and transaction files nothing references: writes a request abandoned,
+request envelopes once released, what a rebase replaced, and the retention registration's superseded
+chunks. It condemns them through Raft and deletes them a settle period later. Every member checks its
+writes against what is condemned: a write that stores a condemned file again keeps it, and one that
+began before its member knew of the condemnation is refused and staged again. Deletes stay within the
+leader's lease, so a leader deposed mid-pass deletes nothing once another may be writing.
+
+The cluster accepts [permanent erasures](../transactions/permanent-erasure.md#on-a-cluster) only
+once every member, voter or learner, runs a release that checks its writes: a member of an earlier
+release cannot read the commands involved. The first erasure request it accepts turns collection on,
+for good. From then on, do not add or restart a member on an earlier release. A cluster that never
+erases never collects: each member deletes what it releases itself, as before, and ref-based pushes
+keep working.
+
+Install the prover on every member (`fluree prover install`). The leader takes erasure requests only
+with one, and hands each proof to another member: first one that neither leads nor stages the
+transactions of the erased ledger's branches. A proof can take most of a host's memory and every
+core (`--erasure-prover-threads` caps them), so a learner started with a prover makes a dedicated
+proving node.
+
+While the cluster collects, a write that names commits it did not store in the same request is
+refused, since nothing checked them: the nameservice ref endpoint's commit-head push
+(`POST /v1/fluree/nameservice/refs/:alias/commit`, used by ref-based sync), which answers `501`
+naming `POST /v1/fluree/push/{ledger}` to use instead, and transfers through the library API on a
+member. Writes through the cluster's transaction, push, merge, rebase and revert
+endpoints, archive restores and named-graph drops are checked and accepted.
+
+A member hands out a ledger's raw history (clones, pulls, commit pages, object requests,
+`fluree show`) only once it holds what the cluster committed and has installed the erasures among it;
+until then it answers `503`, and the client retries.
 
 ## Admin HTTP surface
 

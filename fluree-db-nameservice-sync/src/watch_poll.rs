@@ -57,14 +57,20 @@ impl crate::watch::RemoteWatch for PollRemoteWatch {
                         for record in snapshot.ledgers {
                             let key = record.ledger_id.clone();
                             if record.retracted {
-                                if prev_ledgers.contains_key(&key) {
-                                    yield RemoteEvent::LedgerRetracted { ledger_id: key.clone() };
+                                if let Some(prev) = prev_ledgers.get(&key) {
+                                    yield RemoteEvent::LedgerRetracted {
+                                        ledger_id: key.clone(),
+                                        instance: prev.instance(),
+                                    };
                                 }
                             } else if let Some(prev) = prev_ledgers.get(&key) {
                                 if prev.commit_t != record.commit_t
                                     || prev.index_t != record.index_t
                                     || prev.commit_head_id != record.commit_head_id
                                     || prev.index_head_id != record.index_head_id
+                                    || prev.index_seq != record.index_seq
+                                    || prev.storage_root != record.storage_root
+                                    || prev.config_version != record.config_version
                                 {
                                     yield RemoteEvent::LedgerUpdated(record.clone());
                                 }
@@ -76,9 +82,12 @@ impl crate::watch::RemoteWatch for PollRemoteWatch {
                         }
 
                         // Check for removed ledgers (present in prev but not in current)
-                        for key in prev_ledgers.keys() {
+                        for (key, prev) in &prev_ledgers {
                             if !current_ledgers.contains_key(key) {
-                                yield RemoteEvent::LedgerRetracted { ledger_id: key.clone() };
+                                yield RemoteEvent::LedgerRetracted {
+                                    ledger_id: key.clone(),
+                                    instance: prev.instance(),
+                                };
                             }
                         }
 
@@ -205,10 +214,16 @@ mod tests {
             commit_t,
             index_head_id: None,
             index_t: 0,
+            index_seq: 0,
             retracted: false,
             default_context: None,
             source_branch: None,
             branches: 0,
+            storage_root: None,
+            fence: None,
+            frozen: false,
+            erasure_generation: 0,
+            config_version: None,
         }
     }
 

@@ -560,6 +560,7 @@ pub const REASONING_KEYS: &[&str] = &[
     "reasoningBudget",
     "reasoningTime",
     "rulesFrom",
+    "reasoningFreshness",
 ];
 
 fn reasoning_from(

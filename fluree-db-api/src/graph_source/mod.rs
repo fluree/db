@@ -295,9 +295,10 @@ mod config;
 // The maintenance workers are native-only.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod dependency_index;
-mod helpers;
+pub(crate) mod helpers;
 mod provider;
 mod result;
+mod source_instance;
 
 #[cfg(feature = "vector")]
 mod vector;
@@ -362,7 +363,7 @@ mod sql;
 pub use sql::{SqlCheckResult, SqlCreateConfig, SqlCreateResult};
 
 #[cfg(feature = "delta")]
-mod delta;
+pub(crate) mod delta;
 
 #[cfg(feature = "delta")]
 mod delta_catalog;
@@ -426,6 +427,8 @@ pub use iceberg_validate::ValidateR2rmlResponse;
 
 #[cfg(feature = "iceberg")]
 pub use config::{R2rmlCreateConfig, R2rmlMappingInput};
+
+pub use source_instance::index_is_suspended;
 
 // Re-export result types
 pub use result::Bm25CreateResult;

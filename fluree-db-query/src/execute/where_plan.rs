@@ -19,6 +19,7 @@ use crate::eval::{expression_is_duplication_safe, PreparedBoolExpression};
 use crate::exists::ExistsOperator;
 use crate::filter::{contains_exists, FilterOperator};
 use crate::hash_join::HashJoinPlanner;
+use crate::ir::pattern::bind_referenced_vars;
 use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::{CompareOp, Expression, Function, Pattern};
 use crate::join::NestedLoopJoinOperator;
@@ -27,7 +28,7 @@ use crate::operator::inline::InlineOperator;
 use crate::operator::{BoxedOperator, Operator};
 use crate::optional::{GroupedPatternOptionalBuilder, OptionalOperator, PlanTreeOptionalBuilder};
 use crate::planner::{
-    analyze_property_join, is_property_join, must_bind_vars, reorder_patterns_with_seed,
+    analyze_property_join, is_property_join, must_bind_vars, reorder_patterns_for_goal,
     BindTargets, SeedVars,
 };
 use crate::property_join::PropertyJoinOperator;
@@ -50,18 +51,14 @@ use super::pushdown::extract_bounds_from_filters;
 // Edge-annotation IR expansion (M1b)
 // ============================================================================
 //
-// `Pattern::EdgeAnnotation { edge, annotation, body }` and
-// `Pattern::AnnotationTarget { annotation, edge, body }` are flattened
-// at planner time into the equivalent triple chain over the
-// `f:reifies*` system predicates. The standard scan / join machinery
-// handles the rest. This avoids a custom operator and exercises the
-// existing visibility / policy / dedup paths automatically — the
-// base edge triple's standard scan provides the visibility check for
-// the reverse direction "for free".
+// `Pattern::EdgeAnnotation { edge, annotation, body }` is flattened
+// at planner time into the body, the reifier's `rdf:reifies` link with
+// its term components, and an existence check on the base edge. The
+// standard scan / join machinery handles the rest. Policy on the link is
+// checked on its triple term (`QueryPolicyEnforcer::term_visible`).
 
-/// Expand every `Pattern::EdgeAnnotation` / `Pattern::AnnotationTarget`
-/// in `patterns` into its triple-chain equivalent, recursing through
-/// every container pattern (`Optional`, `Union`, `Minus`, `Exists`,
+/// Expand every `Pattern::EdgeAnnotation` in `patterns` into its
+/// triple-chain equivalent, recursing through every container pattern (`Optional`, `Union`, `Minus`, `Exists`,
 /// `NotExists`, `Graph`, `Service`, `Subquery`).
 ///
 /// Each expanded triple chain is wrapped in
@@ -76,23 +73,31 @@ use super::pushdown::extract_bounds_from_filters;
 /// the executor does — otherwise edge-annotation queries would
 /// surface as empty in the explain output.
 pub fn expand_edge_annotation_patterns(patterns: &[Pattern]) -> Vec<Pattern> {
+    expand_edge_annotation_patterns_for(patterns, true)
+}
+
+/// [`expand_edge_annotation_patterns`], wrapping each chain in
+/// [`Pattern::DefaultGraphSource`] only when `union` says the default graph
+/// is a union of two or more graphs. Otherwise the chain stays in the
+/// enclosing block, where the planner orders it with everything else.
+pub fn expand_edge_annotation_patterns_for(patterns: &[Pattern], union: bool) -> Vec<Pattern> {
     let mut out = Vec::with_capacity(patterns.len());
     for p in patterns {
-        expand_one_into(p.clone(), &mut out, false);
+        expand_one_into(p.clone(), &mut out, !union);
     }
     sink_filters_into_annotation_chains(&mut out);
     out
 }
 
-/// Cheap, allocation-free check for any `Pattern::EdgeAnnotation` /
-/// `Pattern::AnnotationTarget` anywhere in the tree. Lets the WHERE
+/// Cheap, allocation-free check for any `Pattern::EdgeAnnotation`
+/// anywhere in the tree. Lets the WHERE
 /// planner skip the `expand_edge_annotation_patterns` clone+rebuild on
 /// the common non-RDF-1.2 path. Exhaustive over `Pattern` so a new
 /// container variant forces a decision here rather than silently hiding
 /// an annotation from expansion.
 pub(crate) fn pattern_tree_has_edge_annotation(patterns: &[Pattern]) -> bool {
     patterns.iter().any(|p| match p {
-        Pattern::EdgeAnnotation { .. } | Pattern::AnnotationTarget { .. } => true,
+        Pattern::EdgeAnnotation { .. } => true,
         Pattern::Optional(inner)
         | Pattern::Minus(inner)
         | Pattern::Exists(inner)
@@ -105,6 +110,7 @@ pub(crate) fn pattern_tree_has_edge_annotation(patterns: &[Pattern]) -> bool {
         Pattern::Triple(_)
         | Pattern::ListView(_)
         | Pattern::PropertyPath(_)
+        | Pattern::TermComponents(_)
         | Pattern::ShortestPath(_)
         | Pattern::Filter(_)
         | Pattern::Bind { .. }
@@ -118,105 +124,65 @@ pub(crate) fn pattern_tree_has_edge_annotation(patterns: &[Pattern]) -> bool {
     })
 }
 
-fn expand_one_into(pattern: Pattern, out: &mut Vec<Pattern>, inside_graph: bool) {
+fn expand_one_into(pattern: Pattern, out: &mut Vec<Pattern>, one_graph: bool) {
     match pattern {
         Pattern::EdgeAnnotation {
             edge,
             annotation,
             body,
-        }
-        | Pattern::AnnotationTarget {
-            annotation,
-            edge,
-            body,
+            term,
         } => {
-            // Build the triple chain (base edge + three f:reifies*
-            // triples + recursively expanded body) into a local
-            // vector. The whole chain then gets wrapped in
-            // `Pattern::DefaultGraphSource` so the per-source
-            // iteration correlates them; the wrapper is skipped when
-            // we're already inside an explicit `Pattern::Graph`,
-            // which provides graph correlation by construction.
+            // Build the chain (the body, the annotation's link to the edge,
+            // and the edge) into a local vector. It is wrapped in
+            // `Pattern::DefaultGraphSource` when the default graph is a union,
+            // so the per-source iteration correlates them; otherwise one graph
+            // is in scope and the chain joins its enclosing block.
+            //
+            // The order is the planner's tie-break: the body and the link are
+            // probes by reifier, and the term's components then decode from
+            // the bound term. Estimates still decide where they differ (a
+            // constant subject anchors the components through the term
+            // dictionary).
+            //
+            // Annotation syntax asserts its triple (RDF 1.2): a reifier may
+            // reify a triple that is not asserted, and such a link must not
+            // match `s p o {| … |}`. The components bind every position of the
+            // edge, so the edge only checks existence; as a joined triple the
+            // planner drove from it, scanning the whole predicate (LDBC IC7).
+            let base_edge = Pattern::Exists(vec![Pattern::Triple(edge.clone())]);
             let mut chain: Vec<Pattern> = Vec::new();
 
-            // 1. Base edge triple: provides visibility for both
-            //    directions. The standard scan applies snapshot rules
-            //    + policy filters here, so an `AnnotationTarget`
-            //    operator-style visibility check is redundant.
-            chain.push(Pattern::Triple(edge.clone()));
-
-            // 2. Three required `f:reifies*` lookup triples that bind
-            //    the annotation to the edge.
-            let ann_ref = annotation.clone();
-            // `f:reifiesSubject` / `f:reifiesPredicate` objects are refs by
-            // construction, so on a VARIABLE object the `@id` constraint is
-            // a no-op filter — and it costs the batched subject-join lane
-            // (`is_batched_eligible` needs no dtc), which is what turns the
-            // per-reifier probes into one sorted SPOT walk. A constant
-            // object keeps the constraint so the lookup key encodes as a
-            // ref rather than a same-lexical string.
-            let id_dt = fluree_db_core::edge::id_datatype_sid();
-            let id_dtc_for = |o: &Ref| match o {
-                Ref::Var(_) => None,
-                _ => Some(fluree_db_core::DatatypeConstraint::Explicit(id_dt.clone())),
-            };
-            chain.push(Pattern::Triple(TriplePattern {
-                s: ann_ref.clone(),
-                p: reifies_subject_ref(),
-                o: edge.s.clone().into(),
-                dtc: id_dtc_for(&edge.s),
-            }));
-            chain.push(Pattern::Triple(TriplePattern {
-                s: ann_ref.clone(),
-                p: reifies_predicate_ref(),
-                o: edge.p.clone().into(),
-                dtc: id_dtc_for(&edge.p),
-            }));
-            // f:reifiesObject — preserves the original object's
-            // datatype constraint via `dtc` so typed-equality matches
-            // round-trip. For language-tagged literals
-            // (`DatatypeConstraint::LangTag`) this same clone is the
-            // intended per-language disambiguator: the writer DOES
-            // store the language tag on the f:reifiesObject flake's
-            // `m.lang` (verified by `it_edge_annotations::
-            // cross_language_annotation_does_not_cross_match` —
-            // both flakes carry `dt=rdf:langString,
-            // m.lang=Some(<tag>)`), so the LangTag dtc filter in
-            // `binary_scan` should pick exactly one annotation per
-            // language. This per-language disambiguation is exercised
-            // and green via `it_edge_annotations::
-            // cross_language_annotation_does_not_cross_match` (the
-            // executor honors the `dtc` LangTag filter; the earlier
-            // `#[ignore]`d gap was fixed in commit c3117574e).
-            chain.push(Pattern::Triple(TriplePattern {
-                s: ann_ref,
-                p: reifies_object_ref(),
-                o: edge.o.clone(),
-                dtc: edge.dtc.clone(),
-            }));
-
-            // 3. Body patterns (recursively expanded so nested
-            //    annotations — though M0 rejects them — flatten too).
-            //    The body inherits this expansion's wrapper context
-            //    (already inside the chain we'll wrap below).
+            // 1. Body patterns (recursively expanded so nested annotations —
+            //    though M0 rejects them — flatten too). The body inherits
+            //    this expansion's wrapper context.
             for inner in body {
                 expand_one_into(inner, &mut chain, true);
             }
 
-            // f:reifiesGraph is NOT emitted as a separate constraint
-            // triple — the `DefaultGraphSource` wrapper handles
-            // per-source correlation by switching execution context to
-            // one source at a time, so all f:reifies* triples scope to
-            // the same graph per iteration. The cross-graph misjoin
-            // (N×M cross-product under `from: [g1, g2]`) that
-            // motivated this wrapper is resolved by the per-source
-            // iteration.
+            // 2. The annotation's `rdf:reifies` link to the edge's triple
+            //    term, related to its components.
+            let reifies = Ref::Sid(fluree_db_core::Sid::new(
+                fluree_vocab::namespaces::RDF,
+                fluree_vocab::rdf_names::REIFIES,
+            ));
+            crate::ir::term_components::link_patterns(
+                annotation,
+                edge,
+                reifies,
+                || term,
+                &|_| None,
+                &mut chain,
+            );
+            chain.push(base_edge);
 
-            if inside_graph {
-                // Already inside a `Pattern::Graph` wrapper — the
-                // existing wrapper scopes the inner subplan to one
-                // graph per iteration, so no extra correlation
-                // layer is needed.
+            // Under a default-graph union the `DefaultGraphSource` wrapper
+            // switches the execution context to one member at a time, so the
+            // body and the link come from the same graph.
+
+            if one_graph {
+                // One graph is in scope (an enclosing `Pattern::Graph`, or a
+                // default graph that is not a union), so no correlation layer
+                // is needed and the chain joins its enclosing block.
                 out.extend(chain);
             } else {
                 out.push(Pattern::DefaultGraphSource { patterns: chain });
@@ -230,7 +196,7 @@ fn expand_one_into(pattern: Pattern, out: &mut Vec<Pattern>, inside_graph: bool)
         Pattern::Graph { .. } => {
             // Inside an explicit Pattern::Graph, expansion must
             // suppress the DefaultGraphSource wrapper — propagate
-            // `inside_graph = true`.
+            // `one_graph = true`.
             let expanded = pattern
                 .map_subpatterns(&mut |inner| expand_edge_annotation_patterns_inside_graph(&inner));
             out.push(expanded);
@@ -243,9 +209,8 @@ fn expand_one_into(pattern: Pattern, out: &mut Vec<Pattern>, inside_graph: bool)
         | Pattern::Service(_)
         | Pattern::Subquery(_)
         | Pattern::DefaultGraphSource { .. } => {
-            // Container patterns inherit the current `inside_graph`
-            // context.
-            let was_inside = inside_graph;
+            // Container patterns inherit the current `one_graph` context.
+            let was_inside = one_graph;
             let expanded = pattern.map_subpatterns(&mut |inner| {
                 let mut out = Vec::with_capacity(inner.len());
                 for p in inner {
@@ -261,7 +226,7 @@ fn expand_one_into(pattern: Pattern, out: &mut Vec<Pattern>, inside_graph: bool)
     }
 }
 
-/// Recursive entry that propagates `inside_graph = true`. Used by the
+/// Recursive entry that propagates `one_graph = true`. Used by the
 /// `Pattern::Graph` arm above so its inner subtree doesn't synthesize
 /// a redundant `DefaultGraphSource`.
 fn expand_edge_annotation_patterns_inside_graph(patterns: &[Pattern]) -> Vec<Pattern> {
@@ -411,27 +376,6 @@ fn sink_filters_into_annotation_chains(patterns: &mut Vec<Pattern>) {
     }
 }
 
-fn reifies_subject_ref() -> Ref {
-    Ref::Sid(fluree_db_core::Sid::new(
-        fluree_vocab::namespaces::FLUREE_DB,
-        fluree_vocab::db::REIFIES_SUBJECT,
-    ))
-}
-
-fn reifies_predicate_ref() -> Ref {
-    Ref::Sid(fluree_db_core::Sid::new(
-        fluree_vocab::namespaces::FLUREE_DB,
-        fluree_vocab::db::REIFIES_PREDICATE,
-    ))
-}
-
-fn reifies_object_ref() -> Ref {
-    Ref::Sid(fluree_db_core::Sid::new(
-        fluree_vocab::namespaces::FLUREE_DB,
-        fluree_vocab::db::REIFIES_OBJECT,
-    ))
-}
-
 #[inline]
 fn filter_not_bound_var(expr: &Expression) -> Option<VarId> {
     match expr {
@@ -532,9 +476,7 @@ fn has_outer_correlated_graph_var(patterns: &[Pattern], outer: &HashSet<VarId>) 
         // re-opened the #1443 cross-encoding hash mismatch this fallback
         // exists to close.
         Pattern::Service(sp) => has_outer_correlated_graph_var(&sp.patterns, outer),
-        Pattern::EdgeAnnotation { body, .. } | Pattern::AnnotationTarget { body, .. } => {
-            has_outer_correlated_graph_var(body, outer)
-        }
+        Pattern::EdgeAnnotation { body, .. } => has_outer_correlated_graph_var(body, outer),
         Pattern::Filter(expr) => expr_embeds(expr, outer),
         Pattern::Bind { expr, .. } => expr_embeds(expr, outer),
         Pattern::Unwind { var: _, list } => expr_embeds(list, outer),
@@ -591,6 +533,53 @@ pub(crate) fn choose_exists_strategy(
     }
 }
 
+/// Row estimate for the patterns ahead of an EXISTS. A term decomposition
+/// whose term a triple of the block binds decodes one term per row, joining
+/// its components to that triple; the branch estimate would price it as a
+/// scan of every term. Estimate it as that join: each component variable
+/// stands for the term variable.
+fn estimate_outer_rows(patterns: &[Pattern], stats: &StatsView) -> f64 {
+    let triple_vars: HashSet<VarId> = patterns
+        .iter()
+        .filter(|p| matches!(p, Pattern::Triple(_)))
+        .flat_map(Pattern::produced_vars)
+        .collect();
+    let mut alias: HashMap<VarId, VarId> = HashMap::new();
+    for p in patterns {
+        if let Pattern::TermComponents(tc) = p {
+            if triple_vars.contains(&tc.term) {
+                for c in tc.components() {
+                    if let crate::ir::Component::Var(v) = c {
+                        alias.insert(*v, tc.term);
+                    }
+                }
+            }
+        }
+    }
+    let aliased = |v: &VarId| *alias.get(v).unwrap_or(v);
+    let rows: Vec<Pattern> = patterns
+        .iter()
+        .filter(|p| !matches!(p, Pattern::TermComponents(tc) if triple_vars.contains(&tc.term)))
+        .map(|p| match p {
+            Pattern::Triple(tp) if !alias.is_empty() => {
+                let mut tp = tp.clone();
+                if let Ref::Var(v) = &mut tp.s {
+                    *v = aliased(v);
+                }
+                if let Ref::Var(v) = &mut tp.p {
+                    *v = aliased(v);
+                }
+                if let Term::Var(v) = &mut tp.o {
+                    *v = aliased(v);
+                }
+                Pattern::Triple(tp)
+            }
+            other => other.clone(),
+        })
+        .collect();
+    crate::planner::estimate_branch_cardinality(&rows, Some(stats))
+}
+
 /// Build the operator for an EXISTS / NOT EXISTS using [`choose_exists_strategy`].
 ///
 /// Picks `SemijoinOperator` (build-once + hash probe) when the inner pattern is
@@ -599,8 +588,12 @@ pub(crate) fn choose_exists_strategy(
 /// / `Pattern::NotExists` dispatch and the `OPTIONAL { ... } FILTER(!bound(?v))`
 /// rewrite — the latter relied on `ExistsOperator` unconditionally before this
 /// helper existed, which timed out on large outer streams.
+///
+/// `outer_patterns` are the patterns the child evaluates, whose estimate
+/// against the inner body's lets the semijoin choose a seeded build.
 fn build_exists_strategy(
     child: BoxedOperator,
+    outer_patterns: &[Pattern],
     inner_patterns: &[Pattern],
     negated: bool,
     stats: Option<Arc<StatsView>>,
@@ -616,14 +609,24 @@ fn build_exists_strategy(
                 inner_pattern_count = inner_patterns.len(),
                 "exists dispatch",
             );
-            Box::new(SemijoinOperator::new(
+            let estimates = stats.as_deref().map(|s| {
+                (
+                    estimate_outer_rows(outer_patterns, s),
+                    crate::planner::estimate_branch_cardinality(inner_patterns, Some(s)),
+                )
+            });
+            let op = SemijoinOperator::new(
                 child,
                 inner_patterns.to_vec(),
                 key_vars,
                 negated,
                 stats,
                 planning,
-            ))
+            );
+            Box::new(match estimates {
+                Some((outer, inner)) => op.with_estimates(outer, inner),
+                None => op,
+            })
         }
         ExistsStrategy::Exists { reason } => {
             tracing::debug!(
@@ -690,159 +693,24 @@ fn collect_grouped_single_triple_optionals(
 // Variable statistics (needed-vars + join participation)
 // ============================================================================
 
-#[inline]
-fn bump_count(counts: &mut HashMap<VarId, usize>, v: VarId) {
-    *counts.entry(v).or_insert(0) += 1;
-}
-
-/// Collect variable usage statistics for a pattern list.
+/// Count each variable's mentions across `patterns`, and collect the set of them.
 ///
-/// - `counts`: number of times each var appears across patterns (used to keep join vars).
-/// - `vars`: set of all vars mentioned anywhere in WHERE (useful for wrappers/tests).
+/// A variable counted twice is a join variable, which a scan has to emit
+/// (`emit_mask_for_triple`). One counted once is unread: the annotation-chain
+/// elision (`elide_redundant_chain`) and `elide_unread_term_binds` drop the
+/// lookup that binds it. A mention this misses is therefore a cartesian
+/// product or an unbound variable, so the count is taken from
+/// [`Pattern::referenced_vars`], which names every kind of pattern, and no
+/// second list of them is kept here.
 pub fn collect_var_stats(
     patterns: &[Pattern],
     counts: &mut HashMap<VarId, usize>,
     vars: &mut HashSet<VarId>,
 ) {
-    fn walk(patterns: &[Pattern], counts: &mut HashMap<VarId, usize>, vars: &mut HashSet<VarId>) {
-        for p in patterns {
-            match p {
-                Pattern::Triple(tp) => {
-                    for v in tp.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::ListView(lv) => {
-                    for v in lv.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::Values { vars: vs, .. } => {
-                    for v in vs {
-                        bump_count(counts, *v);
-                        vars.insert(*v);
-                    }
-                }
-                Pattern::Bind { var, expr } => {
-                    bump_count(counts, *var);
-                    vars.insert(*var);
-                    for v in expr.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::Unwind { var, list } => {
-                    bump_count(counts, *var);
-                    vars.insert(*var);
-                    for v in list.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                // Load-bearing for edge-annotation elision, not bookkeeping.
-                // `elide_redundant_chain` (`default_graph_source.rs`) drops a
-                // `f:reifies*` lookup whose variable nothing reads, and since
-                // `sink_filters_into_annotation_chains` moves a FILTER *into*
-                // the chain body, this arm is the only thing that reports the
-                // variables that filter reads. Remove it and a query like
-                // `COUNT(*) { ?s :knows ?o {| :conf ?c |} FILTER(?c > 0.5 && ?o != :x) }`
-                // elides `f:reifiesObject`, leaves `?o` unbound inside the
-                // chain and silently returns zero rows. Pinned by
-                // `it_annotation_filter_pushdown.rs`.
-                Pattern::Filter(expr) => {
-                    for v in expr.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::Optional(inner)
-                | Pattern::Minus(inner)
-                | Pattern::Exists(inner)
-                | Pattern::NotExists(inner) => walk(inner, counts, vars),
-                Pattern::Union(branches) => {
-                    for b in branches {
-                        walk(b, counts, vars);
-                    }
-                }
-                Pattern::Graph { name, patterns } => {
-                    if let crate::ir::GraphName::Var(v) = name {
-                        bump_count(counts, *v);
-                        vars.insert(*v);
-                    }
-                    walk(patterns, counts, vars);
-                }
-                Pattern::Subquery(sq) => {
-                    for v in &sq.select {
-                        bump_count(counts, *v);
-                        vars.insert(*v);
-                    }
-                    walk(&sq.patterns, counts, vars);
-                }
-                Pattern::PropertyPath(pp) => {
-                    for v in pp.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::ShortestPath(sp) => {
-                    for v in sp.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                    bump_count(counts, sp.path_var);
-                    vars.insert(sp.path_var);
-                }
-                // The DefaultGraphSource wrapper is structurally
-                // transparent — its inner patterns are part of the
-                // surrounding WHERE clause for join / var-counting
-                // purposes. Walking into it is required so vars that
-                // bridge the wrapper (e.g. `?ann` used both inside
-                // the wrapped f:reifies* chain AND in a sibling
-                // triple outside) are counted as join vars and not
-                // pruned from sibling scan outputs.
-                //
-                // Without this, the per-language pinning test
-                // `cross_language_annotation_does_not_cross_match`
-                // mis-joins: the sibling `?ann ex:source ?src` scan
-                // sees `?ann.count == 1` and emits only `?src`,
-                // the wrapper's inner subplan binds `?ann`
-                // independently, and the merge yields a cartesian
-                // product over `?src`.
-                Pattern::DefaultGraphSource { patterns } => {
-                    walk(patterns, counts, vars);
-                }
-                // Walks that run before annotation expansion (the `SELECT *`
-                // needed set in `operator_tree`) must still see the edge
-                // positions, the reifier and the body: the chain elision
-                // treats a variable they miss as unread and drops the
-                // `f:reifies*` lookup that binds it.
-                Pattern::EdgeAnnotation { .. } | Pattern::AnnotationTarget { .. } => {
-                    for v in p.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                // A variable one of these shares with a triple is a join
-                // variable like any other: missed, the triple stops emitting
-                // it and the join becomes a cartesian product.
-                Pattern::IndexSearch(_)
-                | Pattern::VectorSearch(_)
-                | Pattern::R2rml(_)
-                | Pattern::GeoSearch(_)
-                | Pattern::S2Search(_)
-                | Pattern::Service(_) => {
-                    for v in p.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-            }
-        }
+    for v in patterns.iter().flat_map(Pattern::referenced_vars) {
+        *counts.entry(v).or_default() += 1;
+        vars.insert(v);
     }
-
-    walk(patterns, counts, vars);
 }
 
 /// Compute WHERE-level variable stats used for emission pruning.
@@ -945,17 +813,10 @@ pub struct BindPattern {
 }
 
 impl BindPattern {
-    /// The variables this bind reads while it is pending: its expression's,
-    /// and its target, since once an earlier step binds the target the bind
-    /// is an equality check against it. A join step's live set and the
-    /// range-semijoin fold both count a pending bind's readers through this,
-    /// so the two cannot disagree.
-    pub fn read_vars(&self) -> impl Iterator<Item = VarId> {
-        let var = self.var;
-        self.expr
-            .referenced_vars()
-            .into_iter()
-            .chain(std::iter::once(var))
+    /// The variables this bind reads while it is pending: what
+    /// `Pattern::Bind` mentions.
+    pub fn read_vars(&self) -> Vec<VarId> {
+        bind_referenced_vars(self.var, &self.expr)
     }
 
     /// Construct a `BindPattern` only when all the expression's variables are
@@ -1022,6 +883,36 @@ impl FilterPattern {
             expr,
             guarded_copy_placed: false,
         }
+    }
+}
+
+/// The members of an inner-join block that a join step leaves for later.
+///
+/// The step keeps every column one of them reads, and the range-semijoin fold
+/// removes a probe only when none of them reads its value. Each site names
+/// every field, so a new kind of block member fails to compile there until
+/// the site says which of them are still to run.
+struct Unplaced<'a> {
+    triples: Vec<&'a TriplePattern>,
+    values: &'a [ValuesPattern],
+    binds: &'a [BindPattern],
+    filters: &'a [FilterPattern],
+}
+
+impl Unplaced<'_> {
+    fn read_vars(&self) -> impl Iterator<Item = VarId> + '_ {
+        let Self {
+            triples,
+            values,
+            binds,
+            filters,
+        } = self;
+        triples
+            .iter()
+            .flat_map(|tp| tp.referenced_vars())
+            .chain(values.iter().flat_map(|vp| vp.vars.iter().copied()))
+            .chain(binds.iter().flat_map(BindPattern::read_vars))
+            .chain(filters.iter().flat_map(|f| f.expr.referenced_vars()))
     }
 }
 
@@ -1711,10 +1602,7 @@ fn build_property_join_block(
     for op in &inline_ops {
         match op {
             InlineOperator::Filter(expr) => needed.extend(expr.referenced_vars()),
-            InlineOperator::Bind { var, expr } => {
-                needed.insert(*var);
-                needed.extend(expr.referenced_vars());
-            }
+            InlineOperator::Bind { var, expr } => needed.extend(bind_referenced_vars(*var, expr)),
         }
     }
 
@@ -1996,21 +1884,20 @@ fn build_sequential_join_block(
         // consumption). Inline-consumed and previously deferred/fused items no
         // longer contribute to liveness.
         let live_vars = base_vars.as_ref().map(|base| {
-            let mut live: HashSet<VarId> = base.clone();
-            live.extend(
-                triples[k + 1..]
+            let unplaced = Unplaced {
+                triples: triples[k + 1..]
                     .iter()
                     .zip(&folded[k + 1..])
                     .filter(|(_, folded)| !**folded)
-                    .flat_map(|(t, _)| t.referenced_vars()),
-            );
-            live.extend(
-                pending_filters
-                    .iter()
-                    .flat_map(|f| f.expr.referenced_vars()),
-            );
-            // A pending bind reads its target too (see `BindPattern::read_vars`).
-            live.extend(pending_binds.iter().flat_map(BindPattern::read_vars));
+                    .map(|(t, _)| t)
+                    .collect(),
+                // Applied ahead of the block's first step.
+                values: &[],
+                binds: &pending_binds,
+                filters: &pending_filters,
+            };
+            let mut live: HashSet<VarId> = base.clone();
+            live.extend(unplaced.read_vars());
             live.into_iter().collect::<Vec<VarId>>()
         });
 
@@ -2067,6 +1954,10 @@ fn build_sequential_join_block(
                 &hash_planner,
             ),
         };
+        let mut op = op;
+        if let Some(estimate) = hash_planner.step_estimate() {
+            op.set_step_estimate(estimate);
+        }
         let op: BoxedOperator = if folds.is_empty() {
             op
         } else {
@@ -2477,6 +2368,79 @@ fn values_cell_as_ref_term(binding: &crate::binding::Binding) -> Option<Term> {
     }
 }
 
+/// Drop a reified-edge component nobody reads: a `TermComponents` position
+/// (or a `BIND(SUBJECT|PREDICATE|OBJECT(?term) AS ?v)`) whose variable no
+/// other pattern, the seed, the post-WHERE pipeline or the projection reads.
+/// A variable the seed binds keeps its position, which is then the equality
+/// check. A `TermComponents` left with no variable and no constant subject
+/// to anchor on goes too: its constants are the link scan's filters. The
+/// `f:reifies*` twin of this rule is `elide_redundant_chain`.
+pub(crate) fn elide_unread_term_binds(
+    patterns: &[Pattern],
+    needed_vars: &HashSet<VarId>,
+    required_where_vars: Option<&[VarId]>,
+    seed_schema: &HashSet<VarId>,
+) -> Option<Vec<Pattern>> {
+    fn is_term_accessor(expr: &Expression) -> bool {
+        matches!(
+            expr,
+            Expression::Call {
+                func: Function::TripleSubject | Function::TriplePredicate | Function::TripleObject,
+                args,
+            } if matches!(args.as_slice(), [Expression::Var(_)])
+        )
+    }
+    if !patterns.iter().any(|p| {
+        matches!(p, Pattern::Bind { expr, .. } if is_term_accessor(expr))
+            || matches!(p, Pattern::TermComponents(_))
+    }) {
+        return None;
+    }
+    let mut counts: HashMap<VarId, usize> = HashMap::new();
+    let mut all_vars: HashSet<VarId> = HashSet::new();
+    collect_var_stats(patterns, &mut counts, &mut all_vars);
+    let unread = |var: VarId| {
+        counts.get(&var).copied().unwrap_or(0) <= 1
+            && !needed_vars.contains(&var)
+            && !required_where_vars.is_some_and(|r| r.contains(&var))
+            && !seed_schema.contains(&var)
+    };
+    let mut changed = false;
+    let kept: Vec<Pattern> = patterns
+        .iter()
+        .filter_map(|p| match p {
+            Pattern::Bind { var, expr } if is_term_accessor(expr) && unread(*var) => {
+                changed = true;
+                None
+            }
+            Pattern::TermComponents(tc) => {
+                let mut tc = tc.clone();
+                for c in [&mut tc.subject, &mut tc.predicate, &mut tc.object] {
+                    if c.var().is_some_and(unread) {
+                        *c = crate::ir::Component::Any;
+                        changed = true;
+                    }
+                }
+                // Constant components are also the link scan's filters; the
+                // pattern stays for a variable to bind or an endpoint to
+                // anchor.
+                let keep = tc.components().into_iter().any(|c| c.var().is_some())
+                    || matches!(tc.subject, crate::ir::Component::Node(_))
+                    || matches!(
+                        tc.object,
+                        crate::ir::Component::Node(_) | crate::ir::Component::Literal(..)
+                    );
+                if !keep {
+                    changed = true;
+                }
+                keep.then_some(Pattern::TermComponents(tc))
+            }
+            other => Some(other.clone()),
+        })
+        .collect();
+    changed.then_some(kept)
+}
+
 /// Drop VALUES columns that are UNDEF in every row, and a VALUES left with no
 /// columns and exactly one row.
 ///
@@ -2720,15 +2684,13 @@ pub fn build_where_operators_seeded_with_needed(
         return Ok(seed.unwrap_or_else(|| Box::new(EmptyOperator::new())));
     }
 
-    // Edge-annotation expansion (M1b): Pattern::EdgeAnnotation /
-    // Pattern::AnnotationTarget are flattened into the equivalent base
-    // edge plus four `f:reifies*` triple lookups plus the body. The
-    // standard scan/join machinery handles the rest. The base-edge
-    // triple is always emitted, which gives the
-    // `Pattern::AnnotationTarget` reverse direction its required
-    // visibility check for free: the base edge must be currently
-    // asserted under the snapshot's normal policy/visibility rules,
-    // or no row survives the join.
+    // Edge-annotation expansion: Pattern::EdgeAnnotation is flattened into
+    // the equivalent base edge plus the reifier's `rdf:reifies` link plus
+    // the body. The standard scan/join machinery
+    // handles the rest. The base-edge triple is always emitted, which
+    // gives the annotation its visibility check for free: the base edge
+    // must be currently asserted under the snapshot's normal
+    // policy/visibility rules, or no row survives the join.
     // Skip the clone+rebuild entirely when the block has no edge-annotation
     // patterns (the overwhelmingly common, non-RDF-1.2 case): borrow the
     // original slice instead of allocating an expanded copy. The presence
@@ -2736,7 +2698,10 @@ pub fn build_where_operators_seeded_with_needed(
     // whenever annotations are actually present.
     let expanded_storage: std::borrow::Cow<'_, [Pattern]> =
         if pattern_tree_has_edge_annotation(patterns) {
-            std::borrow::Cow::Owned(expand_edge_annotation_patterns(patterns))
+            std::borrow::Cow::Owned(expand_edge_annotation_patterns_for(
+                patterns,
+                planning.default_graph_union,
+            ))
         } else {
             std::borrow::Cow::Borrowed(patterns)
         };
@@ -2757,14 +2722,26 @@ pub fn build_where_operators_seeded_with_needed(
     let inlined_storage = inline_singleton_values_objects(patterns);
     let patterns: &[Pattern] = inlined_storage.as_deref().unwrap_or(patterns);
 
+    let seed_vars = seed.as_deref().map(|op| seed_vars(op)).unwrap_or_default();
+
+    // A reified-edge position nobody reads costs a dictionary lookup per row
+    // and removes none; the link lowering relates every variable position.
+    let term_bind_storage = elide_unread_term_binds(
+        patterns,
+        needed_vars,
+        required_where_vars,
+        &seed_vars.schema,
+    );
+    let patterns: &[Pattern] = term_bind_storage.as_deref().unwrap_or(patterns);
+
     // Apply generalized pattern reordering upfront for all pattern lists.
     //
     // reorder_patterns determines optimal placement of all patterns
     // (triples, compound patterns like UNION/OPTIONAL/MINUS/EXISTS/Subquery)
     // using selectivity-based cost estimation. This subsumes the per-block
     // reorder_patterns_seeded calls that previously handled triple-only blocks.
-    let seed_vars = seed.as_deref().map(|op| seed_vars(op)).unwrap_or_default();
-    let reordered_storage = reorder_patterns_with_seed(patterns, stats.as_deref(), &seed_vars);
+    let reordered_storage =
+        reorder_patterns_for_goal(patterns, stats.as_deref(), &seed_vars, planning.row_goal);
     let patterns = &reordered_storage;
 
     // Compute variable stats for emission pruning and join heuristics.
@@ -3031,40 +3008,20 @@ pub fn build_where_operators_seeded_with_needed(
                                 continue;
                             };
                             // An EQUALITY bound pins the object to one value, so
-                            // the triple's effective cardinality is the per-value
-                            // row count (count/ndv) — the same estimate a
-                            // bound-object pattern gets — not the full property
-                            // scan the bare triple estimate assumes. Without
-                            // this, a handful of novelty rows on the bounded
-                            // predicate nudge its scan estimate past the class
-                            // anchor's and flip a point lookup (`WHERE n.id =
-                            // $id`) into a full-class probe join.
-                            let equality_value = match (&bounds.lower, &bounds.upper) {
-                                (Some((lo, true)), Some((hi, true))) if lo == hi => {
-                                    Some(lo.clone())
-                                }
-                                _ => None,
-                            };
-                            let est = match equality_value {
-                                Some(v) => {
-                                    let bound_tp = TriplePattern {
-                                        s: tp.s.clone(),
-                                        p: tp.p.clone(),
-                                        o: Term::Value(v),
-                                        dtc: tp.dtc.clone(),
-                                    };
-                                    crate::planner::estimate_triple_row_count(
-                                        &bound_tp,
-                                        &bound_vars,
-                                        stats_ref,
-                                    )
-                                }
-                                None => crate::planner::estimate_triple_row_count(
-                                    tp,
-                                    &bound_vars,
-                                    stats_ref,
-                                ),
-                            };
+                            // the triple's effective cardinality is that value's
+                            // rows — the same estimate a bound-object pattern
+                            // gets — not the full property scan the bare triple
+                            // estimate assumes. Without this, a handful of novelty
+                            // rows on the bounded predicate nudge its scan
+                            // estimate past the class anchor's and flip a point
+                            // lookup (`WHERE n.id = $id`) into a full-class probe
+                            // join. A range takes its tabled values' rows.
+                            let est = crate::planner::estimate_bounded_triple_row_count(
+                                tp,
+                                bounds,
+                                &bound_vars,
+                                stats_ref,
+                            );
                             if est < best_est {
                                 best_est = est;
                                 best_idx = Some(idx);
@@ -3205,6 +3162,9 @@ pub fn build_where_operators_seeded_with_needed(
                 let augmented_ref = augmented_rwv.as_deref();
 
                 if let Pattern::Optional(inner_patterns) = &patterns[i] {
+                    // A row goal is the required block's: the inner side must
+                    // still produce every match for the rows it is given.
+                    let inner_planning = planning.with_row_goal(None);
                     // Optimization: OPTIONAL { ... binds ?v ... } FILTER(!bound(?v))
                     // behaves like NOT EXISTS { ... } for the inner conjunctive block.
                     // Dispatch through the shared strategy helper so it picks
@@ -3220,10 +3180,11 @@ pub fn build_where_operators_seeded_with_needed(
                             if !v_bound_in_outer && !v_appears_later && v_bound_by_inner {
                                 operator = Some(build_exists_strategy(
                                     child,
+                                    &patterns[..i],
                                     inner_patterns,
                                     true,
                                     stats.clone(),
-                                    *planning,
+                                    inner_planning,
                                 ));
                                 i += 2;
                                 continue;
@@ -3239,7 +3200,7 @@ pub fn build_where_operators_seeded_with_needed(
                         let builder = GroupedPatternOptionalBuilder::new(
                             required_schema.clone(),
                             grouped_optional_triples,
-                            *planning,
+                            inner_planning,
                         )?;
                         operator = Some(Box::new(
                             OptionalOperator::with_builder(
@@ -3261,7 +3222,7 @@ pub fn build_where_operators_seeded_with_needed(
                                     child,
                                     required_schema,
                                     inner_triple,
-                                    *planning,
+                                    inner_planning,
                                 )
                                 .with_out_schema(augmented_ref),
                             ));
@@ -3270,34 +3231,13 @@ pub fn build_where_operators_seeded_with_needed(
                         }
                     }
 
-                    // Value-only edge-annotation probe (a Cypher relationship
-                    // binding): answer the whole batch with three set-wise
-                    // reifies scans + hash lookups instead of per-row chains.
-                    if let Some(builder) = crate::optional::AnnotationValueOptionalBuilder::try_new(
-                        required_schema.clone(),
-                        inner_patterns.clone(),
-                        stats.clone(),
-                        *planning,
-                    ) {
-                        operator = Some(Box::new(
-                            OptionalOperator::with_builder(
-                                child,
-                                required_schema,
-                                Box::new(builder),
-                            )
-                            .with_out_schema(augmented_ref),
-                        ));
-                        i += 1;
-                        continue;
-                    }
-
                     // General path: use PlanTreeOptionalBuilder for multi-pattern or
                     // non-triple single patterns (VALUES, BIND, subquery, etc.)
                     let builder = PlanTreeOptionalBuilder::new(
                         required_schema.clone(),
                         inner_patterns.clone(),
                         stats.clone(),
-                        *planning,
+                        inner_planning,
                     );
                     operator = Some(Box::new(
                         OptionalOperator::with_builder(child, required_schema, Box::new(builder))
@@ -3346,10 +3286,21 @@ pub fn build_where_operators_seeded_with_needed(
                 let negated = matches!(&patterns[i], Pattern::NotExists(_));
                 operator = Some(build_exists_strategy(
                     child,
+                    &patterns[..i],
                     inner_patterns,
                     negated,
                     stats.clone(),
                     *planning,
+                ));
+                i += 1;
+            }
+
+            Pattern::TermComponents(tc) => {
+                operator = Some(Box::new(
+                    crate::term_components::TermComponentsOperator::new(
+                        get_or_empty_seed(operator.take()),
+                        tc.clone(),
+                    ),
                 ));
                 i += 1;
             }
@@ -3504,7 +3455,7 @@ pub fn build_where_operators_seeded_with_needed(
                             *planning,
                         ))
                     }
-                    _ => Box::new(crate::graph::GraphOperator::new(
+                    _ => Box::new(crate::quad_block::QuadBlockOperator::new(
                         child,
                         name.clone(),
                         inner_patterns.clone(),
@@ -3517,29 +3468,16 @@ pub fn build_where_operators_seeded_with_needed(
             Pattern::DefaultGraphSource {
                 patterns: inner_patterns,
             } => {
-                // Internal — synthesized by `expand_edge_annotation_patterns`
-                // to correlate the f:reifies* triple chain with a single
-                // default-graph source under multi-source default queries.
+                // Internal — synthesized by the edge-annotation expansion to
+                // correlate an annotated edge's chain with a single
+                // default-graph source under a default-graph union.
                 let child = require_child(operator, "DEFAULT-GRAPH-SOURCE pattern")?;
-                // Variables anything outside the wrapper still reads: the
-                // post-WHERE pipeline (projection pushdown set when there is
-                // one, else every needed var) plus every later pattern in
-                // this block. Earlier patterns reach the wrapper through the
-                // child's schema. The wrapper drops the `f:reifies*` lookups
-                // whose variable appears in neither.
-                let mut needed_outside: HashSet<VarId> = match required_where_vars {
-                    Some(required) => required.iter().copied().collect(),
-                    None => needed_vars.clone(),
-                };
-                let mut outside_counts: HashMap<VarId, usize> = HashMap::new();
-                collect_var_stats(&patterns[i + 1..], &mut outside_counts, &mut needed_outside);
                 operator = Some(Box::new(
                     crate::default_graph_source::DefaultGraphSourceOperator::new(
                         child,
                         inner_patterns.clone(),
                         *planning,
                         stats.clone(),
-                        needed_outside,
                     ),
                 ));
                 i += 1;
@@ -3562,7 +3500,7 @@ pub fn build_where_operators_seeded_with_needed(
             // dispatch arm is unreachable from any standard entry
             // point. Keep the guard for safety in case a future
             // caller bypasses the expansion pass.
-            Pattern::EdgeAnnotation { .. } | Pattern::AnnotationTarget { .. } => {
+            Pattern::EdgeAnnotation { .. } => {
                 return Err(QueryError::Internal(
                     "edge-annotation pattern reached the operator dispatch \
                      without being flattened by expand_edge_annotation_patterns"
@@ -4028,19 +3966,16 @@ fn build_sequential_triple_chain(
     for (k, pattern) in triples.iter().enumerate() {
         hash_planner.before_step(pattern, &seen_vars);
         seen_vars.extend(pattern.produced_vars());
-        // Compute live vars: required_where_vars ∪ vars from subsequent triples
         let live_vars = rwv_set.as_ref().map(|base| {
-            let suffix_vars: HashSet<VarId> = triples[k + 1..]
-                .iter()
-                .flat_map(crate::ir::triple::TriplePattern::referenced_vars)
-                .collect();
-            let mut live = base.union(&suffix_vars).copied().collect::<Vec<VarId>>();
-            for var in pending_values.iter().flat_map(|vp| &vp.vars) {
-                if !live.contains(var) {
-                    live.push(*var);
-                }
-            }
-            live
+            let unplaced = Unplaced {
+                triples: triples[k + 1..].iter().collect(),
+                values: &pending_values,
+                binds: &[],
+                filters: &[],
+            };
+            let mut live: HashSet<VarId> = base.clone();
+            live.extend(unplaced.read_vars());
+            live.into_iter().collect::<Vec<VarId>>()
         });
 
         let emit = emit_mask_for_triple(pattern, ctx.var_counts, ctx.protected_vars);
@@ -4068,6 +4003,9 @@ fn build_sequential_triple_chain(
                 &hash_planner,
             ),
         });
+        if let (Some(op), Some(estimate)) = (operator.as_mut(), hash_planner.step_estimate()) {
+            op.set_step_estimate(estimate);
+        }
 
         // Retain the real VALUES join, including duplicates and wildcard cells.
         // Only move it past required triples, once ALL its variables are bound;
@@ -4199,13 +4137,20 @@ fn collect_range_semijoin_folds(
         {
             continue;
         }
-        let read_elsewhere = triples
-            .iter()
-            .enumerate()
-            .any(|(i, t)| i != j && t.referenced_vars().contains(v))
-            || pending_binds
+        let others = Unplaced {
+            triples: triples
                 .iter()
-                .any(|b| b.read_vars().any(|read| read == *v));
+                .enumerate()
+                .filter(|(i, _)| *i != j)
+                .map(|(_, t)| t)
+                .collect(),
+            // Applied ahead of the block's first step.
+            values: &[],
+            binds: pending_binds,
+            // Exactly one may read it, counted below.
+            filters: &[],
+        };
+        let read_elsewhere = others.read_vars().any(|read| read == *v);
         // Consumed constant filters are enforced by the scan/join we would
         // remove. Keep that probe unless its bounds are carried by the fold.
         if read_elsewhere || pushdown_bounds.contains_key(v) {
@@ -4649,6 +4594,72 @@ mod tests {
 
         let op = build_triple_operators(None, &triples, &HashMap::new()).unwrap();
         assert_ne!(op.describe().op, "CyclicBgpOperator");
+    }
+
+    /// Each kind of block member a step leaves for later keeps the columns it
+    /// reads alive: a bind's target as well as its expression's variables.
+    #[test]
+    fn unplaced_block_members_read_every_variable_they_mention() {
+        let triple = make_pattern(VarId(0), "p", VarId(1));
+        let values = [ValuesPattern::new(vec![VarId(2)], Vec::new())];
+        let binds = [BindPattern::when_eligible(
+            VarId(3),
+            &Expression::add(
+                Expression::Var(VarId(4)),
+                Expression::Const(FlakeValue::Long(1)),
+            ),
+            &HashSet::from([VarId(4)]),
+        )
+        .expect("its input is bound")];
+        let filters = [FilterPattern::new(
+            0,
+            Expression::gt(
+                Expression::Var(VarId(5)),
+                Expression::Const(FlakeValue::Long(1)),
+            ),
+        )];
+        let unplaced = Unplaced {
+            triples: vec![&triple],
+            values: &values,
+            binds: &binds,
+            filters: &filters,
+        };
+
+        assert_eq!(
+            unplaced.read_vars().collect::<HashSet<_>>(),
+            (0..=5).map(VarId).collect::<HashSet<_>>()
+        );
+    }
+
+    /// The path a shortest-path pattern binds is a mention like its endpoints,
+    /// so a pattern reading the path joins on it.
+    #[test]
+    fn the_join_variable_count_includes_a_shortest_paths_path() {
+        use crate::ir::{PathDirection, ShortestPathMode, ShortestPathPattern};
+
+        let (start, end, path) = (VarId(0), VarId(1), VarId(2));
+        let patterns = vec![
+            Pattern::ShortestPath(ShortestPathPattern {
+                start: Ref::Var(start),
+                end: Ref::Var(end),
+                predicate: None,
+                direction: PathDirection::Outgoing,
+                mode: ShortestPathMode::Single,
+                path_var: path,
+                min_hops: None,
+                max_hops: None,
+                needs_relationships: false,
+                node_filter: None,
+            }),
+            Pattern::Filter(Expression::Var(path)),
+        ];
+
+        let mut counts = HashMap::new();
+        let mut vars = HashSet::new();
+        collect_var_stats(&patterns, &mut counts, &mut vars);
+
+        assert_eq!(counts, HashMap::from([(start, 1), (end, 1), (path, 2)]));
+        assert_eq!(vars, HashSet::from([start, end, path]));
     }
 
     #[test]
@@ -5803,6 +5814,9 @@ mod tests {
             ObjectBounds {
                 lower: Some((FlakeValue::String("2026-01-01".to_string()), true)),
                 upper: None,
+                term_predicate: None,
+                term_subject: None,
+                term_object: None,
                 temporal_string_ordering: true,
                 string_datatype: None,
             },
@@ -6794,18 +6808,14 @@ mod tests {
     // Edge-annotation expansion — `f:reifiesObject` dtc propagation
     // ---------------------------------------------------------------------
 
-    fn find_reifies_object_triple(chain: &[Pattern]) -> &TriplePattern {
-        let reifies_object = Ref::Sid(Sid::new(
-            fluree_vocab::namespaces::FLUREE_DB,
-            fluree_vocab::db::REIFIES_OBJECT,
-        ));
+    fn find_term_components(chain: &[Pattern]) -> &crate::ir::TermComponentsPattern {
         chain
             .iter()
             .find_map(|p| match p {
-                Pattern::Triple(tp) if tp.p == reifies_object => Some(tp),
+                Pattern::TermComponents(tc) => Some(tc),
                 _ => None,
             })
-            .expect("synthesized f:reifiesObject lookup triple must be present in chain")
+            .expect("the link's term components must be present in chain")
     }
 
     fn unwrap_default_graph_source(p: &Pattern) -> &[Pattern] {
@@ -6816,7 +6826,7 @@ mod tests {
     }
 
     #[test]
-    fn expand_edge_annotation_propagates_explicit_dtc_to_reifies_object() {
+    fn expand_edge_annotation_keeps_explicit_dtc_on_the_term_object() {
         let xsd_string = fluree_db_core::DatatypeConstraint::Explicit(Sid::new(2, "string"));
         let edge = TriplePattern {
             s: Ref::Var(VarId(0)),
@@ -6828,6 +6838,7 @@ mod tests {
             edge,
             annotation: Ref::Var(VarId(1)),
             body: Vec::new(),
+            term: VarId(3),
         }];
         let expanded = expand_edge_annotation_patterns(&patterns);
         assert_eq!(
@@ -6836,15 +6847,16 @@ mod tests {
             "expansion produces one DefaultGraphSource wrapper"
         );
         let chain = unwrap_default_graph_source(&expanded[0]);
-        let reifies_obj = find_reifies_object_triple(chain);
-        assert_eq!(reifies_obj.dtc, Some(xsd_string));
+        assert_eq!(
+            find_term_components(chain).object,
+            crate::ir::Component::Literal(FlakeValue::String("Alice".to_string()), xsd_string)
+        );
     }
 
     #[test]
-    fn expand_edge_annotation_propagates_lang_tag_dtc_to_reifies_object() {
-        // The regression that motivates per-language disambiguation:
-        // a language-tagged literal on the base edge must constrain the
-        // synthesized f:reifiesObject lookup by the same lang tag, or
+    fn expand_edge_annotation_keeps_the_lang_tag_on_the_term_object() {
+        // Per-language disambiguation: a language-tagged literal on the base
+        // edge must constrain the link's term by the same tag, or
         // same-lexical strings in different languages would cross-match.
         let lang_fr = fluree_db_core::DatatypeConstraint::LangTag(std::sync::Arc::from("fr"));
         let edge = TriplePattern {
@@ -6857,21 +6869,19 @@ mod tests {
             edge,
             annotation: Ref::Var(VarId(1)),
             body: Vec::new(),
+            term: VarId(3),
         }];
         let expanded = expand_edge_annotation_patterns(&patterns);
         let chain = unwrap_default_graph_source(&expanded[0]);
-        let reifies_obj = find_reifies_object_triple(chain);
-        match &reifies_obj.dtc {
-            Some(fluree_db_core::DatatypeConstraint::LangTag(tag)) => {
-                assert_eq!(tag.as_ref(), "fr");
-            }
-            other => panic!("expected LangTag dtc on f:reifiesObject, got {other:?}"),
-        }
+        assert_eq!(
+            find_term_components(chain).object,
+            crate::ir::Component::Literal(FlakeValue::String("chat".to_string()), lang_fr)
+        );
     }
 
     #[test]
-    fn expand_edge_annotation_no_dtc_when_edge_has_none() {
-        // Ref-object edge: no constraint on either side.
+    fn expand_edge_annotation_variable_object_stays_a_variable() {
+        // Ref-object edge: the term's object joins the edge's variable.
         let edge = TriplePattern {
             s: Ref::Var(VarId(0)),
             p: Ref::Sid(Sid::new(100, "worksFor")),
@@ -6882,11 +6892,14 @@ mod tests {
             edge,
             annotation: Ref::Var(VarId(1)),
             body: Vec::new(),
+            term: VarId(3),
         }];
         let expanded = expand_edge_annotation_patterns(&patterns);
         let chain = unwrap_default_graph_source(&expanded[0]);
-        let reifies_obj = find_reifies_object_triple(chain);
-        assert!(reifies_obj.dtc.is_none());
+        assert_eq!(
+            find_term_components(chain).object,
+            crate::ir::Component::Var(VarId(2))
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -6915,6 +6928,7 @@ mod tests {
                 Ref::Sid(Sid::new(100, "confidence")),
                 Term::Var(VarId(body_var)),
             ))],
+            term: VarId(100 + ann),
         }
     }
 
@@ -6928,11 +6942,38 @@ mod tests {
         ))
     }
 
+    /// FILTERs other than the link's own `sameTerm(PREDICATE(?t), <p>)`.
     fn filter_count(patterns: &[Pattern]) -> usize {
+        let link_filter = |e: &Expression| {
+            matches!(e, Expression::Call { func: crate::ir::Function::SameTerm, args }
+            if matches!(args.first(), Some(Expression::Call {
+                func: crate::ir::Function::TripleSubject
+                    | crate::ir::Function::TriplePredicate
+                    | crate::ir::Function::TripleObject,
+                ..
+            })))
+        };
         patterns
             .iter()
-            .filter(|p| matches!(p, Pattern::Filter(_)))
+            .filter(|p| matches!(p, Pattern::Filter(e) if !link_filter(e)))
             .count()
+    }
+
+    /// The annotated edge only checks that its triple is asserted: the term's
+    /// components bind every position, and as a joined triple the planner
+    /// drove from it.
+    #[test]
+    fn annotated_edge_is_an_existence_check() {
+        let expanded = expand_edge_annotation_patterns(&[annotated_hop(0, 1, 2, 3)]);
+        let chain = unwrap_default_graph_source(&expanded[0]);
+        let knows = |p: &Pattern| matches!(p, Pattern::Triple(tp) if matches!(&tp.p, Ref::Sid(sid) if &*sid.name == "knows"));
+        assert!(!chain.iter().any(knows), "no joined edge: {chain:?}");
+        assert!(
+            chain
+                .iter()
+                .any(|p| matches!(p, Pattern::Exists(inner) if matches!(inner.as_slice(), [e] if knows(e)))),
+            "the edge is an EXISTS: {chain:?}"
+        );
     }
 
     #[test]
@@ -6940,7 +6981,8 @@ mod tests {
         let patterns = vec![annotated_hop(0, 1, 2, 3), gt(3, 0.97)];
         let expanded = expand_edge_annotation_patterns(&patterns);
         let chain = unwrap_default_graph_source(&expanded[0]);
-        // base + 3 f:reifies* + body triple + the sunk FILTER
+        // body triple + link + its predicate filter + term components +
+        // the base edge + the sunk FILTER
         assert_eq!(chain.len(), 6);
         assert_eq!(filter_count(chain), 1);
         assert!(
@@ -7283,6 +7325,7 @@ mod tests {
                 name: crate::ir::GraphName::Var(g),
                 patterns: vec![Pattern::Triple(make_pattern(VarId(13), "q", VarId(14)))],
             }],
+            term: VarId(15),
         }];
 
         let strategy = choose_exists_strategy(&outer_schema, &inner);

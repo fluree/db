@@ -80,7 +80,7 @@ async fn listed_graphs(fluree: &Fluree, ledger_id: &str) -> Vec<String> {
 }
 
 async fn seed(fluree: &Fluree, ledger_id: &str) -> i64 {
-    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = genesis_ledger(fluree, ledger_id).await;
     let trig = format!(
         r#"
         @prefix ex: <http://example.org/> .
@@ -697,7 +697,15 @@ async fn a_transferred_write_brings_a_dropped_graph_back() {
         .await
         .expect("export dev's write");
     fluree
-        .import_commits_incremental(main, page.commits, page.merged_commits, page.blobs)
+        .import_commits_incremental(
+            main,
+            fluree_db_api::PushCommitsRequest {
+                commits: page.commits,
+                merged_commits: page.merged_commits,
+                blobs: page.blobs,
+                ..Default::default()
+            },
+        )
         .await
         .expect("import it into main");
 
@@ -751,8 +759,7 @@ async fn transfer(
                 fluree_db_api::PushCommitsRequest {
                     commits,
                     blobs,
-                    missing_blobs: Vec::new(),
-                    merged_commits: Vec::new(),
+                    ..Default::default()
                 },
                 &fluree_db_api::GovernanceOptions::default(),
                 &fluree.default_index_config(),
@@ -761,7 +768,14 @@ async fn transfer(
             .map(|_| ())
     } else {
         fluree
-            .import_commits_incremental(id, commits, Vec::new(), blobs)
+            .import_commits_incremental(
+                id,
+                fluree_db_api::PushCommitsRequest {
+                    commits,
+                    blobs,
+                    ..Default::default()
+                },
+            )
             .await
             .map(|_| ())
     }
@@ -1003,7 +1017,7 @@ async fn push_and_pull_apply_drops_as_the_writer_did() {
                 commit.id = Some(fluree_db_core::ContentId::new(
                     fluree_db_core::ContentKind::Commit, &bytes.0,
                 ));
-                caught_up.apply_single_commit(commit, main).unwrap();
+                caught_up.apply_single_commit(commit, main).await.unwrap();
                 fluree_db_transact::hide_dropped_graphs(&mut caught_up);
             }
             assert_eq!(drop_records(&caught_up.snapshot.graph_registry), expected_drops, "peer catch-up");
@@ -1013,8 +1027,7 @@ async fn push_and_pull_apply_drops_as_the_writer_did() {
                     fluree_db_api::PushCommitsRequest {
                         commits: page.commits.clone(),
                         blobs: page.blobs.clone(),
-                        missing_blobs: Vec::new(),
-                        merged_commits: Vec::new(),
+                        ..Default::default()
                     },
                     &fluree_db_api::GovernanceOptions::default(),
                     &fluree.default_index_config(),
@@ -1025,9 +1038,11 @@ async fn push_and_pull_apply_drops_as_the_writer_did() {
             fluree
                 .import_commits_incremental(
                     &format!("{name}:pulled"),
-                    page.commits.clone(),
-                    Vec::new(),
-                    page.blobs.clone(),
+                    fluree_db_api::PushCommitsRequest {
+                        commits: page.commits.clone(),
+                        blobs: page.blobs.clone(),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .expect("pull");
@@ -1035,9 +1050,11 @@ async fn push_and_pull_apply_drops_as_the_writer_did() {
                 fluree
                     .import_commits_incremental(
                         &format!("{name}:paged"),
-                        vec![commit.clone()],
-                        Vec::new(),
-                        page.blobs.clone(),
+                        fluree_db_api::PushCommitsRequest {
+                            commits: vec![commit.clone()],
+                            blobs: page.blobs.clone(),
+                            ..Default::default()
+                        },
                     )
                     .await
                     .expect("pull a commit at a time");
@@ -1125,8 +1142,7 @@ async fn a_push_validates_a_commit_after_its_drop() {
             fluree_db_api::PushCommitsRequest {
                 commits: page.commits,
                 blobs: page.blobs,
-                missing_blobs: Vec::new(),
-                merged_commits: Vec::new(),
+                ..Default::default()
             },
             &fluree_db_api::GovernanceOptions::default(),
             &fluree.default_index_config(),
@@ -1196,8 +1212,7 @@ async fn a_push_that_drops_needs_an_identity_without_a_restricting_policy() {
                     fluree_db_api::PushCommitsRequest {
                         commits: page.commits,
                         blobs: page.blobs,
-                        missing_blobs: Vec::new(),
-                        merged_commits: Vec::new(),
+                        ..Default::default()
                     },
                     restricted,
                     &fluree.default_index_config(),
@@ -1319,7 +1334,10 @@ async fn a_peer_catching_up_a_drop_commit_applies_the_drop() {
     .await
     .unwrap();
 
-    let peer = FlureeBuilder::file(path).build().unwrap();
+    let peer = FlureeBuilder::file(path)
+        .without_storage_lock()
+        .build()
+        .unwrap();
     assert_eq!(
         objects(&peer, &head(&peer, ledger_id).await, &in_graph(G))
             .await
@@ -1447,17 +1465,16 @@ async fn an_incremental_build_leaves_out_writes_before_a_drop_in_its_window() {
         .await;
 }
 
-/// A full reindex merges the previous root's annotation arena into its own,
-/// less what a drop took: an edge written again without its annotation has
-/// none, in a query or in hydration, which reads the arena.
+/// A full reindex replays the commits less what a drop took, the annotation
+/// and its `rdf:reifies` link with it: an edge written again without its
+/// annotation has none, in a query or in hydration.
 #[tokio::test]
 async fn a_full_reindex_leaves_out_the_annotations_a_drop_took() {
     let ledger_id = "it/graph-drop/reindex-annotations:main";
     let mut fluree = FlureeBuilder::memory()
         .with_ledger_cache_config(fluree_db_api::LedgerManagerConfig::default())
         .build_memory();
-    // The indexer reads the running ledger's annotations, and seals an arena.
-    let (local, handle) = crate::support::start_background_indexer_with_attachments(
+    let (local, handle) = crate::support::start_background_indexer_for(
         &fluree,
         fluree_db_indexer::IndexerConfig::small(),
     );
@@ -1476,10 +1493,6 @@ async fn a_full_reindex_leaves_out_the_annotations_a_drop_took() {
             .await
             .unwrap();
             index_through(&fluree, &handle, ledger_id, t).await;
-            assert!(
-                published_root(&fluree, ledger_id).await.annotation_index.is_some(),
-                "the previous root has an arena to merge"
-            );
 
             update(
                 &fluree,
@@ -1501,7 +1514,7 @@ async fn a_full_reindex_leaves_out_the_annotations_a_drop_took() {
                 .await
                 .unwrap()
                 .is_empty());
-            // Hydration reads the arena: the edge has no annotation, not the
+            // Hydration reads the links: the edge has no annotation, not the
             // reifier the drop took.
             let state = fluree.ledger(ledger_id).await.expect("load");
             let hydrated = crate::support::query_jsonld_formatted(
@@ -1523,8 +1536,8 @@ async fn a_full_reindex_leaves_out_the_annotations_a_drop_took() {
         .await;
 }
 
-/// Before an index build covers a drop, the sealed annotation arena still
-/// holds what the drop took: an edge written again without its annotation
+/// Before an index build covers a drop, the index still holds the annotation
+/// and link the drop took: an edge written again without its annotation
 /// hydrates and exports with none, from a fresh load and from the cached
 /// head alike.
 #[tokio::test]
@@ -1535,7 +1548,7 @@ async fn an_edge_written_again_after_a_drop_has_no_annotation_before_the_next_bu
     let mut fluree = FlureeBuilder::memory()
         .with_ledger_cache_config(fluree_db_api::LedgerManagerConfig::default())
         .build_memory();
-    let (local, handle) = crate::support::start_background_indexer_with_attachments(
+    let (local, handle) = crate::support::start_background_indexer_for(
         &fluree,
         fluree_db_indexer::IndexerConfig::small(),
     );
@@ -1557,10 +1570,7 @@ async fn an_edge_written_again_after_a_drop_has_no_annotation_before_the_next_bu
             .await
             .unwrap();
             index_through(&fluree, &handle, ledger_id, t).await;
-            assert!(published_root(&fluree, ledger_id)
-                .await
-                .annotation_index
-                .is_some());
+            assert!(published_root(&fluree, ledger_id).await.term_dict.is_some());
 
             update(
                 &fluree,
@@ -1580,7 +1590,7 @@ async fn an_edge_written_again_after_a_drop_has_no_annotation_before_the_next_bu
                 .await
                 .to_ledger_state();
             for (load, state) in [("fresh", &fresh), ("cached", &cached)] {
-                assert!(state.snapshot.annotation_index.is_some(), "{load}");
+                assert!(state.snapshot.has_annotations, "{load}");
                 let hydrated = crate::support::query_jsonld_formatted(&fluree, state, &hydrate)
                     .await
                     .expect("hydration");
@@ -1970,7 +1980,7 @@ async fn assert_root_holds_the_drop(fluree: &Fluree, ledger_id: &str, t: i64, fl
         .graph_iris
         .iter()
         .position(|iri| iri == G)
-        .map(|i| i as u16 + 1)
+        .map(|i| i as fluree_db_core::GraphId + 1)
         .expect("the graph keeps its registration");
     let drop = root
         .graph_drops
@@ -1993,12 +2003,159 @@ async fn published_root(
         .await
         .unwrap()
         .expect("ledger record");
-    let root_id = record.index_head_id.expect("an index");
+    let root_id = record.index_head_id.clone().expect("an index");
     let bytes = fluree
         .backend()
-        .content_store(&record.ledger_id)
+        .content_store(&record.storage_namespace())
         .get(&root_id)
         .await
         .unwrap();
     fluree_db_binary_index::format::index_root::IndexRoot::decode(&bytes).unwrap()
+}
+
+/// `g`'s flake count in `db`'s per-graph index statistics, if they hold it.
+fn graph_stat_flakes(db: &GraphDb, graph: &str) -> Option<u64> {
+    let g_id = db.snapshot.graph_registry.assigned_graph_id(graph)?;
+    db.snapshot
+        .stats
+        .as_ref()?
+        .graphs
+        .as_ref()?
+        .iter()
+        .find(|g| g.g_id == g_id)
+        .map(|g| g.flakes)
+}
+
+/// How many facts `db` reads in `graph`.
+async fn count_in(fluree: &Fluree, db: &GraphDb, graph: &str) -> String {
+    objects(
+        fluree,
+        db,
+        &format!("SELECT (COUNT(?s) AS ?o) WHERE {{ GRAPH <{graph}> {{ ?s ?p ?x }} }}"),
+    )
+    .await
+    .expect("count")
+    .join(",")
+}
+
+/// The statistics a DROP changes are the dropping snapshot's own. A view
+/// taken before the drop keeps the dropped graph's counts through the drop,
+/// the graph written again in the same update, and a later write elsewhere;
+/// every view counts what it holds, and the next index counts the new graph.
+#[tokio::test]
+async fn a_view_from_before_a_drop_keeps_its_graph_statistics() {
+    let mut fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/graph-drop/stats-isolation:main";
+    let seeded = seed(&fluree, ledger_id).await;
+    let (local, handle) = start_background_indexer_local(
+        fluree.backend().clone(),
+        fluree.nameservice_mode().publisher_arc().unwrap(),
+        fluree_db_indexer::IndexerConfig::small(),
+    );
+    fluree.set_indexing_mode(fluree_db_api::tx::IndexingMode::Background(handle.clone()));
+    local
+        .run_until(async {
+            index_through(&fluree, &handle, ledger_id, seeded).await;
+            let before = head(&fluree, ledger_id).await;
+            assert_eq!(graph_stat_flakes(&before, G), Some(2));
+            assert_eq!(graph_stat_flakes(&before, H), Some(1));
+
+            update(
+                &fluree,
+                ledger_id,
+                &format!(
+                    "PREFIX ex: <http://example.org/> DROP GRAPH <{G}> ; \
+                     INSERT DATA {{ GRAPH <{G}> {{ ex:n ex:v \"new\" . }} }}"
+                ),
+            )
+            .await
+            .expect("drop and write again");
+            let t = update(
+                &fluree,
+                ledger_id,
+                &format!("PREFIX ex: <http://example.org/> INSERT DATA {{ GRAPH <{H}> {{ ex:y ex:v \"y\" . }} }}"),
+            )
+            .await
+            .expect("write elsewhere");
+            let after = head(&fluree, ledger_id).await;
+
+            assert_eq!(graph_stat_flakes(&before, G), Some(2), "the old view keeps G's statistics");
+            assert_eq!(graph_stat_flakes(&before, H), Some(1));
+            assert_eq!(count_in(&fluree, &before, G).await, "2");
+            assert_eq!(count_in(&fluree, &before, H).await, "1");
+            assert_eq!(
+                graph_stat_flakes(&after, G),
+                None,
+                "the head forgets the dropped graph's indexed statistics"
+            );
+            assert_eq!(count_in(&fluree, &after, G).await, "1");
+            assert_eq!(count_in(&fluree, &after, H).await, "2");
+
+            index_through(&fluree, &handle, ledger_id, t).await;
+            let indexed = head(&fluree, ledger_id).await;
+            assert_eq!(graph_stat_flakes(&indexed, G), Some(1));
+            assert_eq!(graph_stat_flakes(&indexed, H), Some(2));
+            assert_eq!(graph_stat_flakes(&before, G), Some(2));
+            assert_eq!(count_in(&fluree, &before, G).await, "2");
+        })
+        .await;
+}
+
+/// Each DROP of a multi-operation update applies before the next operation:
+/// a graph written after its drop holds only the new facts, and a graph
+/// dropped after a write holds none. When an operation fails, none of them
+/// lands and the head keeps its statistics.
+#[tokio::test]
+async fn operations_after_a_drop_observe_it_and_a_failed_update_changes_nothing() {
+    let mut fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/graph-drop/sequential-stats:main";
+    let seeded = seed(&fluree, ledger_id).await;
+    let (local, handle) = start_background_indexer_local(
+        fluree.backend().clone(),
+        fluree.nameservice_mode().publisher_arc().unwrap(),
+        fluree_db_indexer::IndexerConfig::small(),
+    );
+    fluree.set_indexing_mode(fluree_db_api::tx::IndexingMode::Background(handle.clone()));
+    local
+        .run_until(async {
+            index_through(&fluree, &handle, ledger_id, seeded).await;
+
+            let err = update(
+                &fluree,
+                ledger_id,
+                &format!("DROP GRAPH <{G}> ; DROP GRAPH <http://example.org/graphs/nope>"),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("does not exist"), "{err}");
+            let unchanged = head(&fluree, ledger_id).await;
+            assert_eq!(unchanged.t, seeded, "nothing committed");
+            assert_eq!(graph_stat_flakes(&unchanged, G), Some(2));
+            assert_eq!(count_in(&fluree, &unchanged, G).await, "2");
+
+            let t = update(
+                &fluree,
+                ledger_id,
+                &format!(
+                    "PREFIX ex: <http://example.org/> DROP GRAPH <{G}> ; \
+                     INSERT DATA {{ GRAPH <{G}> {{ ex:n ex:v \"new\" . }} }} ; \
+                     INSERT DATA {{ GRAPH <{H}> {{ ex:y ex:v \"y\" . }} }} ; \
+                     DROP GRAPH <{H}>"
+                ),
+            )
+            .await
+            .expect("drops in sequence");
+            let after = head(&fluree, ledger_id).await;
+            assert_eq!(count_in(&fluree, &after, G).await, "1");
+            assert_eq!(count_in(&fluree, &after, H).await, "0");
+            assert_eq!(graph_stat_flakes(&after, G), None);
+            assert_eq!(graph_stat_flakes(&after, H), None);
+
+            index_through(&fluree, &handle, ledger_id, t).await;
+            let indexed = head(&fluree, ledger_id).await;
+            assert_eq!(graph_stat_flakes(&indexed, G), Some(1));
+            assert_eq!(graph_stat_flakes(&indexed, H), None, "H is dropped");
+            assert_eq!(count_in(&fluree, &indexed, H).await, "0");
+        })
+        .await;
 }

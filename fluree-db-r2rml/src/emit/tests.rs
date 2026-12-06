@@ -149,6 +149,29 @@ fn diag_cols(out: &EmitOutput, code: DiagCode) -> BTreeSet<(String, String)> {
 // Subject-key selection
 // =============================================================================
 
+/// A Delta table directly under its lake root has no namespace: it maps by its
+/// bare name, never by a name with an empty first segment.
+#[test]
+fn a_table_without_a_namespace_maps_by_its_bare_name() {
+    let mut t = tbl(
+        "bench_orders",
+        vec![1],
+        vec![
+            ik(1, "ORDER_ID", 1, 100, true),
+            sc(2, "NAME", FieldType::String),
+        ],
+    );
+    t.namespace = String::new();
+    assert_eq!(t.qualified_name(), "bench_orders");
+    let out = emit_r2rml(&[t], &EmitOptions::default());
+    assert_eq!(out.structured.table_mappings[0].table_name, "bench_orders");
+    assert!(
+        out.turtle.contains("rr:tableName \"bench_orders\""),
+        "{}",
+        out.turtle
+    );
+}
+
 #[test]
 fn subject_key_from_identifier_field_ids() {
     let t = tbl(

@@ -278,21 +278,76 @@ fn mapping_reference(
 }
 
 /// The policy configuration a virtual source's record carries: its model
-/// ledger and its `default-allow`, either of which may be unset.
-pub(crate) fn policy_config_of(
-    record: &fluree_db_nameservice::GraphSourceRecord,
-) -> (Option<String>, Option<bool>) {
+/// ledger, with the instance of it recorded when the source was registered,
+/// and its `default-allow`. Any may be unset.
+#[derive(Debug, Default)]
+pub(crate) struct SourcePolicy {
+    pub model: Option<String>,
+    pub model_instance: Option<String>,
+    pub default_allow: Option<bool>,
+}
+
+pub(crate) fn policy_config_of(record: &fluree_db_nameservice::GraphSourceRecord) -> SourcePolicy {
     match record.source_type {
-        GraphSourceType::R2rml | GraphSourceType::Iceberg => {
-            IcebergGsConfig::from_json(&record.config)
-                .ok()
-                .map_or((None, None), |c| (c.model, c.default_allow))
-        }
+        GraphSourceType::R2rml | GraphSourceType::Iceberg => IcebergGsConfig::from_json(
+            &record.config,
+        )
+        .ok()
+        .map_or_else(SourcePolicy::default, |c| SourcePolicy {
+            model: c.model,
+            model_instance: c.model_instance,
+            default_allow: c.default_allow,
+        }),
         #[cfg(feature = "sql")]
         GraphSourceType::Sql => super::sql::policy_config(record),
         #[cfg(feature = "delta")]
         GraphSourceType::Delta => super::delta::policy_config(record),
-        _ => (None, None),
+        _ => SourcePolicy::default(),
+    }
+}
+
+impl crate::Fluree {
+    /// Refuse to govern a virtual source by a model ledger other than the one
+    /// it was registered with. A ledger dropped and created again under the
+    /// model's name is another ledger, and whoever created it chose its
+    /// policies. Restoring the dropped ledger lifts the refusal. A model that
+    /// is gone altogether fails the policy wrap that reads it.
+    ///
+    /// Returns the version of the model that governs the source now, the head
+    /// its nameservice record names, for the source's view to read the model
+    /// at. `None` when the source names no model, or the model is not a ledger.
+    pub(crate) async fn check_source_model(
+        &self,
+        record: &fluree_db_nameservice::GraphSourceRecord,
+    ) -> Result<Option<(fluree_db_core::LedgerId, crate::cross_ledger::ModelHead)>> {
+        let policy = policy_config_of(record);
+        let Some(model) = policy.model else {
+            return Ok(None);
+        };
+        let current = self
+            .nameservice()
+            .lookup(&fluree_db_core::LedgerId::parse(&model)?)
+            .await
+            .map_err(|e| crate::ApiError::internal(e.to_string()))?
+            .filter(|r| !r.retracted);
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if let Some(instance) = current.instance() {
+            super::source_instance::check_model_instance(
+                record,
+                &model,
+                policy.model_instance.as_deref(),
+                &instance,
+            )?;
+        }
+        Ok(Some((
+            current.ledger_id,
+            crate::cross_ledger::ModelHead {
+                t: current.commit_t,
+                commit_id: current.commit_head_id,
+            },
+        )))
     }
 }
 
@@ -302,8 +357,8 @@ pub(crate) fn policy_config_of(
 /// cross-ledger path unchanged and the R2RML policy gate sees
 /// hierarchy-expanded targets. `default_allow` fills a request that left it
 /// unset, exactly as a native ledger's `f:defaultAllow` does. `None` when the
-/// record sets neither. The override control is left at its default here;
-/// the caller fills it from the model ledger's own config
+/// record sets neither. The override control is left unnamed here; the
+/// caller fills it from the model ledger's own config
 /// ([`crate::Fluree::graph_source_model_config`]).
 pub(crate) fn source_resolved_config(
     model: Option<&str>,
@@ -1363,7 +1418,7 @@ impl crate::Fluree {
         info!(graph_source_id = %graph_source_id, "Creating R2RML graph source");
 
         config.validate()?;
-        let mut model_warnings = self
+        let (model_instance, mut model_warnings) = self
             .validate_source_model(config.iceberg.model.as_deref())
             .await?;
         self.refuse_direct_storage_the_policy_refuses(
@@ -1393,7 +1448,8 @@ impl crate::Fluree {
         let table_count = table_names.len();
 
         // Store config with CAS mapping address
-        let iceberg_config = config.to_iceberg_gs_config(&mapping_address);
+        let mut iceberg_config = config.to_iceberg_gs_config(&mapping_address);
+        iceberg_config.model_instance = model_instance;
         let config_json = iceberg_config
             .to_json()
             .map_err(|e| crate::ApiError::Config(format!("Failed to serialize config: {e}")))?;
@@ -1720,7 +1776,7 @@ impl crate::Fluree {
                 let compiled = Self::compile_r2rml_content(content, media_type, "")?;
                 check(&compiled)?;
                 let cid = self
-                    .content_store(graph_source_id)
+                    .graph_source_store(graph_source_id)?
                     .put(
                         fluree_db_core::ContentKind::GraphSourceMapping,
                         content.as_bytes(),
@@ -3317,12 +3373,18 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         // Try CID-based content store first (CAS-stored mappings),
         // fall back to raw storage read (legacy address-based mappings).
         let mapping_bytes = if let Ok(cid) = mapping_source.parse::<fluree_db_core::ContentId>() {
-            let cs = self.fluree.content_store(graph_source_id);
-            cs.get(&cid).await.map_err(|e| {
-                QueryError::InvalidQuery(format!(
-                    "Failed to load R2RML mapping (CID {mapping_source}): {e}"
-                ))
-            })?
+            let cs = self
+                .fluree
+                .graph_source_store(graph_source_id)
+                .map_err(|e| QueryError::Internal(e.to_string()))?;
+            cs.get(&cid)
+                .await
+                .map_err(|e| {
+                    QueryError::InvalidQuery(format!(
+                        "Failed to load R2RML mapping (CID {mapping_source}): {e}"
+                    ))
+                })?
+                .into_vec()
         } else {
             let storage = self.fluree.admin_storage().ok_or_else(|| {
                 QueryError::InvalidQuery(format!(
@@ -8020,6 +8082,7 @@ mod tests {
             delete: None,
             order_by: None,
             model: None,
+            model_instance: None,
             default_allow: None,
         }
         .to_json()
@@ -8643,6 +8706,7 @@ mod tests {
             delete: None,
             order_by: None,
             model: None,
+            model_instance: None,
             default_allow: None,
         }
         .to_json()
@@ -8805,6 +8869,7 @@ mod tests {
                 delete: None,
                 order_by: None,
                 model: None,
+                model_instance: None,
                 default_allow: None,
             }
             .to_json()

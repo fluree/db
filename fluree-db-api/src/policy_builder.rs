@@ -82,12 +82,12 @@ pub fn resolve_policy_source_g_ids(
     }
 
     let g_id = match source.graph_selector.as_deref() {
-        Some(iri) if iri == config_iris::DEFAULT_GRAPH => Some(0u16),
+        Some(iri) if iri == config_iris::DEFAULT_GRAPH => Some(0),
         Some(iri) => snapshot
             .graph_registry
             .existing_graph_id(iri, to_t)
             .map_err(|floor| dropped_source("f:policySource", iri, floor, to_t))?,
-        None => Some(0u16),
+        None => Some(0),
     };
 
     match g_id {
@@ -466,6 +466,20 @@ async fn build_policy_context_from_opts_inner(
     // be wrong; a Deny that loses the property the same way is not. Left on
     // the estimate lane anyway — an uncached per-query builder cannot afford
     // base probes — but the exposure is a count-drift one, not a no-op.
+    // A view class policy covers the properties the ledger-wide class union
+    // credits to its classes. An index that keeps the union in its
+    // statistics store and could not read it would leave such a policy
+    // covering only `@id` and `rdf:type`, so a deny would stop applying.
+    if snapshot.needs_class_union()
+        && restrictions
+            .iter()
+            .any(|r| r.target_mode == TargetMode::OnClass && r.action != PolicyAction::Modify)
+    {
+        return Err(ApiError::internal(
+            "a class policy needs the ledger's class statistics, which its index keeps in \
+             its statistics store and could not be read",
+        ));
+    }
     let stats: Option<Arc<IndexStats>> = if restrictions.is_empty() {
         // Empty policy sets never consult stats. Avoid scanning accumulated
         // novelty while preserving the default-allow/root decision below.
@@ -574,7 +588,7 @@ async fn build_policy_context_from_opts_inner(
     );
 
     // Create context with identity
-    Ok(PolicyContext::new(wrapper, identity_sid))
+    Ok(PolicyContext::new(wrapper, identity_sid).with_terms_table(snapshot.namespaces().len()))
 }
 
 /// Returns `true` iff `identity_iri` exists as a subject in the default policy

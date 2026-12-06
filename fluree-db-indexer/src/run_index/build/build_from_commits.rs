@@ -10,6 +10,7 @@
 use crate::run_index::build::fd_plan::{
     plan_fd_usage, FdPlan, IMPORT_CONCURRENT_ORDERS, REBUILD_CONCURRENT_ORDERS,
 };
+use crate::run_index::build::graph_scope::{GraphScope, PoolGraphs};
 use crate::run_index::build::index_build::{
     build_all_indexes, cascade_runs_to_fan_in, BuildAllConfig, GraphIndexResult, IndexBuildError,
     IndexBuildResult, PersistingLeafWriter,
@@ -21,15 +22,19 @@ use crate::run_index::runs::run_writer::{
 };
 use crate::run_index::runs::spool::{
     link_chunk_run_files_to_flat, remap_commit_to_runs_with_op, remap_sorted_commit_v2_to_runs,
-    MmapStringRemap, MmapSubjectRemap, SortedCommitMergeReaderV2, SubjectRemap,
+    remap_term_entry, term_key_of, MmapStringRemap, MmapSubjectRemap, SortedCommitMergeReaderV2,
+    SortedCommitReaderV2, SubjectRemap, TermRemapCtx,
 };
 use crate::run_index::runs::streaming_reader::{MergeSource, StreamingRunReader};
 use crate::stats::{stats_record_from_v2, SpotClassStats, DT_REF_ID};
 use fluree_db_binary_index::format::run_record::RunSortOrder;
-use fluree_db_binary_index::format::run_record_v2::{cmp_v2_spot, RunRecordV2};
+use fluree_db_binary_index::format::run_record_v2::{
+    cmp_v2_for_order, identity_v2_for_order, RunRecordV2,
+};
 use fluree_db_core::fd_limit::FdBudget;
 use fluree_db_core::o_type::OType;
 use fluree_db_core::o_type_registry::OTypeRegistry;
+use fluree_db_core::triple_term::TermKey;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -105,6 +110,9 @@ pub struct CommitInput {
     pub lang_remap: Vec<u16>,
     /// Optional rdf:type sidecar used to rebuild the subject→class bitset table.
     pub types_map_path: Option<PathBuf>,
+    /// Triple-term table `(path, record_count)` for the chunk's reification
+    /// links, if it has any (see `SortedCommitInfo::term_table`).
+    pub term_table: Option<(PathBuf, u64)>,
 }
 
 /// Configuration for the V3 build-from-commits pipeline.
@@ -114,8 +122,11 @@ pub struct BuildConfig {
     pub run_dir: PathBuf,
     /// Output directory for per-graph index artifacts.
     pub index_dir: PathBuf,
-    /// Graph ID (builds are graph-scoped).
-    pub g_id: u16,
+    /// Graph ID of a dedicated build. A pooled build (`pool` set) writes under
+    /// this id's directory but its rows keep their own graphs.
+    pub g_id: fluree_db_core::GraphId,
+    /// Build the pooled tree over these graphs instead of graph `g_id`.
+    pub pool: Option<Arc<PoolGraphs>>,
     /// Target rows per leaflet.
     pub leaflet_target_rows: usize,
     /// Target rows per leaf.
@@ -137,6 +148,24 @@ pub struct BuildConfig {
     pub build_progress: Option<Arc<AtomicU64>>,
     /// Shared stage marker for external progress reporting.
     pub stage_marker: Option<Arc<AtomicU8>>,
+    /// Build-wide triple-term interner. Chunks with a term table resolve
+    /// their link records through it; `None` disables link interning (a
+    /// term-carrying chunk then fails the build rather than emitting
+    /// dangling handles).
+    pub term_builder: Option<Arc<std::sync::Mutex<fluree_db_binary_index::dict::TermDictBuilder>>>,
+    /// History entries retention leaves out of this graph (rebuild only).
+    pub history_drop:
+        Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
+}
+
+impl BuildConfig {
+    /// The graphs this build covers.
+    pub fn scope(&self) -> GraphScope {
+        match &self.pool {
+            Some(pool) => GraphScope::Pool(Arc::clone(pool)),
+            None => GraphScope::One(self.g_id),
+        }
+    }
 }
 
 /// Result of the V3 build pipeline.
@@ -163,11 +192,11 @@ pub struct BuildResult {
 /// in [`ClassMembership`] when a ledger has ≤ 64 classes.
 pub struct ClassBitsetTable {
     pub bit_to_class: Vec<u64>,
-    graph_bitsets: FxHashMap<u16, FxHashMap<u16, Vec<u64>>>,
+    graph_bitsets: FxHashMap<fluree_db_core::GraphId, FxHashMap<u16, Vec<u64>>>,
 }
 
 impl ClassBitsetTable {
-    pub fn get(&self, g_id: u16, sid: u64) -> u64 {
+    pub fn get(&self, g_id: fluree_db_core::GraphId, sid: u64) -> u64 {
         let ns_code = (sid >> 48) as u16;
         let local_id = (sid & 0x0000_FFFF_FFFF_FFFF) as usize;
         self.graph_bitsets
@@ -185,14 +214,14 @@ impl ClassBitsetTable {
 /// fallback in [`ClassMembership`] once a ledger exceeds 64 distinct classes.
 pub struct SparseClassMembership {
     /// `(g_id, subject_sid64)` → sorted, deduped global class sids.
-    membership: FxHashMap<(u16, u64), Box<[u64]>>,
+    membership: FxHashMap<(fluree_db_core::GraphId, u64), Box<[u64]>>,
     /// Number of distinct classes (diagnostics only).
     distinct_classes: usize,
 }
 
 impl SparseClassMembership {
     #[inline]
-    fn classes_of(&self, g_id: u16, sid: u64) -> &[u64] {
+    fn classes_of(&self, g_id: fluree_db_core::GraphId, sid: u64) -> &[u64] {
         self.membership
             .get(&(g_id, sid))
             .map(|b| &b[..])
@@ -201,7 +230,57 @@ impl SparseClassMembership {
 }
 
 const CLASS_MEMBERSHIP_BUCKETS: usize = 256;
-const CLASS_MEMBERSHIP_ENTRY_BYTES: usize = 18;
+/// A `.types` sidecar record, one `rdf:type` event of a chunk:
+/// `[g_id: u32 LE][subject: u64 LE][class: u64 LE][t: u32 LE][op: u8]`.
+pub(crate) const TYPES_RECORD_BYTES: usize = 25;
+/// A class-membership partition entry: `[g_id: u32 LE][subject: u64 LE][class: u64 LE]`.
+const CLASS_MEMBERSHIP_ENTRY_BYTES: usize = 20;
+
+/// One `rdf:type` event from a `.types` sidecar.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TypeEvent {
+    pub g_id: fluree_db_core::GraphId,
+    pub subject: u64,
+    pub class: u64,
+    pub t: u32,
+    /// 1 asserts the type, 0 retracts it.
+    pub op: u8,
+}
+
+/// Append `record`'s `rdf:type` event to a `.types` sidecar.
+pub(crate) fn write_type_event(
+    w: &mut impl std::io::Write,
+    record: &fluree_db_binary_index::format::run_record::RunRecord,
+) -> io::Result<()> {
+    w.write_all(&record.g_id.to_le_bytes())?;
+    w.write_all(&record.s_id.as_u64().to_le_bytes())?;
+    w.write_all(&record.o_key.to_le_bytes())?;
+    w.write_all(&record.t.to_le_bytes())?;
+    w.write_all(&[record.op])
+}
+
+/// Decode one [`TYPES_RECORD_BYTES`] sidecar record.
+#[inline]
+pub(crate) fn decode_types_record(chunk: &[u8]) -> TypeEvent {
+    TypeEvent {
+        g_id: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+        subject: u64::from_le_bytes(chunk[4..12].try_into().unwrap()),
+        class: u64::from_le_bytes(chunk[12..20].try_into().unwrap()),
+        t: u32::from_le_bytes(chunk[20..24].try_into().unwrap()),
+        op: chunk[24],
+    }
+}
+
+/// Decode one [`CLASS_MEMBERSHIP_ENTRY_BYTES`] partition entry as
+/// `(g_id, subject, class)`.
+#[inline]
+fn decode_type_entry(chunk: &[u8]) -> (fluree_db_core::GraphId, u64, u64) {
+    (
+        u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+        u64::from_le_bytes(chunk[4..12].try_into().unwrap()),
+        u64::from_le_bytes(chunk[12..20].try_into().unwrap()),
+    )
+}
 const CLASS_MEMBERSHIP_INDEX_BYTES: usize = 32;
 
 /// Disk-backed subject→class membership used by the import path at large scale.
@@ -224,7 +303,7 @@ pub struct DiskClassMembershipBucket {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TypeEntry {
-    g_id: u16,
+    g_id: fluree_db_core::GraphId,
     subject: u64,
     class: u64,
 }
@@ -241,7 +320,7 @@ impl PartialOrd for TypeEntry {
     }
 }
 
-fn class_membership_bucket(g_id: u16, sid: u64) -> usize {
+fn class_membership_bucket(g_id: fluree_db_core::GraphId, sid: u64) -> usize {
     let h = sid.wrapping_mul(11_400_714_819_323_198_485).rotate_left(17) ^ (g_id as u64);
     (h as usize) & (CLASS_MEMBERSHIP_BUCKETS - 1)
 }
@@ -269,10 +348,11 @@ fn read_type_entries(path: &Path) -> io::Result<Vec<TypeEntry>> {
     file.read_exact(&mut bytes)?;
     let mut entries = Vec::with_capacity(len / CLASS_MEMBERSHIP_ENTRY_BYTES);
     for chunk in bytes.chunks_exact(CLASS_MEMBERSHIP_ENTRY_BYTES) {
+        let (g_id, subject, class) = decode_type_entry(chunk);
         entries.push(TypeEntry {
-            g_id: u16::from_le_bytes(chunk[0..2].try_into().unwrap()),
-            subject: u64::from_le_bytes(chunk[2..10].try_into().unwrap()),
-            class: u64::from_le_bytes(chunk[10..18].try_into().unwrap()),
+            g_id,
+            subject,
+            class,
         });
     }
     Ok(entries)
@@ -280,23 +360,23 @@ fn read_type_entries(path: &Path) -> io::Result<Vec<TypeEntry>> {
 
 fn write_membership_index_entry<W: std::io::Write>(
     writer: &mut W,
-    g_id: u16,
+    g_id: fluree_db_core::GraphId,
     subject: u64,
     offset: u64,
     count: u32,
 ) -> io::Result<()> {
     let mut buf = [0u8; CLASS_MEMBERSHIP_INDEX_BYTES];
-    buf[0..2].copy_from_slice(&g_id.to_le_bytes());
+    buf[0..4].copy_from_slice(&g_id.to_le_bytes());
     buf[8..16].copy_from_slice(&subject.to_le_bytes());
     buf[16..24].copy_from_slice(&offset.to_le_bytes());
     buf[24..28].copy_from_slice(&count.to_le_bytes());
     writer.write_all(&buf)
 }
 
-fn membership_index_key(index: &[u8], pos: usize) -> (u16, u64) {
+fn membership_index_key(index: &[u8], pos: usize) -> (fluree_db_core::GraphId, u64) {
     let start = pos * CLASS_MEMBERSHIP_INDEX_BYTES;
     (
-        u16::from_le_bytes(index[start..start + 2].try_into().unwrap()),
+        u32::from_le_bytes(index[start..start + 4].try_into().unwrap()),
         u64::from_le_bytes(index[start + 8..start + 16].try_into().unwrap()),
     )
 }
@@ -406,7 +486,7 @@ impl BucketWriterPool {
 }
 
 impl DiskClassMembership {
-    fn classes_of(&self, g_id: u16, sid: u64, out: &mut Vec<u64>) {
+    fn classes_of(&self, g_id: fluree_db_core::GraphId, sid: u64, out: &mut Vec<u64>) {
         out.clear();
         let bucket_idx = class_membership_bucket(g_id, sid);
         let Some(bucket) = self.buckets.get(bucket_idx).and_then(Option::as_ref) else {
@@ -471,7 +551,7 @@ impl ClassMembership {
     /// Append the classes of `(g_id, sid)` into `out` (cleared first).
     /// No allocation once `out` has capacity.
     #[inline]
-    fn collect_classes(&self, g_id: u16, sid: u64, out: &mut Vec<u64>) {
+    fn collect_classes(&self, g_id: fluree_db_core::GraphId, sid: u64, out: &mut Vec<u64>) {
         out.clear();
         match self {
             Self::Bitset(b) => {
@@ -527,7 +607,7 @@ impl ClassMembership {
         let mut type_entries = 0u64;
         let mut sidecar_bytes = 0u64;
         let mut distinct_classes = FxHashSet::default();
-        let mut buf = [0u8; 18];
+        let mut buf = [0u8; TYPES_RECORD_BYTES];
 
         if scratch_dir.exists() {
             std::fs::remove_dir_all(scratch_dir)?;
@@ -551,7 +631,7 @@ impl ClassMembership {
             let remap = MmapSubjectRemap::open(&commit.subject_remap_path)?;
             let file = std::fs::File::open(types_map_path)?;
             let file_bytes = file.metadata()?.len();
-            let entry_count = file_bytes / 18;
+            let entry_count = file_bytes / TYPES_RECORD_BYTES as u64;
             sidecar_files += 1;
             type_entries += entry_count;
             sidecar_bytes += file_bytes;
@@ -559,9 +639,17 @@ impl ClassMembership {
 
             for _ in 0..entry_count {
                 reader.read_exact(&mut buf)?;
-                let g_id = u16::from_le_bytes([buf[0], buf[1]]);
-                let s_local = u64::from_le_bytes(buf[2..10].try_into().unwrap());
-                let c_local = u64::from_le_bytes(buf[10..18].try_into().unwrap());
+                // An import asserts; it carries no retraction to net.
+                let TypeEvent {
+                    g_id,
+                    subject: s_local,
+                    class: c_local,
+                    op,
+                    ..
+                } = decode_types_record(&buf);
+                if op != 1 {
+                    continue;
+                }
                 let s_global = remap.get(s_local as usize)?;
                 let c_global = remap.get(c_local as usize)?;
                 distinct_classes.insert(c_global);
@@ -709,37 +797,65 @@ impl ClassMembership {
     /// Used by the full rebuild path (`rebuild.rs`) where `.types` sidecars are
     /// written after chunk-local → global remapping (no `MmapSubjectRemap` needed).
     ///
-    /// Wire format: 18 bytes per entry — `(g_id: u16 LE, s_id: u64 LE, class_sid64: u64 LE)`.
+    /// A subject holds a class whose latest type event asserts it, and at one
+    /// `t` the assertion, as the rebuild's merge decides which fact the index
+    /// holds: a type retracted later is no longer the subject's. Only the
+    /// facts some event retracts are netted, so a history without
+    /// retractions streams as an import does.
+    ///
+    /// Wire format: [`TYPES_RECORD_BYTES`] per entry.
     pub fn build_from_global_types(types_paths: &[PathBuf]) -> io::Result<Option<Self>> {
-        use std::io::{BufReader, Read};
-
-        let mut builder = ClassMembershipBuilder::new();
-        let mut saw_sidecar = false;
-        let mut buf = [0u8; 18];
-
-        for types_path in types_paths {
-            if !types_path.exists() {
-                continue;
-            }
-            saw_sidecar = true;
-            let file = std::fs::File::open(types_path)?;
-            let entry_count = file.metadata()?.len() / 18;
-            let mut reader = BufReader::new(file);
-
-            for _ in 0..entry_count {
-                reader.read_exact(&mut buf)?;
-                let g_id = u16::from_le_bytes([buf[0], buf[1]]);
-                let s_global = u64::from_le_bytes(buf[2..10].try_into().unwrap());
-                let c_global = u64::from_le_bytes(buf[10..18].try_into().unwrap());
-                builder.add(g_id, s_global, c_global);
-            }
-        }
-
-        if !saw_sidecar {
+        let paths: Vec<&PathBuf> = types_paths.iter().filter(|p| p.exists()).collect();
+        if paths.is_empty() {
             return Ok(None);
+        }
+        type Fact = (fluree_db_core::GraphId, u64, u64);
+        // Each retracted fact's latest retraction.
+        let mut retracted: FxHashMap<Fact, u32> = FxHashMap::default();
+        for_each_type_event(&paths, |e| {
+            if e.op == 0 {
+                let t = retracted.entry((e.g_id, e.subject, e.class)).or_insert(0);
+                *t = (*t).max(e.t);
+            }
+        })?;
+        let mut builder = ClassMembershipBuilder::new();
+        // A retracted fact's latest assertion.
+        let mut reasserted: FxHashMap<Fact, u32> = FxHashMap::default();
+        for_each_type_event(&paths, |e| {
+            if e.op != 1 {
+                return;
+            }
+            let fact = (e.g_id, e.subject, e.class);
+            if retracted.contains_key(&fact) {
+                let t = reasserted.entry(fact).or_insert(0);
+                *t = (*t).max(e.t);
+            } else {
+                builder.add(e.g_id, e.subject, e.class);
+            }
+        })?;
+        for (fact, asserted_t) in reasserted {
+            if asserted_t >= retracted[&fact] {
+                builder.add(fact.0, fact.1, fact.2);
+            }
         }
         Ok(Some(builder.finish()))
     }
+}
+
+/// Every type event in the `.types` sidecars `paths`, in file order.
+fn for_each_type_event(paths: &[&PathBuf], mut f: impl FnMut(TypeEvent)) -> io::Result<()> {
+    use std::io::{BufReader, Read};
+    let mut buf = [0u8; TYPES_RECORD_BYTES];
+    for path in paths {
+        let file = std::fs::File::open(path)?;
+        let entry_count = file.metadata()?.len() / TYPES_RECORD_BYTES as u64;
+        let mut reader = BufReader::new(file);
+        for _ in 0..entry_count {
+            reader.read_exact(&mut buf)?;
+            f(decode_types_record(&buf));
+        }
+    }
+    Ok(())
 }
 
 /// Accumulates subject→class membership, starting on the compact 64-class
@@ -750,9 +866,9 @@ impl ClassMembership {
 struct ClassMembershipBuilder {
     class_to_bit: FxHashMap<u64, u8>,
     bit_to_class: Vec<u64>,
-    graph_bitsets: FxHashMap<u16, FxHashMap<u16, Vec<u64>>>,
+    graph_bitsets: FxHashMap<fluree_db_core::GraphId, FxHashMap<u16, Vec<u64>>>,
     /// `Some` once promoted to sparse mode: `(g_id, s_global)` → class list.
-    sparse: Option<FxHashMap<(u16, u64), Vec<u64>>>,
+    sparse: Option<FxHashMap<(fluree_db_core::GraphId, u64), Vec<u64>>>,
     /// Distinct classes seen after promotion (seeded from `bit_to_class`).
     sparse_classes: FxHashSet<u64>,
 }
@@ -769,7 +885,7 @@ impl ClassMembershipBuilder {
     }
 
     #[inline]
-    fn add(&mut self, g_id: u16, s_global: u64, c_global: u64) {
+    fn add(&mut self, g_id: fluree_db_core::GraphId, s_global: u64, c_global: u64) {
         if let Some(sparse) = self.sparse.as_mut() {
             sparse.entry((g_id, s_global)).or_default().push(c_global);
             self.sparse_classes.insert(c_global);
@@ -804,7 +920,7 @@ impl ClassMembershipBuilder {
     /// switch into sparse mode. One-time O(subjects-seen) cost, paid only on
     /// ledgers that exceed 64 classes.
     fn promote_to_sparse(&mut self) {
-        let mut sparse: FxHashMap<(u16, u64), Vec<u64>> = FxHashMap::default();
+        let mut sparse: FxHashMap<(fluree_db_core::GraphId, u64), Vec<u64>> = FxHashMap::default();
         for (&g_id, ns_map) in &self.graph_bitsets {
             for (&ns_code, vec) in ns_map {
                 for (local_id, &bits) in vec.iter().enumerate() {
@@ -831,7 +947,8 @@ impl ClassMembershipBuilder {
     fn finish(self) -> ClassMembership {
         if let Some(sparse) = self.sparse {
             let distinct_classes = self.sparse_classes.len();
-            let mut membership: FxHashMap<(u16, u64), Box<[u64]>> = FxHashMap::default();
+            let mut membership: FxHashMap<(fluree_db_core::GraphId, u64), Box<[u64]>> =
+                FxHashMap::default();
             membership.reserve(sparse.len());
             for (key, mut classes) in sparse {
                 classes.sort_unstable();
@@ -879,7 +996,7 @@ const MAX_CLASS_REF_LEAF_ENTRIES: usize = 64_000_000;
 pub struct SpotClassStatsCollector {
     rdf_type_p_id: u32,
     current_s_id: Option<u64>,
-    current_g_id: u16,
+    current_g_id: fluree_db_core::GraphId,
     classes: Vec<u64>,
     prop_dts: FxHashMap<(u32, u16), u64>,
     prop_langs: FxHashMap<(u32, u16), u64>,
@@ -1121,12 +1238,14 @@ pub fn build_indexes_from_commits(
         result: spot_result,
         class_stats: spot_class_stats,
         merge_duplicates,
+        integer_summaries,
     } = build_spot_index_from_commits(
         commits,
         config,
         spot_rdf_type_p_id,
         spot_class_membership,
         &fd_plan,
+        stats_hook.is_some(),
     )?;
     log_index_memory("spot_build:joined_before_secondary_phases");
 
@@ -1162,10 +1281,11 @@ pub fn build_indexes_from_commits(
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let commits_ref = commits;
+            let config_ref = config;
             let next_chunk = Arc::clone(&next_chunk);
             let run_dir = config.run_dir.clone();
             let remap_progress = config.remap_progress.clone();
-            let target_g_id = config.g_id;
+            let graph_scope = config.scope();
             let collect_stats = stats_hook.is_some();
             // IMPORTANT: worker hooks intentionally do NOT set rdf:type p_id.
             // Setting it makes `IdStatsHook::on_record` build per-subject class /
@@ -1192,9 +1312,10 @@ pub fn build_indexes_from_commits(
 
                         let s_remap = MmapSubjectRemap::open(&commit.subject_remap_path)?;
                         let str_remap = MmapStringRemap::open(&commit.string_remap_path)?;
+                        let term_ctx = term_ctx_for(commit, config_ref)?;
                         let mut writer = MultiOrderRunWriter::new(MultiOrderConfig {
                             total_budget_bytes: per_thread_budget_bytes,
-                            orders: RunSortOrder::secondary_orders().to_vec(),
+                            orders: graph_scope.secondary_orders().to_vec(),
                             base_run_dir: chunk_run_dir,
                         })?;
 
@@ -1204,7 +1325,8 @@ pub fn build_indexes_from_commits(
                             &s_remap,
                             &str_remap,
                             &commit.lang_remap,
-                            target_g_id,
+                            &graph_scope,
+                            term_ctx.as_ref(),
                             &mut writer,
                             worker_hook.as_mut(),
                             remap_progress.as_deref(),
@@ -1251,8 +1373,13 @@ pub fn build_indexes_from_commits(
         // commits, so cross-chunk duplicates were counted once per copy;
         // discount the copies the SPOT merge collapsed. HLL sketches are
         // duplicate-insensitive and need no correction.
-        for (&(p_id, o_type), &n) in &merge_duplicates {
-            target_hook.discount_import_duplicates(config.g_id, p_id, o_type, n);
+        for (&(g_id, p_id, o_type, inner), &n) in &merge_duplicates {
+            target_hook.discount_import_duplicates(g_id, p_id, o_type, inner, n);
+        }
+        // The worker hooks' records include those duplicates; the merge's
+        // output does not.
+        if let Some(summaries) = integer_summaries {
+            target_hook.set_integer_summaries(summaries.into_summaries());
         }
         tracing::info!(
             elapsed_ms = stats_merge_start.elapsed().as_millis(),
@@ -1266,7 +1393,7 @@ pub fn build_indexes_from_commits(
         stage.store(BUILD_STAGE_LINK_RUNS, Ordering::Relaxed);
     }
     log_index_memory("secondary_run_link:start");
-    for &order in RunSortOrder::secondary_orders() {
+    for &order in config.scope().secondary_orders() {
         let link_start = Instant::now();
         let flat_dir = config.run_dir.join(order.dir_name());
         if flat_dir.exists() {
@@ -1306,11 +1433,22 @@ pub fn build_indexes_from_commits(
         // build_all_indexes still clamps to the number of buildable orders.
         max_concurrency: fd_plan.order_concurrency,
         fan_in_cap: fd_plan.merge_fan_in_per_order,
+        history_drop: None,
     };
 
     let mut order_results = build_all_indexes(&build_config).map_err(index_build_err_to_io)?;
     log_index_memory("secondary_index_merge:complete");
-    order_results.push((RunSortOrder::Spot, spot_result));
+    // The POST build counted the graph's deduplicated live rows; the worker
+    // hooks saw duplicates.
+    if let Some(target_hook) = stats_hook.as_mut() {
+        for (_, result) in order_results
+            .iter_mut()
+            .filter(|(order, _)| *order == RunSortOrder::Post)
+        {
+            target_hook.set_value_states(config.g_id, std::mem::take(&mut result.value_counts));
+        }
+    }
+    order_results.push((config.scope().spot_order(), spot_result));
 
     let _ = build_start;
     let build_elapsed = overall_start.elapsed().saturating_sub(remap_elapsed);
@@ -1325,7 +1463,7 @@ pub fn build_indexes_from_commits(
     // Total rows from the POST result (canonical count — avoids double-counting).
     let total_rows = order_results
         .iter()
-        .find(|(o, _)| *o == RunSortOrder::Post)
+        .find(|(o, _)| o.base() == RunSortOrder::Post)
         .map(|(_, r)| r.total_rows)
         .unwrap_or_else(|| {
             order_results
@@ -1347,12 +1485,18 @@ pub fn build_indexes_from_commits(
     ))
 }
 
+/// Cross-chunk duplicate copies the SPOT merge collapsed, keyed `(g_id, p_id,
+/// o_type, inner predicate)`; the inner predicate is a triple-term row's and
+/// 0 for every other row.
+type DuplicateTally = FxHashMap<(fluree_db_core::GraphId, u32, u16, u32), u64>;
+
 struct SpotBuild {
     result: IndexBuildResult,
     class_stats: Option<SpotClassStats>,
-    /// Cross-chunk duplicate copies the SPOT merge collapsed, keyed
-    /// `(p_id, o_type)` so the id-stats hook can discount them.
-    merge_duplicates: FxHashMap<(u32, u16), u64>,
+    /// Cross-chunk duplicate copies the SPOT merge collapsed.
+    merge_duplicates: DuplicateTally,
+    /// Integer summaries of the merge's unique live facts, when collected.
+    integer_summaries: Option<crate::stats::IntegerSummaryCollector>,
 }
 
 fn build_spot_index_from_commits(
@@ -1361,6 +1505,7 @@ fn build_spot_index_from_commits(
     rdf_type_p_id: Option<u32>,
     class_membership: Option<ClassMembership>,
     fd_plan: &FdPlan,
+    collect_integers: bool,
 ) -> io::Result<SpotBuild> {
     let g_id = config.g_id;
     let index_dir = &config.index_dir;
@@ -1384,13 +1529,19 @@ fn build_spot_index_from_commits(
                 total_rows: 0,
                 index_dir: index_dir.to_path_buf(),
                 elapsed: t0.elapsed(),
+                value_counts: Vec::new(),
             },
             class_stats: None,
             merge_duplicates: FxHashMap::default(),
+            integer_summaries: None,
         });
     }
 
-    let order = RunSortOrder::Spot;
+    let scope = config.scope();
+    let order = scope.spot_order();
+    // A dedicated build restamps its graph (see `pump_spot_merge`); pooled rows
+    // keep their own.
+    let restamp = (!scope.is_pool()).then_some(g_id);
 
     // Streams each completed leaf to disk as produced (see PersistingLeafWriter)
     // so the SPOT build — which overlaps the parallel secondary-order builds —
@@ -1407,18 +1558,22 @@ fn build_spot_index_from_commits(
 
     let mut class_stats_collector =
         rdf_type_p_id.map(|p_id| SpotClassStatsCollector::new(p_id, class_membership));
-    let mut merge_duplicates: FxHashMap<(u32, u16), u64> = FxHashMap::default();
+    let mut merge_duplicates: DuplicateTally = FxHashMap::default();
+    let mut integer_summaries =
+        collect_integers.then(crate::stats::IntegerSummaryCollector::default);
 
     let total_rows = if commits.len() <= fd_plan.spot_fan_in {
         // Flat merge: one long-lived reader per chunk, all open at once.
         // The common case, and byte-for-byte the pre-budget behavior.
-        let streams = open_spot_commit_readers(commits, g_id)?;
-        let mut merge = KWayMerge::new(streams, cmp_v2_spot)?;
+        let streams = open_spot_commit_readers(commits, &scope, config)?;
+        let mut merge = KWayMerge::new(streams, cmp_v2_for_order(order))?
+            .with_identity(identity_v2_for_order(order));
         pump_spot_merge(
             &mut merge,
             &mut writer,
-            g_id,
+            restamp,
             class_stats_collector.as_mut(),
+            integer_summaries.as_mut(),
             progress.as_deref(),
             &mut merge_duplicates,
         )?
@@ -1444,8 +1599,8 @@ fn build_spot_index_from_commits(
 
         let mut intermediates = Vec::with_capacity(commits.len().div_ceil(fd_plan.spot_fan_in));
         for (i, group) in commits.chunks(fd_plan.spot_fan_in).enumerate() {
-            let streams = open_spot_commit_readers(group, g_id)?;
-            let mut merge = KWayMerge::new(streams, cmp_v2_spot)?;
+            let streams = open_spot_commit_readers(group, &scope, config)?;
+            let mut merge = KWayMerge::new(streams, cmp_v2_for_order(order))?;
             let out_path = pass_dir.join(format!("merged_{i:06}.frn"));
             // Carry op bytes through verbatim (with-op intermediates), so
             // this arm agrees with the flat arm by construction: the shared
@@ -1474,12 +1629,14 @@ fn build_spot_index_from_commits(
             .iter()
             .map(|p| StreamingRunReader::open(p))
             .collect::<io::Result<Vec<_>>>()?;
-        let mut merge = KWayMerge::new(streams, cmp_v2_spot)?;
+        let mut merge = KWayMerge::new(streams, cmp_v2_for_order(order))?
+            .with_identity(identity_v2_for_order(order));
         let rows = pump_spot_merge(
             &mut merge,
             &mut writer,
-            g_id,
+            restamp,
             class_stats_collector.as_mut(),
+            integer_summaries.as_mut(),
             progress.as_deref(),
             &mut merge_duplicates,
         )?;
@@ -1509,9 +1666,11 @@ fn build_spot_index_from_commits(
             total_rows,
             index_dir: index_dir.to_path_buf(),
             elapsed: t0.elapsed(),
+            value_counts: Vec::new(),
         },
         class_stats: class_stats_collector.map(SpotClassStatsCollector::finish),
         merge_duplicates,
+        integer_summaries,
     })
 }
 
@@ -1531,43 +1690,141 @@ fn index_build_err_to_io(e: IndexBuildError) -> io::Error {
 /// mmaps drop their `File` on open and cost address space only.
 fn open_spot_commit_readers(
     commits: &[CommitInput],
-    g_id: u16,
+    scope: &GraphScope,
+    config: &BuildConfig,
 ) -> io::Result<Vec<SortedCommitMergeReaderV2<MmapSubjectRemap, MmapStringRemap>>> {
     commits
         .iter()
         .map(|commit| {
             let s_remap = MmapSubjectRemap::open(&commit.subject_remap_path)?;
             let str_remap = MmapStringRemap::open(&commit.string_remap_path)?;
+            let term_ctx = term_ctx_for(commit, config)?.map(Arc::new);
             SortedCommitMergeReaderV2::open(
                 &commit.commit_path,
                 commit.record_count,
                 s_remap,
                 str_remap,
                 commit.lang_remap.clone(),
-                g_id,
+                scope.clone(),
+                term_ctx,
             )
         })
         .collect()
+}
+
+/// The term-remap context for a chunk, loaded when the chunk has a term
+/// table and the build interns terms.
+fn term_ctx_for(commit: &CommitInput, config: &BuildConfig) -> io::Result<Option<TermRemapCtx>> {
+    match (&commit.term_table, &config.term_builder) {
+        (Some((path, count)), Some(builder)) => {
+            Ok(Some(TermRemapCtx::load(path, *count, Arc::clone(builder))?))
+        }
+        (Some(_), None) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chunk carries a triple-term table but the build has no term interner",
+        )),
+        (None, _) => Ok(None),
+    }
+}
+
+/// Intern every chunk's term table into `builder` over the existing
+/// dictionary `base`: a term it holds keeps its handle
+/// ([`TermDictBuilder::keep`]), a new one is allocated above the builder's
+/// watermarks. Inner terms go first, a chunk's nesting level per
+/// batched lookup, so a build that then resolves the chunks' links finds
+/// every term already in `builder`.
+///
+/// [`TermDictBuilder::keep`]: fluree_db_binary_index::dict::TermDictBuilder::keep
+pub fn intern_term_tables_over(
+    commits: &[CommitInput],
+    base: &fluree_db_binary_index::dict::TermDictReader,
+    builder: &mut fluree_db_binary_index::dict::TermDictBuilder,
+) -> io::Result<()> {
+    for commit in commits {
+        let Some((path, count)) = &commit.term_table else {
+            continue;
+        };
+        let subject_remap = MmapSubjectRemap::open(&commit.subject_remap_path)?;
+        let string_remap = MmapStringRemap::open(&commit.string_remap_path)?;
+        let lang_remap = (!commit.lang_remap.is_empty()).then_some(commit.lang_remap.as_slice());
+        let terms = SortedCommitReaderV2::open(path, *count)?.collect::<io::Result<Vec<_>>>()?;
+
+        // An entry whose object is a triple term holds that term's ordinal,
+        // always a lower one.
+        let mut depth: Vec<usize> = Vec::with_capacity(terms.len());
+        for (i, term) in terms.iter().enumerate() {
+            let level = if OType::from_u16(term.o_type) == OType::TRIPLE_TERM {
+                let inner = term.o_key as usize;
+                if inner >= i {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("term {i} names term {inner}, which does not precede it"),
+                    ));
+                }
+                depth[inner] + 1
+            } else {
+                0
+            };
+            depth.push(level);
+        }
+
+        let mut handles = vec![0u64; terms.len()];
+        let levels = depth.iter().max().map_or(0, |max| max + 1);
+        for level in 0..levels {
+            let mut keys = Vec::new();
+            for (i, term) in terms.iter().enumerate() {
+                if depth[i] != level {
+                    continue;
+                }
+                let mut term = *term;
+                remap_term_entry(
+                    &mut term,
+                    &subject_remap,
+                    &string_remap,
+                    lang_remap,
+                    &mut |inner| Ok(handles[inner as usize]),
+                )?;
+                let key = term_key_of(&term);
+                match builder.get(&key) {
+                    Some(handle) => handles[i] = handle,
+                    None => keys.push((i, key)),
+                }
+            }
+            let batch: Vec<TermKey> = keys.iter().map(|(_, key)| *key).collect();
+            for ((i, key), found) in keys.into_iter().zip(base.find_handles(&batch)?) {
+                handles[i] = match found {
+                    Some(handle) => {
+                        builder.keep(key, handle);
+                        handle
+                    }
+                    None => builder.get_or_insert(key)?,
+                };
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Drain a SPOT merge into the leaf writer (and class-stats collector),
 /// batching progress updates. Shared by the flat and hierarchical SPOT
 /// arms so both consume the merged sequence identically.
 ///
-/// `g_id` is restamped onto every record before consumption: the FRN2 run
-/// wire format carries no g_id (readers decode it as 0), so records arriving
-/// through the hierarchical arm's intermediate run files would otherwise
-/// reach the class-stats collector as g_id 0 — silently folding a named
-/// graph's class stats into the default graph's. The flat arm's records
-/// already carry `g_id` (its readers filter on it), so the stamp is a no-op
-/// there; the pipeline is graph-scoped by construction either way.
+/// A dedicated build passes `restamp = Some(g_id)` and stamps it onto every
+/// record before consumption: its FRN2 run wire carries no g_id (readers
+/// decode it as 0), so records arriving through the hierarchical arm's
+/// intermediate run files would otherwise reach the class-stats collector as
+/// g_id 0 — silently folding a named graph's class stats into the default
+/// graph's. The flat arm's records already carry `g_id` (its readers filter
+/// on it), so the stamp is a no-op there. A pooled build passes `None`: its
+/// run wire keeps each record's graph.
 fn pump_spot_merge<T, F>(
     merge: &mut KWayMerge<T, F>,
     writer: &mut PersistingLeafWriter,
-    g_id: u16,
+    restamp: Option<fluree_db_core::GraphId>,
     mut class_stats_collector: Option<&mut SpotClassStatsCollector>,
+    mut integer_summaries: Option<&mut crate::stats::IntegerSummaryCollector>,
     progress: Option<&AtomicU64>,
-    duplicates: &mut FxHashMap<(u32, u16), u64>,
+    duplicates: &mut DuplicateTally,
 ) -> io::Result<u64>
 where
     T: MergeSource,
@@ -1585,12 +1842,31 @@ where
         let pop_dropped = dropped - dropped_seen;
         dropped_seen = dropped;
         if pop_dropped > 0 {
-            *duplicates.entry((record.p_id, record.o_type)).or_insert(0) += pop_dropped;
+            let inner = if fluree_db_core::o_type::OType::from_u16(record.o_type)
+                == fluree_db_core::o_type::OType::TRIPLE_TERM
+            {
+                fluree_db_core::triple_term::term_handle_p_id(record.o_key)
+            } else {
+                0
+            };
+            let g_id = restamp.unwrap_or(record.g_id);
+            *duplicates
+                .entry((g_id, record.p_id, record.o_type, inner))
+                .or_insert(0) += pop_dropped;
         }
         if op == 0 {
             continue;
         }
-        record.g_id = g_id;
+        if let Some(g_id) = restamp {
+            record.g_id = g_id;
+        }
+        if let Some(summaries) = integer_summaries.as_deref_mut() {
+            summaries.record(
+                record.g_id,
+                record.p_id,
+                crate::stats::id_hook::integer_value(record.o_type, record.o_key),
+            );
+        }
         if let Some(collector) = class_stats_collector.as_deref_mut() {
             collector.on_record(&record);
         }
@@ -1643,7 +1919,14 @@ pub fn build_indexes_from_remapped_commits(
     // the merge/build phase can filter out retract-winners.
     let remap_start = Instant::now();
 
-    let orders = RunSortOrder::all_build_orders().to_vec();
+    // A pooled build writes all five pooled orders from run files: the
+    // sorted commits are not merged into GSPO here as the import does.
+    let scope = config.scope();
+    let orders = if scope.is_pool() {
+        RunSortOrder::pool_build_orders().to_vec()
+    } else {
+        RunSortOrder::all_build_orders().to_vec()
+    };
     let mut writer = MultiOrderRunWriterWithOp::new(MultiOrderConfig {
         total_budget_bytes: config.run_budget_bytes,
         orders: orders.clone(),
@@ -1662,7 +1945,7 @@ pub fn build_indexes_from_remapped_commits(
             &s_remap,
             &str_remap,
             lang_remap,
-            config.g_id,
+            &scope,
             registry,
             &mut writer,
         )?;
@@ -1703,6 +1986,7 @@ pub fn build_indexes_from_remapped_commits(
         // come from the same plan so they cannot drift apart.
         max_concurrency: rebuild_fd_plan.order_concurrency,
         fan_in_cap: rebuild_fd_plan.merge_fan_in_per_order,
+        history_drop: config.history_drop.clone(),
     };
 
     let order_results = build_all_indexes(&build_config).map_err(index_build_err_to_io)?;
@@ -1712,7 +1996,7 @@ pub fn build_indexes_from_remapped_commits(
     // Total rows from the POST result (canonical count).
     let total_rows = order_results
         .iter()
-        .find(|(o, _)| *o == RunSortOrder::Post)
+        .find(|(o, _)| o.base() == RunSortOrder::Post)
         .map(|(_, r)| r.total_rows)
         .unwrap_or_else(|| {
             order_results
@@ -1737,6 +2021,7 @@ mod tests {
     use crate::run_index::runs::spool::SortedCommitWriterV2;
     use fluree_db_binary_index::format::leaf::{decode_leaf_dir_v3, decode_leaf_header_v3};
     use fluree_db_binary_index::format::run_record::RunRecord;
+    use fluree_db_binary_index::format::run_record_v2::cmp_v2_spot;
     use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 
     use fluree_db_core::subject_id::SubjectId;
@@ -1816,10 +2101,11 @@ mod tests {
             string_remap_path: str_remap_path,
             lang_remap: vec![],
             types_map_path: None,
+            term_table: None,
         }]
     }
 
-    fn build_config(dir: &std::path::Path, g_id: u16) -> BuildConfig {
+    fn build_config(dir: &std::path::Path, g_id: fluree_db_core::GraphId) -> BuildConfig {
         let run_dir = dir.join("runs");
         let index_dir = dir.join("index");
         std::fs::create_dir_all(&run_dir).unwrap();
@@ -1837,6 +2123,9 @@ mod tests {
             remap_progress: None,
             build_progress: None,
             stage_marker: None,
+            term_builder: None,
+            history_drop: None,
+            pool: None,
         }
     }
 
@@ -1971,6 +2260,7 @@ mod tests {
                 string_remap_path: str_path,
                 lang_remap: vec![],
                 types_map_path: None,
+                term_table: None,
             });
         }
 
@@ -1988,9 +2278,12 @@ mod tests {
                 remap_progress: None,
                 build_progress: None,
                 stage_marker: None,
+                term_builder: None,
+                history_drop: None,
+                pool: None,
             };
             std::fs::create_dir_all(&config.run_dir).unwrap();
-            build_spot_index_from_commits(&commits, &config, None, None, plan)
+            build_spot_index_from_commits(&commits, &config, None, None, plan, false)
                 .unwrap()
                 .result
         };
@@ -2033,7 +2326,7 @@ mod tests {
     /// requires identical, correctly-keyed stats.
     #[test]
     fn spot_hierarchical_matches_flat_stats_nonzero_graph() {
-        const G: u16 = 5;
+        const G: fluree_db_core::GraphId = 5;
         const TYPE_P: u32 = 7;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2096,13 +2389,15 @@ mod tests {
                 string_remap_path: str_path,
                 lang_remap: vec![],
                 types_map_path: None,
+                term_table: None,
             });
         }
 
         // Membership keyed under g_id 5 so ref-target class resolution only
         // succeeds when the collector sees correctly-stamped records.
         let types_path = dir.path().join("global.types");
-        let entries: Vec<(u16, u64, u64)> = (0..200u64).map(|s| (G, s, 1000 + s % 3)).collect();
+        let entries: Vec<(fluree_db_core::GraphId, u64, u64)> =
+            (0..200u64).map(|s| (G, s, 1000 + s % 3)).collect();
         write_types_sidecar(&types_path, &entries);
 
         let build = |tag: &str, plan: &FdPlan| {
@@ -2123,10 +2418,20 @@ mod tests {
                 remap_progress: None,
                 build_progress: None,
                 stage_marker: None,
+                term_builder: None,
+                history_drop: None,
+                pool: None,
             };
             std::fs::create_dir_all(&config.run_dir).unwrap();
-            build_spot_index_from_commits(&commits, &config, Some(TYPE_P), Some(membership), plan)
-                .unwrap()
+            build_spot_index_from_commits(
+                &commits,
+                &config,
+                Some(TYPE_P),
+                Some(membership),
+                plan,
+                false,
+            )
+            .unwrap()
         };
 
         let unlimited = plan_fd_usage(FdBudget::unlimited(), 1, IMPORT_CONCURRENT_ORDERS);
@@ -2154,15 +2459,64 @@ mod tests {
         assert_eq!(flat_stats.class_prop_refs, hier_stats.class_prop_refs);
     }
 
-    /// Helper: write `.types` sidecar entries (g_id: u16, s_id: u64, class_sid64: u64).
-    fn write_types_sidecar(path: &std::path::Path, entries: &[(u16, u64, u64)]) {
+    /// Helper: write `.types` sidecar entries (g_id, s_id, class_sid64), each
+    /// asserted at `t` 1.
+    fn write_types_sidecar(
+        path: &std::path::Path,
+        entries: &[(fluree_db_core::GraphId, u64, u64)],
+    ) {
+        let events: Vec<_> = entries.iter().map(|&(g, s, c)| (g, s, c, 1, 1)).collect();
+        write_type_events(path, &events);
+    }
+
+    /// Helper: write `.types` sidecar events (g_id, s_id, class_sid64, t, op).
+    fn write_type_events(
+        path: &std::path::Path,
+        events: &[(fluree_db_core::GraphId, u64, u64, u32, u8)],
+    ) {
         use std::io::Write;
         let mut file = std::fs::File::create(path).unwrap();
-        for (g_id, s_id, c_id) in entries {
+        for &(g_id, s_id, c_id, t, op) in events {
             file.write_all(&g_id.to_le_bytes()).unwrap();
             file.write_all(&s_id.to_le_bytes()).unwrap();
             file.write_all(&c_id.to_le_bytes()).unwrap();
+            file.write_all(&t.to_le_bytes()).unwrap();
+            file.write_all(&[op]).unwrap();
         }
+    }
+
+    /// A subject holds a class whose latest type event asserts it, across
+    /// sidecars: a type retracted later is gone, one asserted again after
+    /// its retraction is back, and at one `t` the assertion holds.
+    #[test]
+    fn class_membership_nets_retracted_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (1000, 2000, 3000);
+        let first = dir.path().join("chunk_00000.types");
+        let second = dir.path().join("chunk_00001.types");
+        // Subject 1: A asserted, then retracted. Subject 2: B asserted,
+        // retracted, asserted again. Subject 3: C retracted and asserted at
+        // one t.
+        write_type_events(&first, &[(0, 1, a, 1, 1), (0, 2, b, 1, 1), (0, 3, c, 2, 1)]);
+        write_type_events(
+            &second,
+            &[
+                (0, 1, a, 2, 0),
+                (0, 2, b, 2, 0),
+                (0, 2, b, 3, 1),
+                (0, 3, c, 2, 0),
+            ],
+        );
+        let membership = ClassMembership::build_from_global_types(&[first, second])
+            .unwrap()
+            .unwrap();
+        let mut buf = Vec::new();
+        membership.collect_classes(0, 1, &mut buf);
+        assert!(buf.is_empty(), "retracted later");
+        membership.collect_classes(0, 2, &mut buf);
+        assert_eq!(buf, vec![b], "asserted again");
+        membership.collect_classes(0, 3, &mut buf);
+        assert_eq!(buf, vec![c], "the assertion holds at one t");
     }
 
     fn write_identity_subject_remap(path: &std::path::Path, len: u64) {
@@ -2203,6 +2557,7 @@ mod tests {
                 string_remap_path: str0,
                 lang_remap: vec![],
                 types_map_path: Some(types0),
+                term_table: None,
             },
             CommitInput {
                 commit_path: dir.path().join("unused1.fsv2"),
@@ -2211,6 +2566,7 @@ mod tests {
                 string_remap_path: str1,
                 lang_remap: vec![],
                 types_map_path: Some(types1),
+                term_table: None,
             },
         ];
 
@@ -2257,11 +2613,11 @@ mod tests {
 
             // ~500 subjects spraying across many (but not all) buckets, with
             // interleaved revisits so evicted buckets are reopened mid-pass.
-            let entries0: Vec<(u16, u64, u64)> = (0..500u64)
-                .map(|s| (0u16, s * 7 % 1500, 1000 + s % 70))
+            let entries0: Vec<(fluree_db_core::GraphId, u64, u64)> = (0..500u64)
+                .map(|s| (0u32, s * 7 % 1500, 1000 + s % 70))
                 .collect();
-            let entries1: Vec<(u16, u64, u64)> = (0..500u64)
-                .map(|s| (0u16, s * 13 % 1500, 1000 + s % 90))
+            let entries1: Vec<(fluree_db_core::GraphId, u64, u64)> = (0..500u64)
+                .map(|s| (0u32, s * 13 % 1500, 1000 + s % 90))
                 .collect();
             write_types_sidecar(&types0, &entries0);
             write_types_sidecar(&types1, &entries1);
@@ -2274,6 +2630,7 @@ mod tests {
                     string_remap_path: str0,
                     lang_remap: vec![],
                     types_map_path: Some(types0),
+                    term_table: None,
                 },
                 CommitInput {
                     commit_path: dir.path().join("unused1.fsv2"),
@@ -2282,6 +2639,7 @@ mod tests {
                     string_remap_path: str1,
                     lang_remap: vec![],
                     types_map_path: Some(types1),
+                    term_table: None,
                 },
             ];
 
@@ -2354,7 +2712,7 @@ mod tests {
 
         // 65 distinct classes, one unique subject each. The old bitset capped at
         // 64 and dropped the 65th; the sparse promotion must retain ALL of them.
-        let mut entries: Vec<(u16, u64, u64)> = Vec::new();
+        let mut entries: Vec<(fluree_db_core::GraphId, u64, u64)> = Vec::new();
         for class_idx in 0u64..65 {
             entries.push((0, class_idx + 1, 10_000 + class_idx));
         }
@@ -2392,7 +2750,7 @@ mod tests {
         // classes force promotion, then subject 1 gets another class (sparse
         // mode). After promotion the early bitset bit must be carried over so
         // subject 1 ends up with BOTH classes.
-        let mut entries: Vec<(u16, u64, u64)> = vec![(0, 1, 500)];
+        let mut entries: Vec<(fluree_db_core::GraphId, u64, u64)> = vec![(0, 1, 500)];
         for class_idx in 0u64..64 {
             entries.push((0, 1000 + class_idx, 20_000 + class_idx));
         }

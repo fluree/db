@@ -33,7 +33,6 @@ fn locking_config(root: &std::path::Path) -> ServerConfig {
         cors_enabled: false,
         indexing_enabled: false,
         storage_path: Some(root.to_path_buf()),
-        storage_lock: true,
         ..Default::default()
     }
 }
@@ -418,6 +417,64 @@ async fn create_ledger_then_ledger_info() {
     );
     // New ledger has no commits yet
     assert_eq!(json.get("t").and_then(serde_json::Value::as_i64), Some(0));
+}
+
+/// `lists: "rdf"` creates a ledger storing RDF lists: the setting is its first
+/// commit, and ledger info reports it. Any other value is refused.
+#[tokio::test]
+async fn create_with_rdf_lists_records_the_list_storage() {
+    let (_tmp, state) = test_state().await;
+    let app = build_router(state);
+    let create = |body: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/fluree/create")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let resp = app
+        .clone()
+        .oneshot(create(
+            serde_json::json!({ "ledger": "lists:main", "lists": "rdf" }),
+        ))
+        .await
+        .unwrap();
+    let (status, json) = json_body(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{json}");
+    assert_eq!(json.get("t").and_then(serde_json::Value::as_i64), Some(1));
+    assert!(json.pointer("/commit/commit_id").is_some(), "{json}");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/fluree/info/lists:main")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, json) = json_body(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json.pointer("/dataModel/listStorage")
+            .and_then(|v| v.as_str()),
+        Some("rdf"),
+        "{json}"
+    );
+
+    let resp = app
+        .oneshot(create(
+            serde_json::json!({ "ledger": "lists2:main", "lists": "shared" }),
+        ))
+        .await
+        .unwrap();
+    let (status, json) = json_body(resp).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(json_contains_string(&json, "`lists`"), "{json}");
 }
 
 #[tokio::test]
@@ -1128,6 +1185,9 @@ async fn push_endpoint_accepts_single_commit_and_advances_head() {
         blobs: std::collections::HashMap::new(),
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     };
 
     let resp = app
@@ -1227,6 +1287,9 @@ async fn merge_push_fixture_on(
         blobs: std::collections::HashMap::new(),
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     };
     let resp = app
         .oneshot(
@@ -1252,6 +1315,9 @@ async fn merge_push_fixture_on(
         blobs: std::collections::HashMap::new(),
         missing_blobs: Vec::new(),
         merged_commits: vec![fluree_db_api::Base64Bytes(side)],
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     };
     (tmp, state, request)
 }
@@ -1337,6 +1403,9 @@ async fn push_rejects_first_commit_t_mismatch_with_409() {
         blobs: std::collections::HashMap::new(),
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     };
 
     let resp = app
@@ -1385,6 +1454,9 @@ async fn push_rejects_retraction_without_existing_assertion_with_422() {
         blobs: std::collections::HashMap::new(),
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     };
 
     let resp = app
@@ -1445,6 +1517,9 @@ async fn push_rejects_list_retraction_missing_meta_with_422() {
         blobs: std::collections::HashMap::new(),
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     };
     let resp = app
         .clone()
@@ -1475,6 +1550,9 @@ async fn push_rejects_list_retraction_missing_meta_with_422() {
         blobs: std::collections::HashMap::new(),
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     };
     let resp = app
         .oneshot(
@@ -3038,7 +3116,7 @@ async fn sparql_query_generic_requires_from_clause_even_with_no_header() {
 }
 
 #[tokio::test]
-async fn soft_drop_blocks_recreate() {
+async fn soft_drop_frees_the_name_and_keeps_the_ledger_restorable() {
     let (_tmp, state) = test_state().await;
     let app = build_router(state.clone());
 
@@ -3072,10 +3150,15 @@ async fn soft_drop_blocks_recreate() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    let (status, dropped) = json_body(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dropped["name_released"], true);
+    assert_eq!(dropped["data"], "retained");
+    let instance = dropped["instance"].as_str().expect("instance").to_string();
 
-    // Create again should conflict (must hard-drop to reuse alias)
+    // The name is free at once.
     let resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -3086,7 +3169,73 @@ async fn soft_drop_blocks_recreate() {
         )
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // The dropped ledger waits in the registry...
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/fluree/dropped")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, listed) = json_body(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["dropped"][0]["instance"], instance.as_str());
+    assert_eq!(listed["dropped"][0]["name"], "test");
+    assert_eq!(listed["dropped"][0]["state"], "dropped");
+
+    // ...but cannot come back while the name is taken.
+    let restore_body = serde_json::json!({ "instance": instance });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/fluree/dropped/restore")
+                .header("content-type", "application/json")
+                .body(Body::from(restore_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    // Purging it frees its data.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/fluree/dropped/purge")
+                .header("content-type", "application/json")
+                .body(Body::from(restore_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, purged) = json_body(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(purged["status"], "purged");
+    assert_eq!(purged["data"], "deleted");
+
+    // A malformed instance id is the caller's mistake.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/fluree/dropped/restore")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"instance": "nope"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -3604,6 +3753,11 @@ async fn discovery_advertises_pushing_merged_commits() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["push"]["merged_commits"], true);
+    // A single server on file storage holds erased history.
+    assert_eq!(json["push"]["erasures"], true);
+    assert_eq!(json["push"]["retention"], true);
+    // It has no prover.
+    assert_eq!(json["erasure"]["proving"], false);
 }
 
 #[tokio::test]
@@ -3789,6 +3943,9 @@ async fn create_and_push_commits(
             blobs: std::collections::HashMap::new(),
             missing_blobs: Vec::new(),
             merged_commits: Vec::new(),
+            commit_ids: Vec::new(),
+            merged_commit_ids: Vec::new(),
+            ..Default::default()
         };
 
         let resp = app
@@ -3933,6 +4090,9 @@ async fn commits_endpoint_cursor_stability() {
         blobs: std::collections::HashMap::new(),
         missing_blobs: Vec::new(),
         merged_commits: Vec::new(),
+        commit_ids: Vec::new(),
+        merged_commit_ids: Vec::new(),
+        ..Default::default()
     };
     let resp = app
         .clone()

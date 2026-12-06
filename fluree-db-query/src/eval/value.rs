@@ -93,23 +93,27 @@ impl ArithmeticOp {
 
         match (left, right) {
             // Long <op> Long
+            // xsd:integer is unbounded: a result past i64 is a BigInt, not an
+            // error that would unbind the row.
             (ComparableValue::Long(a), ComparableValue::Long(b)) => match self {
-                ArithmeticOp::Add => Ok(ComparableValue::Long(
-                    a.checked_add(b).ok_or(ArithmeticError::Overflow)?,
+                ArithmeticOp::Add => Ok(a.checked_add(b).map_or_else(
+                    || ComparableValue::BigInt(Box::new(BigInt::from(a) + b)),
+                    ComparableValue::Long,
                 )),
-                ArithmeticOp::Sub => Ok(ComparableValue::Long(
-                    a.checked_sub(b).ok_or(ArithmeticError::Overflow)?,
+                ArithmeticOp::Sub => Ok(a.checked_sub(b).map_or_else(
+                    || ComparableValue::BigInt(Box::new(BigInt::from(a) - b)),
+                    ComparableValue::Long,
                 )),
-                ArithmeticOp::Mul => Ok(ComparableValue::Long(
-                    a.checked_mul(b).ok_or(ArithmeticError::Overflow)?,
+                ArithmeticOp::Mul => Ok(a.checked_mul(b).map_or_else(
+                    || ComparableValue::BigInt(Box::new(BigInt::from(a) * b)),
+                    ComparableValue::Long,
                 )),
                 ArithmeticOp::Mod => {
                     if b == 0 {
                         return Err(ArithmeticError::DivideByZero);
                     }
-                    Ok(ComparableValue::Long(
-                        a.checked_rem(b).ok_or(ArithmeticError::Overflow)?,
-                    ))
+                    // Only `i64::MIN % -1` wraps, and its remainder is 0.
+                    Ok(ComparableValue::Long(a.wrapping_rem(b)))
                 }
                 // Per XPath op:numeric-divide, xsd:integer / xsd:integer yields
                 // xsd:decimal (e.g. 10 / 4 = 2.5), not a truncated integer.
@@ -663,13 +667,8 @@ impl ComparableValue {
             ComparableValue::Double(d) => Some(ComparableValue::String(Arc::from(
                 fluree_graph_ir::canonical_xsd_double(d),
             ))),
-            // A `Float` here is a value computed in f32 (arithmetic, casts);
-            // its canonical form is the f32 one. A STORED float never takes
-            // this arm for STR(): `Float` cannot recover the full-precision
-            // stored f64 (`lit_to_comparable` narrows), so `eval_str` reads
-            // the f64 off the binding first (`stored_float_f64`) and renders
-            // the serializer's `canonical_xsd_double` — see #1776 for the
-            // variant-vs-datatype conflation underneath.
+            // The canonical form of the double the float is stored as, which
+            // the serializers print for a stored float.
             ComparableValue::Float(f) => Some(ComparableValue::String(Arc::from(
                 fluree_graph_ir::canonical_xsd_float(f),
             ))),
@@ -752,24 +751,10 @@ impl ComparableValue {
                 FlakeValue::Double(d),
                 datatypes.xsd_double.clone(),
             )),
-            // xsd:float renders its lexical form from the f32 (avoiding f64
-            // display artifacts) and carries the xsd:float datatype. This
-            // CONSTRUCTS a float literal, so it keeps the cast-side rendering
-            // (`format_f32`) rather than STR()'s canonical form.
-            //
-            // DELIBERATE consequence: one float VALUE can spell two ways by
-            // provenance — a stored `"1.0E0"^^xsd:float` serializes
-            // canonically while `BIND(?f + 0 AS ?y)` mints `"1"^^xsd:float`.
-            // The minted term is internally consistent (the serializer,
-            // `STR()`, and `xsd:string()` of it all return this one string
-            // verbatim, the per-term invariant #1695 is about), and minting
-            // the canonical form instead would break the cast on the rebound
-            // term: `xsd:string(?y)` reads the stored lexical verbatim, and
-            // XPath requires `"1"`, not `"1.0E0"`. Cross-provenance
-            // canonicalization is the serializer-side variant-vs-datatype
-            // conflation, tracked in #1776.
+            // The float as it is stored, so a computed float is the same term
+            // as a stored one: it joins, groups and prints alike.
             ComparableValue::Float(f) => Ok(Binding::lit(
-                FlakeValue::String(super::cast::format_f32(f)),
+                FlakeValue::float(f),
                 datatypes.xsd_float.clone(),
             )),
             ComparableValue::String(s) => Ok(Binding::lit(
@@ -1016,7 +1001,8 @@ impl TryFrom<&FlakeValue> for ComparableValue {
             | FlakeValue::GMonthDay(_)
             | FlakeValue::YearMonthDuration(_)
             | FlakeValue::DayTimeDuration(_)
-            | FlakeValue::Duration(_) => Ok(ComparableValue::TypedLiteral {
+            | FlakeValue::Duration(_)
+            | FlakeValue::TripleTerm(_) => Ok(ComparableValue::TypedLiteral {
                 val: val.clone(),
                 dtc: None,
             }),
@@ -1050,7 +1036,8 @@ impl TryFrom<FlakeValue> for ComparableValue {
             | FlakeValue::GMonthDay(_)
             | FlakeValue::YearMonthDuration(_)
             | FlakeValue::DayTimeDuration(_)
-            | FlakeValue::Duration(_)) => Ok(ComparableValue::TypedLiteral { val, dtc: None }),
+            | FlakeValue::Duration(_)
+            | FlakeValue::TripleTerm(_)) => Ok(ComparableValue::TypedLiteral { val, dtc: None }),
         }
     }
 }

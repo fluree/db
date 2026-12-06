@@ -15,7 +15,7 @@
 use crate::policy::shape_nodes;
 use crate::vocab::*;
 use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, SinkError, SinkResult, Term, TermId};
-use fluree_graph_json_ld::adapter::{to_graph_events_scoped, GraphNameRef};
+use fluree_graph_json_ld::adapter::{to_graph_events_scoped, AdapterError, GraphNameRef};
 use fluree_graph_turtle::ParserOptions;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -118,11 +118,22 @@ pub fn parse(text: &str, format: RdfFormat, base: Option<&str>) -> Result<Parsed
         }
         RdfFormat::JsonLd => {
             let json: serde_json::Value = serde_json::from_str(text)?;
-            collect_context_prefixes(&json, &mut sink.prefixes);
-            let expanded = fluree_graph_json_ld::expand(&json)
-                .map_err(|e| ReadError::JsonLd(e.to_string()))?;
+            let expanded = if let Some(raw) = json.get("@context") {
+                let ctx = fluree_graph_json_ld::parse_context(raw)
+                    .map_err(|e| ReadError::JsonLd(e.to_string()))?;
+                let expanded = fluree_graph_json_ld::expand_with_root_context(&json, &ctx, false);
+                sink.prefixes.extend(ctx.into_prefixes());
+                sink.prefixes.sort_unstable();
+                expanded
+            } else {
+                collect_context_prefixes(&json, &mut sink.prefixes);
+                fluree_graph_json_ld::expand(&json)
+            }
+            .map_err(|e| ReadError::JsonLd(e.to_string()))?;
             to_graph_events_scoped(&expanded, &mut sink, |name| match name {
-                GraphNameRef::NamedGraph(iri) => Ok(Some(iri.to_string())),
+                GraphNameRef::NamedGraph(name) => fluree_graph_json_ld::iri_named_graph(name)
+                    .map(|iri| Some(iri.to_string()))
+                    .map_err(AdapterError::InvalidStructure),
                 GraphNameRef::Selector(sel) if sel == "default" || sel == "@default" => Ok(None),
                 GraphNameRef::Selector(sel) => Ok(Some(sel.to_string())),
             })
@@ -290,28 +301,13 @@ fn collect_context_prefixes(json: &serde_json::Value, out: &mut Vec<(String, Str
             }
         }
         serde_json::Value::Object(map) => {
-            if let Some(ctx) = map.get("@context") {
-                collect_context_entries(ctx, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_context_entries(ctx: &serde_json::Value, out: &mut Vec<(String, String)>) {
-    match ctx {
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_context_entries(item, out);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for (key, value) in map {
-                if let Some(ns) = value.as_str() {
-                    if !key.starts_with('@') && (ns.ends_with('/') || ns.ends_with('#')) {
-                        out.push((key.clone(), ns.to_string()));
-                    }
-                }
+            if let Some(ctx) = map
+                .get("@context")
+                .and_then(|ctx| fluree_graph_json_ld::parse_context(ctx).ok())
+            {
+                let start = out.len();
+                out.extend(ctx.into_prefixes());
+                out[start..].sort_unstable();
             }
         }
         _ => {}

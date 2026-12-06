@@ -21,13 +21,16 @@ use serde_json::Value as JsonValue;
 
 use crate::error::{BuilderError, BuilderErrors};
 use crate::ledger_manager::{
-    CommitFootprint, LedgerHandle, LedgerManager, LedgerWriteGuard, RefreshOpts, WritePath,
+    other_activation, CommitFootprint, LedgerHandle, LedgerManager, LedgerWriteGuard, RefreshOpts,
+    WritePath,
 };
 use crate::tx::{
     IndexingMode, IndexingStatus, StageResult, TransactResult, TransactResultRef, WriteScope,
 };
 use crate::{ApiError, Fluree, PolicyContext, Result, Tracker, TrackingOptions, TrackingTally};
-use fluree_db_core::{ContentId, ContentStore, LedgerSnapshot, Sid, TxnMetaValue};
+use fluree_db_core::{
+    ContentId, ContentStore, LedgerSnapshot, Sid, StorageNamespace, TxnMetaValue,
+};
 use fluree_db_ledger::{IndexConfig, LedgerState, StagedLedger};
 use fluree_db_nameservice::NsRecord;
 use fluree_db_novelty::Novelty;
@@ -138,6 +141,55 @@ pub(crate) fn parse_and_lower_sparql_update(
     let mut ns = NamespaceRegistry::from_db(snapshot);
     lower_sparql_update_request(&ast, &mut ns, txn_opts)
         .map_err(|e| ApiError::http(400, format!("SPARQL UPDATE lowering error: {e}")))
+}
+
+/// Read the class tables of the graphs `core` drops before the write lock
+/// is taken, for the routes that stage under it: applying the drop under the
+/// lock then finds them read. Only on a ledger whose index keeps them in its
+/// statistics store, and only for a pre-built graph operation or a SPARQL
+/// UPDATE that names DROP or MOVE, which is lowered once more here.
+async fn read_dropped_class_tables_before_lock(ledger: &LedgerHandle, core: &TransactCore<'_>) {
+    let view = ledger.snapshot().await;
+    let in_store = view
+        .snapshot
+        .stats
+        .as_ref()
+        .is_some_and(|s| s.class_placement.detail_in_store());
+    if !in_store {
+        return;
+    }
+    let names_a_drop = |sparql: &str| {
+        let sparql = sparql.to_ascii_lowercase();
+        sparql.contains("drop") || sparql.contains("move")
+    };
+    let lowered;
+    let txns: &[Txn] = if let Some(txn) = core.pre_built_txn.as_ref() {
+        std::slice::from_ref(txn)
+    } else if let Some(sparql) = core.pending_sparql.filter(|s| names_a_drop(s)) {
+        let Ok(txns) = parse_and_lower_sparql_update(
+            sparql,
+            core.sparql_params,
+            &view.snapshot,
+            core.txn_opts.clone(),
+        ) else {
+            return;
+        };
+        lowered = txns;
+        &lowered
+    } else {
+        return;
+    };
+    if txns.iter().all(|txn| txn.graph_mgmt.is_none()) {
+        return;
+    }
+    let snapshot = Arc::clone(&view.snapshot);
+    let state = view.to_ledger_state();
+    let dropped: Vec<fluree_db_core::GraphId> = txns
+        .iter()
+        .filter_map(|txn| txn.graph_mgmt.as_ref())
+        .flat_map(|op| fluree_db_transact::graphs_dropped_by(&state, op))
+        .collect();
+    snapshot.read_class_tables(&dropped).await;
 }
 
 /// Conflicts that heal by reconciling the cached writer state to the durable
@@ -482,10 +534,12 @@ impl<'a> TransactCore<'a> {
     pub(crate) fn tracker(&self) -> Tracker {
         match (&self.tracking, self.pending_sparql) {
             (Some(opts), _) => Tracker::new(opts.clone()),
-            (None, Some(sparql)) => crate::query::helpers::tracker_for_input_limits(
-                &crate::view::QueryInput::Sparql(sparql),
-                None,
-            ),
+            (None, Some(sparql)) => {
+                crate::query::helpers::limits_tracker(crate::query::helpers::input_fuel_limit(
+                    &crate::view::QueryInput::Sparql(sparql),
+                    None,
+                ))
+            }
             (None, None) => Tracker::disabled(),
         }
     }
@@ -664,7 +718,7 @@ pub struct Staged {
     /// envelope delta (namespace codes + graph IRIs) to the snapshot clone,
     /// ensuring `decode_sid` works for SIDs referencing new namespaces or
     /// graphs introduced by the staged transaction.
-    pub graph_delta: rustc_hash::FxHashMap<u16, String>,
+    pub graph_delta: rustc_hash::FxHashMap<fluree_db_core::GraphId, String>,
 }
 
 impl std::fmt::Debug for Staged {
@@ -1232,6 +1286,12 @@ impl Fluree {
     /// When the guard is `Some`, the state was cloned from the locked
     /// cache; when `None`, it was loaded fresh from storage via
     /// `fallback_store`/`fallback_record`.
+    ///
+    /// The state is of the activation `fallback_record` names, which the
+    /// caller planned from: one cached from before a drop and recreate, or
+    /// before an erasure, would stage that plan on other history and
+    /// publish it under the record's fence. Such a state is evicted and
+    /// loaded again.
     pub(crate) async fn lock_or_load<C>(
         &self,
         ledger_id: &LedgerId,
@@ -1241,15 +1301,25 @@ impl Fluree {
     where
         C: ContentStore + Clone + 'static,
     {
-        let write_guard = self.lock_ledger(ledger_id).await?;
-        let state = match write_guard.as_ref() {
-            Some(guard) => guard.clone_state(),
-            None => {
-                self.load_queryable_state_with_store(fallback_store, fallback_record)
-                    .await?
+        for _ in 0..2 {
+            let write_guard = self.lock_ledger(ledger_id).await?;
+            let Some(guard) = write_guard.as_ref() else {
+                let state = self
+                    .load_queryable_state_with_store(fallback_store, fallback_record)
+                    .await?;
+                return Ok((None, state));
+            };
+            let state = guard.clone_state();
+            if !other_activation(state.ns_record.as_ref(), &fallback_record) {
+                return Ok((write_guard, state));
             }
-        };
-        Ok((write_guard, state))
+            drop(write_guard);
+            self.disconnect_ledger(ledger_id.as_str()).await;
+        }
+        Err(ApiError::http(
+            409,
+            format!("{ledger_id} changed while the operation was prepared; retry it"),
+        ))
     }
 
     /// Finalize a successful commit against the cached [`LedgerHandle`].
@@ -1323,13 +1393,15 @@ impl Fluree {
     fn maybe_spawn_txn_upload(
         &self,
         commit_opts: CommitOpts,
-        ledger_id: &str,
+        namespace: &StorageNamespace,
         txn_payload: JsonValue,
         store_raw_txn: bool,
     ) -> CommitOpts {
         if commit_opts.raw_txn_upload.is_none() && store_raw_txn {
-            let content_store = self.content_store(ledger_id);
-            commit_opts.with_raw_txn_spawned(content_store, txn_payload)
+            let content_store = self.content_store(namespace);
+            commit_opts
+                .with_content_hash(self.content_hash())
+                .with_raw_txn_spawned(content_store, txn_payload)
         } else {
             commit_opts
         }
@@ -1453,7 +1525,7 @@ impl Fluree {
         }
 
         let op = core.operation.unwrap(); // safe: validate checks
-        let ledger_id = ledger_state.ledger_id().to_string();
+        let namespace = ledger_state.storage_namespace();
         let tracker_ref = tracker.is_enabled().then_some(tracker);
 
         // Direct flake path for InsertTurtle (bypass JSON-LD / IR).
@@ -1471,7 +1543,7 @@ impl Fluree {
                 .await?;
             let commit_opts = self.maybe_spawn_txn_upload(
                 core.commit_opts,
-                &ledger_id,
+                &namespace,
                 serde_json::Value::String(turtle.to_string()),
                 store_raw_txn,
             );
@@ -1482,7 +1554,7 @@ impl Fluree {
         if let TransactOperation::UpsertTurtle(text) = op {
             let commit_opts = self.maybe_spawn_txn_upload(
                 core.commit_opts,
-                &ledger_id,
+                &namespace,
                 serde_json::Value::String(text.to_string()),
                 store_raw_txn,
             );
@@ -1517,7 +1589,7 @@ impl Fluree {
                 .await?;
             let commit_opts = self.maybe_spawn_txn_upload(
                 core.commit_opts,
-                &ledger_id,
+                &namespace,
                 op.payload.raw_txn(),
                 store_raw_txn,
             );
@@ -1530,7 +1602,7 @@ impl Fluree {
 
         let commit_opts = self.maybe_spawn_txn_upload(
             core.commit_opts,
-            &ledger_id,
+            &namespace,
             txn_json.clone(),
             store_raw_txn,
         );
@@ -1563,7 +1635,7 @@ impl Fluree {
         policy: Option<&PolicyContext>,
         request: Option<&crate::tx::RequestGovernance>,
     ) -> Result<(StageResult, TxnType, CommitOpts)> {
-        let ledger_id = ledger_state.ledger_id().to_string();
+        let namespace = ledger_state.storage_namespace();
         let store_raw_txn = txn_opts.store_raw_txn.unwrap_or(false);
         match op_plan {
             OpPlan::Sparql(sparql, params) => {
@@ -1594,7 +1666,7 @@ impl Fluree {
             OpPlan::InsertTurtle(turtle) => {
                 let commit_opts = self.maybe_spawn_txn_upload(
                     commit_opts_base.clone(),
-                    &ledger_id,
+                    &namespace,
                     serde_json::Value::String((*turtle).to_string()),
                     store_raw_txn,
                 );
@@ -1614,7 +1686,7 @@ impl Fluree {
             OpPlan::Rdf { txn_type, text } => {
                 let commit_opts = self.maybe_spawn_txn_upload(
                     commit_opts_base.clone(),
-                    &ledger_id,
+                    &namespace,
                     serde_json::Value::String((*text).to_string()),
                     store_raw_txn,
                 );
@@ -1635,7 +1707,7 @@ impl Fluree {
             OpPlan::JsonLike { txn_type, txn_json } => {
                 let commit_opts = self.maybe_spawn_txn_upload(
                     commit_opts_base.clone(),
-                    &ledger_id,
+                    &namespace,
                     txn_json.clone(),
                     store_raw_txn,
                 );
@@ -1656,7 +1728,7 @@ impl Fluree {
             OpPlan::Graph(op) => {
                 let commit_opts = self.maybe_spawn_txn_upload(
                     commit_opts_base.clone(),
-                    &ledger_id,
+                    &namespace,
                     op.payload.raw_txn(),
                     store_raw_txn,
                 );
@@ -1765,7 +1837,7 @@ impl Fluree {
         let changes_dependencies = staged.iter().any(|flake| {
             use fluree_vocab::namespaces::{FLUREE_DB, RDFS, SHACL};
             flake.g.is_some()
-                || fluree_db_core::is_reserved_reifies_predicate(&flake.p)
+                || fluree_db_core::is_annotation_predicate(&flake.p)
                 || flake.p.namespace_code == SHACL
                 || matches!(&flake.o, fluree_db_core::FlakeValue::Ref(o) if o.namespace_code == SHACL)
                 || (flake.p.namespace_code == RDFS
@@ -2016,6 +2088,8 @@ impl Fluree {
             graph_delta,
             sync_graph,
         } = stage;
+        let mut view = view;
+        let system_txn_meta = view.take_system_txn_meta();
         let (stale_base, mut flakes) = view.into_parts();
         drop(stale_base);
         let new_t = current.t() + 1;
@@ -2079,7 +2153,10 @@ impl Fluree {
         );
         // A bounded scope has no named-graph flakes (see `write_scope`), so
         // the graph routing map is empty.
-        let view = StagedLedger::new(guard.clone_state(), flakes, &HashMap::new()).ok()?;
+        let mut view = StagedLedger::new(guard.clone_state(), flakes, &HashMap::new()).ok()?;
+        for entry in system_txn_meta {
+            view.push_system_txn_meta(entry);
+        }
         Some(StageResult {
             view,
             ns_registry,
@@ -2138,11 +2215,10 @@ impl Fluree {
         write_guard: LedgerWriteGuard,
         staged: fluree_db_transact::StagedCommit,
     ) -> Result<fluree_db_transact::CommitReceipt> {
-        let ledger_id = write_guard.state().ledger_id().to_string();
         // Resolve the publisher before detaching so a missing publisher fails
         // without ever emptying the slot.
         let publisher = fluree.publisher()?;
-        let content_store = fluree.content_store(&ledger_id);
+        let content_store = fluree.content_store(&write_guard.state().storage_namespace());
 
         let mut slot = DetachedCacheSlot::detach(write_guard, fluree.ledger_manager.clone());
 
@@ -2197,6 +2273,7 @@ impl Fluree {
         let store_raw_txn = core.txn_opts.store_raw_txn.unwrap_or(false);
         let tracker = core.tracker();
 
+        read_dropped_class_tables_before_lock(ledger, &core).await;
         let mut write_guard = ledger.lock_for_write().await;
         // The dry-run/consensus path has no response channel for a trailing
         // Cypher RETURN — callers reject RETURN-carrying sequential
@@ -2233,7 +2310,10 @@ impl Fluree {
         // live in an ancestor's namespace.
         if view.base().head_temporal.is_none() && view.base().head_commit_id.is_some() {
             let store = self
-                .content_store_for_record_or_id(view.base().ns_record.as_ref(), ledger.id())
+                .content_store_for_record_or_id(
+                    view.base().ns_record.as_ref(),
+                    &view.base().storage_namespace(),
+                )
                 .await?;
             view.base_mut()
                 .ensure_head_temporal(store.as_ref())
@@ -2249,14 +2329,18 @@ impl Fluree {
         // local pending upload — both pointing to the same CID would
         // be redundant work. The result CID ends up referenced by the
         // commit record.
+        let mut txn_pin = fluree_db_core::Unpublished::new();
         let txn_id = if let Some(cid) = commit_opts.raw_txn_id.take() {
             // Drop any redundant pending upload — its blob (if it
             // landed) shares the same CID and stays content-addressed.
             commit_opts.raw_txn_upload.take();
             Some(cid)
         } else if let Some(pending) = commit_opts.raw_txn_upload.take() {
-            let cid = pending.finish().await.map_err(ApiError::from)?;
+            let (cid, pin) = pending.finish().await.map_err(ApiError::from)?;
             tracing::debug!(ledger = %ledger.id(), raw_txn_cid = %cid, "raw txn upload finished");
+            if let Some(pin) = pin {
+                txn_pin.push(pin);
+            }
             Some(cid)
         } else {
             None
@@ -2284,10 +2368,11 @@ impl Fluree {
             expected_head_ref,
             txn_id,
             &index_config,
-            commit_opts,
+            commit_opts.with_content_hash(self.content_hash()),
         )
         .await
         .map_err(ApiError::from)?;
+        staged.pins = txn_pin;
         tracing::debug!(
             ledger = %ledger.id(),
             t = staged.commit.t,
@@ -2330,6 +2415,7 @@ impl Fluree {
             || core.pre_built_cypher_seq.is_some()
             || core.policy.is_some()
         {
+            read_dropped_class_tables_before_lock(ledger, &core).await;
             let mut write_guard = ledger.lock_for_write().await;
             let (stage_result, txn_type, commit_opts, cypher_return) = self
                 .stage_core(
@@ -2776,5 +2862,108 @@ mod tests {
         // Handle should be updated
         let snapshot = handle.snapshot().await;
         assert_eq!(snapshot.t, 1);
+    }
+
+    /// A revert or merge plans from the branch's record and stages on the
+    /// state [`Fluree::lock_or_load`] returns. Each evicts the branch first,
+    /// but a load racing a drop and recreate can cache the old ledger's state
+    /// again after that: it is not staged on, the new ledger is loaded, and
+    /// nothing of the old one lands in it.
+    #[tokio::test]
+    async fn the_state_staged_on_is_the_activation_the_record_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .build()
+            .unwrap();
+        let id = "t/recreated:main";
+        let insert = |subject: &'static str| {
+            let fluree = &fluree;
+            async move {
+                fluree
+                    .graph(id)
+                    .transact()
+                    .insert(&json!({
+                        "@id": format!("http://example.org/{subject}"),
+                        "http://example.org/n": 1
+                    }))
+                    .commit()
+                    .await
+                    .unwrap();
+            }
+        };
+        let ledger_id = LedgerId::parse(id).unwrap();
+        // The old ledger's state, cached as a racing load would leave it.
+        let cache_stale = |stale: LedgerState| {
+            let fluree = &fluree;
+            let ledger_id = &ledger_id;
+            async move {
+                fluree
+                    .lock_ledger(ledger_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .replace(stale);
+            }
+        };
+        fluree.create_ledger("t/recreated").await.unwrap();
+        insert("old1").await;
+        insert("old2").await;
+        insert("old3").await;
+        let stale = fluree
+            .lock_ledger(&ledger_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .clone_state();
+        fluree
+            .drop_ledger("t/recreated", crate::DropMode::Soft)
+            .await
+            .unwrap();
+        fluree.create_ledger("t/recreated").await.unwrap();
+        insert("new1").await;
+        insert("new2").await;
+
+        cache_stale(stale.clone()).await;
+        let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+        let store = fluree.content_store(&record.storage_namespace());
+        let (guard, state) = fluree
+            .lock_or_load(&ledger_id, store, record.clone())
+            .await
+            .unwrap();
+        assert!(guard.is_some());
+        assert_eq!(state.t(), 2);
+        assert_eq!(state.ns_record.as_ref().unwrap().fence, record.fence);
+        drop(guard);
+
+        // And through a revert, the old state cached again.
+        cache_stale(stale).await;
+        fluree
+            .revert_commit(
+                "t/recreated",
+                "main",
+                crate::CommitRef::T(2),
+                crate::ConflictStrategy::Abort,
+            )
+            .await
+            .unwrap();
+        let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+        assert_eq!(
+            record.commit_t, 3,
+            "the revert followed the new ledger's head"
+        );
+        let subjects = fluree
+            .query_connection(&json!({
+                "from": id,
+                "select": "?s",
+                "where": {"@id": "?s", "http://example.org/n": 1}
+            }))
+            .await
+            .unwrap();
+        let ledger = fluree.ledger(id).await.unwrap();
+        let subjects = subjects.to_jsonld(&ledger.snapshot).unwrap().to_string();
+        assert!(!subjects.contains("old"), "{subjects}");
+        assert!(subjects.contains("new1"), "{subjects}");
+        assert!(!subjects.contains("new2"), "{subjects}");
     }
 }

@@ -84,7 +84,13 @@ export interface LedgerRequest {
   id: number;
   op: "createLedger" | "ledgerInfo";
   ledger: string;
+  /** `createLedger` only: how the ledger stores lists. */
+  lists?: ListStorage;
 }
+
+/** How a ledger stores lists, fixed for its life: compactly, or each list as
+ * its `rdf:first`/`rdf:rest` triples. */
+export type ListStorage = "compact" | "rdf";
 
 export interface SnapshotRequest {
   id: number;

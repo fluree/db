@@ -67,7 +67,7 @@ async fn store_rules(
     create: bool,
 ) -> CommitReceipt {
     let ledger = if create {
-        genesis_ledger(fluree, ledger_id)
+        genesis_ledger(fluree, ledger_id).await
     } else {
         fluree.ledger(ledger_id).await.expect("load ledger")
     };
@@ -91,7 +91,7 @@ async fn store_rules(
 /// D: alice (5) and bob (50), both accounts; its own `ex:own` rule in its
 /// default graph; `extra_config` in its config graph (a rules source).
 async fn data_ledger(fluree: &Fluree, data_id: &str, extra_config: &str) {
-    let data = genesis_ledger(fluree, data_id);
+    let data = genesis_ledger(fluree, data_id).await;
     let data = fluree
         .insert(
             data,
@@ -1168,7 +1168,7 @@ async fn a_rules_ledgers_policy_is_read_again_where_another_ledger_holds_it() {
         "test/rules-from/governed-data:main",
     );
     let policies = "http://example.org/policies";
-    let governing = genesis_ledger(&fluree, policy_id);
+    let governing = genesis_ledger(&fluree, policy_id).await;
     fluree
         .stage_owned(governing)
         .upsert_turtle(&format!(

@@ -12,13 +12,14 @@ use crate::lang_support::SparqlRuleParts;
 use crate::parse::ast::UnresolvedQuery;
 use crate::parse::policy::resolve_parse_policy;
 use crate::parse::{
-    extract_path_aliases, lower_query, normalize_context_value, parse_where_with_counters,
-    IriEncoder, JsonLdParseCtx, SelectMode,
+    extract_path_aliases, lower_query, parse_where_with_counters, IriEncoder, JsonLdParseCtx,
+    SelectMode,
 };
 use crate::var_registry::VarRegistry;
 use fluree_db_core::edge::id_datatype_sid;
 use fluree_db_core::value::FlakeValue;
 use fluree_db_core::{DatatypeConstraint, LedgerSnapshot, Sid};
+use fluree_graph_json_ld::context::Direction;
 use fluree_graph_json_ld::{parse_context, TypeValue};
 use fluree_vocab::namespaces::{RDF, XSD};
 use fluree_vocab::{rdf_names, xsd_names};
@@ -104,7 +105,7 @@ fn query_time_rule_iri(id: &str, json: &JsonValue, f_rule: Option<&JsonValue>) -
     };
     context_of(json)
         .or_else(|| context_of(f_rule?.get("@value")?))
-        .and_then(|context| parse_context(&normalize_context_value(&context)).ok())
+        .and_then(|context| parse_context(&context).ok())
         .map_or_else(
             || id.to_string(),
             |context| fluree_graph_json_ld::expand_iri_with_vocab(id, &context, false),
@@ -149,7 +150,8 @@ pub(super) fn parse_jsonld_rule(
         .or_else(|| obj.get("context"))
         .cloned()
         .unwrap_or(JsonValue::Null);
-    let context = parse_context(&normalize_context_value(&context_val))
+    fluree_graph_json_ld::note_lone_base(&context_val);
+    let context = parse_context(&context_val)
         .map_err(|e| invalid(&label, format!("invalid @context: {e}")))?;
     let policy = resolve_parse_policy(None, obj);
     let path_aliases = extract_path_aliases(&context_val, &context, policy)
@@ -229,6 +231,12 @@ pub(super) fn parse_sparql_rule(
             &label,
             "the CONSTRUCT template contains blank nodes; a rule head cannot mint fresh \
              nodes (every round would mint new ones and the fixpoint would never end)",
+        ));
+    }
+    if !template.term_templates().is_empty() {
+        return Err(invalid(
+            &label,
+            "the CONSTRUCT template writes a triple term; a rule head cannot",
         ));
     }
     if template.patterns().is_empty() {
@@ -657,6 +665,11 @@ fn head_object_term(
             }
         }
         JsonValue::Object(map) => {
+            let canonical = ctx
+                .context
+                .canonical_literal_aliases(map)
+                .map_err(|err| invalid(label, err.to_string()))?;
+            let map = canonical.as_ref().unwrap_or(map);
             if let Some(inner) = map.get("@value") {
                 return head_value_object(inner, map, ctx, snapshot, label);
             }
@@ -696,11 +709,24 @@ fn head_value_object(
     snapshot: &LedgerSnapshot,
     label: &str,
 ) -> Result<HeadTerm> {
+    // `@direction` joins the language tag, as a transaction stores it.
+    let direction = map
+        .get("@direction")
+        .map(Direction::parse)
+        .transpose()
+        .map_err(|e| invalid(label, e.to_string()))?;
+    if map.contains_key("@type") && direction.is_some_and(|d| d != Direction::Clear) {
+        return Err(invalid(
+            label,
+            "a value object with @type cannot have a base direction",
+        ));
+    }
     if let Some(lang) = map.get("@language").and_then(|l| l.as_str()) {
         let JsonValue::String(s) = inner else {
             return Err(invalid(label, "a language-tagged @value must be a string"));
         };
-        let tag: Arc<str> = Arc::from(fluree_db_core::normalize_lang_tag(lang).as_ref());
+        let lang = fluree_db_core::normalize_lang_tag(lang);
+        let tag: Arc<str> = Arc::from(Direction::language_tag(&lang, direction).as_ref());
         let datatype = DatatypeConstraint::LangTag(tag.clone()).datatype().clone();
         return coerced_literal(
             FlakeValue::String(s.clone()),

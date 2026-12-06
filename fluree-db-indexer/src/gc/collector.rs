@@ -30,7 +30,6 @@ use fluree_db_core::storage::ContentStore;
 use fluree_db_core::ContentId;
 use futures::stream::StreamExt;
 use std::collections::HashSet;
-use std::path::Path;
 
 /// CIDs per batch release. Matches the S3 `DeleteObjects` maximum, so on an
 /// object store a batch is one request.
@@ -100,8 +99,8 @@ struct NodePartition {
 /// those earlier states, reviving a CID an already-consumed manifest named.
 /// Checked directly against `all_cas_ids()` rather than expanded, since a
 /// resurrected CID this pass must not delete is exactly one still directly
-/// reachable from a surviving root — nothing behind a named-graph or
-/// annotation branch manifest changes that.
+/// reachable from a surviving root — nothing behind a branch manifest
+/// changes that.
 fn retained_refs(
     index_chain: &[IndexChainEntry],
     first_released: usize,
@@ -216,12 +215,11 @@ async fn load_manifest_nodes(
     store: &dyn ContentStore,
     garbage_id: &ContentId,
     manifest_t: i64,
-    cache_dir: Option<&Path>,
     now_ms: i64,
     min_age_ms: i64,
     past_ceiling: bool,
 ) -> std::result::Result<ManifestNodes, WalkStop> {
-    let bytes = match get_cached_or_remote(store, garbage_id, cache_dir).await {
+    let bytes = match read_bytes(store, garbage_id).await {
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::debug!(
@@ -351,7 +349,6 @@ pub struct GarbagePlan {
     keep_count: usize,
     /// Why the walk stopped short of the oldest eligible version, if it did.
     stopped_by: Option<WalkStop>,
-    cache_dir: Option<std::path::PathBuf>,
 }
 
 /// Clean garbage from old index versions.
@@ -457,10 +454,8 @@ pub async fn plan_garbage(
     let min_age_ms = min_age_mins as i64 * 60 * 1000;
     let now_ms = current_timestamp_ms();
     let started = std::time::Instant::now();
-    let cache_dir = config.artifact_cache_dir.as_deref();
-
     // 1. Walk prev_index chain to collect all index versions (tolerant of missing roots)
-    let index_chain = walk_prev_index_chain_cs_cached(store, current_root_id, cache_dir).await?;
+    let index_chain = walk_prev_index_chain_cs(store, current_root_id).await?;
     tracing::debug!(
         root_id = %current_root_id,
         chain_len = index_chain.len(),
@@ -517,7 +512,6 @@ pub async fn plan_garbage(
                     store,
                     garbage_id,
                     manifest_entry.t,
-                    cache_dir,
                     now_ms,
                     min_age_ms,
                     past_ceiling,
@@ -590,7 +584,6 @@ pub async fn plan_garbage(
         chain_len,
         keep_count,
         stopped_by,
-        cache_dir: config.artifact_cache_dir.clone(),
     })
 }
 
@@ -734,7 +727,7 @@ impl GarbagePlan {
         if *head == self.snapshot_head {
             return Ok(published_since);
         }
-        let mut walk = PrevIndexChainWalk::new(store, head, self.cache_dir.as_deref());
+        let mut walk = PrevIndexChainWalk::new(store, head);
         while let Some(entry) = walk.next_entry().await? {
             if entry.root_id == self.snapshot_head {
                 break;
@@ -768,15 +761,16 @@ pub async fn release_garbage_plan(
     nameservice: &(impl fluree_db_nameservice::NameServiceLookup + ?Sized),
     ledger_id: &fluree_db_core::LedgerId,
     sibling_candidates: Option<&[fluree_db_core::LedgerId]>,
-    cache_dir: Option<&Path>,
     fence_window: Option<&crate::fence::HeldWindow>,
 ) -> Result<CleanGarbageResult> {
-    let head = nameservice
+    let record = nameservice
         .lookup(ledger_id)
         .await
-        .map_err(|e| crate::error::IndexerError::NameService(e.to_string()))?
-        .and_then(|record| record.index_head_id);
-    let Some(head) = head else {
+        .map_err(|e| crate::error::IndexerError::NameService(e.to_string()))?;
+    let Some((head, namespace)) = record.and_then(|record| {
+        let namespace = record.storage_namespace();
+        record.index_head_id.map(|head| (head, namespace))
+    }) else {
         tracing::debug!(ledger_id = %ledger_id, "ledger has no index head; releasing nothing");
         return Ok(plan.unreleased());
     };
@@ -784,7 +778,23 @@ pub async fn release_garbage_plan(
         Some(candidates) => {
             match super::current_sibling_heads(nameservice, ledger_id, candidates).await {
                 Ok(siblings) => {
-                    super::shared_blob_policy_for(backend, &siblings, ledger_id, cache_dir).await
+                    let policy = super::shared_blob_policy_for(backend, &siblings, ledger_id).await;
+                    // Reasoning indexes of this branch and its siblings share the
+                    // dictionaries too, through every retained generation.
+                    let mut participants = siblings;
+                    participants.push(super::BranchIndexHead {
+                        ledger_id: ledger_id.clone(),
+                        namespace: namespace.clone(),
+                        index_head_id: Some(head.clone()),
+                    });
+                    with_reasoning_index_refs(
+                        policy,
+                        backend,
+                        nameservice,
+                        &participants,
+                        ledger_id,
+                    )
+                    .await
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -798,7 +808,7 @@ pub async fn release_garbage_plan(
         }
         None => SharedBlobPolicy::Defer,
     };
-    let store = backend.content_store(ledger_id);
+    let store = backend.content_store(&namespace);
     match fence_window {
         Some(window) => {
             let gated = crate::fence::GatedStore::new(store.as_ref(), window);
@@ -808,8 +818,47 @@ pub async fn release_garbage_plan(
     }
 }
 
-/// Collect the whole prev-index chain, newest root first, reading storage
-/// directly.
+/// `policy` with the dictionary blobs of `participants`' reasoning indexes
+/// added to what is referenced elsewhere; deferred when a head cannot be
+/// read.
+async fn with_reasoning_index_refs(
+    policy: SharedBlobPolicy,
+    backend: &fluree_db_core::StorageBackend,
+    nameservice: &(impl fluree_db_nameservice::NameServiceLookup + ?Sized),
+    participants: &[super::BranchIndexHead],
+    ledger_id: &fluree_db_core::LedgerId,
+) -> SharedBlobPolicy {
+    let SharedBlobPolicy::Release {
+        mut referenced_elsewhere,
+    } = policy
+    else {
+        return SharedBlobPolicy::Defer;
+    };
+    match super::reasoning_indexes::shared_refs_of_branch_indexes(
+        backend,
+        nameservice,
+        participants,
+    )
+    .await
+    {
+        Ok(head_refs) => {
+            referenced_elsewhere.extend(head_refs);
+            SharedBlobPolicy::Release {
+                referenced_elsewhere,
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                ledger_id = %ledger_id,
+                error = %e,
+                "could not read a reasoning index; deferring shared blobs this pass"
+            );
+            SharedBlobPolicy::Defer
+        }
+    }
+}
+
+/// Collect the whole prev-index chain, newest root first.
 ///
 /// See [`PrevIndexChainWalk::next_entry`] for how the walk ends, and prefer
 /// the walk itself where each root can be consumed and dropped.
@@ -817,39 +866,16 @@ pub(crate) async fn walk_prev_index_chain_cs(
     store: &dyn ContentStore,
     current_root_id: &ContentId,
 ) -> Result<Vec<IndexChainEntry>> {
-    walk_prev_index_chain_cs_cached(store, current_root_id, None).await
-}
-
-async fn get_cached_or_remote(
-    store: &dyn ContentStore,
-    id: &ContentId,
-    cache_dir: Option<&Path>,
-) -> Result<Vec<u8>> {
-    match cache_dir {
-        Some(cache_dir) => Ok(
-            fluree_db_binary_index::read::artifact_cache::fetch_cached_bytes_cid(
-                store, id, cache_dir,
-            )
-            .await
-            .map_err(|e| crate::error::IndexerError::StorageRead(e.to_string()))?,
-        ),
-        None => Ok(store.get(id).await?),
-    }
-}
-
-pub(crate) async fn walk_prev_index_chain_cs_cached(
-    store: &dyn ContentStore,
-    current_root_id: &ContentId,
-    cache_dir: Option<&Path>,
-) -> Result<Vec<IndexChainEntry>> {
-    let mut walk = PrevIndexChainWalk::new(store, current_root_id, cache_dir);
+    let mut walk = PrevIndexChainWalk::new(store, current_root_id);
     let mut chain = Vec::new();
-
     while let Some(entry) = walk.next_entry().await? {
         chain.push(entry);
     }
-
     Ok(chain)
+}
+
+async fn read_bytes(store: &dyn ContentStore, id: &ContentId) -> Result<Vec<u8>> {
+    Ok(store.get(id).await?.into_vec())
 }
 
 /// A prev-index chain walk in progress, newest root first.
@@ -861,7 +887,6 @@ pub(crate) async fn walk_prev_index_chain_cs_cached(
 /// history.
 pub(crate) struct PrevIndexChainWalk<'a> {
     store: &'a dyn ContentStore,
-    cache_dir: Option<&'a Path>,
     /// The root to read next, or `None` once the chain has ended.
     next_id: Option<ContentId>,
     /// Whether any root has been yielded, which decides how an unreadable
@@ -870,14 +895,9 @@ pub(crate) struct PrevIndexChainWalk<'a> {
 }
 
 impl<'a> PrevIndexChainWalk<'a> {
-    pub(crate) fn new(
-        store: &'a dyn ContentStore,
-        head_id: &ContentId,
-        cache_dir: Option<&'a Path>,
-    ) -> Self {
+    pub(crate) fn new(store: &'a dyn ContentStore, head_id: &ContentId) -> Self {
         Self {
             store,
-            cache_dir,
             next_id: Some(head_id.clone()),
             yielded: false,
         }
@@ -894,9 +914,10 @@ impl<'a> PrevIndexChainWalk<'a> {
     /// which artifacts are unreferenced would treat everything past the
     /// unreadable root as garbage.
     ///
-    /// A `cache_dir` weakens that ending. A cached copy of a released root
-    /// reads back, so the walk never learns storage has dropped it and
-    /// continues into a chain the collector already truncated. Callers that
+    /// A store fronted by a disk cache weakens that ending. A cached copy of
+    /// a released root can read back — a release only evicts what went
+    /// through that store — so the walk never learns storage has dropped it
+    /// and continues into a chain the collector already truncated. Callers that
     /// must not act on a released root have to establish existence
     /// themselves — see `gc::sweep::chain_cas_ids`, which reads a failed
     /// expansion plus an absent root as the ending this walk missed.
@@ -906,7 +927,7 @@ impl<'a> PrevIndexChainWalk<'a> {
         };
 
         let read_started = std::time::Instant::now();
-        let bytes = match get_cached_or_remote(self.store, &current_id, self.cache_dir).await {
+        let bytes = match read_bytes(self.store, &current_id).await {
             Ok(bytes) => bytes,
             Err(e) => return self.end_of_chain_or_error(&current_id, e).await,
         };
@@ -914,7 +935,6 @@ impl<'a> PrevIndexChainWalk<'a> {
             root_id = %current_id,
             bytes = bytes.len(),
             elapsed_ms = read_started.elapsed().as_millis() as u64,
-            from_cache_enabled = self.cache_dir.is_some(),
             "GC loaded prev-index root"
         );
 
@@ -973,7 +993,10 @@ mod tests {
 
     /// Build a content store from MemoryStorage for testing.
     fn test_store(storage: &MemoryStorage) -> impl ContentStore + '_ {
-        content_store_for(storage.clone(), LEDGER)
+        content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap(),
+        )
     }
 
     /// The `info!` events emitted on this thread while the guard lives, as
@@ -2549,6 +2572,7 @@ mod tests {
             namespace_codes: BTreeMap::new(),
             commit_derived_ns: HashMap::new(),
             ns_split_mode: fluree_db_core::ns_encoding::NsSplitMode::default(),
+            decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             predicate_sids: Vec::new(),
             uploaded_dicts: UploadedDicts {
                 dict_refs: DictRefs {
@@ -2571,6 +2595,8 @@ mod tests {
             v3_uploaded: UploadedIndexes {
                 default_graph_orders: Vec::new(),
                 named_graphs: Vec::new(),
+                pool_orders: Vec::new(),
+                pool_members: Vec::new(),
             },
             graph_arenas: Vec::new(),
             datatype_iris: Vec::new(),
@@ -2581,10 +2607,11 @@ mod tests {
             saw_list_meta: false,
             db_stats: None,
             db_schema: None,
-            sketch_ref: None,
-            attachment_events: None,
+            stats_store: None,
+            class_store: None,
             prev_index,
-            graph_floors: HashMap::new(),
+            term_dict: None,
+            pooled_graphs: Vec::new(),
             graph_drops: Vec::new(),
         }
     }

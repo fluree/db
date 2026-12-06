@@ -94,11 +94,13 @@ pub trait IndexFence: Send + Sync + std::fmt::Debug {
     /// ticket only delays windows until [`DEFAULT_BUILD_BOUND`].
     async fn end_build(&self, ledger_name: &str, ticket: BuildTicket);
 
-    /// Publish a ticketed build's index head.
+    /// Publish a ticketed build's index head, presenting `basis` as the
+    /// build loaded the branch.
     async fn publish_index(
         &self,
         ticket: BuildTicket,
         ledger_id: &str,
+        basis: fluree_db_nameservice::WriteBasis,
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<(), FenceError>;
@@ -118,6 +120,25 @@ pub trait IndexFence: Send + Sync + std::fmt::Debug {
         -> Result<bool, FenceError>;
 
     async fn close_window(&self, ledger_name: &str, lease: WindowLease);
+
+    /// Admit a ticketed build that publishes some other way than
+    /// [`publish_index`](Self::publish_index), such as a reasoning index's
+    /// generation. Hold the permit until that publish has applied: windows
+    /// wait for it. Refused as `publish_index` would refuse.
+    async fn admit_publish(
+        &self,
+        ledger_name: &str,
+        ticket: BuildTicket,
+    ) -> Result<PublishPermit, FenceError>;
+}
+
+/// An admitted publish in progress; see [`IndexFence::admit_publish`].
+pub struct PublishPermit(#[allow(dead_code)] OwnedPublishGuard);
+
+impl std::fmt::Debug for PublishPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishPermit").finish_non_exhaustive()
+    }
 }
 
 // =============================================================================
@@ -282,7 +303,7 @@ impl fluree_db_core::ContentStore for GatedStore<'_> {
         self.inner.has(id).await
     }
 
-    async fn get(&self, id: &ContentId) -> fluree_db_core::Result<Vec<u8>> {
+    async fn get(&self, id: &ContentId) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
         self.inner.get(id).await
     }
 
@@ -298,20 +319,39 @@ impl fluree_db_core::ContentStore for GatedStore<'_> {
         self.inner.put_with_id(id, bytes).await
     }
 
-    fn resolve_local_path(&self, id: &ContentId) -> Option<std::path::PathBuf> {
-        self.inner.resolve_local_path(id)
+    async fn put_hashed(
+        &self,
+        alg: fluree_db_core::HashAlgorithm,
+        kind: fluree_db_core::ContentKind,
+        bytes: &[u8],
+    ) -> fluree_db_core::Result<ContentId> {
+        self.inner.put_hashed(alg, kind, bytes).await
     }
 
-    fn permits_plaintext_cache(&self) -> bool {
-        self.inner.permits_plaintext_cache()
+    async fn put_minted(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
+        self.inner.put_minted(id, bytes).await
     }
 
-    fn is_remote(&self) -> bool {
-        self.inner.is_remote()
+    fn blob_pinner(&self) -> Option<fluree_db_core::storage::pins::BlobPinner> {
+        self.inner.blob_pinner()
     }
 
-    fn resolve_cached_bytes(&self, id: &ContentId) -> Option<Arc<[u8]>> {
-        self.inner.resolve_cached_bytes(id)
+    fn intents_loaded(&self) -> Option<u64> {
+        self.inner.intents_loaded()
+    }
+
+    fn get_local(
+        &self,
+        id: &ContentId,
+    ) -> fluree_db_core::Result<Option<fluree_db_core::ContentBytes>> {
+        self.inner.get_local(id)
+    }
+
+    fn get_local_ranged(
+        &self,
+        id: &ContentId,
+    ) -> fluree_db_core::Result<Option<Arc<dyn fluree_db_core::storage::RangeSource>>> {
+        self.inner.get_local_ranged(id)
     }
 
     fn miss_register(&self) -> Option<&fluree_db_core::storage::residency::MissRegister> {
@@ -342,6 +382,22 @@ impl fluree_db_core::ContentStore for GatedStore<'_> {
         range: std::ops::Range<u64>,
     ) -> fluree_db_core::Result<Vec<u8>> {
         self.inner.get_range(id, range).await
+    }
+
+    async fn prefetch(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+        self.inner.prefetch(id).await
+    }
+
+    fn keep_local(&self, id: &ContentId, bytes: &[u8]) {
+        self.inner.keep_local(id, bytes);
+    }
+
+    fn supports_ranged_reads(&self) -> bool {
+        self.inner.supports_ranged_reads()
+    }
+
+    fn costly_local_reads(&self) -> bool {
+        self.inner.costly_local_reads()
     }
 
     async fn sync(&self) -> fluree_db_core::Result<()> {
@@ -419,6 +475,23 @@ pub struct PublishGuard<'a> {
 }
 
 impl Drop for PublishGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.arbiter.state.lock() {
+            if let Some(ledger) = state.ledgers.get_mut(&self.ledger_name) {
+                ledger.publishing = ledger.publishing.saturating_sub(1);
+            }
+        }
+        self.arbiter.changed.notify_waiters();
+    }
+}
+
+/// [`PublishGuard`] holding its arbiter.
+pub struct OwnedPublishGuard {
+    arbiter: Arc<FenceArbiter>,
+    ledger_name: String,
+}
+
+impl Drop for OwnedPublishGuard {
     fn drop(&mut self) {
         if let Ok(mut state) = self.arbiter.state.lock() {
             if let Some(ledger) = state.ledgers.get_mut(&self.ledger_name) {
@@ -527,6 +600,28 @@ impl FenceArbiter {
         ledger_name: &str,
         ticket: BuildTicket,
     ) -> Result<PublishGuard<'_>, String> {
+        self.admit(term, ledger_name, ticket)?;
+        Ok(PublishGuard {
+            arbiter: self,
+            ledger_name: ledger_name.to_string(),
+        })
+    }
+
+    /// [`Self::begin_publish`], for a guard that outlives the borrow.
+    pub fn begin_publish_owned(
+        self: &Arc<Self>,
+        term: u64,
+        ledger_name: &str,
+        ticket: BuildTicket,
+    ) -> Result<PublishPermit, String> {
+        self.admit(term, ledger_name, ticket)?;
+        Ok(PublishPermit(OwnedPublishGuard {
+            arbiter: Arc::clone(self),
+            ledger_name: ledger_name.to_string(),
+        }))
+    }
+
+    fn admit(&self, term: u64, ledger_name: &str, ticket: BuildTicket) -> Result<(), String> {
         let now = Instant::now();
         let mut state = self.lock();
         self.enter_term(&mut state, term, now);
@@ -548,10 +643,7 @@ impl FenceArbiter {
             ));
         }
         ledger.publishing += 1;
-        Ok(PublishGuard {
-            arbiter: self,
-            ledger_name: ledger_name.to_string(),
-        })
+        Ok(())
     }
 
     /// Open a window whose holder confirmed, at `confirmed_at`, that this
@@ -654,7 +746,7 @@ impl FenceArbiter {
 /// An [`IndexFence`] for workers in one process that share a storage: the
 /// arbiter is local, and its term never changes.
 pub struct LocalIndexFence {
-    arbiter: FenceArbiter,
+    arbiter: Arc<FenceArbiter>,
     publisher: Arc<dyn fluree_db_nameservice::IndexPublisher>,
 }
 
@@ -675,7 +767,10 @@ impl LocalIndexFence {
         publisher: Arc<dyn fluree_db_nameservice::IndexPublisher>,
         arbiter: FenceArbiter,
     ) -> Self {
-        Self { arbiter, publisher }
+        Self {
+            arbiter: Arc::new(arbiter),
+            publisher,
+        }
     }
 }
 
@@ -693,6 +788,7 @@ impl IndexFence for LocalIndexFence {
         &self,
         ticket: BuildTicket,
         ledger_id: &str,
+        basis: fluree_db_nameservice::WriteBasis,
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<(), FenceError> {
@@ -704,7 +800,7 @@ impl IndexFence for LocalIndexFence {
             .begin_publish(Self::TERM, &ledger_name, ticket)
             .map_err(FenceError::Refused)?;
         self.publisher
-            .publish_index(ledger_id, index_t, index_id)
+            .publish_index_fenced(ledger_id, basis, index_t, index_id)
             .await
             .map_err(FenceError::Publish)
     }
@@ -734,6 +830,16 @@ impl IndexFence for LocalIndexFence {
 
     async fn close_window(&self, ledger_name: &str, lease: WindowLease) {
         self.arbiter.close_window(Self::TERM, ledger_name, lease);
+    }
+
+    async fn admit_publish(
+        &self,
+        ledger_name: &str,
+        ticket: BuildTicket,
+    ) -> Result<PublishPermit, FenceError> {
+        self.arbiter
+            .begin_publish_owned(Self::TERM, ledger_name, ticket)
+            .map_err(FenceError::Refused)
     }
 }
 

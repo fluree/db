@@ -22,10 +22,11 @@ use crate::operator::{
 use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_binary_index::format::branch::BranchManifest;
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 use fluree_db_binary_index::{
     resolve_overlay_ops, sort_overlay_ops, BinaryCursor, BinaryFilter, BinaryGraphView,
-    BinaryIndexStore, ColumnProjection, OverlayOp, RunSortOrder,
+    BinaryIndexStore, ColumnProjection, GraphTree, OverlayOp, RunSortOrder,
 };
 use fluree_db_core::geo::{geo_proximity_bounds, haversine_distance};
 use fluree_db_core::o_type::OType;
@@ -58,9 +59,10 @@ pub struct GeoSearchOperator {
     overlay_ops: std::sync::Arc<[OverlayOp]>,
     /// Dict overlay for ephemeral ID translation and forward resolution.
     dict_overlay: Option<crate::dict_overlay::DictOverlay>,
-    /// POST branch of the active graph, resolved at open. Empty for a graph
-    /// the index has no branch for, whose points are all in `overlay_ops`.
-    branch: Option<Arc<BranchManifest>>,
+    /// POST tree of the active graph (pooled graphs: the pooled POST filtered
+    /// to the graph), resolved at open. Empty for a graph the index has no
+    /// tree for, whose points are all in `overlay_ops`.
+    tree: Option<GraphTree>,
     /// Operator lifecycle state
     state: OperatorState,
     /// Variables required by downstream operators; if set, output is trimmed.
@@ -102,7 +104,7 @@ impl GeoSearchOperator {
             p_id: None,
             overlay_ops: Vec::new().into(),
             dict_overlay: None,
-            branch: None,
+            tree: None,
             state: OperatorState::Created,
             out_schema: None,
         }
@@ -164,11 +166,12 @@ impl GeoSearchOperator {
             return Ok(vec![]);
         };
 
-        let Some(branch) = self.branch.as_ref() else {
+        let Some(tree) = self.tree.as_ref() else {
             return Err(QueryError::Internal(
                 "GeoSearch: searched before open".to_string(),
             ));
         };
+        let order = tree.order;
 
         let mut results: Vec<(u64, u64, f64)> = Vec::new(); // (s_id, o_key, distance)
 
@@ -193,7 +196,7 @@ impl GeoSearchOperator {
                 p_id,
                 o_type: geo_otype,
                 o_key: max_o_key,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 t: u32::MAX,
                 g_id,
             };
@@ -205,13 +208,14 @@ impl GeoSearchOperator {
                 o_type: Some(geo_otype),
                 o_key: None, // Range filtering done by cursor bounds
                 o_i: None,
+                g_id: tree.g_filter,
             };
 
             // Create cursor for POST order
             let mut cursor = BinaryCursor::new(
                 store.clone(),
-                RunSortOrder::Post,
-                branch.clone(),
+                order,
+                Arc::clone(&tree.branch),
                 &min_key,
                 &max_key,
                 filter,
@@ -322,6 +326,9 @@ impl GeoSearchOperator {
 impl Operator for GeoSearchOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
     }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.in_schema)
@@ -444,10 +451,15 @@ impl Operator for GeoSearchOperator {
         // are all in named graphs) has nothing indexed: its points are all in
         // `overlay_ops`. An empty manifest gives the cursor no leaves, so it
         // reads the overlay alone.
-        self.branch = Some(match store.branch_for_order(g_id, RunSortOrder::Post) {
-            Some(branch) => Arc::clone(branch),
-            None => Arc::new(BranchManifest { leaves: Vec::new() }),
-        });
+        self.tree = Some(
+            store
+                .graph_tree(g_id, RunSortOrder::Post)
+                .unwrap_or_else(|| GraphTree {
+                    branch: Arc::new(BranchManifest { leaves: Vec::new() }),
+                    order: RunSortOrder::Post,
+                    g_filter: None,
+                }),
+        );
 
         self.state = OperatorState::Open;
         Ok(())

@@ -46,7 +46,7 @@ Binary columnar index format: branch/leaf/leaflet hierarchy, dictionary artifact
 
 ### [Edge annotations (storage internals)](edge-annotations.md)
 
-On-disk representation of RDF 1.2 edge annotations: the durable `f:reifies*` flake bundle, the derived `EdgeKey ↔ subject` annotation arena, the indexer state machine, and garbage-collection reachability. (User-facing contract lives in [Edge annotations (concept doc)](../concepts/edge-annotations.md).)
+Storage of RDF 1.2 edge annotations: the `rdf:reifies` link as the record, the term dictionary that indexes it, the LPG-mode transaction-time cascade, and ledgers written before links. (User-facing contract lives in [Edge annotations (concept doc)](../concepts/edge-annotations.md).)
 
 ### [Spatial Index](spatial-index.md)
 
@@ -54,7 +54,7 @@ Geospatial indexing internals: inline GeoPoint encoding (packed 60-bit lat/lng f
 
 ### [Namespace allocation and fallback modes](namespace-allocation.md)
 
-How Fluree assigns `ns_code` values for IRIs (prefix trie matching, fallback split modes), including bulk-import preflight mitigation and how the “host-only” fallback persists for future transactions.
+How Fluree assigns `ns_code` values for IRIs (canonical split modes, the `NamedLocal` default for new ledgers), including bulk-import preflight mitigation and how the “host-only” fallback persists for future transactions.
 
 ### [Ontology imports (`f:schemaSource` + `owl:imports`)](ontology-imports.md)
 
@@ -79,6 +79,10 @@ touching the fence, expiry, or eviction semantics of `kv`.
 ### [Raft command queue and replicated state machine](raft-command-queue.md)
 
 How `fluree-db-consensus` replicates writes across a cluster: the queue → stage → apply flow, log entry types, snapshot model, and the rationale behind splitting "decisions" (in the Raft log) from "bytes" (in the shared content-addressed store). Operator-facing recipe lives in [Raft clusters (replicated writes)](../operations/raft-clusters.md).
+
+### [ZK redaction feasibility study](zk-redaction-feasibility.md)
+
+The experiment behind permanent erasure: what RISC Zero proofs about commit blobs can show (redaction, commit authentication and selective disclosure, ancestry), their measured proving cost, and the gate assessment that led to erasure through proved replacements. Its prototype code is no longer in the tree; the study names the commit that holds it.
 
 ## Related Documentation
 

@@ -119,6 +119,43 @@ pub struct ReasoningModes {
     /// [`ReasoningConfig::imported_rules`], with
     /// [`ImportOrigin::RulesFrom`](crate::datalog_rules::ImportOrigin::RulesFrom).
     pub rules_from: Option<RulesFrom>,
+    /// How a query may be answered from a persisted reasoning index. Query key
+    /// `"reasoningFreshness"` / SPARQL `# PRAGMA reasoning-freshness:`.
+    pub freshness: ReasoningFreshness,
+}
+
+/// How a reasoning query may be answered when a reasoning index is
+/// registered for its program.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ReasoningFreshness {
+    /// A generation at exactly the queried snapshot when there is one;
+    /// query-time reasoning otherwise.
+    #[default]
+    Default,
+    /// As `Default`, but a query-time run that hits a reasoning budget is an
+    /// error rather than a capped result.
+    Exact,
+    /// Only a generation at exactly the queried snapshot: wait up to the
+    /// request's timeout for one, then fail. Never reasons at query time.
+    Strict,
+    /// The newest generation whose basis is at or before the queried
+    /// snapshot, the whole query read at that basis; `Default` when there is
+    /// none.
+    AsOf,
+}
+
+impl ReasoningFreshness {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "default" => Ok(Self::Default),
+            "exact" => Ok(Self::Exact),
+            "strict" => Ok(Self::Strict),
+            "asOf" | "as-of" => Ok(Self::AsOf),
+            other => Err(format!(
+                "unknown reasoning freshness '{other}', expected: default, exact, strict, asOf"
+            )),
+        }
+    }
 }
 
 /// A query's `rulesFrom`: the graph of a ledger whose stored rules the query
@@ -413,6 +450,13 @@ impl ReasoningModes {
         {
             modes.rules_from = Some(rules_from);
             modes.datalog = true;
+        }
+
+        if let Some(freshness) = query.get("reasoningFreshness") {
+            let value = freshness
+                .as_str()
+                .ok_or_else(|| "reasoningFreshness must be a string".to_string())?;
+            modes.freshness = ReasoningFreshness::parse(value)?;
         }
 
         Ok(modes)

@@ -7,7 +7,7 @@ use crate::query::helpers::{
     parse_sparql_to_ir, prepare_for_execution, sparql_ast_has_dataset, tracked_query_tracker,
     tracker_for_input_limits,
 };
-use crate::view::{DataSetDb, QueryInput};
+use crate::view::{DataSetDb, GraphDb, QueryInput};
 use crate::{
     ApiError, ExecutableQuery, Fluree, QueryExecutionOptions, QueryResult, Result, Tracker,
     TrackingOptions,
@@ -136,7 +136,7 @@ impl Fluree {
         // tracked. (The single-ledger fast path above delegates to `query`,
         // which charges the floor itself — so we only reach here, and charge
         // once, on the genuine multi-ledger/dataset path.)
-        let tracker = tracker_for_input_limits(&input, parsed_ast.as_ref());
+        let tracker = tracker_for_input_limits(&input, parsed_ast.as_ref(), &options);
         charge_query_floor(&tracker).map_err(fluree_db_query::QueryError::from)?;
 
         // 1. Parse to common IR (using primary db for namespace resolution).
@@ -182,12 +182,17 @@ impl Fluree {
         )?;
 
         // 2. Build executable with optional reasoning override from primary view
-        let executable = self
+        let mut executable = self
             .build_executable_for_dataset(dataset, &parsed, options.server_identity.as_ref())
             .await?;
+        let served = self
+            .serve_dataset_from_reasoning_index(dataset, &mut executable, Some(&tracker))
+            .await?;
+        let dataset = served.as_ref().unwrap_or(dataset);
+        let primary = dataset.primary().unwrap_or(primary);
 
         // 4. Execute against merged dataset
-        let batches = self
+        let (batches, derived) = self
             .execute_dataset_internal(dataset, &vars, &executable, &tracker, &options)
             .await?;
 
@@ -200,7 +205,8 @@ impl Fluree {
             dataset.result_t(),
             dataset.composite_overlay(),
             primary.binary_graph(),
-        );
+        )
+        .with_dataset_read_view(dataset, derived);
         result.advisories = advisories;
         Ok(result)
     }
@@ -265,7 +271,7 @@ impl Fluree {
         // `max-fuel` is rejected before parse/plan; no-op when fuel isn't
         // tracked. (The single-ledger fast path above delegates to
         // `query_view_with_r2rml`, which charges the floor — so we charge once.)
-        let tracker = tracker_for_input_limits(&input, None);
+        let tracker = tracker_for_input_limits(&input, None, &options);
         charge_query_floor(&tracker).map_err(fluree_db_query::QueryError::from)?;
 
         // 1. Parse to common IR (using primary db for namespace resolution).
@@ -297,12 +303,17 @@ impl Fluree {
         )?;
 
         // 2. Build executable with optional reasoning override from primary view
-        let executable = self
+        let mut executable = self
             .build_executable_for_dataset(dataset, &parsed, options.server_identity.as_ref())
             .await?;
+        let served = self
+            .serve_dataset_from_reasoning_index(dataset, &mut executable, Some(&tracker))
+            .await?;
+        let dataset = served.as_ref().unwrap_or(dataset);
+        let primary = dataset.primary().unwrap_or(primary);
 
         // 4. Execute against merged dataset
-        let batches = self
+        let (batches, derived) = self
             .execute_dataset_internal_with_r2rml(
                 dataset,
                 &vars,
@@ -324,7 +335,8 @@ impl Fluree {
             dataset.result_t(),
             dataset.composite_overlay(),
             primary.binary_graph(),
-        );
+        )
+        .with_dataset_read_view(dataset, derived);
         result.advisories = advisories;
         Ok(result)
     }
@@ -440,13 +452,19 @@ impl Fluree {
         // Report the error's own status, as the single-view tracked path
         // does: query preparation completes the ledger's config defaults, so
         // a fault in the config graph surfaces here and is not the caller's.
-        let executable = self
+        let mut executable = self
             .build_executable_for_dataset(dataset, &parsed, options.server_identity.as_ref())
             .await
             .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let served = self
+            .serve_dataset_from_reasoning_index(dataset, &mut executable, Some(&tracker))
+            .await
+            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let dataset = served.as_ref().unwrap_or(dataset);
+        let primary = dataset.primary().unwrap_or(primary);
 
         // Execute with tracking
-        let batches = self
+        let (batches, derived) = self
             .execute_dataset_tracked(dataset, &vars, &executable, &tracker, &options)
             .await
             .map_err(|e| {
@@ -462,7 +480,8 @@ impl Fluree {
             dataset.result_t(),
             None,
             primary.binary_graph(),
-        );
+        )
+        .with_dataset_read_view(dataset, derived);
 
         // CONSTRUCT/DESCRIBE graph results must be formatted as JSON-LD.
         if query_result.output.construct_template().is_some()
@@ -549,12 +568,18 @@ impl Fluree {
         // Report the error's own status, as the single-view tracked path
         // does: query preparation completes the ledger's config defaults, so
         // a fault in the config graph surfaces here and is not the caller's.
-        let executable = self
+        let mut executable = self
             .build_executable_for_dataset(dataset, &parsed, options.server_identity.as_ref())
             .await
             .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let served = self
+            .serve_dataset_from_reasoning_index(dataset, &mut executable, Some(&tracker))
+            .await
+            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let dataset = served.as_ref().unwrap_or(dataset);
+        let primary = dataset.primary().unwrap_or(primary);
 
-        let batches = self
+        let (batches, derived) = self
             .execute_dataset_tracked_with_r2rml(
                 dataset,
                 &vars,
@@ -576,7 +601,8 @@ impl Fluree {
             dataset.result_t(),
             None,
             primary.binary_graph(),
-        );
+        )
+        .with_dataset_read_view(dataset, derived);
 
         if query_result.output.construct_template().is_some()
             && format_config.format != crate::format::OutputFormat::JsonLd
@@ -647,6 +673,41 @@ impl Fluree {
             }
         }
 
+        // Hydration currently retains one graph's policy and read state.
+        // With multiple graphs, that cannot safely enforce each graph's
+        // derived-class policies. Refuse before serving or reasoning.
+        if dataset.any_non_root_policy()
+            && executable.reasoning.modes.has_any_enabled()
+            && executable.query.output.has_hydration()
+        {
+            let runtime = self
+                .runtime_dataset(dataset, executable.query.union_default_graph)
+                .await?;
+            if runtime.default_graphs().len() != 1 || !dataset.named.is_empty() {
+                return Err(ApiError::Query(
+                    fluree_db_query::QueryError::UnsupportedFeature(
+                        "a multi-graph crawl in a reasoning query under a view policy; \
+                         use a single-graph view, select variables, or query without reasoning"
+                            .to_string(),
+                    ),
+                ));
+            }
+        }
+
+        // The query was lowered against the primary's namespace table.
+        let history_range = dataset.history_time_range();
+        let encoded_with = dataset.primary().map(|primary| &primary.snapshot);
+        for view in dataset.views() {
+            self.refuse_suppressed_view_history(
+                view,
+                parsed,
+                &executable,
+                history_range,
+                encoded_with.unwrap_or(&view.snapshot),
+            )
+            .await?;
+        }
+
         Ok(executable)
     }
 
@@ -662,7 +723,10 @@ impl Fluree {
         executable: &ExecutableQuery,
         tracker: &Tracker,
         options: &QueryExecutionOptions,
-    ) -> Result<Vec<crate::Batch>> {
+    ) -> Result<(
+        Vec<crate::Batch>,
+        Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+    )> {
         let noop = crate::NoOpR2rmlProvider::new();
         self.execute_dataset_internal_with_r2rml(
             dataset,
@@ -690,13 +754,17 @@ impl Fluree {
         tracker: &Tracker,
         r2rml: crate::R2rmlProviders<'_>,
         options: &QueryExecutionOptions,
-    ) -> Result<Vec<crate::Batch>> {
+    ) -> Result<(
+        Vec<crate::Batch>,
+        Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+    )> {
         let mut sink = crate::view::stream_query::CollectSink::default();
-        self.execute_dataset_into_with_r2rml(
-            dataset, vars, executable, tracker, r2rml, options, &mut sink,
-        )
-        .await?;
-        Ok(sink.batches)
+        let derived = self
+            .execute_dataset_into_with_r2rml(
+                dataset, vars, executable, tracker, r2rml, options, &mut sink,
+            )
+            .await?;
+        Ok((sink.batches, derived))
     }
 
     /// Sink-generic core shared by the buffered
@@ -715,7 +783,7 @@ impl Fluree {
         r2rml: crate::R2rmlProviders<'_>,
         options: &QueryExecutionOptions,
         sink: &mut S,
-    ) -> Result<()> {
+    ) -> Result<Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>> {
         // As in `execute_dataset_tracked_with_r2rml`: recorded before execution
         // and aggregated across every graph. This is also the streaming dataset
         // producer's path, so the NDJSON `end` record carries the same state.
@@ -758,6 +826,8 @@ impl Fluree {
                 .named
                 .values()
                 .all(|v| v.ledger_id.as_ref() == primary_ledger_id);
+        reject_rdf_lists_beyond_one_snapshot(dataset, primary, executable)
+            .map_err(ApiError::invalid_query)?;
 
         let mut prepare_config = if history_mode {
             PrepareConfig::history(primary.binary_store.as_ref())
@@ -775,7 +845,8 @@ impl Fluree {
         }
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
-            .for_request(Some(tracker), options.cancellation.as_ref());
+            .for_request(Some(tracker), options.cancellation.as_ref())
+            .with_dataset(&runtime_dataset);
         let prepared = prepare_execution_with_config(db, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
@@ -875,9 +946,11 @@ impl Fluree {
         }
 
         let exec_db = db.with_t(to_t);
+        let derived = prepared.derived_overlay.clone();
         fluree_db_query::execute::execute_prepared_streaming(exec_db, vars, prepared, config, sink)
             .await
-            .map_err(query_error_to_api_error)
+            .map_err(query_error_to_api_error)?;
+        Ok(derived)
     }
 
     /// Execute against dataset with tracking.
@@ -890,7 +963,13 @@ impl Fluree {
         executable: &ExecutableQuery,
         tracker: &Tracker,
         options: &QueryExecutionOptions,
-    ) -> std::result::Result<Vec<crate::Batch>, fluree_db_query::QueryError> {
+    ) -> std::result::Result<
+        (
+            Vec<crate::Batch>,
+            Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+        ),
+        fluree_db_query::QueryError,
+    > {
         let noop = crate::NoOpR2rmlProvider::new();
         self.execute_dataset_tracked_with_r2rml(
             dataset,
@@ -914,7 +993,13 @@ impl Fluree {
         tracker: &Tracker,
         r2rml: crate::R2rmlProviders<'_>,
         options: &QueryExecutionOptions,
-    ) -> std::result::Result<Vec<crate::Batch>, fluree_db_query::QueryError> {
+    ) -> std::result::Result<
+        (
+            Vec<crate::Batch>,
+            Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+        ),
+        fluree_db_query::QueryError,
+    > {
         // See `execute_view_tracked_with_r2rml`: recorded before execution, and
         // aggregated across every graph the dataset can read.
         tracker.record_policy_enforcement(dataset.policy_enforcement());
@@ -953,6 +1038,8 @@ impl Fluree {
                 .named
                 .values()
                 .all(|v| v.ledger_id.as_ref() == primary_ledger_id);
+        reject_rdf_lists_beyond_one_snapshot(dataset, primary, executable)
+            .map_err(fluree_db_query::QueryError::InvalidQuery)?;
 
         let mut prepare_config = if history_mode {
             PrepareConfig::history(primary.binary_store.as_ref())
@@ -969,7 +1056,8 @@ impl Fluree {
         }
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
-            .for_request(Some(tracker), options.cancellation.as_ref());
+            .for_request(Some(tracker), options.cancellation.as_ref())
+            .with_dataset(&runtime_dataset);
         let mut prepared = prepare_execution_with_config(db, executable, &prepare_config)
             .await
             .map_err(|e| e.name_variables(vars))?;
@@ -1067,7 +1155,9 @@ impl Fluree {
         }
 
         let exec_db = db.with_t(to_t);
-        execute_prepared(exec_db, vars, prepared, config).await
+        let derived = prepared.derived_overlay.clone();
+        let batches = execute_prepared(exec_db, vars, prepared, config).await?;
+        Ok((batches, derived))
     }
 }
 
@@ -1099,6 +1189,32 @@ fn reject_reasoning_in_history_mode(
              (a from–to time range); remove the reasoning mode or query a \
              single point in time"
             .to_string());
+    }
+    Ok(())
+}
+
+/// Refuse a query that reads lists as RDF cells (the Graph Store `GET`) over a dataset whose
+/// graphs are not one ledger at one time: the view reads the lists of the
+/// primary graph's ledger and time, which another ledger's subjects, or the
+/// same ledger at another time, do not hold.
+fn reject_rdf_lists_beyond_one_snapshot(
+    dataset: &DataSetDb,
+    primary: &GraphDb,
+    executable: &ExecutableQuery,
+) -> std::result::Result<(), String> {
+    let same = |v: &GraphDb| v.ledger_id == primary.ledger_id && v.t == primary.t;
+    if executable.query.rdf_list_view
+        && !dataset
+            .default
+            .iter()
+            .chain(dataset.named.values())
+            .all(same)
+    {
+        return Err(
+            "reading lists as RDF cells reads the lists of one ledger at one point in \
+             time; this dataset reads several ledgers or several points in time"
+                .to_string(),
+        );
     }
     Ok(())
 }

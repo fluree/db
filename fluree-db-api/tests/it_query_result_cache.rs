@@ -32,7 +32,7 @@ fn people(names: &[(&str, &str, i64)]) -> JsonValue {
 
 async fn seeded(fluree: &MemoryFluree, id: &str, data: &JsonValue) -> MemoryLedger {
     fluree
-        .insert(genesis_ledger(fluree, id), data)
+        .insert(genesis_ledger(fluree, id).await, data)
         .await
         .expect("seed")
         .ledger
@@ -195,7 +195,7 @@ async fn opts_cache_opts_a_jsonld_query_in() {
 #[tokio::test]
 async fn a_commit_is_never_answered_from_the_state_before_it() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let id = "cache/commit:main";
+    let id = "cache/committed:main";
     let ledger = seeded(&fluree, id, &people(&[("alice", "Alice", 30)])).await;
     let sparql = "SELECT (COUNT(?s) AS ?n) WHERE { ?s a ex:Person }";
 

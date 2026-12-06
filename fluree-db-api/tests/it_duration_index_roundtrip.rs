@@ -59,7 +59,7 @@ async fn reindex_and_load(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedge
 async fn generic_duration_round_trips_through_binary_index() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:roundtrip";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     let insert = json!({
         "@context": ctx(),
@@ -118,7 +118,7 @@ async fn generic_duration_round_trips_through_binary_index() {
 async fn generic_duration_matches_bound_object_after_reindex() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:bound";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     let insert = json!({
         "@context": ctx(),
@@ -154,7 +154,7 @@ async fn generic_duration_matches_bound_object_after_reindex() {
 async fn generic_duration_bound_object_count_after_reindex() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:count";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     let insert = json!({
         "@context": ctx(),
@@ -195,7 +195,7 @@ async fn generic_duration_bound_object_count_after_reindex() {
 async fn year_month_duration_bound_object_count_after_reindex() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:ym-count";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     let insert = json!({
         "@context": ctx(),
@@ -235,7 +235,7 @@ async fn year_month_duration_bound_object_count_after_reindex() {
 async fn day_time_duration_bound_object_count_after_reindex() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:dt-count";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     let insert = json!({
         "@context": ctx(),
@@ -276,7 +276,7 @@ async fn day_time_duration_bound_object_count_after_reindex() {
 async fn generic_duration_non_canonical_input_canonicalizes_on_reindex() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:non-canonical";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     let insert = json!({
         "@context": ctx(),
@@ -313,7 +313,7 @@ async fn generic_duration_non_canonical_input_canonicalizes_on_reindex() {
 async fn negative_generic_duration_round_trips_through_binary_index() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:negative";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     let insert = json!({
         "@context": ctx(),
@@ -350,7 +350,7 @@ async fn negative_generic_duration_round_trips_through_binary_index() {
 async fn generic_duration_novelty_over_binary_base_round_trips() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:novelty-overlay";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     // Base: an unrelated triple so the index has content, then reindex.
     let base = json!({
@@ -390,7 +390,7 @@ async fn generic_duration_novelty_over_binary_base_round_trips() {
 async fn generic_duration_retraction_cancels_indexed_row() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "duration-index:retract";
-    let ledger0 = genesis_ledger(&fluree, ledger_id);
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
 
     let insert = json!({
         "@context": ctx(),
@@ -418,5 +418,73 @@ async fn generic_duration_retraction_cancels_indexed_row() {
         normalize_rows(&took),
         normalize_rows(&json!([])),
         "retracted duration must not survive the base/overlay merge, got {took}"
+    );
+}
+
+/// A generic duration written after the index on an indexed subject, read
+/// through the batched join: its text is held only by the novelty dictionary.
+///
+/// The same text written as a plain string puts it in the novelty string
+/// dictionary, which is what lets the duration's novelty row translate and
+/// the join take its batched lane.
+#[tokio::test]
+async fn generic_duration_written_after_reindex_reads_through_a_join() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "duration-index:join-novelty";
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
+    let task = |id: &str, took: &str| {
+        json!({
+            "@id": format!("ex:{id}"),
+            "ex:name": id,
+            "ex:took": {"@value": took, "@type": "xsd:duration"}
+        })
+    };
+    fluree
+        .insert(
+            ledger0,
+            &json!({"@context": ctx(), "@graph": [
+                task("t1", "P1Y2M3DT4H5M6S"),
+                task("t2", "P2Y1DT1H"),
+                {"@id": "ex:plan", "ex:step": [{"@id": "ex:t1"}, {"@id": "ex:t2"}]}
+            ]}),
+        )
+        .await
+        .expect("insert");
+    let indexed = reindex_and_load(&fluree, ledger_id).await;
+    fluree
+        .insert(
+            indexed,
+            &json!({"@context": ctx(), "@graph": [{
+                "@id": "ex:t1",
+                "ex:took": {"@value": "P3Y4M5DT6H", "@type": "xsd:duration"},
+                "ex:note": "P3Y4M5DT6H"
+            }]}),
+        )
+        .await
+        .expect("insert after reindex");
+
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?t", "?d"],
+        "where": [
+            {"@id": "?plan", "ex:step": "?t"},
+            {"@id": "?t", "ex:took": "?d"}
+        ]
+    });
+    let view = fluree.db(ledger_id).await.expect("db");
+    let rows = fluree
+        .query(&view, &q)
+        .await
+        .expect("query should succeed")
+        .to_jsonld(&view.snapshot)
+        .expect("to_jsonld");
+    let duration = |v: &str| json!({"@value": v, "@type": "xsd:duration"});
+    assert_eq!(
+        normalize_rows(&rows),
+        normalize_rows(&json!([
+            ["ex:t1", duration("P1Y2M3DT4H5M6S")],
+            ["ex:t1", duration("P3Y4M5DT6H")],
+            ["ex:t2", duration("P2Y1DT1H")]
+        ]))
     );
 }

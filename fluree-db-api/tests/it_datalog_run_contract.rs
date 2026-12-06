@@ -124,7 +124,7 @@ async fn the_default_evaluation_time_is_the_commit_time() {
 #[tokio::test]
 async fn a_snapshot_without_a_commit_time_needs_a_requested_time() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "datalog/contract-genesis:main");
+    let ledger = genesis_ledger(&fluree, "datalog/contract-genesis:main").await;
     let rules = sparql_rules(
         &ledger,
         &["CONSTRUCT { ?x ex:stampedAt ?t } WHERE { ?x a ex:Root BIND(NOW() AS ?t) }".to_string()],
@@ -148,7 +148,7 @@ async fn a_snapshot_without_a_commit_time_needs_a_requested_time() {
 
 async fn overdue_ledger(ledger_id: &str) -> (fluree_db_api::Fluree, MemoryLedger) {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let rule = json!({
         "@context": {"ex": "http://example.org/"},
         "where": [
@@ -510,7 +510,7 @@ async fn a_capped_run_names_the_rules_it_cut_short_and_those_it_never_ran() {
 async fn a_tracked_query_reports_which_rules_did_not_finish() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "datalog/contract-tracked:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     fluree.insert(ledger, &chain_data(10)).await.expect("seed");
     let rule = |id: &str, where_: Value, insert: Value| json!({"@id": id, "@context": {"ex": "http://example.org/"}, "where": where_, "insert": insert});
     let query = json!({
@@ -550,7 +550,7 @@ async fn a_tracked_query_reports_which_rules_did_not_finish() {
 async fn a_historical_query_evaluates_at_its_own_commit_time() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "datalog/contract-historical-time:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let before = chrono::Utc::now();
     let ledger = fluree
         .insert(ledger, &chain_data(3))

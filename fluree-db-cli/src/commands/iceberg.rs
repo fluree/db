@@ -10,11 +10,7 @@ use fluree_db_api::server_defaults::FlureeDir;
 // fluree iceberg map
 // =============================================================================
 
-pub async fn run_iceberg_map(
-    args: IcebergMapArgs,
-    dirs: &FlureeDir,
-    direct: bool,
-) -> CliResult<()> {
+pub async fn run_iceberg_map(args: IcebergMapArgs, dirs: &FlureeDir) -> CliResult<()> {
     // Only a named remote can store catalog connections or mappings: a local
     // map has no such store, and neither does a local server a map would be
     // routed to, so refuse references before trying either.
@@ -40,12 +36,10 @@ pub async fn run_iceberg_map(
     }
 
     // Try server routing (unless --direct)
-    if !direct {
-        if let Some(client) = crate::context::try_server_route_client(dirs) {
-            return run_iceberg_map_remote(&client, &args)
-                .await
-                .map_err(|e| e.context("failed to map Iceberg graph source"));
-        }
+    if let Some(client) = crate::context::local_server_client(dirs) {
+        return run_iceberg_map_remote(&client, &args)
+            .await
+            .map_err(|e| e.context("failed to map Iceberg graph source"));
     }
 
     // Local execution
@@ -56,11 +50,7 @@ pub async fn run_iceberg_map(
 // fluree iceberg list
 // =============================================================================
 
-pub async fn run_iceberg_list(
-    dirs: &FlureeDir,
-    remote_flag: Option<&str>,
-    direct: bool,
-) -> CliResult<()> {
+pub async fn run_iceberg_list(dirs: &FlureeDir, remote_flag: Option<&str>) -> CliResult<()> {
     if let Some(remote_name) = remote_flag {
         let client = context::build_remote_client(remote_name, dirs).await?;
         let result = client.list_ledgers().await.map_err(|e| {
@@ -72,13 +62,12 @@ pub async fn run_iceberg_list(
         return print_iceberg_list_remote(&result, Some(remote_name));
     }
 
-    if !direct {
-        if let Some(client) = context::try_server_route_client(dirs) {
-            let result = client.list_ledgers().await.map_err(|e| {
-                CliError::Remote(format!("failed to list Iceberg graph sources: {e}"))
-            })?;
-            return print_iceberg_list_remote(&result, None);
-        }
+    if let Some(client) = context::local_server_client(dirs) {
+        let result = client
+            .list_ledgers()
+            .await
+            .map_err(|e| CliError::Remote(format!("failed to list Iceberg graph sources: {e}")))?;
+        return print_iceberg_list_remote(&result, None);
     }
 
     let fluree = context::build_fluree(dirs).await?;
@@ -124,7 +113,6 @@ pub async fn run_iceberg_info(
     name: &str,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    direct: bool,
 ) -> CliResult<()> {
     if let Some(remote_name) = remote_flag {
         let client = context::build_remote_client(remote_name, dirs).await?;
@@ -137,13 +125,11 @@ pub async fn run_iceberg_info(
         return print_iceberg_info_remote(name, &info);
     }
 
-    if !direct {
-        if let Some(client) = context::try_server_route_client(dirs) {
-            let info = client.ledger_info(name, None).await.map_err(|e| {
-                CliError::Remote(format!("failed to load Iceberg graph source info: {e}"))
-            })?;
-            return print_iceberg_info_remote(name, &info);
-        }
+    if let Some(client) = context::local_server_client(dirs) {
+        let info = client.ledger_info(name, None).await.map_err(|e| {
+            CliError::Remote(format!("failed to load Iceberg graph source info: {e}"))
+        })?;
+        return print_iceberg_info_remote(name, &info);
     }
 
     let fluree = context::build_fluree(dirs).await?;
@@ -175,7 +161,6 @@ pub async fn run_iceberg_drop(
     force: bool,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    direct: bool,
 ) -> CliResult<()> {
     if !force {
         return Err(CliError::Usage(format!(
@@ -201,18 +186,17 @@ pub async fn run_iceberg_drop(
         return print_remote_drop_response(&response);
     }
 
-    if !direct {
-        if let Some(client) = context::try_server_route_client(dirs) {
-            let info = client.ledger_info(name, None).await.map_err(|e| {
-                CliError::Remote(format!("failed to validate Iceberg graph source: {e}"))
-            })?;
-            ensure_remote_iceberg_info(name, &info)?;
+    if let Some(client) = context::local_server_client(dirs) {
+        let info = client.ledger_info(name, None).await.map_err(|e| {
+            CliError::Remote(format!("failed to validate Iceberg graph source: {e}"))
+        })?;
+        ensure_remote_iceberg_info(name, &info)?;
 
-            let response = client.drop_resource(name, true).await.map_err(|e| {
-                CliError::Remote(format!("failed to drop Iceberg graph source: {e}"))
-            })?;
-            return print_remote_drop_response(&response);
-        }
+        let response = client
+            .drop_resource(name, true)
+            .await
+            .map_err(|e| CliError::Remote(format!("failed to drop Iceberg graph source: {e}")))?;
+        return print_remote_drop_response(&response);
     }
 
     let fluree = context::build_fluree(dirs).await?;
@@ -738,11 +722,14 @@ fn print_iceberg_info_remote(name: &str, info: &serde_json::Value) -> CliResult<
 }
 
 fn ensure_remote_iceberg_info(name: &str, info: &serde_json::Value) -> CliResult<()> {
-    let info_type = info.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
+    let view = crate::graph_source_display::graph_source_view(info).ok_or_else(|| {
+        CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+    })?;
+    let info_type = view.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
         CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
     })?;
 
-    if !is_iceberg_family_type_str(info_type) || info.get("graph_source_id").is_none() {
+    if !is_iceberg_family_type_str(info_type) {
         return Err(CliError::NotFound(format!(
             "'{name}' is not an Iceberg graph source"
         )));
@@ -960,6 +947,29 @@ fn is_iceberg_family_type_str(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mapped source's server `/info` is ledger-shaped: it is still an
+    /// Iceberg-family source to `info` and `drop`. A ledger, or a source of
+    /// another family, is not.
+    #[test]
+    fn a_virtual_info_is_an_iceberg_family_source() {
+        let virtual_info = |kind: &str| {
+            serde_json::json!({
+                "ledger_id": "lake:main",
+                "nameservice": { "f:name": "lake", "f:branch": "main" },
+                "source": { "virtual": true, "type": kind }
+            })
+        };
+        for kind in ["Iceberg", "Delta"] {
+            assert!(ensure_remote_iceberg_info("lake", &virtual_info(kind)).is_ok());
+        }
+        let ledger = serde_json::json!({ "ledger_id": "books:main", "t": 3 });
+        assert!(ensure_remote_iceberg_info("books", &ledger).is_err());
+        let search = serde_json::json!({
+            "name": "docs", "type": "BM25", "graph_source_id": "docs:main"
+        });
+        assert!(ensure_remote_iceberg_info("docs", &search).is_err());
+    }
 
     /// `fluree iceberg map gs <args>`, as clap parses it.
     fn parse(args: &[&str]) -> IcebergMapArgs {

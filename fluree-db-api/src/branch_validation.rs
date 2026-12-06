@@ -303,6 +303,7 @@ impl crate::Fluree {
         merge_source: Option<&str>,
         config: Option<&crate::tx::ConfigRead>,
     ) -> Result<(StagedLedger, BranchOpValidation)> {
+        crate::tx::list_storage_for_write(&state).await?;
         let mut reverse_graph = state.snapshot.build_reverse_graph().map_err(|e| {
             ApiError::internal(format!("Failed to build reverse graph during {op}: {e}"))
         })?;
@@ -412,6 +413,8 @@ impl crate::Fluree {
                     .await?
             }
         };
+        // Checked here: a fast-forward that governs nothing stages nothing.
+        crate::tx::list_storage_for_write(&state).await?;
         let config = crate::tx::load_transaction_config(&state).await?;
         let governed = config.as_deref().is_some_and(governs_writes);
         Ok(FastForwardBase {
@@ -431,6 +434,7 @@ impl crate::Fluree {
         &self,
         base: FastForwardBase,
         source_branch: &str,
+        source_id: &str,
         source_store: &impl fluree_db_core::ContentStore,
         diff: &fluree_db_core::BranchDiff,
     ) -> Result<Option<BranchOpValidation>> {
@@ -439,6 +443,11 @@ impl crate::Fluree {
             &diff.source.commits,
             &diff.source.own,
             &mut crate::commit_data::ConfigGraphs::for_target(&base.state),
+            &crate::commit_data::Line {
+                fluree: self,
+                ledger_id: source_id,
+                strict: false,
+            },
         )
         .await?;
         if !base.governed && !carries_config_settings(&base.state, &data) {
@@ -513,7 +522,8 @@ impl crate::Fluree {
         // Graph routing for the staged flakes: every named graph they touch,
         // with its IRI for per-graph config resolution. The default graph
         // always gets the ledger-wide settings.
-        let mut graph_delta: rustc_hash::FxHashMap<u16, String> = rustc_hash::FxHashMap::default();
+        let mut graph_delta: rustc_hash::FxHashMap<fluree_db_core::GraphId, String> =
+            rustc_hash::FxHashMap::default();
         for (g_id, _) in view.staged_flakes_by_graph().filter(|(g_id, _)| *g_id != 0) {
             let iri = base
                 .snapshot

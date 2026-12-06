@@ -3,6 +3,8 @@
 //! These utilities handle common tasks like IRI expansion and prefix mapping.
 
 use fluree_db_core::{GraphId, GraphPosition, LedgerSnapshot, TargetLedger, DEFAULT_GRAPH_ID};
+use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
+use fluree_db_query::bm25::{PropertyDeps, PropertyDepsAnalysis};
 use fluree_db_query::ir::GraphReads;
 use fluree_db_query::parse::parse_query;
 use fluree_db_query::VarRegistry;
@@ -14,20 +16,9 @@ use std::collections::{HashMap, HashSet};
 /// Returns a map from prefix (e.g., "ex") to namespace IRI (e.g., "http://example.org/").
 /// Excludes JSON-LD keywords like `@vocab`, `@base`, etc.
 pub fn extract_prefix_map(context: &JsonValue) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    if let JsonValue::Object(obj) = context {
-        for (key, value) in obj {
-            // Skip JSON-LD keywords (start with @)
-            if key.starts_with('@') {
-                continue;
-            }
-            if let JsonValue::String(ns) = value {
-                // Simple string value = prefix mapping
-                map.insert(key.clone(), ns.clone());
-            }
-        }
-    }
-    map
+    fluree_graph_json_ld::parse_context(context)
+        .map(|ctx| ctx.into_prefixes().collect())
+        .unwrap_or_default()
 }
 
 /// Expand prefixed IRIs in @id fields of JSON-LD results to full IRIs.
@@ -142,6 +133,50 @@ pub fn expand_prefixed_iri(iri: &str, prefix_map: &HashMap<String, String>) -> O
     }
 
     None
+}
+
+/// What an index built from `ledger` presents for it as a source: its id and
+/// the erasure generation it was loaded at.
+pub(crate) fn source_view(ledger: &fluree_db_ledger::LedgerState) -> (String, u64) {
+    (
+        ledger.ledger_id().to_string(),
+        ledger.write_basis().erasure_generation,
+    )
+}
+
+/// The properties a full-text or vector index reads from its source
+/// ledger, judged as its incremental sync judges them: its indexing query's
+/// and, for a vector index, its embedding property. Any other kind of graph
+/// source, or a config that does not parse, may read anything.
+pub(crate) fn indexed_properties(record: &GraphSourceRecord) -> PropertyDepsAnalysis {
+    let unknown = |why: String| PropertyDepsAnalysis {
+        incomplete: Some(why),
+        ..Default::default()
+    };
+    let config: JsonValue = match serde_json::from_str(&record.config) {
+        Ok(config) => config,
+        Err(e) => return unknown(format!("its config does not parse: {e}")),
+    };
+    let query = config.get("query").cloned().unwrap_or(JsonValue::Null);
+    match record.source_type {
+        GraphSourceType::Bm25 => PropertyDeps::analyze(&query),
+        GraphSourceType::Vector => {
+            let Some(embedding) = config.get("embedding_property").and_then(JsonValue::as_str)
+            else {
+                return unknown("it names no embedding property".to_string());
+            };
+            let context = query
+                .get("@context")
+                .cloned()
+                .unwrap_or(serde_json::json!({}));
+            let embedding = expand_prefixed_iri(embedding, &extract_prefix_map(&context))
+                .unwrap_or_else(|| embedding.to_string());
+            let mut analysis = PropertyDeps::analyze(&query);
+            analysis.deps.add(embedding);
+            analysis
+        }
+        ref other => unknown(format!("it is a {other:?} graph source")),
+    }
 }
 
 /// The `t` of the latest drop of a graph an indexing `query` reads, against

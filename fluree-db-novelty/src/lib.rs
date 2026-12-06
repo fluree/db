@@ -33,16 +33,17 @@
 //! let slice = novelty.slice_for_range(g_id, IndexType::Spot, Some(&first), Some(&rhs), false);
 //! ```
 
-pub mod attachments;
+pub mod by_value;
 mod commit;
 mod commit_flakes;
 pub mod delta;
 mod error;
 mod fact_state;
+mod links;
 mod runtime_stats;
 mod stats;
 
-pub use attachments::{AttachmentNovelty, ForwardRow, ReverseRow};
+pub use by_value::ByValueOp;
 pub use commit::{
     collect_dag_cids, collect_first_parent_cids, collect_first_parent_cids_with_split_mode,
     find_common_ancestor, load_commit_by_id, load_commit_envelope_by_id,
@@ -55,12 +56,13 @@ pub use commit_flakes::{
     stamp_commit_flakes_dropping_forgeries, stamp_graph_on_commit_flakes,
     warn_if_forged_commit_flakes_dropped,
 };
-pub use delta::{compute_delta_keys_and_changes, delta_keys_of, FactKey, NetChangeAccumulator};
+pub use delta::{delta_keys_and_changes_of, delta_keys_of, FactKey, NetChangeAccumulator};
 pub use error::{NoveltyError, Result};
 pub use fluree_db_core::commit::codec::envelope::{MAX_GRAPH_DELTA_ENTRIES, MAX_GRAPH_IRI_LENGTH};
 pub use fluree_db_core::commit::codec::format::{CommitSignature, ALGO_ED25519};
 pub use fluree_db_core::commit::codec::verify_commit_blob;
 pub use fluree_db_credential::SigningKey;
+pub use links::LinkBase;
 pub use runtime_stats::{
     assemble_fast_stats, assemble_fast_stats_with, assemble_full_stats, assemble_full_stats_with,
     assemble_planner_stats, merge_is_identity, resolve_runtime_predicate_id, stats_merge_site,
@@ -78,7 +80,7 @@ use std::sync::Arc;
 
 /// Read-scoped handle to a flake inside the novelty overlay.
 ///
-/// Packs `(g_id, segment_index, local_index)` into a `u64`. A `FlakeId` is only
+/// Packs `(graph slot, segment_index, local_index)` into a `u64`. A `FlakeId` is only
 /// valid within the read scope that produced it ([`Novelty::slice_for_range`] /
 /// [`Novelty::iter_index`]) and only against the same [`Novelty`] — segment
 /// indices shift when `apply_commit` / `bulk_apply_commits` / `clear_up_to`
@@ -89,13 +91,18 @@ pub struct FlakeId(u64);
 
 impl FlakeId {
     const LOCAL_BITS: u32 = 24;
-    const SEG_BITS: u32 = 24;
-    // The remaining 16 high bits hold the g_id (GraphId = u16).
+    const SEG_BITS: u32 = 20;
+    // The remaining 20 high bits hold the graph's novelty slot (`GraphSlots`).
     const LOCAL_MASK: u64 = (1 << Self::LOCAL_BITS) - 1;
     const SEG_MASK: u64 = (1 << Self::SEG_BITS) - 1;
+    const SLOT_LIMIT: u64 = 1 << (64 - Self::SEG_BITS - Self::LOCAL_BITS);
 
     #[inline]
-    fn pack(g_id: GraphId, seg: usize, local: u32) -> Self {
+    fn pack(slot: u32, seg: usize, local: u32) -> Self {
+        debug_assert!(
+            u64::from(slot) < Self::SLOT_LIMIT,
+            "novelty graph slot overflow"
+        );
         debug_assert!(
             seg as u64 <= Self::SEG_MASK,
             "novelty segment index overflow"
@@ -105,7 +112,7 @@ impl FlakeId {
             "novelty local index overflow"
         );
         FlakeId(
-            ((g_id as u64) << (Self::SEG_BITS + Self::LOCAL_BITS))
+            (u64::from(slot) << (Self::SEG_BITS + Self::LOCAL_BITS))
                 | ((seg as u64) << Self::LOCAL_BITS)
                 | u64::from(local),
         )
@@ -145,6 +152,92 @@ pub const MAX_SEGMENT_FLAKES: usize = FlakeId::LOCAL_MASK as usize + 1;
 /// Maximum segments a single graph can hold before a reindex is required.
 pub const MAX_SEGMENTS: usize = FlakeId::SEG_MASK as usize + 1;
 
+/// Maximum distinct graphs novelty can hold before a reindex is required.
+pub const MAX_GRAPH_SLOTS: usize = FlakeId::SLOT_LIMIT as usize;
+
+/// Per-graph segment lists, by a dense slot per graph. Graph ids are 32-bit
+/// and sparse, so a vector indexed by id would grow with the largest id (and
+/// every copy-on-write clone with it); the slot is what a [`FlakeId`] packs.
+#[derive(Clone, Default)]
+struct GraphSlots {
+    slot_of: HashMap<GraphId, u32>,
+    slots: Vec<(GraphId, Option<Vec<Arc<Segment>>>)>,
+}
+
+impl GraphSlots {
+    #[inline]
+    fn slot(&self, g_id: GraphId) -> Option<u32> {
+        self.slot_of.get(&g_id).copied()
+    }
+
+    #[inline]
+    fn get(&self, g_id: GraphId) -> Option<&Option<Vec<Arc<Segment>>>> {
+        self.slot(g_id).map(|s| &self.slots[s as usize].1)
+    }
+
+    fn get_mut(&mut self, g_id: GraphId) -> Option<&mut Option<Vec<Arc<Segment>>>> {
+        let s = self.slot(g_id)?;
+        Some(&mut self.slots[s as usize].1)
+    }
+
+    /// The graph's entry, giving it a slot if it has none.
+    fn entry(&mut self, g_id: GraphId) -> &mut Option<Vec<Arc<Segment>>> {
+        let next = self.slots.len() as u32;
+        let s = *self.slot_of.entry(g_id).or_insert(next);
+        if s == next {
+            self.slots.push((g_id, None));
+        }
+        &mut self.slots[s as usize].1
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn by_slot(&self, slot: usize) -> &Option<Vec<Arc<Segment>>> {
+        &self.slots[slot].1
+    }
+
+    fn by_slot_mut(&mut self, slot: usize) -> Option<&mut Option<Vec<Arc<Segment>>>> {
+        self.slots.get_mut(slot).map(|(_, segs)| segs)
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn lists(&self) -> impl Iterator<Item = &Vec<Arc<Segment>>> {
+        self.slots.iter().filter_map(|(_, segs)| segs.as_ref())
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Option<Vec<Arc<Segment>>>> {
+        self.slots.iter_mut().map(|(_, segs)| segs)
+    }
+
+    /// Graphs holding at least one non-empty segment, ascending.
+    fn present(&self) -> Vec<GraphId> {
+        let mut graphs: Vec<GraphId> = self
+            .slots
+            .iter()
+            .filter(|(_, segs)| segs.as_ref().is_some_and(|s| !s.is_empty()))
+            .map(|(g, _)| *g)
+            .collect();
+        graphs.sort_unstable();
+        graphs
+    }
+
+    /// Drop the slots of graphs that hold nothing. Reassigns slots, so it runs
+    /// only where `FlakeId`s are already invalidated (a segment rebuild).
+    fn compact(&mut self) {
+        self.slots
+            .retain(|(_, segs)| segs.as_ref().is_some_and(|s| !s.is_empty()));
+        self.slot_of = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, (g, _))| (*g, i as u32))
+            .collect();
+    }
+}
+
 /// Stale fact-state entries a commit sweeps per flake it records, and at
 /// least: enough to clear a trim's leftovers well before the next one.
 const FACT_SWEEP_PER_FLAKE: usize = 4;
@@ -170,6 +263,84 @@ pub const DEFAULT_TIER_WIDTH: usize = 16;
 /// not part of the observable novelty contract.
 static NEXT_SEG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The subjects and reference objects of a segment's flakes, as a Bloom
+/// filter. A read of one subject's flakes, or of the flakes that point at one
+/// subject, finds none in most segments; the filter says so without the two
+/// binary searches of the segment that would.
+struct TermFilter {
+    words: Box<[u64]>,
+    /// Bit count less one; the bit count is a power of two.
+    mask: u64,
+}
+
+impl TermFilter {
+    const PROBES: u64 = 4;
+    const BITS_PER_TERM: usize = 12;
+
+    fn of(flakes: &[Flake]) -> Self {
+        let mut keys: Vec<u64> = Vec::with_capacity(flakes.len());
+        for flake in flakes {
+            keys.push(Self::key(&flake.s));
+            if let fluree_db_core::FlakeValue::Ref(o) = &flake.o {
+                keys.push(Self::key(o));
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let bits = (keys.len() * Self::BITS_PER_TERM)
+            .next_power_of_two()
+            .max(64);
+        let mask = bits as u64 - 1;
+        let mut words = vec![0u64; bits / 64].into_boxed_slice();
+        for key in keys {
+            for bit in Self::bits(key, mask) {
+                words[(bit / 64) as usize] |= 1 << (bit % 64);
+            }
+        }
+        Self { words, mask }
+    }
+
+    fn key(term: &Sid) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        term.hash(&mut hasher);
+        // The probes read the low bits and step by the high ones.
+        let mut key = hasher.finish();
+        key ^= key >> 33;
+        key = key.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        key ^ (key >> 33)
+    }
+
+    fn bits(key: u64, mask: u64) -> impl Iterator<Item = u64> {
+        let step = (key >> 32) | 1;
+        (0..Self::PROBES).map(move |i| key.wrapping_add(i.wrapping_mul(step)) & mask)
+    }
+
+    /// False only when no flake has `term` as its subject or reference object.
+    fn may_hold(&self, term: &Sid) -> bool {
+        Self::bits(Self::key(term), self.mask)
+            .all(|bit| self.words[(bit / 64) as usize] & (1 << (bit % 64)) != 0)
+    }
+}
+
+/// The one term every flake in `(first, rhs]` of `index` shares as its
+/// subject or its reference object, when the bounds pin one: a subject in
+/// SPOT order, a reference object in OPST order or under one predicate in
+/// POST order.
+fn bracketed_term<'a>(index: IndexType, first: &'a Flake, rhs: &Flake) -> Option<&'a Sid> {
+    use fluree_db_core::FlakeValue::Ref;
+    match index {
+        IndexType::Spot => (first.s == rhs.s).then_some(&first.s),
+        IndexType::Post | IndexType::Opst => match (&first.o, &rhs.o) {
+            (Ref(lo), Ref(hi)) if lo == hi && (index == IndexType::Opst || first.p == rhs.p) => {
+                Some(lo)
+            }
+            _ => None,
+        },
+        IndexType::Psot => None,
+    }
+}
+
 /// An immutable, append-only batch of novelty flakes for one graph.
 ///
 /// Owns its flakes and four locally-sorted index orders (vectors of local
@@ -181,6 +352,7 @@ struct Segment {
     /// The planner stats sums of this segment's flakes, computed on first
     /// use and kept with the segment: see `runtime_stats::segment_sums`.
     planner_sums: runtime_stats::SegmentSumsSlot,
+    terms: TermFilter,
     flakes: Vec<Flake>,
     spot: Vec<u32>,
     psot: Vec<u32>,
@@ -231,6 +403,7 @@ impl Segment {
         Segment {
             seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             planner_sums: Default::default(),
+            terms: TermFilter::of(&flakes),
             flakes,
             spot,
             psot,
@@ -310,6 +483,7 @@ impl Segment {
         Segment {
             seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             planner_sums: Default::default(),
+            terms: TermFilter::of(&flakes),
             flakes,
             spot,
             psot,
@@ -355,6 +529,7 @@ impl Segment {
         Some(Segment {
             seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             planner_sums: Default::default(),
+            terms: TermFilter::of(&flakes),
             spot: filter(&self.spot),
             psot: filter(&self.psot),
             post: filter(&self.post),
@@ -420,6 +595,10 @@ impl Segment {
     /// entirely, which collapses point/narrow fan-out when segments are mostly
     /// disjoint by key (does nothing for full scans or heavily overlapping
     /// ranges — there is no segment to skip).
+    ///
+    /// Segments overlap by key far more often than they share a term, so a
+    /// range bracketed to one subject or reference object asks the segment's
+    /// [`TermFilter`] first.
     fn may_overlap(
         &self,
         index: IndexType,
@@ -431,6 +610,17 @@ impl Segment {
         let (Some(&lo), Some(&hi)) = (ids.first(), ids.last()) else {
             return false;
         };
+        if !leftmost {
+            if let Some(term) = first
+                .zip(rhs)
+                .and_then(|(f, r)| bracketed_term(index, f, r))
+            {
+                if !self.terms.may_hold(term) {
+                    debug_assert!(self.range(index, first, rhs, leftmost).is_empty());
+                    return false;
+                }
+            }
+        }
         let seg_min = &self.flakes[lo as usize];
         let seg_max = &self.flakes[hi as usize];
         // Entirely above the inclusive upper bound?
@@ -496,7 +686,8 @@ impl Eq for MergeHead<'_> {}
 /// index order and range. Yields `(FlakeId, &Flake)` in fully `index`-sorted
 /// order — the single read primitive every novelty read builds on.
 struct GraphMergeIter<'a> {
-    g_id: GraphId,
+    /// The graph's novelty slot, which the ids it yields pack.
+    slot: u32,
     index: IndexType,
     streams: Vec<MergeStream<'a>>,
     heap: BinaryHeap<MergeHead<'a>>,
@@ -519,7 +710,7 @@ impl<'a> Iterator for GraphMergeIter<'a> {
             };
             (stream.seg_idx, local, advance)
         };
-        let id = FlakeId::pack(self.g_id, seg_idx, local);
+        let id = FlakeId::pack(self.slot, seg_idx, local);
         if let Some((flakes, next_local)) = advance {
             self.heap.push(MergeHead {
                 flake: &flakes[next_local as usize],
@@ -570,7 +761,7 @@ impl<'a> Iterator for FlakeRead<'a> {
 enum IdRead<'a> {
     Done,
     Single {
-        g_id: GraphId,
+        slot: u32,
         seg_idx: usize,
         order: std::slice::Iter<'a, u32>,
     },
@@ -584,12 +775,12 @@ impl Iterator for IdRead<'_> {
         match self {
             IdRead::Done => None,
             IdRead::Single {
-                g_id,
+                slot,
                 seg_idx,
                 order,
             } => order
                 .next()
-                .map(|&local| FlakeId::pack(*g_id, *seg_idx, local)),
+                .map(|&local| FlakeId::pack(*slot, *seg_idx, local)),
             IdRead::Merge(it) => it.next().map(|(id, _)| id),
         }
     }
@@ -603,12 +794,11 @@ impl Iterator for IdRead<'_> {
 /// write cost is `O(batch log batch)` instead of `O(total novelty)`. Reads k-way
 /// merge the segments on demand (see [`GraphMergeIter`]).
 ///
-/// GraphIds are dense small integers, so graphs are a `Vec<Option<...>>` indexed
-/// by `g_id as usize` instead of a HashMap.
+/// Graphs are held by dense slot ([`GraphSlots`]).
 #[derive(Clone, Default)]
 pub struct Novelty {
-    /// Per-graph append-only segment lists, indexed by g_id.
-    graphs: Vec<Option<Vec<Arc<Segment>>>>,
+    /// Per-graph append-only segment lists.
+    graphs: GraphSlots,
 
     /// Total live size in bytes (for backpressure)
     pub size: usize,
@@ -666,21 +856,27 @@ pub struct Novelty {
     /// cached config is current. Stays 0 for ledgers that never write config.
     pub config_write_t: i64,
 
-    /// Edge-annotation attachment overlay (M1 — derived from the
-    /// `f:reifies*` system flakes flowing through the same pipeline).
-    /// Updated automatically by [`Self::apply_commit`] /
-    /// [`Self::bulk_apply_commits`] from the post-dedup flake set.
-    pub attachments: AttachmentNovelty,
-
     /// Current-state fact index for RDF set-semantics dedup (latest op per
     /// identity, per graph, within this novelty window). Persistent map, so it
     /// clones in O(1). The dedup oracle behind the seam; see [`fact_state`].
     fact_state: NoveltyFactState,
 
+    /// The index's attachments, which reification links are derived against
+    /// (see [`links`]); `None` until the ledger installs it.
+    link_base: Option<LinkBase>,
+    /// Every commit at or before this `t` has its links in novelty.
+    links_through: i64,
+    /// An annotation flake has been applied; sticky.
+    saw_annotations: bool,
+
     /// Planner stats this overlay's queries plan from instead of assembling
     /// their own ([`Self::pin_planner_stats`]). Cleared by every change to
     /// the overlay's content.
     planner_stats_pin: Option<Arc<fluree_db_core::StatsView>>,
+
+    /// Ops on big integers from commits staged by value, whose retractions'
+    /// effect depends on the index novelty overlays (see [`by_value`]).
+    by_value: Vec<ByValueOp>,
 }
 
 #[inline]
@@ -699,11 +895,6 @@ fn flake_has_lossy_index_term(flake: &Flake) -> bool {
 /// segments.
 #[derive(Default)]
 struct KeptEffects {
-    /// Kept `f:reifies*` flakes, so the attachment overlay observer sees
-    /// exactly the flakes that landed in novelty. The reserved-predicate test
-    /// is a single SID compare — negligible even on ledgers that never use
-    /// annotations.
-    accepted_reifies: Vec<Flake>,
     /// Asserting OR retracting a hierarchy edge changes the RDFS schema —
     /// invalidate the shared hierarchy cache.
     schema_touched: bool,
@@ -714,18 +905,17 @@ struct KeptEffects {
 impl KeptEffects {
     #[inline]
     fn note(&mut self, flake: &Flake) {
-        if fluree_db_core::namespaces::is_reserved_reifies_predicate(&flake.p) {
-            self.accepted_reifies.push(flake.clone());
-        }
         self.schema_touched |= fluree_db_core::namespaces::is_rdfs_hierarchy_predicate(&flake.p);
         self.shacl_touched |= fluree_db_core::namespaces::is_shacl_affecting_flake(flake);
     }
 }
 
 impl Novelty {
-    /// Record what a kept `flake` changes on novelty itself: its list
-    /// position and whether its index term loses detail.
+    /// Record what a kept `flake` changes on novelty itself: whether it is
+    /// an annotation, its list position, and whether its index term loses
+    /// detail.
     fn note_kept(&mut self, flake: &Flake) {
+        self.saw_annotations |= fluree_db_core::is_annotation_predicate(&flake.p);
         self.note_list_meta(flake);
         self.has_lossy_index_terms |= flake_has_lossy_index_term(flake);
     }
@@ -744,7 +934,7 @@ impl Novelty {
     /// Create a new empty novelty overlay
     pub fn new(t: i64) -> Self {
         Self {
-            graphs: Vec::new(),
+            graphs: GraphSlots::default(),
             size: 0,
             flake_count: 0,
             t,
@@ -756,10 +946,19 @@ impl Novelty {
             list_predicates: Default::default(),
             has_lossy_index_terms: false,
             config_write_t: 0,
-            attachments: AttachmentNovelty::new(),
             fact_state: NoveltyFactState::new(),
+            link_base: None,
+            links_through: t,
+            saw_annotations: false,
             planner_stats_pin: None,
+            by_value: Vec::new(),
         }
+    }
+
+    /// True once novelty has applied an annotation: an `rdf:reifies` link or
+    /// a legacy `f:reifies*` bundle flake.
+    pub fn has_annotations(&self) -> bool {
+        self.saw_annotations
     }
 
     /// Plan this overlay's queries from `stats` rather than from stats
@@ -805,13 +1004,10 @@ impl Novelty {
 
     /// Append a freshly built segment to a graph, growing the graphs vec.
     fn push_segment(&mut self, g_id: GraphId, seg: Segment) {
-        let idx = g_id as usize;
-        if idx >= self.graphs.len() {
-            self.graphs.resize_with(idx + 1, || None);
-        }
         self.size += seg.size;
         self.flake_count += seg.flakes.len();
-        self.graphs[idx]
+        self.graphs
+            .entry(g_id)
             .get_or_insert_with(Vec::new)
             .push(Arc::new(seg));
     }
@@ -823,9 +1019,14 @@ impl Novelty {
     /// bounded by the `MAX_SEGMENT_FLAKES` check in `apply_commit` and by the
     /// chunking in `set_graph_segments`.
     fn check_segment_capacity(&self, g_id: GraphId) -> Result<()> {
+        if self.graphs.slot(g_id).is_none() && self.graphs.len() >= MAX_GRAPH_SLOTS {
+            return Err(NoveltyError::overflow(
+                "novelty graph count exceeds capacity, trigger reindex",
+            ));
+        }
         let existing = self
             .graphs
-            .get(g_id as usize)
+            .get(g_id)
             .and_then(Option::as_ref)
             .map_or(0, Vec::len);
         if existing + 1 > MAX_SEGMENTS {
@@ -839,12 +1040,10 @@ impl Novelty {
     /// Replace a graph's segment list with `segs` (chunked so no segment exceeds
     /// the local-index width). Used by the whole-graph-rebuilding paths.
     fn set_graph_segments(&mut self, g_id: GraphId, mut flakes: Vec<Flake>, parallel: bool) {
-        let idx = g_id as usize;
-        if idx >= self.graphs.len() {
-            self.graphs.resize_with(idx + 1, || None);
-        }
         if flakes.is_empty() {
-            self.graphs[idx] = None;
+            if let Some(segs) = self.graphs.get_mut(g_id) {
+                *segs = None;
+            }
             return;
         }
         let mut segs: Vec<Arc<Segment>> = Vec::new();
@@ -854,7 +1053,7 @@ impl Novelty {
             flakes = tail;
         }
         segs.push(Arc::new(Segment::build(flakes, parallel)));
-        self.graphs[idx] = Some(segs);
+        *self.graphs.entry(g_id) = Some(segs);
     }
 
     /// Recompute `size` / `flake_count` from the current segments. Used by the
@@ -862,7 +1061,7 @@ impl Novelty {
     fn recompute_totals(&mut self) {
         let mut size = 0usize;
         let mut count = 0usize;
-        for segs in self.graphs.iter().flatten() {
+        for segs in self.graphs.lists() {
             for seg in segs {
                 size += seg.size;
                 count += seg.flakes.len();
@@ -875,19 +1074,14 @@ impl Novelty {
     /// Segments currently held by graph `g_id` (0 if the graph is absent/empty).
     pub fn segment_count(&self, g_id: GraphId) -> usize {
         self.graphs
-            .get(g_id as usize)
+            .get(g_id)
             .and_then(Option::as_ref)
             .map_or(0, Vec::len)
     }
 
     /// Largest per-graph segment count across all graphs (the read-fan-out driver).
     pub fn max_segment_count(&self) -> usize {
-        self.graphs
-            .iter()
-            .flatten()
-            .map(Vec::len)
-            .max()
-            .unwrap_or(0)
+        self.graphs.lists().map(Vec::len).max().unwrap_or(0)
     }
 
     /// Whether any graph holds at least `tier_width` segments in one size class —
@@ -896,7 +1090,7 @@ impl Novelty {
         if tier_width < 2 {
             return false;
         }
-        self.graphs.iter().flatten().any(|segs| {
+        self.graphs.lists().any(|segs| {
             segs.len() >= tier_width && {
                 let mut counts: HashMap<u32, usize> = HashMap::new();
                 for seg in segs {
@@ -926,8 +1120,8 @@ impl Novelty {
             return 0;
         }
         let mut merges = 0;
-        for g in 0..self.graphs.len() {
-            merges += self.tier_compact_graph(g, tier_width);
+        for slot in 0..self.graphs.len() {
+            merges += self.tier_compact_graph(slot, tier_width);
         }
         if merges > 0 {
             self.recompute_totals();
@@ -944,10 +1138,10 @@ impl Novelty {
     /// (`<= number_of_classes` merges of `tier_width` segments), so even the first
     /// read after a long insert-only burst can't stall on a huge class-0 backlog;
     /// any remaining backlog drains on subsequent reads.
-    fn tier_compact_graph(&mut self, g: usize, tier_width: usize) -> usize {
+    fn tier_compact_graph(&mut self, slot: usize, tier_width: usize) -> usize {
         let mut merges = 0;
         let mut min_class = 0u32;
-        while let Some(Some(segs)) = self.graphs.get_mut(g) {
+        while let Some(Some(segs)) = self.graphs.by_slot_mut(slot) {
             if segs.len() < tier_width {
                 break;
             }
@@ -1046,16 +1240,19 @@ impl Novelty {
     /// Unknown graph Sids cause an error — no silent fallback to the default
     /// graph.
     ///
-    /// Atomic: graph routing (the only fallible step) is resolved before any
-    /// mutation, so an error leaves novelty untouched.
+    /// Atomic: graph routing and link derivation (the fallible steps) run
+    /// before any mutation, so an error leaves novelty untouched.
+    ///
+    /// Returns the reification links derived for the commit (see [`links`]),
+    /// which the caller's dictionary novelty must register.
     pub fn apply_commit(
         &mut self,
         flakes: Vec<Flake>,
         commit_t: i64,
         reverse_graph: &HashMap<Sid, GraphId>,
-    ) -> Result<()> {
+    ) -> Result<Vec<Flake>> {
         if flakes.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let span = tracing::debug_span!(
@@ -1094,8 +1291,23 @@ impl Novelty {
             }
         }
 
+        // Links read the index, so they are derived before any mutation too.
+        let links_current = self.current_link_base().is_some();
+        let mut derived: Vec<Flake> = Vec::new();
+        if let Some(base) = self.current_link_base() {
+            let touched = links::touched_reifiers(routed.iter().map(|(f, g)| (*g, f)));
+            if !touched.is_empty() {
+                let links = self.derive_links(base, &touched, self.t)?;
+                derived = links.iter().map(|(_, f)| f.clone()).collect();
+                routed.extend(links.into_iter().map(|(g_id, f)| (f, g_id)));
+            }
+        }
+
         // From here on every step is infallible.
         self.t = self.t.max(commit_t);
+        if links_current {
+            self.links_through = self.t;
+        }
         self.epoch += 1; // Bump epoch once per commit
         self.refresh_content_version();
 
@@ -1150,7 +1362,6 @@ impl Novelty {
             }
         }
         let KeptEffects {
-            accepted_reifies,
             schema_touched,
             shacl_touched,
         } = effects;
@@ -1187,13 +1398,6 @@ impl Novelty {
             );
         }
 
-        // Update the attachment overlay from the post-dedup set. The observer
-        // skips quietly when no `f:reifies*` flakes are present — most commits
-        // never touch annotations.
-        if !accepted_reifies.is_empty() {
-            self.attachments.observe_flakes(&accepted_reifies)?;
-        }
-
         // Build + append one immutable segment per touched graph. No merge into
         // existing storage — this is the per-commit O(novelty) → O(batch)
         // collapse. Small per-commit batches sort sequentially (rayon hand-off
@@ -1206,7 +1410,7 @@ impl Novelty {
             self.push_segment(g_id, seg);
         }
 
-        Ok(())
+        Ok(derived)
     }
 
     /// Bulk-apply many commits' flakes in a single pass (first-load / catch-up).
@@ -1267,6 +1471,24 @@ impl Novelty {
             }
         }
 
+        let links_current = self.current_link_base().is_some();
+        if let Some(base) = self.current_link_base() {
+            let touched = links::touched_reifiers(
+                per_graph
+                    .iter()
+                    .flat_map(|(g_id, flakes)| flakes.iter().map(move |f| (*g_id, f))),
+            );
+            if !touched.is_empty() {
+                let links = self.derive_links(base, &touched, self.t)?;
+                for (g_id, flake) in links {
+                    per_graph.entry(g_id).or_default().push(flake);
+                }
+            }
+        }
+        if links_current {
+            self.links_through = max_t;
+        }
+
         if per_graph.is_empty() {
             self.t = max_t;
             self.epoch += 1;
@@ -1281,7 +1503,7 @@ impl Novelty {
             // Fold in any existing segments for this graph so the dedup pass sees
             // the full universe, then replace them with one consolidated segment.
             let mut combined: Vec<Flake> = Vec::new();
-            if let Some(slot) = self.graphs.get_mut(g_id as usize) {
+            if let Some(slot) = self.graphs.get_mut(g_id) {
                 if let Some(segs) = slot.take() {
                     for seg in segs {
                         match Arc::try_unwrap(seg) {
@@ -1344,15 +1566,10 @@ impl Novelty {
             }
 
             // Maintain the current-state index so later apply_commit calls dedup
-            // against bulk-loaded facts, and capture `f:reifies*` flakes for the
-            // attachment overlay observer (cheap clone, rare relative to data
-            // flakes). `kept` is in (s,p,o,dt,m,t,op) order, so the last record
-            // per identity is its highest-t (latest) op.
-            let mut accepted_reifies: Vec<Flake> = Vec::new();
+            // against bulk-loaded facts. `kept` is in (s,p,o,dt,m,t,op) order, so
+            // the last record per identity is its highest-t (latest) op.
             for flake in &kept {
-                if fluree_db_core::namespaces::is_reserved_reifies_predicate(&flake.p) {
-                    accepted_reifies.push(flake.clone());
-                }
+                self.saw_annotations |= fluree_db_core::is_annotation_predicate(&flake.p);
                 self.fact_state.record(g_id, flake);
             }
 
@@ -1365,15 +1582,6 @@ impl Novelty {
             // after a bulk import that writes config.
             if g_id == CONFIG_GRAPH_ID {
                 self.config_write_t = self.config_write_t.max(max_t);
-            }
-
-            // Update attachment overlay after the per-graph batch is committed.
-            // Malformed bundles are skipped + warned + counted on
-            // `attachments.observed_malformed_bundle_count` (see
-            // `AttachmentNovelty::observe_flakes`); `?` only propagates
-            // infrastructure-level errors.
-            if !accepted_reifies.is_empty() {
-                self.attachments.observe_flakes(&accepted_reifies)?;
             }
         }
 
@@ -1409,11 +1617,15 @@ impl Novelty {
     /// [`Self::clear_up_to`], re-recording up to `rebuild_max` surviving
     /// flakes into the fact state.
     fn clear_up_to_rebuilding(&mut self, cutoff_t: i64, rebuild_max: usize) {
+        // Commits at or before the cutoff have their links in the index now.
+        self.trim_link_base(cutoff_t);
+        self.trim_by_value(cutoff_t);
+        self.links_through = self.links_through.max(cutoff_t.min(self.t));
         if self.flake_count == 0 {
             return;
         }
 
-        for slot in &mut self.graphs {
+        for slot in self.graphs.iter_mut() {
             let Some(segs) = slot.as_mut() else { continue };
             let mut kept: Vec<Arc<Segment>> = Vec::with_capacity(segs.len());
             for seg in segs.drain(..) {
@@ -1438,6 +1650,7 @@ impl Novelty {
 
         self.recompute_totals();
 
+        self.graphs.compact();
         // The current-state index loses the ops the trim dropped. A graph left
         // with few flakes is rebuilt from them, so a ledger that goes idle
         // after the publish holds none of the trimmed window. Otherwise moving
@@ -1448,7 +1661,7 @@ impl Novelty {
         let mut budget = rebuild_max;
         self.fact_state.trim_through(cutoff_t, |g| {
             let segs = graphs
-                .get(g as usize)
+                .get(g)
                 .and_then(Option::as_ref)
                 .map_or(&[][..], Vec::as_slice);
             let survivors: usize = segs.iter().map(|s| s.flakes.len()).sum();
@@ -1477,7 +1690,7 @@ impl Novelty {
         }
         let mut dropped_any = false;
         for &g_id in g_ids {
-            if let Some(slot) = self.graphs.get_mut(g_id as usize) {
+            if let Some(slot) = self.graphs.get_mut(g_id) {
                 dropped_any |= slot.take().is_some();
             }
             self.fact_state.forget_graph(g_id);
@@ -1505,12 +1718,12 @@ impl Novelty {
         // so size both up front to avoid reallocation churn on the K>1 read path.
         let cap = self
             .graphs
-            .get(g_id as usize)
+            .get(g_id)
             .and_then(Option::as_ref)
             .map_or(0, Vec::len);
         let mut streams: Vec<MergeStream<'_>> = Vec::with_capacity(cap);
         let mut heap: BinaryHeap<MergeHead<'_>> = BinaryHeap::with_capacity(cap);
-        if let Some(Some(segs)) = self.graphs.get(g_id as usize) {
+        if let Some(Some(segs)) = self.graphs.get(g_id) {
             for (seg_idx, seg) in segs.iter().enumerate() {
                 // Zone-map prune: skip segments whose key range can't intersect
                 // (first, rhs] without paying for the binary search.
@@ -1537,7 +1750,7 @@ impl Novelty {
             }
         }
         GraphMergeIter {
-            g_id,
+            slot: self.graphs.slot(g_id).unwrap_or(0),
             index,
             streams,
             heap,
@@ -1546,10 +1759,7 @@ impl Novelty {
 
     /// Graph ids (ascending) that currently hold at least one non-empty segment.
     fn present_graphs(&self) -> Vec<GraphId> {
-        (0..self.graphs.len())
-            .filter(|&g| self.graphs[g].as_ref().is_some_and(|s| !s.is_empty()))
-            .map(|g| g as GraphId)
-            .collect()
+        self.graphs.present()
     }
 
     /// Range read over one graph yielding `&Flake`. K=1 takes the no-heap,
@@ -1563,7 +1773,7 @@ impl Novelty {
         rhs: Option<&Flake>,
         leftmost: bool,
     ) -> FlakeRead<'_> {
-        match self.graphs.get(g_id as usize).and_then(Option::as_ref) {
+        match self.graphs.get(g_id).and_then(Option::as_ref) {
             Some(segs) if segs.len() == 1 => {
                 let seg = &segs[0];
                 if seg.may_overlap(index, first, rhs, leftmost) {
@@ -1592,12 +1802,15 @@ impl Novelty {
         rhs: Option<&Flake>,
         leftmost: bool,
     ) -> IdRead<'_> {
-        match self.graphs.get(g_id as usize).and_then(Option::as_ref) {
+        match self.graphs.get(g_id).and_then(Option::as_ref) {
             Some(segs) if segs.len() == 1 => {
                 let seg = &segs[0];
                 if seg.may_overlap(index, first, rhs, leftmost) {
                     IdRead::Single {
-                        g_id,
+                        slot: self
+                            .graphs
+                            .slot(g_id)
+                            .expect("a graph with segments has a slot"),
                         seg_idx: 0,
                         order: seg.range(index, first, rhs, leftmost).iter(),
                     }
@@ -1671,7 +1884,9 @@ impl Novelty {
     /// / `for_each_overlay_flake` which yield `&Flake` directly.
     #[cfg(test)]
     pub(crate) fn get_flake(&self, id: FlakeId) -> &Flake {
-        let segs = self.graphs[id.graph()]
+        let segs = self
+            .graphs
+            .by_slot(id.graph())
             .as_ref()
             .expect("FlakeId references a live graph");
         &segs[id.seg()].flakes[id.local()]
@@ -1711,13 +1926,10 @@ impl Novelty {
 
 impl std::fmt::Debug for Novelty {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let segments: usize = self.graphs.iter().flatten().map(Vec::len).sum();
+        let segments: usize = self.graphs.lists().map(Vec::len).sum();
         f.debug_struct("Novelty")
             .field("flake_count", &self.flake_count)
-            .field(
-                "graphs",
-                &self.graphs.iter().filter(|s| s.is_some()).count(),
-            )
+            .field("graphs", &self.graphs.lists().count())
             .field("segments", &segments)
             .field("size", &self.size)
             .field("t", &self.t)
@@ -1767,7 +1979,7 @@ impl OverlayProvider for Novelty {
         // K=1 (the common steady state) takes a raw slice loop — no iterator/
         // enum dispatch per flake — recovering the old single-vector read speed
         // on this query hot path. K>1 k-way merges. Applies the to_t filter.
-        match self.graphs.get(g_id as usize).and_then(Option::as_ref) {
+        match self.graphs.get(g_id).and_then(Option::as_ref) {
             Some(segs) if segs.len() == 1 => {
                 let seg = &segs[0];
                 if seg.may_overlap(index, first, rhs, leftmost) {
@@ -1794,14 +2006,49 @@ impl OverlayProvider for Novelty {
     fn overlay_flake_count(&self, g_id: GraphId) -> Option<usize> {
         Some(
             self.graphs
-                .get(g_id as usize)
+                .get(g_id)
                 .and_then(Option::as_ref)
                 .map_or(0, |segs| segs.iter().map(|s| s.flakes.len()).sum()),
         )
     }
 
+    fn overlay_range_flake_count(
+        &self,
+        g_id: GraphId,
+        index: IndexType,
+        first: Option<&Flake>,
+        rhs: Option<&Flake>,
+        leftmost: bool,
+    ) -> Option<usize> {
+        // Segment ranges are binary-searched slices. Summing their lengths
+        // proves emptiness without walking/merging flakes or applying time
+        // filters. Cross-segment duplicates only make this an upper bound.
+        Some(
+            self.graphs
+                .get(g_id)
+                .and_then(Option::as_ref)
+                .map_or(0, |segs| {
+                    segs.iter()
+                        .filter(|seg| seg.may_overlap(index, first, rhs, leftmost))
+                        .map(|seg| seg.range(index, first, rhs, leftmost).len())
+                        .sum()
+                }),
+        )
+    }
+
+    fn overlay_graph_ids(&self) -> Option<Vec<GraphId>> {
+        Some(
+            self.graphs
+                .slots
+                .iter()
+                .filter(|(_, segs)| segs.as_ref().is_some_and(|segs| !segs.is_empty()))
+                .map(|&(g_id, _)| g_id)
+                .collect(),
+        )
+    }
+
     fn overlay_segments(&self, g_id: GraphId) -> Vec<fluree_db_core::OverlaySegmentMeta> {
-        match self.graphs.get(g_id as usize).and_then(Option::as_ref) {
+        match self.graphs.get(g_id).and_then(Option::as_ref) {
             Some(segs) => segs
                 .iter()
                 .map(|s| fluree_db_core::OverlaySegmentMeta {
@@ -1829,7 +2076,7 @@ impl OverlayProvider for Novelty {
         // `seg_idx` is the position from `overlay_segments` (same immutable
         // snapshot the caller enumerated), so index directly — O(1) instead of a
         // linear `seg_id` scan per segment (avoids O(K²) over a K-segment graph).
-        if let Some(Some(segs)) = self.graphs.get(g_id as usize) {
+        if let Some(Some(segs)) = self.graphs.get(g_id) {
             if let Some(seg) = segs.get(seg_idx) {
                 debug_assert_eq!(
                     seg.seg_id, seg_id,
@@ -1838,6 +2085,32 @@ impl OverlayProvider for Novelty {
                 let flakes = &seg.flakes;
                 for &local in seg.order(index) {
                     callback(&flakes[local as usize]);
+                }
+            }
+        }
+    }
+
+    fn for_each_overlay_segment_range_flake(
+        &self,
+        g_id: GraphId,
+        seg_id: u64,
+        seg_idx: usize,
+        index: IndexType,
+        first: &Flake,
+        rhs: &Flake,
+        callback: &mut dyn FnMut(&Flake),
+    ) {
+        if let Some(Some(segs)) = self.graphs.get(g_id) {
+            if let Some(seg) = segs.get(seg_idx) {
+                debug_assert_eq!(
+                    seg.seg_id, seg_id,
+                    "seg_idx/seg_id misaligned — caller mixed overlay snapshots"
+                );
+                if seg.may_overlap(index, Some(first), Some(rhs), false) {
+                    let flakes = &seg.flakes;
+                    for &local in seg.range(index, Some(first), Some(rhs), false) {
+                        callback(&flakes[local as usize]);
+                    }
                 }
             }
         }
@@ -1964,8 +2237,9 @@ mod tests {
         let stale_asserted = universe[..30]
             .iter()
             .filter(|f| {
-                n.fact_state.graphs[0]
-                    .as_ref()
+                n.fact_state
+                    .graphs
+                    .get(&0)
                     .unwrap()
                     .get(&fact_state_key(f))
                     .is_some_and(|&(_, op)| op)
@@ -1988,7 +2262,7 @@ mod tests {
         // Trimming everything leaves no map to hold the indexed facts.
         n.clear_up_to(41);
         assert!(n.is_empty());
-        assert!(n.fact_state.graphs.iter().all(Option::is_none));
+        assert!(n.fact_state.graphs.is_empty());
         assert!(answers(&n.fact_state).iter().all(|&a| !a));
     }
 
@@ -2009,7 +2283,7 @@ mod tests {
                 .unwrap();
             n
         };
-        let entries = |n: &Novelty| n.fact_state.graphs[0].as_ref().map_or(0, imbl::OrdMap::len);
+        let entries = |n: &Novelty| n.fact_state.graphs.get(&0).map_or(0, imbl::OrdMap::len);
         let survivor = make_flake(1, 1, 1, 0, true);
         let trimmed = make_flake(0, 0, 1000, 0, true);
 
@@ -2562,6 +2836,7 @@ mod tests {
                 Some(FlakeMeta {
                     lang: Some(lang.to_string()),
                     i: Some(0),
+                    list: 0,
                 }),
             )
         };
@@ -2741,6 +3016,147 @@ mod tests {
         }
     }
 
+    /// Graph ids past 16 bits live in novelty by slot: reads, packed ids and
+    /// a clear that drops a graph's slot all keep each graph's flakes apart.
+    #[test]
+    fn graph_ids_past_16_bits_read_back_by_slot() {
+        let mut novelty = Novelty::new(0);
+        let (wide, wider) = (Sid::new(100, "wide"), Sid::new(100, "wider"));
+        let mut rg = HashMap::new();
+        rg.insert(wide.clone(), 70_000u32);
+        rg.insert(wider.clone(), 3_000_000u32);
+        novelty
+            .apply_commit(
+                vec![
+                    make_graph_flake(1, 1, 10, 1, wide.clone()),
+                    make_graph_flake(2, 1, 20, 1, wider.clone()),
+                    make_flake(3, 1, 30, 1, true),
+                ],
+                1,
+                &rg,
+            )
+            .unwrap();
+        novelty
+            .apply_commit(vec![make_graph_flake(4, 1, 40, 2, wider.clone())], 2, &rg)
+            .unwrap();
+
+        let objects = |n: &Novelty, g: GraphId| -> Vec<i64> {
+            n.slice_for_range(g, IndexType::Spot, None, None, true)
+                .into_iter()
+                .map(|id| match n.get_flake(id).o {
+                    FlakeValue::Long(v) => v,
+                    ref other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(objects(&novelty, 70_000), vec![10]);
+        assert_eq!(objects(&novelty, 3_000_000), vec![20, 40]);
+        assert_eq!(objects(&novelty, 0), vec![30]);
+        assert_eq!(novelty.present_graphs(), vec![0, 70_000, 3_000_000]);
+
+        // Graph 70,000 empties at t=1; its slot goes, the others shift.
+        novelty.clear_up_to(1);
+        assert_eq!(novelty.present_graphs(), vec![3_000_000]);
+        assert_eq!(objects(&novelty, 3_000_000), vec![40]);
+        assert!(objects(&novelty, 70_000).is_empty());
+    }
+
+    #[test]
+    fn overlay_range_counts_bound_walks_across_segments_and_graphs() {
+        let graph = Sid::new(100, "named");
+        let graph_ids = [(graph.clone(), 7)].into();
+        let mut novelty = Novelty::new(0);
+        for t in 1..=4 {
+            let mut batch: Vec<_> = (1..=12)
+                .map(|i| make_flake(i, i % 3 + 1, i64::from(i), t, t % 2 == 1))
+                .collect();
+            batch.push(make_graph_flake(20, 1, t, t, graph.clone()));
+            novelty.apply_commit(batch, t, &graph_ids).unwrap();
+        }
+        // Check before compaction, after compaction, and after trimming old
+        // segments. Every order uses the same exclusive/inclusive bounds as
+        // the reader, and a zero estimate must prove that no fact is emitted.
+        for phase in 0..3 {
+            for g_id in [0, 7, 99] {
+                for index in [
+                    IndexType::Spot,
+                    IndexType::Psot,
+                    IndexType::Post,
+                    IndexType::Opst,
+                ] {
+                    let mut all = Vec::new();
+                    novelty.for_each_overlay_flake(
+                        g_id,
+                        index,
+                        None,
+                        None,
+                        true,
+                        i64::MAX,
+                        &mut |f| all.push(f.clone()),
+                    );
+                    let mut bounds = vec![None];
+                    bounds.extend(all.iter().step_by(3).map(Some));
+                    for &first in &bounds {
+                        for &rhs in &bounds {
+                            for leftmost in [false, true] {
+                                let estimate = novelty
+                                    .overlay_range_flake_count(g_id, index, first, rhs, leftmost)
+                                    .unwrap();
+                                for to_t in [2, i64::MAX] {
+                                    let mut actual = 0;
+                                    novelty.for_each_overlay_flake(
+                                        g_id,
+                                        index,
+                                        first,
+                                        rhs,
+                                        leftmost,
+                                        to_t,
+                                        &mut |_| actual += 1,
+                                    );
+                                    assert!(
+                                        estimate >= actual,
+                                        "phase {phase} {index:?} graph {g_id}"
+                                    );
+                                    if to_t == i64::MAX {
+                                        assert_eq!(estimate == 0, actual == 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if phase == 0 {
+                while novelty.tier_compact(2) > 0 {}
+            } else {
+                novelty.clear_up_to(2);
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_graph_ids_lists_the_graphs_holding_flakes() {
+        let mut novelty = Novelty::new(0);
+        assert_eq!(novelty.overlay_graph_ids(), Some(vec![]));
+        let (g2, g5) = (Sid::new(100, "graph2"), Sid::new(100, "graph5"));
+        let rg: HashMap<Sid, GraphId> = [(g2.clone(), 2u32), (g5.clone(), 5u32)].into();
+        novelty
+            .apply_commit(
+                vec![
+                    make_graph_flake(10, 1, 300, 1, g5),
+                    make_graph_flake(11, 1, 400, 1, g2),
+                ],
+                1,
+                &rg,
+            )
+            .unwrap();
+        let mut graphs = novelty.overlay_graph_ids().unwrap();
+        graphs.sort_unstable();
+        assert_eq!(graphs, vec![2, 5]);
+        novelty.clear_up_to(1);
+        assert_eq!(novelty.overlay_graph_ids(), Some(vec![]));
+    }
+
     #[test]
     fn test_per_graph_isolation() {
         let mut novelty = Novelty::new(0);
@@ -2748,7 +3164,7 @@ mod tests {
         // Set up: graph 2 mapped to Sid("g", "graph2")
         let g2_sid = Sid::new(100, "graph2");
         let mut rg = HashMap::new();
-        rg.insert(g2_sid.clone(), 2u16);
+        rg.insert(g2_sid.clone(), 2u32);
 
         // Default graph flakes (flake.g = None)
         let default_flakes = vec![
@@ -2887,6 +3303,7 @@ mod tests {
         let at = |lang: &str, i: i32| FlakeMeta {
             lang: Some(lang.to_string()),
             i: Some(i),
+            list: 0,
         };
         let f_en0 = make_flake_with_meta(101, 200, 42, 1, true, Some(at("en", 0)));
         let f_fr0 = make_flake_with_meta(101, 200, 42, 1, true, Some(at("fr", 0)));
@@ -3242,7 +3659,7 @@ mod tests {
         }
         let digest = |n: &Novelty| -> u64 {
             let mut h = DefaultHasher::new();
-            for g in 0u16..=2 {
+            for g in 0u32..=2 {
                 for idx in ORDERS {
                     let ids = n.slice_for_range(g, idx, None, None, true);
                     ids.len().hash(&mut h);
@@ -3297,8 +3714,8 @@ mod tests {
 
     fn eq_reverse_graph() -> HashMap<Sid, GraphId> {
         let mut m = HashMap::new();
-        m.insert(Sid::new(8, "g1"), 1u16);
-        m.insert(Sid::new(8, "g2"), 2u16);
+        m.insert(Sid::new(8, "g1"), 1u32);
+        m.insert(Sid::new(8, "g2"), 2u32);
         m
     }
 
@@ -3313,6 +3730,7 @@ mod tests {
             Some(FlakeMeta {
                 lang: None,
                 i: Some((sm64(rng) % 3) as i32),
+                list: 0,
             })
         } else {
             None
@@ -3359,7 +3777,7 @@ mod tests {
             // Only routable graphs are used, so apply_commit cannot error here.
             n.apply_commit(batch, t, &rg).expect("apply_commit");
 
-            for g in 0u16..=2 {
+            for g in 0u32..=2 {
                 // Each order is sorted by its comparator.
                 for idx in ORDERS {
                     let ids = eq_full(&n, g, idx);
@@ -3481,5 +3899,97 @@ mod tests {
         if !EXPECTED.is_empty() {
             assert_eq!(got.as_slice(), EXPECTED, "novelty contract digest changed");
         }
+    }
+
+    /// A read bracketed to one subject, or to one reference object, skips a
+    /// segment that holds no flake of it, and never one that does.
+    #[test]
+    fn a_bracketed_read_skips_segments_without_the_term() {
+        let subject = |i: usize| Sid::new(7, format!("item{i:04}"));
+        let target = |i: usize| Sid::new(8, format!("target{i:04}"));
+        let points_at = Sid::new(3, "pointsAt");
+        let flakes: Vec<Flake> = (0..400)
+            .step_by(2)
+            .flat_map(|i| {
+                [
+                    Flake::new(
+                        subject(i),
+                        Sid::new(3, "rank"),
+                        FlakeValue::Long(i as i64),
+                        Sid::new(2, "long"),
+                        1,
+                        true,
+                        None,
+                    ),
+                    Flake::new(
+                        subject(i),
+                        points_at.clone(),
+                        FlakeValue::Ref(target(i)),
+                        Sid::new(1, "id"),
+                        1,
+                        true,
+                        None,
+                    ),
+                ]
+            })
+            .collect();
+        let segment = Segment::build(flakes, false);
+
+        let bounds = |s: (Sid, Sid), p: (Sid, Sid), o: (FlakeValue, FlakeValue)| {
+            (
+                Flake::new(s.0, p.0, o.0, Sid::min(), i64::MIN, false, None),
+                Flake::new(
+                    s.1,
+                    p.1,
+                    o.1,
+                    Sid::max(),
+                    i64::MAX,
+                    true,
+                    Some(FlakeMeta::max()),
+                ),
+            )
+        };
+        let any_s = || (Sid::min(), Sid::max());
+        let any_p = || (Sid::min(), Sid::max());
+        let any_o = || (FlakeValue::min(), FlakeValue::max());
+        let reads = |i: usize| {
+            let o = (FlakeValue::Ref(target(i)), FlakeValue::Ref(target(i)));
+            [
+                (
+                    IndexType::Spot,
+                    bounds((subject(i), subject(i)), any_p(), any_o()),
+                ),
+                (
+                    IndexType::Post,
+                    bounds(any_s(), (points_at.clone(), points_at.clone()), o.clone()),
+                ),
+                (IndexType::Opst, bounds(any_s(), any_p(), o)),
+            ]
+        };
+        let overlaps = |index: IndexType, (first, rhs): &(Flake, Flake)| {
+            segment.may_overlap(index, Some(first), Some(rhs), false)
+        };
+
+        for i in (0..400).step_by(2) {
+            for (index, read) in reads(i) {
+                assert!(overlaps(index, &read), "{index:?} read of held term {i}");
+                assert!(!segment
+                    .range(index, Some(&read.0), Some(&read.1), false)
+                    .is_empty());
+            }
+        }
+        // Odd terms sort between held ones, so the key range alone keeps
+        // every one of these reads.
+        let mut skipped = 0;
+        for i in (1..399).step_by(2) {
+            for (index, read) in reads(i) {
+                skipped += usize::from(!overlaps(index, &read));
+            }
+        }
+        assert!(skipped > 3 * 199 * 9 / 10, "skipped {skipped} of 597");
+
+        // A predicate bracket pins no term.
+        let by_predicate = bounds(any_s(), (points_at.clone(), points_at.clone()), any_o());
+        assert!(overlaps(IndexType::Psot, &by_predicate));
     }
 }

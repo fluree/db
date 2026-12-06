@@ -757,6 +757,31 @@ fn an_azure_secret_variable_goes_through_the_allowlist() {
     assert!(matches!(e.kind, InputErrorKind::Incomplete { .. }), "{e}");
 }
 
+/// A certificate's private key signs for its holder, so a request to a
+/// server may name it only by a variable of the server; a local caller may
+/// give it literally.
+#[cfg(feature = "delta")]
+#[test]
+fn a_certificate_is_given_literally_only_to_the_callers_own_process() {
+    let flat = json!({"azure_tenant_id": "t", "azure_client_id": "c",
+        "azure_client_certificate": MARKER});
+    let structured = json!({"io": {"azure": {"type": "client_certificate", "tenant_id": "t",
+        "client_id": "c", "certificate": MARKER}}});
+    for body in [flat, structured] {
+        let e = delta(body.clone()).unwrap_err();
+        assert_eq!(e.kind, InputErrorKind::LiteralPrivateKey, "{e}");
+        assert_quiet(&body, &e);
+        delta_connection_from_json(object(body), true, &local()).unwrap();
+    }
+    delta(json!({"azure_tenant_id": "t", "azure_client_id": "c",
+        "azure_client_certificate_env": "SP_SECRET"}))
+    .unwrap();
+    // A client secret travels on every sign-in anyway, and stays literal.
+    delta(json!({"azure_tenant_id": "t", "azure_client_id": "c",
+        "azure_client_secret": "SECRET"}))
+    .unwrap();
+}
+
 #[cfg(feature = "delta")]
 #[test]
 fn a_catalog_only_delta_route_takes_no_storage() {
@@ -1252,18 +1277,29 @@ fn every_secret_of_every_auth_variant_is_masked_in_a_read_out() {
     }
     #[cfg(feature = "delta")]
     for value in every_value("SECRET-VALUE") {
-        let azure = fluree_db_delta::AzureAuth::ClientSecret {
-            tenant_id: "PUBLIC-TENANT".into(),
-            client_id: "PUBLIC-CLIENT".into(),
-            client_secret: value,
-        };
-        match &azure {
-            fluree_db_delta::AzureAuth::ClientSecret { .. } => {}
+        let every_azure = [
+            fluree_db_delta::AzureAuth::ClientSecret {
+                tenant_id: "PUBLIC-TENANT".into(),
+                client_id: "PUBLIC-CLIENT".into(),
+                client_secret: value.clone(),
+            },
+            fluree_db_delta::AzureAuth::ClientCertificate {
+                tenant_id: "PUBLIC-TENANT".into(),
+                client_id: "PUBLIC-CLIENT".into(),
+                certificate: value,
+            },
+        ];
+        for azure in every_azure {
+            // A new variant must join the list above.
+            match &azure {
+                fluree_db_delta::AzureAuth::ClientSecret { .. }
+                | fluree_db_delta::AzureAuth::ClientCertificate { .. } => {}
+            }
+            let delta = json!({"root": "s3://b/t", "io": {"azure": azure}});
+            let out = read_out(GraphSourceType::Delta, &delta);
+            assert_redacted(&out, &delta);
+            assert!(out.contains("PUBLIC-TENANT"), "{out}");
         }
-        let delta = json!({"root": "s3://b/t", "io": {"azure": azure}});
-        let out = read_out(GraphSourceType::Delta, &delta);
-        assert_redacted(&out, &delta);
-        assert!(out.contains("PUBLIC-TENANT"), "{out}");
     }
 }
 

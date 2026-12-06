@@ -2380,7 +2380,8 @@ async fn publish_empty_mapping_source(fluree: &fluree_db_api::Fluree, name: &str
     let (_, empty) = mappings_that_define_nothing().into_iter().next().unwrap();
     let gs = format!("{name}:main");
     let cid = fluree
-        .content_store(&gs)
+        .graph_source_store(&gs)
+        .unwrap()
         .put(
             fluree_db_core::ContentKind::GraphSourceMapping,
             empty.as_bytes(),

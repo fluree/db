@@ -1,5 +1,5 @@
 use crate::binding::Binding;
-use fluree_db_binary_index::BinaryIndexStore;
+use fluree_db_binary_index::{BinaryIndexStore, TermView};
 use fluree_db_core::dict_novelty::{DictNovelty, StringDictNovelty, SubjectDictNovelty};
 use fluree_db_core::ids::DatatypeDictId;
 use fluree_db_core::o_type::{DecodeKind, OType};
@@ -7,14 +7,6 @@ use fluree_db_core::value_id::{ObjKey, ObjKind};
 use fluree_db_core::{DatatypeConstraint, FlakeValue, GraphId, Sid, NO_ARENA_GRAPH};
 use fluree_vocab::xsd_names;
 use std::sync::{Arc, OnceLock};
-
-fn encoded_i_val(o_i: u32) -> i32 {
-    if o_i == u32::MAX {
-        i32::MIN
-    } else {
-        o_i as i32
-    }
-}
 
 /// Encoded representation for an inline numeric o_type, or `None` if the type
 /// has no well-known `dt_id` and must stay on the materialized path.
@@ -64,7 +56,7 @@ pub(crate) fn inline_numeric_encoded_lit(
     o_type: u16,
     o_key: u64,
     p_id: u32,
-    o_i: u32,
+    o_i: u64,
     t: i64,
 ) -> Option<Binding> {
     inline_numeric_encoding(o_type).map(|(o_kind, dt_id)| Binding::EncodedLit {
@@ -73,7 +65,7 @@ pub(crate) fn inline_numeric_encoded_lit(
         p_id,
         dt_id,
         lang_id: 0,
-        i_val: encoded_i_val(o_i),
+        i_val: o_i,
         t,
         arena_g_id: NO_ARENA_GRAPH,
     })
@@ -94,7 +86,7 @@ pub(crate) fn late_materialized_object_binding(
     o_key: u64,
     p_id: u32,
     t: i64,
-    o_i: u32,
+    o_i: u64,
     op: Option<bool>,
     g_id: GraphId,
 ) -> Option<Binding> {
@@ -138,7 +130,7 @@ pub(crate) fn late_materialized_object_binding(
                 p_id,
                 dt_id,
                 lang_id,
-                i_val: encoded_i_val(o_i),
+                i_val: o_i,
                 t,
                 arena_g_id: NO_ARENA_GRAPH,
             })
@@ -149,7 +141,7 @@ pub(crate) fn late_materialized_object_binding(
             p_id,
             dt_id: DatatypeDictId::JSON.as_u16(),
             lang_id: 0,
-            i_val: encoded_i_val(o_i),
+            i_val: o_i,
             t,
             arena_g_id: NO_ARENA_GRAPH,
         }),
@@ -159,23 +151,44 @@ pub(crate) fn late_materialized_object_binding(
             p_id,
             dt_id: DatatypeDictId::VECTOR.as_u16(),
             lang_id: 0,
-            i_val: encoded_i_val(o_i),
+            i_val: o_i,
             t,
             arena_g_id: g_id,
         }),
-        // The arena holds overflow integers and decimals alike, so `dt_id` is
-        // a placeholder: decode, then resolve via
-        // `BinaryIndexStore::resolve_dt_id_sid_for_value`.
-        DecodeKind::NumBigArena => Some(Binding::EncodedLit {
-            o_kind: ObjKind::NUM_BIG.as_u8(),
+        DecodeKind::TripleTermDict => Some(Binding::EncodedLit {
+            o_kind: ObjKind::TRIPLE_TERM.as_u8(),
             o_key,
             p_id,
-            dt_id: DatatypeDictId::DECIMAL.as_u16(),
+            dt_id: 0,
             lang_id: 0,
-            i_val: encoded_i_val(o_i),
+            i_val: o_i,
             t,
-            arena_g_id: g_id,
+            arena_g_id: NO_ARENA_GRAPH,
         }),
+        // A typed `xsd:integer` or `xsd:decimal` carries its reserved
+        // `dt_id`. A by-value row (`NUM_BIG_OVERFLOW`, a `main` root) holds
+        // either, so it carries `NUM_BIG_BY_VALUE`, which
+        // `BinaryIndexStore::resolve_dt_id_sid_for_value` resolves from the
+        // decoded value. The other integer subtypes have no reserved `dt_id`
+        // and stay materialized, as `xsd:int` does.
+        DecodeKind::NumBigArena => {
+            let dt_id = match ot {
+                OType::NUM_BIG_INTEGER => DatatypeDictId::INTEGER,
+                OType::NUM_BIG_DECIMAL => DatatypeDictId::DECIMAL,
+                OType::NUM_BIG_OVERFLOW => DatatypeDictId::NUM_BIG_BY_VALUE,
+                _ => return None,
+            };
+            Some(Binding::EncodedLit {
+                o_kind: ObjKind::NUM_BIG.as_u8(),
+                o_key,
+                p_id,
+                dt_id: dt_id.as_u16(),
+                lang_id: 0,
+                i_val: o_i,
+                t,
+                arena_g_id: g_id,
+            })
+        }
         // Inline integer/float values whose datatype has a reserved dict id:
         // keep them encoded so they hash/compare/clone as cheap ints through
         // DISTINCT and joins, with materialization deferred to projection.
@@ -194,11 +207,18 @@ pub(crate) fn late_materialized_object_binding(
                 p_id,
                 dt_id,
                 lang_id: 0,
-                i_val: encoded_i_val(o_i),
+                i_val: o_i,
                 t,
                 arena_g_id: NO_ARENA_GRAPH,
             })
         }
+        // Inline decimals decode cheaply from `o_key` alone (no arena, unlike
+        // NUM_BIG), so we decline the encoded fast path and let the caller
+        // materialize a `FlakeValue::Decimal`. That keeps them on the ordinary
+        // value path for equality/aggregate surfaces, where they compare by
+        // canonical BigDecimal against decoded sources (VALUES, BIND, novelty,
+        // and arena-backed decimals on other roots).
+        DecodeKind::Decimal => None,
         _ => None,
     }
 }
@@ -340,6 +360,12 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
                         0,
                     )
                 }
+                // A link scan binds a term as its handle.
+                (FlakeValue::TripleTerm(term), _) => {
+                    let (_, handle) =
+                        crate::binary_scan::compose_term_handle(term, dicts.store, None).ok()?;
+                    (ObjKind::TRIPLE_TERM.as_u8(), handle, 0, 0)
+                }
                 _ => return None,
             };
             Some(Binding::EncodedLit {
@@ -348,7 +374,7 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
                 p_id: p_id.unwrap_or(0),
                 dt_id,
                 lang_id,
-                i_val: i32::MIN,
+                i_val: fluree_db_core::list_index::NONE,
                 t: t.unwrap_or(0),
                 arena_g_id: NO_ARENA_GRAPH,
             })
@@ -362,13 +388,13 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
 ///
 /// Every id a query binds comes from these two, and every lane resolves a
 /// term through them in one order, the persisted dictionary first, so a term
-/// has one id whichever lane met it. That includes the batched lanes, which
-/// bind a term minted since the last index by its novelty id while a plain
-/// scan, with novelty pending, decodes the same term: an equality surface
-/// that resolved decoded terms through the persisted dictionary alone would
-/// key the two apart. The batched lanes' key lookups and every equality
-/// surface resolve a decoded term through this; the scan's overlay
-/// translation keeps the same order on its own path.
+/// has one id whichever lane met it. A scan and the batched lanes bind a
+/// subject minted since the last index by its novelty id while the rows a
+/// scan cannot translate, VALUES and BIND carry the same term decoded: an
+/// equality surface that resolved decoded terms through the persisted
+/// dictionary alone would key the two apart. The batched lanes' key lookups,
+/// every equality surface and the scan's overlay translation
+/// (`resolve_subject_v3`) resolve a decoded term through this.
 #[derive(Clone, Copy)]
 pub(crate) struct TermDicts<'a> {
     store: &'a BinaryIndexStore,
@@ -453,6 +479,18 @@ impl<'a> TermDicts<'a> {
         }
     }
 
+    /// [`Self::new`] without asking the novelty layers whether they hold
+    /// anything: for a caller that resolves one term and builds this per
+    /// call, where that question costs as much as the lookup it would skip.
+    #[inline]
+    pub(crate) fn for_one_lookup(
+        store: &'a BinaryIndexStore,
+        novelty: Option<&'a DictNovelty>,
+    ) -> Self {
+        let novelty = novelty.filter(|dn| dn.is_initialized());
+        Self::from_layers(store, novelty, true, true)
+    }
+
     /// The execution context's dictionaries, for the lanes that resolve terms
     /// to ids. Equality surfaces use [`EqualityNorm`], which also declines
     /// cross-ledger execution.
@@ -483,15 +521,19 @@ impl<'a> TermDicts<'a> {
         self.novel_subjects?.find_subject(ns_code, name)
     }
 
-    /// The string-dictionary id of `value`, persisted first, then novelty.
+    /// The string-dictionary id of `value`, novelty first, then persisted.
     /// `None` also when the dictionary cannot be read.
+    ///
+    /// The novelty dictionary holds only strings the persisted one doesn't,
+    /// so the order changes no answer; a novelty string skips the persisted
+    /// lookup, which for a long string hashes it to probe for a key the tree
+    /// can't hold.
     #[inline]
     fn string_id(&self, value: &str) -> Option<u32> {
-        match self.store.find_string_id(value) {
-            Ok(Some(str_id)) => Some(str_id),
-            Ok(None) => self.novel_strings?.find_string(value),
-            Err(_) => None,
+        if let Some(str_id) = self.novel_strings.and_then(|n| n.find_string(value)) {
+            return Some(str_id);
         }
+        self.store.find_string_id(value).ok().flatten()
     }
 
     /// [`IriId`] of persisted predicate `p_id`'s IRI.
@@ -553,8 +595,8 @@ fn novelty_layers(novelty: Option<&DictNovelty>) -> (bool, bool) {
 ///
 /// The scan encodes one IRI as `EncodedPid` where a pattern reaches it as a
 /// predicate and as `EncodedSid` where it is a subject or object, and decoded
-/// producers (VALUES, BIND, scans with novelty pending) carry it as
-/// `Sid`/`Iri`. Every equality surface that keys IRIs by id goes through
+/// producers (VALUES, BIND, a scan's predicates with novelty pending) carry
+/// it as `Sid`/`Iri`. Every equality surface that keys IRIs by id goes through
 /// this, so the forms of one IRI key alike and no surface carries its own
 /// copy of the rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1012,6 +1054,70 @@ impl ScopeCrossing {
     }
 }
 
+/// An encoded binding's term, read through `terms`: an encoded subject or
+/// predicate as its `Sid`, an encoded literal as its value with datatype or
+/// language. A decoded binding is returned as it is.
+///
+/// The one decoder of encoded bindings: every reader that needs the term a
+/// binding names — aggregates, ORDER BY, the result formatters — goes
+/// through it, so an id minted since the last index decodes the same way
+/// everywhere.
+pub fn decode_binding(binding: &Binding, terms: &TermView) -> std::io::Result<Binding> {
+    let store = terms.store();
+    Ok(match binding {
+        Binding::EncodedSid { s_id, .. } => Binding::sid(terms.resolve_subject_sid(*s_id)?),
+        Binding::EncodedPid { p_id } => match store.resolve_predicate_iri(*p_id) {
+            Some(iri) => Binding::sid(store.encode_iri(iri)),
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("unknown predicate id {p_id}"),
+                ))
+            }
+        },
+        Binding::EncodedLit {
+            o_kind,
+            o_key,
+            p_id,
+            dt_id,
+            lang_id,
+            i_val,
+            t,
+            arena_g_id,
+        } => match terms.decode_value_from_kind(
+            *o_kind,
+            *o_key,
+            *p_id,
+            *dt_id,
+            *lang_id,
+            *arena_g_id,
+        )? {
+            FlakeValue::Ref(sid) => Binding::sid(sid),
+            val => {
+                let dtc = match store
+                    .decode_meta(*lang_id, *i_val)
+                    .and_then(|m| m.lang.map(Arc::from))
+                {
+                    Some(lang) => DatatypeConstraint::LangTag(lang),
+                    None => DatatypeConstraint::Explicit(
+                        store
+                            .resolve_dt_id_sid_for_value(*dt_id, &val)
+                            .unwrap_or_else(|| Sid::new(0, "")),
+                    ),
+                };
+                Binding::Lit {
+                    val,
+                    dtc,
+                    t: Some(*t),
+                    op: None,
+                    p_id: Some(*p_id),
+                }
+            }
+        },
+        _ => binding.clone(),
+    })
+}
+
 /// Build a materialized object binding for the binary scan path.
 ///
 /// `op` mirrors the meaning in `late_materialized_object_binding`: it is
@@ -1081,11 +1187,10 @@ mod tests {
             vec![encoded.clone(), decoded.clone()]
         );
 
-        let dir = std::env::temp_dir().join(format!("scope-leave-{}", std::process::id()));
         let decoding = ScopeCrossing {
             enter: None,
             leave: Some(fluree_db_binary_index::TermView::new(
-                std::sync::Arc::new(fluree_db_binary_index::BinaryIndexStore::empty(dir)),
+                std::sync::Arc::new(fluree_db_binary_index::BinaryIndexStore::empty()),
                 None,
             )),
         };
@@ -1159,11 +1264,10 @@ mod tests {
             &[Binding::Unbound, Binding::Unbound]
         );
 
-        let dir = std::env::temp_dir().join(format!("scope-leave-batch-{}", std::process::id()));
         let decoding = ScopeCrossing {
             enter: None,
             leave: Some(fluree_db_binary_index::TermView::new(
-                std::sync::Arc::new(fluree_db_binary_index::BinaryIndexStore::empty(dir)),
+                std::sync::Arc::new(fluree_db_binary_index::BinaryIndexStore::empty()),
                 None,
             )),
         };
@@ -1184,7 +1288,7 @@ mod tests {
             12_345,
             7,
             0,
-            u32::MAX,
+            fluree_db_core::list_index::NONE,
             None,
             0,
         )
@@ -1204,13 +1308,33 @@ mod tests {
     }
 
     #[test]
+    fn late_materialized_object_binding_declines_inline_decimal() {
+        // Inline decimals decode cheaply, so the encoded fast path declines and
+        // the caller materializes a FlakeValue::Decimal — they never become an
+        // EncodedLit (which would need every equality surface to learn NUM_DEC).
+        use fluree_db_core::value_id::ObjKey;
+        let binding = late_materialized_object_binding(
+            OType::XSD_DECIMAL_INLINE.as_u16(),
+            ObjKey::encode_decimal(&"19.99".parse().unwrap())
+                .unwrap()
+                .as_u64(),
+            7,
+            0,
+            fluree_db_core::list_index::NONE,
+            None,
+            0,
+        );
+        assert!(binding.is_none());
+    }
+
+    #[test]
     fn late_materialized_object_binding_keeps_datetime_encoded() {
         let binding = late_materialized_object_binding(
             OType::XSD_DATE_TIME.as_u16(),
             98_765,
             11,
             0,
-            u32::MAX,
+            fluree_db_core::list_index::NONE,
             None,
             0,
         )
@@ -1239,9 +1363,16 @@ mod tests {
             (OType::FULLTEXT, DatatypeDictId::FULL_TEXT, 0),
             (OType::lang_string(3), DatatypeDictId::LANG_STRING, 3),
         ] {
-            let binding =
-                late_materialized_object_binding(o_type.as_u16(), 42, 5, 0, u32::MAX, None, 0)
-                    .unwrap_or_else(|| panic!("{o_type:?} should stay encoded"));
+            let binding = late_materialized_object_binding(
+                o_type.as_u16(),
+                42,
+                5,
+                0,
+                fluree_db_core::list_index::NONE,
+                None,
+                0,
+            )
+            .unwrap_or_else(|| panic!("{o_type:?} should stay encoded"));
             assert!(
                 matches!(
                     binding,
@@ -1276,8 +1407,16 @@ mod tests {
                 "{o_type:?} is expected to be a string-dictionary type"
             );
             assert!(
-                late_materialized_object_binding(o_type.as_u16(), 42, 5, 0, u32::MAX, None, 0)
-                    .is_none(),
+                late_materialized_object_binding(
+                    o_type.as_u16(),
+                    42,
+                    5,
+                    0,
+                    fluree_db_core::list_index::NONE,
+                    None,
+                    0
+                )
+                .is_none(),
                 "{o_type:?} must not borrow another datatype's dictionary id"
             );
         }
@@ -1292,8 +1431,16 @@ mod tests {
         use crate::binding::is_string_dict_term;
 
         for o_type in [OType::XSD_STRING, OType::FULLTEXT, OType::lang_string(1)] {
-            let b = late_materialized_object_binding(o_type.as_u16(), 1, 1, 0, u32::MAX, None, 0)
-                .unwrap_or_else(|| panic!("{o_type:?} should stay encoded"));
+            let b = late_materialized_object_binding(
+                o_type.as_u16(),
+                1,
+                1,
+                0,
+                fluree_db_core::list_index::NONE,
+                None,
+                0,
+            )
+            .unwrap_or_else(|| panic!("{o_type:?} should stay encoded"));
             assert!(is_string_dict_term(&b), "encoded {o_type:?}");
         }
         // What the decode lane declines arrives materialized, and the mirror
@@ -1312,7 +1459,7 @@ mod tests {
             1,
             1,
             0,
-            u32::MAX,
+            fluree_db_core::list_index::NONE,
             None,
             0,
         )

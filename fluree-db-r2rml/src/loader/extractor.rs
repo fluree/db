@@ -865,12 +865,13 @@ fn constant_graph(iri: String) -> Option<GraphMap> {
 }
 
 /// The key the subject index files a node under (an IRI, or a blank node's
-/// label), or `None` for a literal, which is never a subject.
+/// label), or `None` for a literal or a triple term, which a mapping never
+/// describes.
 fn node_key(term: &Term) -> Option<&str> {
     match term {
         Term::Iri(iri) => Some(iri),
         Term::BlankNode(blank) => Some(blank.as_str()),
-        Term::Literal { .. } => None,
+        Term::Literal { .. } | Term::TripleTerm(_) => None,
     }
 }
 
@@ -888,6 +889,7 @@ fn describe_term(term: &Term) -> String {
         Term::Iri(iri) => format!("IRI <{iri}>"),
         Term::BlankNode(_) => "a blank node".to_string(),
         Term::Literal { value, .. } => format!("literal \"{}\"", value.lexical()),
+        Term::TripleTerm(_) => format!("triple term {term}"),
     }
 }
 

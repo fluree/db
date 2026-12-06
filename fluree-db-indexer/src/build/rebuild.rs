@@ -39,6 +39,38 @@ fn dedicated_rebuild_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Where `ledger_id`'s rebuilds keep their session directories: a local
+/// scratch directory keyed by the ledger id, not a storage key.
+fn session_root(data_dir: Option<&std::path::Path>, ledger_id: &str) -> std::path::PathBuf {
+    let data_dir = data_dir.map_or_else(
+        || std::env::temp_dir().join("fluree-index"),
+        std::path::Path::to_path_buf,
+    );
+    let ledger_id_path = match fluree_db_core::LedgerId::parse(ledger_id) {
+        Ok(id) => format!("{}/{}", id.name(), id.branch()),
+        Err(_) => ledger_id.replace(':', "/"),
+    };
+    data_dir.join(ledger_id_path)
+}
+
+/// Remove `ledger_id`'s rebuild session directories, under `data_dir` (the
+/// system temp directory when `None`), whose process is no longer running:
+/// a crash's, holding plaintext ledger content. A directory not named for a
+/// process is left alone. Returns how many it removed.
+pub fn clear_rebuild_residue(
+    data_dir: Option<&std::path::Path>,
+    ledger_id: &str,
+) -> std::io::Result<usize> {
+    let root = session_root(data_dir, ledger_id);
+    let mut removed = 0;
+    for kind in ["tmp_import", "index"] {
+        removed += fluree_db_core::process::clear_ended(&root.join(kind), |name| {
+            name.split_once('-')?.0.parse().ok()
+        })?;
+    }
+    Ok(removed)
+}
+
 /// The rebuild's session directories, removed when dropped.
 ///
 /// Both trees hold plaintext ledger content — sorted commit runs, dictionaries,
@@ -106,6 +138,25 @@ pub async fn rebuild_index_from_commits_with_store<C>(
 where
     C: ContentStore + Clone + Send + Sync + 'static,
 {
+    rebuild_from_store(commit_store, tracker, ledger_id, record, config)
+        .await
+        .map(|result| IndexResult {
+            basis: record.write_basis(),
+            ..result
+        })
+}
+
+async fn rebuild_from_store<C>(
+    commit_store: C,
+    tracker: fluree_db_core::tracking::Tracker,
+    ledger_id: &str,
+    record: &fluree_db_nameservice::NsRecord,
+    config: IndexerConfig,
+) -> Result<IndexResult>
+where
+    C: ContentStore + Clone + Send + Sync + 'static,
+{
+    use crate::run_index::resolve::link_synth::AttachmentOp;
     use futures::stream::StreamExt;
     use run_index::resolver::{RebuildChunk, SharedResolverState};
     use run_index::spool::SortedCommitInfo;
@@ -115,36 +166,24 @@ where
         .clone()
         .ok_or(IndexerError::NoCommits)?;
 
-    // Determine output directory for binary index artifacts
-    let staging_in_temp = config.data_dir.is_none();
-    let data_dir = config
-        .data_dir
-        .unwrap_or_else(|| std::env::temp_dir().join("fluree-index"));
-    if staging_in_temp && !commit_store.permits_plaintext_cache() {
-        tracing::warn!(
-            ledger = %ledger_id,
-            ?data_dir,
-            "encrypted storage: index build staging defaults to the system temp directory; \
-             set IndexerConfig::data_dir to a directory on an encrypted volume"
-        );
+    let ledger_dir = session_root(config.data_dir.as_deref(), ledger_id);
+    // A crashed rebuild's sessions stay on a persistent directory until
+    // something clears them, so clear this ledger's before staging another.
+    match clear_rebuild_residue(config.data_dir.as_deref(), ledger_id) {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "cleared crashed rebuild sessions"),
+        Err(e) => tracing::warn!(%e, "failed to clear crashed rebuild sessions"),
     }
-    let ledger_id_path = fluree_db_core::address_path::ledger_id_to_path_prefix(ledger_id)
-        .unwrap_or_else(|_| ledger_id.replace(':', "/"));
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let run_dir = data_dir
-        .join(&ledger_id_path)
-        .join("tmp_import")
-        .join(&session_id);
+    // Named for this process, so another can tell a crash's left behind.
+    let session_id = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let run_dir = ledger_dir.join("tmp_import").join(&session_id);
     // Scope the staging index dir to this rebuild's session too. Both dirs hold
     // ephemeral, content-addressed artifacts that are read back and uploaded to
     // the ContentStore; the canonical data lives in the CAS afterward. Without
     // the session_id, concurrent rebuilds of the same ledger share one on-disk
     // staging tree and a non-atomic `std::fs::write` can be observed mid-write
     // by the other rebuild's upload read-back, surfacing as a CID mismatch.
-    let index_dir = data_dir
-        .join(&ledger_id_path)
-        .join("index")
-        .join(&session_id);
+    let index_dir = ledger_dir.join("index").join(&session_id);
 
     tracing::info!(
         %head_commit_id,
@@ -222,22 +261,22 @@ where
                 tracing::debug_span!("commit_chain_walk", commits = tracing::field::Empty)
                     .entered();
             let walk_started = std::time::Instant::now();
-            let (commit_cids, ledger_split_mode, lifecycles) = {
+            let (commit_cids, ledger_split_mode, lifecycles, last_by_value_t) = {
                 // stop_at_t=0 collects all commits (t starts at 1).
-                let (dag, split_mode, lifecycles) =
-                    fluree_db_core::collect_first_parent_cids_with_split_mode(
-                        &content_store,
-                        &head_commit_id,
-                        0,
-                    )
-                    .await?;
+                let walk = fluree_db_core::collect_first_parent_cids_with_split_mode(
+                    &content_store,
+                    &head_commit_id,
+                    0,
+                )
+                .await?;
 
                 // Sorted by t descending; reverse for chronological (genesis-first).
-                let cids: Vec<ContentId> = dag.into_iter().rev().map(|(_, cid)| cid).collect();
+                let cids: Vec<ContentId> =
+                    walk.commits.into_iter().rev().map(|(_, cid)| cid).collect();
                 // Graph lifecycles, likewise oldest first.
                 let lifecycles: Vec<fluree_db_core::CommitGraphLifecycle> =
-                    lifecycles.into_iter().rev().collect();
-                (cids, split_mode, lifecycles)
+                    walk.lifecycles.into_iter().rev().collect();
+                (cids, walk.split_mode, lifecycles, walk.last_by_value_t)
             };
             _span_a.record("commits", commit_cids.len());
             tracing::info!(
@@ -276,6 +315,12 @@ where
             _span_b.record("fetch_concurrency", fetch_concurrency);
 
             let mut shared = SharedResolverState::new_for_ledger(&ledger_id);
+            // A full rebuild writes a fresh root, so it adopts the inline-decimal
+            // format: small exact decimals encode inline, the rest fall back to
+            // the arena. Existing ledgers keep their format until reindexed.
+            shared.decimal_encoding = fluree_db_core::DecimalEncoding::InlineWhenFits;
+            // Rebuilds resolve the term ordinals in Phase C, so links are synthesized.
+            shared.link_synth.enable();
 
             // Pre-insert rdf:type into predicate dictionary so class tracking
             // works from the very first commit.
@@ -308,12 +353,19 @@ where
 
             // Enable schema hierarchy extraction during resolution.
             shared.schema_hook = Some(crate::stats::SchemaExtractor::new());
+            // Every commit is read in order, so the retractions of big
+            // integers staged by value can be told what they retract. Kept
+            // through the last such commit only; a ledger with none (any
+            // ledger this release created) keeps nothing.
+            if last_by_value_t.is_some() {
+                shared.big_integers = Some(Default::default());
+            }
 
             // What a graph held before its latest drop is not indexed: the
             // commits keep it, the index does not (see `Commit::graph_drops`).
             let graph_floors =
                 crate::run_index::build::incremental_resolve::graph_floors(&lifecycles, &shared);
-            shared.set_graph_floors(graph_floors.clone());
+            shared.set_graph_floors(graph_floors);
 
             let chunk_max_flakes: u64 = 5_000_000; // ~5M flakes per chunk
             let mut chunk = RebuildChunk::new();
@@ -371,13 +423,17 @@ where
                 }
 
                 let resolved = shared
-                    .resolve_commit_into_chunk(&bytes, &cid.digest_hex(), &mut chunk)
+                    .resolve_commit_into_chunk(&bytes, &cid.address_digest(), &mut chunk)
                     .map_err(|e| match e {
                         run_index::ResolverError::Unindexable(_) => {
                             IndexerError::Unindexable(format!("commit {cid}: {e}"))
                         }
                         e => IndexerError::StorageRead(e.to_string()),
                     })?;
+
+                if last_by_value_t.is_some_and(|last| i64::from(resolved.t) >= last) {
+                    shared.big_integers = None;
+                }
 
                 // Accumulate totals
                 total_commit_size += resolved.size;
@@ -420,6 +476,20 @@ where
                 }
             }
 
+            // A reasoning index's derived facts follow the last commit, at its `t`.
+            if let Some(derived) = config.derived_facts.as_deref() {
+                let resolved = shared
+                    .resolve_derived_into_chunk(derived, &mut chunk)
+                    .map_err(|e| match e {
+                        run_index::ResolverError::Unindexable(_) => {
+                            IndexerError::Unindexable(format!("derived facts: {e}"))
+                        }
+                        e => IndexerError::StorageRead(e.to_string()),
+                    })?;
+                total_asserts += resolved.asserts as u64;
+                total_retracts += resolved.retracts as u64;
+            }
+
             // Push final chunk if non-empty.
             if !chunk.is_empty() {
                 let spatial_end = shared
@@ -458,12 +528,31 @@ where
             let mut subject_dicts = Vec::with_capacity(chunks.len());
             let mut string_dicts = Vec::with_capacity(chunks.len());
             let mut chunk_records: Vec<Vec<RunRecord>> = Vec::with_capacity(chunks.len());
+            let mut chunk_terms: Vec<Vec<RunRecord>> = Vec::with_capacity(chunks.len());
+            let mut chunk_attachments: Vec<Vec<AttachmentOp>> = Vec::with_capacity(chunks.len());
 
             for chunk in chunks {
                 subject_dicts.push(chunk.subjects);
                 string_dicts.push(chunk.strings);
                 chunk_records.push(chunk.records);
+                chunk_terms.push(chunk.terms);
+                chunk_attachments.push(chunk.attachments);
             }
+            // Every chunk's attachment ops, global ids, for one replay after
+            // the loop: a reifier's ops span chunks.
+            let mut all_attachments: Vec<AttachmentOp> = Vec::new();
+
+            // Triple-term interning happens here, once ids are global: the
+            // registry gives each term entry its `o_type`, the builder its
+            // handle. Custom datatypes are all known after Phase B.
+            let term_registry = {
+                let reserved = fluree_db_core::DatatypeDictId::RESERVED_COUNT as usize;
+                let custom: Vec<String> = (reserved..shared.datatypes.len() as usize)
+                    .filter_map(|i| shared.datatypes.resolve(i as u32).map(str::to_string))
+                    .collect();
+                fluree_db_core::o_type_registry::OTypeRegistry::new(&custom)
+            };
+            let mut term_builder = fluree_db_binary_index::dict::TermDictBuilder::new();
 
             let (subject_merge, subject_remaps) =
                 run_index::dict_merge::merge_subject_dicts(&subject_dicts);
@@ -597,8 +686,50 @@ where
                     // else: inline types, no remap needed
                 }
 
+                // Term entries get the same remap; link records then trade
+                // their ordinal for the global handle.
+                let terms = &mut chunk_terms[ci];
+                for term in terms.iter_mut() {
+                    crate::run_index::resolve::resolver::remap_term_record(
+                        term, s_remap, str_remap,
+                    )
+                    .map_err(|e| IndexerError::StorageWrite(format!("chunk {ci}: {e}")))?;
+                }
+                let mut attachments = std::mem::take(&mut chunk_attachments[ci]);
+                for op in &mut attachments {
+                    op.remap(s_remap, str_remap)
+                        .map_err(|e| IndexerError::StorageWrite(format!("chunk {ci}: {e}")))?;
+                }
+                all_attachments.append(&mut attachments);
+
+                let handles = crate::run_index::resolve::resolver::intern_chunk_terms(
+                    terms,
+                    &term_registry,
+                    &mut |keys| {
+                        keys.iter()
+                            .map(|&k| term_builder.get_or_insert(k))
+                            .collect()
+                    },
+                )
+                .map_err(|e| IndexerError::StorageWrite(format!("chunk {ci}: {e}")))?;
+                let triple_term = fluree_db_core::value_id::ObjKind::TRIPLE_TERM.as_u8();
+                for record in records.iter_mut() {
+                    if record.o_kind != triple_term {
+                        continue;
+                    }
+                    record.o_key = *handles.get(record.o_key as usize).ok_or_else(|| {
+                        IndexerError::StorageWrite(format!(
+                            "term ordinal {} out of range in chunk {ci}",
+                            record.o_key
+                        ))
+                    })?;
+                }
+
                 // Sort by (g_id, SPOT).
                 records.sort_unstable_by(fluree_db_binary_index::format::run_record::cmp_g_spot);
+                let graph_events = crate::run_index::build::graph_scope::graph_event_counts(
+                    records.iter().map(|r| (r.g_id, r.op)),
+                );
 
                 // Write sorted commit file (.fsc) via SpoolWriter.
                 let fsc_path = commits_dir.join(format!("chunk_{ci:05}.fsc"));
@@ -613,7 +744,8 @@ where
                     .finish()
                     .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
 
-                // Extract rdf:type edges into .types sidecar (for ClassBitsetTable).
+                // Extract rdf:type events into .types sidecar (for ClassBitsetTable),
+                // retractions too, which building the membership nets.
                 // Records are already global IDs, so sidecar entries are global too.
                 let ref_id = fluree_db_core::value_id::ObjKind::REF_ID.as_u8();
                 let types_path = commits_dir.join(format!("chunk_{ci:05}.types"));
@@ -622,19 +754,24 @@ where
                         .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
                     let mut bw = std::io::BufWriter::new(file);
                     for record in records.iter() {
-                        if record.p_id == rdf_type_p_id && record.o_kind == ref_id && record.op == 1
-                        {
-                            std::io::Write::write_all(&mut bw, &record.g_id.to_le_bytes())
-                                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-                            std::io::Write::write_all(&mut bw, &record.s_id.as_u64().to_le_bytes())
-                                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-                            std::io::Write::write_all(&mut bw, &record.o_key.to_le_bytes())
-                                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+                        if record.p_id == rdf_type_p_id && record.o_kind == ref_id {
+                            crate::run_index::build::build_from_commits::write_type_event(
+                                &mut bw, record,
+                            )
+                            .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
                         }
                     }
                     std::io::Write::flush(&mut bw)
                         .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
                 }
+
+                // The chunk is on disk; release its buffers now rather than
+                // after the loop, so the peak is one chunk plus the link
+                // replay, not every chunk.
+                records.clear();
+                records.shrink_to_fit();
+                terms.clear();
+                terms.shrink_to_fit();
 
                 sorted_commit_infos.push(SortedCommitInfo {
                     path: fsc_path,
@@ -645,13 +782,60 @@ where
                     string_count: string_dicts[ci].len() as u64,
                     types_map_path: Some(types_path),
                     duplicates_removed: 0,
+                    term_table: None,
+                    graph_events,
                 });
             }
+
+            // Link records: replay every reifier's attachment history from
+            // nothing, streamed straight into one more sorted commit file.
+            let links_emitted = if all_attachments.is_empty() {
+                0
+            } else {
+                let link_ids = shared.link_synth.link_ids().ok_or_else(|| {
+                    IndexerError::StorageWrite("attachment ops without link ids".into())
+                })?;
+                let ci = chunk_records.len();
+                let fsc_path = commits_dir.join("links.fsc");
+                let mut spool_writer = run_index::spool::SpoolWriter::new(&fsc_path, ci)
+                    .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+                let emitted = crate::run_index::resolve::link_synth::replay_attachments(
+                    &mut all_attachments,
+                    |_, _| [None; 3],
+                    &term_registry,
+                    link_ids,
+                    &mut |key| term_builder.get_or_insert(key),
+                    &mut |record| spool_writer.push(&record),
+                )
+                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+                drop(all_attachments);
+                let spool_info = spool_writer
+                    .finish()
+                    .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+                if emitted > 0 {
+                    sorted_commit_infos.push(SortedCommitInfo {
+                        path: fsc_path,
+                        record_count: spool_info.record_count,
+                        byte_len: spool_info.byte_len,
+                        chunk_idx: ci,
+                        subject_count: 0,
+                        string_count: 0,
+                        types_map_path: None,
+                        duplicates_removed: 0,
+                        term_table: None,
+                        graph_events: Vec::new(),
+                    });
+                } else {
+                    let _ = std::fs::remove_file(&fsc_path);
+                }
+                emitted
+            };
 
             // Records are persisted to .fsc files on disk — free the in-memory
             // copies immediately. For large datasets (e.g. 60M flakes) this
             // reclaims ~2-6 GB of heap before the index build phase.
             drop(chunk_records);
+            drop(chunk_terms);
             drop(subject_remaps);
             drop(string_remaps);
             drop(subject_dicts);
@@ -773,10 +957,10 @@ where
             // Collect all graph IDs: g_id 0 (default) + named graphs (1+).
             // Graph IRI list maps dict_index → graph IRI, where g_id = dict_index + 1
             // (g_id=0 is always the default graph, g_id=1 is always txn-meta).
-            let all_g_ids: Vec<u16> = {
-                let mut ids = vec![0u16]; // default graph
+            let all_g_ids: Vec<fluree_db_core::GraphId> = {
+                let mut ids = vec![0]; // default graph
                 for g_idx in 0..shared.graphs.len() {
-                    let g_id = (g_idx + 1) as u16;
+                    let g_id = (g_idx + 1) as fluree_db_core::GraphId;
                     if !ids.contains(&g_id) {
                         ids.push(g_id);
                     }
@@ -784,9 +968,39 @@ where
                 ids
             };
 
+            // Small user named graphs share the pooled tree, built in one pass
+            // with their history; the default graph, the system graphs and
+            // large named graphs keep a tree each.
+            let user_g_ids: Vec<fluree_db_core::GraphId> = all_g_ids
+                .iter()
+                .copied()
+                .filter(|&g| g >= fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID)
+                .collect();
+            let placement = crate::run_index::build::graph_scope::PlacementPolicy::new(
+                &config.graph_placement,
+                |iri| shared.graphs.get(iri).map(|id| id + 1),
+            );
+            let (_, pooled_g_ids) = crate::run_index::build::graph_scope::place_named_graphs(
+                &placement,
+                &user_g_ids,
+                &sorted_commit_infos,
+            );
+            let pool = (!pooled_g_ids.is_empty()).then(|| {
+                std::sync::Arc::new(crate::run_index::build::graph_scope::PoolGraphs::new(
+                    pooled_g_ids.iter().copied(),
+                ))
+            });
+            let builds: Vec<(fluree_db_core::GraphId, Option<std::sync::Arc<_>>)> = all_g_ids
+                .iter()
+                .copied()
+                .filter(|g| !pool.as_ref().is_some_and(|p| p.contains(*g)))
+                .map(|g| (g, None))
+                .chain(pool.clone().map(|p| (0, Some(p))))
+                .collect();
+
             tracing::info!(
                 graph_count = all_g_ids.len(),
-                g_ids = ?all_g_ids,
+                pooled = pooled_g_ids.len(),
                 "V3 rebuild: building indexes for all graphs"
             );
 
@@ -800,8 +1014,11 @@ where
             let mut total_remap_ms = 0u128;
             let mut total_build_ms = 0u128;
 
-            for &g_id in &all_g_ids {
-                let v3_run_dir = run_dir.join(format!("v3_runs_g{g_id}"));
+            for (g_id, build_pool) in builds {
+                let v3_run_dir = match build_pool {
+                    Some(_) => run_dir.join("v3_runs_pool"),
+                    None => run_dir.join(format!("v3_runs_g{g_id}")),
+                };
                 std::fs::create_dir_all(&v3_run_dir)
                     .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
 
@@ -810,7 +1027,12 @@ where
                     index_dir: index_dir.clone(),
                     g_id,
                     leaflet_target_rows: config.leaflet_rows,
-                    leaf_target_rows: config.leaflet_rows * config.leaflets_per_leaf,
+                    leaf_target_rows: match build_pool {
+                        Some(_) => crate::run_index::build::graph_scope::pooled_leaf_rows(
+                            config.leaflet_rows,
+                        ),
+                        None => config.leaf_rows,
+                    },
                     zstd_level: 1,
                     run_budget_bytes: config.run_budget_bytes,
                     worker_count: 1,
@@ -825,6 +1047,12 @@ where
                     remap_progress: None,
                     build_progress: None,
                     stage_marker: None,
+                    term_builder: None,
+                    history_drop: match build_pool {
+                        Some(_) => shared.pool_history_drop(&config.history_suppression),
+                        None => shared.history_drop_for(&config.history_suppression, g_id),
+                    },
+                    pool: build_pool.clone(),
                 };
 
                 let v3_result = crate::build_indexes_from_remapped_commits(
@@ -843,7 +1071,7 @@ where
                     "Phase D-V3: graph indexes built"
                 );
 
-                if g_id == 0 {
+                if g_id == 0 && build_pool.is_none() {
                     total_rows = v3_result.total_rows;
                 }
                 total_remap_ms += v3_result.remap_elapsed.as_millis();
@@ -899,6 +1127,7 @@ where
                 .get_or_insert("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
 
             // ---- Pass 1: HLL sketches (all records, no ordering needed) ----
+            let pass1_started = std::time::Instant::now();
             let mut stats_hook = crate::stats::IdStatsHook::new_hll_only();
             stats_hook.set_rdf_type_p_id(rdf_type_p_id);
 
@@ -915,6 +1144,8 @@ where
                     stats_hook.observe_record(&sr);
                 }
             }
+            let pass1_ms = pass1_started.elapsed().as_millis() as u64;
+            let pass2_started = std::time::Instant::now();
 
             // ---- Pass 2: Streaming class stats via k-way merge ----
             //
@@ -930,7 +1161,7 @@ where
                 crate::run_index::build::ClassMembership::build_from_global_types(&types_paths)
                     .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
 
-            let spot_class_stats = {
+            let (spot_class_stats, live_term_rows) = {
                 use crate::run_index::build::SpotClassStatsCollector;
                 use crate::run_index::runs::spool::V1SpoolMergeAdapter;
                 use fluree_db_binary_index::format::run_record_v2::cmp_v2_g_spot;
@@ -959,40 +1190,75 @@ where
                 // per identity group (highest t, and at one t the assert): an
                 // assertion is a fact the index holds. Feed it to the collector
                 // and count it.
+                //
+                // Link counts come from here, not from pass 1: a commit chain can
+                // re-assert a live link (a bulk import restating an annotation),
+                // which pass 1 counts once per copy.
+                let mut live_term_rows: std::collections::BTreeMap<(u32, u32), u64> =
+                    std::collections::BTreeMap::new();
                 while let Some((winner, op)) = merge
                     .next_deduped()
                     .map_err(|e| IndexerError::StorageWrite(e.to_string()))?
                 {
                     if op == 1 {
+                        if fluree_db_core::o_type::OType::from_u16(winner.o_type)
+                            == fluree_db_core::o_type::OType::TRIPLE_TERM
+                        {
+                            let inner = fluree_db_core::triple_term::term_handle_p_id(winner.o_key);
+                            *live_term_rows.entry((winner.p_id, inner)).or_insert(0) += 1;
+                        }
                         collector.on_record(&winner);
                         stats_hook.count_present(&crate::stats::stats_record_from_v2(&winner, op));
                     }
                 }
+                let live_term_rows: Vec<(u32, u32, u64)> = live_term_rows
+                    .into_iter()
+                    .map(|((p_id, inner), n)| (p_id, inner, n))
+                    .collect();
 
-                collector.finish()
+                (collector.finish(), live_term_rows)
             };
 
-            // Upload HLL sketches (counts included) to CAS.
-            let sketch_ref = super::upload::upload_stats_sketch(
-                &content_store,
-                commit_t,
-                stats_hook.properties(),
-            )
-            .await?
-            .map(|(cid, _)| cid);
+            let pass2_ms = pass2_started.elapsed().as_millis() as u64;
 
-            // Finalize HLL stats (no per-subject maps to move — hll_only mode).
-            let id_stats_result = stats_hook.finalize();
+            // Finalize, then write every entry with its HLLs to the
+            // statistics store: one hot object while they are few, else
+            // base segments.
+            let entries = stats_hook.properties().len();
+            let mut id_stats_result = stats_hook.finalize();
+            let registers = std::mem::take(&mut id_stats_result.registers);
+            let store_started = std::time::Instant::now();
+            let segments = crate::stats::encode_stats_segments(
+                &id_stats_result.graphs,
+                &registers,
+                config.stats_compaction.segment_target_entries,
+            )?;
+            drop(registers);
+            let (stats_store, store_bytes) =
+                crate::stats::put_build_store(&content_store, segments, &config.stats_compaction)
+                    .await?;
+            tracing::debug!(
+                pass1_ms,
+                pass2_ms,
+                entries,
+                segments = stats_store.segments.len(),
+                store_bytes,
+                store_write_ms = store_started.elapsed().as_millis() as u64,
+                "Phase D-V3 stats: passes complete"
+            );
 
             // ---- Build IndexStats for FIR6 root ----
-            let trie_for_stats =
-                fluree_db_core::PrefixTrie::from_namespace_codes(&shared.ns_prefixes);
-            let db_stats = {
+            let stats_encoder = fluree_db_core::StatsIriEncoder::from_namespace_codes(
+                &shared.ns_prefixes,
+                ledger_split_mode,
+            );
+            let graph_count;
+            let mut db_stats = {
                 use fluree_db_core::index_stats as is;
 
                 let properties = crate::stats::aggregate_property_entries_from_graphs(
                     &id_stats_result.graphs,
-                    &trie_for_stats,
+                    &stats_encoder,
                     |p_id| shared.predicates.resolve(p_id).map(ToString::to_string),
                 );
 
@@ -1000,11 +1266,7 @@ where
                 // existing build_class_stat_entries() (shared with import path).
                 let predicate_sids: Vec<(u16, String)> = (0..shared.predicates.len())
                     .map(|p_id| {
-                        let iri = shared.predicates.resolve(p_id).unwrap_or("");
-                        match trie_for_stats.longest_match(iri) {
-                            Some((code, prefix_len)) => (code, iri[prefix_len..].to_string()),
-                            None => (0u16, iri.to_string()),
-                        }
+                        stats_encoder.encode_parts(shared.predicates.resolve(p_id).unwrap_or(""))
                     })
                     .collect();
 
@@ -1028,39 +1290,66 @@ where
                 )
                 .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
 
-                // Attach class stats onto per-graph stats entries.
-                let mut final_graphs = id_stats_result.graphs;
-                for g in &mut final_graphs {
-                    if let Some(mut classes) = per_graph_classes.remove(&g.g_id) {
-                        classes.sort_by(|a, b| a.class_sid.cmp(&b.class_sid));
-                        g.classes = Some(classes);
-                    }
-                }
+                // Class tables stay in the root, per graph; the per-graph
+                // property stats are the store's, or inline (below).
+                let graph_classes = crate::stats::graph_class_tables(
+                    &id_stats_result.graphs,
+                    &mut per_graph_classes,
+                );
+                let root_classes = crate::stats::union_graph_class_tables(&graph_classes);
+                let links = crate::stats::link_stat_entries(
+                    &live_term_rows,
+                    shared.predicates.get(fluree_vocab::rdf::REIFIES),
+                    |p_id| {
+                        predicate_sids
+                            .get(p_id as usize)
+                            .cloned()
+                            .unwrap_or_default()
+                    },
+                );
 
-                let root_classes =
-                    fluree_db_core::index_stats::union_per_graph_classes(&final_graphs);
-
-                is::IndexStats {
+                graph_count = id_stats_result.graphs.len();
+                let mut stats = is::IndexStats {
+                    graph_classes: Some(
+                        graph_classes
+                            .into_iter()
+                            .map(|(g_id, classes)| (g_id, classes.into()))
+                            .collect(),
+                    ),
                     flakes: id_stats_result.total_flakes,
                     size: total_commit_size,
                     properties: Some(properties),
                     classes: root_classes,
-                    graphs: Some(final_graphs),
+                    graphs: None,
                     // A full rebuild walks the entire commit chain from
                     // genesis, feeding every record — asserts and retracts,
                     // including facts later retracted — through the stats
                     // hook, so the historical tag sets cover every `t` the
                     // ledger has ever had.
                     historical_since_t: Some(0),
+                    links: Some(links),
+                    class_placement: Default::default(),
+                };
+                if crate::stats::inline_graph_stats(&stats_store.segments) {
+                    stats.fill_graphs(crate::stats::finalized_graph_stats(&id_stats_result.graphs));
                 }
+                stats
             };
 
             tracing::info!(
                 total_flakes = db_stats.flakes,
                 property_count = db_stats.properties.as_ref().map_or(0, std::vec::Vec::len),
-                graph_count = db_stats.graphs.as_ref().map_or(0, std::vec::Vec::len),
+                graph_count,
                 "Phase D-V3 stats: collected"
             );
+            // Class tables past the root's budget go to the statistics store.
+            let class_store = crate::stats::place_class_tables(
+                &content_store,
+                &mut db_stats,
+                &config.stats_compaction,
+            )
+            .await?
+            .map(|(refs, _)| refs);
 
             // Phase E-V3: Upload V3 artifacts to CAS.
             let v3_uploaded =
@@ -1069,10 +1358,32 @@ where
                     .await?;
 
             // Phase F-V3: Upload dicts + assemble FIR6 root.
-            let uploaded_dicts =
-                upload_dicts_from_disk(&content_store, &run_dir, &shared.ns_prefixes, false)
-                    .instrument(tracing::debug_span!("upload_dicts_v3"))
-                    .await?;
+            let uploaded_dicts = upload_dicts_from_disk(
+                &content_store,
+                &run_dir,
+                &shared.ns_prefixes,
+                false,
+                config.numbig_chunk_bytes,
+            )
+            .instrument(tracing::debug_span!("upload_dicts_v3"))
+            .await?;
+
+            let term_dict = if term_builder.is_empty() {
+                None
+            } else {
+                let term_count = term_builder.len();
+                let refs = term_builder
+                    .upload(&content_store)
+                    .await
+                    .map_err(|e| IndexerError::StorageWrite(format!("term dictionary: {e}")))?;
+                tracing::info!(
+                    term_count,
+                    predicates = refs.forward_packs.len(),
+                    links = links_emitted,
+                    "triple-term dictionary uploaded"
+                );
+                Some(refs)
+            };
 
             // Build namespace codes BTreeMap from shared.ns_prefixes.
             let ns_codes: std::collections::BTreeMap<u16, String> = shared
@@ -1081,15 +1392,9 @@ where
                 .map(|(&k, v)| (k, v.clone()))
                 .collect();
 
-            // Build predicate_sids from shared.predicates + PrefixTrie.
-            let trie = fluree_db_core::PrefixTrie::from_namespace_codes(&shared.ns_prefixes);
             let predicate_sids: Vec<(u16, String)> = (0..shared.predicates.len())
                 .map(|p_id| {
-                    let iri = shared.predicates.resolve(p_id).unwrap_or("");
-                    match trie.longest_match(iri) {
-                        Some((code, prefix_len)) => (code, iri[prefix_len..].to_string()),
-                        None => (0u16, iri.to_string()),
-                    }
+                    stats_encoder.encode_parts(shared.predicates.resolve(p_id).unwrap_or(""))
                 })
                 .collect();
 
@@ -1148,12 +1453,12 @@ where
             let graph_arenas: Vec<GraphArenaRefs> = {
                 let mut graph_ids = std::collections::BTreeSet::new();
                 for g_id_str in uploaded_dicts.numbig.keys() {
-                    if let Ok(g_id) = g_id_str.parse::<u16>() {
+                    if let Ok(g_id) = g_id_str.parse::<fluree_db_core::GraphId>() {
                         graph_ids.insert(g_id);
                     }
                 }
                 for g_id_str in uploaded_dicts.vectors.keys() {
-                    if let Ok(g_id) = g_id_str.parse::<u16>() {
+                    if let Ok(g_id) = g_id_str.parse::<fluree_db_core::GraphId>() {
                         graph_ids.insert(g_id);
                     }
                 }
@@ -1164,14 +1469,10 @@ where
                     .into_iter()
                     .map(|g_id| {
                         let g_id_str = g_id.to_string();
-                        let numbig: Vec<(u32, ContentId)> = uploaded_dicts
+                        let numbig: Vec<fluree_db_binary_index::NumBigArenaRef> = uploaded_dicts
                             .numbig
                             .get(&g_id_str)
-                            .map(|m| {
-                                m.iter()
-                                    .map(|(k, v)| (k.parse::<u32>().unwrap_or(0), v.clone()))
-                                    .collect()
-                            })
+                            .map(|m| m.values().cloned().collect())
                             .unwrap_or_default();
                         let vectors: Vec<VectorDictRef> = uploaded_dicts
                             .vectors
@@ -1207,6 +1508,7 @@ where
                 predicate_sids,
                 uploaded_dicts,
                 v3_uploaded,
+                pooled_graphs: pooled_g_ids,
                 graph_arenas,
                 datatype_iris,
                 language_tags,
@@ -1216,10 +1518,13 @@ where
                 saw_list_meta: shared.saw_list_meta,
                 db_stats: Some(db_stats),
                 db_schema,
-                sketch_ref,
-                attachment_events: config.attachment_events.clone(),
+                stats_store: Some(stats_store),
+                class_store,
+                // Same source as the resolver above: the root version must match
+                // how decimals were just encoded.
+                decimal_encoding: shared.decimal_encoding,
                 prev_index: prev_index.clone(),
-                graph_floors,
+                term_dict,
                 graph_drops: {
                     let mut drops = std::collections::BTreeMap::new();
                     crate::run_index::build::incremental_resolve::apply_lifecycles(
@@ -1250,9 +1555,45 @@ where
 
             drop(_span_v3);
 
-            Ok(result)
+            Ok(IndexResult {
+                retention_input_from_t: shared.retention_input_from_t,
+                ..result
+            })
         })
     })
     .await
     .map_err(|e| IndexerError::from_join("index build task", e))?
+}
+
+#[cfg(all(test, unix))]
+mod residue_tests {
+    use super::clear_rebuild_residue;
+
+    /// A process that has ended.
+    fn ended() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// A rebuild's session directory is residue once its process has ended;
+    /// this process's, and one not named for a process, stay.
+    #[test]
+    fn only_sessions_of_ended_processes_are_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("docs/main");
+        let dead = root.join("tmp_import").join(format!("{}-a", ended()));
+        let ours = root.join("index").join(format!("{}-b", std::process::id()));
+        let legacy = root.join("index").join("7c1d0f3e-uuid");
+        for d in [&dead, &ours, &legacy] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        assert_eq!(
+            clear_rebuild_residue(Some(dir.path()), "docs:main").unwrap(),
+            1
+        );
+        assert!(!dead.exists() && ours.exists() && legacy.exists());
+    }
 }

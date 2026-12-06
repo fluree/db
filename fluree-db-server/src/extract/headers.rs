@@ -1008,6 +1008,7 @@ mod tests {
                     false,
                     None,
                 ),
+                "reasoning-freshness" => ("strict", false, None, false, false, None),
                 "include-system-facts" | "union-default-graph" => {
                     ("true", false, None, false, false, None)
                 }

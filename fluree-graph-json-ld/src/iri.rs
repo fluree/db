@@ -1,3 +1,16 @@
+/// Validate the complete expanded RDF IRI, including percent escapes.
+pub fn validate_absolute(value: &str) -> crate::Result<()> {
+    iri_string::types::IriStr::new(value)
+        .map(|_| ())
+        .map_err(|_| crate::JsonLdError::InvalidIri { iri: value.into() })
+}
+
+/// A base or relative reference must be well-formed before resolving its
+/// path, since removing a dot segment can otherwise erase a malformed part.
+pub(crate) fn valid_reference(value: &str) -> bool {
+    iri_string::types::IriReferenceStr::new(value).is_ok()
+}
+
 /// Parse a compact IRI like "schema:name" into (prefix, suffix).
 /// Returns None if not a valid compact IRI.
 ///
@@ -7,10 +20,14 @@
 ///
 /// Special case: ":suffix" is valid with prefix = ":"
 pub fn parse_prefix(s: &str) -> Option<(String, String)> {
+    split_prefix(s).map(|(prefix, suffix)| (prefix.into(), suffix.into()))
+}
+
+pub(crate) fn split_prefix(s: &str) -> Option<(&str, &str)> {
     // Special case: prefix is ":"
     if s.starts_with(':') && s.len() > 1 {
         let suffix = &s[1..];
-        return Some((":".to_string(), suffix.to_string()));
+        return Some((":", suffix));
     }
 
     // Find the first colon
@@ -33,7 +50,7 @@ pub fn parse_prefix(s: &str) -> Option<(String, String)> {
             return None;
         }
 
-        return Some((prefix.to_string(), suffix.to_string()));
+        return Some((prefix, suffix));
     }
 
     None
@@ -122,25 +139,6 @@ pub fn add_trailing_slash(iri: &str) -> String {
         iri.to_string()
     } else {
         format!("{iri}/")
-    }
-}
-
-/// Join base IRI with relative IRI
-pub fn join(base: &str, relative: &str) -> String {
-    if relative.starts_with('#') {
-        // Fragment: append to base
-        format!("{}{}", base.trim_end_matches('/'), relative)
-    } else if is_absolute(relative) {
-        // Already absolute
-        relative.to_string()
-    } else {
-        // Relative: ensure base ends with / and append
-        let base = if base.ends_with('/') || base.ends_with('#') {
-            base.to_string()
-        } else {
-            format!("{base}/")
-        };
-        format!("{base}{relative}")
     }
 }
 
@@ -334,22 +332,6 @@ mod tests {
         assert_eq!(
             check_unresolved_iri("_:genid1"),
             UnresolvedIriDisposition::NoOpinion
-        );
-    }
-
-    #[test]
-    fn test_join() {
-        assert_eq!(
-            join("http://example.org/", "name"),
-            "http://example.org/name"
-        );
-        assert_eq!(
-            join("http://example.org", "name"),
-            "http://example.org/name"
-        );
-        assert_eq!(
-            join("http://example.org/", "#fragment"),
-            "http://example.org#fragment"
         );
     }
 }

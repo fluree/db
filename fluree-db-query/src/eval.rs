@@ -22,6 +22,7 @@ mod datetime;
 mod dispatch;
 mod fluree;
 mod fulltext;
+pub(crate) use fulltext::clear_novelty_deltas;
 mod geo;
 mod hash;
 mod helpers;
@@ -52,7 +53,7 @@ pub use value::{ArithmeticError, ComparableValue, ComparisonError, NullValueErro
 use crate::binding::{Binding, BindingRow, RowAccess};
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
-use crate::ir::{Expression, FlakeValue};
+use crate::ir::{Expression, FlakeValue, Function};
 use crate::parse::UnresolvedDatatypeConstraint;
 use crate::var_registry::VarId;
 use fluree_db_core::ids::DatatypeDictId;
@@ -152,133 +153,7 @@ impl Expression {
         ctx: Option<&ExecutionContext<'_>>,
     ) -> Result<Option<ComparableValue>> {
         match self {
-            Expression::Var(var) => match row.get(*var) {
-                Some(Binding::Lit { val, dtc, .. }) => Ok(lit_to_comparable(val, dtc, ctx)),
-                Some(Binding::EncodedLit {
-                    o_kind,
-                    o_key,
-                    p_id,
-                    dt_id,
-                    lang_id,
-                    arena_g_id,
-                    ..
-                }) => {
-                    let Some(decoded) = ctx.and_then(|c| {
-                        c.decode_encoded_value(
-                            *o_kind,
-                            *o_key,
-                            *p_id,
-                            *dt_id,
-                            *lang_id,
-                            *arena_g_id,
-                        )
-                    }) else {
-                        return Ok(None);
-                    };
-                    let val = decoded.map_err(|e| {
-                        decode_lookup_error(
-                            "decode encoded literal",
-                            format!(
-                                "o_kind={o_kind}, o_key={o_key}, p_id={p_id}, dt_id={dt_id}, lang_id={lang_id}"
-                            ),
-                            e,
-                        )
-                    })?;
-                    // xsd:float is folded to `FlakeValue::Double` at decode (the
-                    // NUM_F64 fast path in `context.rs`), dropping the float tag
-                    // the Lit path keeps via `lit_to_comparable`. Re-tag it from
-                    // the in-scope `dt_id` so `datatype(?f + ?f)` stays xsd:float
-                    // on the late-materialized (`EncodedLit`) path — one integer
-                    // compare on the hot decode arm (#1470).
-                    if *dt_id == DatatypeDictId::FLOAT.as_u16() {
-                        if let FlakeValue::Double(d) = val {
-                            return Ok(Some(ComparableValue::Float(d as f32)));
-                        }
-                    }
-                    // A stored `@fulltext` literal decodes to a bare string as
-                    // well, so `=` and `<` read it as an `xsd:string` here and
-                    // as `f:fullText` on the Lit path. Re-tag it the same way;
-                    // the string builtins still read it as text
-                    // (`value::reads_as_text`).
-                    if *dt_id == DatatypeDictId::FULL_TEXT.as_u16() {
-                        return Ok(Some(ComparableValue::TypedLiteral {
-                            val,
-                            dtc: Some(crate::parse::UnresolvedDatatypeConstraint::Explicit(
-                                Arc::from(fluree_vocab::fluree::FULL_TEXT),
-                            )),
-                        }));
-                    }
-                    // A stored language-tagged literal decodes to a bare string
-                    // (`FlakeValue::String` cannot carry the tag), so `=`/`!=`/
-                    // `IN` were tag-blind exactly on the production-typical
-                    // indexed path while the Lit path compares tag-aware
-                    // (#1468). Re-tag from the in-scope `lang_id` — symmetric
-                    // to the FLOAT re-tag above and to the `lang_id` check in
-                    // `binding_effective_bool`; one integer compare on the hot
-                    // arm, the meta decode only runs for lang-tagged rows.
-                    if *lang_id != 0 && matches!(&val, FlakeValue::String(_)) {
-                        return match ctx.and_then(|c| c.lang_tag_for_id(*lang_id)) {
-                            Some(tag) => Ok(Some(ComparableValue::TypedLiteral {
-                                val,
-                                dtc: Some(crate::parse::UnresolvedDatatypeConstraint::LangTag(tag)),
-                            })),
-                            // An UNRESOLVABLE nonzero lang_id (an
-                            // overlay-ephemeral id the persisted store can't
-                            // see — unreachable through today's scan paths,
-                            // pinned by the post-index-novelty test) must
-                            // surface as an unknown value, never degrade to a
-                            // tag-blind bare string (the exact silent-equality
-                            // bug this arm exists to fix).
-                            None => Ok(None),
-                        };
-                    }
-                    Ok(ComparableValue::try_from(&val).ok())
-                }
-                Some(Binding::Sid { sid, .. }) => Ok(Some(ComparableValue::Sid(sid.clone()))),
-                Some(Binding::IriMatch { iri, .. }) => {
-                    Ok(Some(ComparableValue::Iri(Arc::clone(iri))))
-                }
-                Some(Binding::Iri(iri)) => Ok(Some(ComparableValue::Iri(Arc::clone(iri)))),
-                Some(Binding::EncodedSid { s_id, .. }) => {
-                    let Some(resolved) = ctx.and_then(|c| c.resolve_subject_iri(*s_id)) else {
-                        return Ok(None);
-                    };
-                    match resolved {
-                        Ok(iri) => Ok(Some(ComparableValue::Iri(Arc::from(iri)))),
-                        Err(e) => Err(decode_lookup_error(
-                            "resolve subject IRI",
-                            format!("s_id={s_id}"),
-                            e,
-                        )),
-                    }
-                }
-                Some(Binding::EncodedPid { p_id }) => {
-                    let Some(store) = ctx.and_then(|c| c.binary_store.as_deref()) else {
-                        return Ok(None);
-                    };
-                    match store.resolve_predicate_iri(*p_id) {
-                        Some(iri) => Ok(Some(ComparableValue::Iri(Arc::from(iri)))),
-                        None => Err(QueryError::dictionary_lookup(format!(
-                            "resolve predicate IRI: unknown p_id={p_id}"
-                        ))),
-                    }
-                }
-                Some(Binding::Unbound | Binding::Poisoned) | None => Ok(None),
-                // A per-group list is not a value. The plan-time check
-                // (`Grouping::first_ungrouped_read`) keeps it out of every
-                // expression; reaching here is a planning bug, so fail the query
-                // (in every build) rather than read it as unbound. `Internal` is
-                // outside the FILTER/BIND demotion sets, so it propagates.
-                Some(Binding::Grouped(_)) => Err(QueryError::Internal(
-                    "grouped (list-valued) binding reached scalar evaluation".to_string(),
-                )),
-                // A path or list is not a scalar — no comparable value. The
-                // relevant functions (`length`, `size`/`head`/…) read the
-                // binding directly via dispatch / the binding-producing path.
-                Some(
-                    Binding::Path { .. } | Binding::Rel(_) | Binding::List(_) | Binding::Map(_),
-                ) => Ok(None),
-            },
+            Expression::Var(var) => binding_to_comparable(row.get(*var), ctx),
 
             // FlakeValue::Null is the only variant TryFrom rejects (with
             // NullValueError); a constant Null evaluates to "no value".
@@ -293,8 +168,9 @@ impl Expression {
             | Expression::Reduce { .. }
             | Expression::PatternComprehension { .. } => Ok(None),
 
-            // A resolved value (pattern-comprehension list) — its comparable form.
-            Expression::Resolved(b) => Ok(list::element_to_comparable(b)),
+            // A resolved value: its comparable form, decoded exactly as a
+            // bound variable is, so a literal keeps its datatype or tag.
+            Expression::Resolved(b) => binding_to_comparable(Some(b.as_ref()), ctx),
 
             // A list predicate is a boolean scalar.
             Expression::ListPredicate {
@@ -390,11 +266,36 @@ impl Expression {
         // Return it directly so reuse preserves the structured value — e.g.
         // `UNWIND ?listVar`, the collect→unwind round-trip, and nesting a map
         // var inside another value (`WITH properties(n) AS p RETURN {props: p}`).
-        // Scalars fall through to the comparable path so normalization is
-        // unchanged.
+        // Other scalars than integers fall through to the comparable path so
+        // their normalization is unchanged.
         if let Expression::Var(v) = self {
-            if let Some(b @ (Binding::List(_) | Binding::Map(_))) = row.get(*v) {
-                return Ok(b.clone());
+            match row.get(*v) {
+                Some(b @ (Binding::List(_) | Binding::Map(_))) => return Ok(b.clone()),
+                // An integer forwards its term. The comparable path keeps its
+                // value but no XSD subtype, so `BIND(?o AS ?v)` over an
+                // `xsd:unsignedLong` bound an `xsd:integer`: another term,
+                // which a DELETE naming `?v` would not retract (#2058). Like
+                // every computed binding it carries no fact's `t` or op,
+                // however the source is held.
+                Some(Binding::Lit {
+                    val: val @ (FlakeValue::Long(_) | FlakeValue::BigInt(_)),
+                    dtc,
+                    ..
+                }) => return Ok(integer_term(val.clone(), dtc.clone())),
+                Some(b @ Binding::EncodedLit { o_kind, .. })
+                    if *o_kind == fluree_db_core::ObjKind::NUM_INT.as_u8()
+                        || *o_kind == fluree_db_core::ObjKind::NUM_BIG.as_u8() =>
+                {
+                    let terms = ctx.and_then(ExecutionContext::term_view);
+                    if let Some(terms) = terms {
+                        if let Binding::Lit { val, dtc, .. } =
+                            crate::group_aggregate::materialize_encoded(b, Some(&terms))?
+                        {
+                            return Ok(integer_term(val, dtc));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -416,6 +317,27 @@ impl Expression {
         // A pre-resolved value (a pattern-comprehension list) is returned as-is.
         if let Expression::Resolved(b) = self {
             return Ok((**b).clone());
+        }
+
+        if let Expression::Call {
+            func: Function::Triple,
+            args,
+        } = self
+        {
+            return Ok(rdf::triple_binding(args, row, ctx)?.unwrap_or(Binding::Unbound));
+        }
+
+        // A term accessor on a late-materialized handle binds the component
+        // encoded, without materializing the term.
+        if let Expression::Call {
+            func:
+                func @ (Function::TripleSubject | Function::TriplePredicate | Function::TripleObject),
+            args,
+        } = self
+        {
+            if let Some(binding) = rdf::term_component_binding(func, args, row, ctx)? {
+                return Ok(binding);
+            }
         }
 
         // Scoped list-iteration and eval-time member access produce structured
@@ -498,48 +420,15 @@ pub fn passes_filters(
     Ok(true)
 }
 
-/// The stored f64 behind a float-datatyped variable binding, when `var` is
-/// bound to one.
-///
-/// A stored `xsd:float` is carried as a full-precision `FlakeValue::Double`
-/// (ingest never narrows) and deliberately truncated to an f32 on the way into
-/// `ComparableValue` — the numeric lanes are single-precision, and
-/// `datatype()` keys off the `Float` variant. The lexical builders must NOT
-/// inherit that truncation: the serializer prints the stored f64
-/// (`canonical_xsd_double`, variant-keyed), so `STR()` has to read the f64
-/// from the binding itself or it spells the truncated value (#1695's float
-/// sibling). Returns `None` for anything that is not a stored-float binding —
-/// including a decode failure on the encoded path, which falls back to the
-/// generic (error-raising) evaluation.
-pub(crate) fn stored_float_f64<R: RowAccess>(
-    row: &R,
-    var: VarId,
-    ctx: Option<&ExecutionContext<'_>>,
-) -> Option<f64> {
-    match row.get(var)? {
-        Binding::Lit {
-            val: FlakeValue::Double(d),
-            dtc,
-            ..
-        } if is_xsd_float(dtc) => Some(*d),
-        Binding::EncodedLit {
-            o_kind,
-            o_key,
-            p_id,
-            dt_id,
-            lang_id,
-            arena_g_id,
-            ..
-        } if *dt_id == DatatypeDictId::FLOAT.as_u16() => {
-            match ctx?
-                .decode_encoded_value(*o_kind, *o_key, *p_id, *dt_id, *lang_id, *arena_g_id)?
-                .ok()?
-            {
-                FlakeValue::Double(d) => Some(d),
-                _ => None,
-            }
-        }
-        _ => None,
+/// An integer term bound by an expression: its value and datatype, and no
+/// fact's `t`, op or predicate.
+fn integer_term(val: FlakeValue, dtc: DatatypeConstraint) -> Binding {
+    Binding::Lit {
+        val,
+        dtc,
+        t: None,
+        op: None,
+        p_id: None,
     }
 }
 
@@ -554,6 +443,133 @@ pub(crate) fn stored_float_f64<R: RowAccess>(
 /// xsd:double and xsd:string/plain-string paths yield the same `ComparableValue`
 /// but each pay one cheap datatype check (float-vs-double, resp.
 /// xsd:string-vs-foreign/lang). Foreign string literals are rare (BSBM has none).
+/// The comparable form of a binding, decoding an encoded one through `ctx`.
+/// Every expression surface that reads a binding goes through here so a
+/// variable and a resolved constant compare the same way.
+pub(crate) fn binding_to_comparable(
+    binding: Option<&Binding>,
+    ctx: Option<&ExecutionContext<'_>>,
+) -> Result<Option<ComparableValue>> {
+    match binding {
+        Some(Binding::Lit { val, dtc, .. }) => Ok(lit_to_comparable(val, dtc, ctx)),
+        Some(Binding::EncodedLit {
+            o_kind,
+            o_key,
+            p_id,
+            dt_id,
+            lang_id,
+            arena_g_id,
+            ..
+        }) => {
+            let Some(decoded) = ctx.and_then(|c| {
+                c.decode_encoded_value(*o_kind, *o_key, *p_id, *dt_id, *lang_id, *arena_g_id)
+            }) else {
+                return Ok(None);
+            };
+            let val = decoded.map_err(|e| {
+                decode_lookup_error(
+                    "decode encoded literal",
+                    format!(
+                        "o_kind={o_kind}, o_key={o_key}, p_id={p_id}, dt_id={dt_id}, lang_id={lang_id}"
+                    ),
+                    e,
+                )
+            })?;
+            // xsd:float is folded to `FlakeValue::Double` at decode (the
+            // NUM_F64 fast path in `context.rs`), dropping the float tag
+            // the Lit path keeps via `lit_to_comparable`. Re-tag it from
+            // the in-scope `dt_id` so `datatype(?f + ?f)` stays xsd:float
+            // on the late-materialized (`EncodedLit`) path — one integer
+            // compare on the hot decode arm (#1470).
+            if *dt_id == DatatypeDictId::FLOAT.as_u16() {
+                if let FlakeValue::Double(d) = val {
+                    return Ok(Some(ComparableValue::Float(d as f32)));
+                }
+            }
+            // A stored `@fulltext` literal decodes to a bare string as
+            // well, so `=` and `<` read it as an `xsd:string` here and
+            // as `f:fullText` on the Lit path. Re-tag it the same way;
+            // the string builtins still read it as text
+            // (`value::reads_as_text`).
+            if *dt_id == DatatypeDictId::FULL_TEXT.as_u16() {
+                return Ok(Some(ComparableValue::TypedLiteral {
+                    val,
+                    dtc: Some(crate::parse::UnresolvedDatatypeConstraint::Explicit(
+                        Arc::from(fluree_vocab::fluree::FULL_TEXT),
+                    )),
+                }));
+            }
+            // A stored language-tagged literal decodes to a bare string
+            // (`FlakeValue::String` cannot carry the tag), so `=`/`!=`/
+            // `IN` were tag-blind exactly on the production-typical
+            // indexed path while the Lit path compares tag-aware
+            // (#1468). Re-tag from the in-scope `lang_id` — symmetric
+            // to the FLOAT re-tag above and to the `lang_id` check in
+            // `binding_effective_bool`; one integer compare on the hot
+            // arm, the meta decode only runs for lang-tagged rows.
+            if *lang_id != 0 && matches!(&val, FlakeValue::String(_)) {
+                return match ctx.and_then(|c| c.lang_tag_for_id(*lang_id)) {
+                    Some(tag) => Ok(Some(ComparableValue::TypedLiteral {
+                        val,
+                        dtc: Some(crate::parse::UnresolvedDatatypeConstraint::LangTag(tag)),
+                    })),
+                    // An UNRESOLVABLE nonzero lang_id (an
+                    // overlay-ephemeral id the persisted store can't
+                    // see — unreachable through today's scan paths,
+                    // pinned by the post-index-novelty test) must
+                    // surface as an unknown value, never degrade to a
+                    // tag-blind bare string (the exact silent-equality
+                    // bug this arm exists to fix).
+                    None => Ok(None),
+                };
+            }
+            Ok(ComparableValue::try_from(&val).ok())
+        }
+        Some(Binding::Sid { sid, .. }) => Ok(Some(ComparableValue::Sid(sid.clone()))),
+        Some(Binding::IriMatch { iri, .. }) => Ok(Some(ComparableValue::Iri(Arc::clone(iri)))),
+        Some(Binding::Iri(iri)) => Ok(Some(ComparableValue::Iri(Arc::clone(iri)))),
+        Some(Binding::EncodedSid { s_id, .. }) => {
+            let Some(resolved) = ctx.and_then(|c| c.resolve_subject_iri(*s_id)) else {
+                return Ok(None);
+            };
+            match resolved {
+                Ok(iri) => Ok(Some(ComparableValue::Iri(Arc::from(iri)))),
+                Err(e) => Err(decode_lookup_error(
+                    "resolve subject IRI",
+                    format!("s_id={s_id}"),
+                    e,
+                )),
+            }
+        }
+        Some(Binding::EncodedPid { p_id }) => {
+            let Some(store) = ctx.and_then(|c| c.binary_store.as_deref()) else {
+                return Ok(None);
+            };
+            match store.resolve_predicate_iri(*p_id) {
+                Some(iri) => Ok(Some(ComparableValue::Iri(Arc::from(iri)))),
+                None => Err(QueryError::dictionary_lookup(format!(
+                    "resolve predicate IRI: unknown p_id={p_id}"
+                ))),
+            }
+        }
+        Some(Binding::Unbound | Binding::Poisoned) | None => Ok(None),
+        // A per-group list is not a value. The plan-time check
+        // (`Grouping::first_ungrouped_read`) keeps it out of every
+        // expression; reaching here is a planning bug, so fail the query
+        // (in every build) rather than read it as unbound. `Internal` is
+        // outside the FILTER/BIND demotion sets, so it propagates.
+        Some(Binding::Grouped(_)) => Err(QueryError::Internal(
+            "grouped (list-valued) binding reached scalar evaluation".to_string(),
+        )),
+        // A path or list is not a scalar — no comparable value. The
+        // relevant functions (`length`, `size`/`head`/…) read the
+        // binding directly via dispatch / the binding-producing path.
+        Some(Binding::Path { .. } | Binding::Rel(_) | Binding::List(_) | Binding::Map(_)) => {
+            Ok(None)
+        }
+    }
+}
+
 fn lit_to_comparable(
     val: &FlakeValue,
     dtc: &DatatypeConstraint,
@@ -593,13 +609,14 @@ fn lit_to_comparable(
     }
 }
 
-/// Whether a datatype constraint is exactly xsd:float.
-fn is_xsd_float(dtc: &DatatypeConstraint) -> bool {
+/// Whether a datatype constraint is exactly xsd:float: the one test
+/// FILTER and bound pushdown share
+/// ([`fluree_db_core::datatypes::is_xsd_float_datatype`]), so the two cannot
+/// disagree on which values round to single precision.
+pub(crate) fn is_xsd_float(dtc: &DatatypeConstraint) -> bool {
     matches!(
         dtc,
-        DatatypeConstraint::Explicit(sid)
-            if sid.namespace_code == fluree_vocab::namespaces::XSD
-                && sid.name.as_ref() == fluree_vocab::xsd_names::FLOAT
+        DatatypeConstraint::Explicit(sid) if fluree_db_core::datatypes::is_xsd_float_datatype(sid)
     )
 }
 
@@ -837,6 +854,66 @@ mod tests {
     use crate::binding::Batch;
     use crate::var_registry::VarId;
     use fluree_db_core::{FlakeValue, Sid};
+
+    /// A bare variable bound to an integer evaluates to its term, and to none
+    /// of the fact's metadata, whether the row holds the value decoded or
+    /// encoded: `T` of a `BIND` alias is unbound either way.
+    #[test]
+    fn an_integer_variable_evaluates_to_its_term_without_fact_metadata() {
+        use crate::binding::BindingRow;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_binary_index::arena::numbig::NumBigArena;
+        use fluree_db_binary_index::BinaryIndexStore;
+        use fluree_db_core::o_type::OType;
+        use fluree_db_core::{list_index, LedgerSnapshot};
+
+        const P_ID: u32 = 7;
+        let big: num_bigint::BigInt = "18446744073709551615".parse().unwrap();
+        let mut arena = NumBigArena::new();
+        let handle = arena.get_or_insert_bigint(&big);
+        let mut store = BinaryIndexStore::empty();
+        store.set_num_big_typing_for_test(fluree_db_core::NumBigTyping::ByValue);
+        store.set_numbig_arena_for_test(0, P_ID, arena);
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars).with_binary_store(Arc::new(store), 0);
+
+        let value = FlakeValue::BigInt(Box::new(big));
+        let schema = [VarId(0)];
+        let decoded = [Binding::from_object_with_t_op(
+            value.clone(),
+            Sid::xsd_integer(),
+            None,
+            42,
+            true,
+        )];
+        let encoded = [crate::object_binding::late_materialized_object_binding(
+            OType::NUM_BIG_OVERFLOW.as_u16(),
+            u64::from(handle),
+            P_ID,
+            42,
+            list_index::NONE,
+            None,
+            0,
+        )
+        .expect("an encoded big integer")];
+        let var = Expression::Var(VarId(0));
+        for (form, row) in [("decoded", &decoded), ("encoded", &encoded)] {
+            assert_eq!(row[0].t(), Some(42), "{form}: the fact's t");
+            let bound = var
+                .try_eval_to_binding(&BindingRow::new(&schema, row), Some(&ctx))
+                .unwrap();
+            assert_eq!((bound.t(), bound.op()), (None, None), "{form}: {bound:?}");
+            match bound {
+                Binding::Lit {
+                    val,
+                    dtc: DatatypeConstraint::Explicit(dt),
+                    ..
+                } => assert_eq!((val, dt), (value.clone(), Sid::xsd_integer()), "{form}"),
+                other => panic!("{form}: {other:?}"),
+            }
+        }
+    }
 
     fn make_test_batch() -> Batch {
         let schema: Arc<[crate::var_registry::VarId]> =

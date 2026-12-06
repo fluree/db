@@ -60,7 +60,8 @@ pub(crate) fn count_plan_operator(
     fallback: Option<BoxedOperator>,
 ) -> BoxedOperator {
     let out_var = plan.out_var;
-    Box::new(FastPathOperator::new(
+    let fold_legs = type_fold_legs(&plan.root);
+    let operator = FastPathOperator::new(
         out_var,
         move |ctx| {
             // Strategy (b) gate: the subject-keyed shapes route through the
@@ -129,7 +130,47 @@ pub(crate) fn count_plan_operator(
         },
         fallback,
         "count-plan",
-    ))
+    );
+    Box::new(match fold_legs {
+        Some(legs) => operator.reading_class_table_when(move |ctx| folds_types(ctx, &legs)),
+        None => operator,
+    })
+}
+
+/// The predicates of `root`'s two subject-count scans when it sums a star of
+/// exactly those, the shape [`try_type_star_pred_fold`] answers from the
+/// graph's class table.
+fn type_fold_legs(root: &CountPlanRoot) -> Option<[Ref; 2]> {
+    let CountPlanRoot::Scalar(ScalarNode::Sum {
+        source: StreamNode::StarJoin { children },
+    }) = root
+    else {
+        return None;
+    };
+    match children.as_slice() {
+        [StreamNode::SubjectCountScan { pred: a }, StreamNode::SubjectCountScan { pred: b }] => {
+            Some([a.clone(), b.clone()])
+        }
+        _ => None,
+    }
+}
+
+/// Whether this execution reaches [`try_type_star_pred_fold`]: a base-index
+/// read the cursor gate allows, with exactly one `rdf:type` leg.
+fn folds_types(ctx: &ExecutionContext<'_>, legs: &[Ref; 2]) -> bool {
+    let Some(store) = ctx.binary_store.as_ref() else {
+        return false;
+    };
+    if !allow_cursor_fast_path(ctx)
+        || crate::fast_path_common::overlay_has_novelty(ctx)
+        || ctx.to_t != store.max_t()
+    {
+        return false;
+    }
+    let typed = |pred: &Ref| {
+        normalize_pred_sid(store, pred).is_ok_and(|sid| fluree_db_core::is_rdf_type(&sid))
+    };
+    typed(&legs[0]) != typed(&legs[1])
 }
 
 // ===========================================================================
@@ -228,6 +269,7 @@ fn keyset_overlay_supported(node: &KeySetNode) -> bool {
 }
 
 /// A subject-keyed `(s_id, count)` group stream — metadata or overlay lane.
+#[allow(clippy::large_enum_variant)] // one per query
 enum SubjectGroups<'a> {
     /// Genuinely empty (predicate absent from the base index, no overlay).
     Empty,
@@ -1982,21 +2024,12 @@ fn try_type_star_pred_fold(children: &[StreamNode], ec: &ExecCtx<'_, '_>) -> Res
         _ => return Ok(None),
     };
 
-    let Some(stats) = ec.ctx.active_snapshot.stats.as_ref() else {
-        return Ok(None);
-    };
-    let Some(graphs) = stats.graphs.as_ref() else {
-        return Ok(None);
-    };
-    let Some(graph) = graphs.iter().find(|g| g.g_id == ec.g_id) else {
-        return Ok(None);
-    };
-    let Some(classes) = graph.classes.as_ref() else {
+    let Some(classes) = crate::fast_path_common::graph_class_table(ec.ctx, ec.g_id) else {
         return Ok(None);
     };
 
     let mut total: u128 = 0;
-    for class in classes {
+    for class in &classes {
         if let Some(prop) = class
             .properties
             .iter()
@@ -3802,7 +3835,7 @@ fn so_rows<'a>(ec: &ExecCtx<'a, '_>, pred: &Ref) -> Result<Option<SoRows<'a>>> {
 ///   overlay flake failed to translate;
 /// - either predicate fails
 ///   [`predicate_unsafe_for_cross_predicate_o_key_join`] (#1652): an
-///   arena-backed object's `o_key` (`NUM_BIG_OVERFLOW`, `VECTOR`) is a
+///   arena-backed object's `o_key` (NumBig, `VECTOR`) is a
 ///   per-predicate arena handle, so cross-predicate `o_key` equality is not
 ///   value equality — equal values under the two predicates would never
 ///   match, and equal handles naming different values would; list rows join

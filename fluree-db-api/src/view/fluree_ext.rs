@@ -89,7 +89,7 @@ fn head_drops(snap: &LedgerView) -> Option<fluree_db_ledger::HeadDrops<'_>> {
 }
 
 /// A model ledger and the version of it a governed source's view reads.
-type ModelVersion = (fluree_db_core::LedgerId, crate::cross_ledger::ModelHead);
+pub(crate) type ModelVersion = (fluree_db_core::LedgerId, crate::cross_ledger::ModelHead);
 
 /// What a result is formatted against: the ledger or graph source it came
 /// from, without its config. It has no policy to query under, so it lends only
@@ -330,18 +330,16 @@ impl Fluree {
                 let cs = self
                     .content_store_for_record_or_id(
                         snapshot.ns_record.as_ref(),
-                        &snapshot.snapshot.ledger_id,
+                        &snapshot.storage_namespace(),
                     )
                     .await?;
                 let bytes = cs
                     .get(&index_cid)
                     .await
                     .map_err(|e| ApiError::internal(format!("read index root: {e}")))?;
-                let cache_dir = crate::ledger_manager::temp_cache_dir("fluree-cache");
                 let mut store = BinaryIndexStore::load_from_root_bytes(
                     cs,
                     &bytes,
-                    &cache_dir,
                     Some(Arc::clone(&self.leaflet_cache)),
                 )
                 .await
@@ -464,6 +462,21 @@ impl Fluree {
         target_t: i64,
         head: Option<fluree_db_ledger::HeadDrops<'_>>,
     ) -> Result<GraphDb> {
+        let mut view = self
+            .load_graph_db_historical_unresolved(ledger_id, target_t, head)
+            .await?;
+        resolve_historical_by_value(&mut view).await?;
+        Ok(view)
+    }
+
+    /// [`Self::load_graph_db_historical`] without reading what the commits
+    /// staged by value its novelty holds retract of big integers.
+    async fn load_graph_db_historical_unresolved(
+        &self,
+        ledger_id: &str,
+        target_t: i64,
+        head: Option<fluree_db_ledger::HeadDrops<'_>>,
+    ) -> Result<GraphDb> {
         let historical = self
             .ledger_view_at_from_head(ledger_id, target_t, head)
             .await?;
@@ -509,11 +522,9 @@ impl Fluree {
                     let bytes = cs.get(index_cid).await.map_err(|e| {
                         ApiError::internal(format!("failed to read index root {index_cid}: {e}"))
                     })?;
-                    let cache_dir = crate::ledger_manager::temp_cache_dir("fluree-cache");
                     let mut store = BinaryIndexStore::load_from_root_bytes(
                         cs,
                         &bytes,
-                        &cache_dir,
                         Some(Arc::clone(&self.leaflet_cache)),
                     )
                     .await
@@ -531,11 +542,39 @@ impl Fluree {
                         .augment_namespace_codes(view.snapshot.namespaces())
                         .map_err(|e| ApiError::internal(format!("augment namespace codes: {e}")))?;
                     store.set_ns_split_mode(view.snapshot.ns_split_mode());
+                    // The class stats the root keeps in its statistics store,
+                    // as the head's loader attaches them.
+                    let index_t = store.max_t();
+                    crate::ledger_manager::attach_store_class_stats(
+                        &mut view.snapshot,
+                        &store,
+                        index_t,
+                    )
+                    .await;
                     // What the root still holds of a graph dropped after it.
-                    let store = fluree_db_transact::store_without_dropped_graphs(
+                    let store = Arc::new(fluree_db_transact::store_without_dropped_graphs(
                         store,
                         &view.snapshot.graph_registry,
-                    );
+                    ));
+                    if view.snapshot.has_annotations {
+                        if let Some(novelty) = view.novelty.as_mut() {
+                            let base = fluree_db_novelty::LinkBase::new(
+                                Arc::new(fluree_db_query::IndexAttachments::new(Arc::clone(
+                                    &store,
+                                ))),
+                                view.snapshot.t,
+                            );
+                            Arc::make_mut(novelty)
+                                .set_attachment_base(base)
+                                .map_err(|e| {
+                                    ApiError::internal(format!("derive reification links: {e}"))
+                                })?;
+                            // The view reads novelty through `overlay`, which
+                            // still holds the copy without links.
+                            view.overlay =
+                                Arc::clone(novelty) as Arc<dyn fluree_db_core::OverlayProvider>;
+                        }
+                    }
 
                     // Populate dict novelty safely (persisted dict wins).
                     populate_dict_novelty_from_view(
@@ -544,7 +583,7 @@ impl Fluree {
                         view.novelty.as_ref(),
                     )?;
                     view.dict_novelty = Some(Arc::new(dict_novelty));
-                    view.binary_store = Some(Arc::new(store));
+                    view.binary_store = Some(store);
 
                     // Historical views loaded from an index root are metadata-only by default
                     // (`LedgerSnapshot::from_root_bytes` sets `range_provider = None`).
@@ -878,124 +917,120 @@ impl Fluree {
     /// A governed source honors its model's override control: the model
     /// ledger's own resolved `f:overrideControl` for its policy defaults
     /// governs whether a request may replace the source's policy defaults, as
-    /// a native ledger's does for it. A model that sets none leaves the
-    /// default (overrides allowed). No other model setting is taken.
+    /// a native ledger's does for it, including what naming none means. A
+    /// model with no policy defaults at all leaves a source registered
+    /// without a default-allow open to overrides, as a native ledger with no
+    /// policy defaults is. No other model setting is taken.
     ///
     /// Also returns the model version the override control was read at, for
     /// the view to carry: the source's policies are then read at that version
-    /// too. A model in `model_heads` is read at its head there.
+    /// too. A model in `model_heads` is read at its head there, and otherwise
+    /// at `current`, the version [`Self::check_source_model`] checked.
     pub(crate) async fn graph_source_model_config(
         &self,
         record: &fluree_db_nameservice::GraphSourceRecord,
         model_heads: &ModelHeads,
+        current: Option<ModelVersion>,
     ) -> Result<(
         Option<fluree_db_core::ledger_config::ResolvedConfig>,
         Option<ModelVersion>,
     )> {
         #[cfg(feature = "iceberg")]
         {
-            let (model, default_allow) = crate::graph_source::r2rml::policy_config_of(record);
-            let mut config =
-                crate::graph_source::r2rml::source_resolved_config(model.as_deref(), default_allow);
+            let policy = crate::graph_source::r2rml::policy_config_of(record);
+            let mut config = crate::graph_source::r2rml::source_resolved_config(
+                policy.model.as_deref(),
+                policy.default_allow,
+            );
             let mut version = None;
-            if let (Some(model), Some(policy)) = (
-                model.as_deref(),
+            if let (Some(model), Some(defaults)) = (
+                policy.model.as_deref(),
                 config.as_mut().and_then(|c| c.policy.as_mut()),
             ) {
-                let (override_control, read_at) =
-                    Box::pin(self.model_override_control(model, model_heads)).await?;
-                policy.override_control = override_control;
+                let (model_defaults, read_at) =
+                    Box::pin(self.model_policy_defaults(model, model_heads, current)).await?;
+                defaults.override_control = match model_defaults {
+                    Some(model_defaults) => model_defaults.override_control,
+                    // A model with no policy defaults writes nothing for a
+                    // request to weaken, as a native ledger with none does
+                    // not; the source's registered default-allow does.
+                    None if defaults.default_allow.is_none() => {
+                        Some(fluree_db_core::ledger_config::OverrideControl::AllowAll)
+                    }
+                    None => None,
+                };
                 version = read_at;
             }
             Ok((config, version))
         }
         #[cfg(not(feature = "iceberg"))]
         {
-            let _ = (record, model_heads);
+            let _ = (record, model_heads, current);
             Ok((None, None))
         }
     }
 
-    /// The override control the model ledger `model` configures for its
-    /// policy defaults, and the model version it was read at: its head in
-    /// `model_heads`, or else the one its nameservice record names, as for
-    /// every cross-ledger reference. A model
-    /// that is not a ledger yet resolves to the default, at no version: the
-    /// source's policy cannot be read from it either, so a governed request
-    /// fails there.
+    /// The policy defaults the model ledger `model` configures, and the model
+    /// version they were read at: its head in `model_heads`, or else
+    /// `current`, the version its nameservice record names, as for every
+    /// cross-ledger reference. `None` when it configures none. A model that
+    /// is not a ledger yet configures none, at no version: the source's policy
+    /// cannot be read from it either, so a governed request fails there.
     ///
     /// The cached model does not name the version. A request for a governed
     /// source does not name its model, so nothing else in the request brings
-    /// this instance's copy up to another instance's commits, or replaces a
-    /// copy of a model dropped and created again.
+    /// this instance's copy up to another instance's commits.
     #[cfg(feature = "iceberg")]
-    async fn model_override_control(
+    async fn model_policy_defaults(
         &self,
         model: &str,
         model_heads: &ModelHeads,
+        current: Option<ModelVersion>,
     ) -> Result<(
-        fluree_db_core::ledger_config::OverrideControl,
+        Option<fluree_db_core::ledger_config::PolicyDefaults>,
         Option<ModelVersion>,
     )> {
         let id = LedgerId::parse(model)?;
-        let (id, head) = match model_heads.get(&id) {
-            Some(head) => (id, head.clone()),
-            None => match self.current_model_version(&id).await? {
-                Some(version) => version,
-                None => return Ok((Default::default(), None)),
-            },
+        let (id, head) = match (model_heads.get(&id), current) {
+            (Some(head), _) => (id, head.clone()),
+            (None, Some(current)) => {
+                self.catch_up_cached_model(&current).await;
+                current
+            }
+            (None, None) => return Ok((None, None)),
         };
-        // Serves the cached model only at that commit. One at the same `t` on
-        // another commit (the model was dropped and created again) is not
-        // caught up, and is passed over here.
+        // Serves the cached model only at that commit.
         let view = self
             .load_graph_db_at_commit(&id, head.t, head.commit_id.as_ref())
             .await?;
         let view = self.resolve_and_attach_config(view).await?;
-        let override_control = view
+        let defaults = view
             .resolved_config()
-            .and_then(|config| config.policy.as_ref())
-            .map(|policy| policy.override_control.clone())
-            .unwrap_or_default();
-        Ok((override_control, Some((id, head))))
+            .and_then(|config| config.policy.clone());
+        Ok((defaults, Some((id, head))))
     }
 
-    /// The version of `model` the nameservice holds, with a cached copy behind
-    /// it caught up; `None` when there is no such ledger.
-    ///
-    /// Catching up keeps the reads of a governed source's model in the cache,
-    /// rather than each loading the version it is pinned at. It is best effort:
-    /// a read at the pinned commit is right without it.
+    /// Bring a cached copy of the model behind `version` up to it, so the
+    /// reads of a governed source's model are served from the cache rather
+    /// than each loading the version it is pinned at. Best effort: a read at
+    /// the pinned commit is right without it.
     #[cfg(feature = "iceberg")]
-    async fn current_model_version(&self, model: &LedgerId) -> Result<Option<ModelVersion>> {
-        let Some(live) = self.nameservice().live_head(model).await? else {
-            return Ok(None);
-        };
-        let pinned = (live.ledger_id, live.commit.into());
+    async fn catch_up_cached_model(&self, (model, head): &ModelVersion) {
         let Some(manager) = &self.ledger_manager else {
-            return Ok(Some(pinned));
+            return;
         };
-        match Box::pin(manager.catch_up(&pinned.0, pinned.1.t)).await {
-            // The record caught up to can be past the head read above.
-            Ok(Some(record)) if record.retracted => Ok(None),
-            Ok(Some(record)) => {
-                let live = fluree_db_nameservice::LiveHead::from(record);
-                Ok(Some((live.ledger_id, live.commit.into())))
-            }
-            Ok(None) => Ok(Some(pinned)),
-            Err(error) => {
-                tracing::warn!(
-                    model = %pinned.0,
-                    %error,
-                    "could not bring the cached model ledger up to its nameservice record"
-                );
-                Ok(Some(pinned))
-            }
+        if let Err(error) = Box::pin(manager.catch_up_to(model, head.t)).await {
+            tracing::warn!(
+                %model,
+                %error,
+                "could not bring the cached model ledger up to its nameservice record"
+            );
         }
     }
 
-    /// Validate a graph source's `--model` reference at registration and
-    /// return user-facing warnings about it.
+    /// Validate a graph source's `--model` reference at registration, and
+    /// return the model ledger's instance, for the source to record, with
+    /// user-facing warnings about it.
     ///
     /// The model must be an existing native ledger (a typo would otherwise
     /// surface only as a 502 on every governed query). Policies in it that use
@@ -1006,9 +1041,12 @@ impl Fluree {
     /// feature-gated, so the method is gated the same way — a wasm32
     /// `--no-default-features` build would otherwise lint it as dead.
     #[cfg(any(feature = "iceberg", feature = "sql"))]
-    pub(crate) async fn validate_source_model(&self, model: Option<&str>) -> Result<Vec<String>> {
+    pub(crate) async fn validate_source_model(
+        &self,
+        model: Option<&str>,
+    ) -> Result<(Option<String>, Vec<String>)> {
         let Some(model) = model else {
-            return Ok(Vec::new());
+            return Ok((None, Vec::new()));
         };
         let id = fluree_db_core::LedgerId::parse(model)?;
         let ns = self.nameservice();
@@ -1023,8 +1061,8 @@ impl Fluree {
                  holding the policies and class hierarchy"
             )));
         }
-        match ns.lookup(&id).await {
-            Ok(Some(record)) if !record.retracted => {}
+        let instance = match ns.lookup(&id).await {
+            Ok(Some(record)) if !record.retracted => record.instance().map(|i| i.to_string()),
             Ok(_) => {
                 return Err(ApiError::config(format!(
                     "model ledger '{model}' not found; create it first (`fluree create`) \
@@ -1032,7 +1070,7 @@ impl Fluree {
                 )));
             }
             Err(e) => return Err(ApiError::internal(e.to_string())),
-        }
+        };
 
         let probe = serde_json::json!({
             "from": id,
@@ -1054,7 +1092,7 @@ impl Fluree {
             .collect();
         warnings.sort();
         warnings.dedup();
-        Ok(warnings)
+        Ok((instance, warnings))
     }
 
     /// Whether `ledger_id` names a registered graph source, and the graph it
@@ -1146,8 +1184,12 @@ impl Fluree {
         // The default graph routes to the virtual provider and uses its model
         // configuration. Shared graph selection removes both when selecting an
         // empty system graph, for fragments and explicit dataset selectors alike.
+        #[cfg(feature = "iceberg")]
+        let current = self.check_source_model(&record).await?;
+        #[cfg(not(feature = "iceberg"))]
+        let current = None;
         let (config, model_version) = self
-            .graph_source_model_config(&record, loads.model_heads())
+            .graph_source_model_config(&record, loads.model_heads(), current)
             .await?;
         db.resolved_config = config;
         db.cross_ledger_resolved_heads = Arc::clone(loads.model_heads());
@@ -1293,7 +1335,7 @@ impl Fluree {
         // config has not been attached yet (for example GraphQL read-back).
         let mut view = self.resolve_and_attach_config(view).await?;
         let effective_opts = if let Some(ref resolved) = view.resolved_config {
-            config_resolver::merge_policy_opts(resolved, opts)
+            config_resolver::merge_policy_opts(resolved, opts)?
         } else {
             opts.clone()
         };
@@ -1329,18 +1371,19 @@ impl Fluree {
             // The class-filter chain, identity contract (bind-only, never a
             // rule selector), and PolicyRules dispatch all live in the shared
             // helper so read and write paths can't drift. The config's
-            // policy_class is passed separately: merge_policy_opts keeps the
-            // request's own policy inputs when the request carries any and
-            // override is permitted, so an identity-only request would
-            // otherwise never see the config's f:policyClass.
+            // policy_class is passed separately: where the ledger lets the
+            // request override, merge_policy_opts keeps the request's own
+            // policy inputs, so an identity-only request would otherwise never
+            // see the config's f:policyClass. (Where it does not, the merge
+            // applies the configured classes itself.)
             //
             // f:defaultAllow used to need the same sidecar and no longer does —
             // it is tri-state, so merge_policy_opts fills an unset request from
             // config. policy_class could follow, but folding it into the merge
             // would also start applying config's f:policyClass to
-            // identity-carrying requests on the *local* path, which this sidecar
-            // never did. That is a behavior change, not a refactor; left alone
-            // deliberately.
+            // identity-carrying requests a ledger lets override on the *local*
+            // path, which this sidecar never did. That is a behavior change,
+            // not a refactor; left alone deliberately.
             let config_policy_class = view
                 .resolved_config
                 .as_ref()
@@ -1365,7 +1408,7 @@ impl Fluree {
             {
                 Some(reasoning) => crate::cross_ledger::resolve_schema_closure_bundle(
                     reasoning,
-                    &view.snapshot,
+                    view.snapshot.as_ref(),
                     &mut ctx,
                 )
                 .await
@@ -1426,7 +1469,7 @@ impl Fluree {
                 );
                 let schema = crate::cross_ledger::resolve_schema_closure_bundle(
                     reasoning,
-                    &view.snapshot,
+                    view.snapshot.as_ref(),
                     &mut ctx,
                 )
                 .await
@@ -1679,14 +1722,14 @@ fn resolve_local_rules_source_g_id(
         ));
     }
     let g_id = match src.graph_selector.as_deref() {
-        Some(iri) if iri == fluree_vocab::config_iris::DEFAULT_GRAPH => Some(0u16),
+        Some(iri) if iri == fluree_vocab::config_iris::DEFAULT_GRAPH => Some(0),
         Some(iri) => snapshot
             .graph_registry
             .existing_graph_id(iri, t)
             .map_err(|floor| {
                 crate::policy_builder::dropped_source("f:rulesSource", iri, floor, t)
             })?,
-        None => Some(0u16),
+        None => Some(0),
     };
     match g_id {
         Some(id) => Ok(Some(id)),
@@ -1714,6 +1757,24 @@ fn populate_dict_novelty_from_view(
         )
         .map_err(|e| ApiError::internal(format!("populate_dict_novelty_safe: {e}")))?;
     }
+    Ok(())
+}
+
+/// Add to a historical view's novelty what the commits staged by value it
+/// holds retract of big integers, read through the view's index, as a loaded
+/// ledger's novelty has them ([`fluree_db_transact::resolve_by_value_retractions`]).
+async fn resolve_historical_by_value(view: &mut GraphDb) -> Result<()> {
+    let Some(novelty) = view.novelty.as_ref() else {
+        return Ok(());
+    };
+    if novelty.by_value_ops().is_empty() {
+        return Ok(());
+    }
+    let mut state =
+        fluree_db_ledger::LedgerState::new((*view.snapshot).clone(), (**novelty).clone());
+    fluree_db_transact::resolve_by_value_retractions(&mut state).await?;
+    view.overlay = Arc::clone(&state.novelty) as Arc<dyn fluree_db_core::OverlayProvider>;
+    view.novelty = Some(state.novelty);
     Ok(())
 }
 

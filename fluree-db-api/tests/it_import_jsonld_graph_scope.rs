@@ -80,6 +80,7 @@ async fn transact(doc: &Value) -> Result<Vec<String>, String> {
         .insert(ledger, doc)
         .await
         .map_err(|e| e.to_string())?;
+    drop(fluree);
     Ok(statements(&fluree_at(dir.path()), TXN).await)
 }
 
@@ -131,6 +132,8 @@ async fn import_files(files: &[(&str, String)]) -> Result<Vec<String>, String> {
         .reindex(IMPORT, ReindexOptions::default())
         .await
         .expect("full rebuild");
+    // One instance per storage directory: a fresh one reads the rebuild.
+    drop(fluree);
     let rebuilt = statements(&fluree_at(dir.path()), IMPORT).await;
     assert_eq!(
         indexed, rebuilt,
@@ -313,7 +316,12 @@ fn graph_scoped_forms() -> Vec<(&'static str, Value, Vec<&'static str>)> {
             "a selector over an annotated edge",
             json!({"@context": c, "@id": "ex:a", "@graph": "ex:g",
                 "ex:knows": {"@id": "ex:b", "@annotation": {"ex:since": 2020}}}),
-            vec!["g: _: ex:since 2020", "g: ex:a ex:knows ex:b"],
+            vec![
+                "g: _: ex:since 2020",
+                "g: _: http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies \
+                 {\"@id\":{\"@id\":\"ex:a\",\"ex:knows\":{\"@id\":\"ex:b\"}}}",
+                "g: ex:a ex:knows ex:b",
+            ],
         ),
         (
             "a list of nodes in the default graph",
@@ -360,6 +368,7 @@ async fn transact_lines(shared: Option<&Value>, lines: &[Value]) -> Result<Vec<S
             .map_err(|e| e.to_string())?
             .ledger;
     }
+    drop(fluree);
     Ok(statements(&fluree_at(dir.path()), TXN).await)
 }
 
@@ -587,38 +596,17 @@ async fn bulk_import_refuses_what_it_cannot_place() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The `f:reifies*` flakes in `graph`, across every reifier.
-async fn reifies_flakes_in(fluree: &Fluree, id: &str, graph: &str) -> Vec<fluree_db_core::Flake> {
-    let ledger = fluree.ledger(id).await.expect("load");
-    let g_id = ledger
-        .snapshot
-        .graph_registry
-        .assigned_graph_id(graph)
-        .expect("named graph registered");
-    fluree_db_core::range_with_overlay(
-        &ledger.snapshot,
-        g_id,
-        ledger.novelty.as_ref(),
-        fluree_db_core::comparator::IndexType::Spot,
-        fluree_db_core::range::RangeTest::Eq,
-        fluree_db_core::range::RangeMatch::new(),
-        fluree_db_core::range::RangeOptions::new().with_to_t(ledger.t()),
-    )
-    .await
-    .expect("scan named graph")
-    .into_iter()
-    .filter(|f| fluree_db_core::is_reserved_reifies_predicate(&f.p))
-    .collect()
-}
-
-/// An annotated edge in a named graph: its reifier bundle is written to that
-/// graph and names it (`f:reifiesGraph`), as insert writes it, so deleting
-/// the edge takes the bundle with it.
+/// An annotated edge in a named graph: its reifier's link and body are
+/// written to that graph, by insert and import alike.
 #[tokio::test]
-async fn bulk_import_anchors_an_annotation_to_its_graph() {
+async fn bulk_import_writes_an_annotation_to_its_graph() {
     let doc = json!({"@context": ctx(), "@id": "ex:a", "@graph": "ex:g",
         "ex:knows": {"@id": "ex:b", "@annotation": {"ex:since": 2020}}});
-    let graph = format!("{EX}g");
+    let query = format!(
+        "PREFIX ex: <{EX}>\n\
+         SELECT ?since WHERE {{ GRAPH ex:g {{ ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+         <<( ex:a ex:knows ex:b )>> ; ex:since ?since }} }}"
+    );
     for lane in ["insert", "import"] {
         let dir = tempfile::tempdir().unwrap();
         let id = if lane == "insert" {
@@ -633,32 +621,17 @@ async fn bulk_import_anchors_an_annotation_to_its_graph() {
             IMPORT
         };
         let fluree = fluree_at(dir.path());
-        let ledger = fluree.ledger(id).await.expect("load");
-        let graph_sid = ledger.snapshot.encode_iri(&graph).expect("graph sid");
-        let mut bundle = reifies_flakes_in(&fluree, id, &graph).await;
-        assert!(!bundle.is_empty(), "{lane}: the bundle is in the graph");
-        // Index-decoded flakes carry `g: None`; stamp the scanned graph the
-        // way the cascade in `stage()` does before decoding.
-        for flake in &mut bundle {
-            flake.g = Some(graph_sid.clone());
-        }
-        let key = fluree_db_core::edge::EdgeKey::from_reifies_facts(&bundle)
-            .unwrap_or_else(|e| panic!("{lane}: the bundle must decode: {e:?}; {bundle:#?}"));
-        assert_eq!(key.g, Some(graph_sid), "{lane}: the bundle names its graph");
-
-        fluree
+        let rows = fluree
             .graph(id)
-            .transact()
-            .sparql_update(&format!(
-                "PREFIX ex: <{EX}>\nDELETE DATA {{ GRAPH <{graph}> {{ ex:a ex:knows ex:b }} }}"
-            ))
-            .commit()
+            .query()
+            .sparql(&query)
+            .execute_formatted()
             .await
-            .expect("delete the edge");
-        let remaining = reifies_flakes_in(&fluree, id, &graph).await;
-        assert!(
-            remaining.is_empty(),
-            "{lane}: the bundle must not outlive its edge: {remaining:#?}"
+            .unwrap_or_else(|e| panic!("{lane}: {e}"));
+        assert_eq!(
+            rows["results"]["bindings"].as_array().map(Vec::len),
+            Some(1),
+            "{lane}: {rows}"
         );
     }
 }

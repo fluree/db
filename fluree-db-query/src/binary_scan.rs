@@ -3,10 +3,12 @@
 //! - Uses `BinaryCursor` (leaflet-at-a-time columnar batches)
 //! - Uses `o_type` for value dispatch
 //! - Emits encoded bindings (`EncodedSid`/`EncodedPid`/`EncodedLit`) when the
-//!   persisted index is authoritative; decodes eagerly under a novelty overlay,
-//!   for `eager_materialization` contexts, and when one variable fills two
-//!   positions (`?x ?x ?o`, `?s ?x ?x`).
+//!   persisted index is authoritative. Under a novelty overlay subjects and
+//!   IRI objects stay encoded (`EncodedSid`) and predicates and literals
+//!   decode. Decodes everything for `eager_materialization` contexts, and
+//!   when one variable fills two positions (`?x ?x ?o`, `?s ?x ?x`).
 
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -106,11 +108,11 @@ pub fn index_type_to_sort_order(index: IndexType) -> RunSortOrder {
 /// overlay cursor in a given order to select the matching novelty overlay index
 /// for `OverlayProvider::for_each_overlay_flake`.
 pub fn sort_order_to_index_type(order: RunSortOrder) -> IndexType {
-    match order {
-        RunSortOrder::Spot => IndexType::Spot,
+    match order.base() {
         RunSortOrder::Psot => IndexType::Psot,
         RunSortOrder::Post => IndexType::Post,
         RunSortOrder::Opst => IndexType::Opst,
+        _ => IndexType::Spot,
     }
 }
 
@@ -195,11 +197,59 @@ fn inline_ops_need_t(ops: &[InlineOperator]) -> bool {
 // BinaryScanOperator
 // ============================================================================
 
+/// The graphs a quad scan reads (see [`BinaryScanOperator::into_quad`]), with
+/// the IRI each binds the graph variable to.
+pub(crate) struct QuadGraphs {
+    iris: rustc_hash::FxHashMap<GraphId, Arc<str>>,
+}
+
+impl QuadGraphs {
+    pub(crate) fn new(iris: impl IntoIterator<Item = (GraphId, Arc<str>)>) -> Self {
+        Self {
+            iris: iris.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn iri(&self, g_id: GraphId) -> Option<&Arc<str>> {
+        self.iris.get(&g_id)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.iris.len()
+    }
+
+    pub(crate) fn contains(&self, g_id: GraphId) -> bool {
+        self.iris.contains_key(&g_id)
+    }
+}
+
+struct QuadScan {
+    graphs: Arc<QuadGraphs>,
+}
+
+/// Encoded form of the inner-subject and inner-object bounds on a term
+/// variable (see `ObjectBounds::term_subject` / `term_object`).
+#[derive(Debug, Clone, Copy)]
+struct TermKeyFilter {
+    s_id: Option<u64>,
+    o: Option<(u16, u64)>,
+}
+
 /// Scan operator: streams leaflets from `BinaryCursor`, eagerly decoding
 /// `ColumnBatch` rows into `Binding::Sid` / `Binding::Lit` values.
 pub struct BinaryScanOperator {
     pattern: TriplePattern,
+    /// The index this open scans; reset from `planned_index` on every open,
+    /// then adjusted for the graph being read (see `open`).
     index: IndexType,
+    /// The planner's index choice.
+    planned_index: IndexType,
+    /// Read the pooled tree across all its graphs, for
+    /// [`Self::drain_probe_graphs`] (see [`Self::into_pool_probe`]).
+    pool_probe: bool,
+    /// Read the pooled tree across the graphs of a [`QuadGraphs`] and bind
+    /// each row's graph (see [`Self::into_quad`]).
+    quad: Option<QuadScan>,
     schema: Arc<[VarId]>,
     s_var_pos: Option<usize>,
     p_var_pos: Option<usize>,
@@ -217,6 +267,10 @@ pub struct BinaryScanOperator {
     /// Novelty-only predicate overrides keyed by ephemeral p_id, populated
     /// during overlay translation (ephemeral ids sit above the persisted range).
     p_sids_ephemeral: HashMap<u32, Sid>,
+    /// p_ids a variable-predicate scan hides (see `is_internal_predicate`).
+    /// Empty for a bound predicate, under `include_system_facts`, and on
+    /// ledgers without legacy annotation bundles.
+    hidden_p_ids: Vec<u32>,
     /// Whether predicate is a variable (for internal predicate filtering).
     p_is_var: bool,
     /// Snapshot of `ExecutionContext::include_system_facts` taken at
@@ -246,6 +300,27 @@ pub struct BinaryScanOperator {
     #[expect(dead_code)]
     index_hint: Option<IndexType>,
     object_bounds: Option<ObjectBounds>,
+    /// Set at open when a term-predicate bound became the POST seek range:
+    /// the inclusive `o_key` interval every emitted row must fall in. The
+    /// seek keys only narrow the leaflets read, so rows are checked against
+    /// it in encoded form, without a decode.
+    term_o_key_range: Option<(u64, u64)>,
+    /// Set at open when a value bound became the POST seek range: the
+    /// `o_type` it was encoded for and the inclusive `o_key` interval a row
+    /// of that type must fall in. The seek keys only narrow the leaflets
+    /// read, so the rows of a boundary leaflet are checked against it before
+    /// any is decoded.
+    value_o_key_range: Option<(u16, u64, u64)>,
+    /// Set at open when the bounds constrain a term's inner subject or
+    /// object and the store encodes them: every emitted term handle's
+    /// dictionary key must match, checked without decoding the term.
+    term_key_filter: Option<TermKeyFilter>,
+    /// An `rdf:reifies` scan with a variable object yields only triple-term
+    /// rows: the predicate is the link, and the write path admits no other
+    /// object, so this only ever drops rows written before that rule.
+    /// Checked on the encoded object type; it also narrows a POST seek to
+    /// the term segment.
+    term_only: bool,
     /// Bound object value, if the triple pattern's object is a constant.
     bound_o: Option<FlakeValue>,
     /// `bound_o` as its persisted `(o_type, o_key)` when it is an IRI the
@@ -359,8 +434,9 @@ impl EncodedPreFilter {
                 !(is_ref && s_id == o_key)
             }
             EncodedPreFilter::ObjectStringPrefix { id_ranges } => {
-                let ot = OType::from_u16(o_type);
-                if ot.decode_kind() != DecodeKind::StringDict {
+                // Other string-keyed types (`xsd:anyURI`, `xsd:token`, ...)
+                // share the dictionary but `STRSTARTS` does not read them.
+                if !OType::from_u16(o_type).is_string_dict_text() {
                     return false;
                 }
                 let Ok(str_id) = u32::try_from(o_key) else {
@@ -410,29 +486,42 @@ fn predicate_otype_uniform(
             }
         }
     }
-    if crate::fast_path_common::overlay_has_novelty(ctx) {
-        let Some(pred_sid) = store.predicate_sid(p_id) else {
-            return Ok(false);
-        };
-        // Requires an Arc'd store for the shared ops cache.
-        let Some(store_arc) = ctx.binary_store.as_ref() else {
-            return Ok(false);
-        };
-        let Some(ops) = crate::fast_path_common::cached_overlay_ops(
-            ctx,
-            store_arc,
-            g_id,
-            fluree_db_binary_index::format::run_record::RunSortOrder::Post,
-            &pred_sid,
-        )?
-        else {
-            return Ok(false);
-        };
-        if ops.iter().any(|op| op.o_type != ot16) {
-            return Ok(false);
-        }
+    predicate_novelty_all_of_type(ctx, store, g_id, p_id, ot16)
+}
+
+/// Whether every novelty op of `p_id` in `g_id` carries `ot16`: true with
+/// none, false when they can't be read.
+fn predicate_novelty_all_of_type(
+    ctx: &ExecutionContext<'_>,
+    store: &BinaryIndexStore,
+    g_id: GraphId,
+    p_id: u32,
+    ot16: u16,
+) -> Result<bool> {
+    if !crate::fast_path_common::graph_has_novelty(ctx, g_id) {
+        return Ok(true);
     }
-    Ok(true)
+    // The shared ops cache keys on the context's own store.
+    let (Some(pred_sid), Some(store_arc)) = (store.predicate_sid(p_id), ctx.binary_store.as_ref())
+    else {
+        return Ok(false);
+    };
+    let Some(ops) = crate::fast_path_common::cached_overlay_ops(
+        ctx,
+        store_arc,
+        g_id,
+        fluree_db_binary_index::format::run_record::RunSortOrder::Post,
+        &pred_sid,
+    )?
+    else {
+        return Ok(false);
+    };
+    // One predicate's ops in POST order lead with the type.
+    let uniform = [ops.first(), ops.last()]
+        .into_iter()
+        .flatten()
+        .all(|op| op.o_type == ot16);
+    Ok(uniform)
 }
 
 pub(crate) fn compile_encoded_pre_filters_and_prune_inline_ops(
@@ -743,6 +832,56 @@ impl BinaryScanOperator {
         )
     }
 
+    /// A probe over the pooled tree: `open` reads the pattern's pooled order
+    /// across every pooled graph, and [`Self::drain_probe_graphs`] reports the
+    /// graphs whose persisted rows match the pattern's bound terms. Overlay and
+    /// decoded-value filters are not applied, so the set may over-include.
+    pub(crate) fn into_pool_probe(mut self) -> Self {
+        self.pool_probe = true;
+        self
+    }
+
+    /// After `open` on a [`Self::into_pool_probe`] scan: the graphs of the
+    /// persisted rows the cursors yield, or `None` when the scan did not take
+    /// the cursor path (the caller then cannot rule any graph out).
+    pub(crate) fn drain_probe_graphs(&mut self) -> Result<Option<rustc_hash::FxHashSet<GraphId>>> {
+        let Some(first) = self.cursor.take() else {
+            return Ok(None);
+        };
+        let mut graphs = rustc_hash::FxHashSet::default();
+        for mut cursor in std::iter::once(first).chain(self.pending_cursors.drain(..)) {
+            while let Some(batch) = cursor
+                .next_batch()
+                .map_err(|e| QueryError::Internal(format!("pool probe: {e}")))?
+            {
+                for i in 0..batch.row_count {
+                    graphs.insert(batch.g_id.get_or(i, 0));
+                }
+            }
+        }
+        Ok(Some(graphs))
+    }
+
+    /// A quad scan: `open` reads the pattern's pooled order across the
+    /// graphs of `graphs` at once, and every row binds `graph_var` to its
+    /// graph's IRI, appended to the schema. The overlay is not merged — the
+    /// caller hands only graphs without novelty — and each row's values decode
+    /// through its own graph.
+    pub(crate) fn into_quad(mut self, graph_var: VarId, graphs: Arc<QuadGraphs>) -> Self {
+        debug_assert!(self.inline_ops.is_empty() && !self.schema.contains(&graph_var));
+        let mut schema = self.schema.to_vec();
+        schema.push(graph_var);
+        self.schema = schema.into();
+        self.quad = Some(QuadScan { graphs });
+        self
+    }
+
+    /// Whether this scan reads the pooled tree across graphs (a probe or a
+    /// quad scan) rather than one graph's rows.
+    fn spans_pool(&self) -> bool {
+        self.pool_probe || self.quad.is_some()
+    }
+
     fn with_mode(
         pattern: TriplePattern,
         object_bounds: Option<ObjectBounds>,
@@ -791,6 +930,9 @@ impl BinaryScanOperator {
         Self {
             pattern,
             index,
+            planned_index: index,
+            pool_probe: false,
+            quad: None,
             schema,
             s_var_pos,
             p_var_pos,
@@ -802,6 +944,7 @@ impl BinaryScanOperator {
             pending_cursors: VecDeque::new(),
             p_sids: Vec::new().into(),
             p_sids_ephemeral: HashMap::new(),
+            hidden_p_ids: Vec::new(),
             p_is_var,
             include_system_facts: false,
             hide_list_members: false,
@@ -811,6 +954,10 @@ impl BinaryScanOperator {
             emit,
             index_hint,
             object_bounds,
+            term_o_key_range: None,
+            value_o_key_range: None,
+            term_key_filter: None,
+            term_only: false,
             bound_o: None,
             bound_o_encoded: None,
             check_s_eq_o,
@@ -999,7 +1146,7 @@ impl BinaryScanOperator {
             // for debug / inspection workflows.
             if self.p_is_var
                 && !self.include_system_facts
-                && fluree_db_core::is_reserved_reifies_predicate(&flake.p)
+                && fluree_db_core::is_scan_hidden_predicate(&flake.p)
             {
                 continue;
             }
@@ -1032,6 +1179,10 @@ impl BinaryScanOperator {
                     FlakeValue::Ref(o) if *o == flake.p => {}
                     _ => continue,
                 }
+            }
+
+            if self.term_only && !matches!(flake.o, FlakeValue::TripleTerm(_)) {
+                continue;
             }
 
             // Datatype / language constraint checks (range fallback path).
@@ -1286,12 +1437,23 @@ impl BinaryScanOperator {
             _ if known_s_id.is_some() => known_s_id,
             (Ref::Iri(iri), _) => store.find_subject_id(iri)?,
             (Ref::Sid(query_sid), Some(sid)) => {
-                if let Some(s_id) = sid_iri::sid_to_store_s_id(store, sid)? {
+                if let Some(s_id) = store.find_subject_id_by_parts(sid.namespace_code, &sid.name)? {
                     Some(s_id)
-                } else if let Some(iri) = snapshot.decode_sid(query_sid) {
-                    store.find_subject_id(&iri)?
                 } else {
-                    None
+                    // The store's namespace table is a subset of the
+                    // snapshot's, so the two decode `sid` alike; the
+                    // snapshot's is for a code minted after the index.
+                    match store
+                        .sid_to_iri(sid)
+                        .or_else(|| snapshot.decode_sid(query_sid))
+                    {
+                        Some(iri) => store.find_subject_id_after_parts_miss(
+                            sid.namespace_code,
+                            &sid.name,
+                            &iri,
+                        )?,
+                        None => None,
+                    }
                 }
             }
             _ => None,
@@ -1307,6 +1469,7 @@ impl BinaryScanOperator {
             o_type: None,
             o_key: None,
             o_i: None,
+            g_id: None,
         })
     }
 
@@ -1332,40 +1495,22 @@ impl BinaryScanOperator {
             .unwrap_or_else(|| Sid::new(0, ""))
     }
 
-    /// Filter: skip `f:reifies*` system predicates when predicate is a
-    /// variable.
+    /// Filter: skip the legacy `f:reifies*` bundle predicates when the
+    /// predicate is a variable.
     ///
-    /// The seven edge-annotation bundle predicates are hidden in
-    /// **every** graph context: the annotation bundle is emitted in the
-    /// reified edge's graph, so a per-graph `?p` scan would otherwise
-    /// leak the bundle into the user's results. They are the internal
-    /// encoding of `@annotation` — user transactions cannot write them,
-    /// so surfacing them would break export/re-import round-trips.
+    /// They are the internal encoding of annotations written before
+    /// `rdf:reifies` links, hidden in **every** graph context since a bundle
+    /// lives in its reified edge's graph. User transactions cannot write
+    /// them, so surfacing them would break export/re-import round-trips.
     ///
     /// Other Fluree-namespace predicates are NOT filtered: system
     /// metadata lives in its own graphs (txn-meta at `g_id == 1`,
     /// config at `g_id == 2`), and `f:`-vocabulary data users author in
     /// the default graph (e.g. `f:AccessPolicy` definitions) must stay
-    /// visible to wildcard scans. A default-graph namespace-wide hide
-    /// existed historically, from the era when commit metadata was
-    /// stored in the main graph.
+    /// visible to wildcard scans.
     #[inline]
     fn is_internal_predicate(&self, p_id: u32) -> bool {
-        if !self.p_is_var {
-            return false;
-        }
-        // Opt-in escape for debug / inspection workflows.
-        if self.include_system_facts {
-            return false;
-        }
-        let sid = match self.p_sids_ephemeral.get(&p_id) {
-            Some(sid) => sid,
-            None => match self.p_sids.get(p_id as usize) {
-                Some(sid) => sid,
-                None => return false,
-            },
-        };
-        fluree_db_core::is_reserved_reifies_predicate(sid)
+        !self.hidden_p_ids.is_empty() && self.hidden_p_ids.contains(&p_id)
     }
 
     /// Enforce within-pattern repeated-variable constraints.
@@ -1438,10 +1583,10 @@ impl BinaryScanOperator {
     /// Check whether this row matches the triple pattern's datatype constraint (if any).
     ///
     /// Runs *before* object decode, so the datatype is resolved from `o_type`
-    /// alone on the common path (zero decode cost). `NUM_BIG_OVERFLOW` names no
-    /// single datatype — its arena holds both `xsd:integer` (BigInt) and
-    /// `xsd:decimal` (BigDecimal) — so in that one ambiguous case decode the
-    /// value to disambiguate. Without this, a value-object query like
+    /// alone on the common path (zero decode cost). The by-value
+    /// `NUM_BIG_OVERFLOW` of a `main` root names no single datatype — it holds
+    /// both `xsd:integer` (BigInt) and `xsd:decimal` (BigDecimal) — so in that
+    /// one ambiguous case decode the value to disambiguate. Without this, a value-object query like
     /// `{"@value":"?p","@type":"xsd:decimal"}` silently dropped indexed big
     /// numerics while novelty copies passed (issue #1329).
     #[inline]
@@ -1484,7 +1629,7 @@ impl BinaryScanOperator {
     /// can drop or transform a row after the cursor yields it, and there are no
     /// overlay-only fallback rows. Each clause below maps to exactly one
     /// `continue`/drop site in `batch_to_bindings`:
-    /// - bound predicate (`!p_is_var`) → `is_internal_predicate` never skips
+    /// - no hidden predicates (`hidden_p_ids`) → `is_internal_predicate` never skips
     /// - no encoded pre-filters, datatype constraint, repeated-var checks,
     ///   bound object, object bounds, or unresolved-bound-subject IRI check
     /// - no inline ops (which may carry FILTER/BIND that drop rows)
@@ -1496,7 +1641,7 @@ impl BinaryScanOperator {
     /// returns `Ok(None)` and the caller falls back to the streaming drain.
     fn count_only_eligible(&self) -> bool {
         matches!(self.mode, crate::temporal_mode::TemporalMode::Current)
-            && !self.p_is_var
+            && self.hidden_p_ids.is_empty()
             && self.inline_ops.is_empty()
             && self.encoded_pre_filters.is_empty()
             && self.object_bounds.is_none()
@@ -1522,10 +1667,10 @@ impl BinaryScanOperator {
         let mut bindings = Vec::with_capacity(ncols.max(base_len));
         let store_arc: Arc<BinaryIndexStore> = Arc::clone(self.store());
         let dict_novelty_arc = ctx.and_then(|c| c.dict_novelty.clone());
-        let view = {
+        let make_view = |g_id: GraphId| {
             let mut v = BinaryGraphView::with_novelty(
                 Arc::clone(&store_arc),
-                self.g_id,
+                g_id,
                 dict_novelty_arc.clone(),
             )
             .with_namespace_codes_fallback(ctx.and_then(|c| c.namespace_codes_fallback.clone()));
@@ -1534,26 +1679,37 @@ impl BinaryScanOperator {
             }
             v
         };
+        let scan_view = make_view(self.g_id);
+        // A quad scan's rows decode through their own graphs.
+        let mut quad_views: HashMap<GraphId, BinaryGraphView> = HashMap::new();
         // DictOverlay is no longer needed here for decoding — BinaryGraphView
         // handles watermark routing internally. DictOverlay is still used for
         // overlay translation (translate_overlay_flakes) in BinaryScanOperator::open.
 
-        // Late materialization is safe only when the BinaryIndexStore is authoritative
-        // for decoding (no novelty overlay with ephemeral IDs).
+        // Subjects and IRI objects stay encoded unless the caller is owed
+        // decoded bindings (`eager_materialization`, via `GraphDbRef::eager()`:
+        // config and policy reads, rule heads). With novelty pending too: an
+        // overlay row carries the ids the store's dictionaries and this
+        // context's dictionary novelty give its terms, which is what every
+        // reader of an encoded binding decodes through.
+        //
+        // If a repeated variable forces two components into the same output
+        // slot, both must take one form: `?x ?x ?o` would otherwise compare
+        // `EncodedSid` with `EncodedPid`.
+        let encode_iris = ctx.is_some_and(|c| !c.eager_materialization)
+            && !self.check_s_eq_p
+            && !self.check_p_eq_o;
+        // Predicates and literals stay encoded only where the store alone
+        // decodes them: a novelty-only predicate has an id of this scan's own,
+        // and a literal's form under novelty is the decoded one its readers
+        // already take. A quad scan's graphs hold no novelty.
         //
         // An indexed cached ledger retains a nonzero overlay epoch even after
         // all novelty is drained. Test for live overlay rows, not past writes.
-        // When `eager_materialization` is set (via `GraphDbRef::eager()`), always resolve
-        // bindings eagerly — infrastructure queries (config, policy) need concrete
-        // `Binding::Sid`/`Lit`, not `EncodedSid`/`EncodedLit`.
-        let late_materialize = ctx.is_some_and(|c| {
-            !crate::fast_path_common::overlay_has_novelty(c) && !c.eager_materialization
-        })
-            // If a repeated variable forces two components into the same output slot,
-            // late-materialization must produce comparable binding representations.
-            // In particular, `?x ?x ?o` would otherwise compare EncodedSid vs EncodedPid.
-            && !self.check_s_eq_p
-            && !self.check_p_eq_o;
+        let late_materialize = encode_iris
+            && ctx.is_some_and(|c| {
+                self.quad.is_some() || !crate::fast_path_common::graph_has_novelty(c, self.g_id)
+            });
         // Whether a union's dedup armed fact recording, read once per batch:
         // a scan that is not a union member pays nothing per row.
         let record_facts = self.row_facts.is_some();
@@ -1567,7 +1723,7 @@ impl BinaryScanOperator {
         let hide_members = self.hide_list_members
             && !matches!(
                 batch.o_i,
-                fluree_db_binary_index::ColumnData::Const(u32::MAX)
+                fluree_db_binary_index::ColumnData::Const(LIST_INDEX_NONE)
                     | fluree_db_binary_index::ColumnData::AbsentDefault
             );
         for row in 0..batch.row_count {
@@ -1575,7 +1731,7 @@ impl BinaryScanOperator {
             let p_id = batch.p_id.get_or(row, 0);
             let o_type = batch.o_type.get_or(row, 0);
             let o_key = batch.o_key.get(row);
-            let o_i = batch.o_i.get_or(row, u32::MAX);
+            let o_i = batch.o_i.get_or(row, LIST_INDEX_NONE);
             let t_opt = if batch.t.is_absent() {
                 None
             } else {
@@ -1583,11 +1739,26 @@ impl BinaryScanOperator {
             };
             let t_enc = t_opt.unwrap_or(0);
 
+            let quad_graph = match &self.quad {
+                Some(quad) => {
+                    let g_id = batch.g_id.get_or(row, 0);
+                    match quad.graphs.iri(g_id) {
+                        Some(iri) => Some((g_id, Arc::clone(iri))),
+                        None => continue,
+                    }
+                }
+                None => None,
+            };
+            let view = match quad_graph {
+                Some((g_id, _)) => &*quad_views.entry(g_id).or_insert_with(|| make_view(g_id)),
+                None => &scan_view,
+            };
+
             // Skip internal db: predicates on wildcard scans.
             if self.is_internal_predicate(p_id) {
                 continue;
             }
-            if hide_members && o_i != u32::MAX {
+            if hide_members && o_i != LIST_INDEX_NONE {
                 continue;
             }
 
@@ -1600,12 +1771,12 @@ impl BinaryScanOperator {
                 continue;
             }
 
-            if !self.within_row_var_equality_ok(&view, s_id, p_id, o_type, o_key)? {
+            if !self.within_row_var_equality_ok(view, s_id, p_id, o_type, o_key)? {
                 continue;
             }
 
             // Enforce datatype constraints before decoding into bindings.
-            if !self.matches_datatype_constraint(&view, o_type, o_key, p_id) {
+            if !self.matches_datatype_constraint(view, o_type, o_key, p_id) {
                 continue;
             }
 
@@ -1627,9 +1798,47 @@ impl BinaryScanOperator {
                     continue;
                 }
             }
+            if self.term_only && o_type != OType::TRIPLE_TERM.as_u16() {
+                continue;
+            }
+            if let Some((lo, hi)) = self.term_o_key_range {
+                if o_key < lo || o_key > hi {
+                    continue;
+                }
+            }
+            if let Some((ot, lo, hi)) = self.value_o_key_range {
+                if o_type == ot && (o_key < lo || o_key > hi) {
+                    continue;
+                }
+            }
+            if let Some(f) = self.term_key_filter {
+                // Only a term can satisfy a term-component bound.
+                if o_type != OType::TRIPLE_TERM.as_u16() {
+                    continue;
+                }
+                let Some(key) = term_key_for_handle(o_key, &store_arc, dict_novelty_arc.as_ref())
+                    .map_err(|e| QueryError::from_io("resolve_term_key", e))?
+                else {
+                    continue;
+                };
+                if f.s_id.is_some_and(|s| s != key.s_id)
+                    || f.o
+                        .is_some_and(|(ot, ok)| ot != key.o_type.as_u16() || ok != key.o_key)
+                {
+                    continue;
+                }
+            }
+            let bounds_need_value = self.object_bounds.as_ref().is_some_and(|b| {
+                b.has_value_bounds()
+                    || (b.term_predicate.is_some() && self.term_o_key_range.is_none())
+                    || (b.has_term_component_bounds() && self.term_key_filter.is_none())
+            });
+            // An IRI object binds by its id wherever subjects do.
+            let encode_o = late_materialize
+                || (encode_iris && OType::from_u16(o_type).decode_kind() == DecodeKind::IriRef);
             let needs_o_decode = (self.bound_o.is_some() && self.bound_o_encoded.is_none())
-                || self.object_bounds.is_some()
-                || (!late_materialize && self.o_var_pos.is_some());
+                || bounds_need_value
+                || (!encode_o && self.o_var_pos.is_some());
             // BinaryGraphView::decode_value is novelty-aware: dict-backed types
             // (IriRef, StringDict, JsonArena) automatically route through
             // watermark checks when dict_novelty is present.
@@ -1659,7 +1868,7 @@ impl BinaryScanOperator {
                 }
             }
 
-            if let Some(bounds) = &object_bounds {
+            if let Some(bounds) = object_bounds.as_ref().filter(|_| bounds_need_value) {
                 let Some(val) = decoded_o.as_ref() else {
                     return Err(QueryError::Internal(
                         "object bounds require object decoding".to_string(),
@@ -1675,7 +1884,7 @@ impl BinaryScanOperator {
 
             // Subject binding.
             if let Some(pos) = self.s_var_pos {
-                let binding = if late_materialize {
+                let binding = if encode_iris {
                     Binding::encoded_sid(s_id)
                 } else {
                     // BinaryGraphView::resolve_subject_sid is novelty-aware:
@@ -1711,7 +1920,7 @@ impl BinaryScanOperator {
             // metadata channel uniform for ref- and literal-valued
             // objects without changing behaviour for current-state scans.
             if let Some(pos) = self.o_var_pos {
-                let binding = if needs_o_decode || !late_materialize {
+                let binding = if needs_o_decode {
                     let val = decoded_o.expect("decoded object required");
                     materialized_object_binding(self.store(), o_type, p_id, val, t_opt, None)
                 } else if let Some(encoded) = late_materialized_object_binding(
@@ -1737,9 +1946,21 @@ impl BinaryScanOperator {
                         }
                     }
                 };
+                // An arena handle names a value in one graph's arenas, which a
+                // quad scan's consumers cannot tell apart: decode it here.
+                let binding =
+                    if quad_graph.is_some() && crate::object_binding::is_arena_encoded(&binding) {
+                        crate::group_aggregate::materialize_encoded(&binding, Some(view.terms()))?
+                    } else {
+                        binding
+                    };
                 if !Self::set_binding_at(&mut bindings, pos, binding) {
                     continue;
                 }
+            }
+
+            if let Some((_, iri)) = quad_graph {
+                bindings.push(Binding::iri(iri));
             }
 
             // Apply inline operators.
@@ -1752,7 +1973,7 @@ impl BinaryScanOperator {
                 columns[i].push(binding);
             }
             if record_facts {
-                self.record_index_row_fact(&view, record_object, o_type, o_key, p_id, o_i)?;
+                self.record_index_row_fact(view, record_object, o_type, o_key, p_id, o_i)?;
             }
             produced += 1;
         }
@@ -1774,7 +1995,7 @@ impl BinaryScanOperator {
         o_type: u16,
         o_key: u64,
         p_id: u32,
-        o_i: u32,
+        o_i: u64,
     ) -> Result<()> {
         let object = if record_object {
             let val = view
@@ -1791,7 +2012,7 @@ impl BinaryScanOperator {
         } else {
             None
         };
-        let list_index = (o_i != u32::MAX).then_some(o_i);
+        let list_index = (o_i != fluree_db_core::list_index::NONE).then_some(o_i);
         if let Some(facts) = self.row_facts.as_mut() {
             facts.push(RowFact { object, list_index });
         }
@@ -1802,7 +2023,11 @@ impl BinaryScanOperator {
     #[inline(never)]
     fn record_flake_fact(&mut self, record_object: bool, flake: &Flake) {
         let object = record_object.then(|| flake_object_binding(flake));
-        let list_index = flake.m.as_ref().and_then(|m| m.i).map(|i| i as u32);
+        let list_index = flake
+            .m
+            .as_ref()
+            .map(FlakeMeta::packed_place)
+            .filter(|&place| place != fluree_db_core::list_index::NONE);
         if let Some(facts) = self.row_facts.as_mut() {
             facts.push(RowFact { object, list_index });
         }
@@ -1920,9 +2145,12 @@ impl BinaryScanOperator {
     /// - Likewise every such op shares its predicate, and `cmp_psot` orders by
     ///   predicate first.
     ///
-    /// Only ONE term is pinned and every other component spans its full range,
-    /// so the window is always a superset of the pattern's matches; the cursor's
-    /// own `overlay_window_for_range` and row filters remain the correctness
+    /// A subject window also pins the predicate when it is bound, and beneath
+    /// a predicate a reference object: SPOT keeps each of those contiguous and
+    /// every op of a fact shares them. Without the predicate the object is
+    /// scattered across the subject's predicates and does not narrow. A window
+    /// is always a superset of the pattern's matches; the cursor's own
+    /// `overlay_window_for_range` and row filters remain the correctness
     /// backstop, exactly as they are for the whole-overlay product.
     ///
     /// Literal objects are deliberately NOT used to narrow, even on OPST — but
@@ -1942,7 +2170,7 @@ impl BinaryScanOperator {
     ///   itself a total order across the numeric corners, NaN after `INF`
     ///   and every NaN equal, so run contiguity holds.) Subject/predicate brackets compare
     ///   `Sid`s only and need none of that reasoning. Reference objects use
-    ///   that same exact Sid ordering in `bounded_ref_object_walk` below.
+    ///   that same exact Sid ordering in `bounded_object_walk` below.
     ///
     /// The walk order is a property of the bracketed term, NOT of `self.index`:
     /// the *set* of novelty flakes for a subject is the same however it is
@@ -1952,6 +2180,7 @@ impl BinaryScanOperator {
     fn bounded_overlay_walk(
         s_sid: &Option<Sid>,
         p_sid: &Option<Sid>,
+        object: Option<&FlakeValue>,
     ) -> Option<BoundedOverlayWalk> {
         use fluree_db_core::flake::FlakeMeta;
 
@@ -1959,26 +2188,17 @@ impl BinaryScanOperator {
         // sorts strictly below any real flake, so nothing is skipped. `rhs` is
         // inclusive and maxes every trailing component. Mirrors
         // `overlay_walk_bounds` / `predicate_walk_bounds`.
-        let bracket = |lead_min: Sid, lead_max: Sid, index: IndexType| {
-            let (s_min, p_min, s_max, p_max) = match index {
-                IndexType::Spot => (lead_min, Sid::min(), lead_max, Sid::max()),
-                _ => (Sid::min(), lead_min, Sid::max(), lead_max),
-            };
+        let bracket = |index: IndexType,
+                       (s_min, s_max): (Sid, Sid),
+                       (p_min, p_max): (Sid, Sid),
+                       (o_min, o_max): (FlakeValue, FlakeValue)| {
             BoundedOverlayWalk {
                 index,
-                first: Flake::new(
-                    s_min,
-                    p_min,
-                    FlakeValue::min(),
-                    Sid::min(),
-                    i64::MIN,
-                    false,
-                    None,
-                ),
+                first: Flake::new(s_min, p_min, o_min, Sid::min(), i64::MIN, false, None),
                 rhs: Flake::new(
                     s_max,
                     p_max,
-                    FlakeValue::max(),
+                    o_max,
                     Sid::max(),
                     i64::MAX,
                     true,
@@ -1986,14 +2206,29 @@ impl BinaryScanOperator {
                 ),
             }
         };
+        let any_object = || (FlakeValue::min(), FlakeValue::max());
 
         // Prefer the subject: it is the more selective term in practice, and it
         // is the one the bound-subject write/probe shapes pin.
         if let Some(s) = s_sid.as_ref() {
-            return Some(bracket(s.clone(), s.clone(), IndexType::Spot));
+            let (p, o) = match p_sid.as_ref() {
+                Some(p) => (
+                    (p.clone(), p.clone()),
+                    object
+                        .and_then(Self::reference_object_bounds)
+                        .unwrap_or_else(any_object),
+                ),
+                None => ((Sid::min(), Sid::max()), any_object()),
+            };
+            return Some(bracket(IndexType::Spot, (s.clone(), s.clone()), p, o));
         }
         if let Some(p) = p_sid.as_ref() {
-            return Some(bracket(p.clone(), p.clone(), IndexType::Psot));
+            return Some(bracket(
+                IndexType::Psot,
+                (Sid::min(), Sid::max()),
+                (p.clone(), p.clone()),
+                any_object(),
+            ));
         }
         None
     }
@@ -2001,16 +2236,40 @@ impl BinaryScanOperator {
     /// Reference values form an exact, contiguous run in OPST order, or
     /// within one predicate in POST order. Keep every datatype, subject,
     /// timestamp and metadata value in that run so a base assertion never
-    /// loses its cancelling overlay op.
+    /// loses its cancelling overlay op. A triple term orders by its base
+    /// subject and predicate first, so the terms sharing those form a run that
+    /// holds every flake the scan's handle compare can match.
     /// Literal objects keep the existing whole-graph fallback: their scan
     /// match semantics can exceed a single comparator equality class.
-    fn bounded_ref_object_walk(
+    fn reference_object_bounds(object: &FlakeValue) -> Option<(FlakeValue, FlakeValue)> {
+        match object {
+            FlakeValue::Ref(sid) => {
+                Some((FlakeValue::Ref(sid.clone()), FlakeValue::Ref(sid.clone())))
+            }
+            FlakeValue::TripleTerm(term) => {
+                let bound = |o: FlakeValue, dt: Sid| {
+                    FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                        s: term.s.clone(),
+                        p: term.p.clone(),
+                        o,
+                        dt,
+                        lang: None,
+                    }))
+                };
+                Some((
+                    bound(FlakeValue::min(), Sid::min()),
+                    bound(FlakeValue::max(), Sid::max()),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn bounded_object_walk(
         object: Option<&FlakeValue>,
         predicate: Option<&Sid>,
     ) -> Option<BoundedOverlayWalk> {
-        let FlakeValue::Ref(sid) = object? else {
-            return None;
-        };
+        let (lo, hi) = Self::reference_object_bounds(object?)?;
         Some(BoundedOverlayWalk {
             // POST leads with predicate, then object value/datatype; OPST
             // leads with object value/datatype. Both brackets span all dt
@@ -2023,7 +2282,7 @@ impl BinaryScanOperator {
             first: Flake::new(
                 Sid::min(),
                 predicate.cloned().unwrap_or_else(Sid::min),
-                FlakeValue::Ref(sid.clone()),
+                lo,
                 Sid::min(),
                 i64::MIN,
                 false,
@@ -2032,7 +2291,7 @@ impl BinaryScanOperator {
             rhs: Flake::new(
                 Sid::max(),
                 predicate.cloned().unwrap_or_else(Sid::max),
-                FlakeValue::Ref(sid.clone()),
+                hi,
                 Sid::max(),
                 i64::MAX,
                 true,
@@ -2275,9 +2534,15 @@ impl Operator for BinaryScanOperator {
             return Err(QueryError::OperatorAlreadyOpened);
         }
 
+        if matches!(&self.pattern.p, Ref::Sid(p) if fluree_db_core::is_rdf_reifies(p)) {
+            crate::term_components::require_indexed_links(ctx)?;
+        }
         // Resolve store and g_id from context.
         self.store = ctx.binary_store.clone();
         self.g_id = ctx.binary_g_id;
+        // The same operator reopens per graph (GRAPH ?g, per-row probes), and
+        // a pooled graph remaps the index below.
+        self.index = self.planned_index;
         if let Some(bounds) = self.object_bounds.as_mut() {
             resolve_bound_datatype(bounds, ctx, self.store.as_deref());
         }
@@ -2344,6 +2609,11 @@ impl Operator for BinaryScanOperator {
         let store_ref = store.as_ref();
         // Persisted p_id → Sid table, built once per store instance.
         self.p_sids = Arc::clone(store_ref.p_sid_table());
+        self.hidden_p_ids.clear();
+        if self.p_is_var && !self.include_system_facts {
+            self.hidden_p_ids
+                .extend_from_slice(store_ref.scan_hidden_p_ids());
+        }
 
         // Extract bound terms in snapshot namespace space and build the persisted-ID filter
         // by translating through full IRIs into store namespace space.
@@ -2351,6 +2621,9 @@ impl Operator for BinaryScanOperator {
             Self::extract_bound_terms_snapshot(ctx.active_snapshot, &self.pattern);
         self.bound_o = o_val;
         self.bound_o_encoded = None;
+        self.value_o_key_range = None;
+        self.term_only =
+            self.bound_o.is_none() && p_sid.as_ref().is_some_and(fluree_db_core::is_rdf_reifies);
         let resolved = self.resolved_in(store_ref);
         let mut filter = Self::build_filter_from_snapshot_sids(
             ctx.active_snapshot,
@@ -2413,7 +2686,12 @@ impl Operator for BinaryScanOperator {
                 // Scan-time datatype narrowing only — never semantic elision.
                 false,
             );
-            let mut inferred_dt_sid = if dt_sid.is_none() && lang.is_none() {
+            // A pool probe or quad scan reads every pooled graph, so it
+            // narrows only by encodings that mean the same in each: no
+            // datatype inferred from this graph's stats, and no arena handle,
+            // which is local to a (graph, predicate).
+            let graph_local_ok = !self.spans_pool();
+            let mut inferred_dt_sid = if dt_sid.is_none() && lang.is_none() && graph_local_ok {
                 filter.p_id.and_then(|p_id| {
                     infer_exact_datatype_sid_from_stats(
                         stats_view.as_deref(),
@@ -2426,19 +2704,21 @@ impl Operator for BinaryScanOperator {
                 None
             };
 
-            // Indexed NumBig statistics deliberately use UNKNOWN: arena handles
-            // can hold either decimals or overflow integers. Prove both the row
-            // encoding and arena contents instead of interpreting UNKNOWN as a
-            // datatype. Limit this additional proof to current, indexed reads;
-            // novelty and historical reads retain the general numeric matcher.
-            if dt_sid.is_none()
+            // Statistics can't prove a property holds only arena decimals:
+            // `DECIMAL` also counts inline decimals, and a `main` root's NumBig
+            // statistics are UNKNOWN. Prove the row encoding (and, by value,
+            // the arena contents) instead. Limit this additional proof to
+            // current, indexed reads; novelty and historical reads retain the
+            // general numeric matcher.
+            if graph_local_ok
+                && dt_sid.is_none()
                 && inferred_dt_sid.is_none()
                 && lang.is_none()
                 && matches!(bound_o, FlakeValue::Decimal(_))
                 && !self.pattern.s_bound()
                 && !self.mode.is_history()
                 && ctx.to_t >= store_ref.max_t()
-                && !crate::fast_path_common::overlay_has_novelty(ctx)
+                && !crate::fast_path_common::graph_has_novelty(ctx, self.g_id)
                 && !decimal_seeks_disabled()
             {
                 if let Some(p_id) = filter.p_id {
@@ -2465,6 +2745,7 @@ impl Operator for BinaryScanOperator {
             let numeric_slices = if untyped_number {
                 let observed = filter
                     .p_id
+                    .filter(|_| graph_local_ok)
                     .and_then(|p_id| observed_datatypes(stats_view.as_deref(), self.g_id, p_id));
                 untyped_numeric_slices(
                     store_ref,
@@ -2472,7 +2753,7 @@ impl Operator for BinaryScanOperator {
                     filter.p_id,
                     observed,
                     bound_o,
-                    !self.mode.is_history() && ctx.to_t >= store_ref.max_t(),
+                    graph_local_ok && !self.mode.is_history() && ctx.to_t >= store_ref.max_t(),
                 )
             } else {
                 None
@@ -2553,6 +2834,7 @@ impl Operator for BinaryScanOperator {
                         // rows; novelty still goes through the decoded fallback.
                         if let FlakeValue::Decimal(value) = bound_o {
                             if *dt_sid == Sid::new(namespaces::XSD, xsd_names::DECIMAL)
+                                && graph_local_ok
                                 && !self.mode.is_history()
                                 // The arena reflects the index at max_t. It keeps
                                 // retracted values today, but an absent handle only
@@ -2648,8 +2930,20 @@ impl Operator for BinaryScanOperator {
         // an upsert-only path: `join.rs` and `optional.rs` rebind a correlated
         // subject to `Ref::Iri` per driving row, so every non-batched probe for a
         // missing subject paid it.
+        //
+        // What the filter has looked up and missed is not looked up again: an
+        // IRI it looked up whole, or the parts of `s_sid`.
         if let Some(target_iri) = self.unresolved_bound_subject_iri.clone() {
-            match store_ref.find_subject_id(&target_iri) {
+            let found = match (&self.pattern.s, s_sid.as_ref()) {
+                (Ref::Iri(_), _) => Ok(None),
+                (_, Some(sid)) => store_ref.find_subject_id_after_parts_miss(
+                    sid.namespace_code,
+                    &sid.name,
+                    &target_iri,
+                ),
+                _ => store_ref.find_subject_id(&target_iri),
+            };
+            match found {
                 Ok(Some(s_id)) => {
                     filter.s_id = Some(s_id);
                     self.unresolved_bound_subject_iri = None;
@@ -2663,12 +2957,19 @@ impl Operator for BinaryScanOperator {
             self.index = IndexType::Psot;
         }
 
-        let order = index_type_to_sort_order(self.index);
+        let mut order = index_type_to_sort_order(self.index);
         // Decode only columns needed for correctness:
-        // - `o_i` is part of the V3 identity model (list semantics)
+        // - `o_i`, a row's list place, only for hiding list members, for
+        //   history, and for a union member's recorded facts, where two list
+        //   members of one value are two facts. A row's value never depends
+        //   on it, so a scan of a property holding lists decodes no list
+        //   places; the cursor adds them where it reads them, merging novelty
+        //   and replaying history.
         // - `t` is only required for history mode
         let mut output = ColumnSet::CORE;
-        output.insert(ColumnId::OI);
+        if self.hide_list_members || self.mode.is_history() || self.row_facts.is_some() {
+            output.insert(ColumnId::OI);
+        }
         if self.mode.is_history() || inline_ops_need_t(&self.inline_ops) {
             output.insert(ColumnId::T);
         }
@@ -2680,81 +2981,234 @@ impl Operator for BinaryScanOperator {
         // Get branch manifest (clone into Arc for cursor ownership).
         let store_arc = Arc::clone(self.store.as_ref().expect("store set above"));
         let store_ref = store_arc.as_ref();
-        let Some(branch_ref) = store_ref.branch_for_order(self.g_id, order) else {
+        let tree = if self.spans_pool() {
+            let pooled = order.pooled();
+            store_ref
+                .pool_branch(pooled)
+                .map(|branch| fluree_db_binary_index::GraphTree {
+                    branch: Arc::clone(branch),
+                    order: pooled,
+                    g_filter: None,
+                })
+        } else if order == RunSortOrder::Post
+            && store_ref.is_pooled(self.g_id)
+            && filter.o_key.is_some()
+            && object_slices.is_empty()
+            && self.object_bounds.is_none()
+        {
+            // One exact object value: the graph's own GSPO rows, filtered to
+            // (p, o), cost at most the graph's size, where the pooled POST range
+            // for (p, o) spans every pooled graph. With p and o fixed both come
+            // back ordered by subject.
+            store_ref.pool_branch(RunSortOrder::Gspo).map(|branch| {
+                fluree_db_binary_index::GraphTree {
+                    branch: Arc::clone(branch),
+                    order: RunSortOrder::Gspo,
+                    g_filter: Some(self.g_id),
+                }
+            })
+        } else {
+            store_ref.graph_tree(self.g_id, order)
+        };
+        let Some(tree) = tree else {
             // The index root may omit graphs (or specific sort orders) that have
             // zero indexed rows. Queries over such graphs should return empty
             // results (or overlay-only results when novelty is present), not
             // fail with an internal error.
             return self.open_overlay_only_fallback(ctx, &s_sid, &p_sid).await;
         };
-        let branch: Arc<fluree_db_binary_index::format::branch::BranchManifest> =
-            Arc::clone(branch_ref);
+        // A pooled graph reads the pooled tree filtered to the graph. With the
+        // graph fixed, the pooled order's rows arrive in its base order, so
+        // that base is the index the overlay ops are sorted and cached by.
+        if let Some(g_id) = tree.g_filter {
+            filter.g_id = Some(g_id);
+            self.index = sort_order_to_index_type(tree.order);
+        }
+        order = tree.order;
+        let branch = tree.branch;
 
         // If this scan has range bounds on the object variable and we're scanning in POST order,
-        // narrow the cursor's leaf range by object-key range.
-        //
-        // IMPORTANT: SPARQL numeric comparisons are cross-type (integer bounds match double
-        // values), and ObjKey encodings differ between types. For correctness, we only apply
-        // range narrowing for temporal types where cross-type comparison does not apply.
+        // narrow the cursor's leaf range by object-key range. Two cases are safe:
+        //   - **Temporal** types: comparison is within-type, so a cross-type value
+        //     can't satisfy the filter — dropping it via narrowing is harmless.
+        //   - **A uniform, order-preserving numeric predicate with no overlay**:
+        //     no other-typed base rows exist and no novelty can introduce a
+        //     cross-type match (see the numeric block below).
+        // SPARQL numeric comparison is otherwise cross-type (an integer bound
+        // matches double/decimal values under different o_types), so numeric
+        // narrowing is gated on those preconditions.
         let mut range_min_okey: Option<u64> = None;
         let mut range_max_okey: Option<u64> = None;
         let mut range_o_type: Option<u16> = None;
         let mut bound_slices = false;
-        if order == RunSortOrder::Post && filter.p_id.is_some() && self.bound_o.is_none() {
-            if let Some(bounds) = self.object_bounds.as_ref() {
-                let supports_range = |ot: OType| -> bool {
+        let mut term_o_key_range: Option<(u64, u64)> = None;
+        if order.base() == RunSortOrder::Post && filter.p_id.is_some() && self.bound_o.is_none() {
+            if self.term_only && filter.o_type.is_none() {
+                filter.o_type = Some(OType::TRIPLE_TERM.as_u16());
+            }
+            if let (Some(bounds), Some(p_id)) = (self.object_bounds.as_ref(), filter.p_id) {
+                // A term-predicate bound is one contiguous handle interval:
+                // handles are `(inner p_id << 32) | seq`.
+                if let Some(sid) = bounds.term_predicate.as_ref() {
+                    if let Some(p) = store_ref
+                        .sid_to_iri(sid)
+                        .and_then(|iri| store_ref.find_predicate_id(&iri))
+                    {
+                        let (lo, hi) = fluree_db_core::triple_term::term_handle_range(p);
+                        let ot = OType::TRIPLE_TERM.as_u16();
+                        range_o_type = Some(ot);
+                        range_min_okey = Some(lo);
+                        range_max_okey = Some(hi);
+                        filter.o_type = Some(ot);
+                        term_o_key_range = Some((lo, hi));
+                    }
+                }
+                // Only numeric bounds can target a numeric predicate; gate the
+                // manifest extent probe (which may open ≤2 boundary leaves) on
+                // that so temporal/string range scans don't pay for it.
+                let has_numeric_bound = |b: &Option<(FlakeValue, bool)>| {
                     matches!(
-                        ot,
-                        OType::XSD_DATE
-                            | OType::XSD_DATE_TIME
-                            | OType::XSD_TIME
-                            | OType::XSD_G_YEAR
-                            | OType::XSD_G_YEAR_MONTH
-                            | OType::XSD_G_MONTH
-                            | OType::XSD_G_DAY
-                            | OType::XSD_G_MONTH_DAY
+                        b,
+                        Some((
+                            FlakeValue::Long(_)
+                                | FlakeValue::BigInt(_)
+                                | FlakeValue::Decimal(_)
+                                | FlakeValue::Double(_),
+                            _
+                        ))
                     )
                 };
-
-                let encode = |v: &FlakeValue| -> Option<(u16, u64)> {
-                    let (ot, key) = value_to_otype_okey_simple(v, store_ref).ok()?;
-                    supports_range(ot).then_some((ot.as_u16(), key))
+                // Numeric range narrowing is unsafe in general (cross-type:
+                // `?o > 10` matches integer 11 AND decimal 11.5, stored under
+                // different o_types). It's safe only when the predicate is
+                // *uniformly* one order-preserving numeric type, in the index
+                // and in novelty:
+                //
+                // - **Uniform base** (manifest extent min_o_type == max_o_type,
+                //   o_key-ordered — any inline integer subtype, double/float, or
+                //   inline decimal) means no other-typed *base* rows to miss.
+                // - **Uniform novelty** is required because novelty can add a
+                //   matching value of a *different* type (e.g. integer 100 to a
+                //   decimal predicate). Its translated overlay op sorts outside
+                //   the narrowed o_type/o_key window and would be dropped before
+                //   the post-filter could rescue it. (Temporal narrowing doesn't
+                //   need this: cross-type values can't satisfy a temporal filter,
+                //   so dropping them is harmless.) With such an op pending we
+                //   fall back to the full base scan + overlay merge + post-filter.
+                //
+                // The post-filter below stays as the correctness backstop.
+                // A history read emits every event, including types no live
+                // row holds, so only a snapshot read is narrowed.
+                let numeric_uniform_ot = if (has_numeric_bound(&bounds.lower)
+                    || has_numeric_bound(&bounds.upper))
+                    && ctx.reads_exactly_one_graph()
+                    && !ctx.is_history_range()
+                    && !self.mode.is_history()
+                {
+                    let replay_to = (ctx.to_t < store_ref.max_t()).then_some(ctx.to_t);
+                    let uniform = crate::fast_count::predicate_uniform_o_type(
+                        store_ref, self.g_id, p_id, replay_to,
+                    )
+                    .map(OType::from_u16)
+                    .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot));
+                    match uniform {
+                        Some(ot) if ctx.overlay_free_single_graph() => Some(ot),
+                        // The context's own overlay is this scan's graph's.
+                        Some(ot)
+                            if self.g_id == ctx.binary_g_id
+                                && matches!(
+                                    ctx.active_graphs(),
+                                    crate::dataset::ActiveGraphs::Single
+                                )
+                                && predicate_novelty_all_of_type(
+                                    ctx,
+                                    store_ref,
+                                    self.g_id,
+                                    p_id,
+                                    ot.as_u16(),
+                                )? =>
+                        {
+                            Some(ot)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-
-                let mut ot: Option<u16> = None;
-                if let Some((v, _inclusive)) = bounds.lower.as_ref() {
-                    if let Some((o_type, key)) = encode(v) {
-                        ot = Some(o_type);
-                        range_min_okey = Some(key);
+                if let Some(pred_ot) = numeric_uniform_ot {
+                    let enc = |v: &FlakeValue| {
+                        crate::fast_count::encode_numeric_threshold_for_otype(pred_ot, v)
+                    };
+                    if let Some((v, _inclusive)) = bounds.lower.as_ref() {
+                        range_min_okey = enc(v);
+                    }
+                    if let Some((v, _inclusive)) = bounds.upper.as_ref() {
+                        range_max_okey = enc(v);
+                    }
+                    if range_min_okey.is_some() || range_max_okey.is_some() {
+                        stamp_numeric_range_seek();
+                        range_o_type = Some(pred_ot.as_u16());
+                        filter.o_type = Some(pred_ot.as_u16());
                     }
                 }
-                if let Some((v, _inclusive)) = bounds.upper.as_ref() {
-                    if let Some((o_type, key)) = encode(v) {
-                        if ot.is_some() && ot != Some(o_type) {
-                            // Mixed type bounds; don't attempt range narrowing.
-                            ot = None;
-                            range_min_okey = None;
-                            range_max_okey = None;
-                        } else {
+
+                // Temporal range narrowing (within-type comparison, always safe).
+                // Skipped if the numeric-uniform branch above already narrowed.
+                if numeric_uniform_ot.is_none() {
+                    let supports_range = |ot: OType| -> bool {
+                        matches!(
+                            ot,
+                            OType::XSD_DATE
+                                | OType::XSD_DATE_TIME
+                                | OType::XSD_TIME
+                                | OType::XSD_G_YEAR
+                                | OType::XSD_G_YEAR_MONTH
+                                | OType::XSD_G_MONTH
+                                | OType::XSD_G_DAY
+                                | OType::XSD_G_MONTH_DAY
+                        )
+                    };
+
+                    let encode = |v: &FlakeValue| -> Option<(u16, u64)> {
+                        let (ot, key) = value_to_otype_okey_simple(v, store_ref).ok()?;
+                        supports_range(ot).then_some((ot.as_u16(), key))
+                    };
+
+                    let mut ot: Option<u16> = None;
+                    if let Some((v, _inclusive)) = bounds.lower.as_ref() {
+                        if let Some((o_type, key)) = encode(v) {
                             ot = Some(o_type);
-                            range_max_okey = Some(key);
+                            range_min_okey = Some(key);
                         }
                     }
-                }
+                    if let Some((v, _inclusive)) = bounds.upper.as_ref() {
+                        if let Some((o_type, key)) = encode(v) {
+                            if ot.is_some() && ot != Some(o_type) {
+                                // Mixed type bounds; don't attempt range narrowing.
+                                ot = None;
+                                range_min_okey = None;
+                                range_max_okey = None;
+                            } else {
+                                ot = Some(o_type);
+                                range_max_okey = Some(key);
+                            }
+                        }
+                    }
 
-                if let Some(o_type) = ot {
-                    range_o_type = Some(o_type);
-                    // Also set the filter o_type so directory-level pre-skip can eliminate non-matching leaflets.
-                    filter.o_type = Some(o_type);
-                    // `<`, `<=`, `>` and `>=` also order an `xsd:string` row
-                    // against a temporal bound, reading it as a value of that
-                    // type, so seek that slice too, unranged (string ids are
-                    // not in date order). `=` never equates the two, so its
-                    // seek stays on the temporal slice.
-                    if bounds.temporal_string_ordering {
-                        object_slices =
-                            vec![(OType::from_u16(o_type), None), (OType::XSD_STRING, None)];
-                        bound_slices = true;
+                    if let Some(o_type) = ot {
+                        range_o_type = Some(o_type);
+                        // Also set the filter o_type so directory-level pre-skip can eliminate non-matching leaflets.
+                        filter.o_type = Some(o_type);
+                        // `<`, `<=`, `>` and `>=` also order an `xsd:string` row
+                        // against a temporal bound, reading it as a value of that
+                        // type, so seek that slice too, unranged (string ids are
+                        // not in date order). `=` never equates the two, so its
+                        // seek stays on the temporal slice.
+                        if bounds.temporal_string_ordering {
+                            object_slices =
+                                vec![(OType::from_u16(o_type), None), (OType::XSD_STRING, None)];
+                            bound_slices = true;
+                        }
                     }
                 }
 
@@ -2878,8 +3332,43 @@ impl Operator for BinaryScanOperator {
         // Create cursor. If any of (s_id, p_id, o_type, o_key) are bound OR we have a
         // temporal object-key range (POST + bounds), construct a narrow min/max key range
         // so we can seek into the branch manifest rather than scanning all leaves.
+        self.term_o_key_range = term_o_key_range;
+        self.value_o_key_range = range_o_type
+            .filter(|_| term_o_key_range.is_none())
+            .filter(|_| range_min_okey.is_some() || range_max_okey.is_some())
+            .map(|ot| {
+                (
+                    ot,
+                    range_min_okey.unwrap_or(0),
+                    range_max_okey.unwrap_or(u64::MAX),
+                )
+            });
+
+        // Inner-subject / inner-object bounds on a term variable: encode
+        // them once here and compare each handle's dictionary key in the
+        // row loop. A component the dictionaries do not hold names no
+        // interned term, so no base row can match; only novelty remains.
+        self.term_key_filter = None;
+        if let Some(bounds) = self
+            .object_bounds
+            .as_ref()
+            .filter(|b| b.has_term_component_bounds())
+        {
+            match encode_term_key_filter(bounds, store_ref, ctx.dict_novelty.as_ref()) {
+                Ok(f) => self.term_key_filter = Some(f),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return self.open_overlay_only_fallback(ctx, &s_sid, &p_sid).await;
+                }
+                // Unencodable: the row loop decodes and checks the term.
+                Err(_) => {}
+            }
+        }
+
+        // A pooled graph's rows are contiguous in the pooled GSPO, so the
+        // graph alone narrows the leaves a scan of it routes.
         let use_range = |filter: &BinaryFilter| {
-            filter.s_id.is_some()
+            filter.g_id.is_some()
+                || filter.s_id.is_some()
                 || filter.p_id.is_some()
                 || filter.o_type.is_some()
                 || filter.o_key.is_some()
@@ -2920,16 +3409,20 @@ impl Operator for BinaryScanOperator {
                 t: 0,
                 o_i: 0,
                 o_type: filter.o_type.or(range_o_type).unwrap_or(0),
-                g_id: self.g_id,
+                g_id: if self.spans_pool() { 0 } else { self.g_id },
             };
             let max_key = RunRecordV2 {
                 s_id: SubjectId(filter.s_id.unwrap_or(u64::MAX)),
                 o_key: filter.o_key.or(range_max_okey).unwrap_or(u64::MAX),
                 p_id: filter.p_id.unwrap_or(u32::MAX),
                 t: u32::MAX,
-                o_i: u32::MAX,
+                o_i: LIST_INDEX_NONE,
                 o_type: filter.o_type.or(range_o_type).unwrap_or(u16::MAX),
-                g_id: self.g_id,
+                g_id: if self.spans_pool() {
+                    GraphId::MAX
+                } else {
+                    self.g_id
+                },
             };
             let cursor = BinaryCursor::new(
                 Arc::clone(&store_arc),
@@ -2964,7 +3457,7 @@ impl Operator for BinaryScanOperator {
         // `overlay_has_novelty`, which also trusts a zero epoch: this block is
         // the scan's only overlay merge, so a wrong answer here drops rows
         // instead of declining a fast path.
-        if ctx.overlay.is_some_and(|o| !o.is_effectively_empty()) {
+        if self.quad.is_none() && ctx.overlay.is_some_and(|o| !o.is_effectively_empty()) {
             let epoch = ctx.overlay().epoch();
             // A bound subject (or, failing that, a bound predicate) turns the
             // translation from a whole-novelty walk into a seek. Without it the
@@ -2978,11 +3471,11 @@ impl Operator for BinaryScanOperator {
             // subject, use both predicate and reference object when available:
             // translating a whole predicate discards the selective object bound.
             let bounded = if s_sid.is_none() {
-                Self::bounded_ref_object_walk(self.bound_o.as_ref(), p_sid.as_ref())
+                Self::bounded_object_walk(self.bound_o.as_ref(), p_sid.as_ref())
             } else {
                 None
             }
-            .or_else(|| Self::bounded_overlay_walk(&s_sid, &p_sid));
+            .or_else(|| Self::bounded_overlay_walk(&s_sid, &p_sid, self.bound_o.as_ref()));
 
             let translate_span = tracing::debug_span!(
                 "overlay_translate",
@@ -3023,6 +3516,8 @@ impl Operator for BinaryScanOperator {
                 to_t: ctx.to_t,
                 g_id: self.g_id,
                 index: self.index,
+                decimal_encoding: store_arc.decimal_encoding(),
+                num_big_typing: store_arc.num_big_typing(),
             };
 
             let warm_whole_product = || -> Option<Arc<TranslatedOverlayOps>> {
@@ -3206,6 +3701,12 @@ impl Operator for BinaryScanOperator {
             // Record novelty-only predicates so that ephemeral p_ids from
             // overlay ops can be decoded back to Sids during row binding.
             for (sid, ep_id) in &translated.ephemeral_preds {
+                if self.p_is_var
+                    && !self.include_system_facts
+                    && fluree_db_core::is_scan_hidden_predicate(sid)
+                {
+                    self.hidden_p_ids.push(*ep_id);
+                }
                 self.p_sids_ephemeral.insert(*ep_id, sid.clone());
             }
 
@@ -3287,7 +3788,7 @@ impl Operator for BinaryScanOperator {
             &self.inline_ops,
             &self.pattern,
             store_ref,
-            !crate::fast_path_common::overlay_has_novelty(ctx),
+            self.quad.is_some() || !crate::fast_path_common::graph_has_novelty(ctx, self.g_id),
         );
         if self.range_iter.is_some() {
             self.decoded_lane_filters = compiled
@@ -3303,6 +3804,12 @@ impl Operator for BinaryScanOperator {
             order = ?order,
             g_id = self.g_id,
             pattern = ?self.pattern,
+            leaves = self
+                .cursor
+                .iter()
+                .chain(&self.pending_cursors)
+                .map(BinaryCursor::leaf_count)
+                .sum::<usize>(),
             "BinaryScanOperator::open"
         );
 
@@ -3419,8 +3926,10 @@ impl Operator for BinaryScanOperator {
         }
         // Counting rows undecoded would count the list members it hides.
         if !self.count_only_eligible() || self.hide_list_members {
+            stamp_scan_count_drain(false);
             return Ok(None);
         }
+        stamp_scan_count_drain(true);
 
         // Residency mode: handle a store's ContentStore + retry budget for
         // the drain/fetch/retry arm in the cursor loop below.
@@ -3474,6 +3983,7 @@ impl Operator for BinaryScanOperator {
         self.store = None;
         self.p_sids = Vec::new().into();
         self.p_sids_ephemeral.clear();
+        self.hidden_p_ids.clear();
         self.unresolved_bound_subject_iri = None;
         self.state = OperatorState::Closed;
     }
@@ -3510,6 +4020,17 @@ pub struct GlobalTranslationKey {
     pub to_t: i64,
     pub g_id: GraphId,
     pub index: IndexType,
+    /// The base store's decimal-encoding policy. A full reindex can replace an
+    /// arena-only (v2) root with an inline-decimal (v3) root at the *same*
+    /// `index_t` (a pure re-encode of the same committed data), so `store_max_t`
+    /// alone can't tell the two apart. The two roots translate the same novelty
+    /// decimal to different `(o_type, o_key)` (NUM_BIG_OVERFLOW handle vs inline
+    /// XSD_DECIMAL_INLINE); keying on the policy prevents serving a stale
+    /// arena-keyed translation against an inline root (or vice versa).
+    pub decimal_encoding: fluree_db_core::DecimalEncoding,
+    /// The base store's NumBig typing, for the same reason: the two roots type
+    /// a novelty big number by value and by declared datatype.
+    pub num_big_typing: fluree_db_core::NumBigTyping,
 }
 
 /// Cross-query LRU of translated overlay ops.
@@ -3554,6 +4075,38 @@ impl TranslationCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .put(key, value);
     }
+
+    fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn held_for(&self, ledger_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(key, _)| key.ledger_id.as_ref() == ledger_id)
+            .count()
+    }
+}
+
+/// Drop every overlay translation this process keeps across executions.
+/// Each is novelty's flakes in index form, values included: when stored
+/// history is erased or replaced in place, none may outlive it here.
+pub fn clear_translated_overlay_ops() {
+    global_translation_cache().clear();
+    crate::fast_path_common::shared_ops_clear();
+    crate::binary_range::clear_range_translations();
+}
+
+/// Overlay translations kept across executions for `ledger_id`.
+#[doc(hidden)]
+pub fn translated_overlay_ops_held(ledger_id: &str) -> usize {
+    global_translation_cache().held_for(ledger_id)
+        + crate::fast_path_common::shared_ops_held_for(ledger_id)
 }
 
 /// Overlay translation product memoized per query execution (see
@@ -3817,6 +4370,8 @@ fn translate_segment_cached(
         ops: ops.into(),
         untranslated: untranslated.into(),
         ephemeral_preds: Arc::new(ephemeral_preds),
+        dictionary: dict_novelty.map_or([0; 3], |dn| dn.frontier()),
+        segments: Arc::from([]),
     });
     if let Some(c) = cache {
         c.insert_segment_ops(cache_key, Arc::clone(&entry));
@@ -3973,9 +4528,7 @@ pub(crate) fn translate_one_flake_v3_pub(
         let o_i = flake
             .m
             .as_ref()
-            .and_then(|m| m.i)
-            .map(|i| i as u32)
-            .unwrap_or(u32::MAX);
+            .map_or(LIST_INDEX_NONE, fluree_db_core::FlakeMeta::packed_place);
         let f32_vec: Vec<f32> = v.iter().map(|&x| x as f32).collect();
         if let Some(handle) = store
             .find_vector_handle_by_fact(g_id, s_id, p_id, o_i, &f32_vec)
@@ -3989,6 +4542,7 @@ pub(crate) fn translate_one_flake_v3_pub(
                 o_i,
                 t: flake.t,
                 op: flake.op,
+                g_id,
             });
         }
         // No matching base row. For a retraction this means the assertion
@@ -4000,6 +4554,8 @@ pub(crate) fn translate_one_flake_v3_pub(
     }
 
     // Object value → (o_type, o_key), using flake.dt + lang for proper OType.
+    // A term novelty derived has no handle until the index interns it; it is
+    // an ordinary novelty-only value, so it takes the raw-flake lane.
     let (o_type, o_key) = value_to_otype_okey(
         &flake.o,
         &flake.dt,
@@ -4007,15 +4563,22 @@ pub(crate) fn translate_one_flake_v3_pub(
         store,
         dict_novelty,
         Some((g_id, p_id)),
-    )?;
+    )
+    .map_err(|e| match (&flake.o, e.kind()) {
+        (fluree_db_core::FlakeValue::TripleTerm(_), std::io::ErrorKind::NotFound) => {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "triple term not interned (novelty-only); use raw flake path",
+            )
+        }
+        _ => e,
+    })?;
 
     // List index
     let o_i = flake
         .m
         .as_ref()
-        .and_then(|m| m.i)
-        .map(|i| i as u32)
-        .unwrap_or(u32::MAX);
+        .map_or(LIST_INDEX_NONE, fluree_db_core::FlakeMeta::packed_place);
 
     Ok(OverlayOp {
         s_id,
@@ -4025,54 +4588,48 @@ pub(crate) fn translate_one_flake_v3_pub(
         o_i,
         t: flake.t,
         op: flake.op,
+        g_id,
     })
 }
 
-/// Resolve a subject Sid to s_id using persisted dict then DictNovelty.
-fn resolve_subject_v3(
+/// The id of subject `sid`, which a flake or a bound term names and so must
+/// have one: [`TermDicts::subject_id`], with a miss as an error.
+pub(crate) fn resolve_subject_v3(
     sid: &Sid,
     store: &BinaryIndexStore,
     dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
 ) -> std::io::Result<u64> {
-    // 1. Persisted (canonical encoding guarantees exact-parts match)
-    if let Some(id) = store.find_subject_id_by_parts(sid.namespace_code, &sid.name)? {
-        return Ok(id);
-    }
-    // 2. DictNovelty
-    if let Some(dn) = dict_novelty {
-        if dn.is_initialized() {
-            if let Some(id) = dn.subjects.find_subject(sid.namespace_code, &sid.name) {
-                return Ok(id);
-            }
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!(
-            "subject not found in persisted or novelty dict: ns={} name={}",
-            sid.namespace_code, sid.name
-        ),
-    ))
+    crate::object_binding::TermDicts::for_one_lookup(store, dict_novelty.map(|dn| &**dn))
+        .subject_id(sid.namespace_code, &sid.name)?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "subject not found in persisted or novelty dict: ns={} name={}",
+                    sid.namespace_code, sid.name
+                ),
+            )
+        })
 }
 
-/// Resolve a string value to a string_id using persisted dict then DictNovelty.
-/// Look up `value`'s string-dict id across the persisted and novelty dicts.
+/// Look up `value`'s string-dict id across the novelty and persisted dicts.
 ///
 /// `Ok(None)` is a genuine miss — the value is in neither dict — and carries no
 /// allocation, so callers on hot paths (every novelty duration flake) pay
 /// nothing to distinguish it. `Err` is a real dict/mmap I/O error propagated
 /// verbatim from `find_string_id`, so a corrupt dictionary surfaces as an error
 /// instead of being conflated with a miss.
+///
+/// DictNovelty first: it holds only strings the persisted tree doesn't, so
+/// the order changes no answer, and a novelty string, which overlay
+/// translation meets once per novelty flake, skips the persisted lookup
+/// (for a long string, a hash and a probe for a key the tree can't hold).
 fn find_string_id_v3(
     value: &str,
     store: &BinaryIndexStore,
     dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
 ) -> std::io::Result<Option<u32>> {
-    // 1. Persisted
-    if let Some(id) = store.find_string_id(value)? {
-        return Ok(Some(id));
-    }
-    // 2. DictNovelty
+    // 1. DictNovelty
     if let Some(dn) = dict_novelty {
         if dn.is_initialized() {
             if let Some(id) = dn.strings.find_string(value) {
@@ -4080,7 +4637,8 @@ fn find_string_id_v3(
             }
         }
     }
-    Ok(None)
+    // 2. Persisted
+    store.find_string_id(value)
 }
 
 /// [`find_string_id_v3`] for callers that treat "not in dict" as an error,
@@ -4102,6 +4660,19 @@ fn string_not_found_error(value: &str) -> std::io::Error {
             value.chars().take(50).collect::<String>()
         ),
     )
+}
+
+/// The index encoding of an object value as `store` holds it: its type tag
+/// and key. `numbig_ctx` names the graph and predicate whose arena holds a
+/// big number.
+pub fn encode_stored_object(
+    val: &FlakeValue,
+    dt_sid: &Sid,
+    lang: Option<&str>,
+    store: &BinaryIndexStore,
+    numbig_ctx: Option<(GraphId, u32)>,
+) -> std::io::Result<(OType, u64)> {
+    value_to_otype_okey(val, dt_sid, lang, store, None, numbig_ctx)
 }
 
 /// Convert a FlakeValue to `(OType, o_key)` in V3 encoding.
@@ -4274,22 +4845,35 @@ pub(crate) fn value_to_otype_okey(
         FlakeValue::GeoPoint(bits) => Ok((OType::GEO_POINT, bits.0)),
         // Big numerics mirror the resolver: i64-fitting integers are inline;
         // everything else is keyed by a per-(graph, predicate) NumBig arena
-        // handle, resolvable read-only for values the index has seen. A value
-        // absent from the arena (asserted only in novelty) has no handle —
-        // Unsupported, so callers take the raw-flake / decline path.
+        // handle, resolvable read-only for values the index has seen, under the
+        // o_type the root types it by. A value absent from the arena (asserted
+        // only in novelty) has no handle — Unsupported, so callers take the
+        // raw-flake / decline path.
         FlakeValue::BigInt(bi) => {
+            let ot = dt_otype.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "datatype not resolvable to OType for BigInt value",
+                )
+            })?;
             if let Some(v) = num_traits::ToPrimitive::to_i64(bi.as_ref()) {
-                let ot = dt_otype.ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "datatype not resolvable to OType for BigInt value",
-                    )
-                })?;
                 return Ok((ot, ObjKey::encode_i64(v).as_u64()));
             }
-            find_numbig_okey(val, store, numbig_ctx)
+            find_numbig_okey(val, ot, store, numbig_ctx)
         }
-        FlakeValue::Decimal(_) => find_numbig_okey(val, store, numbig_ctx),
+        FlakeValue::Decimal(bd) => {
+            // Mirror the resolver exactly: under InlineWhenFits a decimal that
+            // fits is stored inline (XSD_DECIMAL_INLINE), so the constant must
+            // encode the same way to match the stored row; values that don't fit
+            // (and every decimal under ArenaOnly) live in the NumBig arena.
+            if store.decimal_encoding().inlines() {
+                if let Some(key) = ObjKey::encode_decimal(bd) {
+                    return Ok((OType::XSD_DECIMAL_INLINE, key.as_u64()));
+                }
+            }
+            find_numbig_okey(val, OType::XSD_DECIMAL, store, numbig_ctx)
+        }
+        FlakeValue::TripleTerm(term) => compose_term_handle(term, store, dict_novelty),
         // Not handled: Vector (arena + HNSW identity; raw-merge is the
         // intended lane).
         _ => Err(std::io::Error::new(
@@ -4299,17 +4883,20 @@ pub(crate) fn value_to_otype_okey(
     }
 }
 
-/// Resolve a big numeric value to its `(NUM_BIG_OVERFLOW, arena handle)`
-/// encoding, or `Unsupported` when the value is not in the arena / no
-/// `(g_id, p_id)` context is available.
+/// Resolve a big numeric value to its `(NumBig o_type, arena handle)`
+/// encoding, or `Unsupported` when the value is not in the arena, no
+/// `(g_id, p_id)` context is available, or its datatype has no NumBig form.
+/// `datatype` is the inline o_type of the value's declared datatype.
 fn find_numbig_okey(
     val: &FlakeValue,
+    datatype: OType,
     store: &BinaryIndexStore,
     numbig_ctx: Option<(GraphId, u32)>,
 ) -> std::io::Result<(OType, u64)> {
-    numbig_ctx
-        .and_then(|(g_id, p_id)| store.find_numbig_handle(g_id, p_id, val))
-        .map(|handle| (OType::NUM_BIG_OVERFLOW, handle as u64))
+    let o_type = store.num_big_typing().o_type_for(datatype);
+    o_type
+        .zip(numbig_ctx.and_then(|(g_id, p_id)| store.find_numbig_handle(g_id, p_id, val)))
+        .map(|(o_type, handle)| (o_type, handle as u64))
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -4368,12 +4955,19 @@ fn predicate_is_decimal_only(store: &BinaryIndexStore, g_id: GraphId, p_id: u32)
 /// `None` when a leaf directory can't be read: decline without caching.
 fn prove_decimal_only(store: &BinaryIndexStore, g_id: GraphId, p_id: u32) -> Option<bool> {
     use fluree_db_binary_index::format::run_record::RunSortOrder;
-    if !store.numbig_is_decimal_only(g_id, p_id)
-        || store.branch_for_order(g_id, RunSortOrder::Post).is_none()
+    let typing = store.num_big_typing();
+    let Some(decimal_type) = typing.o_type_for(OType::XSD_DECIMAL) else {
+        return Some(false);
+    };
+    // A by-value o_type holds integers too, so the arena must hold none. A
+    // typed decimal o_type holds only decimals.
+    if (typing == fluree_db_core::NumBigTyping::ByValue
+        && !store.numbig_is_decimal_only(g_id, p_id))
+        || store.dedicated_branch(g_id, RunSortOrder::Post).is_none()
     {
         return Some(false);
     }
-    let decimal_type = OType::NUM_BIG_OVERFLOW.as_u16();
+    let decimal_type = decimal_type.as_u16();
     for leaf in
         crate::fast_path_common::leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id)
     {
@@ -4405,12 +4999,23 @@ fn decimal_object_key(
     p_id: Option<u32>,
     value: &bigdecimal::BigDecimal,
 ) -> std::io::Result<(OType, u64)> {
+    if store.decimal_encoding().inlines() {
+        if let Some(key) = ObjKey::encode_decimal(value) {
+            return Ok((OType::XSD_DECIMAL_INLINE, key.as_u64()));
+        }
+    }
     match p_id.and_then(|p| store.find_decimal_handles(g_id, p, value)) {
         Some(handles) if handles.is_empty() => Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "decimal absent from predicate arena",
         )),
-        Some(handles) if handles.len() == 1 => Ok((OType::NUM_BIG_OVERFLOW, u64::from(handles[0]))),
+        Some(handles) if handles.len() == 1 => store
+            .num_big_typing()
+            .o_type_for(OType::XSD_DECIMAL)
+            .map(|o_type| (o_type, u64::from(handles[0])))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Unsupported, "no NumBig decimal o_type")
+            }),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "decimal arena unavailable or has multiple equal-value handles",
@@ -4514,6 +5119,21 @@ fn datatype_sid_for_untyped_value(
     }
 }
 
+/// Routing stamp for `drain_count`: `proceed` when it counts the cursor
+/// without binding rows, `fallback:gate_declined` when a per-row check
+/// (`count_only_eligible`) sends `COUNT(*)` to the streaming drain.
+fn stamp_scan_count_drain(counts: bool) {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
+    stamp_fast_path(
+        "scan-count-drain",
+        if counts {
+            FastPathOutcome::Proceed
+        } else {
+            FastPathOutcome::Fallback(FastPathFallback::GateDeclined)
+        },
+    );
+}
+
 /// Routing stamp for a bare-number object: `proceed` when the scan seeks its
 /// slices, `fallback:gate_declined` when it walks unnarrowed.
 const BARE_NUMBER_SEEK_SITE: &str = "bare_number_seek";
@@ -4577,6 +5197,15 @@ pub(crate) fn resolve_bound_datatype(
     );
 }
 
+/// Routing stamp: a scan seeks the key window of a numeric range bound (a
+/// pushed `FILTER(?o > 10)`) rather than reading every value of the predicate.
+const NUMERIC_RANGE_SEEK_SITE: &str = "numeric_range_seek";
+
+fn stamp_numeric_range_seek() {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathOutcome};
+    stamp_fast_path(NUMERIC_RANGE_SEEK_SITE, FastPathOutcome::Proceed);
+}
+
 fn stamp_string_bound_seek() {
     use crate::fast_path_outcome::{stamp_fast_path, FastPathOutcome};
     stamp_fast_path(STRING_BOUND_SEEK_SITE, FastPathOutcome::Proceed);
@@ -4621,9 +5250,12 @@ const NUMERIC_TAGS: [fluree_db_core::ValueTypeTag; 15] = {
 /// `f64` holds it exactly, and a double has integer slices only when it is
 /// integral.
 ///
-/// Decimals and big integers (`DECIMAL` / `UNKNOWN`, or unknown datatypes) are
-/// keyed by NumBig arena handles; see [`numbig_slices`]. `p_id: None` searches
-/// every predicate's arena.
+/// Decimals may use inline keys. A decimal that doesn't fit inline, and an
+/// integer beyond `i64`, live in the NumBig arena under the o_type of their
+/// datatype ([`fluree_db_core::NumBigTyping`]): an integer tag reaches its
+/// NumBig o_type when the value is an integer beyond `i64`, `DECIMAL` reaches
+/// the decimal one, and `UNKNOWN` (or unknown datatypes) every NumBig o_type;
+/// see [`numbig_slices`]. `p_id: None` searches every predicate's arena.
 ///
 /// `None` for a non-finite value, so the caller scans unnarrowed under the
 /// decoded-value filter. `Some(vec![])` means no row can hold the value.
@@ -4655,15 +5287,43 @@ pub(crate) fn untyped_numeric_slices(
         }
         _ => return None,
     };
+    // An arena integer lies outside `i64`, so only a value that is an integer
+    // beyond `i64` can equal one.
+    let big_int = match value {
+        FlakeValue::BigInt(b) if as_i64.is_none() => Some((**b).clone()),
+        FlakeValue::Decimal(d) if as_i64.is_none() && d.is_integer() => {
+            num_bigint::ToBigInt::to_bigint(&**d)
+        }
+        FlakeValue::Double(d) if as_i64.is_none() && d.fract() == 0.0 => {
+            bigdecimal::BigDecimal::try_from(*d)
+                .ok()
+                .and_then(|d| num_bigint::ToBigInt::to_bigint(&d))
+        }
+        _ => None,
+    };
 
-    let mut numbig = observed.is_none();
+    let typing = store.num_big_typing();
+    let mut wanted = NumBigWanted::default();
+    if observed.is_none() {
+        wanted.all(typing);
+    }
     let mut slices = Vec::new();
     for &tag in observed.unwrap_or(&NUMERIC_TAGS) {
-        if tag == ValueTypeTag::DECIMAL || tag == ValueTypeTag::UNKNOWN {
-            numbig = true;
+        if tag == ValueTypeTag::UNKNOWN {
+            wanted.all(typing);
+            continue;
+        }
+        if tag == ValueTypeTag::DECIMAL {
+            wanted.decimal = typing.o_type_for(OType::XSD_DECIMAL);
             continue;
         }
         let key = if tag.is_integer_type() {
+            if big_int.is_some() {
+                let datatype = numeric_tag_o_type(tag);
+                wanted
+                    .integer
+                    .extend(datatype.and_then(|ot| typing.o_type_for(ot)));
+            }
             as_i64.map(|n| ObjKey::encode_i64(n).as_u64())
         } else if tag.is_float_type() {
             as_f64.map(|f| ObjKey::encode_f64(f).as_u64())
@@ -4674,19 +5334,65 @@ pub(crate) fn untyped_numeric_slices(
             slices.push((numeric_tag_o_type(tag)?, Some(key)));
         }
     }
-    if numbig {
-        slices.extend(numbig_slices(
-            store,
-            g_id,
-            p_id,
-            value,
-            as_i64,
-            arena_is_current,
-        ));
+    if typing == fluree_db_core::NumBigTyping::ByValue && wanted.any() {
+        // One o_type holds every arena value, so a seek reaching it looks for
+        // the value both as a decimal and as an integer.
+        wanted.all(typing);
     }
+    if wanted.decimal.is_some() && store.decimal_encoding().inlines() {
+        // Decimal rows can be inline as well as arena-backed. The inline key
+        // is canonical, so one slice holds every scale of the value (`1.5`,
+        // `1.50`).
+        let decimal = match value {
+            FlakeValue::Long(n) => Some(bigdecimal::BigDecimal::from(*n)),
+            FlakeValue::Double(d) => bigdecimal::BigDecimal::try_from(*d).ok(),
+            FlakeValue::Decimal(d) => Some((**d).clone()),
+            FlakeValue::BigInt(b) => Some(bigdecimal::BigDecimal::from((**b).clone())),
+            _ => None,
+        };
+        if let Some(key) = decimal.as_ref().and_then(ObjKey::encode_decimal) {
+            slices.push((OType::XSD_DECIMAL_INLINE, Some(key.as_u64())));
+        }
+    }
+    slices.extend(numbig_slices(
+        store,
+        g_id,
+        p_id,
+        value,
+        big_int.as_ref(),
+        &wanted,
+        arena_is_current,
+    ));
     slices.sort_unstable();
     slices.dedup();
     Some(slices)
+}
+
+/// The NumBig o_types a bare number may be stored under: the decimal one, and
+/// one per integer datatype that can hold an integer beyond `i64`. Under
+/// [`fluree_db_core::NumBigTyping::ByValue`] both name the one by-value
+/// o_type.
+#[derive(Default)]
+struct NumBigWanted {
+    decimal: Option<OType>,
+    integer: Vec<OType>,
+}
+
+impl NumBigWanted {
+    /// Every NumBig o_type of `typing`.
+    fn all(&mut self, typing: fluree_db_core::NumBigTyping) {
+        self.decimal = typing.o_type_for(OType::XSD_DECIMAL);
+        self.integer = typing
+            .o_types()
+            .iter()
+            .copied()
+            .filter(|ot| ot.inline_twin().is_none_or(OType::is_integer))
+            .collect();
+    }
+
+    fn any(&self) -> bool {
+        self.decimal.is_some() || !self.integer.is_empty()
+    }
 }
 
 /// `value` as an `i64`, when it is one exactly.
@@ -4721,68 +5427,88 @@ pub(crate) fn observed_datatypes(
         .filter(|observed| !observed.is_empty())
 }
 
-/// NumBig rows a bare number can equal. Arena handles reflect the index at
-/// `max_t`, so they are consulted only for a current read; a value the index
-/// has not seen has no handle, and its novelty rows reach the scan through the
-/// raw-flake lane. Otherwise the whole NumBig o_type is one slice.
+/// NumBig rows a bare number can equal, under the o_types `wanted` names. Arena
+/// handles reflect the index at `max_t`, so they are consulted only for a
+/// current read; a value the index has not seen has no handle, and its novelty
+/// rows reach the scan through the raw-flake lane. Otherwise each wanted
+/// o_type is one whole slice.
 fn numbig_slices(
     store: &BinaryIndexStore,
     g_id: GraphId,
     p_id: Option<u32>,
     value: &FlakeValue,
-    as_i64: Option<i64>,
+    big_int: Option<&num_bigint::BigInt>,
+    wanted: &NumBigWanted,
     arena_is_current: bool,
 ) -> Vec<ObjectSlice> {
-    // Arena integers lie outside `i64`, so only an integral double beyond it
-    // can equal one; for a double the handle lookup covers decimals only.
+    // An arena integer lies outside `i64`, so the integer o_types are sought
+    // only for an integer beyond `i64`, and the value as a decimal only under
+    // the decimal o_type.
+    let integer: &[OType] = if big_int.is_some() {
+        &wanted.integer
+    } else {
+        &[]
+    };
+    let big_int = big_int.filter(|_| !integer.is_empty());
     let decimal = match value {
         FlakeValue::Long(n) => Some(bigdecimal::BigDecimal::from(*n)),
-        FlakeValue::Double(d) if as_i64.is_some() || d.fract() != 0.0 => {
-            bigdecimal::BigDecimal::try_from(*d).ok()
-        }
+        FlakeValue::Double(d) => bigdecimal::BigDecimal::try_from(*d).ok(),
         FlakeValue::Decimal(d) => Some((**d).clone()),
         FlakeValue::BigInt(b) => Some(bigdecimal::BigDecimal::from((**b).clone())),
         _ => None,
+    }
+    .filter(|_| wanted.decimal.is_some());
+    let whole = || -> Vec<ObjectSlice> {
+        wanted
+            .decimal
+            .iter()
+            .chain(integer)
+            .map(|&ot| (ot, None))
+            .collect()
     };
-    // A decimal or big integer beyond `i64` that is integral can also equal an
-    // arena integer, which the decimal lookup does not find.
-    let big_int = match value {
-        FlakeValue::BigInt(b) if as_i64.is_none() => Some((**b).clone()),
-        FlakeValue::Decimal(d) if as_i64.is_none() && d.is_integer() => {
-            num_bigint::ToBigInt::to_bigint(&**d)
+    if !arena_is_current || decimal_seeks_disabled() {
+        return whole();
+    }
+    let mut slices = Vec::new();
+    let mut push = |o_types: &[OType], handles: Vec<u32>| {
+        for handle in handles {
+            slices.extend(o_types.iter().map(|&ot| (ot, Some(u64::from(handle)))));
         }
-        _ => None,
     };
-    let Some(decimal) = decimal.filter(|_| arena_is_current && !decimal_seeks_disabled()) else {
-        return vec![(OType::NUM_BIG_OVERFLOW, None)];
-    };
-    let handles: Vec<u32> = match p_id {
+    let decimal_types: Vec<OType> = wanted.decimal.into_iter().collect();
+    let big_int_value = big_int.map(|b| FlakeValue::BigInt(Box::new(b.clone())));
+    match p_id {
         Some(p_id) => {
-            let mut handles = store
-                .find_decimal_handles(g_id, p_id, &decimal)
-                .unwrap_or_default();
-            if let Some(big_int) = &big_int {
-                handles.extend(store.find_numbig_handle(
-                    g_id,
-                    p_id,
-                    &FlakeValue::BigInt(Box::new(big_int.clone())),
-                ));
+            if let Some(decimal) = &decimal {
+                push(
+                    &decimal_types,
+                    store
+                        .find_decimal_handles(g_id, p_id, decimal)
+                        .unwrap_or_default(),
+                );
             }
-            handles
+            if let Some(big_int) = &big_int_value {
+                push(
+                    integer,
+                    store
+                        .find_numbig_handle(g_id, p_id, big_int)
+                        .into_iter()
+                        .collect(),
+                );
+            }
         }
-        None => store
-            .numbig_arenas(g_id)
-            .flat_map(|(_, arena)| {
-                let mut handles = arena.find_bigdec_handles(&decimal);
-                handles.extend(big_int.as_ref().and_then(|b| arena.find_bigint(b)));
-                handles
-            })
-            .collect(),
-    };
-    handles
-        .into_iter()
-        .map(|handle| (OType::NUM_BIG_OVERFLOW, Some(u64::from(handle))))
-        .collect()
+        None => {
+            for (_, arena) in store.numbig_arenas(g_id) {
+                if let Some(decimal) = &decimal {
+                    push(&decimal_types, arena.find_bigdec_handles(decimal));
+                }
+                if let Some(big_int) = big_int {
+                    push(integer, arena.find_bigint(big_int).into_iter().collect());
+                }
+            }
+        }
+    }
+    slices
 }
 
 fn numeric_tag_o_type(tag: fluree_db_core::ValueTypeTag) -> Option<OType> {
@@ -4804,9 +5530,12 @@ pub(crate) fn object_slice_filters(
     slices: &[ObjectSlice],
 ) -> Vec<BinaryFilter> {
     let ordered = match order {
-        RunSortOrder::Opst => true,
-        RunSortOrder::Post => filter.p_id.is_some(),
-        RunSortOrder::Spot | RunSortOrder::Psot => filter.s_id.is_some() && filter.p_id.is_some(),
+        RunSortOrder::Opst | RunSortOrder::OpstG => true,
+        RunSortOrder::Post | RunSortOrder::PostG => filter.p_id.is_some(),
+        RunSortOrder::Gspo => {
+            filter.g_id.is_some() && filter.s_id.is_some() && filter.p_id.is_some()
+        }
+        _ => filter.s_id.is_some() && filter.p_id.is_some(),
     };
     if slices.is_empty() || !ordered {
         return vec![filter];
@@ -4839,6 +5568,152 @@ fn otype_from_dt_sid(dt_sid: &Sid, store: &BinaryIndexStore) -> Option<OType> {
     Some(OType::customer_datatype(dt_id))
 }
 
+/// The inner-subject / inner-object bounds of a term variable in encoded
+/// form. `NotFound` when a component is absent from the dictionaries (no
+/// interned term can carry it); any other error leaves the bounds to the
+/// decoded check.
+fn encode_term_key_filter(
+    bounds: &fluree_db_core::ObjectBounds,
+    store: &BinaryIndexStore,
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+) -> std::io::Result<TermKeyFilter> {
+    let s_id = match bounds.term_subject.as_ref() {
+        Some(sid) => Some(resolve_subject_v3(sid, store, dict_novelty)?),
+        None => None,
+    };
+    let o = match bounds.term_object.as_ref() {
+        Some((value, dtc)) => {
+            let (dt, lang) = match dtc {
+                DatatypeConstraint::Explicit(dt) => (dt.clone(), None),
+                DatatypeConstraint::LangTag(tag) => (
+                    Sid::new(namespaces::RDF, rdf_names::LANG_STRING),
+                    Some(tag.as_ref()),
+                ),
+            };
+            let (ot, key) = term_object_key(value, &dt, lang, store, dict_novelty)?;
+            Some((ot.as_u16(), key))
+        }
+        None => None,
+    };
+    Ok(TermKeyFilter { s_id, o })
+}
+
+/// A term's object as a term key holds it. A decimal, big-integer or vector
+/// object is keyed by the persisted string id of its canonical form; a form
+/// the index never interned names no indexed term, so it is `NotFound`.
+pub(crate) fn term_object_key(
+    value: &FlakeValue,
+    dt: &Sid,
+    lang: Option<&str>,
+    store: &BinaryIndexStore,
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+) -> std::io::Result<(OType, u64)> {
+    let Some((o_type, form)) = fluree_db_core::triple_term::lexical_term_object(value, dt) else {
+        return value_to_otype_okey(value, dt, lang, store, dict_novelty, None);
+    };
+    match store.find_string_id(&form)? {
+        Some(id) => Ok((o_type, u64::from(id))),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "term object form is not interned",
+        )),
+    }
+}
+
+/// A constant triple term's handle: the term dictionary's, else the
+/// provisional handle dictionary novelty gives a term the index has not
+/// interned. A term neither holds is `NotFound`: no link names it, so the
+/// pattern cannot match.
+pub fn compose_term_handle(
+    term: &fluree_db_core::TripleTermValue,
+    store: &BinaryIndexStore,
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+) -> std::io::Result<(OType, u64)> {
+    use std::io::{Error, ErrorKind};
+    match persisted_term_handle(term, store, dict_novelty) {
+        Ok(Some(handle)) => return Ok((OType::TRIPLE_TERM, handle)),
+        Ok(None) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Unsupported) => {}
+        Err(e) => return Err(e),
+    }
+    // A provisional handle's key names its nested term's handle, so a term
+    // whose nested term has none stays materialized too.
+    if let FlakeValue::TripleTerm(inner) = &term.o {
+        compose_term_handle(inner, store, dict_novelty)?;
+    }
+    let provisional = dict_novelty
+        .filter(|dn| dn.is_initialized())
+        .and_then(|dn| dn.terms.find(term))
+        .zip(store.sid_to_p_id(&term.p))
+        .map(|(index, p_id)| fluree_db_core::triple_term::novelty_term_handle(p_id, index));
+    match provisional {
+        Some(handle) => Ok((OType::TRIPLE_TERM, handle)),
+        None => Err(Error::new(
+            ErrorKind::NotFound,
+            "triple term is not interned",
+        )),
+    }
+}
+
+/// The handle the persisted term dictionary holds for `term`.
+fn persisted_term_handle(
+    term: &fluree_db_core::TripleTermValue,
+    store: &BinaryIndexStore,
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+) -> std::io::Result<Option<u64>> {
+    let Some(p_id) = store.sid_to_p_id(&term.p) else {
+        return Ok(None);
+    };
+    let s_id = resolve_subject_v3(&term.s, store, dict_novelty)?;
+    let (o_type, o_key) =
+        term_object_key(&term.o, &term.dt, term.lang.as_deref(), store, dict_novelty)?;
+    store.find_term_handle(&fluree_db_core::triple_term::TermKey {
+        s_id,
+        p_id,
+        o_type,
+        o_key,
+    })
+}
+
+/// The encoded base edge behind any term handle: the dictionary's key, or for
+/// a provisional handle the key its novelty term encodes to. `None` when
+/// neither dictionary can name it.
+pub(crate) fn term_key_for_handle(
+    handle: u64,
+    store: &BinaryIndexStore,
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+) -> std::io::Result<Option<fluree_db_core::triple_term::TermKey>> {
+    use fluree_db_core::triple_term::{novelty_term_index, term_handle_p_id, TermKey};
+    let Some(index) = novelty_term_index(handle) else {
+        return store.resolve_term_key(handle);
+    };
+    let Some(term) = dict_novelty.and_then(|dn| dn.terms.resolve(index)) else {
+        return Ok(None);
+    };
+    let encoded = resolve_subject_v3(&term.s, store, dict_novelty).and_then(|s_id| {
+        term_object_key(&term.o, &term.dt, term.lang.as_deref(), store, dict_novelty).map(
+            |(o_type, o_key)| TermKey {
+                s_id,
+                p_id: term_handle_p_id(handle),
+                o_type,
+                o_key,
+            },
+        )
+    });
+    match encoded {
+        Ok(key) => Ok(Some(key)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Simplified FlakeValue → (OType, o_key) translation for fast-path operators.
 ///
 /// Uses default OType for each value variant (no dt_sid/lang context needed).
@@ -4855,6 +5730,7 @@ pub(crate) fn value_to_otype_okey_simple(
         FlakeValue::Null => Ok((OType::NULL, 0)),
         FlakeValue::Boolean(b) => Ok((OType::XSD_BOOLEAN, *b as u64)),
         FlakeValue::Long(n) => Ok((OType::XSD_INTEGER, ObjKey::encode_i64(*n).as_u64())),
+        FlakeValue::TripleTerm(term) => compose_term_handle(term, store, None),
         // Every double, ±INF and NaN included, has its stored key: a bound
         // object matches the stored term (SPARQL 1.1 §18.3.1).
         FlakeValue::Double(d) => Ok((OType::XSD_DOUBLE, ObjKey::encode_f64(*d).as_u64())),
@@ -4969,7 +5845,7 @@ mod bounded_overlay_walk_tests {
     }
 
     /// `OverlayOp` is a foreign type without `PartialEq`; compare by value.
-    fn op_tuple(o: &OverlayOp) -> (u64, u32, u16, u64, u32, i64, bool) {
+    fn op_tuple(o: &OverlayOp) -> (u64, u32, u16, u64, u64, i64, bool) {
         (o.s_id, o.p_id, o.o_type, o.o_key, o.o_i, o.t, o.op)
     }
 
@@ -5047,7 +5923,7 @@ mod bounded_overlay_walk_tests {
 
                 for k in 0..7 {
                     let s = sid(100, &format!("s{k}"));
-                    let w = BinaryScanOperator::bounded_overlay_walk(&Some(s.clone()), &None)
+                    let w = BinaryScanOperator::bounded_overlay_walk(&Some(s.clone()), &None, None)
                         .expect("subject bracket");
                     assert_eq!(w.index, IndexType::Spot);
                     let expected: Vec<Flake> =
@@ -5059,9 +5935,32 @@ mod bounded_overlay_walk_tests {
                     );
                 }
 
+                for (i, j) in (0..7).flat_map(|i| (0..5).map(move |j| (i, j))) {
+                    let s = sid(100, &format!("s{i}"));
+                    let p = sid(101, &format!("p{j}"));
+                    let w = BinaryScanOperator::bounded_overlay_walk(
+                        &Some(s.clone()),
+                        &Some(p.clone()),
+                        None,
+                    )
+                    .expect("subject+predicate bracket");
+                    assert_eq!(w.index, IndexType::Spot);
+                    let expected: Vec<Flake> = sorted(
+                        all.iter()
+                            .filter(|f| f.s == s && f.p == p)
+                            .cloned()
+                            .collect(),
+                    );
+                    assert_eq!(
+                        sorted(walk(&n, Some(&w), to_t)),
+                        expected,
+                        "subject+predicate window mismatch (seed {seed}, to_t {to_t}, s{i}, p{j})"
+                    );
+                }
+
                 for k in 0..5 {
                     let p = sid(101, &format!("p{k}"));
-                    let w = BinaryScanOperator::bounded_overlay_walk(&None, &Some(p.clone()))
+                    let w = BinaryScanOperator::bounded_overlay_walk(&None, &Some(p.clone()), None)
                         .expect("predicate bracket");
                     assert_eq!(w.index, IndexType::Psot);
                     let expected: Vec<Flake> =
@@ -5082,7 +5981,7 @@ mod bounded_overlay_walk_tests {
     #[test]
     fn bounded_walk_on_absent_subject_is_empty() {
         let n = build_novelty(99, 10, 8);
-        let w = BinaryScanOperator::bounded_overlay_walk(&Some(sid(100, "nope")), &None)
+        let w = BinaryScanOperator::bounded_overlay_walk(&Some(sid(100, "nope")), &None, None)
             .expect("subject bracket");
         assert!(walk(&n, Some(&w), i64::MAX).is_empty());
         assert!(!walk(&n, None, i64::MAX).is_empty(), "fixture non-empty");
@@ -5115,7 +6014,7 @@ mod bounded_overlay_walk_tests {
             }
             novelty.apply_commit(flakes, t, &graphs).expect("commit");
         }
-        let bound = BinaryScanOperator::bounded_ref_object_walk(Some(&target), None)
+        let bound = BinaryScanOperator::bounded_object_walk(Some(&target), None)
             .expect("reference bracket");
         assert_eq!(bound.index, IndexType::Opst);
         let events = |flakes: Vec<Flake>| {
@@ -5138,8 +6037,7 @@ mod bounded_overlay_walk_tests {
         // datatype range. This must be the intersection, not either whole run.
         for predicate in [sid(102, "p0"), sid(102, "p3"), sid(102, "absent")] {
             let bound =
-                BinaryScanOperator::bounded_ref_object_walk(Some(&target), Some(&predicate))
-                    .unwrap();
+                BinaryScanOperator::bounded_object_walk(Some(&target), Some(&predicate)).unwrap();
             assert_eq!(bound.index, IndexType::Post);
             for to_t in [1, 2, 3, 6, i64::MAX] {
                 let expected = walk(&novelty, None, to_t)
@@ -5150,8 +6048,161 @@ mod bounded_overlay_walk_tests {
             }
         }
         let missing = FlakeValue::Ref(sid(100, "absent"));
-        let bound = BinaryScanOperator::bounded_ref_object_walk(Some(&missing), None).unwrap();
+        let bound = BinaryScanOperator::bounded_object_walk(Some(&missing), None).unwrap();
         assert!(walk(&novelty, Some(&bound), i64::MAX).is_empty());
+    }
+
+    /// A term object's window is the run of terms sharing its base subject
+    /// and predicate: every flake on the target term, nothing from another
+    /// base edge.
+    #[test]
+    fn term_object_window_holds_the_terms_of_its_base_edge() {
+        let mut novelty = Novelty::new(0);
+        let graphs = HashMap::new();
+        let term = |s: &str, p: &str, o: i64| {
+            FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                s: sid(100, s),
+                p: sid(100, p),
+                o: FlakeValue::Long(o),
+                dt: sid(2, "integer"),
+                lang: None,
+            }))
+        };
+        let reifies = sid(3, "reifies");
+        let target = term("a", "p", 1);
+        let objects = [
+            target.clone(),
+            term("a", "p", 2),
+            term("a", "q", 1),
+            term("b", "p", 1),
+            FlakeValue::Ref(sid(100, "a")),
+        ];
+        for t in 1..=4 {
+            let flakes = (0..20)
+                .map(|i| {
+                    Flake::new(
+                        sid(101, &format!("r{i}")),
+                        reifies.clone(),
+                        objects[i % objects.len()].clone(),
+                        sid(103, "tripleTerm"),
+                        t,
+                        t % 2 == 1,
+                        None,
+                    )
+                })
+                .collect();
+            novelty.apply_commit(flakes, t, &graphs).expect("commit");
+        }
+        let bound = BinaryScanOperator::bounded_object_walk(Some(&target), Some(&reifies))
+            .expect("term bracket");
+        assert_eq!(bound.index, IndexType::Post);
+        let in_run = |f: &Flake| match &f.o {
+            FlakeValue::TripleTerm(t) => t.s == sid(100, "a") && t.p == sid(100, "p"),
+            _ => false,
+        };
+        for to_t in [1, 2, 4] {
+            let all = walk(&novelty, None, to_t);
+            let window = sorted(walk(&novelty, Some(&bound), to_t));
+            assert_eq!(
+                window,
+                sorted(all.iter().filter(|f| in_run(f)).cloned().collect())
+            );
+            assert!(window.iter().any(|f| f.o == target));
+        }
+    }
+
+    /// One subject and predicate, several reference values with full
+    /// assert/retract histories and datatypes: the window is exactly the bound
+    /// value's history, not a neighbouring value's or another predicate's.
+    #[test]
+    fn subject_predicate_reference_window_keeps_fact_histories() {
+        let mut novelty = Novelty::new(0);
+        let graphs = HashMap::new();
+        let s = sid(100, "s");
+        let p = sid(101, "p");
+        let target = FlakeValue::Ref(sid(102, "target"));
+        for t in 1..=6 {
+            let mut flakes = Vec::new();
+            for (dt, list_index) in [("dt0", 0), ("dt1", 1)] {
+                let fact = |s: &Sid, p: &Sid, o: FlakeValue| {
+                    Flake::new(
+                        s.clone(),
+                        p.clone(),
+                        o,
+                        sid(103, dt),
+                        t,
+                        t % 2 == 1,
+                        Some(FlakeMeta::with_index(list_index)),
+                    )
+                };
+                flakes.push(fact(&s, &p, target.clone()));
+                flakes.push(fact(&s, &p, FlakeValue::Ref(sid(102, "target-next"))));
+                flakes.push(fact(&s, &p, FlakeValue::Ref(sid(102, "target-prev"))));
+                flakes.push(fact(&s, &sid(101, "q"), target.clone()));
+                flakes.push(fact(&sid(100, "t"), &p, target.clone()));
+            }
+            novelty.apply_commit(flakes, t, &graphs).expect("commit");
+        }
+        let walk_bound = BinaryScanOperator::bounded_overlay_walk(
+            &Some(s.clone()),
+            &Some(p.clone()),
+            Some(&target),
+        )
+        .expect("bracket");
+        assert_eq!(walk_bound.index, IndexType::Spot);
+        let events = |flakes: Vec<Flake>| {
+            sorted(flakes)
+                .into_iter()
+                .map(|f| {
+                    let (t, op) = (f.t, f.op);
+                    (f, t, op) // Flake equality alone intentionally ignores t/op.
+                })
+                .collect::<Vec<_>>()
+        };
+        for to_t in [1, 2, 3, 6, i64::MAX] {
+            let expected: Vec<Flake> = walk(&novelty, None, to_t)
+                .into_iter()
+                .filter(|f| f.s == s && f.p == p && f.o == target)
+                .collect();
+            assert!(!expected.is_empty());
+            assert_eq!(
+                events(walk(&novelty, Some(&walk_bound), to_t)),
+                events(expected)
+            );
+        }
+        let absent = FlakeValue::Ref(sid(102, "absent"));
+        let walk_absent =
+            BinaryScanOperator::bounded_overlay_walk(&Some(s.clone()), &Some(p), Some(&absent))
+                .expect("bracket");
+        assert!(walk(&novelty, Some(&walk_absent), i64::MAX).is_empty());
+    }
+
+    /// A literal object does not narrow beneath subject+predicate: `Long(5)`
+    /// and `Double(5.0)` both stay in the window, as do all other values.
+    #[test]
+    fn subject_predicate_window_keeps_every_literal() {
+        let mut novelty = Novelty::new(0);
+        let graphs = HashMap::new();
+        let (s, p) = (sid(100, "s"), sid(101, "p"));
+        let flakes = [
+            (FlakeValue::Long(5), "integer"),
+            (FlakeValue::Double(5.0), "double"),
+            (FlakeValue::Long(6), "integer"),
+            (FlakeValue::String("5".into()), "string"),
+        ]
+        .into_iter()
+        .map(|(o, dt)| Flake::new(s.clone(), p.clone(), o, sid(2, dt), 1, true, None))
+        .collect();
+        novelty.apply_commit(flakes, 1, &graphs).expect("commit");
+        for bound in [FlakeValue::Long(5), FlakeValue::Double(5.0)] {
+            let w = BinaryScanOperator::bounded_overlay_walk(
+                &Some(s.clone()),
+                &Some(p.clone()),
+                Some(&bound),
+            )
+            .expect("bracket");
+            assert_eq!(walk(&novelty, Some(&w), i64::MAX).len(), 4);
+        }
     }
 
     #[test]
@@ -5162,19 +6213,22 @@ mod bounded_overlay_walk_tests {
             FlakeValue::Double(f64::NAN),
             FlakeValue::String("5".into()),
         ] {
-            assert!(BinaryScanOperator::bounded_ref_object_walk(Some(&value), None).is_none());
+            assert!(BinaryScanOperator::bounded_object_walk(Some(&value), None).is_none());
         }
-        assert!(BinaryScanOperator::bounded_ref_object_walk(None, None).is_none());
+        assert!(BinaryScanOperator::bounded_object_walk(None, None).is_none());
     }
 
-    /// The bracket must not be sensitive to a bound object: on SPOT with a bound
-    /// subject the window still holds every predicate/object for that subject,
-    /// so an object-typed pattern can never lose a novelty retraction.
+    /// Beneath no predicate an object does not narrow: SPOT scatters it across
+    /// the subject's predicates, so the window holds every predicate/object
+    /// for that subject and an object-typed pattern can never lose a novelty
+    /// retraction.
     #[test]
-    fn subject_bracket_ignores_bound_object() {
+    fn subject_bracket_without_predicate_ignores_bound_object() {
         let n = build_novelty(7, 10, 9);
         let s = sid(100, "s3");
-        let w = BinaryScanOperator::bounded_overlay_walk(&Some(s.clone()), &None).expect("bracket");
+        let object = FlakeValue::Ref(sid(100, "s1"));
+        let w = BinaryScanOperator::bounded_overlay_walk(&Some(s.clone()), &None, Some(&object))
+            .expect("bracket");
         let got = walk(&n, Some(&w), i64::MAX);
         let distinct_objects: std::collections::HashSet<_> =
             got.iter().map(|f| f.o.clone()).collect();
@@ -5202,9 +6256,10 @@ mod bounded_overlay_walk_tests {
                     p_id: (rng(&mut st) % 4) as u32,
                     o_type: 0,
                     o_key: rng(&mut st) % 3,
-                    o_i: u32::MAX,
+                    o_i: LIST_INDEX_NONE,
                     t: (rng(&mut st) % 9) as i64,
                     op: rng(&mut st).is_multiple_of(2),
+                    g_id: 0,
                 });
             }
 
@@ -5246,9 +6301,10 @@ mod bounded_overlay_walk_tests {
                     p_id: (rng(&mut st) % 4) as u32,
                     o_type: 0,
                     o_key: rng(&mut st) % 3,
-                    o_i: u32::MAX,
+                    o_i: LIST_INDEX_NONE,
                     t: (rng(&mut st) % 9) as i64,
                     op: rng(&mut st).is_multiple_of(2),
+                    g_id: 0,
                 });
             }
 
@@ -5286,9 +6342,10 @@ mod bounded_overlay_walk_tests {
             p_id: 9,
             o_type: 1,
             o_key: 4,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             t: 5,
             op: true,
+            g_id: 0,
         };
         let b = OverlayOp {
             t: 8,
@@ -5310,26 +6367,33 @@ mod bounded_overlay_walk_tests {
     /// deliberately excluded.
     #[test]
     fn declines_when_no_sid_or_pid_is_bound() {
-        assert!(BinaryScanOperator::bounded_overlay_walk(&None, &None).is_none());
+        assert!(BinaryScanOperator::bounded_overlay_walk(&None, &None, None).is_none());
     }
 
     /// With both bound, the subject wins (the more selective term in practice).
     #[test]
     fn prefers_subject_over_predicate() {
-        let w =
-            BinaryScanOperator::bounded_overlay_walk(&Some(sid(100, "s1")), &Some(sid(101, "p1")))
-                .expect("bracket");
+        let w = BinaryScanOperator::bounded_overlay_walk(
+            &Some(sid(100, "s1")),
+            &Some(sid(101, "p1")),
+            None,
+        )
+        .expect("bracket");
         assert_eq!(w.index, IndexType::Spot);
-        // The SPOT bracket pins the SUBJECT as its leading term.
+        // The SPOT bracket leads with the subject, then the predicate.
         assert_eq!(w.first.s, sid(100, "s1"));
         assert_eq!(w.rhs.s, sid(100, "s1"));
+        assert_eq!(w.first.p, sid(101, "p1"));
+        assert_eq!(w.rhs.p, sid(101, "p1"));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluree_db_core::{stats_view::GraphPropertyStatData, StatsView, ValueTypeTag};
+    use fluree_db_core::{
+        stats_view::GraphPropertyStatData, NumBigTyping, StatsView, ValueTypeTag,
+    };
 
     #[test]
     fn string_not_found_error_preserves_short_values_and_truncates_ascii() {
@@ -5398,8 +6462,23 @@ mod tests {
         value: FlakeValue,
         arena_is_current: bool,
     ) -> Option<Vec<ObjectSlice>> {
-        let store = BinaryIndexStore::empty(std::env::temp_dir());
+        typed_slices_for(NumBigTyping::Declared, observed, value, arena_is_current)
+    }
+
+    /// [`slices_for`] on an index of `typing`.
+    fn typed_slices_for(
+        typing: NumBigTyping,
+        observed: Option<&[ValueTypeTag]>,
+        value: FlakeValue,
+        arena_is_current: bool,
+    ) -> Option<Vec<ObjectSlice>> {
+        let mut store = BinaryIndexStore::empty();
+        store.set_num_big_typing_for_test(typing);
         untyped_numeric_slices(&store, 0, Some(7), observed, &value, arena_is_current)
+    }
+
+    fn big_int(s: &str) -> FlakeValue {
+        FlakeValue::BigInt(Box::new(s.parse().unwrap()))
     }
 
     fn int_key(n: i64) -> Option<u64> {
@@ -5480,61 +6559,122 @@ mod tests {
 
     #[test]
     fn numbig_datatypes_seek_arena_handles_or_the_whole_numbig_type() {
-        for tag in [ValueTypeTag::DECIMAL, ValueTypeTag::UNKNOWN] {
-            let observed = [ValueTypeTag::INTEGER, tag];
+        for typing in [NumBigTyping::ByValue, NumBigTyping::Declared] {
+            let decimal = typing.o_type_for(OType::XSD_DECIMAL).unwrap();
+            for tag in [ValueTypeTag::DECIMAL, ValueTypeTag::UNKNOWN] {
+                let observed = [ValueTypeTag::INTEGER, tag];
+                assert_eq!(
+                    typed_slices_for(typing, Some(&observed), FlakeValue::Long(25), true),
+                    Some(vec![(OType::XSD_INTEGER, int_key(25))]),
+                    "{typing:?} {tag:?}: no arena holds the value"
+                );
+                // An arena integer lies outside `i64`, so 25 can equal only an
+                // arena decimal.
+                assert_eq!(
+                    typed_slices_for(typing, Some(&observed), FlakeValue::Long(25), false),
+                    Some(vec![(OType::XSD_INTEGER, int_key(25)), (decimal, None)]),
+                    "{typing:?} {tag:?}: arena handles only prove a current read"
+                );
+            }
+            // An integral double beyond i64 is looked up as a decimal (and,
+            // where an integer o_type is sought, as an integer).
             assert_eq!(
-                slices_for(Some(&observed), FlakeValue::Long(25), true),
-                Some(vec![(OType::XSD_INTEGER, int_key(25))]),
-                "{tag:?}: no arena holds the value"
+                typed_slices_for(
+                    typing,
+                    Some(&[ValueTypeTag::DECIMAL]),
+                    FlakeValue::Double(1e19),
+                    true
+                ),
+                Some(vec![]),
+                "{typing:?}: no arena holds the value"
             );
             assert_eq!(
-                slices_for(Some(&observed), FlakeValue::Long(25), false),
-                Some(vec![
-                    (OType::XSD_INTEGER, int_key(25)),
-                    (OType::NUM_BIG_OVERFLOW, None),
-                ]),
-                "{tag:?}: arena handles only prove a current read"
+                typed_slices_for(
+                    typing,
+                    Some(&[ValueTypeTag::DECIMAL]),
+                    FlakeValue::Double(1e19),
+                    false
+                ),
+                Some(vec![(decimal, None)]),
+                "{typing:?}"
             );
+            for value in [f64::NAN, f64::INFINITY] {
+                assert_eq!(
+                    typed_slices_for(
+                        typing,
+                        Some(&[ValueTypeTag::DOUBLE]),
+                        FlakeValue::Double(value),
+                        true
+                    ),
+                    None
+                );
+            }
         }
-        // An integral double beyond i64 can equal an arena integer, which the
-        // handle lookup doesn't cover.
+    }
+
+    /// An integer beyond `i64` counts under its declared integer tag, so that
+    /// tag must reach its NumBig o_type: an `xsd:unsignedLong` above
+    /// `i64::MAX` is found under `UNSIGNED_LONG`, not only under `UNKNOWN`
+    /// (#1321). By value, every arena value shares one o_type.
+    #[test]
+    fn an_integer_tag_seeks_its_num_big_o_type_for_a_big_integer() {
+        let max_u64 = big_int("18446744073709551615");
+        assert_eq!(
+            slices_for(Some(&[ValueTypeTag::UNSIGNED_LONG]), max_u64.clone(), false),
+            Some(vec![(OType::NUM_BIG_UNSIGNED_LONG, None)])
+        );
         assert_eq!(
             slices_for(
-                Some(&[ValueTypeTag::DECIMAL]),
-                FlakeValue::Double(1e19),
-                true
+                Some(&[ValueTypeTag::INTEGER, ValueTypeTag::UNSIGNED_LONG]),
+                max_u64.clone(),
+                false
+            ),
+            Some(vec![
+                (OType::NUM_BIG_INTEGER, None),
+                (OType::NUM_BIG_UNSIGNED_LONG, None),
+            ])
+        );
+        // A type whose values all fit `i64` holds no arena value.
+        assert_eq!(
+            slices_for(Some(&[ValueTypeTag::LONG]), max_u64.clone(), false),
+            Some(vec![])
+        );
+        assert_eq!(
+            typed_slices_for(
+                NumBigTyping::ByValue,
+                Some(&[ValueTypeTag::INTEGER]),
+                max_u64,
+                false
             ),
             Some(vec![(OType::NUM_BIG_OVERFLOW, None)])
         );
-        for value in [f64::NAN, f64::INFINITY] {
-            assert_eq!(
-                slices_for(
-                    Some(&[ValueTypeTag::DOUBLE]),
-                    FlakeValue::Double(value),
-                    true
-                ),
-                None
-            );
-        }
     }
 
     #[test]
     fn unknown_datatypes_seek_every_numeric_datatype() {
-        let slices = slices_for(None, FlakeValue::Long(25), false).unwrap();
-        assert_eq!(slices.len(), NUMERIC_TAGS.len() + 1);
-        assert!(slices.contains(&(OType::XSD_UNSIGNED_BYTE, int_key(25))));
-        assert!(slices.contains(&(OType::XSD_FLOAT, f64_key(25.0))));
-        assert_eq!(slices.last(), Some(&(OType::NUM_BIG_OVERFLOW, None)));
-        assert!(slices.windows(2).all(|w| w[0] < w[1]), "in o_type order");
+        for typing in [NumBigTyping::ByValue, NumBigTyping::Declared] {
+            let decimal = typing.o_type_for(OType::XSD_DECIMAL).unwrap();
+            let slices = typed_slices_for(typing, None, FlakeValue::Long(25), false).unwrap();
+            assert_eq!(slices.len(), NUMERIC_TAGS.len() + 1, "{typing:?}");
+            assert!(slices.contains(&(OType::XSD_UNSIGNED_BYTE, int_key(25))));
+            assert!(slices.contains(&(OType::XSD_FLOAT, f64_key(25.0))));
+            assert_eq!(slices.last(), Some(&(decimal, None)), "{typing:?}");
+            assert!(slices.windows(2).all(|w| w[0] < w[1]), "in o_type order");
 
-        assert_eq!(
-            slices_for(None, FlakeValue::Double(2.5), false),
-            Some(vec![
-                (OType::XSD_DOUBLE, f64_key(2.5)),
-                (OType::XSD_FLOAT, f64_key(2.5)),
-                (OType::NUM_BIG_OVERFLOW, None),
-            ])
-        );
+            assert_eq!(
+                typed_slices_for(typing, None, FlakeValue::Double(2.5), false),
+                Some(vec![
+                    (OType::XSD_DOUBLE, f64_key(2.5)),
+                    (OType::XSD_FLOAT, f64_key(2.5)),
+                    (decimal, None),
+                ])
+            );
+        }
+        // Every NumBig o_type can hold an integer beyond `i64`'s value.
+        let slices = slices_for(None, big_int("-18446744073709551616"), false).unwrap();
+        for ot in OType::NUM_BIG_TYPED {
+            assert!(slices.contains(&(ot, None)), "{ot:?}");
+        }
     }
 
     #[test]
@@ -5713,18 +6853,28 @@ mod tests {
         // both its arms (subject/SPOT and predicate/PSOT) construct `rhs`
         // through the same closure, but assert each so de-fusing them can't
         // drop the pin from one.
-        let walk = BinaryScanOperator::bounded_overlay_walk(&Some(s), &None)
+        let walk = BinaryScanOperator::bounded_overlay_walk(&Some(s.clone()), &None, None)
             .expect("bound subject must produce a bracketed walk");
         assert_pinned("bounded_overlay_walk (subject bracket)", &walk.rhs);
-        let walk = BinaryScanOperator::bounded_overlay_walk(&None, &Some(p.clone()))
+        let object = FlakeValue::Ref(Sid::new(7, "target"));
+        for bound in [None, Some(&object)] {
+            let walk =
+                BinaryScanOperator::bounded_overlay_walk(&Some(s.clone()), &Some(p.clone()), bound)
+                    .expect("bound subject and predicate must produce a bracketed walk");
+            assert_pinned(
+                "bounded_overlay_walk (subject+predicate bracket)",
+                &walk.rhs,
+            );
+        }
+        let walk = BinaryScanOperator::bounded_overlay_walk(&None, &Some(p.clone()), None)
             .expect("bound predicate must produce a bracketed walk");
         assert_pinned("bounded_overlay_walk (predicate bracket)", &walk.rhs);
 
         let object = FlakeValue::Ref(Sid::new(7, "target"));
         for predicate in [None, Some(&p)] {
-            let walk = BinaryScanOperator::bounded_ref_object_walk(Some(&object), predicate)
+            let walk = BinaryScanOperator::bounded_object_walk(Some(&object), predicate)
                 .expect("reference must produce a bracketed walk");
-            assert_pinned("bounded_ref_object_walk", &walk.rhs);
+            assert_pinned("bounded_object_walk", &walk.rhs);
         }
     }
 }

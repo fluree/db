@@ -224,6 +224,9 @@ impl Default for StorageConfig {
 pub struct CacheConfig {
     /// Maximum cache size in MB
     pub max_mb: usize,
+    /// On encrypted storage, the MB of `max_mb` that dictionary packs may
+    /// hold decrypted whole; by default a fixed share of it.
+    pub dictionary_max_mb: Option<usize>,
     /// Ceiling for the query-result cache in MB, a pool of its own beside
     /// `max_mb`. `None` means [`Self::DEFAULT_QUERY_RESULT_PERCENT`] of
     /// `max_mb`; `Some(0)` disables result caching.
@@ -238,6 +241,7 @@ impl CacheConfig {
     pub fn with_max_mb(max_mb: usize) -> Self {
         CacheConfig {
             max_mb,
+            dictionary_max_mb: None,
             query_result_max_mb: None,
         }
     }
@@ -252,7 +256,7 @@ impl CacheConfig {
 impl Default for CacheConfig {
     fn default() -> Self {
         // Use memory-based default: tiered fraction of system RAM (see cache::default_cache_max_mb).
-        CacheConfig::with_max_mb(crate::cache::default_cache_max_mb())
+        Self::with_max_mb(crate::cache::default_cache_max_mb())
     }
 }
 
@@ -279,6 +283,9 @@ pub struct ConnectionConfig {
     /// `fluree:<identifier>:<method>://path` is read, the identifier is looked up
     /// in this map to route to the correct storage.
     pub address_identifiers: Option<HashMap<Arc<str>, StorageConfig>>,
+    /// The hash this connection mints commit and transaction CIDs with.
+    /// Other content stays SHA2-256.
+    pub content_hash: fluree_db_core::HashAlgorithm,
 }
 
 impl Default for ConnectionConfig {
@@ -292,6 +299,7 @@ impl Default for ConnectionConfig {
             primary_publisher: None,
             defaults: None,
             address_identifiers: None,
+            content_hash: fluree_db_core::HashAlgorithm::default(),
         }
     }
 }
@@ -425,6 +433,9 @@ impl ConnectionConfig {
         let cache_max_mb = resolve_u64(&graph, conn_node, vocab::FIELD_CACHE_MAX_MB)
             .map(|v| v as usize)
             .unwrap_or_else(crate::cache::default_cache_max_mb);
+        let cache_dictionary_max_mb =
+            resolve_u64(&graph, conn_node, vocab::FIELD_CACHE_DICTIONARY_MAX_MB)
+                .map(|v| v as usize);
         let query_result_max_mb =
             resolve_u64(&graph, conn_node, vocab::FIELD_QUERY_RESULT_CACHE_MAX_MB)
                 .map(|v| v as usize);
@@ -468,6 +479,7 @@ impl ConnectionConfig {
             id: get_id(conn_node),
             parallelism,
             cache: CacheConfig {
+                dictionary_max_mb: cache_dictionary_max_mb,
                 query_result_max_mb,
                 ..CacheConfig::with_max_mb(cache_max_mb)
             },
@@ -476,6 +488,7 @@ impl ConnectionConfig {
             primary_publisher,
             defaults,
             address_identifiers,
+            content_hash: fluree_db_core::HashAlgorithm::default(),
         })
     }
 }
@@ -905,6 +918,7 @@ impl CacheConfig {
             .ok_or_else(|| ConnectionError::invalid_config("Cache config must be an object"))?;
 
         let mut max_mb: Option<usize> = None;
+        let mut dictionary_max_mb: Option<usize> = None;
         let mut query_result_max_mb: Option<usize> = None;
 
         for (key, value) in obj {
@@ -917,6 +931,9 @@ impl CacheConfig {
                 }
                 "maxMb" | "max_mb" | "cacheMaxMb" => {
                     max_mb = Some(resolve_config_value_usize(value)?);
+                }
+                "dictionaryMaxMb" | "dictionary_max_mb" | "cacheDictionaryMaxMb" => {
+                    dictionary_max_mb = Some(resolve_config_value_usize(value)?);
                 }
                 "queryResultMaxMb" | "query_result_max_mb" | "queryResultCacheMaxMb" => {
                     query_result_max_mb = Some(resolve_config_value_usize(value)?);
@@ -934,6 +951,7 @@ impl CacheConfig {
             None => CacheConfig::default(),
         };
         Ok(CacheConfig {
+            dictionary_max_mb,
             query_result_max_mb,
             ..base
         })

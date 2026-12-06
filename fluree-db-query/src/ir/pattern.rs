@@ -409,6 +409,10 @@ pub enum Pattern {
     /// Property path pattern (transitive traversal)
     PropertyPath(PropertyPathPattern),
 
+    /// The components of a triple term (internal: the reified-edge lowering
+    /// emits it beside the link `?r rdf:reifies ?t`).
+    TermComponents(super::TermComponentsPattern),
+
     /// Anchored shortest-path pattern (Cypher `shortestPath`/`allShortestPaths`).
     ///
     /// Both endpoints must be bound by a preceding pattern; binds a path value
@@ -511,8 +515,7 @@ pub enum Pattern {
     /// # Execution
     ///
     /// Planning expands this variant into the base edge plus the
-    /// corresponding `f:reifies*` lookup chain before operator-tree
-    /// assembly.
+    /// annotation's `rdf:reifies` link to it before operator-tree assembly.
     EdgeAnnotation {
         /// The annotated edge (base triple).
         edge: TriplePattern,
@@ -520,32 +523,9 @@ pub enum Pattern {
         annotation: Ref,
         /// Patterns about the annotation subject.
         body: Vec<Pattern>,
-    },
-
-    /// Annotation-rooted pattern — reverse direction of [`Pattern::EdgeAnnotation`].
-    ///
-    /// Lowered from JSON-LD `@reifies`. The enclosing node-map is the
-    /// annotation subject; `@reifies` names the base triple it reifies.
-    ///
-    /// # Semantics
-    ///
-    /// One row per `(annotation, base_edge)` pair. The base edge must be
-    /// **currently asserted and policy-visible** before a row is emitted
-    /// (M1 enforcement) — otherwise this operator would leak hidden
-    /// edges via annotation existence.
-    ///
-    /// # Execution
-    ///
-    /// Planning expands this variant into the base edge plus the
-    /// corresponding `f:reifies*` lookup chain before operator-tree
-    /// assembly.
-    AnnotationTarget {
-        /// The annotation subject — variable or constant ref.
-        annotation: Ref,
-        /// The base edge being reified.
-        edge: TriplePattern,
-        /// Patterns about the annotation subject.
-        body: Vec<Pattern>,
+        /// The variable the link binds to the edge's triple term, reserved
+        /// at lowering because planning cannot mint one.
+        term: VarId,
     },
 }
 
@@ -571,6 +551,14 @@ pub fn values_column_all_undef(rows: &[Vec<Binding>], col: usize) -> bool {
         && rows
             .iter()
             .all(|row| matches!(row.get(col), Some(Binding::Unbound)))
+}
+
+/// What `BIND(expr AS var)` mentions: the variables its expression reads, and
+/// its target, which it checks for equality once something else has bound it.
+pub fn bind_referenced_vars(var: VarId, expr: &Expression) -> Vec<VarId> {
+    let mut vars = expr.referenced_vars();
+    vars.push(var);
+    vars
 }
 
 /// Variables some pattern of `patterns` may bind (the planner's
@@ -620,6 +608,7 @@ impl Pattern {
             Pattern::Filter(_) => OrderRole::GroupFilter,
             Pattern::Exists(_) | Pattern::NotExists(_) => OrderRole::GroupTest,
             Pattern::Triple(_)
+            | Pattern::TermComponents(_)
             | Pattern::ListView(_)
             | Pattern::Union(_)
             | Pattern::Bind { .. }
@@ -636,8 +625,7 @@ impl Pattern {
             | Pattern::Graph { .. }
             | Pattern::Service(_)
             | Pattern::DefaultGraphSource { .. }
-            | Pattern::EdgeAnnotation { .. }
-            | Pattern::AnnotationTarget { .. } => OrderRole::Join,
+            | Pattern::EdgeAnnotation { .. } => OrderRole::Join,
         }
     }
 
@@ -668,7 +656,8 @@ impl Pattern {
             | Pattern::Service(_)
             | Pattern::DefaultGraphSource { .. }
             | Pattern::EdgeAnnotation { .. }
-            | Pattern::AnnotationTarget { .. } => true,
+            // Reads the term dictionary of the graph it runs in.
+            | Pattern::TermComponents(_) => true,
         }
     }
 
@@ -677,9 +666,10 @@ impl Pattern {
     ///
     /// This walks every variant that is structurally a container of
     /// `Vec<Pattern>` — Optional, Minus, Exists, NotExists, Graph, Service,
-    /// Subquery — plus each branch of Union (`f` is called per branch). Leaf
-    /// variants (Triple, Filter, Bind, Values, PropertyPath, IndexSearch,
-    /// VectorSearch, R2rml, GeoSearch, S2Search) pass through unchanged.
+    /// Subquery, DefaultGraphSource, an EdgeAnnotation's body — plus each
+    /// branch of Union (`f` is called per branch). Leaf variants pass through
+    /// unchanged. The match names every variant, so a new one is decided here
+    /// rather than passed through as a leaf.
     ///
     /// The IR is honest about what's a container; callers decide which
     /// containers their semantics permit recursing into. A site that does
@@ -712,24 +702,30 @@ impl Pattern {
                 edge,
                 annotation,
                 body,
+                term,
             } => Pattern::EdgeAnnotation {
                 edge,
                 annotation,
                 body: f(body),
-            },
-            Pattern::AnnotationTarget {
-                annotation,
-                edge,
-                body,
-            } => Pattern::AnnotationTarget {
-                annotation,
-                edge,
-                body: f(body),
+                term,
             },
             Pattern::DefaultGraphSource { patterns } => Pattern::DefaultGraphSource {
                 patterns: f(patterns),
             },
-            other => other,
+            leaf @ (Pattern::Triple(_)
+            | Pattern::ListView(_)
+            | Pattern::Filter(_)
+            | Pattern::Bind { .. }
+            | Pattern::Unwind { .. }
+            | Pattern::Values { .. }
+            | Pattern::PropertyPath(_)
+            | Pattern::TermComponents(_)
+            | Pattern::ShortestPath(_)
+            | Pattern::IndexSearch(_)
+            | Pattern::VectorSearch(_)
+            | Pattern::R2rml(_)
+            | Pattern::GeoSearch(_)
+            | Pattern::S2Search(_)) => leaf,
         }
     }
 
@@ -794,9 +790,20 @@ impl Pattern {
             Pattern::PropertyPath(pp) => {
                 debug_assert!(!pp.referenced_vars().contains(&old), "{UNHANDLED}");
             }
+            Pattern::TermComponents(tc) => {
+                for v in std::iter::once(&mut tc.term).chain(
+                    [&mut tc.subject, &mut tc.predicate, &mut tc.object]
+                        .into_iter()
+                        .filter_map(|c| match c {
+                            super::Component::Var(v) => Some(v),
+                            _ => None,
+                        }),
+                ) {
+                    rename(v);
+                }
+            }
             Pattern::ShortestPath(sp) => {
                 debug_assert!(!sp.referenced_vars().contains(&old), "{UNHANDLED}");
-                debug_assert!(sp.path_var != old, "{UNHANDLED}");
             }
             Pattern::IndexSearch(p) => {
                 debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
@@ -817,16 +824,13 @@ impl Pattern {
                 edge,
                 annotation,
                 body,
-            }
-            | Pattern::AnnotationTarget {
-                annotation,
-                edge,
-                body,
+                term,
             } => {
                 edge.substitute_var(old, new);
                 if let Ref::Var(v) = annotation {
                     rename(v);
                 }
+                rename(term);
                 for p in body {
                     p.substitute_var(old, new);
                 }
@@ -852,10 +856,16 @@ impl Pattern {
         }
     }
 
-    /// Variables mentioned anywhere in this pattern, recursively. Includes
-    /// vars referenced by filters and bind expressions, vars in subquery
-    /// bodies (not just their SELECT lists), and vars used as inputs by
-    /// search-adapter patterns.
+    /// Variables mentioned anywhere in this pattern, recursively, once per
+    /// mention. Includes vars referenced by filters and bind expressions, vars
+    /// in subquery bodies (not just their SELECT lists), and vars used as
+    /// inputs by search-adapter patterns.
+    ///
+    /// This is the planner's one answer to "what does this pattern read": the
+    /// join-variable count (`collect_var_stats`) and the columns a step keeps
+    /// for the patterns after it are both taken from it. A variable left out
+    /// is trimmed before the pattern runs, and the join it stood for becomes
+    /// a cartesian product.
     pub fn referenced_vars(&self) -> Vec<VarId> {
         match self {
             Pattern::Triple(tp) => tp.referenced_vars(),
@@ -865,11 +875,7 @@ impl Pattern {
                 .iter()
                 .flat_map(|branch| branch.iter().flat_map(Pattern::referenced_vars))
                 .collect(),
-            Pattern::Bind { var, expr } => {
-                let mut vars = expr.referenced_vars();
-                vars.push(*var);
-                vars
-            }
+            Pattern::Bind { var, expr } => bind_referenced_vars(*var, expr),
             Pattern::Unwind { var, list } => {
                 let mut vars = list.referenced_vars();
                 vars.push(*var);
@@ -880,6 +886,7 @@ impl Pattern {
                 inner.iter().flat_map(Pattern::referenced_vars).collect()
             }
             Pattern::PropertyPath(pp) => pp.referenced_vars(),
+            Pattern::TermComponents(tc) => tc.referenced_vars(),
             Pattern::ListView(lv) => lv.referenced_vars(),
             Pattern::ShortestPath(sp) => sp.referenced_vars(),
             Pattern::Subquery(sq) => sq.referenced_vars(),
@@ -901,16 +908,13 @@ impl Pattern {
                 edge,
                 annotation,
                 body,
-            }
-            | Pattern::AnnotationTarget {
-                annotation,
-                edge,
-                body,
+                term,
             } => {
                 let mut vars = edge.referenced_vars();
                 if let Ref::Var(v) = annotation {
                     vars.push(*v);
                 }
+                vars.push(*term);
                 vars.extend(body.iter().flat_map(Pattern::referenced_vars));
                 vars
             }
@@ -941,6 +945,7 @@ impl Pattern {
             Pattern::Values { vars, .. } => vars.clone(),
             Pattern::Minus(_) | Pattern::Exists(_) | Pattern::NotExists(_) => Vec::new(),
             Pattern::PropertyPath(pp) => pp.produced_vars(),
+            Pattern::TermComponents(tc) => tc.produced_vars(),
             Pattern::ListView(lv) => lv.produced_vars(),
             Pattern::ShortestPath(sp) => sp.produced_vars(),
             Pattern::Subquery(sq) => sq.produced_vars(),
@@ -962,16 +967,13 @@ impl Pattern {
                 edge,
                 annotation,
                 body,
-            }
-            | Pattern::AnnotationTarget {
-                annotation,
-                edge,
-                body,
+                term,
             } => {
                 let mut vars = edge.produced_vars();
                 if let Ref::Var(v) = annotation {
                     vars.push(*v);
                 }
+                vars.push(*term);
                 vars.extend(body.iter().flat_map(Pattern::produced_vars));
                 vars
             }
@@ -990,27 +992,39 @@ impl Pattern {
     /// nested patterns) calls `target`. Mirrors [`Expression::contains_function`]
     /// at the pattern level.
     pub fn contains_function(&self, target: &Function) -> bool {
+        let any = |patterns: &[Pattern]| patterns.iter().any(|p| p.contains_function(target));
         match self {
-            Pattern::Filter(expr) => expr.contains_function(target),
-            Pattern::Bind { expr, .. } => expr.contains_function(target),
+            Pattern::Filter(expr) | Pattern::Bind { expr, .. } => expr.contains_function(target),
             Pattern::Unwind { list, .. } => list.contains_function(target),
-            Pattern::Exists(inner) | Pattern::NotExists(inner) | Pattern::Minus(inner) => {
-                inner.iter().any(|p| p.contains_function(target))
+            Pattern::ShortestPath(sp) => sp
+                .node_filter
+                .as_ref()
+                .is_some_and(|nf| nf.predicate.contains_function(target)),
+            Pattern::Optional(inner)
+            | Pattern::Minus(inner)
+            | Pattern::Exists(inner)
+            | Pattern::NotExists(inner)
+            | Pattern::Graph {
+                patterns: inner, ..
             }
-            Pattern::Optional(inner) => inner.iter().any(|p| p.contains_function(target)),
-            Pattern::Union(branches) => branches
-                .iter()
-                .any(|branch| branch.iter().any(|p| p.contains_function(target))),
-            Pattern::Graph { patterns, .. } => patterns.iter().any(|p| p.contains_function(target)),
-            Pattern::Subquery(sq) => sq.patterns.iter().any(|p| p.contains_function(target)),
-            Pattern::EdgeAnnotation { body, .. } | Pattern::AnnotationTarget { body, .. } => {
-                body.iter().any(|p| p.contains_function(target))
-            }
-            Pattern::DefaultGraphSource { patterns, .. } => {
-                patterns.iter().any(|p| p.contains_function(target))
-            }
-            // Other pattern variants cannot contain general expressions.
-            _ => false,
+            | Pattern::DefaultGraphSource { patterns: inner }
+            | Pattern::EdgeAnnotation { body: inner, .. } => any(inner),
+            Pattern::Union(branches) => branches.iter().any(|branch| any(branch)),
+            Pattern::Subquery(sq) => any(&sq.patterns),
+            Pattern::Service(sp) => any(&sp.patterns),
+            Pattern::R2rml(scan) => scan
+                .consumed_filter
+                .as_ref()
+                .is_some_and(|filter| filter.contains_function(target)),
+            Pattern::Triple(_)
+            | Pattern::ListView(_)
+            | Pattern::Values { .. }
+            | Pattern::PropertyPath(_)
+            | Pattern::TermComponents(_)
+            | Pattern::IndexSearch(_)
+            | Pattern::VectorSearch(_)
+            | Pattern::GeoSearch(_)
+            | Pattern::S2Search(_) => false,
         }
     }
 }

@@ -13,7 +13,7 @@ const P: &str = "http://example.org/p";
 async fn indexed_ledger() -> (fluree_db_api::Fluree, String) {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "xml-repeated-values:main".to_string();
-    let ledger = genesis_ledger(&fluree, &ledger_id);
+    let ledger = genesis_ledger(&fluree, &ledger_id).await;
     fluree
         .insert(
             ledger,

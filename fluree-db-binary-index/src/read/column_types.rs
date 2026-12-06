@@ -104,9 +104,12 @@ pub struct ColumnBatch {
     pub o_type: ColumnData<u16>,
 
     /// List index — `AbsentDefault` when all values are sentinel (`u32::MAX`).
-    pub o_i: ColumnData<u32>,
+    pub o_i: ColumnData<u64>,
     /// Transaction time — always stored on disk but only decoded when requested.
     pub t: ColumnData<u32>,
+    /// Graph of each row — a column only in pooled-tree leaflets; dedicated
+    /// trees leave it `AbsentDefault`.
+    pub g_id: ColumnData<fluree_db_core::GraphId>,
 }
 
 impl ColumnBatch {
@@ -120,6 +123,7 @@ impl ColumnBatch {
             o_type: ColumnData::AbsentDefault,
             o_i: ColumnData::AbsentDefault,
             t: ColumnData::AbsentDefault,
+            g_id: ColumnData::AbsentDefault,
         }
     }
 
@@ -137,6 +141,7 @@ impl ColumnBatch {
             + self.o_type.byte_size()
             + self.o_i.byte_size()
             + self.t.byte_size()
+            + self.g_id.byte_size()
     }
 
     /// Project a (super)batch down to `requested`, mirroring what a fresh narrow
@@ -165,6 +170,7 @@ impl ColumnBatch {
             o_type: keep!(ColumnId::OType, o_type),
             o_i: keep!(ColumnId::OI, o_i),
             t: keep!(ColumnId::T, t),
+            g_id: keep!(ColumnId::GId, g_id),
         }
     }
 
@@ -189,6 +195,7 @@ impl ColumnBatch {
             o_type: pick!(ColumnId::OType, o_type),
             o_i: pick!(ColumnId::OI, o_i),
             t: pick!(ColumnId::T, t),
+            g_id: pick!(ColumnId::GId, g_id),
         }
     }
 }
@@ -204,12 +211,14 @@ pub struct ColumnSet(pub u16);
 impl ColumnSet {
     pub const EMPTY: Self = Self(0);
 
-    /// All core columns (s_id, p_id, o_type, o_key).
+    /// All core columns (s_id, p_id, o_type, o_key), plus the graph, which is
+    /// identity in the pooled tree and absent (free) everywhere else.
     pub const CORE: Self = Self(
         (1 << ColumnId::SId as u16)
             | (1 << ColumnId::PId as u16)
             | (1 << ColumnId::OType as u16)
-            | (1 << ColumnId::OKey as u16),
+            | (1 << ColumnId::OKey as u16)
+            | (1 << ColumnId::GId as u16),
     );
 
     /// All columns including optional ones.
@@ -219,7 +228,8 @@ impl ColumnSet {
             | (1 << ColumnId::OType as u16)
             | (1 << ColumnId::OKey as u16)
             | (1 << ColumnId::OI as u16)
-            | (1 << ColumnId::T as u16),
+            | (1 << ColumnId::T as u16)
+            | (1 << ColumnId::GId as u16),
     );
 
     #[inline]
@@ -308,7 +318,9 @@ pub struct BinaryFilter {
     pub p_id: Option<u32>,
     pub o_type: Option<u16>,
     pub o_key: Option<u64>,
-    pub o_i: Option<u32>,
+    pub o_i: Option<u64>,
+    /// Graph to keep, for a scan of the pooled tree on behalf of one graph.
+    pub g_id: Option<fluree_db_core::GraphId>,
 }
 
 impl BinaryFilter {
@@ -319,11 +331,50 @@ impl BinaryFilter {
             && self.o_type.is_none()
             && self.o_key.is_none()
             && self.o_i.is_none()
+            && self.g_id.is_none()
+    }
+
+    /// The columns testing a row against this filter reads, which a cursor
+    /// decodes whatever its projection. Destructured whole, so a field added
+    /// to the filter must say what it reads.
+    pub fn columns(&self) -> ColumnSet {
+        let Self {
+            s_id: _,
+            p_id: _,
+            o_type: _,
+            o_key: _,
+            o_i,
+            g_id,
+        } = self;
+        let mut set = ColumnSet::EMPTY;
+        for col in [
+            ColumnId::SId,
+            ColumnId::PId,
+            ColumnId::OType,
+            ColumnId::OKey,
+        ] {
+            set.insert(col);
+        }
+        if o_i.is_some() {
+            set.insert(ColumnId::OI);
+        }
+        // The pooled tree holds many graphs: a graph filter reads each
+        // row's graph.
+        if g_id.is_some() {
+            set.insert(ColumnId::GId);
+        }
+        set
+    }
+
+    /// Whether a row's graph passes this filter.
+    #[inline]
+    pub fn matches_graph(&self, g_id: fluree_db_core::GraphId) -> bool {
+        self.g_id.is_none_or(|g| g == g_id)
     }
 
     /// Check whether a single row passes this filter.
     #[inline]
-    pub fn matches(&self, s_id: u64, p_id: u32, o_type: u16, o_key: u64, o_i: u32) -> bool {
+    pub fn matches(&self, s_id: u64, p_id: u32, o_type: u16, o_key: u64, o_i: u64) -> bool {
         if let Some(f) = self.s_id {
             if s_id != f {
                 return false;
@@ -397,28 +448,36 @@ impl BinaryFilter {
         // Sort-column sequence per order (`o_type` precedes `o_key`; `t` is not
         // part of the V3 ordered key and is never consulted).
         let fields: &[SortField] = match order {
-            RunSortOrder::Spot => &[
+            RunSortOrder::Gspo => &[
+                SortField::G,
                 SortField::S,
                 SortField::P,
                 SortField::OType,
                 SortField::OKey,
                 SortField::OI,
             ],
-            RunSortOrder::Psot => &[
+            RunSortOrder::Spot | RunSortOrder::SpotG => &[
+                SortField::S,
+                SortField::P,
+                SortField::OType,
+                SortField::OKey,
+                SortField::OI,
+            ],
+            RunSortOrder::Psot | RunSortOrder::PsotG => &[
                 SortField::P,
                 SortField::S,
                 SortField::OType,
                 SortField::OKey,
                 SortField::OI,
             ],
-            RunSortOrder::Post => &[
+            RunSortOrder::Post | RunSortOrder::PostG => &[
                 SortField::P,
                 SortField::OType,
                 SortField::OKey,
                 SortField::OI,
                 SortField::S,
             ],
-            RunSortOrder::Opst => &[
+            RunSortOrder::Opst | RunSortOrder::OpstG => &[
                 SortField::OType,
                 SortField::OKey,
                 SortField::OI,
@@ -460,7 +519,8 @@ impl BinaryFilter {
             SortField::P => self.p_id.map(u64::from),
             SortField::OType => self.o_type.map(u64::from),
             SortField::OKey => self.o_key,
-            SortField::OI => self.o_i.map(u64::from),
+            SortField::OI => self.o_i,
+            SortField::G => self.g_id.map(u64::from),
         }
     }
 }
@@ -473,6 +533,7 @@ enum SortField {
     OType,
     OKey,
     OI,
+    G,
 }
 
 #[inline]
@@ -482,7 +543,8 @@ fn field_value(rec: &RunRecordV2, f: SortField) -> u64 {
         SortField::P => u64::from(rec.p_id),
         SortField::OType => u64::from(rec.o_type),
         SortField::OKey => rec.o_key,
-        SortField::OI => u64::from(rec.o_i),
+        SortField::OI => rec.o_i,
+        SortField::G => u64::from(rec.g_id),
     }
 }
 
@@ -516,6 +578,16 @@ mod tests {
     use super::*;
     use crate::format::run_record_v2::write_ordered_key_v2;
     use fluree_db_core::subject_id::SubjectId;
+
+    /// A pooled batch's graph column is cache weight like any other column.
+    #[test]
+    fn byte_size_counts_the_graph_column() {
+        let batch = ColumnBatch {
+            g_id: ColumnData::Block(vec![7u32; 25_000].into()),
+            ..ColumnBatch::empty()
+        };
+        assert_eq!(batch.byte_size(), 100_000);
+    }
 
     #[test]
     fn column_data_const() {
@@ -575,8 +647,8 @@ mod tests {
             p_id: Some(5),
             ..Default::default()
         };
-        assert!(filter.matches(1, 5, 0, 0, u32::MAX));
-        assert!(!filter.matches(1, 6, 0, 0, u32::MAX));
+        assert!(filter.matches(1, 5, 0, 0, u64::MAX));
+        assert!(!filter.matches(1, 6, 0, 0, u64::MAX));
     }
 
     #[test]
@@ -599,7 +671,7 @@ mod tests {
         p_id: u32,
         o_type: u16,
         o_key: u64,
-        o_i: u32,
+        o_i: u64,
     ) -> [u8; ORDERED_KEY_V2_SIZE] {
         let rec = RunRecordV2 {
             s_id: SubjectId(s_id),
@@ -646,8 +718,8 @@ mod tests {
 
     #[test]
     fn leaflet_range_post_descends_past_constant_unbound_oi() {
-        let first_key = ordered_key(RunSortOrder::Post, 10, 5, 7, 11, u32::MAX);
-        let last_key = ordered_key(RunSortOrder::Post, 20, 5, 7, 11, u32::MAX);
+        let first_key = ordered_key(RunSortOrder::Post, 10, 5, 7, 11, u64::MAX);
+        let last_key = ordered_key(RunSortOrder::Post, 20, 5, 7, 11, u64::MAX);
         let filter = BinaryFilter {
             p_id: Some(5),
             o_type: Some(7),
@@ -661,8 +733,8 @@ mod tests {
 
     #[test]
     fn leaflet_range_opst_descends_past_constant_unbound_oi() {
-        let first_key = ordered_key(RunSortOrder::Opst, 10, 10, 7, 11, u32::MAX);
-        let last_key = ordered_key(RunSortOrder::Opst, 20, 20, 7, 11, u32::MAX);
+        let first_key = ordered_key(RunSortOrder::Opst, 10, 10, 7, 11, u64::MAX);
+        let last_key = ordered_key(RunSortOrder::Opst, 20, 20, 7, 11, u64::MAX);
         let filter = BinaryFilter {
             o_type: Some(7),
             o_key: Some(11),

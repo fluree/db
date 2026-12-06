@@ -14,7 +14,7 @@ use fluree_db_api::server_defaults::FlureeDir;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub async fn run_delta_map(args: DeltaMapArgs, dirs: &FlureeDir, direct: bool) -> CliResult<()> {
+pub async fn run_delta_map(args: DeltaMapArgs, dirs: &FlureeDir) -> CliResult<()> {
     if let Some(remote_name) = args.remote.as_deref() {
         let client = crate::context::build_remote_client(remote_name, dirs).await?;
         let result = run_delta_map_remote(&client, &args).await.map_err(|e| {
@@ -26,12 +26,10 @@ pub async fn run_delta_map(args: DeltaMapArgs, dirs: &FlureeDir, direct: bool) -
         return result;
     }
 
-    if !direct {
-        if let Some(client) = crate::context::try_server_route_client(dirs) {
-            return run_delta_map_remote(&client, &args)
-                .await
-                .map_err(|e| e.context("failed to map Delta graph source"));
-        }
+    if let Some(client) = crate::context::local_server_client(dirs) {
+        return run_delta_map_remote(&client, &args)
+            .await
+            .map_err(|e| e.context("failed to map Delta graph source"));
     }
 
     run_delta_map_local(args, dirs).await
@@ -44,6 +42,22 @@ fn read_mapping(source: &DeltaSourceArgs) -> CliResult<String> {
             source.r2rml.display()
         ))
     })
+}
+
+/// The PEM text of `--azure-client-certificate-file`, if given.
+fn certificate_text(source: &DeltaSourceArgs) -> CliResult<Option<String>> {
+    source
+        .azure_client_certificate_file
+        .as_ref()
+        .map(|path| {
+            std::fs::read_to_string(path).map_err(|e| {
+                CliError::Input(format!(
+                    "Failed to read Azure client certificate file '{}': {e}",
+                    path.display()
+                ))
+            })
+        })
+        .transpose()
 }
 
 fn mapping_media_type(source: &DeltaSourceArgs) -> Option<String> {
@@ -127,6 +141,15 @@ fn s3_json(s3: &DeltaS3Args, body: &mut Value) {
 /// What `delta/map` and `delta/r2rml/validate` both take.
 fn source_json(source: &DeltaSourceArgs) -> CliResult<Value> {
     require_location(source)?;
+    // Refused here too, so the key is never sent: a server refuses it.
+    if source.azure_client_certificate_file.is_some() {
+        return Err(CliError::Usage(
+            "--azure-client-certificate-file is not sent to a server: its private key would \
+             leave this machine and be stored there. Name an environment variable of the \
+             server that holds the certificate with --azure-client-certificate-env"
+                .to_string(),
+        ));
+    }
     let mut body = json!({ "r2rml": read_mapping(source)? });
     insert_set(
         &mut body,
@@ -137,6 +160,10 @@ fn source_json(source: &DeltaSourceArgs) -> CliResult<Value> {
             ("azure_client_id", &source.azure_client_id),
             ("azure_client_secret", &source.azure_client_secret),
             ("azure_client_secret_env", &source.azure_client_secret_env),
+            (
+                "azure_client_certificate_env",
+                &source.azure_client_certificate_env,
+            ),
         ],
     );
     s3_json(&source.s3, &mut body);
@@ -242,10 +269,18 @@ fn create_config(
         source.azure_client_secret_env.clone(),
     )
     .map_err(usage)?;
+    let certificate = fluree_db_api::secret_field(
+        "azure_client_certificate",
+        certificate_text(source)?,
+        "azure_client_certificate_env",
+        source.azure_client_certificate_env.clone(),
+    )
+    .map_err(usage)?;
     let azure = fluree_db_api::azure_auth(
         source.azure_tenant_id.clone(),
         source.azure_client_id.clone(),
         client_secret,
+        certificate,
     )
     .map_err(usage)?;
     Ok(fluree_db_api::DeltaCreateConfig {
@@ -449,7 +484,7 @@ impl Ask<'_> {
     }
 
     /// On the named remote, else the local server when there is one, else here.
-    async fn answer(&self, dirs: &FlureeDir, direct: bool) -> CliResult<Value> {
+    async fn answer(&self, dirs: &FlureeDir) -> CliResult<Value> {
         let body = self.body()?;
         let failed = |e| CliError::Remote(format!("delta {}: {e}", self.route()));
         if let Some(remote_name) = self.remote() {
@@ -458,10 +493,8 @@ impl Ask<'_> {
             crate::context::persist_refreshed_tokens(&client, remote_name, dirs).await;
             return result;
         }
-        if !direct {
-            if let Some(client) = crate::context::try_server_route_client(dirs) {
-                return client.delta_read(self.route(), &body).await.map_err(failed);
-            }
+        if let Some(client) = crate::context::local_server_client(dirs) {
+            return client.delta_read(self.route(), &body).await.map_err(failed);
         }
         self.local(dirs).await
     }
@@ -525,12 +558,8 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-pub async fn run_delta_browse(
-    args: DeltaBrowseArgs,
-    dirs: &FlureeDir,
-    direct: bool,
-) -> CliResult<()> {
-    let listing = Ask::Browse(&args).answer(dirs, direct).await?;
+pub async fn run_delta_browse(args: DeltaBrowseArgs, dirs: &FlureeDir) -> CliResult<()> {
+    let listing = Ask::Browse(&args).answer(dirs).await?;
     if args.json {
         print_json(&listing);
     } else {
@@ -573,12 +602,8 @@ fn listing_text(listing: &Value) -> String {
     out
 }
 
-pub async fn run_delta_preview(
-    args: DeltaTableArgs,
-    dirs: &FlureeDir,
-    direct: bool,
-) -> CliResult<()> {
-    let table = Ask::Preview(&args).answer(dirs, direct).await?;
+pub async fn run_delta_preview(args: DeltaTableArgs, dirs: &FlureeDir) -> CliResult<()> {
+    let table = Ask::Preview(&args).answer(dirs).await?;
     if args.json {
         print_json(&table);
     } else {
@@ -651,12 +676,8 @@ fn preview_text(table: &Value) -> String {
     out
 }
 
-pub async fn run_delta_verify(
-    args: DeltaTableArgs,
-    dirs: &FlureeDir,
-    direct: bool,
-) -> CliResult<()> {
-    let access = Ask::Verify(&args).answer(dirs, direct).await?;
+pub async fn run_delta_verify(args: DeltaTableArgs, dirs: &FlureeDir) -> CliResult<()> {
+    let access = Ask::Verify(&args).answer(dirs).await?;
     if args.json {
         print_json(&access);
     } else if access["readable"] == true {
@@ -680,12 +701,8 @@ pub async fn run_delta_verify(
 
 use super::iceberg::report_diagnostics;
 
-pub async fn run_delta_generate(
-    args: DeltaGenerateArgs,
-    dirs: &FlureeDir,
-    direct: bool,
-) -> CliResult<()> {
-    let answer = Ask::Generate(&args).answer(dirs, direct).await?;
+pub async fn run_delta_generate(args: DeltaGenerateArgs, dirs: &FlureeDir) -> CliResult<()> {
+    let answer = Ask::Generate(&args).answer(dirs).await?;
     if args.json {
         print_json(&answer);
         return Ok(());
@@ -707,12 +724,8 @@ pub async fn run_delta_generate(
     Ok(())
 }
 
-pub async fn run_delta_validate(
-    args: DeltaValidateArgs,
-    dirs: &FlureeDir,
-    direct: bool,
-) -> CliResult<()> {
-    let answer = Ask::Validate(&args).answer(dirs, direct).await?;
+pub async fn run_delta_validate(args: DeltaValidateArgs, dirs: &FlureeDir) -> CliResult<()> {
+    let answer = Ask::Validate(&args).answer(dirs).await?;
     if args.json {
         print_json(&answer);
     }

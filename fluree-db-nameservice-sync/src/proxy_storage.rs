@@ -28,7 +28,7 @@
 //! currently decodes FLKB leaves — this tier is the transport for future
 //! fine-grained (row-level filtered) peer access.
 
-use crate::transport::{HttpTransport, TransportError, TransportRequest};
+use crate::transport::{HttpTransport, TransportError, TransportRequest, TransportResponse};
 use async_trait::async_trait;
 use bytes::Bytes;
 use fluree_db_core::error::{Error as CoreError, Result};
@@ -189,24 +189,39 @@ pub fn cid_and_ledger_from_address(address: &str) -> Option<(ContentId, String)>
 
     // Reconstruct ledger ID from the alias segments `parts[alias_start..alias_end]`
     // (the segments before the kind directory, after any leading prefix).
-    let ledger_id = if branch_in_path {
+    let (name_end, branch) = if branch_in_path {
         if alias_end < alias_start + 2 {
             return None;
         }
-        let branch = parts[alias_end - 1];
-        let name = parts[alias_start..alias_end - 1].join("/");
-        format_ledger_id(&name, branch)
+        (alias_end - 1, parts[alias_end - 1])
     } else {
-        if alias_end < alias_start + 1 {
-            return None;
-        }
-        let name = parts[alias_start..alias_end].join("/");
-        format_ledger_id(&name, fluree_db_core::DEFAULT_BRANCH)
+        (alias_end, fluree_db_core::DEFAULT_BRANCH)
     };
+    let name = ledger_name_of_root(&parts[alias_start..name_end])?;
+    let ledger_id = format_ledger_id(&name, branch);
 
     // Build CID from codec + hex digest
-    let cid = ContentId::from_hex_digest(codec, hash_hex)?;
+    let cid = ContentId::from_address_digest(codec, hash_hex)?;
     Some((cid, ledger_id))
+}
+
+/// The ledger name a storage root's segments belong to: the segments
+/// themselves for a name root, or those before the `@{instance}` segment of
+/// an instance root. `@` is reserved in ledger names, so a segment starting
+/// with it is an instance or nothing; anything else is not a root.
+fn ledger_name_of_root(segments: &[&str]) -> Option<String> {
+    let (last, name) = segments.split_last()?;
+    let name = match last.strip_prefix('@') {
+        Some(instance) => {
+            fluree_db_core::InstanceId::parse(instance).ok()?;
+            name
+        }
+        None => segments,
+    };
+    if name.is_empty() || name.iter().any(|s| s.starts_with('@')) {
+        return None;
+    }
+    Some(name.join("/"))
 }
 
 /// Internal result type for fetch operations
@@ -218,8 +233,20 @@ enum FetchOutcome {
     Success(Vec<u8>),
     /// Server returned 406 Not Acceptable (format not available)
     NotAcceptable,
+    /// Server returned 403: this token may not read the object. A read
+    /// reports it as absent; whether it exists is not known.
+    Refused,
     /// Fetch failed with an error
     Error(CoreError),
+}
+
+/// What the server answered for an object asked for whole.
+enum Object {
+    Found(Bytes),
+    Absent,
+    /// 403: this token may not read it. A read reports it as absent;
+    /// whether it exists is not known.
+    Refused,
 }
 
 impl ProxyStorage {
@@ -335,6 +362,27 @@ impl ProxyStorage {
         }
     }
 
+    /// A whole object's bytes from `response`, verified against `cid`. An
+    /// erased commit is answered with its erasure, and read as its
+    /// replacement (see [`crate::integrity::erased_replacement`]).
+    fn verified(address: &str, cid: &ContentId, response: &TransportResponse) -> Result<Bytes> {
+        let erased = response
+            .headers
+            .get("x-fluree-content-kind")
+            .is_some_and(|kind| kind == fluree_db_core::pack::ERASURE_CONTENT_KIND);
+        if erased {
+            return crate::integrity::erased_replacement(cid, &response.body)
+                .map(Bytes::from)
+                .map_err(|e| CoreError::storage(format!("{address}: {e}")));
+        }
+        if !crate::integrity::verify_object_integrity(cid, &response.body) {
+            return Err(CoreError::storage(format!(
+                "Integrity verification failed for {address} (cid {cid})"
+            )));
+        }
+        Ok(response.body.clone())
+    }
+
     /// Fetch canonical CAS bytes via `GET /storage/objects/{cid}` and verify
     /// them against the CID before returning.
     ///
@@ -344,6 +392,24 @@ impl ProxyStorage {
     /// `Vec<u8>` convert at their own boundary — a cache layer that keeps
     /// the bytes resident (the browser peer) takes the [`Bytes`] directly.
     pub async fn read_object_bytes(&self, address: &str) -> Result<Bytes> {
+        match self.object(address).await? {
+            Object::Found(bytes) => Ok(bytes),
+            Object::Absent => Err(CoreError::not_found(address)),
+            Object::Refused => Err(Self::refused_read(address)),
+        }
+    }
+
+    /// A read the server refused: not found, as an object outside the
+    /// token's scope reads (no existence leak), and saying why, since the
+    /// usual cause is one an operator fixes.
+    fn refused_read(address: &str) -> CoreError {
+        CoreError::not_found(format!(
+            "{address} (the server refused it to this peer's token; a ledger with removed \
+             history serves its storage only to a token with audit access)"
+        ))
+    }
+
+    async fn object(&self, address: &str) -> Result<Object> {
         let (cid, ledger) = cid_and_ledger_from_address(address).ok_or_else(|| {
             CoreError::storage(format!("Cannot derive CID from address: {address}"))
         })?;
@@ -359,17 +425,9 @@ impl ProxyStorage {
 
         let status = response.status;
         match status {
-            StatusCode::OK => {
-                let bytes = response.body;
-                if !crate::integrity::verify_object_integrity(&cid, &bytes) {
-                    return Err(CoreError::storage(format!(
-                        "Integrity verification failed for {address} (cid {cid})"
-                    )));
-                }
-                Ok(bytes)
-            }
-            // 403 → NotFound parity with the server's no-existence-leak behavior
-            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => Err(CoreError::not_found(address)),
+            StatusCode::OK => Self::verified(address, &cid, &response).map(Object::Found),
+            StatusCode::NOT_FOUND => Ok(Object::Absent),
+            StatusCode::FORBIDDEN => Ok(Object::Refused),
             StatusCode::UNAUTHORIZED => Err(CoreError::storage(format!(
                 "Storage proxy authentication failed for {address}: check token validity"
             ))),
@@ -387,12 +445,22 @@ impl ProxyStorage {
     /// Tries `application/x-fluree-flakes` first. If the server returns 406
     /// (format not available for this block type), falls back to raw bytes.
     async fn fetch_prefer_flakes(&self, address: &str) -> Result<Vec<u8>> {
+        match self.fetch_negotiated(address).await {
+            FetchOutcome::Success(bytes) => Ok(bytes),
+            FetchOutcome::Refused => Err(Self::refused_read(address)),
+            FetchOutcome::NotAcceptable => Err(CoreError::storage(format!(
+                "Storage proxy: octet-stream also rejected for {address}"
+            ))),
+            FetchOutcome::Error(e) => Err(e),
+        }
+    }
+
+    async fn fetch_negotiated(&self, address: &str) -> FetchOutcome {
         // Try flakes format first
         match self
             .fetch_with_accept(address, "application/x-fluree-flakes")
             .await
         {
-            FetchOutcome::Success(bytes) => Ok(bytes),
             FetchOutcome::NotAcceptable => {
                 // 406 = not a leaf or policy filtering not applicable
                 // Fall back to raw bytes
@@ -400,21 +468,11 @@ impl ProxyStorage {
                     address = %address,
                     "Flakes format not available, falling back to raw bytes"
                 );
-                match self
-                    .fetch_with_accept(address, "application/octet-stream")
+                // Should not happen for octet-stream; the caller reports it.
+                self.fetch_with_accept(address, "application/octet-stream")
                     .await
-                {
-                    FetchOutcome::Success(bytes) => Ok(bytes),
-                    FetchOutcome::NotAcceptable => {
-                        // Should not happen for octet-stream, but handle anyway
-                        Err(CoreError::storage(format!(
-                            "Storage proxy: octet-stream also rejected for {address}"
-                        )))
-                    }
-                    FetchOutcome::Error(e) => Err(e),
-                }
             }
-            FetchOutcome::Error(e) => Err(e),
+            other => other,
         }
     }
 
@@ -472,10 +530,7 @@ impl ProxyStorage {
             StatusCode::UNAUTHORIZED => FetchOutcome::Error(CoreError::storage(format!(
                 "Storage proxy authentication failed for {address}: check token validity"
             ))),
-            StatusCode::FORBIDDEN => {
-                // Address not in token scope - treat as not found (no existence leak)
-                FetchOutcome::Error(CoreError::not_found(address))
-            }
+            StatusCode::FORBIDDEN => FetchOutcome::Refused,
             s if s.is_server_error() => FetchOutcome::Error(CoreError::io(format!(
                 "Storage proxy server error for {address}: {status}"
             ))),
@@ -563,12 +618,7 @@ impl StorageRead for ProxyStorage {
             // Server ignored the Range header (older server): verify the
             // full object and slice locally.
             StatusCode::OK => {
-                let bytes = response.body;
-                if !crate::integrity::verify_object_integrity(&cid, &bytes) {
-                    return Err(CoreError::storage(format!(
-                        "Integrity verification failed for {address} (cid {cid})"
-                    )));
-                }
+                let bytes = Self::verified(address, &cid, &response)?;
                 let start = range.start as usize;
                 if start >= bytes.len() {
                     return Ok(Vec::new());
@@ -612,14 +662,32 @@ impl StorageRead for ProxyStorage {
         }
     }
 
+    /// A try-read. An object this token may not read is not thereby
+    /// absent, though a read reports it so: the server refuses a ledger's
+    /// commits to a token without audit access once it has removed history,
+    /// and a caller asking whether the ledger holds a commit must not be
+    /// told it does not.
     async fn exists(&self, address: &str) -> Result<bool> {
-        // In v1, implement exists as try-read
-        // This is correct but slightly less efficient than a HEAD request
-        // The server currently only supports POST for blocks anyway
-        match self.read_bytes(address).await {
-            Ok(_) => Ok(true),
-            Err(CoreError::NotFound(_)) => Ok(false),
-            Err(e) => Err(e),
+        let refused = || {
+            CoreError::storage(format!(
+                "Storage proxy refused {address} to this token; whether it exists is not known"
+            ))
+        };
+        match self.mode {
+            ProxyReadMode::Raw => match self.object(address).await? {
+                Object::Found(_) => Ok(true),
+                Object::Absent => Ok(false),
+                Object::Refused => Err(refused()),
+            },
+            ProxyReadMode::Filtered => match self.fetch_negotiated(address).await {
+                FetchOutcome::Success(_) => Ok(true),
+                FetchOutcome::Refused => Err(refused()),
+                FetchOutcome::Error(CoreError::NotFound(_)) => Ok(false),
+                FetchOutcome::Error(e) => Err(e),
+                FetchOutcome::NotAcceptable => Err(CoreError::storage(format!(
+                    "Storage proxy: octet-stream also rejected for {address}"
+                ))),
+            },
         }
     }
 
@@ -666,7 +734,7 @@ impl ContentAddressedWrite for ProxyStorage {
     async fn content_write_bytes_with_hash(
         &self,
         _kind: ContentKind,
-        _ledger_alias: &str,
+        _namespace: &fluree_db_core::StorageNamespace,
         _content_hash_hex: &str,
         _bytes: &[u8],
     ) -> Result<ContentWriteResult> {
@@ -678,7 +746,7 @@ impl ContentAddressedWrite for ProxyStorage {
     async fn content_write_bytes(
         &self,
         _kind: ContentKind,
-        _ledger_alias: &str,
+        _namespace: &fluree_db_core::StorageNamespace,
         _bytes: &[u8],
     ) -> Result<ContentWriteResult> {
         Err(CoreError::storage(
@@ -743,8 +811,8 @@ mod tests {
         let address = fluree_db_core::content_address(
             "file",
             ContentKind::Txn,
-            "mydb:main",
-            &id.digest_hex(),
+            &fluree_db_core::StorageNamespace::parse_legacy("mydb:main").unwrap(),
+            &id.address_digest(),
         );
 
         let transport = CannedTransport::new(StatusCode::OK, payload.clone());
@@ -781,8 +849,8 @@ mod tests {
         let address = fluree_db_core::content_address(
             "file",
             ContentKind::Txn,
-            "mydb:main",
-            &id.digest_hex(),
+            &fluree_db_core::StorageNamespace::parse_legacy("mydb:main").unwrap(),
+            &id.address_digest(),
         );
 
         let transport = CannedTransport::new(StatusCode::OK, b"tampered bytes".to_vec());
@@ -803,6 +871,40 @@ mod tests {
         );
     }
 
+    /// A refused object is absent to a read and unknown to an existence
+    /// check, in either read mode; one the server does not have is absent
+    /// to both.
+    #[tokio::test]
+    async fn a_refused_object_is_not_reported_as_absent() {
+        let payload = b"x".to_vec();
+        let id = ContentId::new(ContentKind::Txn, &payload);
+        let address = fluree_db_core::content_address(
+            "file",
+            ContentKind::Txn,
+            &fluree_db_core::StorageNamespace::parse_legacy("mydb:main").unwrap(),
+            &id.address_digest(),
+        );
+        for mode in [ProxyReadMode::Raw, ProxyReadMode::Filtered] {
+            let answering = |status| {
+                ProxyStorage::from_api_base_with_transport(
+                    "http://origin.example/v1/fluree".to_string(),
+                    "tok".to_string(),
+                    mode,
+                    CannedTransport::new(status, Vec::new()),
+                )
+            };
+            let refused = answering(StatusCode::FORBIDDEN);
+            assert!(matches!(
+                refused.read_bytes(&address).await,
+                Err(CoreError::NotFound(_))
+            ));
+            let unknown = refused.exists(&address).await.expect_err("unknown");
+            assert!(!matches!(unknown, CoreError::NotFound(_)), "{unknown:?}");
+            let absent = answering(StatusCode::NOT_FOUND);
+            assert!(!absent.exists(&address).await.expect("absent"));
+        }
+    }
+
     /// 403 maps to NotFound (no existence leak) through any transport.
     #[tokio::test]
     async fn raw_read_via_injected_transport_maps_forbidden_to_not_found() {
@@ -811,8 +913,8 @@ mod tests {
         let address = fluree_db_core::content_address(
             "file",
             ContentKind::Txn,
-            "mydb:main",
-            &id.digest_hex(),
+            &fluree_db_core::StorageNamespace::parse_legacy("mydb:main").unwrap(),
+            &id.address_digest(),
         );
 
         let transport = CannedTransport::new(StatusCode::FORBIDDEN, Vec::new());
@@ -878,7 +980,12 @@ mod tests {
     /// `cid_and_ledger_from_address` recovers the correct CID and ledger.
     fn assert_roundtrip(kind: ContentKind, alias: &str, data: &[u8]) {
         let id = ContentId::new(kind, data);
-        let address = fluree_db_core::content_address("file", kind, alias, &id.digest_hex());
+        let address = fluree_db_core::content_address(
+            "file",
+            kind,
+            &fluree_db_core::StorageNamespace::parse_legacy(alias).unwrap(),
+            &id.address_digest(),
+        );
         let (cid, ledger) = cid_and_ledger_from_address(&address).expect("should parse address");
         assert_eq!(cid, id, "CID mismatch for {address}");
         assert_eq!(ledger, alias, "ledger mismatch for {address}");
@@ -1007,8 +1114,12 @@ mod tests {
         ];
         for kind in recoverable {
             let id = ContentId::new(kind, b"x");
-            let address =
-                fluree_db_core::content_address("file", kind, "mydb:main", &id.digest_hex());
+            let address = fluree_db_core::content_address(
+                "file",
+                kind,
+                &fluree_db_core::StorageNamespace::parse_legacy("mydb:main").unwrap(),
+                &id.address_digest(),
+            );
             let (cid, ledger) = cid_and_ledger_from_address(&address)
                 .unwrap_or_else(|| panic!("no round-trip for {kind:?} at {address}"));
             assert_eq!(cid, id, "CID mismatch for {kind:?}");
@@ -1025,11 +1136,74 @@ mod tests {
             ContentKind::AnnotationReverseLeaf,
         ] {
             let id = ContentId::new(kind, b"x");
-            let address =
-                fluree_db_core::content_address("file", kind, "mydb:main", &id.digest_hex());
+            let address = fluree_db_core::content_address(
+                "file",
+                kind,
+                &fluree_db_core::StorageNamespace::parse_legacy("mydb:main").unwrap(),
+                &id.address_digest(),
+            );
             assert!(
                 cid_and_ledger_from_address(&address).is_none(),
                 "{kind:?} unexpectedly parsed — update this test AND the parser"
+            );
+        }
+    }
+
+    /// An instance root maps back to its ledger by name: the server resolves
+    /// and authorizes that ledger, so a wrong parse would be a policy hole.
+    #[test]
+    fn instance_root_addresses_map_to_their_ledger() {
+        use fluree_db_core::{DictKind, InstanceId, LedgerName, StorageRoot};
+
+        let instance = "01JB8ZK4X5Y6Z7A8B9C0D1E2F3";
+        let root = StorageRoot::for_instance(
+            &LedgerName::parse("acme/inventory").unwrap(),
+            &InstanceId::parse(instance).unwrap(),
+        );
+        for kind in [
+            ContentKind::Commit,
+            ContentKind::Txn,
+            ContentKind::IndexRoot,
+            ContentKind::GarbageRecord,
+            ContentKind::DictBlob {
+                dict: DictKind::Graphs,
+            },
+            ContentKind::IndexBranch,
+            ContentKind::IndexLeaf,
+            ContentKind::LedgerConfig,
+            ContentKind::StatsSketch,
+            ContentKind::SpatialIndex,
+            ContentKind::HistorySidecar,
+        ] {
+            let id = ContentId::new(kind, b"x");
+            let address = fluree_db_core::content_address(
+                "file",
+                kind,
+                &root.namespace("dev"),
+                &id.address_digest(),
+            );
+            let (cid, ledger) = cid_and_ledger_from_address(&address)
+                .unwrap_or_else(|| panic!("no round-trip for {kind:?} at {address}"));
+            assert_eq!(cid, id, "CID mismatch for {kind:?}");
+            let expected = match kind {
+                ContentKind::DictBlob { .. } => "acme/inventory:main",
+                _ => "acme/inventory:dev",
+            };
+            assert_eq!(ledger, expected, "ledger mismatch for {address}");
+        }
+
+        // `@` is reserved in names, so any other `@` segment is no root.
+        let hash = ContentId::new(ContentKind::Commit, b"x").address_digest();
+        for path in [
+            "acme/@nope/main".to_string(),
+            format!("@{instance}/main"),
+            format!("acme/@{instance}/@{instance}/main"),
+            format!("acme/@{instance}/x/main"),
+        ] {
+            let address = format!("fluree:file://{path}/commit/{hash}.fcv2");
+            assert!(
+                cid_and_ledger_from_address(&address).is_none(),
+                "{address} must not parse"
             );
         }
     }
@@ -1040,8 +1214,8 @@ mod tests {
         let address = fluree_db_core::content_address(
             "s3",
             ContentKind::Commit,
-            "prod:main",
-            &id.digest_hex(),
+            &fluree_db_core::StorageNamespace::parse_legacy("prod:main").unwrap(),
+            &id.address_digest(),
         );
         let (cid, ledger) = cid_and_ledger_from_address(&address).expect("should parse s3 address");
         assert_eq!(cid, id);

@@ -154,19 +154,19 @@ async fn post_query(app: &axum::Router, query: &JsonValue, token: &str) -> (Stat
 async fn connection_from_array_outside_scope_returns_404() {
     let (_tmp, state) = data_auth_state().await;
     let app = build_router(state);
-    create_ledger(&app, "dca:a").await;
-    create_ledger(&app, "dca:b").await;
-    let write_a = write_scoped_token(&["dca:a"], 31);
-    insert_one(&app, "dca:a", "ex:p", "P", &write_a).await;
-    let write_b = write_scoped_token(&["dca:b"], 32);
-    insert_one(&app, "dca:b", "ex:q", "Q", &write_b).await;
+    create_ledger(&app, "dca-a:main").await;
+    create_ledger(&app, "dca-b:main").await;
+    let write_a = write_scoped_token(&["dca-a:main"], 31);
+    insert_one(&app, "dca-a:main", "ex:p", "P", &write_a).await;
+    let write_b = write_scoped_token(&["dca-b:main"], 32);
+    insert_one(&app, "dca-b:main", "ex:q", "Q", &write_b).await;
 
-    // Read token scoped to dca:a ONLY. dca:a is first in `from`, so the old
-    // single-ledger check passed and dca:b leaked into the union.
-    let read_a_only = read_scoped_token(&["dca:a"], 33);
+    // Read token scoped to dca-a:main ONLY. dca-a:main is first in `from`, so the old
+    // single-ledger check passed and dca-b:main leaked into the union.
+    let read_a_only = read_scoped_token(&["dca-a:main"], 33);
     let query = json!({
         "@context": { "ex": "http://example.org/" },
-        "from":   ["dca:a", "dca:b"],
+        "from":   ["dca-a:main", "dca-b:main"],
         "select": ["?name"],
         "where":  { "@id": "?s", "ex:name": "?name" }
     });
@@ -184,17 +184,17 @@ async fn connection_from_array_outside_scope_returns_404() {
 async fn connection_from_array_inside_scope_succeeds() {
     let (_tmp, state) = data_auth_state().await;
     let app = build_router(state);
-    create_ledger(&app, "dca:c").await;
-    create_ledger(&app, "dca:d").await;
-    let write_c = write_scoped_token(&["dca:c"], 41);
-    insert_one(&app, "dca:c", "ex:p", "P", &write_c).await;
-    let write_d = write_scoped_token(&["dca:d"], 42);
-    insert_one(&app, "dca:d", "ex:q", "Q", &write_d).await;
+    create_ledger(&app, "dca-c:main").await;
+    create_ledger(&app, "dca-d:main").await;
+    let write_c = write_scoped_token(&["dca-c:main"], 41);
+    insert_one(&app, "dca-c:main", "ex:p", "P", &write_c).await;
+    let write_d = write_scoped_token(&["dca-d:main"], 42);
+    insert_one(&app, "dca-d:main", "ex:q", "Q", &write_d).await;
 
-    let read_both = read_scoped_token(&["dca:c", "dca:d"], 43);
+    let read_both = read_scoped_token(&["dca-c:main", "dca-d:main"], 43);
     let query = json!({
         "@context": { "ex": "http://example.org/" },
-        "from":   ["dca:c", "dca:d"],
+        "from":   ["dca-c:main", "dca-d:main"],
         "select": ["?name"],
         "where":  { "@id": "?s", "ex:name": "?name" }
     });
@@ -212,18 +212,18 @@ async fn connection_from_array_inside_scope_succeeds() {
 async fn connection_from_named_outside_scope_returns_404() {
     let (_tmp, state) = data_auth_state().await;
     let app = build_router(state);
-    create_ledger(&app, "dca:e").await;
-    create_ledger(&app, "dca:f").await;
-    let write_e = write_scoped_token(&["dca:e"], 51);
-    insert_one(&app, "dca:e", "ex:p", "P", &write_e).await;
-    let write_f = write_scoped_token(&["dca:f"], 52);
-    insert_one(&app, "dca:f", "ex:q", "Q", &write_f).await;
+    create_ledger(&app, "dca-e:main").await;
+    create_ledger(&app, "dca-f:main").await;
+    let write_e = write_scoped_token(&["dca-e:main"], 51);
+    insert_one(&app, "dca-e:main", "ex:p", "P", &write_e).await;
+    let write_f = write_scoped_token(&["dca-f:main"], 52);
+    insert_one(&app, "dca-f:main", "ex:q", "Q", &write_f).await;
 
-    let read_e_only = read_scoped_token(&["dca:e"], 53);
+    let read_e_only = read_scoped_token(&["dca-e:main"], 53);
     let query = json!({
         "@context": { "ex": "http://example.org/" },
-        "from":      "dca:e",
-        "fromNamed": { "other": { "@id": "dca:f" } },
+        "from":      "dca-e:main",
+        "fromNamed": { "other": { "@id": "dca-f:main" } },
         "select":    ["?name"],
         "where":     ["graph", "other", { "@id": "?s", "ex:name": "?name" }]
     });
@@ -288,13 +288,13 @@ fn rules_from_probes(rules_ledger: &str) -> Vec<Probe> {
             .extend(extra.as_object().unwrap().clone());
         query
     };
-    let connection = jsonld(json!({ "from": "dca:pa", "rulesFrom": rules_ledger }));
-    let in_opts = jsonld(json!({ "from": "dca:pa", "opts": { "rulesFrom": rules_ledger } }));
+    let connection = jsonld(json!({ "from": "dca-pa:main", "rulesFrom": rules_ledger }));
+    let in_opts = jsonld(json!({ "from": "dca-pa:main", "opts": { "rulesFrom": rules_ledger } }));
     let scoped = jsonld(json!({ "rulesFrom": rules_ledger }));
     let sparql_from = format!(
         "# PRAGMA rules-from: {rules_ledger}\n\
          PREFIX ex: <http://example.org/>\n\
-         SELECT ?s FROM <dca:pa> WHERE {{ ?s a ex:Named }}"
+         SELECT ?s FROM <dca-pa:main> WHERE {{ ?s a ex:Named }}"
     );
     let sparql_scoped = format!(
         "# PRAGMA rules-from: {rules_ledger}\n\
@@ -323,7 +323,7 @@ fn rules_from_probes(rules_ledger: &str) -> Vec<Probe> {
         ),
         probe(
             "ledger query, rulesFrom",
-            "/v1/fluree/query/dca:pa",
+            "/v1/fluree/query/dca-pa:main",
             json_ct,
             scoped.to_string(),
         ),
@@ -335,7 +335,7 @@ fn rules_from_probes(rules_ledger: &str) -> Vec<Probe> {
         ),
         probe(
             "ledger query, pragma",
-            "/v1/fluree/query/dca:pa",
+            "/v1/fluree/query/dca-pa:main",
             sparql_ct,
             sparql_scoped.clone(),
         ),
@@ -344,7 +344,7 @@ fn rules_from_probes(rules_ledger: &str) -> Vec<Probe> {
             "/v1/fluree/multi-query",
             json_ct,
             json!({ "queries": {
-                "ok": { "language": "jsonld", "query": jsonld(json!({ "from": "dca:pa" })) },
+                "ok": { "language": "jsonld", "query": jsonld(json!({ "from": "dca-pa:main" })) },
                 "rules": { "language": "jsonld", "query": connection.clone() }
             }})
             .to_string(),
@@ -372,13 +372,13 @@ fn rules_from_probes(rules_ledger: &str) -> Vec<Probe> {
         ),
         probe(
             "ledger stream, rulesFrom",
-            "/v1/fluree/stream/query/dca:pa",
+            "/v1/fluree/stream/query/dca-pa:main",
             json_ct,
             scoped.to_string(),
         ),
         probe(
             "ledger stream, pragma",
-            "/v1/fluree/stream/query/dca:pa",
+            "/v1/fluree/stream/query/dca-pa:main",
             sparql_ct,
             sparql_scoped.clone(),
         ),
@@ -396,13 +396,13 @@ fn rules_from_probes(rules_ledger: &str) -> Vec<Probe> {
         ),
         probe(
             "ledger explain, rulesFrom",
-            "/v1/fluree/explain/dca:pa",
+            "/v1/fluree/explain/dca-pa:main",
             json_ct,
             scoped.to_string(),
         ),
         probe(
             "ledger explain, pragma",
-            "/v1/fluree/explain/dca:pa",
+            "/v1/fluree/explain/dca-pa:main",
             sparql_ct,
             sparql_scoped,
         ),
@@ -410,38 +410,38 @@ fn rules_from_probes(rules_ledger: &str) -> Vec<Probe> {
 }
 
 /// The rules ledger's own policy governs a `rulesFrom` read of it on every
-/// surface that runs the query: a token whose scope covers `dca:pc` may not
+/// surface that runs the query: a token whose scope covers `dca-pc:main` may not
 /// run its rules while its `f:policyDefaults` deny the caller, and may run
-/// those of `dca:pb`, which has no policy (the next test). Explaining a plan
+/// those of `dca-pb:main`, which has no policy (the next test). Explaining a plan
 /// reads no rules.
 #[tokio::test]
 async fn rules_from_ledger_policy_is_applied_on_every_surface() {
     let (_tmp, state) = data_auth_state().await;
     let app = build_router(state);
-    create_ledger(&app, "dca:pa").await;
-    create_ledger(&app, "dca:pc").await;
-    let write = write_scoped_token(&["dca:pa", "dca:pc"], 71);
-    insert_one(&app, "dca:pa", "ex:p", "P", &write).await;
+    create_ledger(&app, "dca-pa:main").await;
+    create_ledger(&app, "dca-pc:main").await;
+    let write = write_scoped_token(&["dca-pa:main", "dca-pc:main"], 71);
+    insert_one(&app, "dca-pa:main", "ex:p", "P", &write).await;
     let trig = r#"@prefix ex: <http://example.org/> .
         @prefix f: <https://ns.flur.ee/db#> .
         ex:named f:rule """PREFIX ex: <http://example.org/>
             CONSTRUCT { ?s a ex:Named } WHERE { ?s ex:name ?n }"""^^f:sparql .
-        GRAPH <urn:fluree:dca:pc#config> {
+        GRAPH <urn:fluree:dca-pc:main#config> {
             <urn:cfg:main> a f:LedgerConfig ; f:policyDefaults <urn:cfg:policy> .
             <urn:cfg:policy> f:defaultAllow false .
         }"#;
     let stored = Probe {
         what: "store the rule and the policy",
-        uri: "/v1/fluree/upsert/dca:pc",
+        uri: "/v1/fluree/upsert/dca-pc:main",
         content_type: "application/trig",
         body: trig.to_string(),
     };
     let (status, body) = send(&app, &stored, &write).await;
     assert_eq!(status, StatusCode::OK, "{}: {body}", stored.what);
 
-    let read = read_scoped_token(&["dca:pa", "dca:pc"], 72);
+    let read = read_scoped_token(&["dca-pa:main", "dca-pc:main"], 72);
     let mut ran = 0;
-    for probe in rules_from_probes("dca:pc") {
+    for probe in rules_from_probes("dca-pc:main") {
         if probe.uri.contains("/explain") {
             continue;
         }
@@ -463,7 +463,7 @@ async fn rules_from_ledger_policy_is_applied_on_every_surface() {
     assert_eq!(ran, 11, "every surface that runs the query");
 }
 
-/// A token scoped to `dca:pa` must not read `dca:pb` through the rules it
+/// A token scoped to `dca-pa:main` must not read `dca-pb:main` through the rules it
 /// stores, however the request names them: a `rulesFrom` ledger outside the
 /// token's scope gets the 404 an out-of-scope `from` ledger gets, byte for
 /// byte, and so does one that does not exist, so the answer says nothing
@@ -473,12 +473,12 @@ async fn rules_from_ledger_policy_is_applied_on_every_surface() {
 async fn rules_from_ledger_is_scope_checked_on_every_surface() {
     let (_tmp, state) = data_auth_state().await;
     let app = build_router(state);
-    create_ledger(&app, "dca:pa").await;
-    create_ledger(&app, "dca:pb").await;
-    let write_a = write_scoped_token(&["dca:pa"], 61);
-    insert_one(&app, "dca:pa", "ex:p", "P", &write_a).await;
-    // dca:pb stores a rule in its default graph: anything named is ex:Named.
-    let write_b = write_scoped_token(&["dca:pb"], 62);
+    create_ledger(&app, "dca-pa:main").await;
+    create_ledger(&app, "dca-pb:main").await;
+    let write_a = write_scoped_token(&["dca-pa:main"], 61);
+    insert_one(&app, "dca-pa:main", "ex:p", "P", &write_a).await;
+    // dca-pb:main stores a rule in its default graph: anything named is ex:Named.
+    let write_b = write_scoped_token(&["dca-pb:main"], 62);
     let rule = json!({
         "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
         "insert": { "@id": "ex:named", "f:rule": { "@type": "@json", "@value": {
@@ -492,7 +492,7 @@ async fn rules_from_ledger_is_scope_checked_on_every_surface() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/fluree/insert/dca:pb")
+                .uri("/v1/fluree/insert/dca-pb:main")
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {write_b}"))
                 .body(Body::from(rule.to_string()))
@@ -500,10 +500,14 @@ async fn rules_from_ledger_is_scope_checked_on_every_surface() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "store the rule in dca:pb");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "store the rule in dca-pb:main"
+    );
 
-    let read_a_only = read_scoped_token(&["dca:pa"], 63);
-    let read_both = read_scoped_token(&["dca:pa", "dca:pb"], 64);
+    let read_a_only = read_scoped_token(&["dca-pa:main"], 63);
+    let read_both = read_scoped_token(&["dca-pa:main", "dca-pb:main"], 64);
 
     // What an out-of-scope `from` ledger gets.
     let from_both = Probe {
@@ -512,7 +516,7 @@ async fn rules_from_ledger_is_scope_checked_on_every_surface() {
         content_type: "application/json",
         body: json!({
             "@context": { "ex": "http://example.org/" },
-            "from": ["dca:pa", "dca:pb"],
+            "from": ["dca-pa:main", "dca-pb:main"],
             "select": ["?s"],
             "where": { "@id": "?s", "ex:name": "?n" }
         })
@@ -527,25 +531,25 @@ async fn rules_from_ledger_is_scope_checked_on_every_surface() {
     );
 
     // The rules run for a token that may read both.
-    let (status, body) = send(&app, &rules_from_probes("dca:pb")[0], &read_both).await;
+    let (status, body) = send(&app, &rules_from_probes("dca-pb:main")[0], &read_both).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         body.contains("ex:p"),
-        "dca:pb's rule ran over dca:pa: {body}"
+        "dca-pb:main's rule ran over dca-pa:main: {body}"
     );
 
-    for rules_ledger in ["dca:pb", "dca:nope"] {
+    for rules_ledger in ["dca-pb:main", "dca-nope:main"] {
         for probe in rules_from_probes(rules_ledger) {
             let (status, body) = send(&app, &probe, &read_a_only).await;
             assert_eq!(
                 (status, body.as_str()),
                 (StatusCode::NOT_FOUND, out_of_scope.as_str()),
-                "{} naming {rules_ledger}, with a token scoped to dca:pa",
+                "{} naming {rules_ledger}, with a token scoped to dca-pa:main",
                 probe.what
             );
         }
     }
-    for probe in rules_from_probes("dca:pb") {
+    for probe in rules_from_probes("dca-pb:main") {
         let (status, body) = send(&app, &probe, &read_both).await;
         assert_eq!(
             status,

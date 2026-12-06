@@ -126,7 +126,10 @@ impl<'a> PolicyWrappedView<'a> {
 
 /// Wrap a ledger state with policy based on query connection options.
 ///
-/// This is the main entry point for creating policy-wrapped views.
+/// This is the main entry point for creating policy-wrapped views. The
+/// ledger's configured policy defaults govern the request, as on every other
+/// enforcement point, and an option the config's `f:overrideControl` does not
+/// permit is refused.
 ///
 /// # Arguments
 ///
@@ -151,16 +154,15 @@ pub async fn wrap_policy_view<'a>(
     ledger: &'a LedgerState,
     opts: &GovernanceOptions,
 ) -> Result<PolicyWrappedView<'a>> {
-    let policy_graphs =
-        resolve_policy_graphs_from_config(&ledger.snapshot, ledger.novelty.as_ref(), ledger.t())
-            .await?;
+    let (opts, policy_graphs) =
+        config_governed_policy(&ledger.snapshot, ledger.novelty.as_ref(), ledger.t(), opts).await?;
 
     let policy_ctx = policy_builder::build_policy_context_from_opts(
         &ledger.snapshot,
         ledger.novelty.as_ref(),
         Some(ledger.novelty.as_ref()),
         ledger.t(),
-        opts,
+        &opts,
         &policy_graphs,
     )
     .await?;
@@ -178,8 +180,8 @@ pub async fn wrap_policy_view_historical<'a>(
     view: &'a HistoricalLedgerView,
     opts: &GovernanceOptions,
 ) -> Result<PolicyWrappedView<'a>> {
-    let policy_graphs =
-        resolve_policy_graphs_from_config(&view.snapshot, view, view.to_t()).await?;
+    let (opts, policy_graphs) =
+        config_governed_policy(&view.snapshot, view, view.to_t(), opts).await?;
 
     // Extract novelty from the view for stats computation (needed for f:onClass)
     let novelty_for_stats: Option<&Novelty> = view.overlay().map(std::convert::AsRef::as_ref);
@@ -188,7 +190,7 @@ pub async fn wrap_policy_view_historical<'a>(
         view,
         novelty_for_stats,
         view.to_t(),
-        opts,
+        &opts,
         &policy_graphs,
     )
     .await?;
@@ -201,10 +203,10 @@ pub async fn wrap_policy_view_historical<'a>(
 
 /// Build a policy context from options without wrapping a view.
 ///
-/// Reads the config graph to resolve `f:policySource` (if configured) so that
-/// policy rules stored in named graphs are loaded correctly. Call sites that
-/// don't go through `wrap_policy` / `GraphDb` (e.g., server transact handlers,
-/// CLI insert) use this function and still get config-driven policy graphs.
+/// Reads the config graph as every enforcement point does: the ledger's
+/// configured policy defaults govern the request, a request option its
+/// `f:overrideControl` does not permit is refused, and a configured
+/// `f:policySource` selects the graphs the policy rules are read from.
 ///
 /// Same-ledger only: a cross-ledger `f:policySource` (with `f:ledger`) fails
 /// closed here. Callers with a `Fluree` handle should use
@@ -225,14 +227,14 @@ pub async fn build_policy_context(
     to_t: i64,
     opts: &GovernanceOptions,
 ) -> Result<PolicyContext> {
-    let policy_graphs = resolve_policy_graphs_from_config(snapshot, overlay, to_t).await?;
+    let (opts, policy_graphs) = config_governed_policy(snapshot, overlay, to_t, opts).await?;
 
     policy_builder::build_policy_context_from_opts(
         snapshot,
         overlay,
         novelty_for_stats,
         to_t,
-        opts,
+        &opts,
         &policy_graphs,
     )
     .await
@@ -367,9 +369,12 @@ async fn identity_policy_classes_in_model(
         .map(|(id, head)| (id.clone(), head.clone()));
     let (model_id, head) = match captured {
         Some(captured) => captured,
-        None => crate::cross_ledger::capture_model_head(model, selector, ctx)
-            .await
-            .map_err(crate::error::ApiError::CrossLedger)?,
+        None => {
+            let (id, head, _) = crate::cross_ledger::capture_model_head(model, selector, ctx)
+                .await
+                .map_err(crate::error::ApiError::CrossLedger)?;
+            (id, head)
+        }
     };
     let view = ctx.open_model_db(&model_id, &head).await?;
     let g_id = crate::cross_ledger::resolve_selector_g_id(&view.snapshot, selector, view.t)
@@ -453,10 +458,9 @@ pub async fn build_transact_policy_context(
         .map(|c| crate::config_resolver::resolve_effective_config(c, None));
 
     let effective_opts = match &resolved {
-        Some(r) => crate::config_resolver::merge_policy_opts(r, opts),
+        Some(r) => crate::config_resolver::merge_policy_opts(r, opts)?,
         None => opts.clone(),
     };
-
     let source = resolved
         .as_ref()
         .and_then(|r| r.policy.as_ref())
@@ -661,6 +665,34 @@ pub async fn wrap_identity_policy_view<'a>(
         ..Default::default()
     };
     wrap_policy_view(ledger, &opts).await
+}
+
+/// The options a request has under the ledger's configured policy defaults
+/// at `to_t`, and the graphs its `f:policySource` names, from one read of the
+/// config. A request option the config's `f:overrideControl` does not permit
+/// is refused, as on every other enforcement point. Same-ledger only: a
+/// cross-ledger `f:policySource` fails closed, as in
+/// [`resolve_policy_graphs_from_config`].
+async fn config_governed_policy(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    opts: &GovernanceOptions,
+) -> Result<(GovernanceOptions, Vec<fluree_db_core::GraphId>)> {
+    let config = match crate::config_resolver::resolve_ledger_config(snapshot, overlay, to_t).await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok((opts.clone(), vec![0])),
+        Err(e) => return Err(crate::error::ApiError::ConfigUnavailable(e.to_string())),
+    };
+    let resolved = crate::config_resolver::resolve_effective_config(&config, None);
+    let opts = crate::config_resolver::merge_policy_opts(&resolved, opts)?;
+    let source = resolved
+        .policy
+        .as_ref()
+        .and_then(|p| p.policy_source.as_ref());
+    let graphs = policy_builder::resolve_policy_source_g_ids(source, snapshot, to_t)?;
+    Ok((opts, graphs))
 }
 
 /// Read the config graph and resolve `f:policySource` to graph IDs.

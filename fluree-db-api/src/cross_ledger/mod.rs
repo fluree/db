@@ -54,7 +54,7 @@ pub(crate) fn resolve_selector_g_id(
     t: i64,
 ) -> Result<Option<fluree_db_core::GraphId>, CrossLedgerError> {
     if graph_iri == fluree_vocab::config_iris::DEFAULT_GRAPH {
-        return Ok(Some(0u16));
+        return Ok(Some(0));
     }
     use fluree_db_core::graph_registry::{CONFIG_GRAPH_ID, TXN_META_GRAPH_ID};
     if graph_iri == fluree_vocab::config_iris::TXN_META_GRAPH {
@@ -99,8 +99,9 @@ pub(crate) fn encode_system_iri(
 }
 
 /// Resolve `f:reasoningDefaults`' `f:schemaSource` when it points at a
-/// model ledger, translating the ontology wire against the data ledger's
-/// snapshot. Returns `None` when no cross-ledger schema source is
+/// model ledger, translating the ontology wire into the data ledger's terms
+/// (`terms`: the staged namespace registry when a transaction is being
+/// checked, the snapshot otherwise). Returns `None` when no cross-ledger schema source is
 /// configured. Resolution is t-cached (GovernanceCache): an unchanged model
 /// head is an Arc clone, not a re-query.
 ///
@@ -109,7 +110,7 @@ pub(crate) fn encode_system_iri(
 /// into their entailment hierarchy.
 pub(crate) async fn resolve_schema_closure_bundle(
     reasoning: &fluree_db_core::ledger_config::ReasoningDefaults,
-    snapshot: &fluree_db_core::LedgerSnapshot,
+    terms: &(impl fluree_db_query::parse::IriEncoder + ?Sized + Sync),
     ctx: &mut ResolveCtx<'_>,
 ) -> Result<
     Option<std::sync::Arc<fluree_db_query::schema_bundle::SchemaBundleFlakes>>,
@@ -149,13 +150,13 @@ pub(crate) async fn resolve_schema_closure_bundle(
             detail: "resolver returned a non-SchemaClosure artifact".into(),
         });
     };
-    let bundle = wire
-        .translate_to_schema_bundle_flakes(snapshot)
-        .map_err(|e| CrossLedgerError::TranslationFailed {
+    let bundle = wire.translate_to_schema_bundle_flakes(terms).map_err(|e| {
+        CrossLedgerError::TranslationFailed {
             ledger_id: resolved.model_ledger_id.clone(),
             graph_iri: resolved.graph_iri.clone(),
             detail: format!("schema wire translation failed: {e}"),
-        })?;
+        }
+    })?;
     Ok(Some(bundle))
 }
 

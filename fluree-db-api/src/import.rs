@@ -5,7 +5,7 @@
 //!
 //! ## Pipeline overview (Tier 2: parallel local IDs + remap)
 //!
-//! 1. **Create ledger** — `nameservice.init(ledger_id)`
+//! 1. **Create ledger** — claim the name; the ledger is published at the end
 //! 2. **Parse + commit** — parallel chunk parsing with chunk-local IDs written
 //!    to spool files, serial commit finalization
 //! 3. **Dict merge** — merge chunk-local subject/string dicts into global dicts,
@@ -33,8 +33,8 @@
 use crate::error::ApiError;
 use fluree_db_core::task::TaskFailure;
 use fluree_db_core::{
-    ContentId, ContentKind, ContentStore, FuelExceededError, RemoteObject, Storage, StorageRead,
-    Tracker, TrackingTally,
+    ContentId, ContentKind, ContentStore, FuelExceededError, RemoteObject, Storage,
+    StorageNamespace, StorageRead, Tracker, TrackingTally,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -64,6 +64,7 @@ use tracing::Instrument;
 async fn publish_import_commit_head(
     nameservice: &dyn crate::NameServicePublisher,
     alias: &str,
+    basis: fluree_db_nameservice::WriteBasis,
     t: i64,
     commit_id: &ContentId,
 ) -> std::result::Result<(), ImportError> {
@@ -74,7 +75,7 @@ async fn publish_import_commit_head(
         t,
     };
     match nameservice
-        .fast_forward_commit(alias, &new_ref, 5)
+        .fast_forward_commit_fenced(alias, basis, &new_ref, 5)
         .await
         .map_err(|e| ImportError::Storage(e.to_string()))?
     {
@@ -197,16 +198,6 @@ pub struct ImportConfig {
     pub cleanup_local_files: bool,
     /// Whether to zstd-compress commit blobs. Default: true.
     pub compress_commits: bool,
-    /// Whether to collect ID-based stats during commit resolution. Default: true.
-    ///
-    /// When enabled, the import resolver performs per-op stats collection (HLL NDV,
-    /// datatype counts, and optional class/property attribution) while resolving commit
-    /// blobs to run records. This can be CPU-intensive and may reduce peak import
-    /// throughput, but produces richer `stats.json` for the query planner.
-    ///
-    /// When disabled, `stats.json` falls back to cheaper summaries derived from the
-    /// SPOT index build results (flake counts only).
-    pub collect_id_stats: bool,
     /// Publish nameservice head every N chunks during import. Default: 50.
     /// 0 disables periodic checkpoints.
     pub publish_every: usize,
@@ -242,14 +233,17 @@ pub struct ImportConfig {
     /// setting. `0` disables coalescing entirely (every file is its own chunk,
     /// the legacy behavior). Default: 64.
     pub coalesce_small_files_threshold: usize,
-    /// Number of records per leaflet in the index. Default: 25_000.
+    /// Number of records per leaflet in the index. Default:
+    /// [`fluree_db_indexer::config::DEFAULT_LEAFLET_ROWS`].
     /// Larger values produce fewer, bigger leaflets (less I/O, more memory per read).
     pub leaflet_rows: usize,
-    /// Number of leaflets per leaf file. Default: 10.
-    /// Larger values produce fewer, bigger leaf files (less tree depth, bigger reads).
-    pub leaflets_per_leaf: usize,
-    /// Target rows per leaf. Default: 250_000.
-    pub leaf_target_rows: usize,
+    /// Target rows per leaf. Default:
+    /// [`fluree_db_indexer::config::DEFAULT_LEAF_ROWS`].
+    pub leaf_rows: usize,
+    /// Where the statistics store puts what the import collects, and when
+    /// class tables leave the index root, as a build's
+    /// `IndexerConfig::stats_compaction` decides for it.
+    pub stats_compaction: fluree_db_indexer::StatsCompactionPolicy,
     /// Optional progress callback invoked at key pipeline milestones.
     pub progress: Option<ProgressFn>,
     /// Optional execution tracker. When enabled, fuel is charged per chunk
@@ -281,6 +275,9 @@ pub struct ImportConfig {
     /// with no interpretation — any two imports that agree on it, agree on
     /// their ids.
     pub skolem_namespace: Option<String>,
+    /// The instance's index staging directory, which the import stages under
+    /// when `FLUREE_IMPORT_DIR` is unset; see [`sessions_dir`].
+    pub(crate) staging_dir: Option<PathBuf>,
 }
 
 /// A virtual (R2RML-over-Iceberg) graph source to materialize into a native
@@ -314,21 +311,21 @@ impl Default for ImportConfig {
             publish: true,
             cleanup_local_files: true,
             compress_commits: true,
-            collect_id_stats: true,
             publish_every: 50,
             memory_budget_mb: 0,
             chunk_size_mb: 0,
             chunk_max_flakes: 20_000_000,
             max_inflight_chunks: 0,
             coalesce_small_files_threshold: 64,
-            leaflet_rows: 25_000,
-            leaflets_per_leaf: 10,
-            leaf_target_rows: 250_000,
+            leaflet_rows: fluree_db_indexer::config::DEFAULT_LEAFLET_ROWS,
+            leaf_rows: fluree_db_indexer::config::DEFAULT_LEAF_ROWS,
+            stats_compaction: Default::default(),
             progress: None,
             tracker: Tracker::disabled(),
             ndjson_first_line_context: FirstLineContextPolicy::Auto,
             virtual_source: None,
             skolem_namespace: None,
+            staging_dir: None,
         }
     }
 }
@@ -653,20 +650,11 @@ pub struct ImportResult {
     pub index_t: i64,
     /// Optional summary of top classes, properties, and connections.
     pub summary: Option<ImportSummary>,
-    /// Whether the imported dataset contains at least one
-    /// `f:reifies*` flake (an edge-annotation bundle). The bulk-import
-    /// root itself writes `annotation_index: None`, so callers that
-    /// want a sealed annotation arena available immediately should
-    /// follow up with `Fluree::reindex(...)` — the api's
-    /// `ApiAttachmentEventsProvider` scans the base index for
-    /// `f:reifies*` flakes when the running overlay is empty, so
-    /// reindex produces an authoritative arena from the just-imported
-    /// data. The CLI's `fluree create --import` performs this
-    /// follow-up automatically. `false` when `build_index == false`.
+    /// Whether the imported dataset contains at least one edge annotation.
+    /// `false` when `build_index == false`.
     ///
     /// For an import into a graph of an existing ledger, whether that graph
-    /// holds annotations: the ledger's arena is then dropped, and its
-    /// annotations are read by scan until a reindex seals it again.
+    /// holds annotations.
     pub has_annotations: bool,
     /// Tracking tally (fuel, time) when a tracker was supplied via
     /// `ImportBuilder::tracker(...)`. `None` when tracking was disabled.
@@ -688,7 +676,7 @@ pub struct ImportedGraph {
     /// The graph's IRI.
     pub iri: String,
     /// The graph id the ledger gave it.
-    pub g_id: u16,
+    pub g_id: fluree_db_core::GraphId,
     /// The ledger's `t` before the import: its commits are `base_t + 1..=t`.
     pub base_t: i64,
 }
@@ -832,6 +820,7 @@ impl From<fluree_db_transact::TransactError> for ImportError {
         use fluree_db_transact::TransactError as TE;
         match e {
             TE::InvalidVector(_) | TE::DatatypeLimitExceeded { .. } => Self::Invalid(e),
+            TE::LifetimeImportUnsupported { .. } => Self::Refused(e.to_string()),
             e => Self::Transact(e.to_string()),
         }
     }
@@ -3273,12 +3262,6 @@ impl<'a> ImportBuilder<'a> {
         self
     }
 
-    /// Whether to collect ID-based stats during commit resolution. Default: true.
-    pub fn collect_id_stats(mut self, v: bool) -> Self {
-        self.config.collect_id_stats = v;
-        self
-    }
-
     /// First-line interpretation for ndjson/jsonl sources: whether line 1 is a
     /// shared `@context` map or the first node. No effect on other formats.
     /// Default: [`FirstLineContextPolicy::Auto`].
@@ -3304,23 +3287,27 @@ impl<'a> ImportBuilder<'a> {
         self
     }
 
-    /// Set the number of records per leaflet. Default: 25_000.
-    /// Larger values produce fewer, bigger leaflets (less I/O overhead).
+    /// Set the number of records per leaflet. Default:
+    /// [`fluree_db_indexer::config::DEFAULT_LEAFLET_ROWS`]. Larger values
+    /// produce fewer, bigger leaflets (less per-leaflet overhead, more decode
+    /// per point read).
     pub fn leaflet_rows(mut self, n: usize) -> Self {
         self.config.leaflet_rows = n;
         self
     }
 
-    /// Set the number of leaflets per leaf file. Default: 10.
-    /// Larger values produce fewer leaf files (shallower tree).
-    pub fn leaflets_per_leaf(mut self, n: usize) -> Self {
-        self.config.leaflets_per_leaf = n;
+    /// Set the target rows per leaf. Default:
+    /// [`fluree_db_indexer::config::DEFAULT_LEAF_ROWS`].
+    pub fn leaf_rows(mut self, n: usize) -> Self {
+        self.config.leaf_rows = n;
         self
     }
 
-    /// Set the target rows per leaf. Default: 250_000.
-    pub fn leaf_target_rows(mut self, n: usize) -> Self {
-        self.config.leaf_target_rows = n;
+    /// Set the statistics store's compaction policy, which also holds the
+    /// class tables' inline budgets. Default:
+    /// [`fluree_db_indexer::StatsCompactionPolicy::default`].
+    pub fn stats_compaction(mut self, policy: fluree_db_indexer::StatsCompactionPolicy) -> Self {
+        self.config.stats_compaction = policy;
         self
     }
 
@@ -3347,7 +3334,17 @@ impl<'a> ImportBuilder<'a> {
     }
 
     /// Execute the bulk import pipeline.
-    pub async fn execute(self) -> std::result::Result<ImportResult, ImportError> {
+    pub async fn execute(mut self) -> std::result::Result<ImportResult, ImportError> {
+        // An import moves its ledger's heads itself, outside the branch's
+        // replicated write queue: a cluster member has no way to order it
+        // with the cluster's writes, its erasures or its collection.
+        #[cfg(feature = "native")]
+        if self.fluree.in_cluster() {
+            return Err(ImportError::Refused(String::from(
+                "bulk import is not supported on a Raft cluster member: it moves the \
+                 ledger's heads outside the replicated write queue; restore a .flpack instead",
+            )));
+        }
         let storage = self
             .fluree
             .backend()
@@ -3355,6 +3352,10 @@ impl<'a> ImportBuilder<'a> {
             .ok_or_else(|| {
                 ImportError::Storage("bulk import requires a managed storage backend".into())
             })?;
+        self.config.staging_dir = self
+            .fluree
+            .index_staging_dir()
+            .map(std::path::Path::to_path_buf);
         if let Some(graph_iri) = &self.into_graph {
             return crate::graph_import::import_into_graph(
                 self.fluree,
@@ -3481,8 +3482,9 @@ impl<'a> CreateBuilder<'a> {
     ///
     /// Each remote object is fetched whole into memory by an async producer
     /// task and parsed by the existing pipeline — no input is staged to
-    /// local disk. **Scratch (spool/runs/index) still uses local disk** under
-    /// `FLUREE_IMPORT_DIR`; size your runtime accordingly.
+    /// local disk. **Scratch (spool/runs/index) still uses local disk**, under
+    /// `FLUREE_IMPORT_DIR` or the instance's index staging directory; size
+    /// your runtime accordingly.
     ///
     /// Supports either all-`.ttl` or all-`.jsonld` per import. Pure `.ttl`
     /// imports take a parallel parser pool; `.jsonld` takes a serial path —
@@ -3807,51 +3809,63 @@ where
             ),
         };
 
-        // ---- Phase 1: Create ledger (init nameservice) ----
-        // Check if ledger already exists. An import into one of its graphs
-        // was handed the ledger's head instead.
-        let ns_record = if seed.is_some() {
-            None
-        } else {
-            nameservice
+        // ---- Phase 1: Create the ledger, or take the empty one there ----
+        // A new ledger stays invisible until the import has published it. An
+        // import into one of an existing ledger's graphs was handed the
+        // ledger's head instead.
+        let (namespace, basis, mut pending) = match seed {
+            Some(seed) => (seed.namespace.clone(), seed.basis.clone(), None),
+            None => match nameservice
                 .lookup(&normalized_alias)
                 .await
                 .map_err(|e| ImportError::Storage(e.to_string()))?
-        };
-
-        let needs_init = seed.is_none()
-            && match &ns_record {
-                None => true,
-                Some(record) if record.retracted => {
-                    // Ledger was dropped — safe to re-create.
-                    tracing::info!(alias = %normalized_alias, "re-initializing retracted ledger");
-                    true
-                }
+            {
                 Some(record) if record.commit_t > 0 || record.commit_head_id.is_some() => {
                     return Err(ImportError::Transact(format!(
                         "import requires a fresh ledger, but '{}' already has commits (t={})",
                         normalized_alias, record.commit_t
                     )));
                 }
-                Some(_) => false,
-            };
-
-        if needs_init {
-            nameservice
-                .init(&normalized_alias)
-                .await
-                .map_err(|e| ImportError::Storage(e.to_string()))?;
-            tracing::info!(alias = %normalized_alias, "initialized new ledger in nameservice");
-        }
+                Some(record) if !record.retracted => (record.storage_namespace(), record.write_basis(), None),
+                _ => {
+                    let id = fluree_db_core::LedgerId::parse(&normalized_alias)
+                        .map_err(|e| ImportError::Storage(e.to_string()))?;
+                    let pending = crate::ledger::claim_name(nameservice, &id)
+                        .await
+                        .map_err(|e| ImportError::Storage(e.to_string()))?;
+                    tracing::info!(alias = %normalized_alias, instance = %pending.instance, "claimed the name for a new ledger");
+                    (
+                        pending.record.storage_namespace(),
+                        pending.record.write_basis(),
+                        Some(pending),
+                    )
+                }
+            },
+        };
+        // Garbage collection stays out of the ledger's storage until a
+        // published head names the commits this stores: an empty ledger's
+        // folders are collected like any other. An import into a graph holds
+        // it itself, through its own publish.
+        let _uncollected = match (seed, storage.blob_pins()) {
+            (None, Some(pins)) => Some(pins.hold_root(namespace.root()).await),
+            _ => None,
+        };
 
         // ---- Set up session directory for runs/indexes ----
-        let alias_prefix =
-            fluree_db_core::address_path::ledger_id_to_path_prefix(&normalized_alias)
-                .unwrap_or_else(|_| normalized_alias.replace(':', "/"));
+        // A local scratch directory keyed by the ledger id, not a storage key.
+        let alias_prefix = match fluree_db_core::LedgerId::parse(&normalized_alias) {
+            Ok(id) => format!("{}/{}", id.name(), id.branch()),
+            Err(_) => normalized_alias.replace(':', "/"),
+        };
 
         // Session dir under the import scratch base (see `derive_session_dir`).
         let sid = session_id();
-        let session_dir = derive_session_dir(storage, &alias_prefix, &sid);
+        let session_dir = derive_session_dir(
+            storage,
+            config.staging_dir.as_deref(),
+            &alias_prefix,
+            &sid,
+        );
         let run_dir = session_dir.join("runs");
         let index_dir = session_dir.join("index");
         std::fs::create_dir_all(&run_dir)?;
@@ -3871,18 +3885,32 @@ where
             index_dir: &index_dir,
         };
         let chunk_source = std::sync::Arc::new(chunk_source);
-        let pipeline_result = run_pipeline_phases(
+        let pipeline = run_pipeline_phases(
             storage,
             nameservice,
             &normalized_alias,
+            &namespace,
+            basis,
             &chunk_source,
             &doc_ids,
             paths,
             config,
             pipeline_start,
             seed,
-        )
-        .await;
+        );
+        // A new ledger's claim is renewed while the import runs, which can
+        // take hours, so housekeeping does not take it for abandoned.
+        let pipeline_result = match pending.as_mut() {
+            Some(claim) => crate::ledger::while_claimed(nameservice, claim, pipeline)
+                .await
+                .unwrap_or_else(|| {
+                    Err(ImportError::Storage(
+                        fluree_db_nameservice::lifecycle::create_rolled_back(&claim.record.name)
+                            .to_string(),
+                    ))
+                }),
+            None => pipeline.await,
+        };
 
         // Cleanup session dir on both success and failure to avoid accumulating
         // hundreds of GB of orphaned temp files from failed imports.
@@ -3904,6 +3932,34 @@ where
                 session_dir = %session_dir.display(),
                 "cleanup disabled; import artifacts retained"
             );
+        }
+
+        let pipeline_result = match (pipeline_result, &pending) {
+            (Ok(result), Some(pending)) => {
+                fluree_db_nameservice::lifecycle::activate(nameservice, pending)
+                    .await
+                    .map(|()| result)
+                    .map_err(|e| ImportError::Storage(e.to_string()))
+            }
+            (result, _) => result,
+        };
+        if let (Err(_), Some(pending)) = (&pipeline_result, &pending) {
+            // Release the claim, then delete what the import wrote: nothing
+            // references the instance once the claim is gone. A claim that
+            // could not be released may hold a live ledger: its data stays.
+            match fluree_db_nameservice::lifecycle::abandon(nameservice, pending).await {
+                Ok(()) => {
+                    let mut report = crate::admin::DropReport::default();
+                    crate::admin::purge_instance_root(storage, &pending.root, &[], &mut report)
+                        .await;
+                    for warning in &report.warnings {
+                        tracing::warn!(alias = %normalized_alias, %warning, "a failed import's data left behind");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(alias = %normalized_alias, error = %e, "failed to release a failed import's claim on the name; its data is kept");
+                }
+            }
         }
 
         match pipeline_result {
@@ -3971,13 +4027,11 @@ struct IndexBuildInput<'a> {
     dt_width: u8,
     /// Predicate ID for rdf:type (for inline class stats during index build).
     rdf_type_p_id: u32,
-    /// Whether to collect ID-based stats during import index build.
-    collect_id_stats: bool,
     /// Turtle @prefix IRI → short prefix name, for IRI compaction in display.
     prefix_map: &'a HashMap<String, String>,
     /// User-defined named graph g_ids (>= 2) to build index segments for.
     /// Empty for single-graph imports.
-    named_g_ids: Vec<u16>,
+    named_g_ids: Vec<fluree_db_core::GraphId>,
     /// Actual split mode the import used; written into the root and predicate sids.
     ns_split_mode: fluree_db_core::ns_encoding::NsSplitMode,
     /// Whether any imported record carried an RDF-list position (OR'd across
@@ -3997,6 +4051,8 @@ async fn run_pipeline_phases<S>(
     storage: &S,
     nameservice: &dyn crate::NameServicePublisher,
     alias: &str,
+    namespace: &StorageNamespace,
+    basis: fluree_db_nameservice::WriteBasis,
     chunk_source: &std::sync::Arc<ChunkSource>,
     doc_ids: &DocIds,
     paths: PipelinePaths<'_>,
@@ -4012,6 +4068,8 @@ where
         storage,
         nameservice,
         alias,
+        namespace,
+        basis.clone(),
         chunk_source,
         doc_ids,
         paths.run_dir,
@@ -4048,7 +4106,6 @@ where
             p_width: import_result.p_width,
             dt_width: import_result.dt_width,
             rdf_type_p_id: import_result.rdf_type_p_id,
-            collect_id_stats: config.collect_id_stats,
             prefix_map: &import_result.prefix_map,
             named_g_ids: import_result.named_g_ids,
             ns_split_mode: import_result.ns_split_mode,
@@ -4059,6 +4116,7 @@ where
             storage,
             nameservice,
             alias,
+            namespace,
             build_input,
             config,
             import_result.total_commit_size,
@@ -4079,7 +4137,12 @@ where
                 .await
                 .map_err(|e| ImportError::Storage(format!("flush index artifacts: {e}")))?;
             nameservice
-                .publish_index(alias, index_result.index_t, &index_result.root_id)
+                .publish_index_fenced(
+                    alias,
+                    basis.clone(),
+                    index_result.index_t,
+                    &index_result.root_id,
+                )
                 .await
                 .map_err(|e| ImportError::Storage(format!("publish index: {e}")))?;
             tracing::info!(
@@ -4103,8 +4166,15 @@ where
     // ---- Phase 7: Persist default context from turtle prefixes ----
     // An existing ledger keeps the context it has.
     if seed.is_none() {
-        if let Err(e) =
-            store_default_context(storage, nameservice, alias, &import_result.prefix_map).await
+        if let Err(e) = store_default_context(
+            storage,
+            nameservice,
+            alias,
+            basis,
+            namespace,
+            &import_result.prefix_map,
+        )
+        .await
         {
             tracing::warn!(%e, "failed to persist default context (non-fatal)");
         }
@@ -4177,7 +4247,7 @@ struct ChunkImportResult {
     rdf_type_p_id: u32,
     /// User-defined named graph g_ids (>= 2) to build index segments for.
     /// Empty for single-graph imports.
-    named_g_ids: Vec<u16>,
+    named_g_ids: Vec<fluree_db_core::GraphId>,
     /// Split mode the allocator actually used (the ns preflight may coarsen it to
     /// `HostPlusN`). Recorded into the root, predicate sids, and genesis commit so
     /// reads split IRIs the same way the dictionary was keyed.
@@ -4196,6 +4266,8 @@ async fn run_import_chunks<S>(
     storage: &S,
     nameservice: &dyn crate::NameServicePublisher,
     alias: &str,
+    namespace: &StorageNamespace,
+    basis: fluree_db_nameservice::WriteBasis,
     chunk_source: &std::sync::Arc<ChunkSource>,
     doc_ids: &DocIds,
     run_dir: &Path,
@@ -4278,6 +4350,7 @@ where
             let otype_registry = fluree_db_core::OTypeRegistry::new(&custom_datatype_iris);
             let r = fluree_db_indexer::run_index::spool::sort_remap_and_write_sorted_commit(
                 sr.records,
+                sr.terms,
                 sr.subjects,
                 sr.strings,
                 &vd.join(format!("chunk_{ci:05}.subjects.voc")),
@@ -4313,6 +4386,8 @@ where
         storage: &'a S,
         nameservice: &'a dyn crate::NameServicePublisher,
         alias: &'a str,
+        basis: fluree_db_nameservice::WriteBasis,
+        namespace: &'a StorageNamespace,
         config: &'a ImportConfig,
         sort_write_semaphore: &'a Arc<tokio::sync::Semaphore>,
         vocab_dir: &'a Path,
@@ -4402,9 +4477,16 @@ where
                 }
 
                 let finalize_start = Instant::now();
-                let result = finalize_parsed_chunk(state, parsed, ns_delta, env.storage, env.alias)
-                    .await
-                    .map_err(ImportError::from)?;
+                let result = finalize_parsed_chunk(
+                    state,
+                    parsed,
+                    ns_delta,
+                    env.storage,
+                    env.alias,
+                    env.namespace,
+                )
+                .await
+                .map_err(ImportError::from)?;
                 let finalize_ms = finalize_start.elapsed().as_millis();
 
                 // Fuel: 10 fuel baseline per commit + 1 micro-fuel per flake,
@@ -4413,7 +4495,7 @@ where
 
                 // Collect txn-meta for this commit (no I/O, just captures data already in scope).
                 commit_metas.push(CommitMeta {
-                    commit_hash_hex: result.commit_id.digest_hex(),
+                    commit_hash_hex: result.commit_id.address_digest(),
                     t: result.t,
                     blob_bytes: result.blob_bytes,
                     flake_count: result.flake_count,
@@ -4470,6 +4552,7 @@ where
                     publish_import_commit_head(
                         env.nameservice,
                         env.alias,
+                        env.basis.clone(),
                         result.t,
                         &result.commit_id,
                     )
@@ -4521,7 +4604,7 @@ where
     // Parse workers stamp each chunk's `t` themselves: chunk `idx` commits
     // at `base_t + idx + 1`, after the ledger's head when there is one.
     let base_t = state.t;
-    let chain_parent_hex = seed.map(|seed| seed.head_commit.digest_hex());
+    let chain_parent_hex = seed.map(|seed| seed.head_commit.address_digest());
     let run_start = Instant::now();
 
     // ---- Inflight permit channel (memory budget enforcement) ----
@@ -4641,7 +4724,7 @@ where
     };
     if let Some(seed) = seed {
         let g_id = graph_alloc.get_or_insert(&seed.graph_iri) + 1;
-        if g_id != u32::from(seed.g_id) {
+        if g_id != seed.g_id {
             return Err(ImportError::Transact(format!(
                 "graph <{}> would get g_id {g_id}, not the {} its import planned",
                 seed.graph_iri, seed.g_id
@@ -4655,12 +4738,14 @@ where
         numbig_pool: Arc::new(SharedNumBigPool::new()),
         vector_pool: Arc::new(SharedVectorArenaPool::new()),
         ns_alloc: Arc::clone(&shared_alloc),
+        decimal_encoding: IMPORT_DECIMAL_ENCODING,
         // Parse workers OR their per-chunk observation in here at finish;
         // read once at root assembly (after every worker has joined) to
         // record `IndexRoot.has_list_meta` exactly.
         saw_list_meta: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         list_owners: Default::default(),
         target_graph: seed.map(|seed| Arc::from(seed.graph_iri.as_str())),
+        list_storage: seed.map_or(Default::default(), |seed| seed.list_storage),
     });
 
     // Pre-insert rdf:type so we know the predicate ID before Phase A begins.
@@ -4769,6 +4854,8 @@ where
         storage,
         nameservice,
         alias,
+        basis: basis.clone(),
+        namespace,
         config,
         sort_write_semaphore: &sort_write_semaphore,
         vocab_dir: &vocab_dir,
@@ -5291,6 +5378,7 @@ where
                     trig_content,
                     storage,
                     alias,
+                    namespace,
                     &doc.skolem_base(),
                     compress,
                     Some(&spool_dir),
@@ -5340,7 +5428,7 @@ where
                 .map_err(ImportError::from)?;
 
                 let ns_delta = compute_ns_delta(&parsed.new_codes, &mut published_codes);
-                finalize_parsed_chunk(&mut state, parsed, ns_delta, storage, alias)
+                finalize_parsed_chunk(&mut state, parsed, ns_delta, storage, alias, namespace)
                     .await
                     .map_err(ImportError::from)?
             };
@@ -5355,7 +5443,7 @@ where
                     .map(|m| m.commit_hash_hex.clone())
                     .or_else(|| chain_parent_hex.clone());
                 commit_metas.push(CommitMeta {
-                    commit_hash_hex: result.commit_id.digest_hex(),
+                    commit_hash_hex: result.commit_id.address_digest(),
                     t: result.t,
                     blob_bytes: result.blob_bytes,
                     flake_count: result.flake_count,
@@ -5389,7 +5477,14 @@ where
                 && config.publish_every > 0
                 && (idx + 1).is_multiple_of(config.publish_every)
             {
-                publish_import_commit_head(nameservice, alias, result.t, &result.commit_id).await?;
+                publish_import_commit_head(
+                    nameservice,
+                    alias,
+                    basis.clone(),
+                    result.t,
+                    &result.commit_id,
+                )
+                .await?;
             }
         }
 
@@ -5559,6 +5654,7 @@ where
                         trig_content,
                         storage,
                         alias,
+                        namespace,
                         &DocChunk::whole(doc_ids.id(i)).skolem_base(),
                         compress,
                         Some(&spool_dir),
@@ -5609,7 +5705,7 @@ where
 
                     let ns_delta = compute_ns_delta(&parsed.new_codes, &mut published_codes);
 
-                    finalize_parsed_chunk(&mut state, parsed, ns_delta, storage, alias)
+                    finalize_parsed_chunk(&mut state, parsed, ns_delta, storage, alias, namespace)
                         .await
                         .map_err(ImportError::from)?
                 };
@@ -5624,7 +5720,7 @@ where
                         .map(|m| m.commit_hash_hex.clone())
                         .or_else(|| chain_parent_hex.clone());
                     commit_metas.push(CommitMeta {
-                        commit_hash_hex: result.commit_id.digest_hex(),
+                        commit_hash_hex: result.commit_id.address_digest(),
                         t: result.t,
                         blob_bytes: result.blob_bytes,
                         flake_count: result.flake_count,
@@ -5658,8 +5754,14 @@ where
                     && config.publish_every > 0
                     && (i + 1).is_multiple_of(config.publish_every)
                 {
-                    publish_import_commit_head(nameservice, alias, result.t, &result.commit_id)
-                        .await?;
+                    publish_import_commit_head(
+                        nameservice,
+                        alias,
+                        basis.clone(),
+                        result.t,
+                        &result.commit_id,
+                    )
+                    .await?;
                 }
             }
         }
@@ -5673,7 +5775,7 @@ where
 
     // An import into an existing ledger publishes its head with the index.
     if seed.is_none() {
-        publish_import_commit_head(nameservice, alias, state.t, &commit_head_id).await?;
+        publish_import_commit_head(nameservice, alias, basis, state.t, &commit_head_id).await?;
         tracing::info!(t = state.t, "published final commit head");
     }
 
@@ -5724,7 +5826,7 @@ where
 
         // txn-meta is always pre-seeded as dict_id=0 in the graph allocator
         // (via SharedDictAllocator::new_graph), so g_id = dict_id + 1 = 1.
-        let g_id: u16 = 1;
+        let g_id: fluree_db_core::GraphId = 1;
 
         // meta_chunk_idx = number of data chunks (next sequential index).
         let meta_chunk_idx = sort_write_handles.len();
@@ -5892,6 +5994,7 @@ where
                 fluree_db_core::OTypeRegistry::new(&meta_custom_datatype_iris);
             let meta_sorted_info = sort_remap_and_write_sorted_commit(
                 records,
+                Vec::new(),
                 meta_subjects,
                 meta_strings,
                 &subj_voc_path,
@@ -6376,12 +6479,12 @@ where
     // RDF import.
     // An import into one graph of an existing ledger builds that graph as
     // its primary pass instead (see `build_and_upload`).
-    let v3_named_g_ids: Vec<u16> = if seed.is_some() {
+    let v3_named_g_ids: Vec<fluree_db_core::GraphId> = if seed.is_some() {
         Vec::new()
     } else {
         let graph_count = spool_config.graph_alloc.len();
-        (u32::from(fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID)..=graph_count)
-            .map(|g| g as u16)
+        (fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID..=graph_count)
+            .map(|g| g as fluree_db_core::GraphId)
             .collect()
     };
 
@@ -6554,22 +6657,27 @@ struct IndexUploadResult {
     root_id: fluree_db_core::ContentId,
     index_t: i64,
     summary: Option<ImportSummary>,
-    /// Sticky bit: at least one `f:reifies*` predicate landed in the
-    /// imported dataset. Surfaced to `ImportResult.has_annotations`
-    /// so the CLI can auto-seal the annotation arena via a follow-up
-    /// `reindex` pass (the bulk-import root currently writes
-    /// `annotation_index: None` even when annotations are present).
+    /// Sticky bit: at least one annotation predicate landed in the
+    /// imported dataset. Surfaced as `ImportResult.has_annotations`.
     has_annotations: bool,
     /// Duplicate input statements collapsed out of the index (chunk-level
     /// dedup + cross-chunk merge dedup). The commit blobs keep the raw ops.
     duplicates_removed: u64,
 }
 
+/// Decimal-encoding policy for a fresh bulk import. Like a full reindex, a new
+/// import adopts the inline-decimal (v3) format. This is the single source for
+/// BOTH the spool object resolution ([`SpoolConfig::decimal_encoding`]) and the
+/// written root version — they must agree or decimal identity would split.
+const IMPORT_DECIMAL_ENCODING: fluree_db_core::DecimalEncoding =
+    fluree_db_core::DecimalEncoding::InlineWhenFits;
+
 #[allow(clippy::too_many_arguments)]
 async fn build_and_upload<S>(
     storage: &S,
     _nameservice: &dyn crate::NameServicePublisher,
     alias: &str,
+    namespace: &StorageNamespace,
     input: IndexBuildInput<'_>,
     config: &ImportConfig,
     total_commit_size: u64,
@@ -6626,7 +6734,7 @@ where
         Some(seed) => Arc::clone(&seed.content_store),
         None => std::sync::Arc::new(fluree_db_core::storage::content_store_for(
             storage.clone(),
-            alias,
+            namespace,
         )),
     };
 
@@ -6658,7 +6766,7 @@ where
         let v3_index_dir = input.index_dir.to_path_buf();
         let v3_run_dir = input.run_dir.to_path_buf();
         let v3_leaflet_target_rows = config.leaflet_rows;
-        let v3_leaf_target_rows = config.leaf_target_rows;
+        let v3_leaf_target_rows = config.leaf_rows;
         let v3_run_budget = config.effective_run_budget_mb() * 1024 * 1024;
         let v3_worker_count = config.effective_heavy_workers();
         let v3_sorted_commit_infos = input.sorted_commit_infos;
@@ -6670,11 +6778,24 @@ where
         let v3_remap_counter = remap_counter.clone();
         let v3_build_counter = build_counter.clone();
         let v3_stage_marker = stage_marker.clone();
-        let v3_named_g_ids = input.named_g_ids;
+        // Place each user named graph: a large one keeps its own tree (its own
+        // per-graph pass), the rest share the pooled tree (one pass for all).
+        let (v3_dedicated_g_ids, v3_named_g_ids) =
+            fluree_db_indexer::run_index::build::graph_scope::place_named_graphs(
+                &fluree_db_indexer::run_index::build::graph_scope::PlacementPolicy::automatic(),
+                &input.named_g_ids,
+                &v3_sorted_commit_infos,
+            );
+        let pooled_g_ids = v3_named_g_ids.clone();
         // The graph the main pass builds: the default graph, or the one graph
         // an import into an existing ledger fills. Only a fresh ledger's
         // txn-meta is built here; an existing one's is merged into its index.
         let v3_primary_g_id = seed.map_or(0, |seed| seed.g_id);
+        let v3_base_terms = seed.and_then(|seed| seed.base_terms.clone());
+        let v3_base_term_watermarks = seed
+            .and_then(|seed| seed.base_root.term_dict.as_ref())
+            .map(|terms| terms.watermarks.clone())
+            .unwrap_or_default();
         let v3_build_txn_meta = seed.is_none();
         let commits: Vec<fluree_db_indexer::CommitInput> = v3_sorted_commit_infos
             .iter()
@@ -6688,9 +6809,13 @@ where
                     string_remap_path: remap_dir.join(format!("strings_{i:05}.rmp")),
                     lang_remap: v3_lang_remaps.get(i).cloned().unwrap_or_default(),
                     types_map_path: info.types_map_path.clone(),
+                    term_table: info.term_table.clone(),
                 }
             })
             .collect();
+        if let Some(seed) = seed {
+            seed.refuse_terms_without_links(commits.iter().any(|c| c.term_table.is_some()))?;
+        }
         // The meta chunk is always the last chunk when present.
         let txn_meta_commit = commits.last().cloned();
 
@@ -6698,16 +6823,13 @@ where
             stage: "Generating per-order runs",
         });
 
-        // Stats collection (optional): collect ID-based property stats while generating runs.
-        let disable_import_id_stats = env_flag("FLUREE_IMPORT_DISABLE_ID_STATS");
+        // ID-based property and class stats, collected while generating runs.
+        // Always: a ledger published without them would have no class union,
+        // and a class-scoped view policy would cover only `@id` and `rdf:type`.
         let disable_import_ref_target_stats = env_flag("FLUREE_IMPORT_DISABLE_REF_TARGET_STATS");
-        let v3_collect_id_stats = input.collect_id_stats && !disable_import_id_stats;
         let v3_rdf_type_p_id = input.rdf_type_p_id;
 
-        if input.collect_id_stats && disable_import_id_stats {
-            tracing::warn!("ID stats disabled for import via FLUREE_IMPORT_DISABLE_ID_STATS");
-        }
-        if input.collect_id_stats && disable_import_ref_target_stats {
+        if disable_import_ref_target_stats {
             tracing::warn!(
             "ref-target class stats disabled for import via FLUREE_IMPORT_DISABLE_REF_TARGET_STATS"
         );
@@ -6731,11 +6853,20 @@ where
         type BuildStatsOutput = (
             StatsOutput,
             Option<fluree_db_indexer::stats::SpotClassStats>,
+            Vec<fluree_db_indexer::stats::EncodedSegment>,
         );
 
+        let segment_target_entries = config.stats_compaction.segment_target_entries;
         let mut v3_handle = tokio::task::spawn_blocking(
-            move || -> std::result::Result<(_, Option<BuildStatsOutput>), ImportError> {
-                let mut stats_hook = v3_collect_id_stats.then(|| {
+            move || -> std::result::Result<
+                (
+                    _,
+                    Option<BuildStatsOutput>,
+                    std::sync::Arc<std::sync::Mutex<fluree_db_binary_index::dict::TermDictBuilder>>,
+                ),
+                ImportError,
+            > {
+                let mut stats_hook = Some({
                     let mut hook = fluree_db_indexer::stats::IdStatsHook::new();
                     hook.set_rdf_type_p_id(v3_rdf_type_p_id);
                     if disable_import_ref_target_stats {
@@ -6759,6 +6890,19 @@ where
                 // limit (post best-effort raise at startup/preflight).
                 let fd_budget = fluree_db_core::fd_limit::FdBudget::detect();
 
+                // Build-wide triple-term interner shared by every graph's build.
+                // Over an existing ledger it continues the ledger's dictionary:
+                // a term the ledger holds keeps its handle, found before the
+                // build so the build's lookups are all hits.
+                let mut builder =
+                    fluree_db_binary_index::dict::TermDictBuilder::above_watermarks(
+                        &v3_base_term_watermarks,
+                    );
+                if let Some(base) = &v3_base_terms {
+                    fluree_db_indexer::intern_term_tables_over(&commits, base, &mut builder)
+                        .map_err(|e| index_build_error(&e))?;
+                }
+                let term_builder = std::sync::Arc::new(std::sync::Mutex::new(builder));
                 let cfg_g0 = fluree_db_indexer::BuildConfig {
                     run_dir: v3_runs_g0,
                     index_dir: v3_index_dir.clone(),
@@ -6772,6 +6916,9 @@ where
                     remap_progress: Some(v3_remap_counter),
                     build_progress: Some(v3_build_counter),
                     stage_marker: Some(v3_stage_marker),
+                    term_builder: Some(std::sync::Arc::clone(&term_builder)),
+                    history_drop: None,
+                    pool: None,
                 };
                 std::fs::create_dir_all(&cfg_g0.run_dir).map_err(|e| index_build_error(&e))?;
 
@@ -6803,6 +6950,9 @@ where
                         remap_progress: None,
                         build_progress: None,
                         stage_marker: None,
+                        term_builder: Some(std::sync::Arc::clone(&term_builder)),
+                        history_drop: None,
+                        pool: None,
                     };
                     std::fs::create_dir_all(&cfg_g1.run_dir).map_err(|e| index_build_error(&e))?;
 
@@ -6818,19 +6968,22 @@ where
                     None
                 };
 
-                // Build index segments for each user-defined named graph
-                // (g_id >= FIRST_USER_GRAPH_ID, i.e. 3+). Each is a separate
-                // pass over the commit blobs filtered to its g_id, mirroring the
-                // g_id=1 (txn-meta) build.
+                // Every user-defined named graph (g_id >= FIRST_USER_GRAPH_ID)
+                // goes into the pooled tree, built in one pass over the commit
+                // blobs: its rows keep their graphs, so the SPOT stream comes
+                // out in GSPO order and the other orders carry the graph last.
                 // Empty for single-graph imports — zero cost on that hot path.
                 // Done before stats finalize so named-graph flakes contribute
                 // to the shared IdStatsHook (per-graph stats).
                 let mut v3_named_results: Vec<fluree_db_indexer::BuildResult> = Vec::new();
-                for &ng_id in &v3_named_g_ids {
+                // Large named graphs: a separate pass over the commit blobs per
+                // graph, filtered to its g_id, mirroring the g_id=1 build.
+                for &ng_id in &v3_dedicated_g_ids {
                     let cfg_ng = fluree_db_indexer::BuildConfig {
                         run_dir: v3_run_dir.join(format!("v3_runs_g{ng_id}")),
                         index_dir: v3_index_dir.clone(),
                         g_id: ng_id,
+                        pool: None,
                         leaflet_target_rows: v3_leaflet_target_rows,
                         leaf_target_rows: v3_leaf_target_rows,
                         zstd_level: 1,
@@ -6840,17 +6993,10 @@ where
                         remap_progress: None,
                         build_progress: None,
                         stage_marker: None,
+                        term_builder: Some(std::sync::Arc::clone(&term_builder)),
+                        history_drop: None,
                     };
                     std::fs::create_dir_all(&cfg_ng.run_dir).map_err(|e| index_build_error(&e))?;
-
-                    // Fold this named graph's per-class SPOT stats into the
-                    // default-graph accumulator. All `SpotClassStats` maps are
-                    // keyed by `(g_id, class_sid)` over the same global id space
-                    // (assigned once at spool, shared across passes), and the
-                    // g_ids are disjoint, so the merge is a key-wise union.
-                    // Ref-targets whose class this pass couldn't resolve (e.g. a
-                    // ref into another graph) stay counted as `@id` flakes and
-                    // simply don't contribute a target-class entry.
                     let (ng_result, ng_spot) = fluree_db_indexer::build_indexes_from_commits(
                         &commits,
                         &cfg_ng,
@@ -6865,17 +7011,77 @@ where
                     }
                     v3_named_results.push(ng_result);
                 }
+                if !v3_named_g_ids.is_empty() {
+                    let cfg_pool = fluree_db_indexer::BuildConfig {
+                        run_dir: v3_run_dir.join("v3_runs_pool"),
+                        index_dir: v3_index_dir.clone(),
+                        g_id: 0,
+                        pool: Some(std::sync::Arc::new(
+                            fluree_db_indexer::run_index::build::graph_scope::PoolGraphs::new(
+                                v3_named_g_ids.iter().copied(),
+                            ),
+                        )),
+                        leaflet_target_rows: v3_leaflet_target_rows,
+                        leaf_target_rows:
+                            fluree_db_indexer::run_index::build::graph_scope::pooled_leaf_rows(
+                                v3_leaflet_target_rows,
+                            ),
+                        zstd_level: 1,
+                        run_budget_bytes: v3_run_budget,
+                        worker_count: v3_worker_count,
+                        fd_budget,
+                        remap_progress: None,
+                        build_progress: None,
+                        stage_marker: None,
+                        term_builder: Some(std::sync::Arc::clone(&term_builder)),
+                        history_drop: None,
+                    };
+                    std::fs::create_dir_all(&cfg_pool.run_dir).map_err(|e| index_build_error(&e))?;
 
-                let stats_output = stats_hook.map(|h| {
-                    let stats_finalize_start = Instant::now();
-                    tracing::info!("finalizing import id stats");
-                    let output = h.finalize_with_aggregate_properties();
-                    tracing::info!(
-                        elapsed_ms = stats_finalize_start.elapsed().as_millis(),
-                        "finalized import id stats"
-                    );
-                    (output, spot_class_stats)
-                });
+                    // Per-class SPOT stats are keyed by `(g_id, class_sid)` over
+                    // one global id space, and the pool's graphs are disjoint
+                    // from the default graph's, so the merge is a key-wise union.
+                    let (pool_result, pool_spot) = fluree_db_indexer::build_indexes_from_commits(
+                        &commits,
+                        &cfg_pool,
+                        stats_hook.as_mut(),
+                    )
+                    .map_err(|e| index_build_error(&e))?;
+                    if let Some(ng) = pool_spot {
+                        match &mut spot_class_stats {
+                            Some(acc) => acc.merge(ng),
+                            slot => *slot = Some(ng),
+                        }
+                    }
+                    v3_named_results.push(pool_result);
+                }
+
+                let stats_output = match stats_hook {
+                    Some(h) => {
+                        let stats_finalize_start = Instant::now();
+                        tracing::info!("finalizing import id stats");
+                        let mut output = h.finalize_with_aggregate_properties();
+                        // The statistics store's base segments, encoded here
+                        // so the HLL registers are freed where finalize
+                        // always freed them: only the compressed segments
+                        // stay for the upload.
+                        let registers = std::mem::take(&mut output.0.registers);
+                        let segments = fluree_db_indexer::stats::encode_stats_segments(
+                            &output.0.graphs,
+                            &registers,
+                            segment_target_entries,
+                        )
+                        .map_err(|e| ImportError::IndexBuild(e.to_string()))?;
+                        drop(registers);
+                        tracing::info!(
+                            elapsed_ms = stats_finalize_start.elapsed().as_millis(),
+                            stats_segments = segments.len(),
+                            "finalized import id stats"
+                        );
+                        Some((output, spot_class_stats, segments))
+                    }
+                    None => None,
+                };
 
                 // Merge g_id=0 and g_id=1 results for upload/root assembly.
                 let mut order_results = g0_result.order_results;
@@ -6944,7 +7150,7 @@ where
                     "V3 index build complete"
                 );
 
-                Ok((result, stats_output))
+                Ok((result, stats_output, term_builder))
             },
         );
 
@@ -6999,7 +7205,7 @@ where
         let index_start = std::time::Instant::now();
         let mut current_stage = fluree_db_indexer::BUILD_STAGE_REMAP;
         let mut stage_start = index_start;
-        let (v3_result, stats_output) = loop {
+        let (v3_result, stats_output, term_dict_builder) = loop {
             tokio::select! {
                 result = &mut v3_handle => {
                     let stage = stage_marker.load(std::sync::atomic::Ordering::Relaxed);
@@ -7015,6 +7221,12 @@ where
         };
 
         if let Some(seed) = seed {
+            let (new_terms, term_watermarks) = {
+                let builder = term_dict_builder
+                    .lock()
+                    .map_err(|_| ImportError::IndexBuild("term dictionary lock poisoned".into()))?;
+                (builder.new_term_entries(), builder.watermarks())
+            };
             config.emit_progress(ImportPhase::PreparingIndex {
                 stage: "Merging into the ledger's index",
             });
@@ -7030,15 +7242,23 @@ where
                 .map(|(id, tag)| (id, tag.to_string()))
                 .collect();
             language_tags.sort_unstable_by_key(|(id, _)| *id);
+            let (stats, stats_segments) = match stats_output {
+                Some(((id_stats, ..), class_stats, segments)) => {
+                    (Some((id_stats, class_stats)), segments)
+                }
+                None => (None, Vec::new()),
+            };
             let spliced = crate::graph_import::splice_graph_into_index(
                 seed,
                 crate::graph_import::GraphBuild {
                     ledger_id: alias,
                     run_dir: input.run_dir,
                     build: &v3_result,
-                    stats: stats_output
-                        .map(|((id_stats, ..), class_stats)| (id_stats, class_stats)),
+                    stats_segments,
+                    stats,
                     dicts,
+                    new_terms,
+                    term_watermarks,
                     namespace_codes: input.namespace_codes,
                     language_tags: language_tags.into_iter().map(|(_, tag)| tag).collect(),
                     txn_meta,
@@ -7046,6 +7266,7 @@ where
                     total_commit_size,
                     total_asserts,
                     saw_list_meta: input.saw_list_meta,
+                    stats_compaction: config.stats_compaction,
                 },
             )
             .await?;
@@ -7058,15 +7279,58 @@ where
             });
         }
 
+        // Persist the triple-term dictionary the build interned, if any.
+        let term_dict_refs = {
+            let builder =
+                std::mem::take(&mut *term_dict_builder.lock().map_err(|_| {
+                    ImportError::IndexBuild("term dictionary lock poisoned".into())
+                })?);
+            if builder.is_empty() {
+                None
+            } else {
+                let term_count = builder.len();
+                let started = Instant::now();
+                let refs = builder
+                    .upload(content_store.as_ref())
+                    .await
+                    .map_err(|e| ImportError::Upload(format!("triple-term dictionary: {e}")))?;
+                tracing::info!(
+                    term_count,
+                    predicates = refs.forward_packs.len(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "triple-term dictionary uploaded"
+                );
+                Some(refs)
+            }
+        };
+
         // Upload V3 artifacts to CAS.
         config.emit_progress(ImportPhase::PreparingIndex {
             stage: "Uploading index artifacts",
         });
+        // The statistics store's segments go up beside the index artifacts.
+        let (stats_output, stats_segments) = match stats_output {
+            Some((output, spot, segments)) => (Some((output, spot)), segments),
+            None => (None, Vec::new()),
+        };
         let upload_indexes_start = Instant::now();
-        let v3_uploaded =
-            fluree_db_indexer::upload_indexes_to_cas(content_store.as_ref(), &v3_result)
+        let (v3_uploaded, stats_store) = tokio::try_join!(
+            async {
+                fluree_db_indexer::upload_indexes_to_cas(content_store.as_ref(), &v3_result)
+                    .await
+                    .map_err(|e| ImportError::Upload(e.to_string()))
+            },
+            async {
+                fluree_db_indexer::stats::put_build_store(
+                    content_store.as_ref(),
+                    stats_segments,
+                    &config.stats_compaction,
+                )
                 .await
-                .map_err(|e| ImportError::Upload(e.to_string()))?;
+                .map(|(refs, _)| refs)
+                .map_err(|e| ImportError::Upload(e.to_string()))
+            },
+        )?;
         tracing::info!(
             elapsed_ms = upload_indexes_start.elapsed().as_millis(),
             default_orders = v3_uploaded.default_graph_orders.len(),
@@ -7221,7 +7485,9 @@ where
                     },
                 );
 
-            let mut graphs = id_stats.graphs;
+            // Class tables stay in the root, per graph; the per-graph
+            // property stats are the statistics store's, or inline (below).
+            let mut graph_classes = Vec::new();
             if let Some(ref cs) = spot_class_stats {
                 let mut per_graph_classes = fluree_db_indexer::stats::build_class_stat_entries(
                     cs,
@@ -7238,23 +7504,52 @@ where
                 .map_err(ImportError::Io)
                 .ok()
                 .unwrap_or_default();
-                for g in &mut graphs {
-                    g.classes = per_graph_classes.remove(&g.g_id);
-                }
+                graph_classes = fluree_db_indexer::stats::graph_class_tables(
+                    &id_stats.graphs,
+                    &mut per_graph_classes,
+                );
             }
 
+            let reifies = fluree_db_core::rdf_reifies_sid();
+            let reifies_p_id = predicate_sids_v6
+                .iter()
+                .position(|(ns, name)| *ns == reifies.namespace_code && *name == *reifies.name)
+                .map(|p_id| p_id as u32);
+            let links = fluree_db_indexer::stats::link_stat_entries(
+                &id_stats.term_rows,
+                reifies_p_id,
+                |p_id| {
+                    predicate_sids_v6
+                        .get(p_id as usize)
+                        .cloned()
+                        .unwrap_or((0u16, String::new()))
+                },
+            );
             let mut stats = is::IndexStats {
+                classes: fluree_db_indexer::stats::union_graph_class_tables(&graph_classes),
+                graph_classes: Some(
+                    graph_classes
+                        .into_iter()
+                        .map(|(g_id, classes)| (g_id, classes.into()))
+                        .collect(),
+                ),
                 flakes: id_stats.total_flakes,
                 size: 0,
                 properties: Some(properties),
-                classes: None,
-                graphs: Some(graphs),
+                graphs: None,
                 // An import replays its entire input as the ledger's full
                 // history, so the stats hook has observed the tag of every
                 // record at every `t` — historical coverage is complete from
                 // genesis.
                 historical_since_t: Some(0),
+                links: Some(links),
+                class_placement: Default::default(),
             };
+            if fluree_db_indexer::stats::inline_graph_stats(&stats_store.segments) {
+                stats.fill_graphs(fluree_db_indexer::stats::finalized_graph_stats(
+                    &id_stats.graphs,
+                ));
+            }
             // Wire `total_commit_size` into `stats.size` and per-graph sizes,
             // mirroring `root_assembly::compose_root_v6` for the normal indexing
             // path. Without this, `info` reports `size: 0` everywhere even
@@ -7262,6 +7557,19 @@ where
             stats.distribute_total_size_by_flakes(total_commit_size);
             stats
         });
+        // Class tables past the root's budget go to the statistics store.
+        let mut stats_v6 = stats_v6;
+        let class_store = match stats_v6.as_mut() {
+            Some(stats) => fluree_db_indexer::stats::place_class_tables(
+                content_store.as_ref(),
+                stats,
+                &config.stats_compaction,
+            )
+            .await
+            .map_err(|e| ImportError::Upload(e.to_string()))?
+            .map(|(refs, _)| refs),
+            None => None,
+        };
 
         // Build CLI import summary before IndexRoot consumes predicate_sids_v6.
         let summary = if summary_agg_props.is_empty() && summary_class_counts.is_empty() {
@@ -7278,6 +7586,7 @@ where
             ))
         };
 
+        let pool = v3_uploaded.pool_routing(&pooled_g_ids);
         // Build default_graph_orders from V3 upload result.
         let default_graph_orders: Vec<DefaultGraphOrder> = v3_uploaded
             .default_graph_orders
@@ -7295,10 +7604,7 @@ where
 
         // Sticky bit (computed before move into the struct literal).
         let import_has_annotations = predicate_sids_v6.iter().any(|(ns, name)| {
-            fluree_db_core::is_reserved_reifies_predicate(&fluree_db_core::Sid::new(
-                *ns,
-                name.as_str(),
-            ))
+            fluree_db_core::is_annotation_predicate(&fluree_db_core::Sid::new(*ns, name.as_str()))
         });
 
         let root_v6 = IndexRoot {
@@ -7332,26 +7638,15 @@ where
             prev_index: None,
             garbage: None,
             sketch_ref: None,
-            // Bulk import path: detect annotations the same way the
-            // incremental indexer does — any of the seven reserved
-            // `f:reifies*` SIDs in the predicate dict means the
-            // ledger has annotations. Computed above before the
+            // An import without ID stats has none to store; the empty store
+            // still marks the root as of the current format.
+            stats_store: Some(stats_store),
+            // Detected the same way the indexer does: an annotation
+            // predicate in the predicate dict. Computed above before the
             // dict moves into this struct literal.
             has_annotations: import_has_annotations,
-            annotation_index: None,
-            // Sticky-bit canonical contract lives on
-            // `IndexRoot.had_annotation_arena` in
-            // `fluree-db-binary-index/src/format/index_root.rs`.
-            // Bulk import is the *only* path that leaves the bit
-            // false (it bypasses both incremental and full-rebuild
-            // root-assembly paths, which both coerce the bit on).
-            // That makes the
-            // `has_annotations=true && had_annotation_arena=false`
-            // shape the unique bootstrap-eligible state the
-            // provider's base-index scan-fallback gates on — a
-            // later defensive drop carries the sticky bit forward
-            // and stays out of the bootstrap path.
-            had_annotation_arena: false,
+            legacy_annotation_arena: None,
+            term_dict: term_dict_refs,
             // Every record written through the spool pipeline reports
             // whether it carried an RDF-list position, OR'd into one sticky
             // bit on the shared `SpoolConfig` and read after the parse
@@ -7366,12 +7661,18 @@ where
             has_list_meta: Some(input.saw_list_meta),
             graph_drops: Vec::new(),
             ns_split_mode: input.ns_split_mode,
+            // Same source as the spool object resolution (SpoolConfig): the root
+            // version must match how the import encoded decimals.
+            decimal_encoding: IMPORT_DECIMAL_ENCODING,
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
+            pool,
+            class_store,
         };
 
         // Encode and upload FIR6 root.
         let root_bytes = root_v6.encode();
         let root_digest = fluree_db_core::sha256_hex(&root_bytes);
-        let root_cid = fluree_db_core::ContentId::from_hex_digest(
+        let root_cid = fluree_db_core::ContentId::from_address_digest(
             fluree_db_core::content_kind::CODEC_FLUREE_INDEX_ROOT,
             &root_digest,
         )
@@ -7380,7 +7681,7 @@ where
         storage
             .content_write_bytes_with_hash(
                 fluree_db_core::ContentKind::IndexRoot,
-                alias,
+                namespace,
                 &root_digest,
                 &root_bytes,
             )
@@ -7410,7 +7711,10 @@ where
 /// Per-graph arena refs for the numbig and vector arenas an import uploaded,
 /// keyed by graph id and then predicate id (both as decimal strings).
 pub(crate) fn graph_arena_refs(
-    numbig: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, ContentId>>,
+    numbig: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, fluree_db_binary_index::NumBigArenaRef>,
+    >,
     vectors: &std::collections::BTreeMap<
         String,
         std::collections::BTreeMap<String, fluree_db_binary_index::VectorDictRef>,
@@ -7420,7 +7724,7 @@ pub(crate) fn graph_arena_refs(
 
     let mut graph_ids = std::collections::BTreeSet::new();
     for g_id_str in numbig.keys().chain(vectors.keys()) {
-        if let Ok(g_id) = g_id_str.parse::<u16>() {
+        if let Ok(g_id) = g_id_str.parse::<fluree_db_core::GraphId>() {
             graph_ids.insert(g_id);
         }
     }
@@ -7428,13 +7732,9 @@ pub(crate) fn graph_arena_refs(
         .into_iter()
         .map(|g_id| {
             let g_id_str = g_id.to_string();
-            let numbig: Vec<(u32, ContentId)> = numbig
+            let numbig: Vec<fluree_db_binary_index::NumBigArenaRef> = numbig
                 .get(&g_id_str)
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| (k.parse::<u32>().unwrap_or(0), v.clone()))
-                        .collect()
-                })
+                .map(|m| m.values().cloned().collect())
                 .unwrap_or_default();
             let vectors: Vec<VectorDictRef> = vectors
                 .get(&g_id_str)
@@ -7658,24 +7958,76 @@ fn session_id() -> String {
     format!("{nanos:032x}-{pid:08x}-{seq:016x}")
 }
 
-/// Derive the session directory path.
-///
-/// Uses `{temp_dir}/fluree-import/{alias_prefix}/tmp_import/{session_id}/`,
-/// or `FLUREE_IMPORT_DIR` in place of `{temp_dir}/fluree-import`. Storage is
-/// not consulted. The import removes this directory when it finishes, on
-/// success or failure, unless `cleanup_local_files` is off.
-fn derive_session_dir<S: Storage>(_storage: &S, alias_prefix: &str, sid: &str) -> PathBuf {
-    // Allow overriding import scratch space for large imports.
-    //
-    // This is critical on macOS where `std::env::temp_dir()` often points to a
-    // small system volume. For multi-GB TTL imports, run files + spool files
-    // can exceed hundreds of GB temporarily.
-    //
-    // Set `FLUREE_IMPORT_DIR=/path/with/space` to force the base directory.
-    let base = std::env::var_os("FLUREE_IMPORT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("fluree-import"));
-    base.join(alias_prefix).join("tmp_import").join(sid)
+/// Derive the session directory path, under [`sessions_dir`]. Storage is not
+/// consulted. The import removes this directory when it finishes, on success
+/// or failure, unless `cleanup_local_files` is off.
+fn derive_session_dir<S: Storage>(
+    _storage: &S,
+    staging_dir: Option<&Path>,
+    alias_prefix: &str,
+    sid: &str,
+) -> PathBuf {
+    sessions_dir(staging_dir, alias_prefix).join(sid)
+}
+
+/// Where imports of `alias_prefix` keep their session directories:
+/// `{FLUREE_IMPORT_DIR}/{alias_prefix}/tmp_import` when that is set, else
+/// `{staging_dir}/{alias_prefix}/import` beside a rebuild's session
+/// directories when the instance has an index staging directory, else
+/// `{temp_dir}/fluree-import/{alias_prefix}/tmp_import`.
+fn sessions_dir(staging_dir: Option<&Path>, alias_prefix: &str) -> PathBuf {
+    // `FLUREE_IMPORT_DIR` overrides the scratch space for large imports. This
+    // matters on macOS, where `std::env::temp_dir()` is often on a small system
+    // volume, and a multi-GB import's run and spool files can reach hundreds
+    // of GB.
+    if let Some(base) = std::env::var_os("FLUREE_IMPORT_DIR") {
+        return PathBuf::from(base).join(alias_prefix).join("tmp_import");
+    }
+    match staging_dir {
+        Some(dir) => dir.join(alias_prefix).join("import"),
+        None => std::env::temp_dir()
+            .join("fluree-import")
+            .join(alias_prefix)
+            .join("tmp_import"),
+    }
+}
+
+/// Remove the session directories of `ledger_id`'s imports whose process is
+/// no longer running: a crash's, or one kept by `cleanup_local_files`,
+/// holding the imported data. Looks where an import stages with
+/// `staging_dir`, and where it stages without one. Returns how many it
+/// removed.
+pub(crate) fn clear_import_residue(
+    staging_dir: Option<&Path>,
+    ledger_id: &str,
+) -> std::io::Result<usize> {
+    let alias_prefix = match fluree_db_core::LedgerId::parse(ledger_id) {
+        Ok(id) => format!("{}/{}", id.name(), id.branch()),
+        Err(_) => ledger_id.replace(':', "/"),
+    };
+    let mut removed =
+        fluree_db_core::process::clear_ended(&sessions_dir(None, &alias_prefix), session_pid)?;
+    if staging_dir.is_some() {
+        removed += fluree_db_core::process::clear_ended(
+            &sessions_dir(staging_dir, &alias_prefix),
+            session_pid,
+        )?;
+    }
+    Ok(removed)
+}
+
+/// The process a [`session_id`] names. Any other name, such as a rebuild's
+/// `{pid}-{uuid}` session in a directory shared with the indexer, names none.
+fn session_pid(sid: &str) -> Option<u32> {
+    let hex = |field: &str, len: usize| {
+        field.len() == len && field.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    match sid.split('-').collect::<Vec<_>>()[..] {
+        [nanos, pid, seq] if hex(nanos, 32) && hex(pid, 8) && hex(seq, 16) => {
+            u32::from_str_radix(pid, 16).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Build a JSON-LD @context from turtle prefix declarations + built-in namespaces,
@@ -7684,6 +8036,8 @@ async fn store_default_context<S>(
     storage: &S,
     nameservice: &dyn crate::NameServicePublisher,
     alias: &str,
+    basis: fluree_db_nameservice::WriteBasis,
+    namespace: &StorageNamespace,
     turtle_prefix_map: &HashMap<String, String>,
 ) -> std::result::Result<(), ImportError>
 where
@@ -7714,7 +8068,10 @@ where
 
     // Overlay turtle-declared prefixes (IRI → short name)
     for (iri, short) in turtle_prefix_map {
-        context_map.insert(short.clone(), serde_json::Value::String(iri.clone()));
+        context_map.insert(
+            short.clone(),
+            fluree_graph_json_ld::context::prefix_definition(iri),
+        );
     }
 
     if context_map.is_empty() {
@@ -7726,7 +8083,7 @@ where
         .map_err(|e| ImportError::Storage(format!("serialize default context: {e}")))?;
 
     // Write to CAS via ContentStore (returns CID)
-    let cs = fluree_db_core::content_store_for(storage.clone(), alias);
+    let cs = fluree_db_core::content_store_for(storage.clone(), namespace);
     let cid = cs
         .put(ContentKind::LedgerConfig, &context_bytes)
         .await
@@ -7756,7 +8113,7 @@ where
     );
 
     nameservice
-        .push_config(alias, current_config.as_ref(), &new_config)
+        .push_config_fenced(alias, basis.fence, current_config.as_ref(), &new_config)
         .await
         .map_err(|e| ImportError::Storage(format!("push default context config: {e}")))?;
 
@@ -7769,8 +8126,8 @@ where
             let addr = fluree_db_core::content_address(
                 storage.storage_method(),
                 kind,
-                alias,
-                &old_cid.digest_hex(),
+                namespace,
+                &old_cid.address_digest(),
             );
             if let Err(e) = storage.delete(&addr).await {
                 tracing::debug!(%e, old_addr = %addr, "could not GC old default context blob");
@@ -7779,6 +8136,26 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod session_tests {
+    /// The process a session's directory is named for is the one that made it.
+    #[test]
+    fn a_session_names_its_process() {
+        assert_eq!(
+            super::session_pid(&super::session_id()),
+            Some(std::process::id())
+        );
+    }
+
+    /// A rebuild's session, `{pid}-{uuid}`, is not an import's: when the two
+    /// share a directory, the import's sweep leaves it to the rebuild's.
+    #[test]
+    fn a_rebuild_session_names_no_import_process() {
+        let rebuild = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+        assert_eq!(super::session_pid(&rebuild), None);
+    }
 }
 
 #[cfg(test)]
@@ -8232,7 +8609,7 @@ mod resource_model_tests {
 mod publish_import_commit_head_tests {
     use super::*;
     use fluree_db_nameservice::memory::MemoryNameService;
-    use fluree_db_nameservice::{LedgerLifecycle, RefKind, RefLookup};
+    use fluree_db_nameservice::{RefKind, RefLookup};
 
     fn cid(label: &str) -> ContentId {
         ContentId::new(ContentKind::Commit, label.as_bytes())
@@ -8249,10 +8626,13 @@ mod publish_import_commit_head_tests {
         let ns = MemoryNameService::new();
         let alias = "importdb:main";
 
-        // The importer initializes the ledger before its first publish.
-        ns.init(alias).await.expect("init");
+        // The importer creates the ledger before its first publish.
+        let basis = fluree_db_nameservice::testing::create(&ns, alias)
+            .await
+            .expect("create")
+            .write_basis();
 
-        publish_import_commit_head(&ns, alias, 1, &cid("t1"))
+        publish_import_commit_head(&ns, alias, basis.clone(), 1, &cid("t1"))
             .await
             .expect("initial publish creates the head");
         let head = ns
@@ -8263,15 +8643,15 @@ mod publish_import_commit_head_tests {
         assert_eq!(head.t, 1);
         assert_eq!(head.id, Some(cid("t1")));
 
-        publish_import_commit_head(&ns, alias, 5, &cid("t5"))
+        publish_import_commit_head(&ns, alias, basis.clone(), 5, &cid("t5"))
             .await
             .expect("checkpoint fast-forwards");
 
-        publish_import_commit_head(&ns, alias, 5, &cid("t5"))
+        publish_import_commit_head(&ns, alias, basis.clone(), 5, &cid("t5"))
             .await
             .expect("republish of the exact head is a no-op success");
 
-        let err = publish_import_commit_head(&ns, alias, 5, &cid("other"))
+        let err = publish_import_commit_head(&ns, alias, basis.clone(), 5, &cid("other"))
             .await
             .expect_err("equal t under a different id is a divergence");
         assert!(
@@ -8279,7 +8659,7 @@ mod publish_import_commit_head_tests {
             "unexpected error: {err}"
         );
 
-        let err = publish_import_commit_head(&ns, alias, 3, &cid("t3"))
+        let err = publish_import_commit_head(&ns, alias, basis, 3, &cid("t3"))
             .await
             .expect_err("a head past the published t is a divergence");
         assert!(

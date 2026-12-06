@@ -12,9 +12,9 @@ use crate::ledger_manager::GuardedStagedCommit;
 use crate::rebase::ConflictStrategy;
 use fluree_db_core::commit::codec::read_commit_envelope;
 use fluree_db_core::content_kind::ContentKind;
-use fluree_db_core::LedgerId;
 use fluree_db_core::{collect_dag_cids, load_commit_by_id, BranchDiff};
-use fluree_db_core::{BranchedContentStore, ConflictKey, ContentId, ContentStore};
+use fluree_db_core::{BranchedContentStore, ConflictKey, ContentId, ContentStore, Unpublished};
+use fluree_db_core::{LedgerId, StorageNamespace};
 use fluree_db_ledger::LedgerState;
 use fluree_db_nameservice::{CasResult, NsRecord, NsRecordSnapshot, RefKind, RefValue};
 use fluree_db_novelty::delta_keys_of;
@@ -50,6 +50,12 @@ pub struct StagedMerge {
     pub source: String,
     /// Fully-qualified target id (`"<ledger>:<target>"`).
     pub target_id: LedgerId,
+    /// Where the target branch's artifacts live.
+    pub target_namespace: StorageNamespace,
+    /// What the target's record presented when the merge was prepared,
+    /// with the source view's generation, which the head publish
+    /// presents.
+    pub target_basis: fluree_db_nameservice::WriteBasis,
     /// Fully-qualified source id (`"<ledger>:<source>"`).
     pub source_id: LedgerId,
     /// `true` when the target's head is on the source's first-parent
@@ -95,6 +101,9 @@ pub struct StagedMerge {
     /// post-apply index copy. Carried through so the apply path can
     /// address content-store namespaces without a re-lookup.
     pub source_ledger_id: LedgerId,
+    /// Pins on the commits and transactions copied into the target,
+    /// released once its head names them.
+    pub pins: Unpublished,
 }
 
 /// Summary report of a completed merge operation.
@@ -169,6 +178,7 @@ impl crate::Fluree {
             let source_id = staged.source_id.clone();
             let target_id = staged.target_id.clone();
             let target_snapshot = staged.rollback_snapshot.clone();
+            let target_basis = staged.target_basis.clone();
             let published_head = staged.new_head_id.clone();
 
             match self.apply_merge(staged).await {
@@ -203,7 +213,7 @@ impl crate::Fluree {
                     );
                     if let Err(rollback_err) = self
                         .branch_admin()?
-                        .reset_head(&target_id, target_snapshot)
+                        .reset_head_fenced(&target_id, target_basis, target_snapshot)
                         .await
                     {
                         tracing::error!(
@@ -290,8 +300,8 @@ impl crate::Fluree {
 
         // Branch-aware stores for both sides, so a walk can cross each
         // branch's fork point into its parent's namespace.
-        let source_store = self.branch_store(&source_record, &source_id).await?;
-        let target_store = self.branch_store(&target_record, &target_id).await?;
+        let source_store = self.branch_store(&source_record).await?;
+        let target_store = self.branch_store(&target_record).await?;
 
         let target_head = target_record.commit_head_id.clone();
         // What each branch changed since they last shared a commit, by
@@ -348,12 +358,13 @@ impl crate::Fluree {
             lm.disconnect(&target_id).await;
         }
 
-        if is_fast_forward {
+        let staged = if is_fast_forward {
             self.build_merge_ff(
                 source_branch,
                 &resolved_target,
                 source_id,
                 target_id,
+                target_record.storage_namespace(),
                 &source_record,
                 &source_store,
                 diff.as_ref(),
@@ -364,7 +375,7 @@ impl crate::Fluree {
                 target_head,
                 target_record.commit_t,
             )
-            .await
+            .await?
         } else {
             let diff = diff.expect("a diff exists when both heads are Some");
             self.build_merge_general(
@@ -382,8 +393,21 @@ impl crate::Fluree {
                 rollback_snapshot,
                 target_head,
             )
-            .await
-        }
+            .await?
+        };
+        // The target holds the source's commits from here, and with them
+        // what the source removed.
+        self.take_removals(&source_record, &staged.target_id)
+            .await?;
+        // Built from the source's view too: its generation is presented
+        // with the target's.
+        let target_basis = target_record
+            .write_basis()
+            .with_source(&source_record, source_record.erasure_generation);
+        Ok(StagedMerge {
+            target_basis,
+            ..staged
+        })
     }
 
     /// Apply a [`StagedMerge`] through the local commit pipeline.
@@ -394,6 +418,8 @@ impl crate::Fluree {
             target,
             source,
             target_id,
+            target_namespace,
+            target_basis,
             fast_forward,
             conflict_count,
             strategy,
@@ -405,6 +431,7 @@ impl crate::Fluree {
             commit,
             source_index_for_publish,
             source_ledger_id,
+            pins,
             ..
         } = staged;
 
@@ -425,7 +452,7 @@ impl crate::Fluree {
                 // No manager: the build loaded fresh state with no shared
                 // cache to detach or finalize.
                 None => {
-                    let content_store = self.content_store(&target_id);
+                    let content_store = self.content_store(&target_namespace);
                     let publisher = self.publisher()?;
                     let (receipt, _new_state) =
                         staged_commit.apply(&content_store, publisher).await?;
@@ -463,7 +490,13 @@ impl crate::Fluree {
                 };
                 match self
                     .publisher()?
-                    .compare_and_set_ref(&target_id, RefKind::CommitHead, Some(&expected), &new_ref)
+                    .compare_and_set_ref_fenced(
+                        &target_id,
+                        target_basis,
+                        RefKind::CommitHead,
+                        Some(&expected),
+                        &new_ref,
+                    )
                     .await?
                 {
                     CasResult::Updated => {}
@@ -488,6 +521,7 @@ impl crate::Fluree {
                 (new_head_t, new_head_id)
             }
         };
+        pins.published();
 
         // Best-effort: copy source's index artifacts into the target
         // namespace. Errors here only warn — the target can rebuild from
@@ -513,7 +547,7 @@ impl crate::Fluree {
         // that is the optimisation, not the fix.
         if let Some((index_cid, _index_t)) = source_index_for_publish {
             if let Err(e) = self
-                .copy_index_to_branch(&source_ledger_id, &target_id, &index_cid)
+                .copy_index_to_branch(&source_ledger_id, &target_namespace, &index_cid)
                 .await
             {
                 tracing::warn!(
@@ -546,6 +580,7 @@ impl crate::Fluree {
         resolved_target: &str,
         source_id: LedgerId,
         target_id: LedgerId,
+        target_namespace: StorageNamespace,
         source_record: &NsRecord,
         source_store: &impl ContentStore,
         diff: Option<&BranchDiff>,
@@ -563,7 +598,7 @@ impl crate::Fluree {
         // past the validation.
         if let (Some(base), Some(diff)) = (base, diff) {
             if let Some(outcome) = self
-                .validate_fast_forward(base, source_branch, source_store, diff)
+                .validate_fast_forward(base, source_branch, source_id.as_str(), source_store, diff)
                 .await?
             {
                 outcome.into_result()?;
@@ -581,13 +616,16 @@ impl crate::Fluree {
                 .map(|(_, cid)| cid)
                 .collect(),
         };
+        let mut pins = Unpublished::new();
         let commits_copied = self
-            .copy_commits(source_store, &to_copy, &target_id)
+            .copy_commits(source_store, &to_copy, &target_namespace, &mut pins)
             .await?;
         Ok(StagedMerge {
             target: resolved_target.to_string(),
             source: source_branch.to_string(),
             target_id,
+            target_namespace,
+            target_basis: fluree_db_nameservice::WriteBasis::default(),
             source_ledger_id: source_record.ledger_id.clone(),
             source_id,
             fast_forward: true,
@@ -601,6 +639,7 @@ impl crate::Fluree {
             new_head_id: source_head_id,
             commit: None,
             source_index_for_publish: None,
+            pins,
         })
     }
 
@@ -631,6 +670,7 @@ impl crate::Fluree {
                 "Skip strategy is not supported for merge".to_string(),
             ));
         }
+        let target_namespace = target_record.storage_namespace();
 
         let target_delta = delta_keys_of(&target_store, &diff.target.own).await?;
 
@@ -660,6 +700,11 @@ impl crate::Fluree {
             &diff.source.commits,
             &diff.source.own,
             &mut config,
+            &crate::commit_data::Line {
+                fluree: self,
+                ledger_id: source_id.as_str(),
+                strict: true,
+            },
         )
         .await?;
         let target_delta = config.keys(target_delta);
@@ -711,6 +756,7 @@ impl crate::Fluree {
             },
             namespace_delta,
             graph_iris,
+            retention_input,
         } = source_data;
 
         let current_head_t = target_state.t();
@@ -722,7 +768,7 @@ impl crate::Fluree {
         // nothing written and the target untouched. An empty flake set is
         // valid (e.g., TakeBranch drops all source flakes): the merge commit
         // still records the parent relationship and prevents re-merges.
-        let (view, outcome) = self
+        let (mut view, outcome) = self
             .stage_merge(
                 target_state,
                 source_branch,
@@ -734,6 +780,9 @@ impl crate::Fluree {
             )
             .await?;
         outcome.into_result()?;
+        if retention_input {
+            view.push_system_txn_meta(crate::retention::retention_control_marker());
+        }
 
         // Create merge commit with the source head as an additional parent,
         // propagating namespace and graph deltas from the source branch.
@@ -750,8 +799,14 @@ impl crate::Fluree {
         // Copy source commit chain to target namespace so the target is
         // self-contained for DAG walking. This must happen before the merge
         // commit is published.
+        let mut pins = Unpublished::new();
         let commits_copied = self
-            .copy_commits(source_store, &diff.source_only, &target_id)
+            .copy_commits(
+                source_store,
+                &diff.source_only,
+                &target_namespace,
+                &mut pins,
+            )
             .await?;
 
         // With the lock held the staged base is authoritative — derive
@@ -771,7 +826,7 @@ impl crate::Fluree {
             expected_head_ref,
             None,
             &self.index_config,
-            commit_opts,
+            commit_opts.with_content_hash(self.content_hash()),
         )
         .await?;
 
@@ -795,6 +850,8 @@ impl crate::Fluree {
             target: resolved_target.to_string(),
             source: source_branch.to_string(),
             target_id,
+            target_namespace,
+            target_basis: fluree_db_nameservice::WriteBasis::default(),
             source_ledger_id: source_record.ledger_id.clone(),
             source_id,
             fast_forward: false,
@@ -811,23 +868,22 @@ impl crate::Fluree {
                 staged: staged_commit,
             }),
             source_index_for_publish,
+            pins,
         })
     }
 
     /// A branch-aware store for `record`. A branch reads its parent's
     /// namespace on a miss; a root branch has only its own.
-    pub(crate) async fn branch_store(
-        &self,
-        record: &NsRecord,
-        ledger_id: &str,
-    ) -> Result<BranchedContentStore> {
+    pub(crate) async fn branch_store(&self, record: &NsRecord) -> Result<BranchedContentStore> {
         if record.source_branch.is_some() {
             Ok(
                 LedgerState::build_branched_store(&self.nameservice_mode, record, self.backend())
                     .await?,
             )
         } else {
-            Ok(BranchedContentStore::leaf(self.content_store(ledger_id)))
+            Ok(BranchedContentStore::leaf(
+                self.content_store(&record.storage_namespace()),
+            ))
         }
     }
 
@@ -841,11 +897,13 @@ impl crate::Fluree {
         &self,
         source_store: &impl ContentStore,
         cids: &[ContentId],
-        target_ledger_id: &str,
+        target: &StorageNamespace,
+        pins: &mut Unpublished,
     ) -> Result<usize> {
         let storage = self
             .admin_storage()
             .ok_or_else(|| ApiError::internal("merge requires managed storage backend"))?;
+        let pinner = self.blob_pinner(target);
 
         let mut copied = 0;
 
@@ -860,11 +918,12 @@ impl crate::Fluree {
             })?;
 
             // Write commit blob to target namespace.
+            pins.pin(pinner.as_ref(), cid).await;
             storage
                 .content_write_bytes_with_hash(
                     ContentKind::Commit,
-                    target_ledger_id,
-                    &cid.digest_hex(),
+                    target,
+                    &cid.address_digest(),
                     &bytes,
                 )
                 .await?;
@@ -887,11 +946,12 @@ impl crate::Fluree {
                     }
                     Err(e) => return Err(e.into()),
                 };
+                pins.pin(pinner.as_ref(), txn_cid).await;
                 storage
                     .content_write_bytes_with_hash(
                         ContentKind::Txn,
-                        target_ledger_id,
-                        &txn_cid.digest_hex(),
+                        target,
+                        &txn_cid.address_digest(),
                         &txn_bytes,
                     )
                     .await?;
@@ -921,18 +981,29 @@ pub(crate) async fn collect_commit_data(
     cids: &[ContentId],
     own: &[ContentId],
     config: &mut ConfigGraphs,
+    line: &crate::commit_data::Line<'_>,
 ) -> Result<(CollectedCommitData, FxHashSet<ConflictKey>)> {
     let mut changes = OwnChanges::new(own);
     let mut commits = Vec::with_capacity(cids.len());
     for cid in cids {
-        let mut commit = load_commit_by_id(store, cid).await?;
+        commits.push(load_commit_by_id(store, cid).await?);
+    }
+    // What a commit staged by value deleted, read on the line it was
+    // written on, before it is folded.
+    line.resolve(&mut commits).await?;
+    for (cid, commit) in cids.iter().zip(&mut commits) {
         config.adopt(&commit.namespace_delta);
         config.flakes(&mut commit.flakes);
         changes.retain_changes(cid, &mut commit.flakes);
-        commits.push(commit);
     }
+    let retention_input = commits
+        .iter()
+        .any(|c| crate::retention::carries_retention_input(&c.txn_meta));
     Ok((
-        collect_from_commits(commits, Fold::Replay),
+        CollectedCommitData {
+            retention_input,
+            ..collect_from_commits(commits, Fold::Replay)
+        },
         changes.into_keys(),
     ))
 }

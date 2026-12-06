@@ -5,7 +5,7 @@
 use crate::binding::Batch;
 use crate::context::{ExecutionContext, FulltextProviders};
 use crate::dataset::{DataSet, MemberKind};
-use crate::error::Result;
+use crate::error::{QueryError, Result};
 use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::Pattern;
 use crate::ir::Query;
@@ -197,6 +197,9 @@ pub struct PrepareConfig<'a> {
     pub binary_scans: bool,
     /// The request being prepared for (see [`QueryRequest`]).
     pub request: QueryRequest<'a>,
+    /// The dataset the query reads, when it names one; `db` is its primary
+    /// graph. Read for the lists its graphs hold ([`crate::list_view`]).
+    pub dataset: Option<&'a DataSet<'a>>,
     /// The reader execution resolves graph sources through, when it has one.
     /// Preparing reads nothing through it: datalog reasoning asks it only to
     /// say, when it refuses a rule body that names a graph its rules cannot
@@ -217,6 +220,7 @@ impl<'a> PrepareConfig<'a> {
             planning: crate::temporal_mode::PlanningContext::current(),
             binary_scans: true,
             request: QueryRequest::default(),
+            dataset: None,
             graph_sources: None,
         }
     }
@@ -235,6 +239,7 @@ impl<'a> PrepareConfig<'a> {
             planning: crate::temporal_mode::PlanningContext::current().with_semantic_elision(allow),
             binary_scans: true,
             request: QueryRequest::default(),
+            dataset: None,
             graph_sources: None,
         }
     }
@@ -251,8 +256,15 @@ impl<'a> PrepareConfig<'a> {
             planning: crate::temporal_mode::PlanningContext::history(),
             binary_scans: true,
             request: QueryRequest::default(),
+            dataset: None,
             graph_sources: None,
         }
+    }
+
+    /// Prepare for a query reading `dataset` (see [`Self::dataset`]).
+    pub fn with_dataset(mut self, dataset: &'a DataSet<'a>) -> Self {
+        self.dataset = Some(dataset);
+        self
     }
 
     /// Execution resolves graph sources through `provider` (see
@@ -334,6 +346,7 @@ pub async fn prepare_execution_with_config(
     // across .await via a thread-local guard (which would cause cross-request
     // trace contamination in tokio's multi-threaded runtime).
     async move {
+        let prepare_start = Instant::now();
         tracing::debug!("preparing query execution");
 
         // ---- reasoning_prep: schema hierarchy, reasoning modes, derived facts, ontology ----
@@ -391,7 +404,10 @@ pub async fn prepare_execution_with_config(
             // axioms (e.g. `?p a owl:TransitiveProperty`) from the import
             // closure are visible when scanning g_id=0, and base-overlay
             // novelty remains visible for other graphs.
-            let derived_outcome = compute_derived_facts(
+            //
+            // Boxed: rule bodies run through this runner, so inlined, a
+            // query's future would hold a second query's.
+            let derived_outcome = Box::pin(compute_derived_facts(
                 GraphDbRef::new(db.snapshot, db.g_id, effective_overlay, db.t),
                 &query.reasoning,
                 binary_store,
@@ -400,8 +416,26 @@ pub async fn prepare_execution_with_config(
                     default_graph: planning.default_graph,
                     graph_sources: config.graph_sources,
                 },
-            )
+            ))
             .await?;
+            // `exact` asks for the complete answer: a capped closure is an
+            // error, not a result.
+            if reasoning.freshness == crate::ir::ReasoningFreshness::Exact {
+                if let Some(reason) = &derived_outcome.failed {
+                    return Err(crate::error::QueryError::Internal(format!(
+                        "{reason}, and the query asked for an exact answer \
+                         (reasoningFreshness \"exact\")"
+                    )));
+                }
+                if let Some(diag) = derived_outcome.diagnostics.as_ref().filter(|d| d.capped) {
+                    return Err(crate::error::QueryError::ResourceLimit(format!(
+                        "reasoning was capped ({}) and the query asked for an exact answer \
+                         (reasoningFreshness \"exact\"); raise the reasoning budget, or \
+                         register the program as a reasoning index",
+                        diag.capped_reason.as_deref().unwrap_or("budget")
+                    )));
+                }
+            }
 
             // Under a view policy, a partial closure is refused rather than
             // answered from: a class or `f:query` policy reads derived facts,
@@ -510,6 +544,39 @@ pub async fn prepare_execution_with_config(
                 .collect()
         }
 
+        // Annotation edges become links at planning, which encodes no IRIs;
+        // encoding theirs here lets a constant edge narrow the link scan.
+        fn encode_annotation_edges(
+            snapshot: &LedgerSnapshot,
+            patterns: &[Pattern],
+        ) -> Vec<Pattern> {
+            patterns
+                .iter()
+                .map(|p| match p {
+                    Pattern::EdgeAnnotation {
+                        edge,
+                        annotation,
+                        body,
+                        term,
+                    } => Pattern::EdgeAnnotation {
+                        edge: TriplePattern {
+                            s: encode_ref(snapshot, &edge.s),
+                            p: encode_ref(snapshot, &edge.p),
+                            o: encode_term(snapshot, &edge.o),
+                            dtc: edge.dtc.clone(),
+                        },
+                        annotation: encode_ref(snapshot, annotation),
+                        body: encode_annotation_edges(snapshot, body),
+                        term: *term,
+                    },
+                    Pattern::Service(_) => p.clone(),
+                    other => other
+                        .clone()
+                        .map_subpatterns(&mut |xs| encode_annotation_edges(snapshot, &xs)),
+                })
+                .collect()
+        }
+
         let rewritten_query = {
             let _rewrite_span = tracing::debug_span!(
                 "pattern_rewrite",
@@ -523,6 +590,12 @@ pub async fn prepare_execution_with_config(
             } else {
                 query.query.patterns.clone()
             };
+            let patterns_for_rewrite =
+                if super::where_plan::pattern_tree_has_edge_annotation(&patterns_for_rewrite) {
+                    encode_annotation_edges(db.snapshot, &patterns_for_rewrite)
+                } else {
+                    patterns_for_rewrite
+                };
             let (rewritten_patterns, _diag) = rewrite_query_patterns(
                 &patterns_for_rewrite,
                 hierarchy.clone(),
@@ -559,15 +632,46 @@ pub async fn prepare_execution_with_config(
             );
 
             // SPARQL's view of RDF lists (`crate::list_view`), for a ledger
-            // that may hold list members. History reads keep the stored rows.
-            let list_view = if query.query.rdf_list_view && !planning.is_history() {
-                crate::list_view::view_for(db.snapshot, db.overlay, binary_store)?
+            // that may hold list members: the whole query in it, or only its
+            // `p/rdf:rest*/rdf:first` walks. History reads keep the stored rows.
+            let whole_view = query.query.rdf_list_view;
+            if whole_view && planning.is_history() {
+                return Err(QueryError::UnsupportedFeature(
+                    "reading lists as RDF cells reads the lists of one point in time; a history query \
+                     (a from–to range) reads their stored members"
+                        .to_string(),
+                ));
+            }
+            let walks = !whole_view && crate::list_view::query_has_list_walk(&query.query);
+            let list_view = if whole_view || walks {
+                crate::list_view::view_for_dataset(
+                    db.snapshot,
+                    db.overlay,
+                    binary_store,
+                    config.dataset,
+                )?
             } else {
                 None
             };
+            // A walk reaches a compact list's members through its cells, which
+            // a history range has none of. A walk over lists stored as triples
+            // (no view) reads them as any path does.
+            if list_view.is_some() && planning.is_history() {
+                return Err(QueryError::UnsupportedFeature(
+                    "p/rdf:rest*/rdf:first reads the lists of one point in time; a \
+                     history query (a from–to range) reads a list's members as values \
+                     of p"
+                        .to_string(),
+                ));
+            }
             let encode = |iri: &str| db.snapshot.encode_iri(iri);
             let rewritten_patterns = match &list_view {
-                Some(view) => crate::list_view::rewrite_patterns(rewritten_patterns, view, &encode),
+                Some(view) if whole_view => {
+                    crate::list_view::rewrite_patterns(rewritten_patterns, view, &encode)
+                }
+                Some(view) => {
+                    crate::list_view::rewrite_list_walks(rewritten_patterns, view, &encode)
+                }
                 None => rewritten_patterns,
             };
 
@@ -595,7 +699,15 @@ pub async fn prepare_execution_with_config(
             if let Some(view) = &list_view {
                 // The WHERE is rewritten above; this reaches the `EXISTS` of
                 // the grouping and ordering expressions.
-                crate::list_view::rewrite_modifiers_of(&mut rewritten, view, &encode);
+                if whole_view {
+                    crate::list_view::rewrite_modifiers_of(&mut rewritten, view, &encode);
+                } else {
+                    crate::list_view::rewrite_list_walks_of_modifiers(
+                        &mut rewritten,
+                        view,
+                        &encode,
+                    );
+                }
             }
             rewritten
         };
@@ -639,6 +751,7 @@ pub async fn prepare_execution_with_config(
             _ => operator,
         };
 
+        let operator = crate::analyze::instrument_prepared(operator, prepare_start.elapsed());
         Ok(PreparedExecution {
             operator,
             derived_overlay: derived_outcome.overlay,
@@ -992,6 +1105,7 @@ async fn execute_prepared_into<'a, S: BatchSink>(
                 t: db.t,
                 commit_id: prepared.data_commit_id.clone(),
             }),
+            index: None,
         };
         tracker.record_reasoning(if restricted {
             tally.for_restricted_view()
@@ -1216,6 +1330,9 @@ pub async fn execute<'a>(
     let mut prepare_config =
         PrepareConfig::default().for_request(config.tracker, config.cancellation.as_ref());
     prepare_config.planning = prepare_config.planning.with_dataset_scope(config.dataset);
+    if let Some(dataset) = config.dataset {
+        prepare_config = prepare_config.with_dataset(dataset);
+    }
     let prepared = prepare_execution_with_config(db, query, &prepare_config)
         .await
         .map_err(|e| e.name_variables(vars))?;

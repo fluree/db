@@ -158,6 +158,7 @@ This error fires from the JSON-LD strict compact-IRI guard. A value that *looks*
 1. Forgotten `@context` on a query or transaction
 2. Misspelled or missing prefix in `@context`
 3. Intentionally using a bare `prefix:suffix` string as an opaque identifier
+4. A term defined in `@context` that is not a prefix. The message then reads `'ex' is defined in @context but is not a prefix`. Under JSON-LD 1.1 a term is a prefix only when its definition is a string IRI ending in `/` or `#` (or another delimiter), or an object with `"@prefix": true`, so `{"ex": {"@id": "http://example.org/"}}` and `{"ex": "http://example.org/ns"}` do not expand `ex:a`. Add `"@prefix": true` to the definition, or end its IRI with `/` or `#`.
 
 Turtle and TriG writes are not read as JSON-LD, so their IRIs, whatever the scheme (`tag:`, `urn:`, `kb:`), never raise this error.
 

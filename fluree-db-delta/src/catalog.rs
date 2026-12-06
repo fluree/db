@@ -40,6 +40,12 @@ pub struct UnityListing {
 pub struct ListedTable {
     /// `catalog.schema.table`, the name a mapping gives the table
     pub full_name: String,
+    /// A lake root's table: its folders beneath the root, in order
+    /// (`["sales", "items"]` for `<root>/sales/items`). What a dotted folder
+    /// name makes of `full_name` does not split back; this does. None from a
+    /// catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<String>>,
     /// Unity's table type: `MANAGED`, `EXTERNAL`, `VIEW`, …
     pub kind: String,
     pub format: Option<String>,

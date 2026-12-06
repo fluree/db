@@ -43,7 +43,9 @@ pub mod projection;
 pub mod query;
 pub mod reasoning;
 pub mod result_cache;
+pub mod term_components;
 pub mod triple;
+pub mod walk;
 
 pub use adapters::{
     GeoSearchCenter, GeoSearchPattern, IndexSearchPattern, IndexSearchTarget, R2rmlPattern,
@@ -72,5 +74,8 @@ pub use query::{
     ConstructTemplate, ListEntryVars, PostValues, Query, QueryOutput, Restriction,
     TemplateReification, UngroupedProjection,
 };
-pub use reasoning::{ReasoningConfig, ReasoningModes, RulesFrom};
+pub use reasoning::{ReasoningConfig, ReasoningFreshness, ReasoningModes, RulesFrom};
+pub use term_components::{
+    lower_reified_link, lower_term_object, lower_term_value, Component, TermComponentsPattern,
+};
 pub use triple::{Ref, Term, TriplePattern};

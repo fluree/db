@@ -58,9 +58,7 @@ fn pattern(p: &Pattern) -> Option<&'static str> {
             patterns: inner, ..
         }
         | Pattern::DefaultGraphSource { patterns: inner } => patterns(inner),
-        Pattern::EdgeAnnotation { body, .. } | Pattern::AnnotationTarget { body, .. } => {
-            patterns(body)
-        }
+        Pattern::EdgeAnnotation { body, .. } => patterns(body),
         Pattern::Subquery(sq) => {
             patterns(&sq.patterns).or_else(|| modifiers(sq.grouping.as_ref(), &sq.order_binds))
         }
@@ -77,7 +75,9 @@ fn pattern(p: &Pattern) -> Option<&'static str> {
         Pattern::IndexSearch(_) => Some("full-text index search"),
         Pattern::VectorSearch(_) => Some("vector search"),
         Pattern::R2rml(_) => Some("graph source"),
+        // A triple term's components read the ledger state, as a scan does.
         Pattern::Triple(_)
+        | Pattern::TermComponents(_)
         | Pattern::ListView(_)
         | Pattern::PropertyPath(_)
         | Pattern::Values { .. }
@@ -242,6 +242,11 @@ fn volatile(func: &Function) -> Option<&'static str> {
         | Function::MakePathHops
         | Function::Keys
         | Function::Properties
+        | Function::TripleSubject
+        | Function::TriplePredicate
+        | Function::TripleObject
+        | Function::IsTriple
+        | Function::Triple
         | Function::Custom(_) => None,
     }
 }

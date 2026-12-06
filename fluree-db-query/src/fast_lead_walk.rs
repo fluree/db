@@ -7,10 +7,10 @@
 //!
 //! That boundary rule needs the groups of the rows themselves. A leaflet's
 //! routing keys do not give them: the writer widens the keys over the history
-//! the leaflet holds, which can name a group the leaflet holds no row of. So
-//! where a leaflet holds history and its routing keys meet a neighbour's, this
-//! walk reads the group from its lead column. A leaflet that holds no history
-//! has routing keys that are its rows' keys.
+//! the leaflet holds, which can name a group the leaflet holds no row of. A v5
+//! leaflet stores its rows' first and last groups ([`LiveEdges::Exact`]); a v4
+//! leaflet stores none, so where it holds history and its routing keys meet a
+//! neighbour's, this walk reads the group from its lead column.
 
 use crate::error::{QueryError, Result};
 use crate::fast_path_common::{
@@ -18,7 +18,7 @@ use crate::fast_path_common::{
 };
 use fluree_db_binary_index::format::branch::LeafEntry;
 use fluree_db_binary_index::format::column_block::ColumnId;
-use fluree_db_binary_index::format::leaf::LeafletDirEntryV3;
+use fluree_db_binary_index::format::leaf::{LeafletDirEntryV3, LiveEdges};
 use fluree_db_binary_index::format::leaflet::LiveGroup;
 use fluree_db_binary_index::format::run_record::{RunSortOrder, LIST_INDEX_NONE};
 use fluree_db_binary_index::format::run_record_v2::{
@@ -34,8 +34,6 @@ pub(crate) enum Role {
     Skip,
     /// Not counted as groups; its rows are tallied instead.
     Tally(u64),
-    /// As [`Role::Tally`], in the walk's tally of vector rows.
-    TallyVectors(u64),
     /// Counted by its `lead_group_count` and live edges.
     Groups,
     /// Counted by a run the caller read from its rows: `count` distinct groups
@@ -52,7 +50,6 @@ pub(crate) enum Role {
 pub(crate) struct LeadWalk {
     pub count: u64,
     pub tally: u64,
-    pub vector_tally: u64,
 }
 
 /// Where a leaflet is: its leaf's index in the walk's leaves, and its index in
@@ -65,9 +62,9 @@ struct Edges {
     first: LiveGroup,
     last: LiveGroup,
     at: At,
-    /// Whether `first` and `last` are its rows' groups. A leaflet that holds
-    /// history has only its routing keys' groups, bounds of its rows' groups,
-    /// until a boundary reads its rows.
+    /// Whether `first` and `last` are its rows' groups. A v4 leaflet that
+    /// holds history has only its routing keys' groups, bounds of its rows'
+    /// groups, until a boundary reads its rows.
     exact: bool,
 }
 
@@ -86,7 +83,6 @@ impl Edges {
 struct Partial {
     count: u64,
     tally: u64,
-    vector_tally: u64,
     first: Option<Edges>,
     last: Option<Edges>,
     /// Chunk seams whose routing groups meet but where a side was not proven
@@ -99,7 +95,6 @@ impl Partial {
         Self {
             count: 0,
             tally: 0,
-            vector_tally: 0,
             first: None,
             last: None,
             pending: Vec::new(),
@@ -135,7 +130,6 @@ impl Partial {
     fn join(mut self, right: Partial) -> Self {
         self.count = self.count.saturating_add(right.count);
         self.tally = self.tally.saturating_add(right.tally);
-        self.vector_tally = self.vector_tally.saturating_add(right.vector_tally);
         if let (Some(last), Some(first)) = (self.last, right.first) {
             if last.last == first.first {
                 if last.exact && first.exact {
@@ -175,7 +169,6 @@ impl Partial {
         Ok(LeadWalk {
             count: self.count,
             tally: self.tally,
-            vector_tally: self.vector_tally,
         })
     }
 }
@@ -194,11 +187,7 @@ where
     R: Fn(&LeafEntry, usize, &LeafletDirEntryV3) -> Result<Role> + Sync + Send,
 {
     if leaves.is_empty() {
-        return Ok(Some(LeadWalk {
-            count: 0,
-            tally: 0,
-            vector_tally: 0,
-        }));
+        return Ok(Some(LeadWalk { count: 0, tally: 0 }));
     }
 
     let read = |(leaf, idx): At| read_row_groups(store, order, &leaves[leaf], idx, tracker);
@@ -216,10 +205,6 @@ where
                     Role::Skip => continue,
                     Role::Tally(rows) => {
                         partial.tally = partial.tally.saturating_add(rows);
-                        continue;
-                    }
-                    Role::TallyVectors(rows) => {
-                        partial.vector_tally = partial.vector_tally.saturating_add(rows);
                         continue;
                     }
                     Role::Run { count, first, last } => (
@@ -244,7 +229,8 @@ where
                         )
                     }
                 };
-                // Two exact edges settle by one comparison.
+                // Two exact edges (every v5 seam) settle by one comparison.
+                // Checked here: inside `push` it measured no faster.
                 match partial.last {
                     Some(prev) if prev.exact && edges.exact => {
                         partial.count = partial.count.saturating_add(count);
@@ -268,14 +254,21 @@ where
     partial.settle(&mut read).map(Some)
 }
 
-/// The edges of a leaflet with rows: its routing keys' groups, which are its
-/// rows' groups where it holds no history.
+/// The edges of a leaflet with rows.
 fn leaflet_edges(order: RunSortOrder, at: At, entry: &LeafletDirEntryV3) -> Edges {
-    Edges {
-        first: LiveGroup::of_key(order, &entry.first_key),
-        last: LiveGroup::of_key(order, &entry.last_key),
-        at,
-        exact: !entry.holds_history(),
+    match entry.live_edges {
+        LiveEdges::Exact { first, last } => Edges {
+            first,
+            last,
+            at,
+            exact: true,
+        },
+        LiveEdges::Empty | LiveEdges::Legacy => Edges {
+            first: LiveGroup::of_key(order, &entry.first_key),
+            last: LiveGroup::of_key(order, &entry.last_key),
+            at,
+            exact: !entry.holds_history(),
+        },
     }
 }
 
@@ -304,9 +297,9 @@ fn seam_shares_group(
     Ok(left.last == group)
 }
 
-/// The group of a leaflet's first row, or its last when `last`: its routing
-/// key gives it where the leaflet holds no history, and its lead column
-/// otherwise. `None` for a leaflet with no rows.
+/// The group of a leaflet's first row, or its last when `last`: stored in a
+/// v5 leaflet; a v4 leaflet's routing key gives it where the leaflet holds no
+/// history, and its lead column otherwise. `None` for a leaflet with no rows.
 pub(crate) fn leaflet_row_group(
     store: &BinaryIndexStore,
     order: RunSortOrder,
@@ -316,19 +309,21 @@ pub(crate) fn leaflet_row_group(
     last: bool,
     tracker: &fluree_db_core::Tracker,
 ) -> Result<Option<LiveGroup>> {
-    if entry.row_count == 0 {
-        return Ok(None);
+    match entry.live_edges {
+        LiveEdges::Exact { first, last: l } => Ok(Some(if last { l } else { first })),
+        LiveEdges::Empty => Ok(None),
+        LiveEdges::Legacy if entry.row_count == 0 => Ok(None),
+        LiveEdges::Legacy if !entry.holds_history() => Ok(Some(LiveGroup::of_key(
+            order,
+            if last {
+                &entry.last_key
+            } else {
+                &entry.first_key
+            },
+        ))),
+        LiveEdges::Legacy => read_row_groups(store, order, leaf, idx, tracker)
+            .map(|(first, l)| Some(if last { l } else { first })),
     }
-    if !entry.holds_history() {
-        let key = if last {
-            &entry.last_key
-        } else {
-            &entry.first_key
-        };
-        return Ok(Some(LiveGroup::of_key(order, key)));
-    }
-    read_row_groups(store, order, leaf, idx, tracker)
-        .map(|(first, l)| Some(if last { l } else { first }))
 }
 
 /// The object `(o_type, o_key)` a POST group names, after its predicate.
@@ -340,7 +335,7 @@ pub(crate) fn post_group_object(group: &LiveGroup) -> (u16, u64) {
     )
 }
 
-/// The groups of a leaflet's first and last rows, read from its lead
+/// The groups of a v4 leaflet's first and last rows, read from its lead
 /// column: the columns [`group_projection`] names, through the leaflet cache.
 /// A remote leaf is range-read, as the store's other walks that read a few
 /// leaflets of many leaves do.
@@ -393,7 +388,7 @@ fn group_of_row(
         t: 0,
         o_i: LIST_INDEX_NONE,
         o_type: batch.o_type.get_or(row, entry.o_type_const.unwrap_or(0)),
-        g_id: 0,
+        g_id: batch.g_id.get_or(row, 0),
     };
     let mut key = [0u8; ORDERED_KEY_V2_SIZE];
     write_ordered_key_v2(order, &rec, &mut key);
@@ -403,12 +398,16 @@ fn group_of_row(
 /// The columns that hold `order`'s group beyond the leaflet's constants.
 fn group_projection(order: RunSortOrder) -> ColumnProjection {
     let mut internal = ColumnSet::EMPTY;
-    match order {
+    match order.base() {
         RunSortOrder::Spot | RunSortOrder::Psot => internal.insert(ColumnId::SId),
-        RunSortOrder::Post | RunSortOrder::Opst => {
+        // POST and OPST: the object.
+        _ => {
             internal.insert(ColumnId::OType);
             internal.insert(ColumnId::OKey);
         }
+    }
+    if order == RunSortOrder::Gspo {
+        internal.insert(ColumnId::GId);
     }
     ColumnProjection {
         output: ColumnSet::EMPTY,
@@ -426,7 +425,7 @@ mod tests {
     use fluree_db_binary_index::read::column_loader::load_leaflet_columns;
     use fluree_db_core::o_type::OType;
 
-    fn rec(s_id: u64, p_id: u32, o_type: u16, o_key: u64) -> RunRecordV2 {
+    fn rec(g_id: u32, s_id: u64, p_id: u32, o_type: u16, o_key: u64) -> RunRecordV2 {
         RunRecordV2 {
             s_id: SubjectId(s_id),
             o_key,
@@ -434,23 +433,24 @@ mod tests {
             t: 1,
             o_i: LIST_INDEX_NONE,
             o_type,
-            g_id: 0,
+            g_id,
         }
     }
 
-    /// What a leaflet's lead column gives for its first and last rows is the
-    /// group its routing keys name where it holds no history, in every order,
-    /// so a boundary read judges by the same groups a history-free leaflet's
-    /// routing keys give.
+    /// What a v4 leaflet's lead column gives for its first and last rows is
+    /// the group this build's writer stores for them, in every order, so a
+    /// v4 index's boundaries are judged by the same groups a v5 index stores.
     #[test]
-    fn a_row_group_read_from_columns_is_the_group_of_an_exact_routing_key() {
+    fn a_row_group_read_from_columns_is_the_group_the_writer_stores() {
         let int = OType::XSD_INTEGER.as_u16();
         let string = OType::XSD_STRING.as_u16();
         let mut records = Vec::new();
-        for s in 1..=5u64 {
-            for p in [3u32, 7] {
-                records.push(rec(s * 11, p, int, s * 100 + u64::from(p)));
-                records.push(rec(s * 11, p, string, s + u64::from(p)));
+        for g in [1, 2] {
+            for s in 1..=5u64 {
+                for p in [3u32, 7] {
+                    records.push(rec(g, s * 11, p, int, s * 100 + u64::from(p)));
+                    records.push(rec(g, s * 11, p, string, s + u64::from(p)));
+                }
             }
         }
         for order in [
@@ -458,8 +458,14 @@ mod tests {
             RunSortOrder::Psot,
             RunSortOrder::Post,
             RunSortOrder::Opst,
+            RunSortOrder::Gspo,
+            RunSortOrder::PostG,
         ] {
             let mut sorted = records.clone();
+            if !order.is_pooled() {
+                sorted.retain(|r| r.g_id == 1);
+                sorted.iter_mut().for_each(|r| r.g_id = 0);
+            }
             sorted.sort_by(cmp_v2_for_order(order));
             let mut writer = LeafWriter::new(order, 3, 10_000, 1);
             writer.set_skip_history(true);
@@ -472,10 +478,9 @@ mod tests {
                 let header = decode_leaf_header_v3(bytes).unwrap();
                 let dir = decode_leaf_dir_v3_with_base(bytes, &header).unwrap();
                 for entry in &dir.entries {
-                    if entry.row_count == 0 {
+                    let LiveEdges::Exact { first, last } = entry.live_edges else {
                         continue;
-                    }
-                    assert!(!entry.holds_history(), "{order:?}");
+                    };
                     let batch = load_leaflet_columns(
                         bytes,
                         entry,
@@ -485,16 +490,8 @@ mod tests {
                     )
                     .unwrap();
                     let n = batch.row_count;
-                    assert_eq!(
-                        group_of_row(order, entry, &batch, 0),
-                        LiveGroup::of_key(order, &entry.first_key),
-                        "{order:?}"
-                    );
-                    assert_eq!(
-                        group_of_row(order, entry, &batch, n - 1),
-                        LiveGroup::of_key(order, &entry.last_key),
-                        "{order:?}"
-                    );
+                    assert_eq!(group_of_row(order, entry, &batch, 0), first, "{order:?}");
+                    assert_eq!(group_of_row(order, entry, &batch, n - 1), last, "{order:?}");
                     checked += 1;
                 }
             }
@@ -502,17 +499,18 @@ mod tests {
         }
     }
 
-    /// A leaflet's routing keys stand for its rows unless it holds history:
+    /// A v4 leaflet's routing keys stand for its rows unless it holds history:
     /// an empty history segment (4 bytes) or none at all leaves them exact.
     #[test]
-    fn a_leaflets_edges_are_unproven_only_where_it_holds_history() {
+    fn a_v4_leaflets_edges_are_unproven_only_where_it_holds_history() {
         let mut key = [0u8; ORDERED_KEY_V2_SIZE];
-        write_ordered_key_v2(RunSortOrder::Spot, &rec(9, 1, 0, 0), &mut key);
-        let entry = |history_len| LeafletDirEntryV3 {
+        write_ordered_key_v2(RunSortOrder::Spot, &rec(0, 9, 1, 0, 0), &mut key);
+        let entry = |live_edges, history_len| LeafletDirEntryV3 {
             row_count: 1,
             lead_group_count: 1,
             first_key: key,
             last_key: key,
+            live_edges,
             p_const: None,
             o_type_const: None,
             flags: 0,
@@ -525,14 +523,20 @@ mod tests {
             history_max_t: 0,
         };
         let exact = |e: &LeafletDirEntryV3| leaflet_edges(RunSortOrder::Spot, (0, 0), e).exact;
-        assert!(exact(&entry(0)));
-        assert!(exact(&entry(4)));
-        assert!(!exact(&entry(40)));
+        assert!(exact(&entry(LiveEdges::Legacy, 0)));
+        assert!(exact(&entry(LiveEdges::Legacy, 4)));
+        assert!(!exact(&entry(LiveEdges::Legacy, 40)));
+        let group = LiveGroup::of_key(RunSortOrder::Spot, &key);
+        let stored = LiveEdges::Exact {
+            first: group,
+            last: group,
+        };
+        assert!(exact(&entry(stored, 40)));
     }
 
     fn group(s_id: u64) -> LiveGroup {
         let mut key = [0u8; ORDERED_KEY_V2_SIZE];
-        write_ordered_key_v2(RunSortOrder::Spot, &rec(s_id, 1, 0, 0), &mut key);
+        write_ordered_key_v2(RunSortOrder::Spot, &rec(0, s_id, 1, 0, 0), &mut key);
         LiveGroup::of_key(RunSortOrder::Spot, &key)
     }
 
@@ -544,7 +548,7 @@ mod tests {
         rows: (u64, u64),
     }
 
-    /// Walks `leaflets`, all holding history, cut into chunks of
+    /// Walks `leaflets`, all v4 leaflets holding history, cut into chunks of
     /// `sizes` and joined as the parallel reduce joins them, reading rows'
     /// groups through a loader that counts reads per leaflet.
     fn walk(leaflets: &[Seen], sizes: &[usize]) -> (u64, Vec<usize>) {
@@ -592,11 +596,11 @@ mod tests {
             .collect()
     }
 
-    /// Where every boundary of a run needs its rows read, the walk reads
+    /// Where every boundary of a v4 run needs its rows read, the walk reads
     /// each leaflet once, serially and however the leaves are cut into
     /// chunks, and counts the group the run shares once.
     #[test]
-    fn a_walk_reads_each_leaflet_once_however_it_is_chunked() {
+    fn a_v4_walk_reads_each_leaflet_once_however_it_is_chunked() {
         let one_group: Vec<Seen> = (0..5)
             .map(|_| Seen {
                 count: 1,
@@ -615,7 +619,7 @@ mod tests {
     /// the rows and subtracts only where they share a group, and reads no
     /// leaflet twice. Groups 1 to 5 in all.
     #[test]
-    fn a_walk_subtracts_only_where_rows_share_a_group() {
+    fn a_v4_walk_subtracts_only_where_rows_share_a_group() {
         let leaflets = [
             // Widened over history up to group 3.
             Seen {

@@ -27,13 +27,14 @@ use std::time::Duration;
 
 use std::path::PathBuf;
 
+use fluree_db_binary_index::IndexRoot;
 use fluree_db_binary_index::{BinaryIndexStore, LeafletCache};
-use fluree_db_core::db::{LedgerSnapshot, LedgerSnapshotMetadata};
+use fluree_db_core::db::LedgerSnapshot;
 use fluree_db_core::dict_novelty::DictNovelty;
 use fluree_db_core::ledger_config::LedgerConfig;
 use fluree_db_core::trace_first_parent_commits_by_id;
 use fluree_db_core::{ContentId, ContentStore, LedgerId, Sid, StorageBackend};
-use fluree_db_ledger::{LedgerState, TypeErasedStore};
+use fluree_db_ledger::{DecodedIndexRoot, InstalledIndex, LedgerState, TypeErasedStore};
 use fluree_db_nameservice::NsRecord;
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
@@ -227,6 +228,10 @@ struct ConfigCacheEntry {
     /// Resolved config at `key`. `None` (with `key = Some(_)`) memoizes the
     /// "ledger declares no config" result so unconfigured ledgers skip the scan.
     config: Option<Arc<LedgerConfig>>,
+    /// How the ledger stores lists, keyed by the index `t` and the
+    /// config-write marker it was read at: the index `t` changes when a
+    /// reindex resets the marker, so a reset never meets an entry read before.
+    list_storage: Option<((i64, i64), fluree_db_core::ledger_config::ListStorage)>,
 }
 
 /// Log once per ledger load when the ledger holds shapes that no graph's
@@ -305,11 +310,11 @@ struct LedgerHandleInner {
     /// path holds it alone until it installs that head, so queries go on
     /// reading `state` meanwhile ([`LedgerHandle::exclude_writers`]).
     writer: Arc<tokio::sync::Mutex<()>>,
-    /// Held by the request catching this ledger up
-    /// ([`LedgerManager::catch_up`]).
+    /// Held by [`LedgerManager::notify`] from its plan to its last apply, so a
+    /// reader behind the head watermark waits for the catch-up in flight
+    /// rather than starting another ([`LedgerManager::get_or_load`]). Taken
+    /// before `state`, and never while holding `entries`.
     catch_up: tokio::sync::Mutex<()>,
-    /// How many of those catch-ups have failed.
-    failed_catch_ups: AtomicU64,
     /// Ledger ID (e.g., "mydb:main")
     ledger_id: LedgerId,
     /// Last access time (monotonic secs since process start)
@@ -355,6 +360,14 @@ struct LedgerHandleInner {
     /// it holds the writers (see
     /// [`LedgerHandle::gate_next_writer_exclusion_for_test`]).
     exclusion_gate: parking_lot::Mutex<Option<StageGate>>,
+    /// The root a build in this process is about to publish, by its id, for
+    /// the install of that root ([`LedgerManager::offer_index`]).
+    index_offer: parking_lot::Mutex<
+        Option<(
+            ContentId,
+            Arc<fluree_db_binary_index::read::written::IndexHandoff>,
+        )>,
+    >,
 }
 
 /// A parked optimistic stage or writer exclusion: tells the test it is
@@ -493,7 +506,6 @@ impl LedgerHandle {
                 state: Arc::new(RwLock::new(state)),
                 writer: Arc::new(tokio::sync::Mutex::new(())),
                 catch_up: tokio::sync::Mutex::new(()),
-                failed_catch_ups: AtomicU64::new(0),
                 ledger_id,
                 last_access: AtomicU64::new(monotonic_secs()),
                 binary_store: RwLock::new(binary_store),
@@ -505,7 +517,57 @@ impl LedgerHandle {
                 write_paths: WritePathCounters::default(),
                 stage_gate: parking_lot::Mutex::new(None),
                 exclusion_gate: parking_lot::Mutex::new(None),
+                index_offer: parking_lot::Mutex::new(None),
             }),
+        }
+    }
+
+    /// Hold `handoff`, the root a build in this process is about to publish
+    /// as `root_id`, for the install of that root. It replaces any earlier
+    /// offer, which nothing installs once a later build publishes.
+    fn offer_index(
+        &self,
+        root_id: ContentId,
+        handoff: Arc<fluree_db_binary_index::read::written::IndexHandoff>,
+    ) {
+        *self.inner.index_offer.lock() = Some((root_id, handoff));
+    }
+
+    /// Whether the handle holds a build's offered root
+    /// ([`LedgerManager::offer_index`]) that no install has taken yet.
+    pub fn holds_index_offer(&self) -> bool {
+        self.inner.index_offer.lock().is_some()
+    }
+
+    /// Drop the offer of `root_id`, if it is the one held.
+    fn withdraw_index_offer(&self, root_id: &ContentId) {
+        let mut offer = self.inner.index_offer.lock();
+        if offer.as_ref().is_some_and(|(id, _)| id == root_id) {
+            *offer = None;
+        }
+    }
+
+    /// Drop an offer for a root no newer than `index_t`, once the handle
+    /// installs a root that far: nothing installs it after that.
+    fn drop_index_offers_through(&self, index_t: i64) {
+        let mut offer = self.inner.index_offer.lock();
+        if offer
+            .as_ref()
+            .is_some_and(|(_, handoff)| handoff.root.index_t <= index_t)
+        {
+            *offer = None;
+        }
+    }
+
+    /// The root offered as `index_id`, if it was.
+    fn take_index_offer(
+        &self,
+        index_id: &ContentId,
+    ) -> Option<Arc<fluree_db_binary_index::read::written::IndexHandoff>> {
+        let mut offer = self.inner.index_offer.lock();
+        match offer.as_ref() {
+            Some((id, _)) if id == index_id => offer.take().map(|(_, handoff)| handoff),
+            _ => None,
         }
     }
 
@@ -626,6 +688,26 @@ impl LedgerHandle {
         entry.config = config;
     }
 
+    /// The cached list storage, if it was read at `key`.
+    pub(crate) async fn list_storage_cache_get(
+        &self,
+        key: (i64, i64),
+    ) -> Option<fluree_db_core::ledger_config::ListStorage> {
+        let entry = self.inner.config_cache.read().await;
+        entry
+            .list_storage
+            .and_then(|(at, storage)| (at == key).then_some(storage))
+    }
+
+    /// Store the list storage read at `key`.
+    pub(crate) async fn list_storage_cache_put(
+        &self,
+        key: (i64, i64),
+        storage: fluree_db_core::ledger_config::ListStorage,
+    ) {
+        self.inner.config_cache.write().await.list_storage = Some((key, storage));
+    }
+
     /// Drop the resolved-config entry so the next read re-resolves.
     ///
     /// Needed by out-of-band state swaps (`LedgerManager::reload`): the marker
@@ -688,6 +770,13 @@ impl LedgerHandle {
         Self::new(ledger_id, state, None)
     }
 
+    /// A clone of the cached state, taken under a brief read lock. Mid-commit
+    /// repairs can leave a genesis placeholder showing for a moment, so a
+    /// caller checks the head it gets.
+    pub async fn clone_state(&self) -> LedgerState {
+        self.inner.state.read().await.clone()
+    }
+
     /// Get read-only snapshot for queries (brief lock, clone, release)
     ///
     /// IMPORTANT: Queries must NOT execute while holding the internal lock.
@@ -695,7 +784,13 @@ impl LedgerHandle {
     pub async fn snapshot(&self) -> LedgerView {
         self.touch();
         self.compact_if_needed().await;
-        let state = self.inner.state.read().await;
+        let mut state = self.inner.state.read().await;
+        if state.snapshot.needs_class_union() {
+            let missing = Arc::clone(&state.snapshot);
+            drop(state);
+            self.fill_missing_class_union(&missing).await;
+            state = self.inner.state.read().await;
+        }
         let binary_store = self.inner.binary_store.read().await.clone();
         let mut snap = LedgerView::from_state(&state);
         snap.binary_store = binary_store;
@@ -705,6 +800,19 @@ impl LedgerHandle {
         );
         snap
         // Locks released here
+    }
+
+    /// Read again the class union `snapshot`, the cached head's, is missing:
+    /// the install could not read it (a storage error then), and it would
+    /// otherwise stay unknown until the next index.
+    async fn fill_missing_class_union(&self, snapshot: &LedgerSnapshot) {
+        let Some(union) = snapshot.read_class_union().await else {
+            return;
+        };
+        let mut state = self.inner.state.write().await;
+        if state.snapshot.index_root_id() == snapshot.index_root_id() {
+            Arc::make_mut(&mut state.snapshot).fill_class_union(union);
+        }
     }
 
     /// The cached head's graph names, for resolving a request's dataset
@@ -784,6 +892,11 @@ impl LedgerHandle {
         &self.inner.ledger_id
     }
 
+    /// Whether `other` is a handle on this same cached state.
+    fn is_same(&self, other: &LedgerHandle) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Check if currently locked (for eviction - skip if in use)
     pub fn is_locked(&self) -> bool {
         self.inner.writer.try_lock().is_err() || self.inner.state.try_write().is_err()
@@ -809,31 +922,53 @@ impl LedgerHandle {
 
     /// Get state metrics for update planning
     ///
-    /// Returns (t, index_t, index_head_id) needed for UpdatePlan::plan()
-    pub async fn state_metrics(&self) -> (i64, i64, Option<ContentId>) {
+    /// Returns the `t` and installed index needed for UpdatePlan::plan()
+    pub async fn state_metrics(&self) -> (i64, InstalledIndex) {
         let state = self.inner.state.read().await;
-        (
-            state.t(),
-            state.index_t(),
-            state
-                .ns_record
-                .as_ref()
-                .and_then(|r| r.index_head_id.clone()),
-        )
+        (state.t(), state.installed_index())
     }
 
-    /// Check if cached state is fresh vs remote watermark
-    pub async fn check_freshness(&self, remote: &RemoteWatermark) -> FreshnessCheck {
-        let local_index_t = self.index_t().await;
+    /// The bits of the instance the cached state belongs to; see
+    /// [`LedgerState::instance_bits`].
+    pub async fn instance_bits(&self) -> u128 {
+        self.inner.state.read().await.instance_bits()
+    }
 
-        if remote.index_t > local_index_t {
+    /// Whether `record` belongs to another activation than the cached state;
+    /// see [`other_activation`].
+    pub async fn is_other_activation(&self, record: &NsRecord) -> bool {
+        let state = self.inner.state.read().await;
+        other_activation(state.ns_record.as_ref(), record)
+    }
+
+    /// Check if cached state is fresh vs remote watermark: stale when the
+    /// remote index replaces the installed one (see
+    /// [`InstalledIndex::is_replaced_by`]).
+    pub async fn check_freshness(&self, remote: &RemoteWatermark) -> FreshnessCheck {
+        let (local, instance) = {
+            let state = self.inner.state.read().await;
+            let instance = state.ns_record.as_ref().and_then(NsRecord::instance);
+            (state.installed_index(), instance)
+        };
+        // Another ledger under the name: its revisions start again, so they
+        // cannot say the cache is current.
+        if matches!((&remote.instance, &instance), (Some(a), Some(b)) if a != b) {
+            return FreshnessCheck::Stale;
+        }
+        let stale = local.is_replaced_by(
+            remote.index_t,
+            remote.index_head_id.as_ref(),
+            remote.index_seq,
+        );
+        if stale {
             FreshnessCheck::Stale
         } else {
             FreshnessCheck::Current
         }
     }
 
-    /// Apply a v2 binary index root to this handle.
+    /// Apply a v2 binary index root to this handle. At the installed index
+    /// time the caller must confirm an unfamiliar root against the nameservice.
     ///
     /// All I/O (root read, BinaryIndexStore load) happens outside any lock.
     /// The state lock is held while the snapshot is applied — novelty trim
@@ -847,11 +982,18 @@ impl LedgerHandle {
     /// [`fluree_db_nameservice::branched_content_store_for_record`]) so the
     /// index root and any inherited leaf/branch blobs that live under a
     /// parent branch's namespace can be resolved.
+    ///
+    /// `index_seq` is the branch's index head count naming the root
+    /// (`NsRecord::index_seq`), `0` when not known.
+    ///
+    /// Returns whether the root was installed: not when it, or a root that
+    /// replaced it, already is, nor when the cached state has left the line
+    /// `planned_on` since ([`Self::line`]).
     pub async fn apply_index_v2(
         &self,
         index_id: &ContentId,
+        index_seq: u64,
         cs: Arc<dyn ContentStore>,
-        cache_dir: &std::path::Path,
         leaflet_cache: Option<Arc<LeafletCache>>,
         planned_on: Line,
     ) -> Result<bool> {
@@ -861,7 +1003,7 @@ impl LedgerHandle {
             ledger_id = %self.id(),
             index_t = tracing::field::Empty,
         );
-        self.apply_index_v2_inner(index_id, cs, cache_dir, leaflet_cache, planned_on)
+        self.apply_index_v2_inner(index_id, index_seq, cs, leaflet_cache, planned_on)
             .instrument(span)
             .await
     }
@@ -874,18 +1016,35 @@ impl LedgerHandle {
     async fn apply_index_v2_inner(
         &self,
         index_id: &ContentId,
+        index_seq: u64,
         cs: Arc<dyn ContentStore>,
-        cache_dir: &std::path::Path,
         leaflet_cache: Option<Arc<LeafletCache>>,
         planned_on: Line,
     ) -> Result<bool> {
         use tracing::Instrument as _;
-        let bytes = cs
-            .get(index_id)
-            .await
-            .map_err(|e| ApiError::internal(format!("failed to read index root: {e}")))?;
-        let root = fluree_db_binary_index::IndexRoot::decode(&bytes)
-            .map_err(|e| ApiError::internal(format!("failed to decode FIR6 root: {e}")))?;
+        // A build in this process hands over the root it wrote and the
+        // objects the load reads, so nothing is read back.
+        let root_started = Instant::now();
+        let (root, written) = match self.take_index_offer(index_id) {
+            Some(handoff) => {
+                let fluree_db_binary_index::read::written::IndexHandoff { root, written } =
+                    Arc::unwrap_or_clone(handoff);
+                (root, Some(written))
+            }
+            None => {
+                let bytes = cs
+                    .get(index_id)
+                    .await
+                    .map_err(|e| ApiError::internal(format!("failed to read index root: {e}")))?;
+                let root = fluree_db_binary_index::IndexRoot::decode(&bytes)
+                    .map_err(|e| ApiError::internal(format!("failed to decode FIR6 root: {e}")))?;
+                (root, None)
+            }
+        };
+        // Another root this far (a catch-up, another node's root) leaves an
+        // offer nothing will install.
+        self.drop_index_offers_through(root.index_t);
+        let root_us = root_started.elapsed().as_micros() as u64;
         let load_started = Instant::now();
 
         // The store this publish replaces: an incremental root shares nearly
@@ -896,37 +1055,62 @@ impl LedgerHandle {
         let mut store = BinaryIndexStore::load_from_root_v6_reusing(
             Arc::clone(&cs),
             &root,
-            cache_dir,
             leaflet_cache,
             prev_store.as_deref(),
+            written.as_ref(),
         )
         .await
         .map_err(|e| ApiError::internal(format!("failed to load binary index: {e}")))?;
+        // A root that carries its per-graph stats inline needs no store read.
+        let graph_stats = if root
+            .stats
+            .as_ref()
+            .is_some_and(fluree_db_core::IndexStats::graphs_unfilled)
+        {
+            read_graph_stats(
+                &store,
+                root.stats_store.as_ref(),
+                index_id,
+                prev_store.as_deref(),
+                written.as_ref(),
+            )
+            .await
+        } else {
+            None
+        };
+        let handed_off = written.is_some();
         drop(prev_store);
 
         // Build metadata-only LedgerSnapshot from FIR6 root.
-        let meta = LedgerSnapshotMetadata {
-            ledger_id: LedgerId::parse(&root.ledger_id)
-                .map_err(|e| ApiError::internal(format!("index root ledger id: {e}")))?,
-            t: root.index_t,
-            base_t: root.base_t,
-            namespace_codes: root.namespace_codes.into_iter().collect(),
-            ns_split_mode: root.ns_split_mode,
-            stats: root.stats.map(Arc::new),
-            schema: root.schema,
-            subject_watermarks: root.subject_watermarks,
-            string_watermark: root.string_watermark,
-            graph_iris: root.graph_iris,
-            has_annotations: root.has_annotations,
-            annotation_index: root.annotation_index.clone(),
-            had_annotation_arena: root.had_annotation_arena,
-            has_list_meta: root.has_list_meta,
-            graph_drops: root.graph_drops.clone(),
-            index_root_id: Some(index_id.clone()),
-        };
+        let mut root = root;
+        let meta = root
+            .take_snapshot_metadata(index_id)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
         tracing::Span::current().record("index_t", meta.t);
-        let db = LedgerSnapshot::new_meta(meta)
+        let mut db = LedgerSnapshot::new_meta(meta)
             .map_err(|e| ApiError::internal(format!("graph registry from root: {e}")))?;
+        if let Some(graphs) = graph_stats {
+            if db.needs_graph_stats() {
+                db.fill_graph_stats(graphs);
+            }
+        }
+        fill_class_union(&mut db, &store, written.as_ref()).await;
+        drop(written);
+        db.set_class_table_source(store.class_table_source());
+        let index_t = db.t;
+        // The class tables of graphs dropped after this index, read before
+        // the lock so installing does no I/O under it. A drop committed
+        // meanwhile is found under the lock below, and read before installing.
+        let mut read_drops: std::collections::HashSet<fluree_db_core::GraphId> =
+            std::collections::HashSet::new();
+        if store.class_tables_in_store() {
+            let dropped = {
+                let head = self.inner.state.read().await;
+                dropped_after_index(&db.graph_registry, &head.snapshot.graph_registry, index_t)
+            };
+            read_drops.extend(dropped.iter().copied());
+            db.read_class_tables(&dropped).await;
+        }
 
         // Exclusive lock: apply snapshot (trims novelty, rebuilds dict_novelty),
         // then wire up range_provider with the correct dict_novelty.
@@ -943,12 +1127,28 @@ impl LedgerHandle {
         // formatted write to a shared writer.
         let load_us = load_started.elapsed().as_micros() as u64;
         let wait_started = Instant::now();
-        let state_guard = self
-            .inner
-            .state
-            .write()
-            .instrument(tracing::debug_span!("index_install_wait"))
-            .await;
+        let state_guard = loop {
+            let guard = self
+                .inner
+                .state
+                .write()
+                .instrument(tracing::debug_span!("index_install_wait"))
+                .await;
+            if !store.class_tables_in_store() {
+                break guard;
+            }
+            let unread: Vec<fluree_db_core::GraphId> =
+                dropped_after_index(&db.graph_registry, &guard.snapshot.graph_registry, index_t)
+                    .into_iter()
+                    .filter(|g_id| read_drops.insert(*g_id))
+                    .collect();
+            if unread.is_empty() {
+                break guard;
+            }
+            // Read outside the lock, then take it again.
+            drop(guard);
+            db.read_class_tables(&unread).await;
+        };
         let wait_us = wait_started.elapsed().as_micros() as u64;
         let install_started = Instant::now();
         let ledger_id = self.id().to_string();
@@ -966,11 +1166,16 @@ impl LedgerHandle {
             // apply_loaded_db: validates, trims novelty, retires the
             // dictionary entries the indexed commits introduced.
             let phase = Instant::now();
-            state
-                .apply_loaded_db(db, Some(index_id))
+            let installed = state
+                .apply_loaded_db(db, Some(index_id), index_seq)
                 .map_err(|e| ApiError::internal(format!("apply_loaded_db failed: {e}")))?;
+            if !installed {
+                // Already installed, or the root the installed one replaced.
+                return Ok(false);
+            }
             let apply_us = phase.elapsed().as_micros() as u64;
             let phase = Instant::now();
+            forget_dropped_class_union(&mut state.snapshot, index_t);
 
             // Sync namespace codes between store and snapshot (bimap validation).
             crate::ns_helpers::sync_store_and_snapshot_ns(
@@ -984,6 +1189,15 @@ impl LedgerHandle {
                 store,
                 &state.snapshot.graph_registry,
             ));
+            let links = install_link_base(&mut state, &arc_store)?;
+            if !links.is_empty() {
+                fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
+                    Arc::make_mut(&mut state.dict_novelty),
+                    Some(&arc_store),
+                    links.iter(),
+                )
+                .map_err(|e| ApiError::internal(format!("populate_dict_novelty_safe: {e}")))?;
+            }
             crate::runtime_dicts::reseed_runtime_small_dicts_from_previous(&mut state, &arc_store);
             let reseed_us = phase.elapsed().as_micros() as u64;
 
@@ -997,12 +1211,6 @@ impl LedgerHandle {
             );
             let snap = Arc::make_mut(&mut state.snapshot);
             snap.range_provider = Some(Arc::new(provider));
-            // Plumb the CAS handle so arena-backed annotation reads can
-            // resolve `AnnotationIndexRoot.{forward,reverse}_branch_cid`.
-            // Without this, `LedgerSnapshot::has_arena_reader()` always
-            // returns false and the formatter / cascade falls back to
-            // the M2a scan path even on snapshots with on-disk arenas.
-            snap.content_store = Some(Arc::clone(&cs));
 
             #[cfg(any(target_arch = "wasm32", feature = "residency"))]
             prefetch_novelty_translation(&arc_store, &state.dict_novelty).await;
@@ -1010,6 +1218,10 @@ impl LedgerHandle {
             let te_store: Arc<dyn std::any::Any + Send + Sync> = arc_store.clone();
             state.binary_store = Some(TypeErasedStore(te_store));
             *self.inner.binary_store.write().await = Some(arc_store);
+            // An index that keeps big integers' subtypes, replacing an earlier
+            // release's, changes what the commits staged by value still in
+            // novelty retract.
+            fluree_db_transact::resolve_by_value_retractions(&mut state).await?;
             tracing::debug!(
                 target: "fluree::write_path",
                 ledger = ledger_id,
@@ -1020,18 +1232,18 @@ impl LedgerHandle {
                 apply_us,
                 sync_ns_us,
                 reseed_us,
+                handed_off,
+                root_us,
                 load_us,
                 wait_us,
                 install_us = install_started.elapsed().as_micros() as u64,
                 "index install"
             );
-            Ok::<(), ApiError>(())
+            Ok::<bool, ApiError>(true)
         };
         install
             .instrument(tracing::debug_span!("index_install_lock"))
-            .await?;
-
-        Ok(true)
+            .await
     }
 }
 
@@ -1064,8 +1276,17 @@ pub struct RemoteWatermark {
     pub commit_t: i64,
     /// Remote index_t value (used for freshness comparison)
     pub index_t: i64,
-    /// Remote index head CID (for potential future optimization)
+    /// Remote index head CID: at an equal `index_t`, a different one is a
+    /// replacement root (compaction, reindex)
     pub index_head_id: Option<ContentId>,
+    /// The branch's index head count naming `index_head_id`
+    /// (`NsRecord::index_seq`), `0` when the remote does not count: a
+    /// watermark that is not later than the installed head is not stale.
+    pub index_seq: u64,
+    /// The ledger the heads belong to, when the remote says: heads of
+    /// another (one re-created under the name) are not comparable, and its
+    /// revisions start again.
+    pub instance: Option<fluree_db_core::InstanceId>,
     /// When this watermark was last updated
     pub updated_at: Instant,
 }
@@ -1081,9 +1302,9 @@ pub trait FreshnessSource: Send + Sync {
 /// Result of checking if cached state is fresh
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FreshnessCheck {
-    /// Local index_t >= remote index_t
+    /// Local index_t >= remote index_t, and the same root at an equal t
     Current,
-    /// Remote index_t > local index_t, needs reload
+    /// Remote index_t > local index_t, or another root at the same t; needs reload
     Stale,
 }
 
@@ -1129,6 +1350,16 @@ enum LoadState {
     },
 }
 
+/// A leader's error as its waiters get it. `ApiError` isn't `Clone`, so
+/// waiters share an `ApiError::Http` carrying its status and message; the
+/// leader itself returns the original error.
+fn shared_load_error(shared: Arc<ApiError>) -> ApiError {
+    match shared.as_ref() {
+        ApiError::Http { status, message } => ApiError::http(*status, message),
+        other => ApiError::http(other.status_code(), other.to_string()),
+    }
+}
+
 // ============================================================================
 // LoadingLeaderGuard - cancellation safety for single-flight loads
 // ============================================================================
@@ -1146,9 +1377,10 @@ enum LoadState {
 ///
 /// On drop-before-publish this guard reclaims the orphaned slot. Removing the
 /// entry drops the queued waiter `oneshot` senders, so parked waiters receive
-/// `RecvError` (surfaced as `ApiError::internal("load cancelled")`) and the
-/// next caller re-elects a fresh leader. The leader calls [`Self::disarm`]
-/// once it has published (success or error), making normal completion a no-op.
+/// `RecvError` and go round again: one leads a fresh load and the rest join it.
+/// A waiter's own request is still live, so it never fails for its leader's
+/// cancellation. The leader calls [`Self::disarm`] once it has published
+/// (success or error), making normal completion a no-op.
 struct LoadingLeaderGuard {
     entries: Arc<RwLock<HashMap<LedgerId, LoadState>>>,
     alias: LedgerId,
@@ -1206,9 +1438,9 @@ impl Drop for LoadingLeaderGuard {
 /// permanently stalls future `reload`s and `current_t` for that ledger.
 ///
 /// On drop-before-publish this guard evicts its own orphaned slot (generation
-/// match), dropping the waiter senders so parked reloaders get `RecvError`
-/// (surfaced as `ApiError::internal("reload cancelled")`). Eviction is safe —
-/// the next query cold-loads the ledger fresh — and avoids re-inserting after a
+/// match), dropping the waiter senders so parked reloaders get `RecvError`;
+/// they find nothing left to reload and return. Eviction is safe — the next
+/// query cold-loads the ledger fresh — and avoids re-inserting after a
 /// concurrent `disconnect`/shutdown. The leader calls [`Self::disarm`] once it
 /// has published.
 struct ReloadLeaderGuard {
@@ -1346,10 +1578,13 @@ async fn prefetch_novelty_translation(
     if dict_novelty.subjects.is_empty() && dict_novelty.strings.is_empty() {
         return;
     }
+    let wants = store.novelty_reverse_wants(
+        dict_novelty.subjects.iter_entries(),
+        dict_novelty.strings.iter_values(),
+    );
     let outcome = store
-        .prefetch_novelty_reverse_wants(
-            dict_novelty.subjects.iter_entries(),
-            dict_novelty.strings.iter_values(),
+        .prefetch_wants(
+            wants,
             fluree_db_binary_index::read::need_fetch::DEFAULT_FETCH_WIDTH,
         )
         .await;
@@ -1384,10 +1619,10 @@ async fn prefetch_novelty_dict_probes(
             _ => {}
         }
     }
+    let wants = store.novelty_reverse_wants(subjects.into_iter(), strings.into_iter());
     let outcome = store
-        .prefetch_novelty_reverse_wants(
-            subjects.into_iter(),
-            strings.into_iter(),
+        .prefetch_wants(
+            wants,
             fluree_db_binary_index::read::need_fetch::DEFAULT_FETCH_WIDTH,
         )
         .await;
@@ -1412,22 +1647,35 @@ async fn prefetch_novelty_dict_probes(
 /// 404 on a fresh branch that hasn't yet had its own index built.
 ///
 /// `prev` is the store this load replaces, if any (a reload of a cached
-/// ledger); artifacts the new root shares with it are carried over.
+/// ledger); artifacts the new root shares with it are carried over. `root` is
+/// the index root the state load already decoded ([`decode_index_root`]), if
+/// any.
+/// Decode an index root once for both consumers: the snapshot's metadata
+/// (stats and schema move into it) and, kept, the rest of the root for
+/// [`load_and_attach_binary_store`].
+pub(crate) fn decode_index_root(
+    id: &ContentId,
+    bytes: Vec<u8>,
+) -> fluree_db_ledger::Result<(LedgerSnapshot, IndexRoot)> {
+    let invalid = |e: std::io::Error| {
+        fluree_db_core::Error::invalid_index(format!("index root: FIR6 decode: {e}"))
+    };
+    let mut root = IndexRoot::decode(&bytes).map_err(invalid)?;
+    let meta = root.take_snapshot_metadata(id).map_err(invalid)?;
+    Ok((LedgerSnapshot::new_meta(meta)?, root))
+}
+
 pub(crate) async fn load_and_attach_binary_store(
     backend: &StorageBackend,
     nameservice: &dyn fluree_db_nameservice::NameServiceLookup,
     state: &mut LedgerState,
-    cache_dir: &std::path::Path,
     leaflet_cache: Option<Arc<LeafletCache>>,
     prev: Option<&BinaryIndexStore>,
+    root: Option<DecodedIndexRoot<IndexRoot>>,
 ) -> std::result::Result<Option<Arc<BinaryIndexStore>>, ApiError> {
     let record = match state.ns_record.as_ref() {
-        Some(r) => r,
-        None => return Ok(None),
-    };
-    let index_cid = match record.index_head_id.as_ref() {
-        Some(cid) => cid.clone(),
-        None => return Ok(None),
+        Some(r) if r.index_head_id.is_some() => r,
+        _ => return Ok(None),
     };
 
     // Branch-aware store: walks branch ancestry on read miss so a fresh
@@ -1438,34 +1686,74 @@ pub(crate) async fn load_and_attach_binary_store(
     let cs: Arc<dyn ContentStore> =
         fluree_db_nameservice::branched_content_store_for_record(backend, nameservice, record)
             .await?;
-    let root_started = Instant::now();
-    let bytes = cs
-        .get(&index_cid)
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to read index root: {e}")))?;
-    let root_read_us = root_started.elapsed().as_micros() as u64;
-    let decode_started = Instant::now();
+    attach_binary_store_from(cs, state, leaflet_cache, prev, root).await
+}
 
-    // Decode FIR6 root metadata to populate snapshot watermarks.
-    // `LedgerSnapshot::from_root_bytes` only parses the header; watermarks are needed for
-    // DictNovelty/DictOverlay correctness (especially bound-object filters and overlay merges).
-    let root = fluree_db_binary_index::IndexRoot::decode(&bytes)
-        .map_err(|e| ApiError::internal(format!("failed to decode FIR6 root: {e}")))?;
-    tracing::debug!(
-        target: "fluree::open",
-        ledger = %record.ledger_id,
-        bytes = bytes.len(),
-        root_read_us,
-        root_decode_us = decode_started.elapsed().as_micros() as u64,
-        "binary index root loaded"
-    );
+/// [`load_and_attach_binary_store`] reading the index through `cs`: for a
+/// state whose index does not live in its record's own namespace (a
+/// reasoning index's), or one whose branch is not yet visible to lookups,
+/// as during a restore.
+pub(crate) async fn attach_binary_store_from(
+    cs: Arc<dyn ContentStore>,
+    state: &mut LedgerState,
+    leaflet_cache: Option<Arc<LeafletCache>>,
+    prev: Option<&BinaryIndexStore>,
+    root: Option<DecodedIndexRoot<IndexRoot>>,
+) -> std::result::Result<Option<Arc<BinaryIndexStore>>, ApiError> {
+    let store = attach_binary_store_only(cs, state, leaflet_cache, prev, root).await?;
+    // Now that novelty's index is known, what the commits staged by value it
+    // holds retract of big integers can be read.
+    fluree_db_transact::resolve_by_value_retractions(state).await?;
+    Ok(store)
+}
+
+/// [`attach_binary_store_from`] without reading what novelty's commits
+/// staged by value retract.
+async fn attach_binary_store_only(
+    cs: Arc<dyn ContentStore>,
+    state: &mut LedgerState,
+    leaflet_cache: Option<Arc<LeafletCache>>,
+    prev: Option<&BinaryIndexStore>,
+    root: Option<DecodedIndexRoot<IndexRoot>>,
+) -> std::result::Result<Option<Arc<BinaryIndexStore>>, ApiError> {
+    let record = match state.ns_record.as_ref() {
+        Some(r) => r,
+        None => return Ok(None),
+    };
+    let index_cid = match record.index_head_id.as_ref() {
+        Some(cid) => cid.clone(),
+        None => return Ok(None),
+    };
+    let root = match root {
+        Some((id, root)) if id == index_cid => root,
+        _ => {
+            let root_started = Instant::now();
+            let bytes = cs
+                .get(&index_cid)
+                .await
+                .map_err(|e| ApiError::internal(format!("failed to read index root: {e}")))?;
+            let root_read_us = root_started.elapsed().as_micros() as u64;
+            let decode_started = Instant::now();
+            let root = IndexRoot::decode(&bytes)
+                .map_err(|e| ApiError::internal(format!("failed to decode FIR6 root: {e}")))?;
+            tracing::debug!(
+                target: "fluree::open",
+                ledger = %record.ledger_id,
+                bytes = bytes.len(),
+                root_read_us,
+                root_decode_us = decode_started.elapsed().as_micros() as u64,
+                "binary index root loaded"
+            );
+            root
+        }
+    };
 
     let mut store = BinaryIndexStore::load_from_root_v6_reusing(
         Arc::clone(&cs),
         &root,
-        cache_dir,
         leaflet_cache,
         prev,
+        None,
     )
     .await
     .map_err(|e| ApiError::internal(format!("failed to load binary index: {e}")))?;
@@ -1483,6 +1771,10 @@ pub(crate) async fn load_and_attach_binary_store(
             tracing::debug!("loaded schema from FIR6 root");
         }
     }
+    fill_graph_stats(state, &store, root.stats_store.as_ref(), &index_cid, prev).await;
+    if state.snapshot.index_root_id() == Some(&index_cid) {
+        attach_store_class_stats(&mut state.snapshot, &store, root.index_t).await;
+    }
     state.dict_novelty = Arc::new(DictNovelty::with_watermarks(
         state.snapshot.subject_watermarks.clone(),
         state.snapshot.string_watermark,
@@ -1491,6 +1783,12 @@ pub(crate) async fn load_and_attach_binary_store(
     // Sync namespace codes between store and snapshot (bimap validation).
     crate::ns_helpers::sync_store_and_snapshot_ns(&mut store, Arc::make_mut(&mut state.snapshot))?;
 
+    let arc_store = Arc::new(fluree_db_transact::store_without_dropped_graphs(
+        store,
+        &state.snapshot.graph_registry,
+    ));
+    install_link_base(state, &arc_store)?;
+
     // Re-populate DictNovelty from already-loaded novelty flakes, but *only* for
     // entries not present in the persisted dictionaries (canonical IDs must win).
     //
@@ -1498,11 +1796,11 @@ pub(crate) async fn load_and_attach_binary_store(
     if !state.novelty.is_empty() {
         let novelty = state.novelty.as_ref();
         #[cfg(any(target_arch = "wasm32", feature = "residency"))]
-        prefetch_novelty_dict_probes(&store, novelty).await;
+        prefetch_novelty_dict_probes(&arc_store, novelty).await;
         let dn = Arc::make_mut(&mut state.dict_novelty);
         fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
             dn,
-            Some(&store),
+            Some(&arc_store),
             novelty.iter_flakes(fluree_db_core::IndexType::Post),
         )
         .map_err(|e| ApiError::internal(format!("populate_dict_novelty_safe: {e}")))?;
@@ -1511,10 +1809,6 @@ pub(crate) async fn load_and_attach_binary_store(
     let novelty_t = state.novelty.t;
     Arc::make_mut(&mut state.dict_novelty).mark_covered_through(novelty_t);
 
-    let arc_store = Arc::new(fluree_db_transact::store_without_dropped_graphs(
-        store,
-        &state.snapshot.graph_registry,
-    ));
     crate::runtime_dicts::reseed_runtime_small_dicts(state, &arc_store);
     let ns_fallback = Some(state.snapshot.shared_namespaces());
     let provider = BinaryRangeProvider::new(
@@ -1527,13 +1821,6 @@ pub(crate) async fn load_and_attach_binary_store(
     // loaded BinaryIndexStore, DictNovelty, and runtime dictionary state.
     let snap = Arc::make_mut(&mut state.snapshot);
     snap.range_provider = Some(Arc::new(provider));
-    // Plumb the CAS handle so arena-backed annotation reads can resolve
-    // `AnnotationIndexRoot.{forward,reverse}_branch_cid`. Mirror of the
-    // identical line in `apply_index_v2` — fresh-load path needs the
-    // same wiring as the cache-update path or `has_arena_reader()`
-    // would always be false on snapshots loaded outside the
-    // LedgerManager handle path.
-    snap.content_store = Some(Arc::clone(&cs));
 
     // Also attach the type-erased store to the state so transaction staging
     // (which clones LedgerState under the write lock) can construct
@@ -1544,6 +1831,199 @@ pub(crate) async fn load_and_attach_binary_store(
     Ok(Some(arc_store))
 }
 
+/// Point novelty's reification links at the index `store` serves, deriving
+/// the links of commits applied before it was known. A ledger whose index
+/// never held an annotation already has its base.
+/// Fill the snapshot's per-graph stats from its root's statistics store.
+/// They serve optimizations only, so a store that cannot be read leaves them
+/// unknown, which every reader declines on, rather than failing the load.
+async fn fill_graph_stats(
+    state: &mut LedgerState,
+    store: &BinaryIndexStore,
+    refs: Option<&fluree_db_binary_index::StatsStoreRefs>,
+    index_cid: &ContentId,
+    prev: Option<&BinaryIndexStore>,
+) {
+    if !state.snapshot.needs_graph_stats() || state.snapshot.index_root_id() != Some(index_cid) {
+        return;
+    }
+    if let Some(graphs) = read_graph_stats(store, refs, index_cid, prev, None).await {
+        Arc::make_mut(&mut state.snapshot).fill_graph_stats(graphs);
+    }
+}
+
+/// Attach what an index's statistics store keeps of `snapshot`'s class
+/// stats, when it keeps the per-graph tables ([`attach_class_stats`]),
+/// through `store`. Every loader of a root that attaches its store calls
+/// this, but the live install, which reads before its lock and forgets
+/// under it.
+pub(crate) async fn attach_store_class_stats(
+    snapshot: &mut Arc<LedgerSnapshot>,
+    store: &BinaryIndexStore,
+    index_t: i64,
+) {
+    let Some(cs) = store.content_store() else {
+        return;
+    };
+    if !store.class_tables_in_store() {
+        return;
+    }
+    attach_class_stats(Arc::make_mut(snapshot), store.class_tables(), cs, index_t).await;
+}
+
+/// Attach what a root's class family (`tables`) keeps of `snapshot`'s
+/// class stats: the ledger-wide union if the family keeps it, where the
+/// per-graph tables are found once read, and the tables of the graphs
+/// dropped after the index, which leave the union. A union that cannot be
+/// read stays unknown, which a class-scoped policy refuses; a dropped
+/// graph's table that cannot be read leaves the union as it was.
+pub(crate) async fn attach_class_stats(
+    snapshot: &mut LedgerSnapshot,
+    tables: &fluree_db_binary_index::read::class_tables::ClassTables,
+    cs: &Arc<dyn ContentStore>,
+    index_t: i64,
+) {
+    use fluree_db_binary_index::format::class_store::UNION_GRAPH;
+    if !tables.in_store() {
+        return;
+    }
+    let keys = snapshot.stats_predicate_keys().clone();
+    if snapshot.needs_class_union() {
+        match tables.load(cs.as_ref(), None, &[UNION_GRAPH], &keys).await {
+            Ok(_) => {
+                if let Some(union) = tables.cached(UNION_GRAPH, &keys) {
+                    snapshot.fill_class_union(union.to_vec());
+                }
+            }
+            Err(e) => tracing::warn!(
+                index = ?snapshot.index_root_id(),
+                error = %e,
+                "class store unreadable; class union left unknown"
+            ),
+        }
+    }
+    snapshot.set_class_table_source(Some(Arc::new(
+        fluree_db_binary_index::read::class_tables::StoredClassTables::new(
+            tables.clone(),
+            Arc::clone(cs),
+        ),
+    )));
+    let dropped = snapshot.graph_registry.dropped_after(index_t);
+    if !dropped.is_empty() {
+        snapshot.read_class_tables(&dropped).await;
+        snapshot.forget_graph_stats(&dropped);
+    }
+}
+
+/// The graphs dropped after `index_t`, numbered as the incoming `root`
+/// registry numbers them: its own, and the `head`'s carried by IRI, as an
+/// install carries them. Reads the drop records only, never the registries
+/// whole.
+fn dropped_after_index(
+    root: &fluree_db_core::GraphRegistry,
+    head: &fluree_db_core::GraphRegistry,
+    index_t: i64,
+) -> Vec<fluree_db_core::GraphId> {
+    let mut dropped = root.dropped_after(index_t);
+    dropped.extend(
+        head.dropped_after(index_t)
+            .into_iter()
+            .filter_map(|g_id| root.droppable_graph_of(head, g_id)),
+    );
+    dropped.sort_unstable();
+    dropped.dedup();
+    dropped
+}
+
+/// Take the class tables of the graphs dropped after the index out of the
+/// snapshot's ledger-wide union, when the index keeps them in its statistics
+/// store, from what has been read of them (each once:
+/// [`LedgerSnapshot::forget_graph_stats`]). No I/O: read them first.
+fn forget_dropped_class_union(snapshot: &mut Arc<LedgerSnapshot>, index_t: i64) {
+    if !snapshot
+        .stats
+        .as_ref()
+        .is_some_and(|s| s.class_placement.detail_in_store())
+    {
+        return;
+    }
+    let dropped = snapshot.graph_registry.dropped_after(index_t);
+    if !dropped.is_empty() {
+        Arc::make_mut(snapshot).forget_graph_stats(&dropped);
+    }
+}
+
+/// Fill the snapshot's ledger-wide class union from its root's statistics
+/// store, when the root keeps it there. One that cannot be read stays
+/// unknown, which the planner estimates around and a class-scoped policy
+/// refuses to evaluate without.
+async fn fill_class_union(
+    snapshot: &mut LedgerSnapshot,
+    store: &BinaryIndexStore,
+    written: Option<&fluree_db_binary_index::read::written::WrittenObjects>,
+) {
+    use fluree_db_binary_index::format::class_store::UNION_GRAPH;
+    if !snapshot.needs_class_union() {
+        return;
+    }
+    let keys = snapshot.stats_predicate_keys().clone();
+    let union = match store
+        .load_class_tables(&[UNION_GRAPH], &keys, written)
+        .await
+    {
+        Ok(()) => store.class_table(UNION_GRAPH, &keys),
+        Err(e) => {
+            tracing::warn!(
+                index = ?snapshot.index_root_id(),
+                error = %e,
+                "class store unreadable; class union left unknown"
+            );
+            None
+        }
+    };
+    if let Some(union) = union {
+        snapshot.fill_class_union(union.to_vec());
+    }
+}
+
+/// The per-graph stats in a root's statistics store, or `None` (logged) when
+/// it cannot be read.
+async fn read_graph_stats(
+    store: &BinaryIndexStore,
+    refs: Option<&fluree_db_binary_index::StatsStoreRefs>,
+    index_cid: &ContentId,
+    prev: Option<&BinaryIndexStore>,
+    written: Option<&fluree_db_binary_index::read::written::WrittenObjects>,
+) -> Option<Vec<fluree_db_core::index_stats::GraphStatsEntry>> {
+    match store.graph_stats(refs?, prev, written).await {
+        Ok(graphs) => Some(graphs),
+        Err(e) => {
+            tracing::warn!(
+                index = %index_cid,
+                error = %e,
+                "statistics store unreadable; per-graph stats left unknown"
+            );
+            None
+        }
+    }
+}
+
+fn install_link_base(
+    state: &mut LedgerState,
+    store: &Arc<BinaryIndexStore>,
+) -> Result<Vec<fluree_db_core::Flake>> {
+    if !state.snapshot.has_annotations {
+        return Ok(Vec::new());
+    }
+    let base = fluree_db_novelty::LinkBase::new(
+        Arc::new(fluree_db_query::IndexAttachments::new(Arc::clone(store))),
+        state.snapshot.t,
+    );
+    Arc::make_mut(&mut state.novelty)
+        .set_attachment_base(base)
+        .map_err(|e| ApiError::internal(format!("derive reification links: {e}")))
+}
+
 // ============================================================================
 // LedgerManager - Connection-level cache
 // ============================================================================
@@ -1552,33 +2032,6 @@ pub(crate) async fn load_and_attach_binary_store(
 ///
 /// Provides single-flight loading (concurrent requests share one I/O operation)
 /// and idle eviction.
-/// Coverage envelope returned alongside the running ledger's
-/// attachment events.
-///
-/// Distinguishes "we walked every commit since genesis" (safe to
-/// publish as `Authoritative`) from "we only have the post-index
-/// tail" (must be merged with a base arena via `Augment`).
-#[derive(Debug, Clone, Copy)]
-pub enum RunningCoverage {
-    /// Snapshot.t == 0: no index has ever run, so the running
-    /// `AttachmentNovelty` was built by walking every commit since
-    /// genesis. Provider can return `Authoritative`.
-    Authoritative,
-    /// Snapshot.t > 0: an index has run. The running
-    /// `AttachmentNovelty` may be the full history (continuously-
-    /// running ledger) or only the post-index tail (after a
-    /// reload). We can't distinguish, so the provider must return
-    /// `Augment`.
-    Augment,
-}
-
-/// Result of `LedgerManager::try_running_attachment_events`.
-#[derive(Debug, Clone)]
-pub struct RunningAttachmentEvents {
-    pub coverage: RunningCoverage,
-    pub events: Vec<(fluree_db_core::EdgeKey, fluree_db_core::Sid, i64, bool)>,
-}
-
 pub struct LedgerManager {
     /// Cached ledger handles + loading state
     ///
@@ -1601,13 +2054,61 @@ pub struct LedgerManager {
     /// Highest commit `t` reported per alias by head-advancing
     /// components outside this manager's own load/commit pipeline
     /// (see [`Self::note_head_advance`]). [`Self::get_or_load`]
-    /// treats a cached handle behind its alias's watermark as stale.
+    /// brings a cached handle behind its alias's watermark up to it.
     /// A `std::sync` lock: both sides are sub-microsecond map
     /// operations with no `.await` inside the critical section.
     head_watermarks: std::sync::RwLock<HashMap<LedgerId, i64>>,
+    /// The storage roots of ledgers graph-source queries have checked their
+    /// indexes against, `None` for a name nothing holds; see
+    /// [`Self::remembered_root`]. Cleared, by [`Self::forget_root`] and
+    /// [`Self::forget_roots`], whenever an event says a ledger was created,
+    /// dropped or replaced, and by a disconnect.
+    source_roots: std::sync::RwLock<SourceRoots>,
+}
+
+/// [`LedgerManager::source_roots`], with the count of clears so far: a root
+/// looked up before a clear is not remembered after it.
+#[derive(Default)]
+struct SourceRoots {
+    roots: HashMap<LedgerId, Option<fluree_db_core::StorageRoot>>,
+    clears: u64,
 }
 
 impl LedgerManager {
+    /// Hold `handoff`, the root a build in this process is about to publish
+    /// as `root_id` for `ledger_id`, for the install of that root on the
+    /// ledger's cached handle: the install then reads none of it back. An
+    /// offer for a ledger not cached here is dropped.
+    pub fn offer_index(
+        &self,
+        ledger_id: &LedgerId,
+        root_id: &ContentId,
+        handoff: Arc<fluree_db_binary_index::read::written::IndexHandoff>,
+    ) {
+        let Ok(entries) = self.entries.try_read() else {
+            return;
+        };
+        let handle = match entries.get(ledger_id) {
+            Some(LoadState::Ready(handle) | LoadState::Reloading { handle, .. }) => handle.clone(),
+            _ => return,
+        };
+        drop(entries);
+        handle.offer_index(root_id.clone(), handoff);
+    }
+
+    /// Withdraw the offer of `root_id` for `ledger_id` ([`Self::offer_index`]),
+    /// whose publish failed.
+    pub fn withdraw_index(&self, ledger_id: &LedgerId, root_id: &ContentId) {
+        let Ok(entries) = self.entries.try_read() else {
+            return;
+        };
+        if let Some(LoadState::Ready(handle) | LoadState::Reloading { handle, .. }) =
+            entries.get(ledger_id)
+        {
+            handle.withdraw_index_offer(root_id);
+        }
+    }
+
     /// Get the shared leaflet cache (if configured).
     pub fn leaflet_cache(&self) -> Option<&Arc<LeafletCache>> {
         self.config.leaflet_cache.as_ref()
@@ -1621,13 +2122,77 @@ impl LedgerManager {
     ) -> Self {
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
-            backend,
+            backend: crate::with_artifact_cache(backend, Some(&config)),
             nameservice_mode: nameservice,
             config,
             shutdown: AtomicBool::new(false),
             load_generation: AtomicU64::new(0),
             head_watermarks: std::sync::RwLock::new(HashMap::new()),
+            source_roots: std::sync::RwLock::new(SourceRoots::default()),
         }
+    }
+
+    /// The storage root remembered for `ledger_id`, if any: `Some(None)`
+    /// when the name held no ledger when last looked up.
+    pub fn remembered_root(
+        &self,
+        ledger_id: &LedgerId,
+    ) -> Option<Option<fluree_db_core::StorageRoot>> {
+        self.source_roots
+            .read()
+            .expect("source root lock never poisoned")
+            .roots
+            .get(ledger_id)
+            .cloned()
+    }
+
+    /// A token for [`Self::remember_root`], taken before the lookup whose
+    /// result it remembers.
+    pub fn root_epoch(&self) -> u64 {
+        self.source_roots
+            .read()
+            .expect("source root lock never poisoned")
+            .clears
+    }
+
+    /// Remember `root` for `ledger_id`, unless anything was forgotten since
+    /// `epoch` was taken: the lookup may have read the ledger the clear was
+    /// about.
+    pub fn remember_root(
+        &self,
+        epoch: u64,
+        ledger_id: &LedgerId,
+        root: Option<fluree_db_core::StorageRoot>,
+    ) {
+        let mut source_roots = self
+            .source_roots
+            .write()
+            .expect("source root lock never poisoned");
+        if source_roots.clears == epoch {
+            source_roots.roots.insert(ledger_id.clone(), root);
+        }
+    }
+
+    /// Forget `ledger_id`'s root: a ledger was created, dropped or replaced
+    /// under its name.
+    pub fn forget_root(&self, ledger_id: &LedgerId) {
+        let mut source_roots = self
+            .source_roots
+            .write()
+            .expect("source root lock never poisoned");
+        source_roots.clears += 1;
+        source_roots.roots.remove(ledger_id);
+    }
+
+    /// Forget every root: events were missed, or a snapshot replaced the
+    /// state they described.
+    pub fn forget_roots(&self) {
+        let mut source_roots = self
+            .source_roots
+            .write()
+            .expect("source root lock never poisoned");
+        source_roots.clears += 1;
+        source_roots.roots.clear();
     }
 
     /// Record that `ledger_id`'s authoritative commit head reached
@@ -1639,8 +2204,10 @@ impl LedgerManager {
     /// that advance heads outside that pipeline (a raft state
     /// machine applying replicated commits) call it synchronously
     /// at each advance, upholding the invariant that whoever moves
-    /// a head keeps this cache coherent. Cache hits behind the
-    /// watermark reload; the reload cost stays on the read path.
+    /// a head keeps this cache coherent. A read that finds its cached
+    /// handle behind the watermark brings it up by the commits it
+    /// lacks, or waits for the catch-up already doing so; that cost
+    /// stays on the read path.
     pub fn note_head_advance(&self, ledger_id: &LedgerId, commit_t: i64) {
         let mut watermarks = self
             .head_watermarks
@@ -1649,6 +2216,35 @@ impl LedgerManager {
         let entry = watermarks.entry(ledger_id.clone()).or_insert(commit_t);
         if *entry < commit_t {
             *entry = commit_t;
+        }
+    }
+
+    /// Replace every head watermark with `heads`. A snapshot install's
+    /// state is the whole truth: a ledger dropped in it has no head, and one
+    /// recreated under its name may sit below the watermark the dropped one
+    /// left, which [`Self::note_head_advance`] would keep.
+    pub fn reset_head_watermarks(&self, heads: impl IntoIterator<Item = (LedgerId, i64)>) {
+        let mut watermarks = self
+            .head_watermarks
+            .write()
+            .expect("head watermark lock never poisoned: no panics inside critical section");
+        *watermarks = heads.into_iter().collect();
+    }
+
+    /// Check every cached ledger against the nameservice as a notification
+    /// for it would: one dropped since is evicted, and one whose name now
+    /// holds another activation is reloaded.
+    pub async fn reconcile_cached(&self) {
+        self.forget_roots();
+        let cached: Vec<LedgerId> = self.entries.read().await.keys().cloned().collect();
+        for ledger_id in cached {
+            let notify = NsNotify {
+                ledger_id: ledger_id.clone(),
+                record: None,
+            };
+            if let Err(e) = self.notify(notify).await {
+                tracing::warn!(%ledger_id, error = %e, "could not reconcile a cached ledger");
+            }
         }
     }
 
@@ -1669,105 +2265,44 @@ impl LedgerManager {
         &self.config
     }
 
-    /// Compare the cached handle's `t` against the alias's head
-    /// watermark ([`Self::note_head_advance`]) and report whether
-    /// the cache is behind.
-    ///
-    /// A pure in-memory comparison — no nameservice involvement, so
-    /// it costs the same under every nameservice implementation. An
-    /// alias with no watermark is never stale: its heads only move
-    /// through this manager's own pipeline, which keeps the cache
-    /// coherent by construction.
-    async fn cached_handle_is_stale(&self, handle: &LedgerHandle) -> bool {
-        let cached_t = handle.t().await;
-        let watermark = self
-            .head_watermarks
-            .read()
-            .expect("head watermark lock never poisoned: no panics inside critical section")
-            .get(handle.id())
-            .copied();
-        matches!(watermark, Some(w) if w > cached_t)
+    /// Whether `handle` holds every commit up to `target`, the head
+    /// watermark ([`Self::note_head_advance`]) a read found when it
+    /// arrived. Without one the alias's heads move only through this
+    /// manager's own pipeline, which keeps the cache coherent by
+    /// construction.
+    async fn holds(handle: &LedgerHandle, target: Option<i64>) -> bool {
+        match target {
+            Some(target) => handle.t().await >= target,
+            None => true,
+        }
     }
 
-    /// Snapshot the running ledger's attachment-event delta in the
-    /// shape the indexer's arena builder expects, plus the coverage
-    /// envelope describing what the events span.
-    ///
-    /// Returns `None` when:
-    /// - the ledger isn't currently loaded into this manager (no
-    ///   running overlay to snapshot — the indexer treats this as
-    ///   "delta unknown" and defensively drops any base arena),
-    /// - the ledger is loading (we don't block the indexer's job
-    ///   dispatch on a load).
-    ///
-    /// Returns `Some(vec)` (possibly empty) when the snapshot was
-    /// observed cleanly — the empty case explicitly asserts "no
-    /// events since the base arena," which the indexer treats as
-    /// "delta is empty" and seals an authoritative (unchanged)
-    /// arena.
-    pub async fn try_running_attachment_events(
-        &self,
-        ledger_id: &LedgerId,
-    ) -> Option<RunningAttachmentEvents> {
-        let handle = self.ready_handle(ledger_id).await?;
-        let view = handle.snapshot().await;
-        // Coverage heuristic: when the snapshot's `t` is zero, no
-        // index has ever run on this ledger, so the running
-        // `AttachmentNovelty` was built by walking every commit
-        // since genesis — it carries the complete event history.
-        // Once `snapshot.t > 0`, we can't distinguish a continuously-
-        // running ledger (full history preserved across reindexes)
-        // from a reloaded one (only post-index tail in the overlay),
-        // so the safe call is `Augment`.
-        let coverage = if view.snapshot.t == 0 {
-            RunningCoverage::Authoritative
-        } else {
-            RunningCoverage::Augment
+    /// Bring `handle` up to `target` ([`Self::holds`]) by the commits it
+    /// lacks, through the same plan as [`Self::notify`], or wait for the
+    /// catch-up already in flight on it. `false` when the handle is still
+    /// behind afterwards: it was evicted, or the record was behind `target`.
+    async fn catch_up(&self, handle: &LedgerHandle, target: Option<i64>) -> Result<bool> {
+        if Self::holds(handle, target).await {
+            return Ok(true);
+        }
+        let _in_flight = handle.inner.catch_up.lock().await;
+        if Self::holds(handle, target).await {
+            return Ok(true);
+        }
+        let notify = NsNotify {
+            ledger_id: handle.id().clone(),
+            record: None,
         };
-        let events: Vec<_> = view.novelty.attachments.iter_event_pairs().collect();
-        Some(RunningAttachmentEvents { coverage, events })
-    }
-
-    /// Side-effect-free variant of `get_or_load` +
-    /// [`Self::try_running_attachment_events`] for a ledger that is NOT
-    /// resident in the cache: load a transient `LedgerState` straight from
-    /// the backend (never inserted into the cache — cache insertion from a
-    /// background context disturbs the running handle's novelty
-    /// bookkeeping; see
-    /// `it_select_star_novelty_retract::expansion_applies_novelty_retractions`)
-    /// and snapshot its attachment events. The load replays every
-    /// post-index commit into the transient novelty, so a never-indexed
-    /// ledger yields the complete event history (`Authoritative` at
-    /// `snapshot.t == 0`) — exactly what a first background index build
-    /// needs to seal an authoritative arena for a write-only ingest flow.
-    pub async fn transient_attachment_events(
-        &self,
-        ledger_id: &LedgerId,
-    ) -> Option<RunningAttachmentEvents> {
-        let canonical_alias = ledger_id.clone();
-        let state = LedgerState::load(&self.nameservice_mode, &canonical_alias, &self.backend)
-            .await
-            .ok()?;
-        // Same coverage heuristic as `try_running_attachment_events`: a
-        // fresh load at snapshot.t == 0 walked every commit since genesis.
-        let coverage = if state.snapshot.t == 0 {
-            RunningCoverage::Authoritative
-        } else {
-            RunningCoverage::Augment
-        };
-        let events: Vec<_> = state.novelty.attachments.iter_event_pairs().collect();
-        Some(RunningAttachmentEvents { coverage, events })
+        let planned_on = handle.line();
+        let result = self
+            .notify_handle(handle.clone(), notify, planned_on)
+            .await?;
+        Ok(result != NotifyResult::Evicted && Self::holds(handle, target).await)
     }
 
     /// Return a read-only `LedgerView` for a currently-loaded ledger
     /// without forcing a load. Returns `None` when the ledger isn't
     /// in the cache.
-    ///
-    /// Used by `ApiAttachmentEventsProvider`'s bulk-import seal path:
-    /// when the running overlay reports no events but the snapshot's
-    /// sticky bit says annotations exist (the post-import state),
-    /// the provider needs the snapshot + range_provider to scan the
-    /// base index for `f:reifies*` flakes itself.
     pub async fn get_loaded_view(&self, ledger_id: &LedgerId) -> Option<LedgerView> {
         let handle = self.ready_handle(ledger_id).await?;
         Some(handle.snapshot().await)
@@ -1812,98 +2347,155 @@ impl LedgerManager {
     ///
     /// Uses single-flight pattern: concurrent requests for same ledger ID
     /// will share one load operation, not stampede.
-    ///
-    /// The ledger_id is normalized to canonical form (e.g., "mydb" -> "mydb:main")
-    /// before caching to ensure consistent cache keys regardless of input form.
     pub async fn get_or_load(&self, ledger_id: &LedgerId) -> Result<LedgerHandle> {
-        // Normalize ledger_id to canonical form for consistent cache keys
-        // This ensures "mydb" and "mydb:main" use the same cache entry
+        // The head this node had applied when the request arrived. Commits
+        // applied after it are not waited for, so a reader never chases
+        // a head that steady writes keep moving.
+        let target = self.head_watermark(ledger_id);
+        if let Some(handle) = self.cached_handle(ledger_id).await? {
+            if Self::holds(&handle, target).await {
+                return Ok(handle);
+            }
+        }
+        // Boxed so the ledger lifecycle (catch-up, cold load, index install)
+        // stays out of every caller's future: inlined, it nests past rustc's
+        // layout depth limit in downstream crates.
+        Box::pin(self.acquire(ledger_id, target)).await
+    }
+
+    /// The cached handle a request may be served from, or the error of a
+    /// failed load still inside its retry window. Releases the `entries`
+    /// guard before returning ([`Self::ready_handle`]).
+    async fn cached_handle(&self, ledger_id: &LedgerId) -> Result<Option<LedgerHandle>> {
+        let entries = self.entries.read().await;
+        let cached = match entries.get(ledger_id) {
+            // A reload in flight serves the state it replaces.
+            Some(LoadState::Ready(handle) | LoadState::Reloading { handle, .. }) => {
+                Ok(Some(handle.clone()))
+            }
+            Some(LoadState::Failed { error, retry_at }) if Instant::now() < *retry_at => {
+                Err(ApiError::http(error.status_code(), error.to_string()))
+            }
+            _ => Ok(None),
+        };
+        drop(entries);
+        cached
+    }
+
+    /// [`Self::get_or_load`] for a ledger that is not cached at `target`:
+    /// catch the cached handle up, or join or lead its load.
+    async fn acquire(&self, ledger_id: &LedgerId, target: Option<i64>) -> Result<LedgerHandle> {
         let canonical_alias = ledger_id.clone();
 
-        // Fast path: already loaded
-        {
-            let entries = self.entries.read().await;
-            if let Some(LoadState::Ready(handle)) = entries.get(&canonical_alias) {
-                let handle = handle.clone();
-                drop(entries);
-                if !self.cached_handle_is_stale(&handle).await {
-                    return Ok(handle);
+        // A pass returns, or ends with this caller leading a load. It repeats
+        // when the load this caller joined ended without a result — its
+        // leader was cancelled or its entry evicted. This caller's request is
+        // still live, so it joins or leads the next load. It also repeats
+        // when another caller's load published a handle: that load sampled
+        // its head when it began, so the handle is checked against the
+        // target like any cached one.
+        let generation = loop {
+            if let Some(handle) = self.cached_handle(&canonical_alias).await? {
+                match self.catch_up(&handle, target).await {
+                    Ok(true) => return Ok(handle),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::debug!(alias = %canonical_alias, %error, "ledger.catch_up.failed");
+                    }
                 }
-                // Stale: fall through to the load path, which will
-                // re-fetch from nameservice + backend.
-                self.entries.write().await.remove(&canonical_alias);
-            } else if let Some(LoadState::Reloading { handle, .. }) = entries.get(&canonical_alias)
-            {
-                // Handle is valid even during reload
-                return Ok(handle.clone());
-            } else if let Some(LoadState::Failed { error, retry_at }) =
-                entries.get(&canonical_alias)
-            {
-                if Instant::now() < *retry_at {
-                    return Err(ApiError::http(error.status_code(), error.to_string()));
+                // Still behind: evict it and fall through to the load
+                // path — if it is still the entry. The catch-up waited on
+                // the handle's locks, and meanwhile another caller may
+                // have evicted it and begun a load or reload, whose
+                // waiters a removal would cancel, or published a newer
+                // handle.
+                let mut entries = self.entries.write().await;
+                if matches!(
+                    entries.get(&canonical_alias),
+                    Some(LoadState::Ready(cached)) if cached.is_same(&handle)
+                ) {
+                    entries.remove(&canonical_alias);
                 }
             }
-        }
 
-        // Slow path: need to coordinate loading
-        let (rx, generation) = {
-            let mut entries = self.entries.write().await;
+            // Coordinate the load
+            enum Wait {
+                Load(oneshot::Receiver<std::result::Result<LedgerHandle, Arc<ApiError>>>),
+                Reload(oneshot::Receiver<std::result::Result<(), Arc<ApiError>>>),
+            }
+            let wait = {
+                let mut entries = self.entries.write().await;
 
-            match entries.get_mut(&canonical_alias) {
-                Some(LoadState::Ready(handle)) => {
-                    // Another task loaded while we waited for write lock
-                    return Ok(handle.clone());
+                match entries.get_mut(&canonical_alias) {
+                    // Another task loaded while we waited for the write lock.
+                    Some(LoadState::Ready(_)) => continue,
+                    Some(LoadState::Reloading { waiters, .. }) => {
+                        // The handle this pass found was behind its target,
+                        // and a reload is bringing it up: wait for that
+                        // rather than serve the state it replaces.
+                        let (tx, rx) = oneshot::channel();
+                        waiters.push(tx);
+                        Wait::Reload(rx)
+                    }
+                    Some(LoadState::Loading { waiters, .. }) => {
+                        // Someone else is loading - add ourselves as waiter
+                        let (tx, rx) = oneshot::channel();
+                        waiters.push(tx);
+                        Wait::Load(rx)
+                    }
+                    Some(LoadState::Failed { error, retry_at }) if Instant::now() < *retry_at => {
+                        return Err(ApiError::http(error.status_code(), error.to_string()));
+                    }
+                    // A failure whose window has passed loads again.
+                    Some(LoadState::Failed { .. }) | None => {
+                        // We're first - mark as loading (with a fresh generation),
+                        // release lock, do I/O.
+                        let generation = self.load_generation.fetch_add(1, Ordering::Relaxed);
+                        entries.insert(
+                            canonical_alias.clone(),
+                            LoadState::Loading {
+                                generation,
+                                waiters: Vec::new(),
+                            },
+                        );
+                        break generation;
+                    }
                 }
-                Some(LoadState::Reloading { handle, .. }) => {
-                    // Handle is valid even during reload
-                    return Ok(handle.clone());
+            };
+            // Manager lock released here
+
+            match wait {
+                Wait::Load(rx) => {
+                    // Phase instrumentation (debug!): a waiter parked here with
+                    // no matching leader publish is the orphaned-Loading signature.
+                    tracing::debug!(alias = %canonical_alias, "ledger.load.waiter.park");
+                    match rx.await {
+                        Ok(published) => {
+                            let handle = published.map_err(shared_load_error)?;
+                            if Self::holds(&handle, target).await {
+                                return Ok(handle);
+                            }
+                        }
+                        Err(_) if self.is_shutdown() => {
+                            return Err(ApiError::internal("load cancelled"));
+                        }
+                        Err(_) => {
+                            tracing::debug!(alias = %canonical_alias, "ledger.load.waiter.rejoin");
+                        }
+                    }
                 }
-                Some(LoadState::Loading { waiters, .. }) => {
-                    // Someone else is loading - add ourselves as waiter
-                    let (tx, rx) = oneshot::channel();
-                    waiters.push(tx);
-                    (Some(rx), 0)
-                }
-                Some(LoadState::Failed { error, retry_at }) if Instant::now() < *retry_at => {
-                    return Err(ApiError::http(error.status_code(), error.to_string()));
-                }
-                // A failure whose window has passed loads again.
-                Some(LoadState::Failed { .. }) | None => {
-                    // We're first - mark as loading (with a fresh generation),
-                    // release lock, do I/O.
-                    let generation = self.load_generation.fetch_add(1, Ordering::Relaxed);
-                    entries.insert(
-                        canonical_alias.clone(),
-                        LoadState::Loading {
-                            generation,
-                            waiters: Vec::new(),
-                        },
-                    );
-                    (None, generation)
-                }
+                // Reloaded, the handle is checked against the target again.
+                Wait::Reload(rx) => match rx.await {
+                    Ok(reloaded) => reloaded.map_err(shared_load_error)?,
+                    Err(_) if self.is_shutdown() => {
+                        return Err(ApiError::internal("reload cancelled"));
+                    }
+                    Err(_) => {
+                        tracing::debug!(alias = %canonical_alias, "ledger.reload.waiter.rejoin");
+                    }
+                },
             }
         };
-        // Manager lock released here
-
-        if let Some(rx) = rx {
-            // Phase instrumentation (debug!): a waiter parked here with
-            // no matching leader publish is the orphaned-Loading signature.
-            tracing::debug!(alias = %canonical_alias, "ledger.load.waiter.park");
-            // Wait for the loader to finish
-            // Note: Waiters receive an Http error (preserving status code) since
-            // ApiError isn't Clone. The leader (first caller) gets the full error type.
-            return rx
-                .await
-                .map_err(|_| ApiError::internal("load cancelled"))?
-                .map_err(|arc_err| {
-                    // The Arc contains an ApiError::Http - extract status and message
-                    match arc_err.as_ref() {
-                        ApiError::Http { status, message } => ApiError::http(*status, message),
-                        // Fallback for any other error type (shouldn't happen)
-                        other => ApiError::http(other.status_code(), other.to_string()),
-                    }
-                });
-        }
 
         // We're the loader. Arm a guard over the `Loading` slot: if this
         // leader future is cancelled before it publishes (HTTP handler dropped
@@ -1928,9 +2520,14 @@ impl LedgerManager {
         // ledger cache into a global mutex for the duration of any cold load.
         // Note: we pass the original address to nameservice (it handles
         // resolution), but cache under the canonical address.
-        let load_result = LedgerState::load(&self.nameservice_mode, ledger_id, &self.backend)
-            .await
-            .map_err(ApiError::from); // Convert LedgerError to ApiError
+        let load_result = LedgerState::load_decoding_root(
+            &self.nameservice_mode,
+            ledger_id,
+            &self.backend,
+            decode_index_root,
+        )
+        .await
+        .map_err(ApiError::from); // Convert LedgerError to ApiError
         tracing::debug!(
             alias = %canonical_alias,
             ok = load_result.is_ok(),
@@ -1941,7 +2538,7 @@ impl LedgerManager {
         // `store_load_retry` (a ledger-state failure, such as not found, is not).
         let mut store_failed = false;
         let publish = match load_result {
-            Ok(mut state) => {
+            Ok((mut state, root)) => {
                 // Attach the binary index store. A ledger with an index can be
                 // neither read nor checked without it, so a failure fails the
                 // load: a handle without its store is never cached, and a
@@ -1950,9 +2547,9 @@ impl LedgerManager {
                     &self.backend,
                     self.nameservice_mode.reader(),
                     &mut state,
-                    &self.config.cache_dir,
                     self.config.leaflet_cache.clone(),
                     None,
+                    root,
                 )
                 .await
                 {
@@ -2090,8 +2687,9 @@ impl LedgerManager {
 
     /// Remove ledger from cache
     ///
-    /// Note: If loading/reloading is in progress, waiters will receive
-    /// cancellation errors. This is acceptable - disconnect is a "force evict."
+    /// A load or reload in progress loses its entry: its leader publishes
+    /// nothing, and its waiters go round again — a load's waiters load the
+    /// ledger afresh, a reload's find nothing to reload.
     pub async fn disconnect(&self, ledger_id: &LedgerId) {
         // Normalize ledger_id to match cache key format
         let canonical_alias = ledger_id.clone();
@@ -2106,6 +2704,7 @@ impl LedgerManager {
             .write()
             .expect("head watermark lock never poisoned: no panics inside critical section")
             .remove(&canonical_alias);
+        self.forget_root(&canonical_alias);
     }
 
     /// Remove all ledgers from cache (for shutdown)
@@ -2113,9 +2712,9 @@ impl LedgerManager {
     /// Sets a shutdown flag that prevents in-flight load/reload leaders from
     /// re-inserting entries after this call completes.
     ///
-    /// Any in-flight Loading/Reloading waiters will receive cancellation
-    /// errors when their oneshot senders are dropped. This is the expected
-    /// behavior for a force-evict during shutdown.
+    /// Any in-flight Loading/Reloading waiters fail with a cancellation error
+    /// when their oneshot senders are dropped, rather than load again into a
+    /// manager that is closing.
     pub async fn disconnect_all(&self) {
         self.shutdown.store(true, Ordering::Release);
         let mut entries = self.entries.write().await;
@@ -2138,11 +2737,39 @@ impl LedgerManager {
     /// - Loading(waiters) → wait for initial load, then return Ok(())
     /// - None → Ok(()) (not loaded, nothing to reload)
     ///
+    /// A waiter whose load or reload ended without a result decides again.
+    ///
     /// The reloaded state is installed only if it is not behind the cached
-    /// one, so a commit applied meanwhile is never clobbered.
+    /// one, or belongs to another activation, so a commit applied meanwhile
+    /// is never clobbered.
     pub async fn reload(&self, ledger_id: &LedgerId) -> Result<()> {
         self.reload_installing(ledger_id, Install::UnlessBehind)
             .await
+    }
+
+    async fn load_for_reload(
+        &self,
+        ledger_id: &LedgerId,
+        handle: &LedgerHandle,
+    ) -> Result<(LedgerState, Option<Arc<BinaryIndexStore>>)> {
+        let (mut state, root) = LedgerState::load_decoding_root(
+            &self.nameservice_mode,
+            ledger_id,
+            &self.backend,
+            decode_index_root,
+        )
+        .await?;
+        let prev_store = handle.inner.binary_store.read().await.clone();
+        let store = load_and_attach_binary_store(
+            &self.backend,
+            self.nameservice_mode.reader(),
+            &mut state,
+            self.config.leaflet_cache.clone(),
+            prev_store.as_deref(),
+            root,
+        )
+        .await?;
+        Ok((state, store))
     }
 
     async fn reload_installing(&self, ledger_id: &LedgerId, install: Install) -> Result<()> {
@@ -2159,232 +2786,272 @@ impl LedgerManager {
             NotLoaded,
         }
 
-        // Determine action under lock
-        let action = {
-            let mut entries = self.entries.write().await;
+        // A pass returns, or ends with this caller leading the reload. It
+        // repeats when the load or reload this caller joined ended without a
+        // result — its leader was cancelled or its entry evicted — to decide
+        // again from what is cached now.
+        let (handle, generation) = loop {
+            // Determine action under lock
+            let action = {
+                let mut entries = self.entries.write().await;
 
-            match entries.get_mut(&canonical_alias) {
-                Some(LoadState::Ready(h)) => {
-                    // Transition to Reloading, become leader. Tag the slot with
-                    // a fresh generation so a cancelled leader's guard reclaims
-                    // only its own slot.
-                    let handle = h.clone();
-                    let generation = self.load_generation.fetch_add(1, Ordering::Relaxed);
-                    let reloading = LoadState::Reloading {
-                        generation,
-                        handle: handle.clone(),
-                        waiters: Vec::new(),
-                    };
-                    entries.insert(canonical_alias.clone(), reloading);
-                    ReloadAction::BecomeLeader { handle, generation }
+                match entries.get_mut(&canonical_alias) {
+                    Some(LoadState::Ready(h)) => {
+                        // Transition to Reloading, become leader. Tag the slot with
+                        // a fresh generation so a cancelled leader's guard reclaims
+                        // only its own slot.
+                        let handle = h.clone();
+                        let generation = self.load_generation.fetch_add(1, Ordering::Relaxed);
+                        let reloading = LoadState::Reloading {
+                            generation,
+                            handle: handle.clone(),
+                            waiters: Vec::new(),
+                        };
+                        entries.insert(canonical_alias.clone(), reloading);
+                        ReloadAction::BecomeLeader { handle, generation }
+                    }
+                    Some(LoadState::Reloading { waiters, .. }) => {
+                        // Join existing reload
+                        let (tx, rx) = oneshot::channel();
+                        waiters.push(tx);
+                        ReloadAction::WaitForReload(rx)
+                    }
+                    Some(LoadState::Loading { waiters, .. }) => {
+                        // Initial load in progress - wait for it, then done
+                        let (tx, rx) = oneshot::channel();
+                        waiters.push(tx);
+                        ReloadAction::WaitForInitialLoad(rx)
+                    }
+                    // Nothing is cached to reload; the next request loads.
+                    Some(LoadState::Failed { .. }) | None => ReloadAction::NotLoaded,
                 }
-                Some(LoadState::Reloading { waiters, .. }) => {
-                    // Join existing reload
-                    let (tx, rx) = oneshot::channel();
-                    waiters.push(tx);
-                    ReloadAction::WaitForReload(rx)
-                }
-                Some(LoadState::Loading { waiters, .. }) => {
-                    // Initial load in progress - wait for it, then done
-                    let (tx, rx) = oneshot::channel();
-                    waiters.push(tx);
-                    ReloadAction::WaitForInitialLoad(rx)
-                }
-                // Nothing is cached to reload; the next request loads.
-                Some(LoadState::Failed { .. }) | None => ReloadAction::NotLoaded,
+            };
+            // Manager lock released
+
+            match action {
+                ReloadAction::NotLoaded => return Ok(()),
+                ReloadAction::BecomeLeader { handle, generation } => break (handle, generation),
+                // A fresh load leaves nothing to reload.
+                ReloadAction::WaitForInitialLoad(rx) => match rx.await {
+                    Ok(loaded) => {
+                        loaded.map_err(shared_load_error)?;
+                        return Ok(());
+                    }
+                    Err(_) if self.is_shutdown() => {
+                        return Err(ApiError::internal("load cancelled"));
+                    }
+                    Err(_) => {}
+                },
+                ReloadAction::WaitForReload(rx) => match rx.await {
+                    Ok(reloaded) => return reloaded.map_err(shared_load_error),
+                    Err(_) if self.is_shutdown() => {
+                        return Err(ApiError::internal("reload cancelled"));
+                    }
+                    Err(_) => {}
+                },
             }
         };
-        // Manager lock released
 
-        match action {
-            ReloadAction::NotLoaded => Ok(()),
+        // Guard the Reloading slot: a cancelled reload-leader future
+        // would otherwise orphan it (stalling future reloads/current_t).
+        let mut reload_guard = ReloadLeaderGuard {
+            entries: Arc::clone(&self.entries),
+            alias: canonical_alias.clone(),
+            generation,
+            armed: true,
+        };
 
-            ReloadAction::WaitForInitialLoad(rx) => {
-                // Wait for initial load to complete, then we're fresh
-                // Note: Waiters receive Http error (preserving status code) since ApiError isn't Clone
-                rx.await
-                    .map_err(|_| ApiError::internal("load cancelled"))?
-                    .map_err(|arc_err| {
-                        // Extract Http error preserving status code
-                        match arc_err.as_ref() {
-                            ApiError::Http { status, message } => ApiError::http(*status, message),
-                            other => ApiError::http(other.status_code(), other.to_string()),
-                        }
-                    })?;
-                Ok(())
+        // Load outside the handle and manager locks. A refresh can still
+        // install a root in the meantime, even at the same index_t.
+        //
+        // The index revision of a load the nameservice confirmed is behind
+        // the cache's commits (a reset): see `moved_back` below.
+        let mut confirmed_behind: Option<u64> = None;
+        let result = loop {
+            let (index_before_load, seq_before_load) = {
+                let state = handle.inner.state.read().await;
+                (state.head_index_id.clone(), state.installed_index().seq)
+            };
+            let (new_state, new_binary_store) = match self.load_for_reload(ledger_id, &handle).await
+            {
+                Ok(loaded) => loaded,
+                Err(error)
+                    if handle.inner.state.read().await.head_index_id != index_before_load =>
+                {
+                    // The load can fail if GC collected the superseded root.
+                    tracing::debug!(
+                        %ledger_id,
+                        %error,
+                        "reload: a concurrent install replaced the root this load read; retrying"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %ledger_id,
+                        %error,
+                        "Failed to load the ledger during reload; keeping the previous state"
+                    );
+                    break Err(error);
+                }
+            };
+
+            // Brief coherent swap. Lock order: state -> binary_store;
+            // acquire both before mutating so there is no `.await`
+            // between the two assignments (no incoherent
+            // state/binary_store window on cancellation, and readers
+            // blocked on `state` never observe a half-applied swap).
+            let mut write_guard = handle.lock_for_write().await;
+            let cached = write_guard.state();
+            let replaced = new_state
+                .ns_record
+                .as_ref()
+                .is_some_and(|record| other_activation(cached.ns_record.as_ref(), record));
+            let installed = &cached.head_index_id;
+            // Revisions order the cached and loaded index heads, even when
+            // a root became the head again: past the load's, and moved since
+            // the load began, the cache moved on during it (an ID compare
+            // cannot see that); behind it, the nameservice moved the branch,
+            // perhaps back (a reset). A cache past the load that did not move
+            // means the branch's count went back: `t` decides, as unrevisioned.
+            let (cached_seq, loaded_seq) = (
+                cached.installed_index().seq,
+                new_state.installed_index().seq,
+            );
+            let counted = !replaced && cached_seq > 0 && loaded_seq > 0;
+            let outpaced = counted && cached_seq > loaded_seq && cached_seq != seq_before_load;
+            let moved_back = counted && loaded_seq > cached_seq;
+            if outpaced
+                || (installed != &index_before_load && installed != &new_state.head_index_id)
+            {
+                // Ordinary publishes can outpace a reload. Once the cached
+                // index and commits cover this load, there is no work to retry.
+                if install == Install::UnlessBehind
+                    && !replaced
+                    && cached.index_t() > new_state.index_t()
+                    && cached.t() >= new_state.t()
+                {
+                    break Ok(());
+                }
+                // A refresh installed another root during the load. Both can
+                // have the same t; retry from the nameservice before swapping.
+                continue;
             }
-
-            ReloadAction::WaitForReload(rx) => {
-                // Wait for reload leader to complete
-                // Note: Waiters receive Http error (preserving status code) since ApiError isn't Clone
-                rx.await
-                    .map_err(|_| ApiError::internal("reload cancelled"))?
-                    .map_err(|arc_err| {
-                        // Extract Http error preserving status code
-                        match arc_err.as_ref() {
-                            ApiError::Http { status, message } => ApiError::http(*status, message),
-                            other => ApiError::http(other.status_code(), other.to_string()),
-                        }
-                    })
-            }
-
-            ReloadAction::BecomeLeader { handle, generation } => {
-                // Guard the Reloading slot: a cancelled reload-leader future
-                // would otherwise orphan it (stalling future reloads/current_t).
-                let mut reload_guard = ReloadLeaderGuard {
-                    entries: Arc::clone(&self.entries),
-                    alias: canonical_alias.clone(),
-                    generation,
-                    armed: true,
-                };
-
-                // We're the reload leader. Build the replacement state + binary
-                // store WITHOUT holding the handle `state` lock, so concurrent
-                // queries (snapshot() -> state.lock()) are not blocked behind the
-                // reload's nameservice/S3/index I/O. The lock is taken only for
-                // the brief coherent swap below. The `entries` lock is likewise
-                // not held over any of this and is acquired after the swap, so
-                // the two locks never overlap (avoids the entries↔state ordering
-                // hazard with `current_t`).
-                let loaded = LedgerState::load(&self.nameservice_mode, ledger_id, &self.backend)
-                    .await
-                    .map_err(ApiError::from);
-                let result = 'load: {
-                    match loaded {
-                        Ok(mut new_state) => {
-                            // Attempt to load binary index store (v2 only) — still off-lock.
-                            // Artifacts shared with the store being replaced are
-                            // carried over; the slot is read on its own (no
-                            // `state` lock held), which keeps the lock order.
-                            let prev_store = handle.inner.binary_store.read().await.clone();
-                            let new_binary_store = match load_and_attach_binary_store(
-                                &self.backend,
-                                self.nameservice_mode.reader(),
-                                &mut new_state,
-                                &self.config.cache_dir,
-                                self.config.leaflet_cache.clone(),
-                                prev_store.as_deref(),
-                            )
-                            .await
-                            {
-                                Ok(store) => store,
-                                Err(e) => {
-                                    // Keep serving the state and store the handle
-                                    // has rather than swap in one without a store.
-                                    tracing::warn!(
-                                        ledger_id = %ledger_id,
-                                        error = %e,
-                                        "Failed to load binary store during reload; keeping the previous state"
-                                    );
-                                    break 'load Err(e);
-                                }
-                            };
-
-                            // Brief coherent swap. Lock order: state -> binary_store;
-                            // acquire both before mutating so there is no `.await`
-                            // between the two assignments (no incoherent
-                            // state/binary_store window on cancellation, and readers
-                            // blocked on `state` never observe a half-applied swap).
-                            let mut write_guard = handle.lock_for_write().await;
-                            // Compare total `t()` (novelty included), not `index_t()`:
-                            // this is deliberately novelty-protective. If the reloaded
-                            // state carries a newer persisted index but an older total
-                            // `t` than the in-memory state, we skip the swap and keep
-                            // the fresher novelty — transiently forgoing the newer
-                            // index, which the next reload picks up. Never clobber a
-                            // newer in-memory commit to adopt a newer index.
-                            if install == Install::Always
-                                || new_state.t() >= write_guard.state().t()
-                            {
-                                let mut bs_guard = handle.inner.binary_store.write().await;
-                                write_guard.replace(new_state);
-                                handle.inner.line.store(Line::fresh(), Ordering::Release);
-                                *bs_guard = new_binary_store;
-                                // Out-of-band swap: any resolved-config entry may
-                                // have been cached against a state this swap just
-                                // replaced — including a detached-commit
-                                // placeholder whose marker (0) a reloaded state
-                                // can legitimately share. See `config_cache_clear`.
-                                // Taking the config lock while holding `state` is
-                                // safe: no path acquires `state` while holding the
-                                // config lock.
-                                handle.config_cache_clear().await;
-                            } else {
-                                // A concurrent commit advanced the in-memory state
-                                // past the reloaded storage HEAD (a txn took the
-                                // still-valid handle via get_or_load's Reloading
-                                // fast path while we loaded). Keep the fresher
-                                // in-memory state rather than clobber the commit.
-                                tracing::debug!(
-                                    ledger_id = %ledger_id,
-                                    "reload: in-memory state newer than reloaded storage; skipping swap"
-                                );
-                            }
-                            Ok(())
-                            // state (and binary_store) guards dropped here, before `entries`.
-                        }
-                        Err(e) => Err(e),
+            // A later index revision behind the cache's commits is a reset
+            // only if the branch's commits are behind too: a commit made
+            // through the handle during the load is newer than the load,
+            // not undone. Confirm against the nameservice, then load again.
+            if moved_back && new_state.t() < cached.t() && confirmed_behind != Some(loaded_seq) {
+                let cached_t = cached.t();
+                drop(write_guard);
+                match self.current_record(ledger_id).await {
+                    Ok(record) => {
+                        confirmed_behind = record
+                            .filter(|record| record.commit_t < cached_t)
+                            .map(|record| record.index_seq);
+                        continue;
                     }
-                };
-
-                // Publish under a brief `entries` lock — no `.await` between the
-                // lock and disarm, so the leader can't be cancelled mid-publish.
-                let mut entries = self.entries.write().await;
-                let shutting_down = self.is_shutdown();
-                reload_guard.disarm();
-
-                // Only publish if WE still own the slot (our `Reloading`
-                // generation). If `disconnect` cleared it and a newer reload
-                // inserted a fresh `Reloading`, that slot belongs to the newer
-                // leader; removing/notifying/restoring over it would deliver our
-                // stale success/error to its waiters and clobber it. In that
-                // case do nothing and return our own result to the caller.
-                let owns_slot = matches!(
-                    entries.get(&canonical_alias),
-                    Some(LoadState::Reloading { generation: g, .. }) if *g == generation
+                    Err(error) => break Err(error),
+                }
+            }
+            // Compare total `t()` (novelty included), not `index_t()`:
+            // this is deliberately novelty-protective. If the reloaded
+            // state carries a newer persisted index but an older total
+            // `t` than the in-memory state, we skip the swap and keep
+            // the fresher novelty — transiently forgoing the newer
+            // index, which the next reload picks up. Never clobber a
+            // newer in-memory commit to adopt a newer index. A state
+            // of another activation is replaced whatever its t: its
+            // commits can no longer be published. One the nameservice
+            // moved back (a reset) is installed though it is behind.
+            if install == Install::Always
+                || replaced
+                || (moved_back && confirmed_behind == Some(loaded_seq))
+                || new_state.t() >= cached.t()
+            {
+                let mut bs_guard = handle.inner.binary_store.write().await;
+                write_guard.replace(new_state);
+                handle.inner.line.store(Line::fresh(), Ordering::Release);
+                *bs_guard = new_binary_store;
+                // Out-of-band swap: any resolved-config entry may
+                // have been cached against a state this swap just
+                // replaced — including a detached-commit
+                // placeholder whose marker (0) a reloaded state
+                // can legitimately share. See `config_cache_clear`.
+                // Taking the config lock while holding `state` is
+                // safe: no path acquires `state` while holding the
+                // config lock.
+                handle.config_cache_clear().await;
+            } else {
+                // A concurrent commit advanced the in-memory state
+                // past the reloaded storage HEAD (a txn took the
+                // still-valid handle via get_or_load's Reloading
+                // fast path while we loaded). Keep the fresher
+                // in-memory state rather than clobber the commit.
+                tracing::debug!(
+                    ledger_id = %ledger_id,
+                    "reload: in-memory state newer than reloaded storage; skipping swap"
                 );
+            }
+            break Ok(());
+        };
 
-                match result {
-                    Ok(()) => {
-                        // Notify waiters and restore Ready state (unless shutting down)
-                        if owns_slot {
-                            if let Some(LoadState::Reloading {
-                                handle, waiters, ..
-                            }) = entries.remove(&canonical_alias)
-                            {
-                                for tx in waiters {
-                                    let _ = tx.send(Ok(()));
-                                }
-                                if !shutting_down {
-                                    entries.insert(canonical_alias, LoadState::Ready(handle));
-                                }
-                            }
+        // Publish under a brief `entries` lock — no `.await` between the
+        // lock and disarm, so the leader can't be cancelled mid-publish.
+        let mut entries = self.entries.write().await;
+        let shutting_down = self.is_shutdown();
+        reload_guard.disarm();
+
+        // Only publish if WE still own the slot (our `Reloading`
+        // generation). If `disconnect` cleared it and a newer reload
+        // inserted a fresh `Reloading`, that slot belongs to the newer
+        // leader; removing/notifying/restoring over it would deliver our
+        // stale success/error to its waiters and clobber it. In that
+        // case do nothing and return our own result to the caller.
+        let owns_slot = matches!(
+            entries.get(&canonical_alias),
+            Some(LoadState::Reloading { generation: g, .. }) if *g == generation
+        );
+
+        match result {
+            Ok(()) => {
+                // Notify waiters and restore Ready state (unless shutting down)
+                if owns_slot {
+                    if let Some(LoadState::Reloading {
+                        handle, waiters, ..
+                    }) = entries.remove(&canonical_alias)
+                    {
+                        for tx in waiters {
+                            let _ = tx.send(Ok(()));
                         }
-                        Ok(())
-                    }
-                    Err(e) => {
-                        // Capture error with status code for waiters before consuming the error
-                        // Note: Waiters receive Http error (preserving status code); leader gets original type
-                        if owns_slot {
-                            let error_for_waiters =
-                                Arc::new(ApiError::http(e.status_code(), e.to_string()));
-                            // Notify waiters of failure, restore Ready (keep old data) unless shutting down
-                            if let Some(LoadState::Reloading {
-                                handle, waiters, ..
-                            }) = entries.remove(&canonical_alias)
-                            {
-                                for tx in waiters {
-                                    let _ = tx.send(Err(Arc::clone(&error_for_waiters)));
-                                }
-                                if !shutting_down {
-                                    entries.insert(canonical_alias, LoadState::Ready(handle));
-                                }
-                            }
+                        if !shutting_down {
+                            entries.insert(canonical_alias, LoadState::Ready(handle));
                         }
-                        // Leader returns the original error (preserves full type/variant)
-                        Err(e)
                     }
                 }
+                Ok(())
+            }
+            Err(e) => {
+                // Capture error with status code for waiters before consuming the error
+                // Note: Waiters receive Http error (preserving status code); leader gets original type
+                if owns_slot {
+                    let error_for_waiters =
+                        Arc::new(ApiError::http(e.status_code(), e.to_string()));
+                    // Notify waiters of failure, restore Ready (keep old data) unless shutting down
+                    if let Some(LoadState::Reloading {
+                        handle, waiters, ..
+                    }) = entries.remove(&canonical_alias)
+                    {
+                        for tx in waiters {
+                            let _ = tx.send(Err(Arc::clone(&error_for_waiters)));
+                        }
+                        if !shutting_down {
+                            entries.insert(canonical_alias, LoadState::Ready(handle));
+                        }
+                    }
+                }
+                // Leader returns the original error (preserves full type/variant)
+                Err(e)
             }
         }
     }
@@ -2498,7 +3165,8 @@ pub enum UpdatePlan {
     Noop,
 
     /// Index advanced but commit_t unchanged
-    /// (ns.commit_t == local.t() BUT ns.index_t > local.index_t)
+    /// (ns.commit_t == local.t() BUT ns.index_t > local.index_t, or another
+    /// root at the same index_t)
     /// Action: reload index root, trim novelty to only commits > new index_t
     IndexOnly {
         /// New index head CID to load
@@ -2537,30 +3205,33 @@ impl UpdatePlan {
     ///
     /// # Arguments
     /// * `local_t` - Local ledger's current t (max of index + novelty)
-    /// * `local_index_t` - Local ledger's indexed t (db.t)
-    /// * `local_index_id` - Local ledger's current index CID (if any)
+    /// * `local_index` - Local ledger's installed index
     /// * `ns` - Fresh nameservice record
-    pub fn plan(
-        local_t: i64,
-        local_index_t: i64,
-        local_index_id: Option<&ContentId>,
-        ns: &NsRecord,
-    ) -> Self {
-        // An index the record names that the cached state has not installed.
-        // Valid whenever the record's index is newer than the local one: the
-        // index covers a prefix of commits, so it applies equally to a local
-        // state at, ahead of, or behind the record's commit head.
-        let index_advance = match (&ns.index_head_id, local_index_id) {
-            (Some(ns_idx), Some(local_idx))
-                if ns_idx != local_idx && ns.index_t > local_index_t =>
-            {
-                Some((ns_idx.clone(), ns.index_t))
-            }
-            (Some(ns_idx), None) if ns.index_t > local_index_t => {
+    pub fn plan(local_t: i64, local_index: &InstalledIndex, ns: &NsRecord) -> Self {
+        // An index the record names that replaces the installed one (see
+        // `InstalledIndex::is_replaced_by`). The index covers a prefix of
+        // commits, so it applies equally to a local state at, ahead of, or
+        // behind the record's commit head.
+        let index_advance = match &ns.index_head_id {
+            Some(ns_idx) if local_index.is_replaced_by(ns.index_t, Some(ns_idx), ns.index_seq) => {
                 Some((ns_idx.clone(), ns.index_t))
             }
             _ => None,
         };
+        // A later head below the installed index's `t` (a reset) cannot be
+        // installed over it, nor can a later head with no root (an index
+        // cleared by a reset): the state moves back whole.
+        let cleared = ns.index_head_id.is_none()
+            && local_index.id.is_some()
+            && local_index.seq > 0
+            && ns.index_seq > local_index.seq;
+        if cleared
+            || index_advance
+                .as_ref()
+                .is_some_and(|(_, index_t)| *index_t < local_index.t)
+        {
+            return UpdatePlan::Reload;
+        }
 
         if ns.commit_t == local_t {
             match index_advance {
@@ -2625,6 +3296,24 @@ impl UpdatePlan {
     }
 }
 
+/// Whether `record` belongs to another activation than `cached`: another
+/// storage root, so another ledger under the name, or, where both carry one,
+/// another fence, so the same ledger dropped and restored. Heads of two
+/// activations are not comparable. A side that carries neither is taken to
+/// match. Another erasure generation counts too: the history the cached
+/// state was loaded with has since been erased, and its writes are refused.
+pub(crate) fn other_activation(cached: Option<&NsRecord>, record: &NsRecord) -> bool {
+    let Some(cached) = cached else {
+        return false;
+    };
+    let roots = matches!(
+        (&cached.storage_root, &record.storage_root),
+        (Some(a), Some(b)) if a != b
+    );
+    let fences = matches!((cached.fence, record.fence), (Some(a), Some(b)) if a != b);
+    roots || fences || cached.erasure_generation != record.erasure_generation
+}
+
 /// Input for notify: ledger ID + optional fresh NsRecord
 pub struct NsNotify {
     /// Ledger ID
@@ -2687,7 +3376,7 @@ impl CachedHead {
 /// Which reloaded state [`LedgerManager::reload_installing`] installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Install {
-    /// One not behind the cached state on commits.
+    /// One not behind the cached state on commits, or of another activation.
     UnlessBehind,
     /// Any: the nameservice's head replaces the cached line, as a rebase
     /// that moves a branch's head back requires.
@@ -2710,6 +3399,9 @@ pub enum NotifyResult {
     },
     /// Was stale, reloaded in-place via reload()
     Reloaded,
+    /// The ledger no longer resolves under this id, as after a drop: its
+    /// cached state was removed.
+    Evicted,
 }
 
 /// Options for `Fluree::refresh()`.
@@ -2764,37 +3456,104 @@ impl LedgerManager {
                 _ => return Ok(NotifyResult::NotLoaded),
             }
         };
+        let _in_flight = handle.inner.catch_up.lock().await;
         let planned_on = planned_on.unwrap_or_else(|| handle.line());
+        self.notify_handle(handle.clone(), input, planned_on).await
+    }
 
-        // Get fresh record from nameservice if not provided
-        let ns_record = match input.record {
-            Some(r) => r,
-            None => match self
-                .nameservice_mode
-                .reader()
-                .lookup(&input.ledger_id)
-                .await?
+    /// [`Self::notify`] for a cached `handle`, under its `catch_up` lock. An
+    /// index install is not made if the cached state left the line
+    /// `planned_on` since.
+    async fn notify_handle(
+        &self,
+        handle: LedgerHandle,
+        input: NsNotify,
+        planned_on: Line,
+    ) -> Result<NotifyResult> {
+        let mut prefetched = input.record;
+        let (ns_record, local_t, plan) = loop {
+            let provided = prefetched.is_some();
+            let record = match prefetched.take() {
+                Some(record) => record,
+                None => match self.current_record(&input.ledger_id).await? {
+                    Some(record) => record,
+                    None => {
+                        self.disconnect(&input.ledger_id).await;
+                        return Ok(NotifyResult::Evicted);
+                    }
+                },
+            };
+            let state = handle.inner.state.read().await;
+            let local_t = state.t();
+            let local_index = state.installed_index();
+            let other_activation = other_activation(state.ns_record.as_ref(), &record);
+            drop(state);
+            // A lower revision naming another head at a later `t` is the one
+            // case revisions cannot order: it predates a reset, or the
+            // branch's count went back (an earlier writer, a restored
+            // nameservice). Read the current head; if that is it, the count
+            // went back, so forget the cached revision and let `t` decide.
+            let unordered = record.index_seq > 0
+                && local_index.seq > record.index_seq
+                && record.index_head_id != local_index.id
+                && record.index_t > local_index.t;
+            if unordered && provided {
+                continue;
+            }
+            if unordered && !other_activation {
+                handle
+                    .inner
+                    .state
+                    .write()
+                    .await
+                    .forget_index_revision(local_index.id.as_ref());
+                continue;
+            }
+            // A prefetched head at this t can predate several replacements.
+            // Their counts order them; without one, only the installed root
+            // and its immediate predecessor can be recognized locally. Then
+            // read the current head under catch_up before opening an
+            // unfamiliar root, which GC may have removed.
+            if provided
+                && (record.index_seq == 0 || local_index.seq == 0)
+                && local_index.t == record.index_t
+                && record.index_head_id.as_ref().is_some_and(|id| {
+                    local_index.is_replaced_by(record.index_t, Some(id), record.index_seq)
+                })
             {
-                Some(r) => r,
-                None => return Ok(NotifyResult::Current), // Ledger doesn't exist
-            },
+                continue;
+            }
+
+            let plan = if other_activation {
+                UpdatePlan::Reload
+            } else {
+                UpdatePlan::plan(local_t, &local_index, &record)
+            };
+            tracing::debug!(
+                alias = %input.ledger_id,
+                local_t,
+                local_index_t = local_index.t,
+                ns_commit_t = record.commit_t,
+                ns_index_t = record.index_t,
+                ?plan,
+                "notify: computed update plan"
+            );
+            // The installed head (a root, or none), published again at a
+            // later revision: the cached state takes the revision, so a head
+            // between the two does not read as newer.
+            if !other_activation
+                && record.index_seq > local_index.seq
+                && record.index_head_id == local_index.id
+            {
+                handle
+                    .inner
+                    .state
+                    .write()
+                    .await
+                    .note_index_revision(record.index_head_id.as_ref(), record.index_seq);
+            }
+            break (record, local_t, plan);
         };
-
-        // Get local state metrics for planning
-        let (local_t, local_index_t, local_index_id) = handle.state_metrics().await;
-
-        // Plan the update action
-        let plan = UpdatePlan::plan(local_t, local_index_t, local_index_id.as_ref(), &ns_record);
-
-        tracing::debug!(
-            alias = %input.ledger_id,
-            local_t = local_t,
-            local_index_t = local_index_t,
-            ns_commit_t = ns_record.commit_t,
-            ns_index_t = ns_record.index_t,
-            ?plan,
-            "notify: computed update plan"
-        );
 
         // Build a branch-aware content store once for any plan variant that
         // walks the commit chain or loads index blobs. For non-branched
@@ -2828,8 +3587,8 @@ impl LedgerManager {
                 // `get_or_load` among them, past the future layout limit.
                 let installed = Box::pin(handle.apply_index_v2(
                     &index_head_id,
+                    ns_record.index_seq,
                     cs,
-                    &self.config.cache_dir,
                     self.config.leaflet_cache.clone(),
                     planned_on,
                 ))
@@ -2892,6 +3651,36 @@ impl LedgerManager {
 
                 commits.reverse(); // oldest → newest
 
+                // What a commit staged by value retracts of a big integer is
+                // read through the attached index, which a reload does.
+                if commits
+                    .iter()
+                    .any(fluree_db_core::Commit::retracts_big_integers_by_value)
+                {
+                    tracing::debug!(
+                        alias = %input.ledger_id,
+                        "incremental catch-up: a commit retracts big integers by value, reloading"
+                    );
+                    self.reload(&input.ledger_id).await?;
+                    return Ok(NotifyResult::Reloaded);
+                }
+
+                // The class tables of graphs these commits drop, read before
+                // the lock: applying a drop reads them again under it, from
+                // what this read left in the store's cache.
+                if commits.iter().any(|c| !c.graph_drops.is_empty()) {
+                    let view = handle.snapshot().await;
+                    let dropped: Vec<fluree_db_core::GraphId> = commits
+                        .iter()
+                        .flat_map(|c| {
+                            view.snapshot
+                                .graph_registry
+                                .graph_ids_of_drops(&c.graph_drops)
+                        })
+                        .collect();
+                    view.snapshot.read_class_tables(&dropped).await;
+                }
+
                 #[cfg(any(target_arch = "wasm32", feature = "residency"))]
                 let translation_prefetch: Option<(
                     Arc<fluree_db_binary_index::BinaryIndexStore>,
@@ -2910,6 +3699,32 @@ impl LedgerManager {
                             alias = %input.ledger_id,
                             local_t, current_t,
                             "incremental catch-up: state advanced concurrently, falling back to reload"
+                        );
+                        drop(write_guard);
+                        self.reload(&input.ledger_id).await?;
+                        return Ok(NotifyResult::Reloaded);
+                    }
+                    // The dropped graphs' class tables were read into the store
+                    // the state had then. An index installed since serves
+                    // another, which has not read them: reload, which reads
+                    // them as it loads.
+                    let snapshot = &write_guard.state().snapshot;
+                    let in_store = snapshot
+                        .stats
+                        .as_ref()
+                        .is_some_and(|s| s.class_placement.detail_in_store());
+                    if in_store
+                        && commits
+                            .iter()
+                            .flat_map(|c| {
+                                snapshot.graph_registry.graph_ids_of_drops(&c.graph_drops)
+                            })
+                            .any(|g_id| snapshot.stored_class_table(g_id).is_none())
+                    {
+                        tracing::debug!(
+                            alias = %input.ledger_id,
+                            "incremental catch-up: dropped graphs' class tables unread in the \
+                             current index, falling back to reload"
                         );
                         drop(write_guard);
                         self.reload(&input.ledger_id).await?;
@@ -2960,6 +3775,7 @@ impl LedgerManager {
                         if let Err(e) = write_guard
                             .state_mut()
                             .apply_single_commit(commit, &ledger_id_canonical)
+                            .await
                         {
                             apply_err = Some(ApiError::internal(format!("apply commit: {e}")));
                             break;
@@ -3015,8 +3831,8 @@ impl LedgerManager {
                     // Boxed, as in the index-only plan above.
                     Box::pin(handle.apply_index_v2(
                         &index_head_id,
+                        ns_record.index_seq,
                         Arc::clone(&cs),
-                        &self.config.cache_dir,
                         self.config.leaflet_cache.clone(),
                         planned_on,
                     ))
@@ -3058,7 +3874,8 @@ impl LedgerManager {
     /// rebase reset, or a reset read half-written), or a reset itself, such
     /// as a rebase that moves a branch's head back or lowers its index. A
     /// reset reloads the ledger, which goes on serving the cached state until
-    /// the reload lands; otherwise the current record is applied.
+    /// the reload lands; otherwise the current record is applied. A ledger
+    /// the nameservice no longer has is evicted.
     ///
     /// A record for a ledger that is still loading is followed once the load
     /// lands, since the load may have read the nameservice before it.
@@ -3086,7 +3903,9 @@ impl LedgerManager {
             return self.notify_with(record, planned_on).await;
         }
         let Some(current) = self.current_record(&ledger_id).await? else {
-            return Ok(NotifyResult::Current);
+            // Dropped since: the cached state must not go on answering for it.
+            self.disconnect(&ledger_id).await;
+            return Ok(NotifyResult::Evicted);
         };
         if !CachedHead::of(handle).await.replaced_by(&current) {
             // A record the cache has passed.
@@ -3124,52 +3943,14 @@ impl LedgerManager {
         Ok(self.nameservice_mode.reader().lookup(ledger_id).await?)
     }
 
-    /// Bring a cached ledger below `t` up to its nameservice record, read here
-    /// for its index head too, and return that record. `None` when the caller
-    /// is to go on at `t`: the ledger is not cached, is not below `t`, or has
-    /// no record, or a catch-up this call waited for brought it to `t` or
-    /// failed.
-    ///
-    /// One call per ledger catches up at a time. Concurrent ones would each
-    /// load the same commits, and all but the first to apply them would find
-    /// the state advanced and reload the ledger.
-    pub(crate) async fn catch_up(&self, ledger_id: &LedgerId, t: i64) -> Result<Option<NsRecord>> {
-        let Some(handle) = self.get_loaded_handle(ledger_id).await else {
-            return Ok(None);
-        };
-        if handle.state_metrics().await.0 >= t {
-            return Ok(None);
+    /// Bring the cached `ledger_id` up to `t` if it is behind, or wait for
+    /// the catch-up already in flight on it ([`Self::catch_up`]). Nothing
+    /// when it is not cached. Best effort: `false` when it is still behind.
+    pub(crate) async fn catch_up_to(&self, ledger_id: &LedgerId, t: i64) -> Result<bool> {
+        match self.ready_handle(ledger_id).await {
+            Some(handle) => self.catch_up(&handle, Some(t)).await,
+            None => Ok(false),
         }
-        let failed_before = handle.inner.failed_catch_ups.load(Ordering::Acquire);
-        let _turn = handle.inner.catch_up.lock().await;
-        // Past `t`, it is read again below: a version at `t` is no longer the
-        // cached one. After a failure, the calls that waited for it do not
-        // each fail in turn. Later calls try again.
-        if handle.state_metrics().await.0 == t
-            || handle.inner.failed_catch_ups.load(Ordering::Acquire) != failed_before
-        {
-            return Ok(None);
-        }
-        let caught_up = self.catch_up_now(ledger_id).await;
-        if caught_up.is_err() {
-            handle
-                .inner
-                .failed_catch_ups
-                .fetch_add(1, Ordering::Release);
-        }
-        caught_up
-    }
-
-    async fn catch_up_now(&self, ledger_id: &LedgerId) -> Result<Option<NsRecord>> {
-        // Taken before the record is read, as `notify_planned` requires.
-        let planned_on = self.line_of(ledger_id).await;
-        let Some(record) = self.current_record(ledger_id).await? else {
-            return Ok(None);
-        };
-        if !record.retracted {
-            self.notify_with(record.clone(), planned_on).await?;
-        }
-        Ok(Some(record))
     }
 
     /// The line of the cached ledger, for a record its caller is about to
@@ -3195,7 +3976,7 @@ impl LedgerManager {
                 _ => return None,
             }
         };
-        let (t, _, _) = handle.state_metrics().await;
+        let (t, _) = handle.state_metrics().await;
         Some(t)
     }
 }
@@ -3258,69 +4039,15 @@ mod tests {
         let before = names.asked().len();
 
         let caught_up =
-            futures::future::join_all((0..8).map(|_| manager.catch_up(&ledger, t))).await;
+            futures::future::join_all((0..8).map(|_| manager.catch_up_to(&ledger, t))).await;
 
-        let records: Vec<_> = caught_up.into_iter().filter_map(Result::unwrap).collect();
-        assert_eq!(records.len(), 1, "one request caught the ledger up");
-        assert_eq!(records[0].commit_t, t);
+        assert!(caught_up.into_iter().all(|r| r.unwrap()));
         assert_eq!(manager.current_t(&ledger).await, Some(t));
         assert_eq!(
             names.asked()[before..],
             [(Asked::Record, ledger.to_string())]
         );
         assert_eq!(manager.line_of(&ledger).await, line, "it was not reloaded");
-    }
-
-    /// When a catch-up fails, the requests waiting for it go on at their own
-    /// version rather than each fail in turn. A later one tries again.
-    #[tokio::test]
-    async fn requests_waiting_for_a_failed_catch_up_do_not_repeat_it() {
-        let ledger = id("catch-up-fails:main");
-        let (reader, names, t) = instance_behind(&ledger).await;
-        let manager = reader.ledger_manager().unwrap();
-        let before = names.asked().len();
-
-        names.fail_lookups(true);
-        let caught_up =
-            futures::future::join_all((0..8).map(|_| manager.catch_up(&ledger, t))).await;
-        assert_eq!(caught_up.iter().filter(|r| r.is_err()).count(), 1);
-        assert_eq!(
-            caught_up.iter().filter(|r| matches!(r, Ok(None))).count(),
-            7
-        );
-        assert_eq!(names.asked().len() - before, 1, "one lookup was made");
-
-        names.fail_lookups(false);
-        assert!(manager.catch_up(&ledger, t).await.unwrap().is_some());
-        assert_eq!(manager.current_t(&ledger).await, Some(t));
-    }
-
-    /// A request that waited while the ledger was caught up past its version
-    /// gets the newer record, whose version is the cached one. A cancelled
-    /// catch-up lets the next request take its turn.
-    #[tokio::test]
-    async fn a_waiting_request_takes_a_newer_version_or_a_cancelled_turn() {
-        let ledger = id("catch-up-newer:main");
-        let (reader, _, t) = instance_behind(&ledger).await;
-        let manager = reader.ledger_manager().unwrap();
-
-        let mut cancelled = Box::pin(manager.catch_up(&ledger, t));
-        assert!(futures::poll!(&mut cancelled).is_pending());
-        let mut waiting = Box::pin(manager.catch_up(&ledger, t - 1));
-        assert!(futures::poll!(&mut waiting).is_pending());
-        drop(cancelled);
-        let record = waiting.await.unwrap().expect("took the turn");
-        assert_eq!(record.commit_t, t);
-
-        let (reader, _, t) = instance_behind(&ledger).await;
-        let manager = reader.ledger_manager().unwrap();
-        let (first, second) = futures::join!(
-            manager.catch_up(&ledger, t),
-            manager.catch_up(&ledger, t - 1)
-        );
-        assert_eq!(first.unwrap().unwrap().commit_t, t);
-        let newer = second.unwrap().expect("the version past its own");
-        assert_eq!(newer.commit_t, t);
     }
 
     #[test]
@@ -3330,6 +4057,31 @@ mod tests {
         let t2 = monotonic_secs();
         // Should be monotonically non-decreasing
         assert!(t2 >= t1);
+    }
+
+    /// A manager built directly over remote storage reads through the disk
+    /// cache in its configured directory.
+    #[tokio::test]
+    #[cfg(feature = "native")]
+    async fn a_manager_caches_remote_reads_in_its_configured_dir() {
+        use fluree_db_core::{ContentKind, ContentStore, MemoryStorage};
+        let dir = tempfile::tempdir().unwrap();
+        let manager = LedgerManager::new(
+            StorageBackend::Managed(Arc::new(MemoryStorage::new().simulating_remote())),
+            crate::NameServiceMode::ReadWrite(Arc::new(
+                fluree_db_nameservice::memory::MemoryNameService::new(),
+            )),
+            LedgerManagerConfig {
+                cache_dir: dir.path().to_path_buf(),
+                ..LedgerManagerConfig::default()
+            },
+        );
+        let store = manager
+            .backend
+            .content_store(&fluree_db_core::StorageNamespace::parse_legacy("db:main").unwrap());
+        let id = store.put(ContentKind::IndexLeaf, b"leaf").await.unwrap();
+        store.get(&id).await.unwrap();
+        assert!(dir.path().join(id.to_string()).exists());
     }
 
     #[test]
@@ -3345,6 +4097,8 @@ mod tests {
             commit_t: 10,
             index_t: 8,
             index_head_id: None,
+            index_seq: 0,
+            instance: None,
             updated_at: Instant::now(),
         };
 
@@ -3537,6 +4291,15 @@ mod tests {
         ContentId::new(ContentKind::Commit, label.as_bytes())
     }
 
+    fn installed(t: i64, id: Option<&ContentId>) -> InstalledIndex {
+        InstalledIndex {
+            t,
+            id: id.cloned(),
+            replaced: None,
+            seq: 0,
+        }
+    }
+
     fn make_index_cid(label: &str) -> ContentId {
         use fluree_db_core::ContentKind;
         ContentId::new(ContentKind::IndexRoot, label.as_bytes())
@@ -3557,10 +4320,16 @@ mod tests {
             commit_t,
             index_head_id: index_id,
             index_t,
+            index_seq: 0,
             default_context: None,
             retracted: false,
             source_branch: None,
             branches: 0,
+            storage_root: None,
+            fence: None,
+            frozen: false,
+            erasure_generation: 0,
+            config_version: None,
         }
     }
 
@@ -3569,7 +4338,7 @@ mod tests {
         // Local t == ns.commit_t, index unchanged -> Noop
         let idx_cid = make_index_cid("index:8");
         let ns = make_ns_record(10, 8, Some(make_cid("commit:10")), Some(idx_cid.clone()));
-        let plan = UpdatePlan::plan(10, 8, Some(&idx_cid), &ns);
+        let plan = UpdatePlan::plan(10, &installed(8, Some(&idx_cid)), &ns);
         assert_eq!(plan, UpdatePlan::Noop);
     }
 
@@ -3577,7 +4346,7 @@ mod tests {
     fn test_update_plan_noop_when_commit_t_matches_no_index() {
         // Local t == ns.commit_t, no index on either side -> Noop
         let ns = make_ns_record(5, 0, Some(make_cid("commit:5")), None);
-        let plan = UpdatePlan::plan(5, 0, None, &ns);
+        let plan = UpdatePlan::plan(5, &installed(0, None), &ns);
         assert_eq!(plan, UpdatePlan::Noop);
     }
 
@@ -3588,7 +4357,7 @@ mod tests {
         let idx_cid = make_index_cid("index:5");
         let ns = make_ns_record(10, 5, Some(make_cid("commit:10")), Some(idx_cid.clone()));
         // Local: index_t=5, but t()=10 due to novelty
-        let plan = UpdatePlan::plan(10, 5, Some(&idx_cid), &ns);
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&idx_cid)), &ns);
         assert_eq!(plan, UpdatePlan::Noop);
     }
 
@@ -3603,8 +4372,117 @@ mod tests {
         );
         let local_idx = make_index_cid("index:5");
         // Local: t()=10, index_t=5
-        let plan = UpdatePlan::plan(10, 5, Some(&local_idx), &ns);
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns);
         assert!(matches!(plan, UpdatePlan::IndexOnly { index_t: 10, .. }));
+    }
+
+    #[test]
+    fn another_root_at_the_same_index_t_is_installed() {
+        // A compaction or reindex replaced the root at the cached index's t.
+        let local_idx = make_index_cid("index:5");
+        let ns_idx = make_index_cid("index:5-compacted");
+        let ns = make_ns_record(10, 5, Some(make_cid("commit:10")), Some(ns_idx.clone()));
+        assert_eq!(
+            UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns),
+            UpdatePlan::IndexOnly {
+                index_head_id: ns_idx.clone(),
+                index_t: 5
+            }
+        );
+        // Commits behind as well: caught up, and the root installed after.
+        let ns = make_ns_record(11, 5, Some(make_cid("commit:11")), Some(ns_idx.clone()));
+        assert!(matches!(
+            UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns),
+            UpdatePlan::CommitCatchUp {
+                gap: 1,
+                index_update: Some((ref id, 5)),
+                ..
+            } if *id == ns_idx
+        ));
+        // The installed root is current.
+        let ns = make_ns_record(10, 5, Some(make_cid("commit:10")), Some(local_idx.clone()));
+        assert_eq!(
+            UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns),
+            UpdatePlan::Noop
+        );
+        // Nor is the root the installed one replaced, which a record read
+        // before the replacement still names.
+        let compacted = InstalledIndex {
+            t: 5,
+            id: Some(ns_idx.clone()),
+            replaced: Some(local_idx.clone()),
+            seq: 0,
+        };
+        assert_eq!(UpdatePlan::plan(10, &compacted, &ns), UpdatePlan::Noop);
+        let ns = make_ns_record(11, 5, Some(make_cid("commit:11")), Some(local_idx));
+        assert!(matches!(
+            UpdatePlan::plan(10, &compacted, &ns),
+            UpdatePlan::CommitCatchUp {
+                index_update: None,
+                ..
+            }
+        ));
+    }
+
+    /// With index head counts on both sides, the count orders heads, so
+    /// a root several replacements old is not taken back, and a later head
+    /// below the installed index's `t` (a reset) reloads the state.
+    #[test]
+    fn index_head_counts_order_heads() {
+        let (a, b, c) = (
+            make_index_cid("index:5-a"),
+            make_index_cid("index:5-b"),
+            make_index_cid("index:5-c"),
+        );
+        let at_c = InstalledIndex {
+            t: 5,
+            id: Some(c.clone()),
+            replaced: Some(b.clone()),
+            seq: 3,
+        };
+        let record = |index: &ContentId, index_t: i64, seq: u64| {
+            let mut ns = make_ns_record(
+                10,
+                index_t,
+                Some(make_cid("commit:10")),
+                Some(index.clone()),
+            );
+            ns.index_seq = seq;
+            ns
+        };
+        // A, two replacements back: past what C records it replaced.
+        assert_eq!(
+            UpdatePlan::plan(10, &at_c, &record(&a, 5, 1)),
+            UpdatePlan::Noop
+        );
+        assert!(!at_c.is_replaced_by(5, Some(&a), 1));
+        // Without counts, A reads as a replacement: only a read of the
+        // nameservice could order it.
+        assert!(InstalledIndex {
+            seq: 0,
+            ..at_c.clone()
+        }
+        .is_replaced_by(5, Some(&a), 1));
+        // A writer that does not count moved the head without raising the
+        // revision: the same revision on another root is ordered by t.
+        let e = make_index_cid("index:6");
+        assert!(at_c.is_replaced_by(6, Some(&e), 3));
+        assert!(!at_c.is_replaced_by(4, Some(&e), 3));
+        // A later root at the same t replaces C.
+        let d = make_index_cid("index:5-d");
+        assert_eq!(
+            UpdatePlan::plan(10, &at_c, &record(&d, 5, 4)),
+            UpdatePlan::IndexOnly {
+                index_head_id: d,
+                index_t: 5
+            }
+        );
+        // A reset to an older index, counted later, reloads.
+        let older = make_index_cid("index:3");
+        assert_eq!(
+            UpdatePlan::plan(10, &at_c, &record(&older, 3, 5)),
+            UpdatePlan::Reload
+        );
     }
 
     #[test]
@@ -3617,7 +4495,7 @@ mod tests {
             Some(make_index_cid("index:10")),
         );
         // Local: t()=10, no index
-        let plan = UpdatePlan::plan(10, 0, None, &ns);
+        let plan = UpdatePlan::plan(10, &installed(0, None), &ns);
         assert!(matches!(plan, UpdatePlan::IndexOnly { index_t: 10, .. }));
     }
 
@@ -3626,7 +4504,7 @@ mod tests {
         // ns.commit_t == local.t() + 1 -> CommitCatchUp with gap=1
         let local_idx = make_index_cid("index:5");
         let ns = make_ns_record(11, 5, Some(make_cid("commit:11")), Some(local_idx.clone()));
-        let plan = UpdatePlan::plan(10, 5, Some(&local_idx), &ns);
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns);
         assert!(matches!(
             plan,
             UpdatePlan::CommitCatchUp {
@@ -3645,7 +4523,7 @@ mod tests {
         let local_idx = make_index_cid("index:2");
         let ns_idx = make_index_cid("index:61");
         let ns = make_ns_record(66, 61, Some(make_cid("commit:66")), Some(ns_idx.clone()));
-        let plan = UpdatePlan::plan(67, 2, Some(&local_idx), &ns);
+        let plan = UpdatePlan::plan(67, &installed(2, Some(&local_idx)), &ns);
         assert_eq!(
             plan,
             UpdatePlan::IndexOnly {
@@ -3657,7 +4535,7 @@ mod tests {
         // Same lag with no index advance stays a no-op.
         let ns = make_ns_record(66, 2, Some(make_cid("commit:66")), Some(local_idx.clone()));
         assert_eq!(
-            UpdatePlan::plan(67, 2, Some(&local_idx), &ns),
+            UpdatePlan::plan(67, &installed(2, Some(&local_idx)), &ns),
             UpdatePlan::Noop
         );
     }
@@ -3672,7 +4550,7 @@ mod tests {
             Some(make_cid("commit:20")),
             Some(make_index_cid("index:15")),
         );
-        let plan = UpdatePlan::plan(10, 5, Some(&local_idx), &ns);
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns);
         assert_eq!(plan, UpdatePlan::Reload);
     }
 
@@ -3681,7 +4559,7 @@ mod tests {
         // ns.commit_t a few ahead -> CommitCatchUp (gap <= MAX_INCREMENTAL_COMMITS)
         let local_idx = make_index_cid("index:5");
         let ns = make_ns_record(13, 5, Some(make_cid("commit:13")), Some(local_idx.clone()));
-        let plan = UpdatePlan::plan(10, 5, Some(&local_idx), &ns);
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns);
         assert!(matches!(
             plan,
             UpdatePlan::CommitCatchUp {
@@ -3703,7 +4581,7 @@ mod tests {
             Some(make_cid("commit:11")),
             Some(make_index_cid("index:10")),
         );
-        let plan = UpdatePlan::plan(10, 5, Some(&local_idx), &ns);
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns);
         match plan {
             UpdatePlan::CommitCatchUp {
                 gap: 1,
@@ -3723,7 +4601,7 @@ mod tests {
         // next install. Stale record, nothing to do — never a reload.
         let local_idx = make_index_cid("index:5");
         let ns = make_ns_record(5, 5, Some(make_cid("commit:5")), Some(local_idx.clone()));
-        let plan = UpdatePlan::plan(10, 5, Some(&local_idx), &ns);
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns);
         assert_eq!(plan, UpdatePlan::Noop);
     }
 
@@ -3732,7 +4610,7 @@ mod tests {
         // ns.commit_t == local.t() + 1 but no commit_head_id -> Reload (safety)
         let local_idx = make_index_cid("index:5");
         let ns = make_ns_record(11, 5, None, Some(local_idx.clone()));
-        let plan = UpdatePlan::plan(10, 5, Some(&local_idx), &ns);
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns);
         assert_eq!(plan, UpdatePlan::Reload);
     }
 
@@ -3778,7 +4656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_handle_is_stale_follows_head_watermark() {
+    async fn the_head_watermark_marks_a_cached_handle_behind() {
         use fluree_db_core::{LedgerSnapshot, MemoryStorage};
         use fluree_db_ledger::LedgerState;
         use fluree_db_nameservice::memory::MemoryNameService;
@@ -3792,30 +4670,33 @@ mod tests {
         let handle = LedgerHandle::new(id("test:main"), state, None);
 
         let mgr = LedgerManager::new(backend, ns_mode, LedgerManagerConfig::default());
+        async fn behind(mgr: &LedgerManager, handle: &LedgerHandle) -> bool {
+            !LedgerManager::holds(handle, mgr.head_watermark(handle.id())).await
+        }
 
         // No watermark: never stale. Heads that only move through
         // this manager's own pipeline keep the cache coherent by
         // construction, so nothing reports advances and hits serve
         // as-is — the single-node behavior.
-        assert!(!mgr.cached_handle_is_stale(&handle).await);
+        assert!(!behind(&mgr, &handle).await);
 
         // A watermark at the cached `t` is still fresh.
         mgr.note_head_advance(&id("test:main"), 5);
-        assert!(!mgr.cached_handle_is_stale(&handle).await);
+        assert!(!behind(&mgr, &handle).await);
 
         // A head-advancer reporting past the cached `t` marks it stale.
         mgr.note_head_advance(&id("test:main"), 12);
-        assert!(mgr.cached_handle_is_stale(&handle).await);
+        assert!(behind(&mgr, &handle).await);
 
         // Monotonic: a late, lower report can't roll the watermark back.
         mgr.note_head_advance(&id("test:main"), 3);
-        assert!(mgr.cached_handle_is_stale(&handle).await);
+        assert!(behind(&mgr, &handle).await);
 
         // Disconnect clears the watermark with the entry, so a
         // ledger re-created under the same alias isn't permanently
         // flagged stale by a leftover high watermark.
         mgr.disconnect(&id("test:main")).await;
-        assert!(!mgr.cached_handle_is_stale(&handle).await);
+        assert!(!behind(&mgr, &handle).await);
     }
 
     #[tokio::test]
@@ -3943,7 +4824,7 @@ mod tests {
         // must park on `state`, not on `entries`.
         let reader_a = {
             let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move { mgr.try_running_attachment_events(&id("busy:main")).await })
+            tokio::spawn(async move { mgr.get_loaded_view(&id("busy:main")).await })
         };
         let reader_b = {
             let mgr = Arc::clone(&mgr);
@@ -4232,6 +5113,514 @@ mod tests {
             ),
             "stale reload guard (gen 4) must not remove the newer slot (gen 9)"
         );
+    }
+
+    // ========================================================================
+    // Waiters outlive the load or reload they joined
+    // ========================================================================
+
+    /// A manager whose nameservice holds `alias` as an empty ledger, so a
+    /// caller that leads a load of it gets a handle.
+    async fn manager_holding(alias: &str) -> Arc<LedgerManager> {
+        use fluree_db_core::MemoryStorage;
+        use fluree_db_nameservice::memory::MemoryNameService;
+        let ns = MemoryNameService::new();
+        fluree_db_nameservice::testing::create(&ns, alias)
+            .await
+            .unwrap();
+        let backend = StorageBackend::Managed(Arc::new(MemoryStorage::new()));
+        let ns_mode = crate::NameServiceMode::ReadWrite(Arc::new(ns));
+        Arc::new(LedgerManager::new(
+            backend,
+            ns_mode,
+            LedgerManagerConfig::default(),
+        ))
+    }
+
+    /// Yield until `holds` does: these tests wait on state they can see,
+    /// never on time. The timeout only turns a hang into a failure.
+    async fn until<F, Fut>(mut holds: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !holds().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the awaited state never came about");
+    }
+
+    fn same(a: &LedgerHandle, b: &LedgerHandle) -> bool {
+        Arc::ptr_eq(&a.inner, &b.inner)
+    }
+
+    fn spawn_get(
+        mgr: &Arc<LedgerManager>,
+        alias: &LedgerId,
+    ) -> tokio::task::JoinHandle<Result<LedgerHandle>> {
+        let (mgr, alias) = (Arc::clone(mgr), alias.clone());
+        tokio::spawn(async move { mgr.get_or_load(&alias).await })
+    }
+
+    fn spawn_reload(
+        mgr: &Arc<LedgerManager>,
+        alias: &LedgerId,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let (mgr, alias) = (Arc::clone(mgr), alias.clone());
+        tokio::spawn(async move { mgr.reload(&alias).await })
+    }
+
+    /// Stand in for a load leader: insert its `Loading` slot.
+    async fn begin_load(mgr: &LedgerManager, alias: &LedgerId) -> u64 {
+        let generation = mgr.load_generation.fetch_add(1, Ordering::Relaxed);
+        mgr.entries.write().await.insert(
+            alias.clone(),
+            LoadState::Loading {
+                generation,
+                waiters: Vec::new(),
+            },
+        );
+        generation
+    }
+
+    /// Publish as the leader of `generation` does: only into its own slot.
+    async fn publish_load(
+        mgr: &LedgerManager,
+        alias: &LedgerId,
+        generation: u64,
+        handle: &LedgerHandle,
+    ) {
+        let mut entries = mgr.entries.write().await;
+        if !matches!(
+            entries.get(alias),
+            Some(LoadState::Loading { generation: g, .. }) if *g == generation
+        ) {
+            return;
+        }
+        if let Some(LoadState::Loading { waiters, .. }) = entries.remove(alias) {
+            for tx in waiters {
+                let _ = tx.send(Ok(handle.clone()));
+            }
+        }
+        entries.insert(alias.clone(), LoadState::Ready(handle.clone()));
+    }
+
+    async fn load_waiters(mgr: &LedgerManager, alias: &LedgerId, generation: u64) -> Option<usize> {
+        match mgr.entries.read().await.get(alias) {
+            Some(LoadState::Loading {
+                generation: g,
+                waiters,
+            }) if *g == generation => Some(waiters.len()),
+            _ => None,
+        }
+    }
+
+    /// Stand in for a reload leader: turn `handle`'s entry into its
+    /// `Reloading` slot.
+    async fn begin_reload(mgr: &LedgerManager, alias: &LedgerId, handle: &LedgerHandle) -> u64 {
+        let generation = mgr.load_generation.fetch_add(1, Ordering::Relaxed);
+        mgr.entries.write().await.insert(
+            alias.clone(),
+            LoadState::Reloading {
+                generation,
+                handle: handle.clone(),
+                waiters: Vec::new(),
+            },
+        );
+        generation
+    }
+
+    /// Publish as the reload leader of `generation` does: only into its own
+    /// slot.
+    async fn publish_reload(mgr: &LedgerManager, alias: &LedgerId, generation: u64) {
+        let mut entries = mgr.entries.write().await;
+        if !matches!(
+            entries.get(alias),
+            Some(LoadState::Reloading { generation: g, .. }) if *g == generation
+        ) {
+            return;
+        }
+        if let Some(LoadState::Reloading {
+            handle, waiters, ..
+        }) = entries.remove(alias)
+        {
+            for tx in waiters {
+                let _ = tx.send(Ok(()));
+            }
+            entries.insert(alias.clone(), LoadState::Ready(handle));
+        }
+    }
+
+    async fn reload_waiters(
+        mgr: &LedgerManager,
+        alias: &LedgerId,
+        generation: u64,
+    ) -> Option<usize> {
+        match mgr.entries.read().await.get(alias) {
+            Some(LoadState::Reloading {
+                generation: g,
+                waiters,
+                ..
+            }) if *g == generation => Some(waiters.len()),
+            _ => None,
+        }
+    }
+
+    /// A reader evicts the stale handle it found only while that handle is
+    /// still the cached entry. Its staleness check waits on the handle's
+    /// state lock, which a commit holds; meanwhile another reader can evict
+    /// the same handle and lead a load that a third reader joins. Evicting by
+    /// name removed that load and failed the third reader with
+    /// `load cancelled`.
+    #[tokio::test]
+    async fn a_stale_eviction_leaves_a_newer_load_to_its_waiters() {
+        let alias = id("x:main");
+        let mgr = manager_holding("x:main").await;
+        let stale = make_test_handle("x:main");
+        mgr.entries
+            .write()
+            .await
+            .insert(alias.clone(), LoadState::Ready(stale.clone()));
+        mgr.note_head_advance(&alias, 1);
+
+        let commit = stale.inner.state.write().await;
+        let holders = Arc::strong_count(&stale.inner);
+        let checking = spawn_get(&mgr, &alias);
+        let held = &stale.inner;
+        until(|| async move { Arc::strong_count(held) > holders }).await;
+
+        let generation = begin_load(&mgr, &alias).await;
+        let joined = spawn_get(&mgr, &alias);
+        let (m, a) = (&mgr, &alias);
+        until(|| async move { load_waiters(m, a, generation).await == Some(1) }).await;
+
+        drop(commit);
+        let j = &joined;
+        until(|| async move { j.is_finished() || load_waiters(m, a, generation).await == Some(2) })
+            .await;
+
+        let fresh = ready_handle("x:main");
+        publish_load(&mgr, &alias, generation, &fresh).await;
+
+        let joined = joined
+            .await
+            .unwrap()
+            .expect("a reader that joined a load gets its result");
+        assert!(
+            same(&joined, &fresh),
+            "the joined load was displaced by another"
+        );
+        let checked = checking
+            .await
+            .unwrap()
+            .expect("the reader that found the stale handle gets a fresh one");
+        assert!(same(&checked, &fresh));
+        assert!(mgr
+            .ready_handle(&alias)
+            .await
+            .is_some_and(|h| same(&h, &fresh)));
+    }
+
+    /// As above, where the stale handle's entry became a reload (the cache
+    /// listener catching it up) while the reader checked it: evicting by name
+    /// failed the reload's waiters with `reload cancelled`. The reader joins
+    /// the reload and reads what it brought up, not the state it replaced.
+    #[tokio::test]
+    async fn a_stale_eviction_leaves_a_reload_to_its_waiters() {
+        use fluree_db_core::db::LedgerSnapshot;
+        use fluree_db_novelty::Novelty;
+        let alias = id("x:main");
+        let mgr = manager_holding("x:main").await;
+        let stale = make_test_handle("x:main");
+        mgr.entries
+            .write()
+            .await
+            .insert(alias.clone(), LoadState::Ready(stale.clone()));
+        mgr.note_head_advance(&alias, 1);
+
+        let commit = stale.inner.state.write().await;
+        let holders = Arc::strong_count(&stale.inner);
+        let checking = spawn_get(&mgr, &alias);
+        let held = &stale.inner;
+        until(|| async move { Arc::strong_count(held) > holders }).await;
+
+        let generation = begin_reload(&mgr, &alias, &stale).await;
+        let reloading = spawn_reload(&mgr, &alias);
+        let (m, a) = (&mgr, &alias);
+        until(|| async move { reload_waiters(m, a, generation).await == Some(1) }).await;
+
+        drop(commit);
+        until(|| async move { reload_waiters(m, a, generation).await == Some(2) }).await;
+        assert!(
+            !checking.is_finished(),
+            "the reader took the state being replaced"
+        );
+        *stale.inner.state.write().await =
+            LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
+        publish_reload(&mgr, &alias, generation).await;
+        let checked = checking
+            .await
+            .unwrap()
+            .expect("a reader behind its target gets the reloaded handle");
+        assert_eq!(checked.t().await, 1);
+
+        reloading
+            .await
+            .unwrap()
+            .expect("a caller that joined a reload gets its result");
+        assert!(same(&checked, &stale));
+        assert!(
+            mgr.ready_handle(&alias)
+                .await
+                .is_some_and(|h| same(&h, &stale)),
+            "the reload was displaced by a load"
+        );
+    }
+
+    /// A reader whose cached handle is behind the head while a catch-up is
+    /// applying the missing commit waits for that catch-up and reads the
+    /// handle it brought up, rather than loading the ledger again.
+    #[tokio::test]
+    async fn a_reader_behind_the_head_waits_for_the_catch_up_in_flight() {
+        use fluree_db_core::db::LedgerSnapshot;
+        use fluree_db_novelty::Novelty;
+        let alias = id("x:main");
+        let mgr = manager_holding("x:main").await;
+        let cached = make_test_handle("x:main");
+        mgr.entries
+            .write()
+            .await
+            .insert(alias.clone(), LoadState::Ready(cached.clone()));
+        mgr.note_head_advance(&alias, 1);
+
+        let in_flight = cached.inner.catch_up.lock().await;
+        let holders = Arc::strong_count(&cached.inner);
+        let reading = spawn_get(&mgr, &alias);
+        let held = &cached.inner;
+        until(|| async move { Arc::strong_count(held) > holders }).await;
+
+        *cached.inner.state.write().await =
+            LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
+        drop(in_flight);
+
+        let read = reading
+            .await
+            .unwrap()
+            .expect("the reader gets the handle the catch-up brought up");
+        assert!(same(&read, &cached), "the reader loaded the ledger again");
+        assert_eq!(read.t().await, 1);
+    }
+
+    /// A reader that joins a load is held to its target like any other. The
+    /// load sampled its head when it began, so a commit applied since, before
+    /// the reader arrived, is one its handle lacks. The reader waits for what
+    /// brings that handle up, here a reload, rather than take it as published.
+    #[tokio::test]
+    async fn a_load_waiter_is_held_to_its_target() {
+        use fluree_db_core::db::LedgerSnapshot;
+        use fluree_db_novelty::Novelty;
+        let alias = id("x:main");
+        let mgr = manager_holding("x:main").await;
+        let generation = begin_load(&mgr, &alias).await;
+        mgr.note_head_advance(&alias, 1);
+        let joined = spawn_get(&mgr, &alias);
+        let (m, a) = (&mgr, &alias);
+        until(|| async move { load_waiters(m, a, generation).await == Some(1) }).await;
+
+        let loaded = make_test_handle("x:main");
+        let applying = loaded.inner.state.write().await;
+        publish_load(&mgr, &alias, generation, &loaded).await;
+        let reload = begin_reload(&mgr, &alias, &loaded).await;
+        drop(applying);
+        let j = &joined;
+        until(|| async move { j.is_finished() || reload_waiters(m, a, reload).await == Some(1) })
+            .await;
+        assert!(
+            !joined.is_finished(),
+            "the reader took a handle behind its target"
+        );
+
+        *loaded.inner.state.write().await =
+            LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
+        publish_reload(&mgr, &alias, reload).await;
+        let read = joined
+            .await
+            .unwrap()
+            .expect("a reader that joined a load gets the handle brought up");
+        assert!(same(&read, &loaded), "the reader loaded the ledger again");
+        assert_eq!(read.t().await, 1);
+    }
+
+    /// The same for a reader that goes to load and finds another caller's
+    /// load already published: the handle is checked, here while the commit
+    /// it lacks is being applied to it, before the reader takes it.
+    #[tokio::test]
+    async fn a_reader_finding_a_load_published_is_held_to_its_target() {
+        use fluree_db_core::db::LedgerSnapshot;
+        use fluree_db_novelty::Novelty;
+        let alias = id("x:main");
+        let mgr = manager_holding("x:main").await;
+        let stale = make_test_handle("x:main");
+        mgr.entries
+            .write()
+            .await
+            .insert(alias.clone(), LoadState::Ready(stale.clone()));
+        mgr.note_head_advance(&alias, 1);
+
+        let commit = stale.inner.state.write().await;
+        let holders = Arc::strong_count(&stale.inner);
+        let reading = spawn_get(&mgr, &alias);
+        let held = &stale.inner;
+        until(|| async move { Arc::strong_count(held) > holders }).await;
+
+        let loaded = make_test_handle("x:main");
+        let mut applying = loaded.inner.state.write().await;
+        mgr.entries
+            .write()
+            .await
+            .insert(alias.clone(), LoadState::Ready(loaded.clone()));
+        let holders = Arc::strong_count(&loaded.inner);
+        drop(commit);
+        let held = &loaded.inner;
+        until(|| async move { Arc::strong_count(held) > holders }).await;
+        assert!(
+            !reading.is_finished(),
+            "the reader took a handle behind its target"
+        );
+
+        *applying = LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
+        drop(applying);
+        let read = reading
+            .await
+            .unwrap()
+            .expect("the reader gets the published handle once it is brought up");
+        assert!(same(&read, &loaded), "the reader loaded the ledger again");
+        assert_eq!(read.t().await, 1);
+    }
+
+    /// A reader that joined a load still wants the ledger when the load's
+    /// leader is cancelled (its request dropped or timed out): it loads the
+    /// ledger itself rather than failing with `load cancelled`.
+    #[tokio::test]
+    async fn a_load_waiter_outlives_its_cancelled_leader() {
+        let alias = id("x:main");
+        let mgr = manager_holding("x:main").await;
+        let generation = begin_load(&mgr, &alias).await;
+        let leader = LoadingLeaderGuard {
+            entries: Arc::clone(&mgr.entries),
+            alias: alias.clone(),
+            generation,
+            armed: true,
+        };
+        let joined = spawn_get(&mgr, &alias);
+        let (m, a) = (&mgr, &alias);
+        until(|| async move { load_waiters(m, a, generation).await == Some(1) }).await;
+
+        drop(leader);
+        let loaded = joined
+            .await
+            .unwrap()
+            .expect("a waiter whose leader was cancelled loads the ledger");
+        assert!(mgr
+            .ready_handle(&alias)
+            .await
+            .is_some_and(|h| same(&h, &loaded)));
+    }
+
+    /// The same when the loading entry is evicted, as `disconnect` does after
+    /// a commit's cache refresh fails or the ledger's history is rewritten.
+    #[tokio::test]
+    async fn a_load_waiter_outlives_an_eviction_of_its_load() {
+        let alias = id("x:main");
+        let mgr = manager_holding("x:main").await;
+        let generation = begin_load(&mgr, &alias).await;
+        let joined = spawn_get(&mgr, &alias);
+        let (m, a) = (&mgr, &alias);
+        until(|| async move { load_waiters(m, a, generation).await == Some(1) }).await;
+
+        mgr.disconnect(&alias).await;
+        let loaded = joined
+            .await
+            .unwrap()
+            .expect("a waiter whose load was evicted loads the ledger");
+
+        publish_load(&mgr, &alias, generation, &make_test_handle("x:main")).await;
+        assert!(
+            mgr.ready_handle(&alias)
+                .await
+                .is_some_and(|h| same(&h, &loaded)),
+            "the evicted load's leader must not publish over the newer entry"
+        );
+    }
+
+    /// A reload's waiter, when the reload's leader is cancelled: the
+    /// cancelled reload evicted the entry, so nothing is left to reload.
+    #[tokio::test]
+    async fn a_reload_waiter_outlives_its_cancelled_leader() {
+        let alias = id("x:main");
+        let mgr = Arc::new(make_test_manager());
+        let handle = make_test_handle("x:main");
+        let generation = begin_reload(&mgr, &alias, &handle).await;
+        let leader = ReloadLeaderGuard {
+            entries: Arc::clone(&mgr.entries),
+            alias: alias.clone(),
+            generation,
+            armed: true,
+        };
+        let reloading = spawn_reload(&mgr, &alias);
+        let (m, a) = (&mgr, &alias);
+        until(|| async move { reload_waiters(m, a, generation).await == Some(1) }).await;
+
+        drop(leader);
+        reloading
+            .await
+            .unwrap()
+            .expect("a reload whose leader was cancelled finds nothing to reload");
+    }
+
+    /// A reload that found the ledger loading waits on that load, and
+    /// outlives its leader's cancellation the same way.
+    #[tokio::test]
+    async fn a_reload_waiting_on_a_load_outlives_its_cancelled_leader() {
+        let alias = id("x:main");
+        let mgr = Arc::new(make_test_manager());
+        let generation = begin_load(&mgr, &alias).await;
+        let leader = LoadingLeaderGuard {
+            entries: Arc::clone(&mgr.entries),
+            alias: alias.clone(),
+            generation,
+            armed: true,
+        };
+        let reloading = spawn_reload(&mgr, &alias);
+        let (m, a) = (&mgr, &alias);
+        until(|| async move { load_waiters(m, a, generation).await == Some(1) }).await;
+
+        drop(leader);
+        reloading
+            .await
+            .unwrap()
+            .expect("a reload whose load was cancelled finds nothing to reload");
+    }
+
+    /// Shutdown is the one eviction a waiter does not outlive: it fails
+    /// rather than load into a manager that is closing.
+    #[tokio::test]
+    async fn waiters_fail_when_the_manager_shuts_down() {
+        let alias = id("x:main");
+        let mgr = manager_holding("x:main").await;
+        let generation = begin_load(&mgr, &alias).await;
+        let joined = spawn_get(&mgr, &alias);
+        let reloading = spawn_reload(&mgr, &alias);
+        let (m, a) = (&mgr, &alias);
+        until(|| async move { load_waiters(m, a, generation).await == Some(2) }).await;
+
+        mgr.disconnect_all().await;
+        assert!(joined.await.unwrap().is_err());
+        assert!(reloading.await.unwrap().is_err());
+        assert!(mgr.entries.read().await.is_empty());
     }
 
     #[test]

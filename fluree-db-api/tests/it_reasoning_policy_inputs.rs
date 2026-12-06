@@ -121,7 +121,7 @@ async fn a_failed_owl_pass_fails_a_query_under_a_view_policy() {
     ]);
     let mut context = context();
     context["owl"] = json!("http://www.w3.org/2002/07/owl#");
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     fluree
         .insert(ledger, &json!({"@context": context, "@graph": graph}))
         .await
@@ -189,7 +189,7 @@ const BEFORE_EXPIRY: &str = "2019-06-01T00:00:00Z";
 async fn a_restricted_caller_may_not_set_the_reasoning_time() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "test/policy-inputs/time:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     fluree.insert(ledger, &grants()).await.expect("seed");
     let titles = |result: fluree_db_api::QueryResult, snapshot| -> Vec<Value> {
         normalize_rows(&result.to_jsonld(snapshot).expect("to_jsonld"))
@@ -297,7 +297,7 @@ async fn restricted_lineage(
         }
         graph.push(person);
     }
-    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = genesis_ledger(fluree, ledger_id).await;
     let ledger = fluree
         .insert(ledger, &json!({"@context": context(), "@graph": graph}))
         .await
@@ -448,7 +448,7 @@ async fn a_capped_closure_fails_a_query_under_a_view_policy() {
 async fn a_restricted_caller_may_not_bring_an_inline_ontology() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "test/policy-inputs/ontology:main";
-    let ledger = genesis_ledger(&fluree, ledger_id);
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
     let ledger = fluree
         .insert(
             ledger,
@@ -571,7 +571,7 @@ async fn salaries(fluree: &fluree_db_api::Fluree, ledger_id: &str) {
             "ex:salary": 150_000 + 10_000 * i64::from(i)
         }));
     }
-    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = genesis_ledger(fluree, ledger_id).await;
     let ledger = fluree
         .insert(ledger, &json!({"@context": context(), "@graph": graph}))
         .await

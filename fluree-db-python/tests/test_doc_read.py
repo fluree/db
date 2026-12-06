@@ -255,7 +255,7 @@ def test_a_reader_with_its_own_key_reads_a_file(stub, files):
         ledger = conn.create("readings")
         ledger.insert(r.to_jsonld())
         rows = ledger.query("SELECT ?o WHERE { ?s <https://schema.org/worksFor> ?o }")
-        assert [row[0] for row in rows] == ["https://example.org/org/acme"]
+        assert [row[0] for row in rows] == [fluree.IRI("https://example.org/org/acme")]
 
 
 def test_include_says_what_comes_with_the_facts(stub, files):

@@ -538,11 +538,15 @@ async fn build_direct_fluree(
             .clone()
             .unwrap_or_else(|| PathBuf::from(".fluree/storage"));
         let path_str = path.to_string_lossy().to_string();
-        FlureeBuilder::file(&path_str)
+        let builder = FlureeBuilder::file(&path_str);
+        match config.erasure_config() {
+            Some(erasure) => builder.with_erasure(erasure),
+            None => builder,
+        }
     };
 
-    if config.storage_lock && config.owns_storage_root() && wal_owner.is_none() {
-        builder = builder.with_storage_lock();
+    if !config.owns_storage_root() {
+        builder = builder.without_storage_lock();
     }
     // A shared-storage peer reads its transaction server's root: the
     // nameservice, WAL, staging files and indexes are the writer's.
@@ -563,8 +567,14 @@ async fn build_direct_fluree(
         // reference can be proposed.
         builder = builder.with_storage_wal_owner(owner);
     }
+    if let Some(dir) = &config.index_staging_dir {
+        builder = builder.with_index_staging_dir(dir.clone());
+    }
     if let Some(max_mb) = config.cache_max_mb {
         builder = builder.cache_max_mb(max_mb);
+    }
+    if let Some(max_mb) = config.cache_dictionary_max_mb {
+        builder = builder.cache_dictionary_max_mb(max_mb);
     }
     if let Some(max_mb) = config.disk_cache_max_mb {
         builder = builder.disk_cache_max_mb(max_mb);
@@ -612,6 +622,20 @@ async fn build_direct_fluree(
         Some(ns) => Arc::new(builder.build_client_with_nameservice(ns).await?),
         None => Arc::new(builder.build_client().await?),
     };
+    // Only the worker that owns catch-up runs its ticks. Under Raft that is
+    // the leader-scope worker, which `Server::run` gives its own.
+    if config.indexing_enabled && catchup_sweeps == CatchupSweeps::Owned {
+        fluree.start_maintenance(
+            config.housekeeping_options(),
+            Some(config.retention_options()),
+        );
+    } else if config.indexing_enabled {
+        // A Raft member's worker builds the branches it owns, so its builds
+        // apply what retention removed and register a branch before an index
+        // covers its first retention input, as the leader's do. Expiration
+        // itself runs on the leader.
+        fluree.install_retention_build_hook();
+    }
 
     tracing::info!(
         storage_type = config.storage_type_str(),

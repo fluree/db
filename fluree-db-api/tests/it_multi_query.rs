@@ -34,7 +34,7 @@ use serde_json::json;
 async fn seed_two_ledgers(fluree: &MemoryFluree) -> (MemoryLedger, MemoryLedger) {
     let users = fluree
         .insert(
-            genesis_ledger(fluree, "mq:users"),
+            genesis_ledger(fluree, "mq-users:main").await,
             &json!({
                 "@context": { "ex": "http://example.org/", "schema": "http://schema.org/" },
                 "@graph": [
@@ -48,7 +48,7 @@ async fn seed_two_ledgers(fluree: &MemoryFluree) -> (MemoryLedger, MemoryLedger)
         .ledger;
     let orders = fluree
         .insert(
-            genesis_ledger(fluree, "mq:orders"),
+            genesis_ledger(fluree, "mq-orders:main").await,
             &json!({
                 "@context": { "ex": "http://example.org/" },
                 "@graph": [
@@ -88,14 +88,14 @@ async fn multi_query_builder_runs_envelope_in_process() {
             "people_jsonld": {
                 "language": "jsonld",
                 "query": {
-                    "from":   "mq:users",
+                    "from":   "mq-users:main",
                     "select": ["?name"],
                     "where":  { "@id": "?p", "schema:name": "?name" }
                 }
             },
             "people_sparql": {
                 "language": "sparql",
-                "query": "SELECT ?name FROM <mq:users> WHERE { ?p schema:name ?name }"
+                "query": "SELECT ?name FROM <mq-users:main> WHERE { ?p schema:name ?name }"
             }
         }
     }))
@@ -119,8 +119,8 @@ async fn multi_query_builder_runs_envelope_in_process() {
     // The snapshot map echoes the per-ledger `t` so a downstream caller
     // can replay against the same moment.
     assert!(
-        response.snapshot.ledgers.get("mq:users").is_some(),
-        "snapshot.ledgers should contain mq:users, got: {:?}",
+        response.snapshot.ledgers.get("mq-users:main").is_some(),
+        "snapshot.ledgers should contain mq-users:main, got: {:?}",
         response.snapshot.ledgers
     );
 
@@ -151,13 +151,13 @@ async fn multi_query_two_ledgers_share_one_snapshot() {
         "queries": {
             "users":  {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             },
             "orders": {
                 "language": "jsonld",
-                "query": { "from": "mq:orders",
+                "query": { "from": "mq-orders:main",
                            "select": ["?id"],
                            "where": { "@id": "?o", "ex:orderId": "?id" } }
             }
@@ -173,8 +173,8 @@ async fn multi_query_two_ledgers_share_one_snapshot() {
         .expect("envelope executes");
 
     assert_eq!(response.status, MultiQueryStatus::Ok);
-    assert!(response.snapshot.ledgers.contains_key("mq:users"));
-    assert!(response.snapshot.ledgers.contains_key("mq:orders"));
+    assert!(response.snapshot.ledgers.contains_key("mq-users:main"));
+    assert!(response.snapshot.ledgers.contains_key("mq-orders:main"));
 }
 
 // =============================================================================
@@ -196,13 +196,13 @@ async fn multi_query_envelope_meta_populates_per_alias_tracking() {
         "queries": {
             "a": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             },
             "b": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?u"],
                            "where": { "@id": "?u", "schema:name": "Alice" } }
             }
@@ -245,14 +245,14 @@ async fn multi_query_per_subquery_opts_meta_only_tracks_that_alias() {
         "queries": {
             "tracked": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } },
                 "opts": { "meta": true }
             },
             "untracked": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             }
@@ -315,13 +315,13 @@ async fn multi_query_partial_failure_per_alias_via_in_process_api() {
         "queries": {
             "good": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             },
             "bad": {
                 "language": "sparql",
-                "query": "SELECT ?x FROM <mq:users> WHERE { ?x undeclared:p ?y }"
+                "query": "SELECT ?x FROM <mq-users:main> WHERE { ?x undeclared:p ?y }"
             }
         }
     }))
@@ -339,8 +339,9 @@ async fn multi_query_partial_failure_per_alias_via_in_process_api() {
     assert!(response.errors.contains_key("bad"));
 }
 
-/// SPARQL with a parse error the parser recovers from, naming `mq:users`.
-const RECOVERED: &str = "SELECT ?n FROM <mq:users> WHERE { ?u <http://schema.org/name> ?n . ?u }";
+/// SPARQL with a parse error the parser recovers from, naming `mq-users:main`.
+const RECOVERED: &str =
+    "SELECT ?n FROM <mq-users:main> WHERE { ?u <http://schema.org/name> ?n . ?u }";
 
 #[tokio::test]
 async fn multi_query_sub_queries_that_do_not_parse_are_reported_per_alias_via_in_process_api() {
@@ -354,17 +355,17 @@ async fn multi_query_sub_queries_that_do_not_parse_are_reported_per_alias_via_in
             "good": {
                 "language": "jsonld",
                 "query": { "@context": { "schema": "http://schema.org/" },
-                           "from": "mq:users",
+                           "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             },
             "bad_sparql": {
                 "language": "sparql",
-                "query": "SELECT ?x FROM <mq:orders> WHERE { this is not valid SPARQL }"
+                "query": "SELECT ?x FROM <mq-orders:main> WHERE { this is not valid SPARQL }"
             },
             "bad_jsonld": {
                 "language": "jsonld",
-                "query": { "from": "mq:users", "select": 42, "where": { "@id": "?u" } }
+                "query": { "from": "mq-users:main", "select": 42, "where": { "@id": "?u" } }
             },
             "bad_recovered": {
                 "language": "sparql",
@@ -400,11 +401,11 @@ async fn multi_query_sub_queries_that_do_not_parse_are_reported_per_alias_via_in
     let first = parsed.errors().next().expect("an error").message.clone();
     let reported = response.errors["bad_recovered"].to_string();
     assert!(reported.contains(&first), "{first:?} not in {reported}");
-    assert!(response.snapshot.ledgers.contains_key("mq:users"));
+    assert!(response.snapshot.ledgers.contains_key("mq-users:main"));
     // The SPARQL sub-query that does not parse reads nothing, so its `FROM`
     // is not in the snapshot.
     assert!(
-        !response.snapshot.ledgers.contains_key("mq:orders"),
+        !response.snapshot.ledgers.contains_key("mq-orders:main"),
         "{:?}",
         response.snapshot.ledgers
     );
@@ -441,7 +442,7 @@ async fn multi_query_builder_bounds_override_is_threaded_through() {
         "queries": {
             "a": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             }
@@ -487,7 +488,7 @@ async fn multi_query_builder_typed_json_format_applies_to_jsonld_alias() {
         "queries": {
             "people": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             }
@@ -526,7 +527,7 @@ async fn multi_query_builder_rejects_non_json_format() {
         "queries": {
             "a": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             }
@@ -564,13 +565,13 @@ async fn multi_query_jsonld_normalize_arrays_does_not_change_sparql_alias_shape(
         "queries": {
             "jsonld_alias": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             },
             "sparql_alias": {
                 "language": "sparql",
-                "query": "SELECT ?n FROM <mq:users> WHERE { ?u schema:name ?n }"
+                "query": "SELECT ?n FROM <mq-users:main> WHERE { ?u schema:name ?n }"
             }
         }
     }))
@@ -625,7 +626,7 @@ async fn multi_query_builder_default_format_unchanged_without_format_call() {
         "queries": {
             "people": {
                 "language": "jsonld",
-                "query": { "from": "mq:users",
+                "query": { "from": "mq-users:main",
                            "select": ["?n"],
                            "where": { "@id": "?u", "schema:name": "?n" } }
             }
@@ -651,11 +652,11 @@ async fn multi_query_builder_default_format_unchanged_without_format_call() {
 // Every member a sub-query reads is read at the snapshot
 // =============================================================================
 
-/// `mq:hist` at t=1 holds Alice and Brian; t=2 adds Carol.
+/// `mq-hist:main` at t=1 holds Alice and Brian; t=2 adds Carol.
 async fn seed_two_commits(fluree: &MemoryFluree) {
     let ledger = fluree
         .insert(
-            genesis_ledger(fluree, "mq:hist"),
+            genesis_ledger(fluree, "mq-hist:main").await,
             &json!({
                 "@context": { "schema": "http://schema.org/" },
                 "@graph": [
@@ -680,7 +681,7 @@ async fn seed_two_commits(fluree: &MemoryFluree) {
         .expect("seed t=2");
 }
 
-/// Each sub-query reads `mq:hist` through another dataset position or
+/// Each sub-query reads `mq-hist:main` through another dataset position or
 /// spelling; under `asOf: 1` every one reads the ledger at t=1, and the
 /// envelope lists the ledger once, by its canonical id.
 #[tokio::test]
@@ -699,48 +700,48 @@ async fn multi_query_every_member_is_read_at_the_snapshot() {
         (
             "sparql urn",
             sparql(format!(
-                "SELECT ?n FROM <urn:fluree:mq:hist> WHERE {{ {names} }}"
+                "SELECT ?n FROM <urn:fluree:mq-hist:main> WHERE {{ {names} }}"
             )),
         ),
         (
             "sparql escaped",
             sparql(format!(
-                "SELECT ?n FROM <mq{bs}u003Ahist> WHERE {{ {names} }}"
+                "SELECT ?n FROM <mq-hist{bs}u003Amain> WHERE {{ {names} }}"
             )),
         ),
         (
             "sparql prefixed",
             sparql(format!(
-                "PREFIX m: <mq:> SELECT ?n FROM m:hist WHERE {{ {names} }}"
+                "PREFIX m: <mq-hist:> SELECT ?n FROM m:main WHERE {{ {names} }}"
             )),
         ),
         (
             "sparql base",
             sparql(format!(
-                "BASE <mq:> SELECT ?n FROM <hist> WHERE {{ {names} }}"
+                "BASE <mq-hist:> SELECT ?n FROM <main> WHERE {{ {names} }}"
             )),
         ),
         (
             "jsonld fromNamed",
             jsonld(json!({
-                "from": "mq:hist",
-                "fromNamed": { "h": { "@id": "mq:hist" } },
+                "from": "mq-hist:main",
+                "fromNamed": { "h": { "@id": "mq-hist:main" } },
                 "where": where_named
             })),
         ),
         (
             "jsonld from-named",
             jsonld(json!({
-                "from": "mq:hist",
-                "from-named": [{ "@id": "mq:hist", "alias": "h" }],
+                "from": "mq-hist:main",
+                "from-named": [{ "@id": "mq-hist:main", "alias": "h" }],
                 "where": where_named
             })),
         ),
         (
             "jsonld opts.from",
             jsonld(json!({
-                "from": "mq:hist",
-                "opts": { "from": "urn:fluree:mq:hist" },
+                "from": "mq-hist:main",
+                "opts": { "from": "urn:fluree:mq-hist:main" },
                 "where": { "@id": "?s", "http://schema.org/name": "?n" }
             })),
         ),
@@ -761,7 +762,7 @@ async fn multi_query_every_member_is_read_at_the_snapshot() {
         if response.status != MultiQueryStatus::Ok
             || !text.contains("Alice")
             || text.contains("Carol")
-            || response.snapshot.ledgers.keys().collect::<Vec<_>>() != ["mq:hist"]
+            || response.snapshot.ledgers.keys().collect::<Vec<_>>() != ["mq-hist:main"]
         {
             failures.push(format!(
                 "{name}: {:?} {text} {:?} {:?}",
@@ -782,7 +783,7 @@ async fn multi_query_a_urn_member_resolves_its_ledgers_snapshot() {
         "queries": {
             "a": {
                 "language": "sparql",
-                "query": "SELECT ?n FROM <urn:fluree:mq:hist> \
+                "query": "SELECT ?n FROM <urn:fluree:mq-hist:main> \
                           WHERE { ?s <http://schema.org/name> ?n }"
             }
         }
@@ -800,7 +801,10 @@ async fn multi_query_a_urn_member_resolves_its_ledgers_snapshot() {
         "{:?}",
         response.errors
     );
-    assert_eq!(response.snapshot.ledgers.get("mq:hist"), Some(&json!(2)));
+    assert_eq!(
+        response.snapshot.ledgers.get("mq-hist:main"),
+        Some(&json!(2))
+    );
 }
 
 /// A ledger a JSON-LD sub-query names only in its named graphs is resolved at
@@ -816,7 +820,7 @@ async fn multi_query_named_graph_ledgers_are_resolved_at_entry() {
                 "a": {
                     "language": "jsonld",
                     "query": {
-                        "from": "mq:users",
+                        "from": "mq-users:main",
                         "fromNamed": { "o": { "@id": named } },
                         "select": ["?id"],
                         "where": [["graph", "o", { "@id": "?o", "http://example.org/orderId": "?id" }]]
@@ -828,7 +832,7 @@ async fn multi_query_named_graph_ledgers_are_resolved_at_entry() {
     };
     let response = fluree
         .multi_query()
-        .envelope(envelope("mq:orders"))
+        .envelope(envelope("mq-orders:main"))
         .execute()
         .await
         .expect("envelope executes");
@@ -840,11 +844,11 @@ async fn multi_query_named_graph_ledgers_are_resolved_at_entry() {
     );
     let mut listed: Vec<&String> = response.snapshot.ledgers.keys().collect();
     listed.sort();
-    assert_eq!(listed, ["mq:orders", "mq:users"], "{listed:?}");
+    assert_eq!(listed, ["mq-orders:main", "mq-users:main"], "{listed:?}");
 
     let err = fluree
         .multi_query()
-        .envelope(envelope("mq:absent"))
+        .envelope(envelope("mq-absent:main"))
         .execute()
         .await
         .expect_err("a missing ledger fails the envelope");
@@ -855,7 +859,7 @@ async fn multi_query_named_graph_ledgers_are_resolved_at_entry() {
 }
 
 /// A named member keeps the name the query wrote it by: under the envelope's
-/// snapshot, `GRAPH ?g` over a member written `mq:hist` binds `mq:hist`, on
+/// snapshot, `GRAPH ?g` over a member written `mq-hist:main` binds `mq-hist:main`, on
 /// both surfaces, as the same query alone does, and reads it at the snapshot.
 #[tokio::test]
 async fn multi_query_a_named_member_keeps_its_name_at_the_snapshot() {
@@ -863,14 +867,14 @@ async fn multi_query_a_named_member_keeps_its_name_at_the_snapshot() {
     seed_two_commits(&fluree).await;
     let sparql = json!({
         "language": "sparql",
-        "query": "SELECT ?g ?n FROM NAMED <mq:hist> \
+        "query": "SELECT ?g ?n FROM NAMED <mq-hist:main> \
                   WHERE { GRAPH ?g { ?s <http://schema.org/name> ?n } }"
     });
     let jsonld = json!({
         "language": "jsonld",
         "query": {
-            "from": "mq:hist",
-            "from-named": ["mq:hist"],
+            "from": "mq-hist:main",
+            "from-named": ["mq-hist:main"],
             "select": ["?g", "?n"],
             "where": [["graph", "?g", { "@id": "?s", "http://schema.org/name": "?n" }]]
         }
@@ -921,7 +925,7 @@ async fn multi_query_a_named_member_keeps_its_name_at_the_snapshot() {
         };
         let want: Vec<(String, String)> = names
             .iter()
-            .map(|n| ("mq:hist".to_string(), (*n).to_string()))
+            .map(|n| ("mq-hist:main".to_string(), (*n).to_string()))
             .collect();
         for (surface, rows) in [("sparql", &sparql_rows), ("jsonld", &jsonld_rows)] {
             if rows != &want {
@@ -942,12 +946,12 @@ async fn multi_query_a_member_naming_its_own_time_keeps_it() {
         "queries": {
             "sparql": {
                 "language": "sparql",
-                "query": "SELECT ?n FROM <mq:hist@t:1> WHERE { ?s <http://schema.org/name> ?n }"
+                "query": "SELECT ?n FROM <mq-hist:main@t:1> WHERE { ?s <http://schema.org/name> ?n }"
             },
             "jsonld": {
                 "language": "jsonld",
                 "query": {
-                    "from": { "@id": "mq:hist", "t": 1 },
+                    "from": { "@id": "mq-hist:main", "t": 1 },
                     "select": ["?n"],
                     "where": { "@id": "?s", "http://schema.org/name": "?n" }
                 }
@@ -955,7 +959,7 @@ async fn multi_query_a_member_naming_its_own_time_keeps_it() {
             "head": {
                 "language": "jsonld",
                 "query": {
-                    "from": "mq:hist",
+                    "from": "mq-hist:main",
                     "select": ["?n"],
                     "where": { "@id": "?s", "http://schema.org/name": "?n" }
                 }
@@ -975,7 +979,10 @@ async fn multi_query_a_member_naming_its_own_time_keeps_it() {
         "{:?}",
         response.errors
     );
-    assert_eq!(response.snapshot.ledgers.get("mq:hist"), Some(&json!(2)));
+    assert_eq!(
+        response.snapshot.ledgers.get("mq-hist:main"),
+        Some(&json!(2))
+    );
     let text = |alias: &str| serde_json::to_string(&response.results[alias]).unwrap();
     for alias in ["sparql", "jsonld"] {
         assert!(
@@ -991,12 +998,12 @@ async fn multi_query_a_member_naming_its_own_time_keeps_it() {
 // Validation reads the body the dispatcher runs
 // =============================================================================
 
-/// `mq:hist` (two commits) and `mq:other` (one).
+/// `mq-hist:main` (two commits) and `mq-other:main` (one).
 async fn seed_hist_and_other(fluree: &MemoryFluree) {
     seed_two_commits(fluree).await;
     fluree
         .insert(
-            genesis_ledger(fluree, "mq:other"),
+            genesis_ledger(fluree, "mq-other:main").await,
             &json!({
                 "@context": { "schema": "http://schema.org/" },
                 "@id": "http://example.org/olga",
@@ -1004,10 +1011,10 @@ async fn seed_hist_and_other(fluree: &MemoryFluree) {
             }),
         )
         .await
-        .expect("seed mq:other");
+        .expect("seed mq-other:main");
 }
 
-/// One JSON-LD sibling over `mq:other`, the envelope's and the alias's `opts`
+/// One JSON-LD sibling over `mq-other:main`, the envelope's and the alias's `opts`
 /// set as given.
 fn layered_envelope(
     envelope_opts: serde_json::Value,
@@ -1016,7 +1023,7 @@ fn layered_envelope(
     as_of: serde_json::Value,
 ) -> MultiQueryRequest {
     let mut body = json!({
-        "from": "mq:other",
+        "from": "mq-other:main",
         "select": ["?n"],
         "where": [["graph", "h", { "@id": "?s", "http://schema.org/name": "?n" }]]
     });
@@ -1045,7 +1052,7 @@ fn layered_envelope(
 async fn multi_query_a_from_named_ledger_is_counted_and_pinned_in_every_layer() {
     let fluree = Arc::new(FlureeBuilder::memory().build_memory());
     seed_hist_and_other(&fluree).await;
-    let named = json!({ "fromNamed": { "h": { "@id": "mq:hist" } } });
+    let named = json!({ "fromNamed": { "h": { "@id": "mq-hist:main" } } });
     let none = serde_json::Value::Null;
     let mut failures = Vec::new();
     for (layer, envelope_opts, alias_opts, body_extra) in [
@@ -1065,7 +1072,7 @@ async fn multi_query_a_from_named_ledger_is_counted_and_pinned_in_every_layer() 
         )
         .expect("validates");
         let distinct: Vec<&String> = ledgers.distinct.iter().collect();
-        if distinct != ["mq:hist", "mq:other"] {
+        if distinct != ["mq-hist:main", "mq-other:main"] {
             failures.push(format!("{layer}: validation reports {distinct:?}"));
         }
         let one = MultiQueryBounds {
@@ -1110,7 +1117,7 @@ async fn multi_query_a_from_named_ledger_is_counted_and_pinned_in_every_layer() 
                 let mut listed: Vec<&String> = response.snapshot.ledgers.keys().collect();
                 listed.sort();
                 let text = serde_json::to_string(&response.results).unwrap();
-                if listed != ["mq:hist", "mq:other"] || !text.contains("Carol") {
+                if listed != ["mq-hist:main", "mq-other:main"] || !text.contains("Carol") {
                     failures.push(format!(
                         "{layer}: snapshot {listed:?}, results {text}, errors {:?}",
                         response.errors
@@ -1140,7 +1147,7 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
         (
             "envelope opts.from",
             layered_envelope(
-                json!({ "from": "mq:hist" }),
+                json!({ "from": "mq-hist:main" }),
                 null.clone(),
                 json!({}),
                 json!(1),
@@ -1151,7 +1158,7 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
             "alias opts.from",
             layered_envelope(
                 null.clone(),
-                json!({ "from": "mq:hist" }),
+                json!({ "from": "mq-hist:main" }),
                 json!({}),
                 json!(1),
             ),
@@ -1161,7 +1168,7 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
             "alias opts.ledger",
             layered_envelope(
                 null.clone(),
-                json!({ "ledger": "mq:hist" }),
+                json!({ "ledger": "mq-hist:main" }),
                 json!({}),
                 null.clone(),
             ),
@@ -1170,9 +1177,9 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
         (
             "envelope opts.fromNamed over the body's",
             layered_envelope(
-                json!({ "fromNamed": { "h": { "@id": "mq:hist" } } }),
+                json!({ "fromNamed": { "h": { "@id": "mq-hist:main" } } }),
                 null.clone(),
-                json!({ "fromNamed": { "h": { "@id": "mq:other" } } }),
+                json!({ "fromNamed": { "h": { "@id": "mq-other:main" } } }),
                 null.clone(),
             ),
             |e| e.to_string().contains("names its named graphs"),
@@ -1180,7 +1187,7 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
         (
             "envelope opts.to",
             layered_envelope(
-                json!({ "to": "mq:other@t:1" }),
+                json!({ "to": "mq-other:main@t:1" }),
                 null.clone(),
                 json!({}),
                 null.clone(),
@@ -1190,7 +1197,7 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
         (
             "a pin in the envelope's named graphs under asOf",
             layered_envelope(
-                json!({ "fromNamed": { "h": { "@id": "mq:hist", "t": 1 } } }),
+                json!({ "fromNamed": { "h": { "@id": "mq-hist:main", "t": 1 } } }),
                 null.clone(),
                 json!({}),
                 iso.clone(),
@@ -1209,7 +1216,7 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
         (
             "envelope opts.from naming the body's own",
             layered_envelope(
-                json!({ "from": "mq:other" }),
+                json!({ "from": "mq-other:main" }),
                 null.clone(),
                 json!({}),
                 null.clone(),
@@ -1218,9 +1225,9 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
         (
             "the body's own opts.from over the envelope's",
             layered_envelope(
-                json!({ "from": "mq:hist" }),
+                json!({ "from": "mq-hist:main" }),
                 null.clone(),
-                json!({ "opts": { "from": "mq:other" } }),
+                json!({ "opts": { "from": "mq-other:main" } }),
                 null.clone(),
             ),
         ),
@@ -1243,8 +1250,12 @@ async fn multi_query_outer_opts_may_not_change_the_dataset_the_body_names() {
     }
     // A body that names no `from` of its own is refused as before, whatever
     // the outer `opts` name.
-    let mut envelope =
-        layered_envelope(json!({ "from": "mq:other" }), null.clone(), json!({}), null);
+    let mut envelope = layered_envelope(
+        json!({ "from": "mq-other:main" }),
+        null.clone(),
+        json!({}),
+        null,
+    );
     envelope.queries["a"]
         .query
         .as_object_mut()

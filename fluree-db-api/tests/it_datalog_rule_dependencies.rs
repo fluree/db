@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// A ledger whose snapshot knows the `ex:` namespace, so rule IRIs encode.
 async fn ledger() -> MemoryLedger {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = genesis_ledger(&fluree, "datalog/rule-dependencies:main");
+    let ledger = genesis_ledger(&fluree, "datalog/rule-dependencies:main").await;
     let seed = json!({
         "@context": {"ex": "http://example.org/"},
         "@id": "ex:seed",

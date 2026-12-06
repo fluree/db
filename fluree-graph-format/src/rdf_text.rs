@@ -20,12 +20,16 @@
 //! RDF 1.2 reifier attachments ([`Graph::reifications`]) are written as
 //! `o ~ r` in Turtle and TriG, and as `r rdf:reifies <<( s p o )>>` lines in
 //! N-Triples and N-Quads (the forms export uses).
+//!
+//! Turtle and TriG write a well-formed RDF collection as `( … )`; see
+//! [`Collections`].
 
 use crate::collections::{blank_nodes_in_several_graphs, Collections};
 use crate::PrefixMap;
 use fluree_graph_ir::datatype::iri as dt_iri;
 use fluree_graph_ir::{
-    push_canonical_xsd_double, syntax, Dataset, Datatype, Graph, LiteralValue, Term, Triple,
+    push_canonical_xsd_double, syntax, Dataset, Datatype, Graph, LiteralValue, Reification,
+    StatementPosition, Term, Triple,
 };
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -73,37 +77,130 @@ pub fn format_ntriples(graph: &Graph) -> Result<String, InvalidLangTag> {
 /// Write `dataset` as N-Quads: N-Triples lines, with the graph name as a
 /// fourth term on each named graph's lines.
 pub fn format_nquads(dataset: &Dataset) -> Result<String, InvalidLangTag> {
+    format_nquads_ordered(dataset, &[])
+}
+
+/// [`format_nquads`], writing the graphs in `graph_order` (see
+/// [`graphs_in_order`]).
+pub fn format_nquads_ordered(
+    dataset: &Dataset,
+    graph_order: &[Option<Term>],
+) -> Result<String, InvalidLangTag> {
     for (_, graph) in dataset.graphs() {
         check_lang_tags(graph)?;
     }
     let mut out = String::with_capacity(dataset.len() * BYTES_PER_TRIPLE);
-    for (name, graph) in dataset.graphs() {
+    for (name, graph) in graphs_in_order(dataset, graph_order) {
         push_nt_graph(&mut out, graph, name);
     }
     Ok(out)
 }
 
-fn push_nt_graph(out: &mut String, graph: &Graph, name: Option<&Term>) {
-    let end_line = |out: &mut String| {
-        if let Some(name) = name {
-            out.push(' ');
-            push_nt_term(out, name);
+/// `dataset`'s graphs in `graph_order`, each a graph name or `None` for the
+/// default graph; the graphs it leaves out follow, the default graph first,
+/// and a name it gives that the dataset lacks is skipped.
+pub(crate) fn graphs_in_order<'d>(
+    dataset: &'d Dataset,
+    graph_order: &[Option<Term>],
+) -> Vec<(Option<&'d Term>, &'d Graph)> {
+    let mut placed: HashSet<Option<&Term>> = HashSet::new();
+    let mut graphs = Vec::with_capacity(dataset.named.len() + 1);
+    let named = graph_order.iter().filter_map(|name| match name {
+        None => Some((None, &dataset.default)),
+        Some(name) => dataset
+            .named
+            .get_key_value(name)
+            .map(|(name, graph)| (Some(name), graph)),
+    });
+    for (name, graph) in named.chain(dataset.graphs()) {
+        if placed.insert(name) {
+            graphs.push((name, graph));
         }
-        out.push_str(" .\n");
-    };
+    }
+    graphs
+}
+
+/// Write one term in N-Triples syntax, as [`format_ntriples`] writes it.
+pub fn format_nt_term(term: &Term) -> Result<String, InvalidLangTag> {
+    fn check(term: &Term) -> Result<(), InvalidLangTag> {
+        match term {
+            Term::Literal {
+                language: Some(lang),
+                ..
+            } if !syntax::is_lang_tag(lang) => Err(InvalidLangTag(lang.to_string())),
+            Term::TripleTerm(t) => t.iter().try_for_each(check),
+            _ => Ok(()),
+        }
+    }
+    check(term)?;
+    let mut out = String::new();
+    push_nt_term(&mut out, term);
+    Ok(out)
+}
+
+/// [`format_nquads`], writing one line per statement of `order`, in that
+/// order: the statements of several graphs interleave as `order` has them,
+/// and a reification stands where `order` puts it rather than after its
+/// graph's triples. Only the statements `order` names are written; a
+/// position the dataset does not hold is skipped.
+pub fn format_nquads_statements(
+    dataset: &Dataset,
+    order: &[StatementPosition],
+) -> Result<String, InvalidLangTag> {
+    for (_, graph) in dataset.graphs() {
+        check_lang_tags(graph)?;
+    }
+    let mut out = String::with_capacity(order.len() * BYTES_PER_TRIPLE);
+    for position in order {
+        let name = position.graph.as_ref();
+        let graph = match name {
+            None => &dataset.default,
+            Some(name) => match dataset.named.get(name) {
+                Some(graph) => graph,
+                None => continue,
+            },
+        };
+        if position.reification {
+            if let Some(r) = graph.reifications().get(position.index) {
+                push_nt_reification_line(&mut out, r, name);
+            }
+        } else if let Some(t) = graph.triples().get(position.index) {
+            push_nt_triple_line(&mut out, t, name);
+        }
+    }
+    Ok(out)
+}
+
+fn push_nt_graph(out: &mut String, graph: &Graph, name: Option<&Term>) {
     for t in graph.iter() {
-        push_nt_triple(out, t);
-        end_line(out);
+        push_nt_triple_line(out, t, name);
     }
     for r in graph.reifications() {
-        push_nt_term(out, &r.reifier);
-        out.push(' ');
-        syntax::push_iri_ref(out, dt_iri::RDF_REIFIES);
-        out.push_str(" <<( ");
-        push_nt_triple(out, &r.triple);
-        out.push_str(" )>>");
-        end_line(out);
+        push_nt_reification_line(out, r, name);
     }
+}
+
+fn push_nt_line_end(out: &mut String, name: Option<&Term>) {
+    if let Some(name) = name {
+        out.push(' ');
+        push_nt_term(out, name);
+    }
+    out.push_str(" .\n");
+}
+
+fn push_nt_triple_line(out: &mut String, t: &Triple, name: Option<&Term>) {
+    push_nt_triple(out, t);
+    push_nt_line_end(out, name);
+}
+
+fn push_nt_reification_line(out: &mut String, r: &Reification, name: Option<&Term>) {
+    push_nt_term(out, &r.reifier);
+    out.push(' ');
+    syntax::push_iri_ref(out, dt_iri::RDF_REIFIES);
+    out.push_str(" <<( ");
+    push_nt_triple(out, &r.triple);
+    out.push_str(" )>>");
+    push_nt_line_end(out, name);
 }
 
 fn push_nt_triple(out: &mut String, t: &Triple) {
@@ -130,14 +227,31 @@ pub fn format_turtle(graph: &Graph, prefixes: &PrefixMap) -> Result<String, Inva
 /// Write `dataset` as TriG: the default graph as top-level Turtle, then a
 /// `GRAPH <name> { ... }` block per named graph.
 pub fn format_trig(dataset: &Dataset, prefixes: &PrefixMap) -> Result<String, InvalidLangTag> {
+    format_trig_ordered(dataset, &[], prefixes)
+}
+
+/// [`format_trig`], writing the graphs in `graph_order` (see
+/// [`graphs_in_order`]): the default graph's triples stand at top level
+/// wherever it comes.
+pub fn format_trig_ordered(
+    dataset: &Dataset,
+    graph_order: &[Option<Term>],
+    prefixes: &PrefixMap,
+) -> Result<String, InvalidLangTag> {
     for (_, graph) in dataset.graphs() {
         check_lang_tags(graph)?;
     }
     let mut out = String::with_capacity(dataset.len() * BYTES_PER_TRIPLE / 2);
     prefixes.push_declarations(&mut out);
     let shared = blank_nodes_in_several_graphs(dataset);
-    push_turtle_graph(&mut out, &dataset.default, prefixes, &shared, "");
-    for (name, graph) in &dataset.named {
+    for (name, graph) in graphs_in_order(dataset, graph_order) {
+        let Some(name) = name else {
+            if !graph.is_empty() && !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            push_turtle_graph(&mut out, graph, prefixes, &shared, "");
+            continue;
+        };
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
         }
@@ -278,9 +392,19 @@ fn push_nt_term(out: &mut String, term: &Term) {
             language,
         } => {
             push_quoted(out, value);
+            // Tags are case-insensitive; the canonical form is lowercase.
+            let language = language.as_deref().map(str::to_ascii_lowercase);
             push_literal_suffix(out, datatype, language.as_deref(), |out, iri| {
                 syntax::push_iri_ref(out, iri);
             });
+        }
+        Term::TripleTerm(t) => {
+            out.push_str("<<( ");
+            for term in t.iter() {
+                push_nt_term(out, term);
+                out.push(' ');
+            }
+            out.push_str(")>>");
         }
     }
 }
@@ -304,6 +428,14 @@ fn push_turtle_term(out: &mut String, term: &Term, prefixes: &PrefixMap) {
             push_literal_suffix(out, datatype, language.as_deref(), |out, iri| {
                 prefixes.push_iri(out, iri);
             });
+        }
+        Term::TripleTerm(t) => {
+            out.push_str("<<( ");
+            for term in t.iter() {
+                push_turtle_term(out, term, prefixes);
+                out.push(' ');
+            }
+            out.push_str(")>>");
         }
     }
 }
@@ -384,6 +516,7 @@ fn push_blank(out: &mut String, label: &str) {
 mod tests {
     use super::*;
     use fluree_graph_ir::Datatype;
+    use fluree_vocab::rdf;
     use serde_json::json;
 
     const EX: &str = "http://example.org/";
@@ -652,6 +785,241 @@ mod tests {
             format_turtle(&reified(), &prefixes)
         );
         assert_eq!(format_nquads(&only_default), format_ntriples(&reified()));
+    }
+
+    /// One line per statement, in the order asked for: graphs interleave, a
+    /// reification stands where it is put, and a position the dataset lacks
+    /// is skipped.
+    #[test]
+    fn nquads_statements_follow_the_order_given() {
+        let (g1, g2) = (ex("g1"), ex("g2"));
+        let mut d = Dataset::new();
+        d.graph_mut(Some(&g1)).add_triple(ex("a"), ex("p"), ex("b"));
+        d.graph_mut(Some(&g1)).add_triple(ex("c"), ex("p"), ex("d"));
+        d.graph_mut(Some(&g1))
+            .add_reification(ex("a"), ex("p"), ex("b"), ex("r"));
+        d.graph_mut(None).add_triple(ex("e"), ex("p"), ex("f"));
+        let at = |graph: Option<&Term>, index, reification| StatementPosition {
+            graph: graph.cloned(),
+            index,
+            reification,
+        };
+        let order = [
+            at(Some(&g1), 1, false),
+            at(None, 0, false),
+            at(Some(&g1), 0, true),
+            at(Some(&g2), 0, false),
+            at(None, 7, false),
+            at(Some(&g1), 0, false),
+        ];
+        assert_eq!(
+            format_nquads_statements(&d, &order).unwrap(),
+            format!(
+                "<{EX}c> <{EX}p> <{EX}d> <{EX}g1> .\n\
+                 <{EX}e> <{EX}p> <{EX}f> .\n\
+                 <{EX}r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+                 <<( <{EX}a> <{EX}p> <{EX}b> )>> <{EX}g1> .\n\
+                 <{EX}a> <{EX}p> <{EX}b> <{EX}g1> .\n"
+            )
+        );
+    }
+
+    /// `holder p ( items )` as its `rdf:first`/`rdf:rest` triples, with
+    /// the list's nodes labeled `{label}0`, `{label}1`, …
+    fn add_list(g: &mut Graph, holder: Term, p: Term, items: &[Term], label: &str) -> Term {
+        let node = |i: usize| Term::blank(format!("{label}{i}"));
+        g.add_triple(holder, p, node(0));
+        for (i, item) in items.iter().enumerate() {
+            g.add_triple(node(i), Term::iri(rdf::FIRST), item.clone());
+            let rest = if i + 1 == items.len() {
+                Term::iri(rdf::NIL)
+            } else {
+                node(i + 1)
+            };
+            g.add_triple(node(i), Term::iri(rdf::REST), rest);
+        }
+        node(0)
+    }
+
+    /// The items of the list `holder p` holds, read back from a parsed
+    /// graph's `rdf:first`/`rdf:rest` triples.
+    fn read_list(g: &Graph, holder: &Term, p: &Term) -> Vec<Term> {
+        let object = |s: &Term, p: &Term| {
+            g.iter()
+                .find(|t| t.subject() == s && t.predicate() == p)
+                .map(|t| t.object().clone())
+                .unwrap_or_else(|| panic!("no {p} on {s}"))
+        };
+        let (first, rest) = (Term::iri(rdf::FIRST), Term::iri(rdf::REST));
+        let mut items = Vec::new();
+        let mut node = object(holder, p);
+        while node.as_iri() != Some(rdf::NIL) {
+            items.push(object(&node, &first));
+            node = object(&node, &rest);
+        }
+        items
+    }
+
+    fn parse_spine(text: &str) -> Graph {
+        let mut sink = fluree_graph_ir::GraphCollectorSink::new();
+        let options = fluree_graph_turtle::ParserOptions::new()
+            .with_collections(fluree_graph_turtle::CollectionStyle::Spine);
+        fluree_graph_turtle::parse_with_options(text, &mut sink, options)
+            .unwrap_or_else(|e| panic!("must parse: {e}\n{text}"));
+        sink.into_graph()
+    }
+
+    /// A well-formed collection is written as `( … )`, nested ones too, and
+    /// reads back as the same list.
+    #[test]
+    fn turtle_writes_a_collection_as_a_list() {
+        let mut g = Graph::new();
+        add_list(
+            &mut g,
+            ex("s"),
+            ex("list"),
+            &[Term::integer(1), Term::integer(2)],
+            "a",
+        );
+        let inner = Term::blank("inner");
+        g.add_triple(Term::blank("outer0"), Term::iri(rdf::FIRST), inner.clone());
+        g.add_triple(
+            Term::blank("outer0"),
+            Term::iri(rdf::REST),
+            Term::blank("outer1"),
+        );
+        g.add_triple(
+            Term::blank("outer1"),
+            Term::iri(rdf::FIRST),
+            Term::integer(3),
+        );
+        g.add_triple(
+            Term::blank("outer1"),
+            Term::iri(rdf::REST),
+            Term::iri(rdf::NIL),
+        );
+        g.add_triple(ex("s"), ex("nested"), Term::blank("outer0"));
+        g.add_triple(inner.clone(), Term::iri(rdf::FIRST), ex("x"));
+        g.add_triple(inner, Term::iri(rdf::REST), Term::iri(rdf::NIL));
+        g.canonicalize();
+
+        let prefixes = PrefixMap::from_context(&json!({ "ex": EX }));
+        let ttl = format_turtle(&g, &prefixes).unwrap();
+        assert!(ttl.contains("ex:list ( 1 2 )"), "{ttl}");
+        assert!(ttl.contains("ex:nested ( ( ex:x ) 3 )"), "{ttl}");
+        assert!(!ttl.contains("rdf-syntax-ns#first"), "{ttl}");
+
+        let parsed = parse_spine(&ttl);
+        assert_eq!(parsed.len(), g.len(), "{ttl}");
+        assert_eq!(
+            read_list(&parsed, &ex("s"), &ex("list")),
+            [Term::integer(1), Term::integer(2)]
+        );
+        let nested = read_list(&parsed, &ex("s"), &ex("nested"));
+        assert_eq!(nested[1], Term::integer(3));
+        let inner_head = parsed
+            .iter()
+            .find(|t| t.object() == &ex("x"))
+            .map(|t| t.subject().clone())
+            .unwrap();
+        assert_eq!(nested[0], inner_head);
+    }
+
+    /// A chain that is not a well-formed list keeps its triples: `( … )`
+    /// would lose what else is said about a node, or the node's label.
+    #[test]
+    fn turtle_keeps_the_triples_of_a_chain_that_is_not_a_list() {
+        let one_two = [Term::integer(1), Term::integer(2)];
+        type Change = fn(&mut Graph);
+        let cases: [(&str, Change); 3] = [
+            ("a node with another property", |g| {
+                g.add_triple(Term::blank("a1"), ex("note"), Term::string("x"));
+            }),
+            ("a node used twice", |g| {
+                g.add_triple(ex("t"), ex("p"), Term::blank("a1"));
+            }),
+            ("a chain that does not end in rdf:nil", |g| {
+                let last = |t: &Triple| {
+                    t.subject() == &Term::blank("a1") && t.predicate() == &Term::iri(rdf::REST)
+                };
+                let kept: Vec<Triple> = g.iter().filter(|t| !last(t)).cloned().collect();
+                *g = Graph::new();
+                for t in kept {
+                    g.add_triple(
+                        t.subject().clone(),
+                        t.predicate().clone(),
+                        t.object().clone(),
+                    );
+                }
+                g.add_triple(Term::blank("a1"), Term::iri(rdf::REST), ex("elsewhere"));
+            }),
+        ];
+        let prefixes = PrefixMap::from_context(&json!({ "ex": EX }));
+        for (case, change) in cases {
+            let mut g = Graph::new();
+            add_list(&mut g, ex("s"), ex("list"), &one_two, "a");
+            change(&mut g);
+            g.canonicalize();
+            let ttl = format_turtle(&g, &prefixes).unwrap();
+            assert!(!ttl.contains('('), "{case}:\n{ttl}");
+        }
+
+        // A reified cell keeps its triples, and its annotation; the
+        // well-formed tail after it still folds, as JSON-LD's list
+        // conversion folds it.
+        let mut g = Graph::new();
+        add_list(&mut g, ex("s"), ex("list"), &one_two, "a");
+        g.add_reification(
+            Term::blank("a0"),
+            Term::iri(rdf::FIRST),
+            Term::integer(1),
+            ex("r"),
+        );
+        g.canonicalize();
+        let ttl = format_turtle(&g, &prefixes).unwrap();
+        assert!(ttl.contains("ex:list _:a0"), "{ttl}");
+        assert!(ttl.contains("1 ~ ex:r"), "{ttl}");
+
+        // A stored blank node (`_:fdb-…`, an IRI term) keeps its label.
+        let mut g = Graph::new();
+        g.add_triple(ex("s"), ex("list"), Term::iri("_:fdb-1"));
+        g.add_triple(
+            Term::iri("_:fdb-1"),
+            Term::iri(rdf::FIRST),
+            Term::integer(1),
+        );
+        g.add_triple(
+            Term::iri("_:fdb-1"),
+            Term::iri(rdf::REST),
+            Term::iri(rdf::NIL),
+        );
+        g.canonicalize();
+        let ttl = format_turtle(&g, &prefixes).unwrap();
+        assert!(ttl.contains("ex:list _:fdb-1"), "{ttl}");
+    }
+
+    /// TriG writes a list inside its graph's block, but not one whose node
+    /// another graph also uses, since a blank node's label spans the document.
+    #[test]
+    fn trig_writes_lists_within_one_graph() {
+        let one = [Term::integer(1)];
+        let mut d = Dataset::new();
+        add_list(d.graph_mut(Some(&ex("g1"))), ex("s"), ex("list"), &one, "a");
+        add_list(
+            d.graph_mut(Some(&ex("g1"))),
+            ex("s"),
+            ex("shared"),
+            &one,
+            "b",
+        );
+        d.graph_mut(Some(&ex("g2")))
+            .add_triple(ex("t"), ex("p"), Term::blank("b0"));
+        d.canonicalize();
+        let prefixes = PrefixMap::from_context(&json!({ "ex": EX }));
+        let trig = format_trig(&d, &prefixes).unwrap();
+        assert!(trig.contains("ex:list ( 1 )"), "{trig}");
+        assert!(trig.contains("ex:shared _:b0"), "{trig}");
+        assert!(trig.contains("ex:p _:b0"), "{trig}");
     }
 
     /// `ex:s ex:items` a two-cell list whose cells are labelled `cell`.

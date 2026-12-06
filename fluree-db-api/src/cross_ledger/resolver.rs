@@ -15,7 +15,7 @@ use super::types::{
 };
 use super::CrossLedgerError;
 use fluree_db_core::ledger_config::GraphSourceRef;
-use fluree_db_core::{LedgerId, TimeSpec};
+use fluree_db_core::{InstanceId, LedgerId, TimeSpec};
 use std::sync::Arc;
 
 /// Resolve a cross-ledger `GraphSourceRef` to a term-neutral artifact.
@@ -111,7 +111,8 @@ pub async fn resolve_graph_ref(
             })?;
 
     // (2) + (4) Canonicalize via the nameservice and capture M's head.
-    let (canonical_ledger_id, head) = capture_model_head(raw_ledger_ref, graph_iri, ctx).await?;
+    let (canonical_ledger_id, head, instance) =
+        capture_model_head(raw_ledger_ref, graph_iri, ctx).await?;
 
     // (3) Reserved-graph guard against the *canonical* id so an alias
     // can't slip a #config selector through by typing it for a
@@ -121,6 +122,7 @@ pub async fn resolve_graph_ref(
     resolve_at(
         kind,
         canonical_ledger_id.as_str(),
+        instance,
         graph_iri,
         head,
         true,
@@ -160,6 +162,7 @@ pub(crate) async fn resolve_rules_from(
 pub(crate) struct RulesFromHead {
     pub(crate) ledger_id: LedgerId,
     pub(crate) head: ModelHead,
+    instance: Option<InstanceId>,
     cacheable: bool,
 }
 
@@ -172,13 +175,13 @@ pub(crate) async fn rules_from_head(
 ) -> crate::error::Result<RulesFromHead> {
     let model = rules_from.ledger().as_str();
     let graph_iri = rules_from.graph_iri();
-    let (ledger_id, head, cacheable) = match rules_from.at() {
+    let (ledger_id, head, instance, cacheable) = match rules_from.at() {
         None | Some(TimeSpec::Latest) => {
-            let (id, head) = capture_model_head(model, graph_iri, ctx)
+            let (id, head, instance) = capture_model_head(model, graph_iri, ctx)
                 .await
                 .map_err(rules_from_error)?;
             reject_if_reserved_graph(&id, graph_iri).map_err(rules_from_error)?;
-            (id, head, true)
+            (id, head, instance, true)
         }
         Some(spec) => {
             let published = live_model_head(model, graph_iri, ctx)
@@ -191,12 +194,13 @@ pub(crate) async fn rules_from_head(
             // rebase can give other contents: read it, but don't keep it
             // past this request.
             let cacheable = head.commit_id.is_some();
-            (published.ledger_id, head, cacheable)
+            (published.ledger_id, head, published.instance, cacheable)
         }
     };
     Ok(RulesFromHead {
         ledger_id,
         head,
+        instance,
         cacheable,
     })
 }
@@ -211,6 +215,7 @@ pub(crate) async fn read_rules_from(
     resolve_at(
         ArtifactKind::Rules,
         at.ledger_id.as_str(),
+        at.instance,
         rules_from.graph_iri(),
         at.head,
         at.cacheable,
@@ -267,7 +272,7 @@ fn rules_from_error(e: CrossLedgerError) -> crate::error::ApiError {
 /// pin the copy answers.
 ///
 /// To read it as published, the copy is brought up to the published record
-/// ([`LedgerManager::catch_up`](crate::ledger_manager::LedgerManager::catch_up):
+/// ([`LedgerManager::catch_up_to`](crate::ledger_manager::LedgerManager::catch_up_to):
 /// one request per ledger at a time, the rest wait for it), so the next pin
 /// reads the copy, and so does the materializer this one goes on to. Where
 /// that cannot be done (no ledger cache, a catch-up that failed, a copy on a
@@ -311,7 +316,7 @@ async fn caught_up(
     let Some(manager) = ctx.fluree.ledger_manager() else {
         return Ok(None);
     };
-    if let Err(error) = Box::pin(manager.catch_up(id, published.commit.t)).await {
+    if let Err(error) = Box::pin(manager.catch_up_to(id, published.commit.t)).await {
         tracing::warn!(
             ledger = %id,
             %error,
@@ -368,6 +373,7 @@ async fn head_at(
 async fn resolve_at(
     kind: ArtifactKind,
     canonical_ledger_id: &str,
+    instance: Option<InstanceId>,
     graph_iri: &str,
     head: ModelHead,
     cacheable: bool,
@@ -394,8 +400,9 @@ async fn resolve_at(
     // references the same (M, graph, t). Writeback below on miss.
     // The per-request memo is populated alongside so subsequent
     // resolutions in this same request short-circuit at (5a).
+    let cache_key = (instance, key.clone());
     if let Some(hit) = cacheable
-        .then(|| ctx.fluree.governance_cache().get(&key))
+        .then(|| ctx.fluree.governance_cache().get(&cache_key))
         .flatten()
     {
         ctx.memo.insert(key.clone(), hit.clone());
@@ -434,13 +441,13 @@ async fn resolve_at(
     // future optimization but not a correctness requirement.
     ctx.memo.insert(key.clone(), arc.clone());
     if cacheable {
-        ctx.fluree.governance_cache().insert(key, arc.clone());
+        ctx.fluree.governance_cache().insert(cache_key, arc.clone());
     }
     Ok(arc)
 }
 
-/// The canonical id of the model ledger `model` names, and the head this
-/// request reads it at: the one already captured in `ctx`, or the one the
+/// The canonical id of the model ledger `model` names, its instance, and the
+/// head this request reads it at: the one already captured in `ctx`, or the one the
 /// nameservice holds, captured now for every later read of the model. The
 /// nameservice is asked once per context, seeded heads or not, so a model
 /// dropped since it was pinned is refused.
@@ -453,10 +460,11 @@ pub(crate) async fn capture_model_head(
     model: &str,
     graph_iri: &str,
     ctx: &mut ResolveCtx<'_>,
-) -> Result<(LedgerId, ModelHead), CrossLedgerError> {
-    let looked_up = ctx.looked_up.get(model);
-    if let Some((id, head)) = looked_up.and_then(|id| ctx.resolved_heads.get_key_value(id)) {
-        return Ok((id.clone(), head.clone()));
+) -> Result<(LedgerId, ModelHead, Option<InstanceId>), CrossLedgerError> {
+    if let Some((id, instance)) = ctx.looked_up.get(model) {
+        if let Some(head) = ctx.resolved_heads.get(id) {
+            return Ok((id.clone(), head.clone(), instance.clone()));
+        }
     }
     let live = live_model_head(model, graph_iri, ctx).await?;
     let head = ctx
@@ -464,9 +472,11 @@ pub(crate) async fn capture_model_head(
         .entry(live.ledger_id.clone())
         .or_insert_with(|| live.commit.into())
         .clone();
-    ctx.looked_up
-        .insert(model.to_string(), live.ledger_id.clone());
-    Ok((live.ledger_id, head))
+    ctx.looked_up.insert(
+        model.to_string(),
+        (live.ledger_id.clone(), live.instance.clone()),
+    );
+    Ok((live.ledger_id, head, live.instance))
 }
 
 /// The nameservice's live head of the model ledger `model` names: one read,
@@ -797,7 +807,10 @@ mod tests {
         let resolved = resolve_rules_from(&unpinned, &mut ctx).await.unwrap();
         assert_eq!(read_at(&resolved), first, "the request's head");
         assert_eq!(ctx.resolved_heads.get(&rules), Some(&first));
-        assert_eq!(ctx.looked_up.get("rules:main"), Some(&rules));
+        assert_eq!(
+            ctx.looked_up.get("rules:main").map(|(id, _)| id),
+            Some(&rules)
+        );
 
         // A fresh request captures the live head.
         let mut ctx = ResolveCtx::new(&data, &fluree);

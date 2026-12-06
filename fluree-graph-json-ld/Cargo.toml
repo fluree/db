@@ -13,6 +13,9 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 fluree-graph-ir = { path = "../fluree-graph-ir" }
 fluree-vocab = { path = "../fluree-vocab" }
+iri-string = { version = "0.7", default-features = false }
+oxilangtag = { version = "0.1.6", default-features = false }
+rustc-hash = "2"
 
 [dev-dependencies]
 pretty_assertions = "1.4"

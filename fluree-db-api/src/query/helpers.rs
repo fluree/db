@@ -104,6 +104,23 @@ pub(crate) fn parse_sparql_to_ir(
     lower_sparql_ast(ast, snapshot, default_context, sparql, rdf_list_view)
 }
 
+/// A saved context with the entries it cannot parse with left out, each
+/// reported, so one bad entry does not cost a reader every other one.
+pub(crate) fn parsed_saved_context(
+    ctx: &JsonValue,
+    reader: &str,
+) -> Option<fluree_graph_json_ld::ParsedContext> {
+    let (parsed, skipped) = fluree_graph_json_ld::parse_context_skipping_invalid(ctx);
+    if !skipped.is_empty() {
+        tracing::warn!(
+            ?skipped,
+            reader,
+            "a saved @context has entries that do not parse; they are left out"
+        );
+    }
+    parsed
+}
+
 /// Inject default prefixes from the ledger's stored `@context`, but only when
 /// the query declares no `PREFIX` of its own. Any explicit `PREFIX` declaration
 /// (even `PREFIX : <>`) signals the user is managing their own prefix
@@ -113,17 +130,15 @@ pub(crate) fn inject_default_prefixes(
     default_context: Option<&JsonValue>,
 ) {
     if ast.prologue.prefixes.is_empty() {
-        if let Some(ctx_obj) = default_context.and_then(|v| v.as_object()) {
-            for (short, iri_val) in ctx_obj {
-                if let Some(iri) = iri_val.as_str() {
-                    ast.prologue
-                        .prefixes
-                        .push(fluree_db_sparql::ast::PrefixDecl::new(
-                            short.as_str(),
-                            iri,
-                            fluree_db_sparql::SourceSpan::new(0, 0),
-                        ));
-                }
+        if let Some(ctx) = default_context.and_then(|ctx| parsed_saved_context(ctx, "SPARQL")) {
+            for (short, iri) in ctx.into_prefixes() {
+                ast.prologue
+                    .prefixes
+                    .push(fluree_db_sparql::ast::PrefixDecl::new(
+                        short.as_str(),
+                        iri.as_str(),
+                        fluree_db_sparql::SourceSpan::new(0, 0),
+                    ));
             }
         }
     }
@@ -136,7 +151,7 @@ pub(crate) fn inject_default_prefixes(
 /// parse-then-lower wrapper over this.
 ///
 /// `rdf_list_view` reads lists as their RDF cells, for the Graph Store `GET`
-/// ([`crate::QueryExecutionOptions::with_rdf_list_view`]); SPARQL itself
+/// ([`crate::QueryExecutionOptions::with_rdf_list_view`]); every other query
 /// reads a list's members as values.
 pub(crate) fn lower_sparql_ast(
     mut ast: fluree_db_sparql::SparqlAst,
@@ -178,7 +193,7 @@ pub(crate) fn parse_cypher_to_ir(
     snapshot: &LedgerSnapshot,
     default_context: Option<&JsonValue>,
     params: Option<&fluree_db_cypher::ParamMap>,
-    overlay: Option<(&dyn OverlayProvider, u16)>,
+    overlay: Option<(&dyn OverlayProvider, fluree_db_core::GraphId)>,
     policy: Option<&fluree_db_query::policy::QueryPolicyEnforcer>,
 ) -> Result<(VarRegistry, Query)> {
     let ast = substituted_cypher_ast(cypher, params)?;
@@ -275,7 +290,7 @@ pub(crate) fn lower_cypher_ast_to_ir(
     ast: &fluree_db_cypher::CypherAst,
     snapshot: &LedgerSnapshot,
     default_context: Option<&JsonValue>,
-    overlay: Option<(&dyn OverlayProvider, u16)>,
+    overlay: Option<(&dyn OverlayProvider, fluree_db_core::GraphId)>,
     policy: Option<&fluree_db_query::policy::QueryPolicyEnforcer>,
 ) -> Result<(VarRegistry, Query)> {
     // Pull `@vocab` and named-term overrides out of the default
@@ -324,17 +339,17 @@ pub(crate) fn lower_cypher_ast_to_ir(
 /// value-only bound relationship variables' per-hop OPTIONAL annotation
 /// probe. Three tiers, each conservative (`true`) when it can't decide:
 ///
-/// 1. Dictionary: `f:reifiesSubject` never entered the dictionary — no
+/// 1. Dictionary: `rdf:reifies` never entered the dictionary — no
 ///    annotation was ever written; certain `false`.
-/// 2. Index stats: per-property counts show `f:reifiesSubject` facts.
-/// 3. Overlay: one PSOT walk answering "any `f:reifiesSubject` flake in
+/// 2. Index stats: per-property counts show `rdf:reifies` links.
+/// 3. Overlay: one PSOT walk answering "any `rdf:reifies` link in
 ///    novelty?", cached process-wide on `content_version` — callers that
 ///    can't supply the overlay stay conservative.
 fn reified_edges_possible(
     snapshot: &LedgerSnapshot,
-    overlay: Option<(&dyn OverlayProvider, u16)>,
+    overlay: Option<(&dyn OverlayProvider, fluree_db_core::GraphId)>,
 ) -> bool {
-    let Some(reifies_sid) = snapshot.encode_iri(fluree_vocab::reifies_iris::SUBJECT) else {
+    let Some(reifies_sid) = snapshot.encode_iri(fluree_vocab::rdf::REIFIES) else {
         return false;
     };
     if index_has_reified_edges(snapshot, &reifies_sid) {
@@ -362,11 +377,11 @@ fn index_has_reified_edges(snapshot: &LedgerSnapshot, reifies_sid: &fluree_db_co
 
 fn overlay_has_reified_edges(
     overlay: &dyn OverlayProvider,
-    g_id: u16,
+    g_id: fluree_db_core::GraphId,
     reifies_sid: &fluree_db_core::Sid,
 ) -> bool {
     use std::sync::OnceLock;
-    type ReifiesCache = parking_lot::Mutex<lru::LruCache<(u64, u16), bool>>;
+    type ReifiesCache = parking_lot::Mutex<lru::LruCache<(u64, fluree_db_core::GraphId), bool>>;
     static CACHE: OnceLock<ReifiesCache> = OnceLock::new();
 
     if overlay.is_effectively_empty() {
@@ -412,6 +427,14 @@ fn cypher_full_scan_enabled() -> bool {
     })
 }
 
+/// A default context's vocabulary as a JSON-LD read resolves it: a relative
+/// or compact-IRI `@vocab` expanded, not the key's text.
+pub(crate) fn default_context_vocab(default_context: Option<&JsonValue>) -> Option<String> {
+    fluree_graph_json_ld::parse_context(default_context?)
+        .ok()?
+        .vocab
+}
+
 /// Extract `@vocab` and bare-identifier → IRI overrides from a
 /// JSON-LD `@context` object.
 ///
@@ -421,12 +444,9 @@ fn cypher_full_scan_enabled() -> bool {
 pub(crate) fn extract_cypher_iri_mapping(
     default_context: Option<&JsonValue>,
 ) -> (Option<String>, std::collections::HashMap<String, String>) {
-    let mut vocab = None;
+    let vocab = default_context_vocab(default_context);
     let mut overrides = std::collections::HashMap::new();
     if let Some(obj) = default_context.and_then(|v| v.as_object()) {
-        if let Some(v) = obj.get("@vocab").and_then(|v| v.as_str()) {
-            vocab = Some(v.to_string());
-        }
         for (k, v) in obj {
             if k.starts_with('@') {
                 continue;
@@ -476,10 +496,8 @@ pub(crate) fn build_query_result(
         output: parsed.output,
         batches,
         binary_graph,
-        // Default: not a graph-source result. The R2RML execution path
-        // (`query_view_with_r2rml_options`) overrides this to true so the
-        // sparql_json formatter CURIE-compacts graph-source IRIs (F9).
-        from_graph_source: false,
+        reasoned_overlay: None,
+        read_view: None,
         advisories: Vec::new(),
     }
 }
@@ -792,12 +810,14 @@ pub(crate) fn tracked_query_tracker(
     }
 }
 
-/// Fuel-limit tracker for an untracked query: see [`input_fuel_limit`].
+/// Fuel-limit tracker for an untracked query: the tighter of the cap
+/// `options` carries and the one the query names (see [`input_fuel_limit`]).
 pub(crate) fn tracker_for_input_limits(
     input: &QueryInput<'_>,
     sparql_ast: Option<&fluree_db_sparql::SparqlAst>,
+    options: &crate::query::QueryExecutionOptions,
 ) -> Tracker {
-    limits_tracker(input_fuel_limit(input, sparql_ast))
+    limits_tracker(options.fuel_limit(input_fuel_limit(input, sparql_ast)))
 }
 
 /// The fuel limit an untracked query names: the JSON-LD body's `max-fuel`, or
@@ -925,6 +945,39 @@ pub(crate) fn extract_sparql_dataset_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One saved default-context entry the parser refuses costs SPARQL that
+    /// entry, not every saved prefix.
+    #[test]
+    fn a_bad_saved_entry_leaves_the_other_prefixes() {
+        for bad in [
+            serde_json::json!({"n": 5}),
+            serde_json::json!({"@import": "http://example.org/ctx"}),
+            serde_json::json!({"ids": {"@id": "http://example.org/ids", "@container": "@id"}}),
+            serde_json::json!({"a": "b:x", "b": "a:y"}),
+            serde_json::json!({"ex:k": {"@id": "http://example.org/k/", "@prefix": true}}),
+        ] {
+            let mut ctx = serde_json::json!({
+                "ex": "http://example.org/",
+                "ex2": "http://example.org/two/"
+            });
+            ctx.as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            let mut ast =
+                parse_and_validate_sparql("SELECT ?o WHERE { ?s ?p ?o }", None).expect("parse");
+            inject_default_prefixes(&mut ast, Some(&ctx));
+            let mut prefixes: Vec<_> = ast
+                .prologue
+                .prefixes
+                .iter()
+                .map(|p| p.prefix.to_string())
+                .filter(|p| p.starts_with("ex"))
+                .collect();
+            prefixes.sort();
+            assert_eq!(prefixes, ["ex", "ex2"], "with {bad}");
+        }
+    }
 
     #[test]
     fn cypher_ast_cache_returns_shared_ast() {

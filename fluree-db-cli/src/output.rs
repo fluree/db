@@ -1,7 +1,7 @@
 use crate::detect::QueryFormat;
 use crate::error::{CliError, CliResult};
 use comfy_table::{ContentArrangement, Table};
-use fluree_db_api::format::IriCompactor;
+use fluree_db_api::format::{IriCompactor, NodeRef};
 use fluree_db_api::QueryResult;
 use fluree_db_binary_index::BinaryGraphView;
 use fluree_db_core::{FlakeValue, LedgerSnapshot};
@@ -220,17 +220,15 @@ fn sparql_table_cell(
     compactor: &IriCompactor,
     gv: Option<&BinaryGraphView>,
 ) -> String {
+    // Display compaction (includes auto-derived fallback prefixes).
+    if let Some(node) = NodeRef::of(b) {
+        return compact_bnode_strip(compactor.display_node(node).ok());
+    }
     match b {
         Binding::Unbound | Binding::Poisoned => String::new(),
-
-        // Use display compaction (includes auto-derived fallback prefixes)
-        Binding::Sid { sid, .. } => {
-            compact_bnode_strip(compactor.compact_sid_for_display(sid).ok())
+        Binding::Sid { .. } | Binding::IriMatch { .. } | Binding::Iri(_) => {
+            unreachable!("node references are written above")
         }
-        Binding::IriMatch { iri, .. } => {
-            compact_bnode_strip(compactor.compact_iri_for_display(iri).ok())
-        }
-        Binding::Iri(iri) => compact_bnode_strip(compactor.compact_iri_for_display(iri).ok()),
 
         Binding::Lit { val, .. } => flake_value_to_table_cell(val, compactor),
 

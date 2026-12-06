@@ -150,6 +150,17 @@ pub struct ObjectBounds {
     /// Upper bound: (value, inclusive)
     /// For `?x < 100`, use `(100, false)`. For `?x <= 100`, use `(100, true)`.
     pub upper: Option<(FlakeValue, bool)>,
+    /// Restrict triple-term objects to terms whose inner predicate is this
+    /// SID. Handles are partitioned by inner predicate, so a scan turns this
+    /// into one `o_key` interval; on materialized values it checks the term.
+    pub term_predicate: Option<crate::sid::Sid>,
+    /// Restrict triple-term objects to terms whose inner subject is this
+    /// SID. A scan compares the handle's dictionary key without decoding.
+    pub term_subject: Option<crate::sid::Sid>,
+    /// Restrict triple-term objects to terms whose inner object is this
+    /// term: the value with its datatype or language tag, since
+    /// `<< ?s :p "chat"@fr >>` names a term, not a value.
+    pub term_object: Option<(FlakeValue, crate::DatatypeConstraint)>,
     /// Whether a string bound orders a temporal object, and a temporal bound
     /// an `xsd:string` object, by reading the string as a value of that
     /// temporal type (a date compared with `"2026-01-01"`), as the FILTER
@@ -264,6 +275,71 @@ impl ObjectBounds {
         self
     }
 
+    /// Bounds that only restrict a triple term's inner predicate.
+    pub fn term_predicate(sid: crate::sid::Sid) -> Self {
+        Self {
+            term_predicate: Some(sid),
+            ..Self::default()
+        }
+    }
+
+    /// Bounds that only restrict a triple term's inner subject.
+    pub fn term_subject(sid: crate::sid::Sid) -> Self {
+        Self {
+            term_subject: Some(sid),
+            ..Self::default()
+        }
+    }
+
+    /// Bounds that only restrict a triple term's inner object.
+    pub fn term_object(value: FlakeValue, dtc: crate::DatatypeConstraint) -> Self {
+        Self {
+            term_object: Some((value, dtc)),
+            ..Self::default()
+        }
+    }
+
+    /// True when a lower or upper value bound is set (as opposed to only a
+    /// term-predicate restriction, which an index seek can enforce alone).
+    pub fn has_value_bounds(&self) -> bool {
+        self.lower.is_some() || self.upper.is_some()
+    }
+
+    /// True when the inner subject or object of a triple term is constrained;
+    /// a scan enforces these on the handle's dictionary key.
+    pub fn has_term_component_bounds(&self) -> bool {
+        self.term_subject.is_some() || self.term_object.is_some()
+    }
+
+    #[inline(always)]
+    fn has_term_bounds(&self) -> bool {
+        self.term_predicate.is_some() || self.has_term_component_bounds()
+    }
+
+    /// Whether `value` is a triple term with the inner predicate, subject
+    /// and object these bounds restrict it to.
+    fn matches_term(&self, value: &FlakeValue) -> bool {
+        let FlakeValue::TripleTerm(t) = value else {
+            return false;
+        };
+        if self.term_predicate.as_ref().is_some_and(|p| &t.p != p) {
+            return false;
+        }
+        if self.term_subject.as_ref().is_some_and(|s| &t.s != s) {
+            return false;
+        }
+        if let Some((o, dtc)) = &self.term_object {
+            let same_type = match dtc {
+                crate::DatatypeConstraint::LangTag(tag) => t.lang.as_deref() == Some(tag.as_ref()),
+                crate::DatatypeConstraint::Explicit(dt) => t.lang.is_none() && &t.dt == dt,
+            };
+            if !same_type || &t.o != o {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether a stored object, `value` with datatype `dt`, satisfies the
     /// bounds.
     ///
@@ -276,14 +352,24 @@ impl ObjectBounds {
     /// To test many objects, [`Self::prepare`] the bounds once.
     #[inline]
     pub fn matches(&self, value: &FlakeValue, dt: &Sid) -> bool {
-        self.matches_object(value, || self.is_string_datatype(dt), None)
+        let float = stored_float(value, || crate::datatypes::is_xsd_float_datatype(dt));
+        self.matches_object(
+            float.as_ref().unwrap_or(value),
+            || self.is_string_datatype(dt),
+            None,
+        )
     }
 
     /// [`Self::matches`] for a binary-index row, whose datatype is its
     /// `o_type`.
     #[inline]
     pub fn matches_encoded(&self, value: &FlakeValue, o_type: OType) -> bool {
-        self.matches_object(value, || self.is_string_otype(o_type), None)
+        let float = stored_float(value, || o_type == OType::XSD_FLOAT);
+        self.matches_object(
+            float.as_ref().unwrap_or(value),
+            || self.is_string_otype(o_type),
+            None,
+        )
     }
 
     /// Whether a flake's datatype `dt` is the string bounds' datatype.
@@ -352,6 +438,9 @@ impl ObjectBounds {
         is_xsd_string: impl Fn() -> bool,
         lexicals: Option<&BoundLexicals>,
     ) -> bool {
+        if self.has_term_bounds() && !self.matches_term(value) {
+            return false;
+        }
         // Check lower bound
         if let Some((lower, inclusive)) = &self.lower {
             match self.class_cmp(value, lower, &is_xsd_string, lexicals.map(|l| &l[0])) {
@@ -519,6 +608,20 @@ fn temporal_kind(value: &FlakeValue) -> Option<usize> {
     })
 }
 
+/// A stored `xsd:float` as a FILTER compares it: rounded to single precision,
+/// then compared as that double, against a bound kept at full precision. A
+/// float is stored as the double nearest its shortest decimal form, which is
+/// not that widened value: `"0.3"^^xsd:float` is stored as 0.3, but FILTER
+/// compares 0.300000011920…, so without this it would fail `> 0.3`. `None`
+/// for any other value; `is_float` is the row's datatype test.
+#[inline]
+fn stored_float(value: &FlakeValue, is_float: impl FnOnce() -> bool) -> Option<FlakeValue> {
+    match value {
+        FlakeValue::Double(d) if is_float() => Some(FlakeValue::Double(f64::from(*d as f32))),
+        _ => None,
+    }
+}
+
 /// [`ObjectBounds`] ready to test many objects ([`ObjectBounds::prepare`]):
 /// it answers exactly as the bounds do, reading a string bound as each
 /// temporal kind once ([`temporal::lexical_as_kind_of`]) instead of once per
@@ -532,8 +635,9 @@ impl PreparedBounds<'_> {
     /// [`ObjectBounds::matches`].
     #[inline]
     pub fn matches(&self, value: &FlakeValue, dt: &Sid) -> bool {
+        let float = stored_float(value, || crate::datatypes::is_xsd_float_datatype(dt));
         self.bounds.matches_object(
-            value,
+            float.as_ref().unwrap_or(value),
             || self.bounds.is_string_datatype(dt),
             Some(&self.lexicals),
         )
@@ -542,8 +646,9 @@ impl PreparedBounds<'_> {
     /// [`ObjectBounds::matches_encoded`].
     #[inline]
     pub fn matches_encoded(&self, value: &FlakeValue, o_type: OType) -> bool {
+        let float = stored_float(value, || o_type == OType::XSD_FLOAT);
         self.bounds.matches_object(
-            value,
+            float.as_ref().unwrap_or(value),
             || self.bounds.is_string_otype(o_type),
             Some(&self.lexicals),
         )

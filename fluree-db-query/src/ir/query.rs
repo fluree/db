@@ -10,7 +10,7 @@
 //! an optional pre-resolved schema bundle). Hydration formatting lives
 //! inside the `Column::Hydration` variant on the SELECT projection.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use fluree_graph_json_ld::ParsedContext;
 
@@ -53,6 +53,14 @@ pub struct ConstructTemplate {
     /// `patterns[triple]` instantiates to. A row that leaves either unbound
     /// contributes no attachment.
     reifications: Vec<TemplateReification>,
+    /// Patterns that are only reified (`r rdf:reifies <<( s p o )>>`), so
+    /// their triple is not written. Empty when every pattern is asserted.
+    reified_only: HashSet<usize>,
+    /// Triple terms the template writes as values: variable `v` stands for
+    /// the term `term_templates[term_vars[v]]` instantiates to on each row.
+    /// A term template's object may be another term variable, pushed first.
+    term_templates: Vec<TriplePattern>,
+    term_vars: HashMap<VarId, usize>,
     /// The variables each pattern that restates a triple of the WHERE has
     /// the list entries of its triple bound to, parallel to `patterns`
     /// (see [`mark_list_entries`](Self::mark_list_entries)). Empty when no
@@ -61,9 +69,10 @@ pub struct ConstructTemplate {
 }
 
 /// The variables a CONSTRUCT template triple's list entries are bound to
-/// (`crate::list_entries`): the positions of the entries of the owner's list
-/// that hold the triple's object (an empty list when an earlier solution
-/// named them), and whether the owner also holds the object beside the list.
+/// (`crate::list_entries`): the packed places of the entries of the owner's
+/// lists that hold the triple's object (an empty list when an earlier
+/// solution named them), and whether the owner also holds the object beside
+/// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListEntryVars {
     pub positions: VarId,
@@ -95,8 +104,28 @@ impl ConstructTemplate {
             bnode_vars,
             graphs: Vec::new(),
             reifications: Vec::new(),
+            reified_only: HashSet::new(),
+            term_templates: Vec::new(),
+            term_vars: HashMap::new(),
             list_entries: Vec::new(),
         }
+    }
+
+    /// Make `var` stand for the triple term `pattern` instantiates to.
+    pub fn push_term_template(&mut self, var: VarId, pattern: TriplePattern) {
+        self.term_vars.insert(var, self.term_templates.len());
+        self.term_templates.push(pattern);
+    }
+
+    /// The term templates, each after any it nests.
+    pub fn term_templates(&self) -> &[TriplePattern] {
+        &self.term_templates
+    }
+
+    /// The index into [`term_templates`](Self::term_templates) of the term
+    /// `var` stands for.
+    pub fn term_template_of(&self, var: VarId) -> Option<usize> {
+        self.term_vars.get(&var).copied()
     }
 
     /// Append a pattern that writes into `graph` (`None`: the default graph)
@@ -112,6 +141,19 @@ impl ConstructTemplate {
         }
         self.patterns.push(pattern);
         self.patterns.len() - 1
+    }
+
+    /// Append a pattern whose triple is reified but not written (see
+    /// [`push_pattern`](Self::push_pattern)).
+    pub fn push_reified_pattern(&mut self, pattern: TriplePattern, graph: Option<Ref>) -> usize {
+        let i = self.push_pattern(pattern, graph);
+        self.reified_only.insert(i);
+        i
+    }
+
+    /// Whether `patterns[i]`'s triple is written, rather than only reified.
+    pub fn is_asserted(&self, i: usize) -> bool {
+        !self.reified_only.contains(&i)
     }
 
     /// Attach `reifier` to `patterns[triple]`, an index
@@ -157,6 +199,7 @@ impl ConstructTemplate {
             .chain(self.reifications.iter().map(|r| &r.reifier));
         self.patterns
             .iter()
+            .chain(&self.term_templates)
             .flat_map(TriplePattern::referenced_vars)
             .chain(refs.filter_map(Ref::as_var))
     }
@@ -249,8 +292,7 @@ impl ConstructTemplate {
 
 /// Whether `patterns` read the triple `t` into their solutions: as one of
 /// their triple patterns, or one of an OPTIONAL's, a UNION branch's, or a
-/// subquery's that selects its variables. A GRAPH's triple is read from a
-/// named graph, where the list a CONSTRUCT writes is the default graph's.
+/// subquery's that selects its variables.
 fn reads_triple(patterns: &[Pattern], t: &TriplePattern) -> bool {
     patterns.iter().any(|pattern| match pattern {
         Pattern::Triple(w) => w.s == t.s && w.p == t.p && w.o == t.o,
@@ -260,7 +302,29 @@ fn reads_triple(patterns: &[Pattern], t: &TriplePattern) -> bool {
             t.referenced_vars().iter().all(|v| sq.select.contains(v))
                 && reads_triple(&sq.patterns, t)
         }
-        _ => false,
+        // Read from a named graph or another endpoint, where the list a
+        // CONSTRUCT writes is the default graph's.
+        Pattern::Graph { .. } | Pattern::Service(_) => false,
+        // These test a row; their triples add nothing to it.
+        Pattern::Filter(_) | Pattern::Minus(_) | Pattern::Exists(_) | Pattern::NotExists(_) => {
+            false
+        }
+        // Planning introduces these, after the template is marked.
+        Pattern::ListView(_) | Pattern::DefaultGraphSource { .. } => false,
+        // An annotated triple is read through its reifier, and the rest bind
+        // without matching a triple pattern.
+        Pattern::EdgeAnnotation { .. }
+        | Pattern::TermComponents(_)
+        | Pattern::Bind { .. }
+        | Pattern::Unwind { .. }
+        | Pattern::Values { .. }
+        | Pattern::PropertyPath(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_) => false,
     })
 }
 
@@ -628,6 +692,14 @@ pub struct Query {
 }
 
 impl Query {
+    /// Whether the query was lowered from Cypher. Its expressions read a
+    /// node's properties as they are evaluated (`properties(n)`, `keys(n)`,
+    /// a member of a list element), and its typed results hydrate the nodes
+    /// they return: reads no pattern states.
+    pub fn lowered_from_cypher(&self) -> bool {
+        self.unmatched_optional == crate::binding::UnmatchedOptional::Poisoned
+    }
+
     /// Create a new query with default Wildcard output.
     pub fn new(context: ParsedContext) -> Self {
         Self {

@@ -325,6 +325,12 @@ pub enum Commands {
         /// `fluree publish` if you also need to push local commits.
         #[arg(long)]
         remote: Option<String>,
+
+        /// How the ledger stores lists, fixed for its life: `compact` stores
+        /// a list's members as values of the property holding it, `rdf` the
+        /// `rdf:first`/`rdf:rest` triples RDF defines
+        #[arg(long, value_enum, default_value_t = ListsArg::Compact)]
+        lists: ListsArg,
     },
 
     /// Set the active ledger
@@ -369,20 +375,31 @@ pub enum Commands {
         action: ClusterAction,
     },
 
-    /// Drop (delete) a ledger or graph source
+    /// Drop a ledger or graph source. A dropped ledger's data is kept until
+    /// purged, so it can be restored; `--hard` deletes it now.
     Drop {
         /// Ledger or graph source name to drop. The server resolves as a ledger
         /// first, then as a graph source — `fluree iceberg drop` is the
         /// explicit graph-source variant.
         name: String,
 
-        /// Required flag to confirm deletion
+        /// Delete the data now instead of keeping it restorable (irreversible)
+        #[arg(long)]
+        hard: bool,
+
+        /// Confirm permanent deletion; required with --hard
         #[arg(long)]
         force: bool,
 
         /// Execute against a remote server (by remote name, e.g., "origin")
         #[arg(long)]
         remote: Option<String>,
+    },
+
+    /// List, restore, or purge dropped ledgers, and sweep data none owns
+    Dropped {
+        #[command(subcommand)]
+        action: DroppedAction,
     },
 
     /// Manage named graphs within a ledger
@@ -1051,12 +1068,9 @@ pub enum Commands {
         #[arg(long)]
         graph: Option<String>,
 
-        /// Emit edge annotations as raw `f:reifies*` system triples instead of
-        /// RDF 1.2 annotation syntax — the output of every release before 4.2.
-        ///
-        /// For consumers pinned to those bytes. Fluree's own write surfaces
-        /// reject hand-written `f:reifies*` triples, so this output only
-        /// re-imports through `fluree create --from`.
+        /// Write each edge annotation as its stored link,
+        /// `r rdf:reifies <<( s p o )>>`, instead of RDF 1.2 annotation syntax
+        /// on the base edge. JSON-LD keeps `@annotation`.
         #[arg(long)]
         raw_reifies: bool,
 
@@ -1186,6 +1200,12 @@ pub enum Commands {
         action: RemoteAction,
     },
 
+    /// Install and check the prover that permanent erasure needs
+    Prover {
+        #[command(subcommand)]
+        action: ProverAction,
+    },
+
     /// Manage authentication tokens for remotes
     Auth {
         #[command(subcommand)]
@@ -1230,6 +1250,13 @@ pub enum Commands {
         /// Skip pulling binary index data (indexes are pulled by default)
         #[arg(long)]
         no_indexes: bool,
+
+        /// Accept the permanent erasures the ledger's origins carry, for this
+        /// pull: they remove values from history held here, which nothing
+        /// undoes. A named remote is designated with `fluree remote
+        /// erasure-authority` instead
+        #[arg(long)]
+        erasure_authority: bool,
     },
 
     /// Push a ledger to its upstream remote
@@ -1296,6 +1323,12 @@ pub enum Commands {
         /// needed — e.g., when cloning a large ledger for read-only query use.
         #[arg(long)]
         no_txns: bool,
+
+        /// Accept the permanent erasures the origin's history carries, for
+        /// this clone. A named remote is designated with `fluree remote
+        /// erasure-authority` instead
+        #[arg(long, requires = "origin")]
+        erasure_authority: bool,
     },
 
     /// Track a remote ledger (remote-only, no local data)
@@ -1332,6 +1365,18 @@ pub enum Commands {
         /// Execute against a remote server (by remote name, e.g., "origin")
         #[arg(long)]
         remote: Option<String>,
+    },
+
+    /// Materialized reasoning: register a reasoning program on a branch, and
+    /// list, refresh or retire its reasoning indexes
+    ///
+    /// A reasoning index contains the branch's asserted facts together with a
+    /// program's derived facts, kept current in the background; reasoning
+    /// queries that match the program are answered from it.
+    #[command(name = "reasoning-indexes")]
+    ReasoningIndexes {
+        #[command(subcommand)]
+        action: ReasoningIndexesAction,
     },
 
     /// Reclaim index artifacts that no index chain references
@@ -1687,16 +1732,6 @@ pub struct ImportArgs {
     /// on it.
     #[arg(long)]
     pub skolem_namespace: Option<String>,
-
-    /// Records per leaflet in index files. Default: 25000.
-    /// Larger values produce fewer, bigger leaflets (less I/O, more memory per read).
-    #[arg(long, default_value_t = 25_000)]
-    pub leaflet_rows: usize,
-
-    /// Leaflets per leaf file. Default: 10.
-    /// Larger values produce fewer leaf files (shallower tree, bigger reads).
-    #[arg(long, default_value_t = 10)]
-    pub leaflets_per_leaf: usize,
 }
 
 impl ImportArgs {
@@ -1713,8 +1748,6 @@ impl ImportArgs {
             parallelism: or_global(self.parallelism, global_parallelism),
             chunk_size_mb: self.chunk_size_mb,
             skolem_namespace: self.skolem_namespace,
-            leaflet_rows: self.leaflet_rows,
-            leaflets_per_leaf: self.leaflets_per_leaf,
             edge_policy: self.edge_properties.into(),
             base_iri: self.base_iri,
         }
@@ -1831,6 +1864,119 @@ pub enum GraphAction {
         ledger: Option<String>,
 
         /// Execute against a remote server (by remote name, e.g. "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+}
+
+/// Dropped-ledger subcommands. A dropped ledger is named by its instance id,
+/// since a new ledger may already hold the name it was dropped under.
+#[derive(Subcommand)]
+pub enum DroppedAction {
+    /// List dropped ledgers, most recently dropped first
+    List {
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Restore a dropped ledger under the name it was dropped under
+    Restore {
+        /// Instance id of the dropped ledger (from `fluree dropped list`)
+        instance: String,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Delete a dropped ledger's data (irreversible)
+    Purge {
+        /// Instance id of the dropped ledger (from `fluree dropped list`)
+        instance: String,
+
+        /// Required flag to confirm deletion
+        #[arg(long)]
+        force: bool,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Delete stored data that no ledger or dropped ledger owns (irreversible)
+    Sweep {
+        /// Only list what would be deleted
+        #[arg(long, conflicts_with = "force")]
+        dry_run: bool,
+
+        /// Required flag to confirm deletion
+        #[arg(long)]
+        force: bool,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+}
+
+/// Reasoning-index subcommands.
+#[derive(Subcommand)]
+pub enum ReasoningIndexesAction {
+    /// Register a reasoning program for persistence
+    Register {
+        /// Ledger name (defaults to active ledger)
+        ledger: Option<String>,
+
+        /// Reasoning modes, as a query's `reasoning` key (e.g. `owl2rl`)
+        #[arg(long, conflicts_with = "program")]
+        reasoning: Option<String>,
+
+        /// The whole program as JSON: the reasoning keys a query would carry
+        /// (`reasoning`, `rules`, `ontology`, `reasoningTime`, `@context`),
+        /// plus an optional `graph` IRI to reason against
+        #[arg(long)]
+        program: Option<String>,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Show the branch's reasoning indexes
+    List {
+        /// Ledger name (defaults to active ledger)
+        ledger: Option<String>,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Bring the branch's reasoning indexes up to its current commit now
+    Refresh {
+        /// Ledger name (defaults to active ledger)
+        ledger: Option<String>,
+
+        /// Refresh only this index (its id)
+        #[arg(long)]
+        index: Option<String>,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Stop an index from being served or refreshed
+    Retire {
+        /// The index's id
+        index: String,
+
+        /// Ledger name (defaults to active ledger)
+        #[arg(short = 'l', long)]
+        ledger: Option<String>,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
         #[arg(long)]
         remote: Option<String>,
     },
@@ -3309,7 +3455,8 @@ pub struct TokenCreateArgs {
     #[arg(long, requires = "audiences")]
     pub policy_select: bool,
 
-    /// Grant access to all ledgers (fluree.events.all=true, fluree.storage.all=true)
+    /// Grant events, storage, read and write access to all ledgers. Audit
+    /// access is separate: add --audit-all
     #[arg(long)]
     pub all: bool,
 
@@ -3336,6 +3483,16 @@ pub struct TokenCreateArgs {
     /// Grant data API write access to a specific ledger (repeatable)
     #[arg(long = "write-ledger")]
     pub write_ledgers: Vec<String>,
+
+    /// Grant audit access to all ledgers (fluree.ledger.audit.all=true): raw
+    /// commits and removal and erasure details of a ledger with a removal.
+    /// Adds to read, write or storage access
+    #[arg(long)]
+    pub audit_all: bool,
+
+    /// Grant audit access to a specific ledger (repeatable)
+    #[arg(long = "audit-ledger")]
+    pub audit_ledgers: Vec<String>,
 
     /// Grant access to specific graph source (repeatable)
     #[arg(long = "graph-source")]
@@ -3379,6 +3536,24 @@ pub enum TokenAction {
         #[arg(long, default_value = "pretty", value_enum)]
         output: InspectOutputFormat,
     },
+}
+
+/// How a new ledger stores lists (`fluree create --lists`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ListsArg {
+    /// A list's members are values of the property holding it (the default)
+    Compact,
+    /// A list is the `rdf:first`/`rdf:rest` triples RDF defines
+    Rdf,
+}
+
+impl From<ListsArg> for fluree_db_api::ListStorage {
+    fn from(lists: ListsArg) -> Self {
+        match lists {
+            ListsArg::Compact => fluree_db_api::ListStorage::Compact,
+            ListsArg::Rdf => fluree_db_api::ListStorage::Rdf,
+        }
+    }
 }
 
 /// Config file format for `fluree init`.
@@ -3448,6 +3623,29 @@ pub enum InspectOutputFormat {
 }
 
 #[derive(Subcommand)]
+pub enum ProverAction {
+    /// Download this release's prover and install it beside `fluree`, where
+    /// a server finds it
+    Install {
+        /// Release to install from (default: this binary's)
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Directory to install into (default: beside this binary)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Replace a prover already there
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Show the prover a server started here would use, and whether it
+    /// proves an image this release accepts
+    Status,
+}
+
+#[derive(Subcommand)]
 pub enum RemoteAction {
     /// Add a remote server
     Add {
@@ -3460,6 +3658,23 @@ pub enum RemoteAction {
         /// Authentication token (or @filepath to read from file)
         #[arg(long)]
         token: Option<String>,
+
+        /// Accept the permanent erasures this remote's history carries, on
+        /// clone and pull (see `remote erasure-authority`)
+        #[arg(long)]
+        erasure_authority: bool,
+    },
+
+    /// Whether clone and pull accept the permanent erasures a remote's
+    /// history carries. They remove values from history held here too, which
+    /// nothing undoes: designate only a remote trusted to authorize them.
+    ErasureAuthority {
+        /// Remote name
+        name: String,
+
+        /// `true` to accept its erasures, `false` to refuse them
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
     },
 
     /// Remove a remote
@@ -3843,6 +4058,21 @@ pub struct DeltaSourceArgs {
     /// that reads the tables
     #[arg(long, value_name = "VAR")]
     pub azure_client_secret_env: Option<String>,
+
+    /// PEM file holding the service principal's private key and certificate,
+    /// for a principal that signs in with a certificate instead of a secret
+    /// (stored with the graph source; prefer --azure-client-certificate-env)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["azure_client_certificate_env", "azure_client_secret", "azure_client_secret_env"]
+    )]
+    pub azure_client_certificate_file: Option<std::path::PathBuf>,
+
+    /// Environment variable holding that PEM text, read by the process that
+    /// reads the tables
+    #[arg(long, value_name = "VAR", conflicts_with_all = ["azure_client_secret", "azure_client_secret_env"])]
+    pub azure_client_certificate_env: Option<String>,
 
     #[command(flatten)]
     pub unity: DeltaUnityArgs,

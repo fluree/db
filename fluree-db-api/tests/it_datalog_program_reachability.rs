@@ -121,7 +121,7 @@ fn program(rule_id: impl Fn(usize) -> String) -> Value {
 
 async fn seeded(ledger_id: &str, data: &Value, indexed: bool) -> MemoryFluree {
     let (writer, reader) = instances_sharing_storage();
-    let ledger = genesis_ledger(&writer, ledger_id);
+    let ledger = genesis_ledger(&writer, ledger_id).await;
     let committed = writer.insert(ledger, data).await.expect("seed").ledger;
     if indexed {
         rebuild_and_publish_index(&writer, ledger_id).await;

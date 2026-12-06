@@ -139,7 +139,7 @@ async fn unindexed_rows(seed: &Value, retraction: &Value, probes: &[Probe]) -> V
     let id = "it/live-edges-unindexed:main";
     let ledger = mem
         .insert_with_opts(
-            genesis_ledger_for_fluree(&mem, id),
+            genesis_ledger_for_fluree(&mem, id).await,
             seed,
             TxnOpts::default(),
             CommitOpts::default(),
@@ -182,7 +182,7 @@ async fn check_build(
     config.leaflet_rows = 2;
     // Three leaflets a leaf, so every order spans many leaves and a parallel
     // walk splits them into chunks.
-    config.leaflets_per_leaf = 3;
+    config.leaf_rows = 6;
     let (local, handle) = start_background_indexer_local(
         fluree.backend().clone(),
         fluree
@@ -195,7 +195,7 @@ async fn check_build(
         .run_until(async move {
             let ledger = fluree
                 .insert_with_opts(
-                    genesis_ledger_for_fluree(&fluree, id),
+                    genesis_ledger_for_fluree(&fluree, id).await,
                     seed,
                     TxnOpts::default(),
                     CommitOpts::default(),
@@ -511,6 +511,16 @@ async fn min_and_max_skip_retracted_extremes() {
         }),
         &[
             Probe::sparql(
+                "numeric range COUNT",
+                "COUNT rows numeric compare",
+                "SELECT (COUNT(*) AS ?m) WHERE { ?s ex:n ?n FILTER (?n > 3) }",
+            ),
+            Probe::sparql(
+                "numeric range SUM",
+                "SUM(compare) as count",
+                "SELECT (SUM(?n <= 3) AS ?m) WHERE { ?s ex:n ?n }",
+            ),
+            Probe::sparql(
                 "MIN",
                 "MIN/MAX string",
                 "SELECT (MIN(?n) AS ?m) WHERE { ?s ex:n ?n }",
@@ -621,14 +631,14 @@ async fn an_object_spanning_every_leaf_is_counted_once() {
     .await;
 }
 
-// ── Indexes an earlier release wrote ──────────────────────────────────
+// ── v4 indexes ─────────────────────────────────────────────────────────
 
-const FIXTURE: &str = "tests/fixtures/leaflet-edges-4.2.6/storage";
+const V4_FIXTURE: &str = "tests/fixtures/leaflet-edges-4.2.6/storage";
 
-/// The seed and retraction the fixture's `edges` ledgers hold (see its
+/// The seed and retraction the v4 fixture's `edges` ledgers hold (see its
 /// README): retractions at leaflet boundaries on every shape the walks and
 /// MIN/MAX read.
-fn fixture_seed_and_retraction() -> (Value, Value) {
+fn v4_seed_and_retraction() -> (Value, Value) {
     let mut nodes = Vec::new();
     let mut retracted = Vec::new();
     for i in 0..8i64 {
@@ -654,9 +664,14 @@ fn fixture_seed_and_retraction() -> (Value, Value) {
     )
 }
 
-fn fixture_probes() -> Vec<Probe> {
+fn v4_probes() -> Vec<Probe> {
     let [subjects, subjects_jsonld] = distinct_subjects();
     vec![
+        Probe::sparql(
+            "numeric range COUNT (v4)",
+            "COUNT rows numeric compare",
+            "SELECT (COUNT(*) AS ?m) WHERE { ?s ex:n ?n FILTER (?n > 3) }",
+        ),
         subjects,
         subjects_jsonld,
         Probe::sparql(
@@ -701,34 +716,134 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// A writable copy of the fixture.
-fn fixture_store() -> tempfile::TempDir {
+/// A writable copy of the v4 fixture: opening it upgrades its nameservice.
+fn v4_store() -> tempfile::TempDir {
     let dir = tempfile::TempDir::new().unwrap();
     copy_dir(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(V4_FIXTURE),
         dir.path(),
     );
     dir
 }
 
-/// Indexes v4.2.6 wrote, full and incremental: where their leaflets hold
-/// history, the walks read a boundary's groups from the leaflets' lead
-/// columns, and MIN and MAX the predicate's end leaflets'.
+/// Whether `ledger_id`'s index root is of `main`'s format.
+async fn serves_a_v4_index(fluree: &Fluree, ledger_id: &str) -> bool {
+    let record = fluree
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let root_id = record.index_head_id.clone().expect("indexed");
+    let bytes = fluree
+        .content_store(&record.storage_namespace())
+        .get(&root_id)
+        .await
+        .unwrap();
+    !fluree_db_binary_index::format::index_root::is_current_format(&bytes)
+}
+
+/// A v4 index stores no live groups: where its leaflets hold history, the
+/// walks read a boundary's groups from the leaflets' lead columns, and MIN
+/// and MAX the predicate's end leaflets'.
 #[tokio::test]
-async fn an_index_an_earlier_release_wrote_is_judged_by_its_rows_groups() {
+async fn a_v4_index_is_judged_by_its_rows_groups() {
     let _serial = SERIAL.lock().await;
     let _reset = Reset;
-    let (seed, retraction) = fixture_seed_and_retraction();
-    let probes = fixture_probes();
+    let (seed, retraction) = v4_seed_and_retraction();
+    let probes = v4_probes();
     let expected = unindexed_rows(&seed, &retraction, &probes).await;
 
-    let dir = fixture_store();
+    let dir = v4_store();
     let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
         .without_indexing()
         .build()
         .expect("file-backed Fluree");
     for id in ["v4/edges-full:main", "v4/edges-incr:main"] {
+        assert!(
+            serves_a_v4_index(&fluree, id).await,
+            "{id}: the fixture's index is v4"
+        );
         let view = fluree.db(id).await.expect("view");
         check_view(&fluree, &view, id, &probes, &expected).await;
     }
+}
+
+/// Erasing a fact a v4 index holds only in its history rewrites no v4 leaf
+/// in place, which would leave a root mixing two formats: it rebuilds the
+/// index.
+#[tokio::test]
+async fn erasing_a_retracted_fact_from_a_v4_index_rebuilds_it() {
+    use fluree_db_api::retention::erasure::{ErasureConfig, ErasureRequest, Verifier};
+    use fluree_db_api::retention::FactSelector;
+
+    let dir = v4_store();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .with_erasure(ErasureConfig {
+            prover: std::sync::Arc::new(fluree_db_erasure::testing::NativeProver::default()),
+            verifier: std::sync::Arc::new(Verifier::accepting_dev_receipts()),
+            retry_ms: 10,
+        })
+        .build()
+        .expect("file-backed Fluree");
+    let id = "v4/erase:main";
+    assert!(serves_a_v4_index(&fluree, id).await);
+
+    let request = ErasureRequest {
+        matching: vec![FactSelector {
+            subject: "http://example.org/alice".into(),
+            predicate: "http://example.org/email".into(),
+            graph: None,
+            object: Some(json!("alice@secret.example")),
+        }],
+        ..Default::default()
+    };
+    fluree
+        .erase_occurrences(id, request, Some("did:example:officer".into()))
+        .await
+        .expect("erase");
+    let mut published = 0;
+    for _ in 0..4 {
+        let report = fluree.run_erasure_pass(id).await.expect("erasure pass");
+        published += report.published;
+        if published > 0 {
+            break;
+        }
+    }
+    assert!(published > 0, "the erasure publishes");
+    // The purge erases from the index: here by rebuilding it.
+    let mut rebuilt = 0;
+    for _ in 0..4 {
+        let report = fluree
+            .run_purge_pass(id, std::time::Duration::ZERO)
+            .await
+            .expect("purge pass");
+        assert_eq!(report.leafwise, 0, "a v4 index is not erased leaf by leaf");
+        rebuilt += report.rebuilt;
+        if rebuilt > 0 {
+            break;
+        }
+    }
+    assert_eq!(rebuilt, 1, "the purge rebuilds the v4 index");
+    assert!(
+        !serves_a_v4_index(&fluree, id).await,
+        "the rebuilt index is v5"
+    );
+
+    let emails = |subject: &str| {
+        json!({
+            "@context": { "ex": "http://example.org/" },
+            "select": "?o",
+            "where": { "@id": subject, "ex:email": "?o" }
+        })
+    };
+    let view = fluree.db(id).await.expect("view");
+    assert!(rows(&fluree, &view, &Query::JsonLd(emails("ex:alice")))
+        .await
+        .is_empty());
+    assert_eq!(
+        rows(&fluree, &view, &Query::JsonLd(emails("ex:bob"))).await,
+        vec![json!("bob@kept.example")]
+    );
 }

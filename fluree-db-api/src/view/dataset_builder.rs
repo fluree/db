@@ -476,13 +476,15 @@ mod tests {
                 "f:action": { "@id": "f:view" }, "f:allow": true
             });
             fluree.insert(ledger, &policy).await.unwrap();
+            // The instance registration records, which a governed read checks.
+            let (model_instance, _) = fluree.validate_source_model(Some(model)).await.unwrap();
             for name in ["gs-a", "gs-b"] {
-                let config =
+                let mut config =
                     crate::R2rmlCreateConfig::new_direct(name, "s3://bucket/wh/table", "mapping")
                         .with_model(model)
-                        .to_iceberg_gs_config("mapping-address")
-                        .to_json()
-                        .unwrap();
+                        .to_iceberg_gs_config("mapping-address");
+                config.model_instance = model_instance.clone();
+                let config = config.to_json().unwrap();
                 fluree
                     .publisher()
                     .unwrap()
@@ -529,7 +531,7 @@ mod tests {
                 let config = dataset.named[name].resolved_config().unwrap();
                 matches!(
                     config.policy.as_ref().unwrap().override_control,
-                    OverrideControl::None
+                    Some(OverrideControl::None)
                 )
             };
             let spec = DatasetSpec::new()

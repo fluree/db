@@ -30,7 +30,7 @@ use fluree_db_api::{Fluree, FlureeBuilder, IndexConfig, LedgerState, TransactRes
 use fluree_db_binary_index::format::branch::{build_branch_bytes, read_branch_from_bytes};
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::IndexRoot;
-use fluree_db_core::{ContentId, ContentKind};
+use fluree_db_core::{ContentId, ContentKind, GraphId};
 use serde_json::{json, Value as JsonValue};
 use std::path::Path;
 
@@ -58,6 +58,15 @@ fn fluree_at(dir: &Path) -> Fluree {
         .without_indexing()
         .build()
         .expect("file fluree")
+}
+
+/// A second instance beside the live one, reading what is on disk.
+fn fresh_at(dir: &Path) -> Fluree {
+    FlureeBuilder::file(dir.to_string_lossy().to_string())
+        .without_indexing()
+        .without_storage_lock()
+        .build()
+        .expect("fresh file fluree")
 }
 
 async fn sparql(fluree: &Fluree, ledger: LedgerState, body: &str) -> LedgerState {
@@ -171,7 +180,7 @@ fn from_alias(ledger_id: &str, graph: Option<&str>, t: Option<i64>) -> String {
 async fn current(fluree: &Fluree, dir: &Path, id: &str, graph: Option<&str>) -> Vec<String> {
     let from = from_alias(id, graph, None);
     let same = objects(fluree, id, &from).await;
-    let fresh = objects(&fluree_at(dir), id, &from).await;
+    let fresh = objects(&fresh_at(dir), id, &from).await;
     assert_eq!(same, fresh, "{from}: the building instance vs a fresh one");
     same
 }
@@ -318,7 +327,7 @@ async fn history_of_new_graph_survives_incremental_build() {
         drop(ledger);
 
         build(&fluree, &id, Build::Incremental).await;
-        let fresh = fluree_at(dir.path());
+        let fresh = fresh_at(dir.path());
         let at = |t| from_alias(&id, target, Some(t));
         assert_eq!(
             objects(&fresh, &id, &at(t_insert - 1)).await,
@@ -444,7 +453,7 @@ async fn background_indexing_keeps_deleted_facts_deleted() {
 
         let from = from_alias(&id, target, None);
         assert_eq!(
-            objects(&fluree_at(dir.path()), &id, &from).await,
+            objects(&fresh_at(dir.path()), &id, &from).await,
             Vec::<String>::new(),
             "{id}: after the background build"
         );
@@ -484,8 +493,12 @@ async fn published_root(fluree: &Fluree, id: &str) -> (i64, IndexRoot) {
         .await
         .expect("nameservice lookup")
         .expect("ledger record");
-    let root_id = record.index_head_id.expect("a published index");
-    let bytes = fluree.content_store(id).get(&root_id).await.expect("root");
+    let root_id = record.index_head_id.clone().expect("a published index");
+    let bytes = fluree
+        .content_store(&record.storage_namespace())
+        .get(&root_id)
+        .await
+        .expect("root");
     (
         record.index_t,
         IndexRoot::decode(&bytes).expect("decode root"),
@@ -493,10 +506,15 @@ async fn published_root(fluree: &Fluree, id: &str) -> (i64, IndexRoot) {
 }
 
 /// Every `(g_id, order)` in the published root whose branch has no leaves.
-async fn orders_without_leaves(fluree: &Fluree, id: &str) -> Vec<(u16, RunSortOrder)> {
+async fn orders_without_leaves(fluree: &Fluree, id: &str) -> Vec<(GraphId, RunSortOrder)> {
     let (_, root) = published_root(fluree, id).await;
-    let store = fluree.content_store(id);
-    let mut empty: Vec<(u16, RunSortOrder)> = root
+    let store = fluree.content_store(
+        &fluree
+            .storage_namespace(id)
+            .await
+            .expect("storage namespace"),
+    );
+    let mut empty: Vec<(GraphId, RunSortOrder)> = root
         .default_graph_orders
         .iter()
         .filter(|o| o.leaves.is_empty())
@@ -518,7 +536,7 @@ async fn orders_without_leaves(fluree: &Fluree, id: &str) -> Vec<(u16, RunSortOr
 }
 
 /// The `g_id` of `graph`, or 0 for the default graph.
-async fn graph_id(fluree: &Fluree, id: &str, graph: Option<&str>) -> u16 {
+async fn graph_id(fluree: &Fluree, id: &str, graph: Option<&str>) -> GraphId {
     match graph {
         None => 0,
         Some(iri) => fluree
@@ -533,7 +551,7 @@ async fn graph_id(fluree: &Fluree, id: &str, graph: Option<&str>) -> u16 {
 }
 
 /// Give `g_id` a SPOT branch with no leaves, as every writer writes one.
-async fn empty_spot(fluree: &Fluree, id: &str, root: &mut IndexRoot, g_id: u16) {
+async fn empty_spot(fluree: &Fluree, id: &str, root: &mut IndexRoot, g_id: GraphId) {
     use fluree_db_binary_index::format::index_root::{DefaultGraphOrder, NamedGraphRouting};
     let spot = RunSortOrder::Spot;
     if g_id == 0 {
@@ -545,13 +563,22 @@ async fn empty_spot(fluree: &Fluree, id: &str, root: &mut IndexRoot, g_id: u16) 
         return;
     }
     let cid = fluree
-        .content_store(id)
+        .content_store(
+            &fluree
+                .storage_namespace(id)
+                .await
+                .expect("storage namespace"),
+        )
         .put(
             ContentKind::IndexBranch,
             &build_branch_bytes(spot, g_id, &[]),
         )
         .await
         .expect("put branch");
+    // An older import pooled no graph.
+    if let Some(pool) = root.pool.as_mut() {
+        pool.members.retain(|m| m.g_id != g_id);
+    }
     match root.named_graphs.iter_mut().find(|ng| ng.g_id == g_id) {
         Some(ng) => {
             ng.orders.retain(|(order, _)| *order != spot);
@@ -567,13 +594,20 @@ async fn empty_spot(fluree: &Fluree, id: &str, root: &mut IndexRoot, g_id: u16) 
 /// Publish `root` as the index at `t`.
 async fn publish_root(fluree: &Fluree, id: &str, t: i64, root: &IndexRoot) {
     let root_id: ContentId = fluree
-        .content_store(id)
+        .content_store(
+            &fluree
+                .storage_namespace(id)
+                .await
+                .expect("storage namespace"),
+        )
         .put(ContentKind::IndexRoot, &root.encode())
         .await
         .expect("put root");
     support::publish_built_index(fluree, id, t, &root_id).await;
 }
 
+/// An incremental build that keeps every named graph in trees of its own,
+/// which the caller then rewrites.
 async fn incremental_build(
     fluree: &Fluree,
     id: &str,
@@ -584,10 +618,17 @@ async fn incremental_build(
         .await
         .expect("nameservice lookup")
         .expect("ledger record");
+    let config = fluree_db_indexer::IndexerConfig {
+        graph_placement: fluree_db_core::ledger_config::GraphPlacementIntent {
+            default: fluree_db_core::ledger_config::GraphPlacement::Dedicated,
+            overrides: Vec::new(),
+        },
+        ..Default::default()
+    };
     fluree_db_indexer::build_incremental_index_for_record(
-        fluree.content_store(id),
+        fluree.content_store(&record.storage_namespace()),
         &record,
-        fluree_db_indexer::IndexerConfig::default(),
+        config,
     )
     .await
 }
@@ -665,7 +706,12 @@ async fn facts_missing_from_spot_are_rebuilt() {
             .await
             .expect("incremental build");
         let bytes = fluree
-            .content_store(&id)
+            .content_store(
+                &fluree
+                    .storage_namespace(&id)
+                    .await
+                    .expect("storage namespace"),
+            )
             .get(&built.root_id)
             .await
             .expect("root");
@@ -674,7 +720,7 @@ async fn facts_missing_from_spot_are_rebuilt() {
         empty_spot(&fluree, &id, &mut root, g_id).await;
         publish_root(&fluree, &id, built.index_t, &root).await;
         let from = from_alias(&id, graph, None);
-        let fresh = fluree_at(dir.path());
+        let fresh = fresh_at(dir.path());
         assert_eq!(
             objects(&fresh, &id, &from).await,
             Vec::<String>::new(),

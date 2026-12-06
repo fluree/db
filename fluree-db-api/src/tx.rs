@@ -148,7 +148,7 @@ pub(crate) struct SequentialStager {
 type SequentialFactKey = (Option<Sid>, Sid, Sid, fluree_db_transact::FactTerm);
 
 impl SequentialStager {
-    pub(crate) fn new(ledger: LedgerState) -> Self {
+    pub(crate) fn new(ledger: LedgerState, policy: Option<&crate::PolicyContext>) -> Self {
         let final_t = ledger.t() + 1;
         Self {
             original: ledger.clone(),
@@ -164,7 +164,7 @@ impl SequentialStager {
             txn_meta: Vec::new(),
             last_ns_registry: None,
             union_ns_delta: std::collections::HashMap::new(),
-            governance: RequestGovernance::new(ledger.clone()),
+            governance: RequestGovernance::new(ledger.clone(), policy),
             nested: false,
             current: Some(ledger),
             scope: WriteScope::Subjects(FxHashSet::default()),
@@ -180,7 +180,7 @@ impl SequentialStager {
         Self {
             governance: request.clone(),
             nested: true,
-            ..Self::new(ledger)
+            ..Self::new(ledger, None)
         }
     }
 
@@ -190,7 +190,7 @@ impl SequentialStager {
     pub(crate) fn resume(ledger: LedgerState, governance: RequestGovernance) -> Self {
         Self {
             governance,
-            ..Self::new(ledger)
+            ..Self::new(ledger, None)
         }
     }
 
@@ -222,13 +222,19 @@ impl SequentialStager {
         fluree: &crate::Fluree,
         txn: Txn,
         index_config: Option<&IndexConfig>,
-        policy: Option<&crate::PolicyContext>,
         tracker: Option<&Tracker>,
         advance: bool,
     ) -> Result<usize> {
         self.stage_with(advance, |state, request| async move {
             fluree
-                .stage_txn_governed(state, txn, index_config, policy, tracker, Some(&request))
+                .stage_txn_governed(
+                    state,
+                    txn,
+                    index_config,
+                    request.policy(),
+                    tracker,
+                    Some(&request),
+                )
                 .await
         })
         .await
@@ -254,7 +260,8 @@ impl SequentialStager {
         self.current = None;
         if !result.view.graph_drops().is_empty() {
             let mut ns_registry = result.ns_registry.clone();
-            self.drop_graphs(result.view.graph_drops(), &mut ns_registry);
+            self.drop_graphs(result.view.graph_drops(), &mut ns_registry)
+                .await;
         }
         // The staged delta, which includes graphs `GRAPH ?g` templates resolved
         // to; needed to advance the virtual state between operations.
@@ -360,7 +367,7 @@ impl SequentialStager {
     /// fold is judged against and layered over — reads without it. A graph
     /// the request itself introduced is simply not registered, unless a later
     /// operation writes it again.
-    fn drop_graphs(&mut self, g_ids: &[GraphId], ns_registry: &mut NamespaceRegistry) {
+    async fn drop_graphs(&mut self, g_ids: &[GraphId], ns_registry: &mut NamespaceRegistry) {
         let mut graphs: FxHashSet<Option<Sid>> = FxHashSet::default();
         let mut of_original: Vec<GraphId> = Vec::new();
         for &g_id in g_ids {
@@ -402,7 +409,9 @@ impl SequentialStager {
         }
 
         if !of_original.is_empty() {
-            self.original.apply_graph_drops(&of_original, self.final_t);
+            self.original
+                .apply_graph_drops(&of_original, self.final_t)
+                .await;
             fluree_db_transact::hide_dropped_graphs(&mut self.original);
             self.drops.extend(of_original);
         }
@@ -437,11 +446,10 @@ impl SequentialStager {
     /// identity the fold keyed the fact by. Every retraction that stays
     /// retracts the fact as the base stores it, under every term the base
     /// holds it by: an earlier operation may have written the value with
-    /// more detail than the index keeps, and novelty holds the subtypes of
-    /// one big integer apart until the next index build, so the fold's one
-    /// retraction can stand for several stored terms. A fact whose first op
-    /// retracted is that first retraction again, which staging read from the
-    /// base; a big integer's is also asked again, for its other terms.
+    /// more detail than the index keeps (a `main` root keeps no big integer
+    /// subtype), so the fold's one retraction can stand for several stored
+    /// terms. A fact whose first op retracted is that first retraction
+    /// again, which staging read from the base.
     ///
     /// [`CurrentFacts::all_named_by`]: fluree_db_transact::CurrentFacts::all_named_by
     async fn drop_reversed_facts(&mut self) -> Result<()> {
@@ -453,7 +461,7 @@ impl SequentialStager {
         let asked: Vec<usize> = (0..self.folded.len())
             .filter(|&i| {
                 let f = &self.folded[i];
-                f.op != self.first_ops[i] || (!f.op && f.o.index_keys_by_value())
+                f.op != self.first_ops[i]
             })
             .collect();
         if asked.is_empty() {
@@ -549,7 +557,7 @@ impl SequentialStager {
         for (g_id, iri) in self.sim_registry.iter_entries() {
             reverse_graph.insert(ns_registry.sid_for_iri(iri), g_id);
         }
-        let mut graph_delta: FxHashMap<u16, String> = FxHashMap::default();
+        let mut graph_delta: FxHashMap<fluree_db_core::GraphId, String> = FxHashMap::default();
         for iri in &self.merged_graph_iris {
             if let Some(g_id) = self.sim_registry.assigned_graph_id(iri) {
                 graph_delta.insert(g_id, iri.clone());
@@ -561,10 +569,11 @@ impl SequentialStager {
         // graphs by IRI, so leaving one out renumbers nothing.
         graph_delta.retain(|_, iri| !netted_away.contains(&ns_registry.sid_for_iri(iri)));
 
-        let view = StagedLedger::new(self.original, self.folded, &reverse_graph)?
+        let mut view = StagedLedger::new(self.original, self.folded, &reverse_graph)?
             .with_graph_drops(self.drops.into_iter().collect());
         if !self.nested {
-            guard_request_view(&view, &ns_registry, &graph_delta).await?;
+            let policy = self.governance.policy();
+            guard_request_view(&mut view, &ns_registry, &graph_delta, policy).await?;
         }
         Ok(StageResult {
             view,
@@ -668,6 +677,74 @@ pub(crate) async fn load_transaction_config(
         .map_err(|e| fluree_db_transact::TransactError::ConfigUnavailable(e.to_string()))
 }
 
+/// How `ledger` stores lists, read from its config at its head, the state a
+/// transaction stages on. A data model this release does not know refuses
+/// the write: storing under the wrong model would corrupt the ledger.
+pub(crate) async fn list_storage_for_write(
+    ledger: &LedgerState,
+) -> std::result::Result<
+    fluree_db_core::ledger_config::ListStorage,
+    fluree_db_transact::TransactError,
+> {
+    let model = config_resolver::resolve_data_model(&ledger.snapshot, &*ledger.novelty, ledger.t())
+        .await
+        .map_err(|e| fluree_db_transact::TransactError::ConfigUnavailable(e.to_string()))?;
+    match model {
+        None => Ok(fluree_db_core::ledger_config::ListStorage::Compact),
+        Some(model) => model.list_storage().map_err(|unknown| {
+            fluree_db_transact::TransactError::UnsupportedFeature(format!(
+                "the ledger's data model holds {}, which this release does not know, so it \
+                 writes nothing to the ledger",
+                unknown.join(", ")
+            ))
+        }),
+    }
+}
+
+/// [`list_storage_for_write`], memoized on the ledger's handle. The setting
+/// is read from the config graph, which changes only when the config-write
+/// marker advances; the index `t` in the key covers a reindex resetting it.
+async fn list_storage_cached(
+    fluree: &crate::Fluree,
+    ledger: &LedgerState,
+) -> std::result::Result<
+    fluree_db_core::ledger_config::ListStorage,
+    fluree_db_transact::TransactError,
+> {
+    let handle = match fluree.ledger_manager() {
+        Some(mgr) => mgr.get_loaded_handle(&ledger.snapshot.ledger_id).await,
+        None => None,
+    };
+    let key = (ledger.snapshot.t, ledger.novelty.config_write_t);
+    if let Some(hit) = match &handle {
+        Some(handle) => handle.list_storage_cache_get(key).await,
+        None => None,
+    } {
+        return Ok(hit);
+    }
+    let storage = list_storage_for_write(ledger).await?;
+    if let Some(handle) = handle {
+        handle.list_storage_cache_put(key, storage).await;
+    }
+    Ok(storage)
+}
+
+/// How a write stores lists: as the ledger stored them before the request
+/// the write is an operation of, else at the head it stages on.
+async fn write_list_storage(
+    fluree: &crate::Fluree,
+    ledger: &LedgerState,
+    request: Option<&RequestGovernance>,
+) -> std::result::Result<
+    fluree_db_core::ledger_config::ListStorage,
+    fluree_db_transact::TransactError,
+> {
+    match request {
+        Some(request) => request.list_storage().await,
+        None => list_storage_cached(fluree, ledger).await,
+    }
+}
+
 /// The config SHACL and uniqueness enforce a staged transaction under, read
 /// once per transaction from its pre-transaction state. A transaction that
 /// writes only system graphs reads none: neither governs `#config` or
@@ -728,17 +805,42 @@ impl ConfigRead {
 pub(crate) struct RequestGovernance {
     state: LedgerState,
     config: ConfigRead,
+    /// How the ledger stores lists, read from `state` on first use: an
+    /// operation that rewrites the setting does not change how a later one
+    /// stores its lists.
+    list_storage: Arc<tokio::sync::OnceCell<fluree_db_core::ledger_config::ListStorage>>,
     /// The model-ledger heads the request has read, shared by its clones.
     model_heads: Arc<parking_lot::Mutex<HashMap<LedgerId, crate::cross_ledger::ModelHead>>>,
+    /// The policy every operation, and the request's merged result, is
+    /// checked against.
+    policy: Option<Arc<crate::PolicyContext>>,
 }
 
 impl RequestGovernance {
-    pub(crate) fn new(state: LedgerState) -> Self {
+    pub(crate) fn new(state: LedgerState, policy: Option<&crate::PolicyContext>) -> Self {
         Self {
             state,
             config: ConfigRead::default(),
+            list_storage: Arc::default(),
             model_heads: Arc::default(),
+            policy: policy.cloned().map(Arc::new),
         }
+    }
+
+    pub(crate) fn policy(&self) -> Option<&crate::PolicyContext> {
+        self.policy.as_deref()
+    }
+
+    async fn list_storage(
+        &self,
+    ) -> std::result::Result<
+        fluree_db_core::ledger_config::ListStorage,
+        fluree_db_transact::TransactError,
+    > {
+        self.list_storage
+            .get_or_try_init(|| list_storage_for_write(&self.state))
+            .await
+            .copied()
     }
 
     /// The resolution context for one of the request's operations: it reads
@@ -771,22 +873,27 @@ impl RequestGovernance {
 /// before the request, so a request is judged by its result rather than by
 /// the order of its operations.
 async fn guard_request_view(
-    view: &StagedLedger,
+    view: &mut StagedLedger,
     ns: &NamespaceRegistry,
-    graph_delta: &FxHashMap<u16, String>,
+    graph_delta: &FxHashMap<fluree_db_core::GraphId, String>,
+    policy: Option<&crate::PolicyContext>,
 ) -> Result<()> {
-    crate::config_guard::validate_staged_config(
+    let refused = |e| {
+        ApiError::from(fluree_db_transact::TransactError::from(
+            StagedWriteError::from(e),
+        ))
+    };
+    let retention = crate::config_guard::validate_staged_config(
         view,
         ns,
         graph_delta,
         crate::config_guard::GuardScope::Authoring,
     )
     .await
-    .map_err(|e| {
-        ApiError::from(fluree_db_transact::TransactError::from(
-            StagedWriteError::from(e),
-        ))
-    })
+    .map_err(refused)?;
+    crate::retention::validate::check_staged(view, retention, policy, None, true)
+        .await
+        .map_err(refused)
 }
 
 /// The user graphs (the default graph and named graphs; never `#config` or
@@ -830,11 +937,24 @@ fn stored_shacl_policy(
             Some(iri)
         };
         let resolved = config_resolver::resolve_effective_config(config, graph_iri);
-        if let Some(shacl) = config_resolver::merge_shacl_opts(
+        let merged = config_resolver::merge_shacl_opts(
             &resolved,
             ctx.requested_validation_mode,
             ctx.request_identity.as_ref(),
-        ) {
+        )
+        .map_err(
+            |refused| fluree_db_transact::TransactError::RequestOverrideRefused {
+                setting: "SHACL validation mode warn (opts.validationMode, \
+                          # PRAGMA validation-mode)"
+                    .to_string(),
+                graph: match graph_iri {
+                    None => "the default graph".to_string(),
+                    Some(iri) => format!("graph <{iri}>"),
+                },
+                control: refused.control.to_string(),
+            },
+        )?;
+        if let Some(shacl) = merged {
             if shacl.enabled {
                 map.insert(
                     g_id,
@@ -859,7 +979,7 @@ fn stored_shacl_policy(
 #[cfg(feature = "shacl")]
 fn named_graph_iri<'a>(
     view: &'a StagedLedger,
-    graph_delta: Option<&'a FxHashMap<u16, String>>,
+    graph_delta: Option<&'a FxHashMap<fluree_db_core::GraphId, String>>,
     g_id: GraphId,
 ) -> Option<&'a str> {
     graph_delta
@@ -881,7 +1001,7 @@ pub(crate) struct StagedShaclContext<'a> {
     /// Per-`GraphId` IRI map from the transaction. Used only for resolving
     /// per-graph SHACL config overlays. Pass `None` when txn graph metadata
     /// is unavailable (Turtle insert, commit replay).
-    pub graph_delta: Option<&'a FxHashMap<u16, String>>,
+    pub graph_delta: Option<&'a FxHashMap<fluree_db_core::GraphId, String>>,
 
     /// Optional tracker for SHACL fuel accounting during validation.
     pub tracker: Option<&'a fluree_db_core::Tracker>,
@@ -1120,6 +1240,7 @@ pub(crate) async fn open_cross_ledger_shapes_model(
 #[cfg(feature = "shacl")]
 pub(crate) async fn resolve_cross_ledger_schema_for_tx(
     ledger: &LedgerState,
+    staged_ns: Option<&fluree_db_transact::namespace::NamespaceRegistry>,
     config: Option<&LedgerConfig>,
     ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
 ) -> std::result::Result<
@@ -1133,33 +1254,55 @@ pub(crate) async fn resolve_cross_ledger_schema_for_tx(
     let Some(reasoning) = config.reasoning.as_ref() else {
         return Ok(None);
     };
-    crate::cross_ledger::resolve_schema_closure_bundle(reasoning, &ledger.snapshot, ctx)
-        .await
-        .map_err(|e| {
-            fluree_db_transact::TransactError::Parse(format!(
-                "f:schemaSource cross-ledger resolution failed: {e}"
-            ))
-        })
+    // The staged registry, so a class the transaction is first to write
+    // has in the hierarchy the term its flakes carry.
+    let bundle = match staged_ns {
+        Some(ns) => crate::cross_ledger::resolve_schema_closure_bundle(reasoning, ns, ctx).await,
+        None => {
+            crate::cross_ledger::resolve_schema_closure_bundle(
+                reasoning,
+                ledger.snapshot.as_ref(),
+                ctx,
+            )
+            .await
+        }
+    };
+    bundle.map_err(|e| {
+        fluree_db_transact::TransactError::Parse(format!(
+            "f:schemaSource cross-ledger resolution failed: {e}"
+        ))
+    })
 }
 
 /// Identity of the shape source a compiled-SHACL cache entry was built from.
 ///
 /// `CrossLedger` carries the wire origin — model ledger, graph, and the head
-/// (`t` and commit) the wire was materialized at. M's head moving produces a
-/// new origin (one cheap nameservice lookup per transaction detects this),
+/// (`t` and commit) the wire was materialized at — and the model ledger's
+/// instance. M's head moving produces a new origin (one cheap nameservice
+/// lookup per transaction detects this),
 /// which misses here and forces a recompile; an unchanged head reuses the
 /// already-translated, already-parsed shapes (including pre-parsed sh:sparql
 /// ASTs) with zero re-query of M. The commit is what tells a recreated or
 /// rebased M apart from the one cached at the same `t`.
+///
+/// `data_namespace_count` is the size of D's namespace table the wire was
+/// translated against. An IRI of M's whose namespace D has no code for
+/// translates to a term that matches no data; once D registers the namespace
+/// the same IRI translates to the term D's data uses. Along committed history
+/// the table only grows, so its size names it; an entry is only stored for a
+/// write staged on the governing state's own table, never on one holding a
+/// multi-operation request's uncommitted namespaces.
 #[cfg(feature = "shacl")]
 #[derive(Clone, PartialEq, Eq)]
 enum CachedShapeSource {
     Local(Vec<GraphId>),
     CrossLedger {
         model_ledger_id: String,
+        model_instance: u128,
         graph_iri: String,
         resolved_t: i64,
         commit_id: Option<fluree_db_core::ContentId>,
+        data_namespace_count: usize,
     },
 }
 
@@ -1172,8 +1315,9 @@ enum CachedShapeSource {
 /// origin including M's resolved `t`). Inline `opts.shapes` and cross-ledger
 /// `f:schemaSource` bypass the cache (per-txn), and a cross-ledger entry is
 /// only written/read when the transaction introduced no namespaces (the wire
-/// compiles against the staged registry, so a namespace delta can change
-/// which of M's shapes translate).
+/// compiles against the staged registry, so a namespace delta changes how
+/// M's IRIs translate) and is keyed on D's namespace table for the same
+/// reason.
 #[cfg(feature = "shacl")]
 struct CachedShaclCompile {
     snapshot_t: i64,
@@ -1247,7 +1391,7 @@ pub(crate) fn resolve_additional_data_g_ids(
     shacl: Option<&fluree_db_core::ledger_config::ShaclDefaults>,
     snapshot: &fluree_db_core::LedgerSnapshot,
     t: i64,
-    graph_delta: Option<&FxHashMap<u16, String>>,
+    graph_delta: Option<&FxHashMap<GraphId, String>>,
 ) -> std::result::Result<Vec<GraphId>, fluree_db_transact::TransactError> {
     const SETTING: &str = "f:additionalDataSource";
     let sources = shacl
@@ -1298,9 +1442,9 @@ fn resolve_shacl_graph_source(
 ) -> std::result::Result<GraphId, fluree_db_transact::TransactError> {
     reject_unsupported_graph_ref(source, setting)?;
     match source.graph_selector.as_deref() {
-        Some(iri) if iri == config_iris::DEFAULT_GRAPH => Some(0u16),
+        Some(iri) if iri == config_iris::DEFAULT_GRAPH => Some(fluree_db_core::DEFAULT_GRAPH_ID),
         Some(iri) => existing_source_graph(snapshot, iri, t)?,
-        None => Some(0u16),
+        None => Some(fluree_db_core::DEFAULT_GRAPH_ID),
     }
     .ok_or_else(|| graph_not_found(source, setting))
 }
@@ -1450,7 +1594,9 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     // cross-ledger ontology (SHACL targeting for either pass) and, for the
     // stored pass, a cross-ledger shapes source with its model ledger.
     let cross_ledger_schema = match resolve_ctx.as_deref_mut() {
-        Some(resolver) => resolve_cross_ledger_schema_for_tx(base, config, resolver).await?,
+        Some(resolver) => {
+            resolve_cross_ledger_schema_for_tx(base, ctx.staged_ns, config, resolver).await?
+        }
         None => None,
     };
     let shapes_model = match (&stored_policy, resolve_ctx) {
@@ -1534,72 +1680,79 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             // steady-state cross-ledger cost is then just the head-`t` lookup
             // that produced `resolved_t`.
             let mut precompiled: Option<std::sync::Arc<fluree_db_shacl::ShaclCache>> = None;
-            let shape_dbs: Vec<fluree_db_core::GraphDbRef<'_>> =
-                if let (Some(wire), Some(staged_ns)) = (
-                    shapes_model.as_ref().and_then(CrossLedgerShapesModel::wire),
-                    ctx.staged_ns,
-                ) {
-                    // Cross-ledger shapes: compile the threaded
-                    // `ShapesArtifactWire` against the staged
-                    // `NamespaceRegistry` (D's snapshot namespaces PLUS any IRIs
-                    // the in-flight transaction registered), so IRIs the
-                    // transaction introduces (e.g. the very `ex:Person` instance
-                    // being validated) are encodable. M-only IRIs that D has
-                    // never seen drop their triples — the shape can't apply to
-                    // data D doesn't have. The wire is the authoritative shape
-                    // source; the same-ledger `f:shapesSource` resolution is
-                    // skipped.
-                    membership_g_ids = vec![0];
-                    // Reuse is only sound when this transaction introduced no
-                    // namespaces: the wire compiles against the staged registry,
-                    // and a namespace delta can change which of M's shapes
-                    // translate.
-                    let no_new_namespaces =
-                        ctx.uncommitted_namespaces.is_some_and(HashMap::is_empty);
-                    if no_new_namespaces && cross_ledger_schema.is_none() {
-                        let source = CachedShapeSource::CrossLedger {
-                            model_ledger_id: wire.origin.model_ledger_id.clone(),
-                            graph_iri: wire.origin.graph_iri.clone(),
-                            resolved_t: wire.origin.resolved_t,
-                            commit_id: wire.origin.commit_id.clone(),
-                        };
-                        precompiled = probe_shacl_compile_cache(base, &source);
-                        cache_source = Some(source);
-                    }
-                    if precompiled.is_some() {
-                        Vec::new()
-                    } else {
-                        let bundle =
-                            wire.translate_to_schema_bundle_flakes(staged_ns)
-                                .map_err(|e| {
-                                    fluree_db_transact::TransactError::Parse(format!(
-                                        "cross-ledger shapes wire translation failed: {e}"
-                                    ))
-                                })?;
-                        cl_overlay_holder =
-                            Some(fluree_db_query::schema_bundle::SchemaBundleOverlay::new(
-                                base.novelty.as_ref(),
-                                bundle,
-                            ));
-                        vec![fluree_db_core::GraphDbRef::new(
-                            &base.snapshot,
-                            0u16,
-                            cl_overlay_holder.as_ref().expect("just set above"),
-                            base.t(),
-                        )]
-                    }
+            let shape_dbs: Vec<fluree_db_core::GraphDbRef<'_>> = if let (
+                Some(wire),
+                Some(staged_ns),
+            ) = (
+                shapes_model.as_ref().and_then(CrossLedgerShapesModel::wire),
+                ctx.staged_ns,
+            ) {
+                // Cross-ledger shapes: compile the threaded
+                // `ShapesArtifactWire` against the staged
+                // `NamespaceRegistry` (D's snapshot namespaces PLUS any IRIs
+                // the in-flight transaction registered), so IRIs the
+                // transaction introduces (e.g. the very `ex:Person` instance
+                // being validated) are encodable. An IRI in a namespace D
+                // has no code for encodes to a term that matches no data
+                // in D. The wire is the authoritative shape
+                // source; the same-ledger `f:shapesSource` resolution is
+                // skipped.
+                membership_g_ids = vec![0];
+                // Reuse is only sound when the staged registry is the
+                // governing state's own table: the wire compiles against
+                // it, and a namespace delta changes how M's IRIs
+                // translate. An operation after the first in a
+                // multi-operation request stages on a table holding the
+                // earlier operations' namespaces, which the request may
+                // never commit.
+                let no_new_namespaces = ctx.uncommitted_namespaces.is_some_and(HashMap::is_empty)
+                    && view.base().snapshot.namespaces().len() == base.snapshot.namespaces().len();
+                if no_new_namespaces && cross_ledger_schema.is_none() {
+                    let source = CachedShapeSource::CrossLedger {
+                        model_ledger_id: wire.origin.model_ledger_id.clone(),
+                        model_instance: wire.model_instance,
+                        graph_iri: wire.origin.graph_iri.clone(),
+                        resolved_t: wire.origin.resolved_t,
+                        commit_id: wire.origin.commit_id.clone(),
+                        data_namespace_count: staged_ns.code_count(),
+                    };
+                    precompiled = probe_shacl_compile_cache(base, &source);
+                    cache_source = Some(source);
+                }
+                if precompiled.is_some() {
+                    Vec::new()
                 } else {
-                    // Same-ledger path. Resolve `f:shapesSource` into concrete
-                    // graph IDs; default to `[0]` when unset.
-                    let base_t = base.t();
-                    let shapes_g_ids = resolve_shapes_source_g_ids(config, &base.snapshot, base_t)?;
-                    membership_g_ids = shapes_g_ids.clone();
-                    cache_source = Some(CachedShapeSource::Local(shapes_g_ids.clone()));
-                    shapes_g_ids
-                        .iter()
-                        .map(|g_id| base.as_graph_db_ref(*g_id))
-                        .collect()
-                };
+                    let bundle =
+                        wire.translate_to_schema_bundle_flakes(staged_ns)
+                            .map_err(|e| {
+                                fluree_db_transact::TransactError::Parse(format!(
+                                    "cross-ledger shapes wire translation failed: {e}"
+                                ))
+                            })?;
+                    cl_overlay_holder =
+                        Some(fluree_db_query::schema_bundle::SchemaBundleOverlay::new(
+                            base.novelty.as_ref(),
+                            bundle,
+                        ));
+                    vec![fluree_db_core::GraphDbRef::new(
+                        &base.snapshot,
+                        0,
+                        cl_overlay_holder.as_ref().expect("just set above"),
+                        base.t(),
+                    )]
+                }
+            } else {
+                // Same-ledger path. Resolve `f:shapesSource` into concrete
+                // graph IDs; default to `[0]` when unset.
+                let base_t = base.t();
+                let shapes_g_ids = resolve_shapes_source_g_ids(config, &base.snapshot, base_t)?;
+                membership_g_ids = shapes_g_ids.clone();
+                cache_source = Some(CachedShapeSource::Local(shapes_g_ids.clone()));
+                shapes_g_ids
+                    .iter()
+                    .map(|g_id| base.as_graph_db_ref(*g_id))
+                    .collect()
+            };
 
             // Cross-transaction compile reuse: skip the ~40 predicate scans of
             // ShapeCompiler (and, for cross-ledger sources, the wire
@@ -1657,13 +1810,18 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     let mut inline_bundle_db = None;
     let inline_cache = match (&inline_policy, &ctx.inline_shape_bundle) {
         (Some(_), Some(bundle)) => {
-            inline_snapshot = fluree_db_core::LedgerSnapshot::genesis(base.ledger_id());
+            // The ledger's split mode, not `genesis()`'s (a new ledger's): the
+            // stand-in must encode an IRI as the ledger does.
+            inline_snapshot = fluree_db_core::LedgerSnapshot::genesis_with_split_mode(
+                base.ledger_id(),
+                base.snapshot.ns_split_mode(),
+            );
             inline_overlay = fluree_db_query::schema_bundle::SchemaBundleOverlay::new(
                 &NO_OVERLAY,
                 std::sync::Arc::clone(bundle),
             );
             let bundle_db =
-                fluree_db_core::GraphDbRef::new(&inline_snapshot, 0u16, &inline_overlay, base.t());
+                fluree_db_core::GraphDbRef::new(&inline_snapshot, 0, &inline_overlay, base.t());
             let engine = ShaclEngine::from_dbs_with_hierarchy(
                 std::slice::from_ref(&bundle_db),
                 base.ledger_id(),
@@ -1833,14 +1991,17 @@ fn inline_shapes_policy(
                 .then(|| named_graph_iri(view, ctx.graph_delta, g_id))
                 .flatten();
             let resolved = config_resolver::resolve_effective_config(config, graph_iri);
-            if let Some(shacl) = &resolved.shacl {
-                if !shacl
-                    .override_control
-                    .permits_override(ctx.request_identity.as_ref())
-                {
+            // Inline shapes only add constraints to the request's own write,
+            // so a group that names no control admits them.
+            if let Some(control) = resolved
+                .shacl
+                .as_ref()
+                .and_then(|s| s.override_control.as_ref())
+            {
+                if !control.permits_override(ctx.request_identity.as_ref()) {
                     return Err(fluree_db_transact::TransactError::RequestOverrideRefused {
                         setting: "inline SHACL shapes (opts.shapes)".to_string(),
-                        control: match shacl.override_control {
+                        control: match control {
                             OverrideControl::None => "f:OverrideNone",
                             OverrideControl::IdentityRestricted { .. } => "f:IdentityRestricted",
                             OverrideControl::AllowAll => "f:OverrideAll",
@@ -2038,7 +2199,7 @@ impl<'a> ShaclRequest<'a> {
 async fn validate_staged_shacl(
     view: &mut StagedLedger,
     ns_registry: &mut NamespaceRegistry,
-    graph_delta: &FxHashMap<u16, String>,
+    graph_delta: &FxHashMap<fluree_db_core::GraphId, String>,
     request: ShaclRequest<'_>,
     config: Option<&LedgerConfig>,
     governance: Option<&LedgerState>,
@@ -2100,7 +2261,7 @@ async fn validate_staged_shacl(
 /// against the model ledger.
 async fn enforce_unique_after_staging(
     view: &StagedLedger,
-    graph_delta: &FxHashMap<u16, String>,
+    graph_delta: &FxHashMap<fluree_db_core::GraphId, String>,
     resolve_ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
     inline_unique_properties: Option<&[String]>,
     staged_ns: &NamespaceRegistry,
@@ -2113,8 +2274,15 @@ async fn enforce_unique_after_staging(
     let mut per_graph_unique: HashMap<GraphId, FxHashSet<Sid>> = match config {
         Some(cfg) => {
             let annotations_from = governance.unwrap_or_else(|| view.base());
-            resolve_per_graph_unique_sids(view, cfg, graph_delta, resolve_ctx, annotations_from)
-                .await?
+            resolve_per_graph_unique_sids(
+                view,
+                cfg,
+                graph_delta,
+                resolve_ctx,
+                annotations_from,
+                staged_ns,
+            )
+            .await?
         }
         None => HashMap::new(),
     };
@@ -2282,7 +2450,7 @@ impl From<StagedWriteError> for fluree_db_transact::TransactError {
 pub(crate) async fn check_staged_write(
     view: &mut StagedLedger,
     ns: &mut NamespaceRegistry,
-    graph_delta: &FxHashMap<u16, String>,
+    graph_delta: &FxHashMap<fluree_db_core::GraphId, String>,
     checks: WriteChecks<'_>,
     resolve_ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
 ) -> std::result::Result<bool, StagedWriteError> {
@@ -2342,7 +2510,17 @@ pub(crate) async fn check_staged_write(
     // An operation of a multi-operation request is guarded with the rest of
     // the request, on its merged view (`SequentialStager::finish`).
     if checks.request.is_none() {
-        crate::config_guard::validate_staged_config(view, ns, graph_delta, checks.guard).await?;
+        let retention =
+            crate::config_guard::validate_staged_config(view, ns, graph_delta, checks.guard)
+                .await?;
+        crate::retention::validate::check_staged(
+            view,
+            retention,
+            checks.policy,
+            checks.tracker,
+            checks.guard == crate::config_guard::GuardScope::Authoring,
+        )
+        .await?;
     }
     Ok(validated || unique_enforced)
 }
@@ -2369,9 +2547,10 @@ fn affected_graph_ids(view: &StagedLedger) -> FxHashSet<GraphId> {
 async fn resolve_per_graph_unique_sids(
     view: &StagedLedger,
     config: &LedgerConfig,
-    graph_delta: &FxHashMap<u16, String>,
+    graph_delta: &FxHashMap<fluree_db_core::GraphId, String>,
     resolve_ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
     annotations_from: &LedgerState,
+    staged_ns: &NamespaceRegistry,
 ) -> std::result::Result<HashMap<GraphId, FxHashSet<Sid>>, fluree_db_transact::TransactError> {
     let snapshot = view.db();
     let affected_g_ids = affected_graph_ids(view);
@@ -2402,7 +2581,7 @@ async fn resolve_per_graph_unique_sids(
 
         if transact_config.constraints_sources.is_empty() {
             // Default: annotations in the default graph (g_id=0)
-            let annotations = read_enforce_unique_from_graph(annotations_from, 0u16).await?;
+            let annotations = read_enforce_unique_from_graph(annotations_from, 0).await?;
             unique_sids.extend(annotations);
         } else {
             let mut local_sources: Vec<&fluree_db_core::ledger_config::GraphSourceRef> = Vec::new();
@@ -2430,7 +2609,7 @@ async fn resolve_per_graph_unique_sids(
             }
 
             // Cross-ledger: materialize via the resolver, translate
-            // each property IRI back to a Sid on D.
+            // each property IRI to its term in the staged registry.
             for source in cross_sources {
                 let resolved = crate::cross_ledger::resolve_graph_ref(
                     source,
@@ -2460,7 +2639,7 @@ async fn resolve_per_graph_unique_sids(
                             .into(),
                     ));
                 };
-                for sid in wire.translate_to_sids(snapshot) {
+                for sid in wire.translate_to_sids(staged_ns) {
                     unique_sids.insert(sid);
                 }
             }
@@ -2521,9 +2700,9 @@ fn resolve_constraint_source_g_ids_for(
         }
 
         let g_id = match source.graph_selector.as_deref() {
-            Some(iri) if iri == config_iris::DEFAULT_GRAPH => Some(0u16),
+            Some(iri) if iri == config_iris::DEFAULT_GRAPH => Some(0),
             Some(iri) => existing_source_graph(snapshot, iri, t)?,
-            None => Some(0u16), // no selector → default graph
+            None => Some(0), // no selector → default graph
         };
         match g_id {
             Some(id) => g_ids.push(id),
@@ -2591,7 +2770,7 @@ async fn read_enforce_unique_from_graph(
 async fn enforce_unique_constraints(
     view: &StagedLedger,
     per_graph_unique: &HashMap<GraphId, FxHashSet<Sid>>,
-    graph_delta: &FxHashMap<u16, String>,
+    graph_delta: &FxHashMap<fluree_db_core::GraphId, String>,
 ) -> std::result::Result<(), fluree_db_transact::TransactError> {
     // Fast path: nothing configured
     if per_graph_unique.is_empty() {
@@ -2790,7 +2969,7 @@ pub struct StageResult {
     /// User-provided transaction metadata (extracted from envelope-form JSON-LD)
     pub txn_meta: Vec<TxnMetaEntry>,
     /// Named graph IRI to g_id mappings introduced by this transaction
-    pub graph_delta: rustc_hash::FxHashMap<u16, String>,
+    pub graph_delta: rustc_hash::FxHashMap<fluree_db_core::GraphId, String>,
     /// Graph-sync target, when this was a sync transaction (see
     /// [`fluree_db_transact::Txn::sync_graph`]). A sync that stages zero
     /// flakes is a legitimate no-change outcome, so the commit paths skip
@@ -2885,8 +3064,7 @@ fn bounded_read_subjects(
         return None;
     }
     let retracts = !txn.delete_templates.is_empty() || txn.txn_type == TxnType::Upsert;
-    if retracts && (ledger.snapshot.has_annotations || ledger.novelty.attachments.has_annotations())
-    {
+    if retracts && (ledger.snapshot.has_annotations || ledger.novelty.has_annotations()) {
         return None;
     }
 
@@ -3063,7 +3241,7 @@ fn stage_options<'a>(
 struct CheckedStage {
     view: StagedLedger,
     ns_registry: NamespaceRegistry,
-    graph_delta: FxHashMap<u16, String>,
+    graph_delta: FxHashMap<fluree_db_core::GraphId, String>,
     /// SHACL validation or uniqueness enforcement ran, so the stage read
     /// beyond the subjects the transaction names.
     governed: bool,
@@ -3107,6 +3285,7 @@ impl crate::Fluree {
         #[cfg(feature = "shacl")]
         let shacl_request = ShaclRequest::take(&mut txn, policy);
 
+        let options = options.with_list_storage(write_list_storage(self, &ledger, request).await?);
         // The staged delta, not the Txn's: it includes graphs `GRAPH ?g`
         // templates resolved to, and drives per-graph config lookup.
         //
@@ -3726,7 +3905,7 @@ impl crate::Fluree {
         NamespaceRegistry,
         WriteScope,
         Vec<TxnMetaEntry>,
-        FxHashMap<u16, String>,
+        FxHashMap<fluree_db_core::GraphId, String>,
     )> {
         // Adopt any namespace allocations the lowering step already made
         // (e.g. `lower_sparql_update` allocates IRIs against a caller-owned
@@ -3822,7 +4001,7 @@ impl crate::Fluree {
         let request = match enclosing {
             Some(request) => request,
             None => {
-                own = RequestGovernance::new(ledger.clone());
+                own = RequestGovernance::new(ledger.clone(), policy);
                 &own
             }
         };
@@ -3863,11 +4042,11 @@ impl crate::Fluree {
         flakes.extend(flakes2);
 
         let reverse_graph: HashMap<fluree_db_core::Sid, GraphId> = HashMap::new();
-        let view = StagedLedger::new(base, flakes, &reverse_graph).map_err(|e| {
+        let mut view = StagedLedger::new(base, flakes, &reverse_graph).map_err(|e| {
             ApiError::internal(format!("merging staged Cypher MERGE branches: {e}"))
         })?;
         if enclosing.is_none() {
-            guard_request_view(&view, &ns_registry, &graph_delta).await?;
+            guard_request_view(&mut view, &ns_registry, &graph_delta, policy).await?;
         }
 
         Ok(StageResult {
@@ -3970,7 +4149,7 @@ impl crate::Fluree {
 
         let mut stager = match request {
             Some(request) => SequentialStager::within(ledger, request),
-            None => SequentialStager::new(ledger),
+            None => SequentialStager::new(ledger, policy),
         };
         let op_count = txns.len();
         for (i, txn) in txns.into_iter().enumerate() {
@@ -3979,7 +4158,7 @@ impl crate::Fluree {
             // ORIGINAL base).
             let advance = i + 1 < op_count;
             stager
-                .stage(self, txn, index_config, policy, tracker, advance)
+                .stage(self, txn, index_config, tracker, advance)
                 .await?;
         }
         stager.finish().await
@@ -4073,8 +4252,10 @@ impl crate::Fluree {
         // awaits the handle just before writing the commit blob, so durability
         // is preserved but serial latency is eliminated on fast paths.
         let commit_opts = if commit_opts.raw_txn_upload.is_none() && store_raw_txn {
-            let content_store = self.content_store(ledger.ledger_id());
-            commit_opts.with_raw_txn_spawned(content_store, txn_json_for_commit)
+            let content_store = self.content_store(&ledger.storage_namespace());
+            commit_opts
+                .with_content_hash(self.content_hash())
+                .with_raw_txn_spawned(content_store, txn_json_for_commit)
         } else {
             commit_opts
         };
@@ -4135,6 +4316,15 @@ impl crate::Fluree {
         index_config: &IndexConfig,
         commit_opts: CommitOpts,
     ) -> Result<(CommitReceipt, LedgerState)> {
+        // A commit publishes to the ledger's record and never creates one:
+        // a state that has none belongs to a ledger that was never created.
+        if view.base().ns_record.is_none() {
+            return Err(ApiError::NotFound(format!(
+                "Ledger not found: {}; create it with create_ledger before committing",
+                view.base().ledger_id()
+            )));
+        }
+
         // Resolve head temporal metadata if it wasn't observed at load time
         // (index == head, no novelty walk): the event-time monotonicity
         // guard and sticky dual-stamp decision in `build_commit` need it.
@@ -4142,9 +4332,11 @@ impl crate::Fluree {
         // branch-aware store because a branched ledger's head commit may
         // live in an ancestor's namespace.
         if view.base().head_temporal.is_none() && view.base().head_commit_id.is_some() {
-            let ledger_id = view.db().ledger_id.clone();
             let store = self
-                .content_store_for_record_or_id(view.base().ns_record.as_ref(), &ledger_id)
+                .content_store_for_record_or_id(
+                    view.base().ns_record.as_ref(),
+                    &view.base().storage_namespace(),
+                )
                 .await?;
             view.base_mut()
                 .ensure_head_temporal(store.as_ref())
@@ -4152,7 +4344,9 @@ impl crate::Fluree {
                 .map_err(fluree_db_transact::TransactError::from)?;
         }
 
-        let content_store = self.content_store(view.db().ledger_id.as_str());
+        #[cfg(feature = "native")]
+        let _reconciliation = self.hold_against_reconciliation(&view).await?;
+        let content_store = self.content_store(&view.base().storage_namespace());
         let publisher = self.publisher()?;
         let (receipt, ledger) = commit_txn(
             view,
@@ -4160,7 +4354,7 @@ impl crate::Fluree {
             &content_store,
             publisher,
             index_config,
-            commit_opts,
+            commit_opts.with_content_hash(self.content_hash()),
         )
         .await?;
         Ok((receipt, ledger))
@@ -4259,8 +4453,10 @@ impl crate::Fluree {
 
         // Spawn raw_txn upload in parallel with staging when opted in.
         let commit_opts = if commit_opts.raw_txn_upload.is_none() && store_raw_txn {
-            let content_store = self.content_store(ledger.ledger_id());
-            commit_opts.with_raw_txn_spawned(content_store, txn_json.clone())
+            let content_store = self.content_store(&ledger.storage_namespace());
+            commit_opts
+                .with_content_hash(self.content_hash())
+                .with_raw_txn_spawned(content_store, txn_json.clone())
         } else {
             commit_opts
         };
@@ -4355,8 +4551,10 @@ impl crate::Fluree {
 
         // Spawn raw Turtle upload in parallel with staging when opted in.
         let commit_opts = if commit_opts.raw_txn_upload.is_none() && store_raw_txn {
-            let content_store = self.content_store(ledger.ledger_id());
-            commit_opts.with_raw_txn_spawned(content_store, JsonValue::String(turtle.to_string()))
+            let content_store = self.content_store(&ledger.storage_namespace());
+            commit_opts
+                .with_content_hash(self.content_hash())
+                .with_raw_txn_spawned(content_store, JsonValue::String(turtle.to_string()))
         } else {
             commit_opts
         };
@@ -4447,12 +4645,17 @@ impl crate::Fluree {
         let base_t = ledger.t();
         let txn_id = generate_txn_id();
 
+        let list_storage = write_list_storage(self, &ledger, request)
+            .await
+            .map_err(ApiError::from)?;
+
         // Parse Turtle directly to flakes
         let parse_span =
             tracing::debug_span!("turtle_parse_to_flakes", turtle_bytes = turtle.len());
         let parsed = {
             let _g = parse_span.enter();
-            let mut sink = FlakeSink::new(&mut ns_registry, new_t, txn_id.clone());
+            let mut sink = FlakeSink::new(&mut ns_registry, new_t, txn_id.clone())
+                .with_list_storage(list_storage);
             fluree_graph_turtle::parse(turtle, &mut sink).map(|()| sink.into_flakes_and_lists())
         };
         let flakes = match parsed {
@@ -4489,7 +4692,8 @@ impl crate::Fluree {
         // Carries f:modify policy for the parsed flakes. Without it a Turtle
         // write would skip transaction-time enforcement entirely (the JSON/IR
         // path applies it via StageOptions; the direct flake path must too).
-        let options = stage_options(index_config, policy, tracker);
+        let options =
+            stage_options(index_config, policy, tracker).with_new_namespaces(ns_registry.delta());
         let mut view = match stage_flakes(ledger, flakes, options).await {
             Ok(view) => view,
             Err(e) => {
@@ -4700,8 +4904,10 @@ impl crate::Fluree {
 
         // The raw transaction is the text, as for a Turtle insert.
         let commit_opts = if commit_opts.raw_txn_upload.is_none() && store_raw_txn {
-            let content_store = self.content_store(ledger.ledger_id());
-            commit_opts.with_raw_txn_spawned(content_store, JsonValue::String(turtle.to_string()))
+            let content_store = self.content_store(&ledger.storage_namespace());
+            commit_opts
+                .with_content_hash(self.content_hash())
+                .with_raw_txn_spawned(content_store, JsonValue::String(turtle.to_string()))
         } else {
             commit_opts
         };
@@ -4903,9 +5109,10 @@ impl crate::Fluree {
         // upload (spawned in parallel with staging), txn_signature for audit.
         // Spawn happens here — after credential verification succeeds — so a
         // failed verification never uploads.
-        let content_store = self.content_store(ledger.ledger_id());
+        let content_store = self.content_store(&ledger.storage_namespace());
         let commit_opts = CommitOpts::default()
             .identity(verified.did.clone())
+            .with_content_hash(self.content_hash())
             .with_raw_txn_spawned(content_store, raw_credential)
             .with_txn_signature(fluree_db_novelty::TxnSignature {
                 signer: verified.did.clone(),
@@ -5364,6 +5571,9 @@ mod tests {
                             blobs: pushed.blobs.clone(),
                             missing_blobs: Vec::new(),
                             merged_commits: Vec::new(),
+                            commit_ids: Vec::new(),
+                            merged_commit_ids: Vec::new(),
+                            ..Default::default()
                         },
                         &crate::GovernanceOptions::default(),
                         &fluree.default_index_config(),

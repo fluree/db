@@ -298,10 +298,8 @@ pub fn resolve_dataset_clause(ast: &SparqlAst) -> Result<Option<ResolvedDatasetC
 ///
 /// Patterns built via the IR-level `expand_edge_annotation_patterns`
 /// pass also produce `f:reifies*` triples, but that pass runs at
-/// execution time on top of `Pattern::EdgeAnnotation` /
-/// `Pattern::AnnotationTarget`, *after* this firewall. SPARQL has no
-/// surface that produces those container variants today, so any
-/// `f:reifies*` triple visible here came from user input.
+/// execution time on top of `Pattern::EdgeAnnotation`, *after* this
+/// firewall, so any `f:reifies*` triple visible here came from user input.
 fn reject_direct_reifies_in_patterns(patterns: &[Pattern]) -> Result<()> {
     use fluree_db_query::ir::triple::Ref;
     use fluree_vocab::reifies_iris;
@@ -376,6 +374,13 @@ fn reject_direct_reifies_in_patterns(patterns: &[Pattern]) -> Result<()> {
                         return Err(reject_predicate_string(format!("{reserved}")));
                     }
                 }
+                Pattern::TermComponents(tc) => {
+                    if let fluree_db_query::ir::Component::Node(p) = &tc.predicate {
+                        if fluree_db_core::is_reserved_reifies_predicate(p) {
+                            return Err(reject_predicate_string(format!("{p}")));
+                        }
+                    }
+                }
                 // ShortestPath also carries a predicate Sid; apply the same
                 // firewall (no SPARQL surface produces it today, but stay safe).
                 // The wildcard form (`predicate: None`) excludes `f:reifies*`
@@ -399,7 +404,7 @@ fn reject_direct_reifies_in_patterns(patterns: &[Pattern]) -> Result<()> {
                 Pattern::Graph { patterns, .. } => walk(patterns)?,
                 Pattern::Service(sp) => walk(&sp.patterns)?,
                 Pattern::Subquery(sq) => walk(&sq.patterns)?,
-                Pattern::EdgeAnnotation { body, .. } | Pattern::AnnotationTarget { body, .. } => {
+                Pattern::EdgeAnnotation { body, .. } => {
                     walk(body)?;
                 }
                 Pattern::DefaultGraphSource { patterns } => walk(patterns)?,
@@ -562,6 +567,11 @@ impl<'a, E: IriEncoder> LoweringContext<'a, E> {
         if let Some(rules_from) = pragma_rules_from(self.ast)? {
             modes.rules_from = Some(rules_from);
             modes.datalog = true;
+        }
+
+        if let Some(raw) = self.ast.pragmas.reasoning_freshness.as_deref() {
+            modes.freshness = fluree_db_query::ir::ReasoningFreshness::parse(raw.trim())
+                .map_err(|e| LowerError::invalid_pragma("reasoning-freshness", e, self.ast.span))?;
         }
 
         if modes == ReasoningModes::default() {
@@ -766,7 +776,7 @@ impl<'a, E: IriEncoder> LoweringContext<'a, E> {
         for (prefix, iri) in &self.prefixes {
             obj.insert(
                 prefix.as_ref().to_string(),
-                JsonValue::String(iri.as_ref().to_string()),
+                fluree_graph_json_ld::context::prefix_definition(iri),
             );
         }
 
@@ -1511,6 +1521,53 @@ mod tests {
         assert_eq!(n.to_string(), "123456789012345678901234567890");
     }
 
+    /// A constant of any XSD integer subtype is the number it spells, as a
+    /// write stores it under that subtype, and one outside the subtype's
+    /// range is refused as a write refuses it.
+    #[test]
+    fn test_typed_integer_subtype_literal_is_its_number() {
+        let lower = |lexical: &str, datatype: &str| {
+            lower_query(&format!(
+                "PREFIX ex: <http://example.org/>
+                 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                 SELECT ?s WHERE {{ ?s ex:n \"{lexical}\"^^xsd:{datatype} }}"
+            ))
+        };
+        for (lexical, datatype) in [
+            ("5", "short"),
+            ("5", "unsignedLong"),
+            ("5", "nonNegativeInteger"),
+            ("-5", "negativeInteger"),
+        ] {
+            let query = lower(lexical, datatype).unwrap();
+            let want = lexical.parse::<i64>().unwrap();
+            assert!(
+                matches!(object_of(&query, 0), Term::Value(fluree_db_core::FlakeValue::Long(n)) if *n == want),
+                "{lexical}^^xsd:{datatype}: {:?}",
+                object_of(&query, 0)
+            );
+        }
+        let query = lower("18446744073709551615", "unsignedLong").unwrap();
+        assert!(matches!(
+            object_of(&query, 0),
+            Term::Value(fluree_db_core::FlakeValue::BigInt(_))
+        ));
+        for (lexical, datatype) in [
+            ("70000", "short"),
+            ("-1", "unsignedLong"),
+            ("0", "positiveInteger"),
+            ("x", "short"),
+        ] {
+            assert!(
+                matches!(
+                    lower(lexical, datatype),
+                    Err(LowerError::InvalidLiteral { .. })
+                ),
+                "{lexical}^^xsd:{datatype}"
+            );
+        }
+    }
+
     #[test]
     fn test_bare_decimal_literal_is_exact() {
         let query = lower_query(
@@ -1853,6 +1910,49 @@ mod tests {
                 sq.select
             );
         }
+    }
+
+    /// A nested `{ }` group lowers to a sub-select of what the group binds,
+    /// whichever pattern binds it. A `MINUS` binds nothing.
+    #[test]
+    fn a_nested_group_selects_every_variable_it_binds() {
+        let selected = |sparql: &str| -> Vec<String> {
+            let (query, vars) = lower_query_with_vars(sparql).expect("lowers");
+            let sub = query
+                .patterns
+                .iter()
+                .find_map(|p| match p {
+                    Pattern::Subquery(sq) => Some(sq),
+                    _ => None,
+                })
+                .expect("the nested group is a sub-select");
+            let mut names: Vec<String> = sub
+                .select
+                .iter()
+                .map(|v| vars.name(*v).to_string())
+                .filter(|name| !fluree_db_query::var_registry::is_internal_var_name(name))
+                .collect();
+            names.sort();
+            names
+        };
+        let nested = |group: &str| {
+            selected(&format!(
+                "PREFIX ex: <http://example.org/> SELECT * WHERE {{ ?s ex:p ?o . {{ {group} }} }}"
+            ))
+        };
+
+        assert_eq!(
+            [
+                nested("GRAPH ?g { ?s ex:q ?x } FILTER(?x > 1)"),
+                nested("?s ex:knows ?f ~ ?r {| ex:since ?y |} . FILTER(?y > 1)"),
+                nested("?s ex:q ?x MINUS { ?s ex:r ?hidden } FILTER(?x > 1)"),
+            ],
+            [
+                vec!["?g", "?s", "?x"],
+                vec!["?f", "?r", "?s", "?y"],
+                vec!["?s", "?x"],
+            ]
+        );
     }
 
     #[test]
@@ -4964,34 +5064,33 @@ mod tests {
         }
     }
 
+    /// The link `?ann rdf:reifies <<( s p o )>>` of a fully constant edge.
+    fn is_constant_link(p: &Pattern) -> bool {
+        matches!(
+            p,
+            Pattern::Triple(tp)
+                if matches!(&tp.p, Ref::Sid(sid) if fluree_db_core::is_rdf_reifies(sid))
+                    && matches!(&tp.o, Term::Value(fluree_db_core::FlakeValue::TripleTerm(_)))
+        )
+    }
+
     #[test]
-    fn m43_rdf_reifies_lowers_to_annotation_target_with_empty_body() {
+    fn m43_rdf_reifies_lowers_to_the_link() {
         let query = lower_query(
             "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
              PREFIX ex: <http://example.org/>
              SELECT * WHERE { ?ann rdf:reifies <<( ex:alice ex:worksFor ex:acme )>> . }",
         )
         .unwrap();
-        // The pattern list contains exactly one AnnotationTarget. Sibling
-        // triples about ?ann (none in this query) would join via the
-        // standard executor — the AnnotationTarget itself carries no body.
-        let n = query
-            .patterns
-            .iter()
-            .filter(|p| matches!(p, Pattern::AnnotationTarget { .. }))
-            .count();
-        assert_eq!(n, 1, "expected exactly one AnnotationTarget IR pattern");
-        for p in &query.patterns {
-            if let Pattern::AnnotationTarget { body, .. } = p {
-                assert!(body.is_empty(), "M4.3 emits empty body");
-            }
-        }
+        // A constant edge composes to its term: one link triple, nothing else.
+        assert_eq!(query.patterns.len(), 1, "{:?}", query.patterns);
+        assert!(is_constant_link(&query.patterns[0]), "{:?}", query.patterns);
     }
 
     #[test]
     fn m43_sibling_triples_about_reifier_stay_in_outer_scope() {
-        // ?ann ex:role "Engineer" must remain a regular Pattern::Triple
-        // alongside the AnnotationTarget — NOT folded into body.
+        // ?ann ex:role "Engineer" stays a regular Pattern::Triple beside the
+        // link.
         let query = lower_query(
             "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
              PREFIX ex: <http://example.org/>
@@ -5001,24 +5100,15 @@ mod tests {
              }",
         )
         .unwrap();
-        let n_target = query
-            .patterns
-            .iter()
-            .filter(|p| matches!(p, Pattern::AnnotationTarget { .. }))
-            .count();
-        let n_triple = query
-            .patterns
-            .iter()
-            .filter(|p| matches!(p, Pattern::Triple(_)))
-            .count();
-        assert_eq!(n_target, 1);
-        assert_eq!(n_triple, 1, "sibling stays as outer Pattern::Triple");
-        // And the body of AnnotationTarget is empty.
-        for p in &query.patterns {
-            if let Pattern::AnnotationTarget { body, .. } = p {
-                assert!(body.is_empty());
-            }
-        }
+        assert_eq!(query.patterns.len(), 2, "{:?}", query.patterns);
+        assert_eq!(
+            query
+                .patterns
+                .iter()
+                .filter(|p| is_constant_link(p))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -5166,8 +5256,7 @@ mod pragma_tests {
         }
     }
 
-    /// Every query form reads a list's members as values of its property;
-    /// SPARQL has no way to ask for its RDF cells.
+    /// Every query form reads a list's members as values of its property.
     #[test]
     fn every_query_form_reads_list_members() {
         for form in [

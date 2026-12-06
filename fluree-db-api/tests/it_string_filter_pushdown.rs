@@ -650,6 +650,10 @@ async fn string_filter_comparisons_are_term_strict_on_every_lane() {
                 text(&["pfs", "pft"]),
             ),
             (
+                r#"SELECT (COUNT(*) AS ?n) WHERE { ?s ex:pftp ?o FILTER(STRSTARTS(?o, "Hello")) }"#,
+                text(&["2"]),
+            ),
+            (
                 r#"SELECT ?s WHERE { ?s ex:pftp ?o FILTER(REGEX(?o, "^hello", "i")) }"#,
                 text(&["pfs", "pft"]),
             ),
@@ -810,7 +814,7 @@ async fn string_filter_comparisons_are_term_strict_on_every_lane() {
     let tiny = ReindexOptions::default().with_indexer_config(
         fluree_db_indexer::IndexerConfig::default()
             .with_leaflet_rows(2)
-            .with_leaflets_per_leaf(2),
+            .with_leaf_rows(4),
     );
     fluree.reindex(id, tiny).await.unwrap();
     let head = fluree.ledger(id).await.unwrap();

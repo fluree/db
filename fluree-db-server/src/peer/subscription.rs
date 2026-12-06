@@ -18,9 +18,11 @@ use crate::peer::state::PeerState;
 
 use async_trait::async_trait;
 use fluree_db_api::{Fluree, LedgerId, NotifyResult};
-use fluree_db_nameservice::NsRecord;
+use fluree_db_core::InstanceId;
+use fluree_db_nameservice::{NameServiceEvent, NsRecord};
 use fluree_db_nameservice_sync::{
-    run_head_stream, HeadSink, HeadStreamConfig, RemoteEvent, ReqwestSseSource, TokioSleeper,
+    run_head_stream, HeadSink, HeadStreamConfig, RemoteEvent, ReqwestSseSource, SnapshotNames,
+    SnapshotTracker, TokioSleeper,
 };
 
 /// Background task that maintains SSE subscription to transaction server
@@ -111,6 +113,10 @@ struct PeerEventSink {
     peer_state: Arc<PeerState>,
     fluree: Arc<Fluree>,
     updates: Arc<LedgerUpdates>,
+    snapshot: SnapshotTracker,
+    /// The graph sources known before the last connect, which cleared them:
+    /// those its snapshot does not name are retracted when it completes.
+    prior_graph_sources: std::sync::Mutex<Vec<LedgerId>>,
 }
 
 /// The ledger updates waiting to be applied. A ledger's updates are applied
@@ -128,8 +134,12 @@ struct LedgerUpdates {
 enum LedgerUpdate {
     /// A record received in connection `epoch` (see [`PeerState::epoch`]).
     Record { epoch: u64, record: Box<NsRecord> },
-    /// A retraction received in connection `epoch`.
-    Retracted { epoch: u64 },
+    /// A retraction received in connection `epoch`, of the ledger
+    /// `instance` if the server named one.
+    Retracted {
+        epoch: u64,
+        instance: Option<InstanceId>,
+    },
 }
 
 impl PeerEventSink {
@@ -142,7 +152,53 @@ impl PeerEventSink {
                 waiting: std::sync::Mutex::new(HashMap::new()),
                 permits: tokio::sync::Semaphore::new(CONCURRENT_LEDGER_UPDATES),
             }),
+            snapshot: SnapshotTracker::new(),
+            prior_graph_sources: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Drop what a completed snapshot did not name, which the server
+    /// retracted while this peer was away: cached ledgers the subscription
+    /// covers, evicted through their workers as a retraction is, and the
+    /// graph sources known before the connect. One that missed a refresh
+    /// meanwhile refreshes every cached ledger.
+    async fn reconcile(&self, named: &SnapshotNames) {
+        if named.missed_refresh {
+            self.fluree.refresh_ledgers().await;
+            tracing::info!("Erasures changed while disconnected; cached ledgers refreshed");
+        }
+        if let Some(mgr) = self.fluree.ledger_manager() {
+            let sub = self.config.peer_subscription();
+            let epoch = self.peer_state.epoch();
+            for id in mgr.cached_aliases().await {
+                if sub.covers_ledger(&id) && !named.ledgers.contains(&id) {
+                    tracing::info!(ledger_id = %id, "Ledger retracted while disconnected");
+                    self.queue(
+                        id,
+                        LedgerUpdate::Retracted {
+                            epoch,
+                            instance: None,
+                        },
+                    );
+                }
+            }
+        }
+        let prior = std::mem::take(&mut *self.prior_graph_sources.lock().expect("never poisoned"));
+        for graph_source_id in prior {
+            if !named.graph_sources.contains(&graph_source_id) {
+                self.retract_graph_source(&graph_source_id).await;
+                tracing::info!(graph_source_id = %graph_source_id, "Graph source retracted while disconnected");
+            }
+        }
+    }
+
+    async fn retract_graph_source(&self, graph_source_id: &LedgerId) {
+        self.peer_state.remove_graph_source(graph_source_id).await;
+        self.fluree
+            .event_bus()
+            .notify(NameServiceEvent::GraphSourceRetracted {
+                graph_source_id: graph_source_id.clone(),
+            });
     }
 
     async fn preload_configured_ledgers(&self) {
@@ -225,16 +281,20 @@ async fn apply_ledger_updates(
         let _permit = updates.permits.acquire().await.expect("never closed");
         let (epoch, record) = match update {
             LedgerUpdate::Record { epoch, record } => (epoch, record),
-            LedgerUpdate::Retracted { epoch } => {
+            LedgerUpdate::Retracted { epoch, instance } => {
                 // Evict any cached state for the ledger (no-op if not cached).
                 let evict = fluree.disconnect_ledger(&ledger_id);
-                if peer_state.retract_ledger_in(epoch, &ledger_id, evict).await {
+                if peer_state
+                    .retract_ledger_in(epoch, &ledger_id, instance.as_ref(), evict)
+                    .await
+                {
                     tracing::info!(ledger_id = %ledger_id, "Ledger retracted from remote");
                 } else if ledger_is_gone(&fluree, &ledger_id).await {
                     // From an earlier connection, whose records the new one's
-                    // replace. Those cannot say a ledger is gone, so the
-                    // nameservice does; a ledger it still has (re-created
-                    // since, or loading) stays.
+                    // replace, or of an earlier ledger under the name. Neither
+                    // says the ledger is gone, so the nameservice does; a
+                    // ledger it still has (re-created since, or loading)
+                    // stays.
                     fluree.disconnect_ledger(&ledger_id).await;
                     tracing::info!(ledger_id = %ledger_id, "Ledger retracted before a reconnect");
                 }
@@ -252,6 +312,8 @@ async fn apply_ledger_updates(
                 record.index_t,
                 record.commit_head_id.as_ref().map(ToString::to_string),
                 record.index_head_id.as_ref().map(ToString::to_string),
+                record.index_seq,
+                record.instance(),
             )
             .await;
         if changed {
@@ -275,6 +337,9 @@ async fn refresh_cached_ledger(fluree: &Fluree, record: &NsRecord) {
     match mgr.follow(record.clone()).await {
         // Not cached - do not cold-load on events (avoids subscribe-all stampede).
         Ok(NotifyResult::NotLoaded | NotifyResult::Current) => {}
+        Ok(NotifyResult::Evicted) => {
+            tracing::info!(ledger_id = %ledger_id, "Evicted a cached ledger that no longer resolves");
+        }
         Ok(
             result @ (NotifyResult::Reloaded
             | NotifyResult::IndexUpdated
@@ -299,9 +364,19 @@ fn config_hash(config: &str) -> String {
 #[async_trait]
 impl HeadSink for PeerEventSink {
     async fn on_event(&self, event: RemoteEvent) {
+        let named = self.snapshot.observe(&event);
         match event {
+            RemoteEvent::SnapshotComplete { .. } => {
+                if let Some(named) = named {
+                    self.reconcile(&named).await;
+                }
+            }
             RemoteEvent::Connected => {
-                // Clear state on reconnect (new snapshot coming).
+                // Clear state on reconnect (new snapshot coming). Graph
+                // sources live only in peer state, so the ones it knew are
+                // kept for the snapshot to confirm.
+                *self.prior_graph_sources.lock().expect("never poisoned") =
+                    self.peer_state.known_graph_sources().await;
                 self.peer_state.clear().await;
                 self.peer_state.set_connected(true).await;
                 tracing::info!("Connected to transaction server, receiving snapshot");
@@ -313,6 +388,7 @@ impl HeadSink for PeerEventSink {
                 self.preload_configured_ledgers().await;
             }
             RemoteEvent::LedgerUpdated(record) => {
+                self.fluree.observe_nameservice_record(&record);
                 let epoch = self.peer_state.epoch();
                 self.queue(
                     record.ledger_id.clone(),
@@ -333,6 +409,15 @@ impl HeadSink for PeerEventSink {
                     )
                     .await;
                 if changed {
+                    if let Some(index_id) = &record.index_id {
+                        self.fluree.event_bus().notify(
+                            NameServiceEvent::GraphSourceIndexPublished {
+                                graph_source_id: record.graph_source_id.clone(),
+                                index_id: index_id.clone(),
+                                index_t: record.index_t,
+                            },
+                        );
+                    }
                     tracing::info!(
                         graph_source_id = %record.graph_source_id,
                         index_t = record.index_t,
@@ -341,12 +426,21 @@ impl HeadSink for PeerEventSink {
                 }
             }
             // Applied after any update to the ledger already in flight.
-            RemoteEvent::LedgerRetracted { ledger_id } => {
+            RemoteEvent::LedgerRetracted {
+                ledger_id,
+                instance,
+            } => {
                 let epoch = self.peer_state.epoch();
-                self.queue(ledger_id, LedgerUpdate::Retracted { epoch });
+                self.queue(ledger_id, LedgerUpdate::Retracted { epoch, instance });
+            }
+            // The shared storage changed under it: its erasure maps, and any
+            // index a purge rewrote, are read again.
+            RemoteEvent::LedgerRefresh { ledger_id, .. } => {
+                tracing::info!(ledger_id = %ledger_id, "Ledger history changed on remote; refreshing");
+                self.fluree.refresh_ledger(&ledger_id).await;
             }
             RemoteEvent::GraphSourceRetracted { graph_source_id } => {
-                self.peer_state.remove_graph_source(&graph_source_id).await;
+                self.retract_graph_source(&graph_source_id).await;
                 tracing::info!(graph_source_id = %graph_source_id, "Graph source retracted from remote");
             }
             RemoteEvent::Disconnected { reason } => {
@@ -396,6 +490,7 @@ impl PeerSubscriptionError {
 mod tests {
     use super::*;
     use fluree_db_api::{FlureeBuilder, LedgerId};
+    use fluree_db_nameservice::SubscriptionScope;
     use serde_json::json;
 
     /// A transaction server's root and a shared-storage peer reading it.
@@ -542,7 +637,7 @@ mod tests {
     /// nameservice appends it after the publish returns, without the
     /// committer waiting on it.
     async fn commit_index_lists(dir: &std::path::Path, t: i64) {
-        let index = dir.join("ns@v2/peer/main.commits.jsonl");
+        let index = dir.join("ns@v3/peer/main.commits.jsonl");
         let line = format!("\"t\":{t},");
         for _ in 0..500 {
             if std::fs::read_to_string(&index).is_ok_and(|s| s.contains(&line)) {
@@ -656,8 +751,8 @@ mod tests {
         use async_trait::async_trait;
         use fluree_db_nameservice::{
             ConfigLookup, ConfigValue, GraphSourceLookup, GraphSourceRecord, LedgerHeads,
-            NameServiceLookup, NsLookupResult, NsRecord, RefKind, RefLookup, RefValue, Result,
-            StatusLookup, StatusValue,
+            NameServiceLookup, NsLookupResult, NsRecord, ReasoningIndexes, ReasoningIndexesLookup,
+            RefKind, RefLookup, RefValue, Result, StatusLookup, StatusValue,
         };
         use std::sync::atomic::Ordering;
 
@@ -671,6 +766,13 @@ mod tests {
             }
             async fn all_graph_source_records(&self) -> Result<Vec<GraphSourceRecord>> {
                 self.inner.all_graph_source_records().await
+            }
+        }
+
+        #[async_trait]
+        impl ReasoningIndexesLookup for SlowLedger {
+            async fn get_reasoning_indexes(&self, id: &str) -> Result<Option<ReasoningIndexes>> {
+                self.inner.get_reasoning_indexes(id).await
             }
         }
 
@@ -919,6 +1021,7 @@ mod tests {
         root.sink
             .on_event(RemoteEvent::LedgerRetracted {
                 ledger_id: LedgerId::parse("a:main").unwrap(),
+                instance: None,
             })
             .await;
 
@@ -962,7 +1065,10 @@ mod tests {
             .unwrap();
         root.sink.queue(
             LedgerId::parse("a:main").unwrap(),
-            LedgerUpdate::Retracted { epoch: before },
+            LedgerUpdate::Retracted {
+                epoch: before,
+                instance: None,
+            },
         );
 
         settled(&root.sink).await;
@@ -987,6 +1093,7 @@ mod tests {
         root.sink
             .on_event(RemoteEvent::LedgerRetracted {
                 ledger_id: LedgerId::parse("a:main").unwrap(),
+                instance: None,
             })
             .await;
         root.sink.on_event(RemoteEvent::Connected).await;
@@ -995,5 +1102,90 @@ mod tests {
         load.await.unwrap();
         settled(&root.sink).await;
         assert!(root.cached_t("a:main").await.is_some(), "still cached");
+    }
+
+    async fn seeded(fluree: &Fluree, name: &str) -> NsRecord {
+        let ledger = fluree.create_ledger(name).await.unwrap();
+        let tx = json!({"@context": {"ex": "http://example.org/"}, "@id": "ex:a", "ex:v": 1});
+        fluree.insert(ledger, &tx).await.unwrap();
+        fluree
+            .nameservice()
+            .lookup(&format!("{name}:main"))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A sink over a memory Fluree subscribed to `ledgers`, or to all.
+    fn memory_sink(fluree: &Arc<Fluree>, ledgers: &[&str]) -> PeerEventSink {
+        let config = ServerConfig {
+            peer_subscribe_all: ledgers.is_empty(),
+            peer_ledgers: ledgers.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        PeerEventSink::new(config, Arc::new(PeerState::new()), Arc::clone(fluree))
+    }
+
+    async fn cached(fluree: &Fluree) -> Vec<LedgerId> {
+        fluree.ledger_manager().unwrap().cached_aliases().await
+    }
+
+    /// A record repeating the head this peer holds, as an index publish or
+    /// a reconnect's snapshot sends, leaves the cached ledger loaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unchanged_head_keeps_the_cached_ledger() {
+        let fluree = Arc::new(FlureeBuilder::memory().build_memory());
+        let record = seeded(&fluree, "peer-a").await;
+        fluree.ledger_cached("peer-a:main").await.unwrap();
+        let sink = memory_sink(&fluree, &[]);
+
+        sink.on_event(RemoteEvent::LedgerUpdated(record.clone()))
+            .await;
+        settled(&sink).await;
+
+        let cached = cached(&fluree).await;
+        assert!(cached.contains(&record.ledger_id), "{cached:?}");
+    }
+
+    /// A completed snapshot that does not name a cached ledger the
+    /// subscription covers evicts it, and retracts a graph source known
+    /// before the connect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_drops_what_it_does_not_name() {
+        let fluree = Arc::new(FlureeBuilder::memory().build_memory());
+        let kept = seeded(&fluree, "peer-kept").await;
+        let gone = seeded(&fluree, "peer-gone").await;
+        let other = seeded(&fluree, "peer-other").await;
+        for record in [&kept, &gone, &other] {
+            fluree
+                .ledger_cached(record.ledger_id.as_str())
+                .await
+                .unwrap();
+        }
+        let mut events = fluree.event_bus().subscribe(SubscriptionScope::all());
+        let sink = memory_sink(&fluree, &["peer-kept", "peer-gone"]);
+        let gone_source = LedgerId::parse("search:main").unwrap();
+        sink.peer_state
+            .update_graph_source(&gone_source, 1, "abc123".to_string(), None)
+            .await;
+
+        sink.on_event(RemoteEvent::Connected).await;
+        sink.on_event(RemoteEvent::LedgerUpdated(kept.clone()))
+            .await;
+        sink.on_event(RemoteEvent::SnapshotComplete { erasures: None })
+            .await;
+        settled(&sink).await;
+
+        let cached = cached(&fluree).await;
+        assert!(cached.contains(&kept.ledger_id), "{cached:?}");
+        assert!(!cached.contains(&gone.ledger_id), "{cached:?}");
+        assert!(
+            cached.contains(&other.ledger_id),
+            "outside the subscription: {cached:?}"
+        );
+        let events: Vec<_> = std::iter::from_fn(|| events.receiver.try_recv().ok()).collect();
+        assert!(events.contains(&NameServiceEvent::GraphSourceRetracted {
+            graph_source_id: gone_source
+        }));
     }
 }

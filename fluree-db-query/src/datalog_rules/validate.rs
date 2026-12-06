@@ -113,7 +113,26 @@ fn negation_safety(
                 negation_safety(inner, &HashSet::new(), vars, rule)?;
             }
             Pattern::Subquery(sub) => negation_safety(&sub.patterns, &HashSet::new(), vars, rule)?,
-            _ => {}
+            // `walk_patterns` refuses a body holding one of these, or an
+            // `EXISTS` in a BIND or UNWIND.
+            Pattern::Optional(_)
+            | Pattern::Minus(_)
+            | Pattern::Service(_)
+            | Pattern::Bind { .. }
+            | Pattern::Unwind { .. } => {}
+            // Not checked: a negation written in an annotation's body.
+            Pattern::EdgeAnnotation { .. } => {}
+            Pattern::Triple(_)
+            | Pattern::ListView(_)
+            | Pattern::Values { .. }
+            | Pattern::PropertyPath(_)
+            | Pattern::TermComponents(_)
+            | Pattern::ShortestPath(_)
+            | Pattern::IndexSearch(_)
+            | Pattern::VectorSearch(_)
+            | Pattern::R2rml(_)
+            | Pattern::GeoSearch(_)
+            | Pattern::S2Search(_) => {}
         }
         if negated.is_empty() {
             continue;
@@ -218,8 +237,7 @@ fn walk_patterns(
                 patterns: inner, ..
             }
             | Pattern::DefaultGraphSource { patterns: inner }
-            | Pattern::EdgeAnnotation { body: inner, .. }
-            | Pattern::AnnotationTarget { body: inner, .. } => {
+            | Pattern::EdgeAnnotation { body: inner, .. } => {
                 walk_patterns(inner, snapshot, rule, origin)?;
             }
             // Graph-source patterns read data from outside the ledger's own
@@ -240,6 +258,8 @@ fn walk_patterns(
             // other name the ledger has no graph under, as of the `t` the
             // rules run at, in `inputs.rs`.
             Pattern::R2rml(_) => return Err(non_local(rule, "an R2RML graph source")),
+            // Reads the ledger's own term dictionary.
+            Pattern::TermComponents(_) => {}
             // Introduced just before planning a SPARQL request; a rule body
             // never holds one.
             Pattern::ListView(_) => {}
@@ -664,8 +684,7 @@ fn collect_positions(
                     literal_capable.insert(*v);
                 }
             }
-            Pattern::EdgeAnnotation { edge, body, .. }
-            | Pattern::AnnotationTarget { edge, body, .. } => {
+            Pattern::EdgeAnnotation { edge, body, .. } => {
                 collect_positions(
                     std::slice::from_ref(&Pattern::Triple(edge.clone())),
                     iri_position,

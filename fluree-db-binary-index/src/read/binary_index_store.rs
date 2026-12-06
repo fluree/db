@@ -4,17 +4,15 @@
 //! - `o_type` table for decode dispatch
 //! - `ColumnBatch` output
 
-#[cfg(target_arch = "wasm32")]
-use crate::wasm_compat::memmap2;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::format::run_record::LIST_INDEX_NONE;
 use fluree_db_core::clock::Instant;
 use fluree_db_core::ids::DatatypeDictId;
 use fluree_db_core::ns_encoding::{
@@ -22,9 +20,11 @@ use fluree_db_core::ns_encoding::{
 };
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::o_type_registry::OTypeRegistry;
+use fluree_db_core::stats_view::ValueCountsByPredicate;
 use fluree_db_core::value_id::{ObjKey, ObjKind};
 use fluree_db_core::{
-    ContentId, ContentStore, FlakeMeta, FlakeValue, PrefixTrie, RuntimeSmallDicts, Sid,
+    ContentBytes, ContentId, ContentStore, FlakeMeta, FlakeValue, PrefixTrie, RuntimeSmallDicts,
+    Sid,
 };
 use fluree_db_core::{GraphId, NO_ARENA_GRAPH};
 use fluree_vocab::{geo_names, jsonld_names, namespaces, rdf_names, xsd_names};
@@ -33,13 +33,14 @@ use parking_lot::RwLock;
 use crate::dict::forward_pack::{KIND_STRING_FWD, KIND_SUBJECT_FWD};
 use crate::dict::global_dict::{LanguageTagDict, PredicateDict};
 use crate::dict::pack_reader::ForwardPackReader;
+use crate::dict::term_dict::TermDictReader;
 use crate::dict::DictTreeReader;
 use crate::format::branch::{read_branch_from_bytes, BranchManifest};
-use crate::format::index_root::{IndexRoot, OTypeTableEntry};
+use crate::format::index_root::{BranchTree, IndexRoot, OTypeTableEntry};
 use crate::format::leaf::DecodedLeafDirV3;
 use crate::format::run_record::RunSortOrder;
+use crate::read::written::WrittenObjects;
 
-use super::artifact_cache::{fetch_cached_bytes, fetch_cached_bytes_cid, uses_disk_cache};
 use super::leaflet_cache::LeafletCache;
 
 const HOT_REMOTE_LEAF_PROMOTION_TOUCHES: usize = 2;
@@ -63,6 +64,8 @@ pub(crate) struct DictionarySet {
     /// String forward pack reader (all string IDs in one stream).
     pub(crate) string_forward_packs: ForwardPackReader,
     pub(crate) string_reverse_tree: Option<Arc<DictTreeReader>>,
+    /// Triple-term dictionary; `None` when the root carries no term section.
+    pub(crate) term_dict: Option<TermDictReader>,
     // Kept for: DictOverlay watermark computation (query overlay resolution).
     // Use when: DictOverlay is wired into V3 query execution for overlay transactions.
     #[expect(dead_code)]
@@ -219,7 +222,7 @@ where
 /// wasm32: no threads and no `block_on` — a sync-context CAS fetch cannot be
 /// bridged. Every CAS-backed sync read path short-circuits *before* reaching
 /// this bridge: it serves already-resident bytes via
-/// `ContentStore::resolve_cached_bytes` and surfaces a typed
+/// `ContentStore::get_local` and surfaces a typed
 /// [`super::need_fetch::NeedFetch`] miss (naming the wanted CID) for an async
 /// caller to fetch and retry. Reaching this stub therefore means a read path
 /// gained a bridge call without a wasm residency arm — keep it an error, not
@@ -239,13 +242,47 @@ where
     drop(fut);
     Err(io::Error::other(
         "sync CAS fetch bridge unavailable on wasm32; this read path is missing \
-         a residency-tier arm (expected resolve_cached_bytes + NeedFetch)",
+         a residency-tier arm (expected get_local + NeedFetch)",
     ))
 }
 
 // ============================================================================
 // Per-graph V3 index data
 // ============================================================================
+
+/// What a single-graph scan reads: see [`BinaryIndexStore::graph_tree`].
+#[derive(Clone)]
+pub struct GraphTree {
+    pub branch: Arc<BranchManifest>,
+    /// The order of `branch` — pooled when `g_filter` is set.
+    pub order: RunSortOrder,
+    /// Keep only this graph's rows (pooled tree).
+    pub g_filter: Option<GraphId>,
+}
+
+/// The pooled tree shared by small named graphs.
+struct PoolIndex {
+    /// Membership by graph id.
+    member: Vec<bool>,
+    /// Pooled graph ids, sorted.
+    graphs: Vec<GraphId>,
+    /// Pooled graphs without a `graph_indexes` entry (one holding only
+    /// arenas), so the graph count needs no walk.
+    unindexed: usize,
+    orders: HashMap<RunSortOrder, Arc<BranchManifest>>,
+    /// Branch cid behind each order; what a reload matches on to reuse it.
+    order_cids: HashMap<RunSortOrder, ContentId>,
+    /// Each secondary order's delta events since its base, every run merged
+    /// and sorted by the order's key, with the run cids they came from.
+    deltas: HashMap<RunSortOrder, (Vec<ContentId>, Arc<[crate::read::types::OverlayOp]>)>,
+}
+
+impl PoolIndex {
+    #[inline]
+    fn contains(&self, g_id: GraphId) -> bool {
+        self.member.get(g_id as usize).copied().unwrap_or(false)
+    }
+}
 
 struct GraphIndex {
     orders: HashMap<RunSortOrder, Arc<BranchManifest>>,
@@ -259,6 +296,19 @@ struct GraphIndex {
     /// on each property. `@fulltext`-datatype and configured-English content
     /// both resolve to the dict-assigned id for `"en"` and share a bucket.
     fulltext: HashMap<(u32, u16), Arc<crate::arena::fulltext::FulltextArena>>,
+}
+
+impl GraphIndex {
+    fn empty() -> Self {
+        Self {
+            orders: HashMap::new(),
+            order_cids: HashMap::new(),
+            numbig: HashMap::new(),
+            vectors: HashMap::new(),
+            spatial: HashMap::new(),
+            fulltext: HashMap::new(),
+        }
+    }
 }
 
 // ============================================================================
@@ -280,25 +330,43 @@ struct GraphIndex {
 /// must change with it, or the translation cache will serve stale ids.
 static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Whole-leaf bytes: a shared memory mapping when the leaf is local
-/// (saving the per-call open/read/copy), a shared view of bytes the store
-/// already holds in memory (`resolve_cached_bytes`), or an owned buffer
-/// for remote leaves.
-pub enum SharedLeafBytes {
-    Mmap(Arc<memmap2::Mmap>),
-    Owned(Vec<u8>),
-    Shared(Arc<[u8]>),
+/// A store error as the `io::Error` the sync read path speaks.
+fn storage_io_error(e: fluree_db_core::Error) -> io::Error {
+    match e {
+        fluree_db_core::Error::NotFound(msg) => io::Error::new(io::ErrorKind::NotFound, msg),
+        other => io::Error::other(other.to_string()),
+    }
 }
 
-impl std::ops::Deref for SharedLeafBytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            SharedLeafBytes::Mmap(mmap) => mmap,
-            SharedLeafBytes::Owned(bytes) => bytes,
-            SharedLeafBytes::Shared(bytes) => bytes,
-        }
-    }
+/// [`ContentStore::prefetch`] every distinct id in `ids`, concurrently up to
+/// the permits `budget` has free, holding a permit per fetch. Returns how
+/// many ids were asked for. Failures are logged and skipped: a prefetch only
+/// saves the sync read a fetch.
+async fn prefetch_all(
+    cs: &Arc<dyn ContentStore>,
+    ids: impl IntoIterator<Item = ContentId>,
+    budget: &Arc<tokio::sync::Semaphore>,
+    what: &'static str,
+) -> usize {
+    use futures::stream::StreamExt;
+    let mut seen = std::collections::HashSet::new();
+    let targets: Vec<ContentId> = ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    let count = targets.len();
+    let width = budget.available_permits().max(1);
+    futures::stream::iter(targets)
+        .for_each_concurrent(width, |cid| async move {
+            let Ok(_permit) = budget.acquire().await else {
+                return;
+            };
+            if let Err(e) = cs.prefetch(&cid).await {
+                tracing::debug!(%cid, error = %e, what, "prefetch failed; continuing");
+            }
+        })
+        .await;
+    count
 }
 
 /// Memo behind [`BinaryIndexStore::predicate_id_for_sid`]: the map, and per
@@ -365,6 +433,7 @@ pub struct BinaryIndexStore {
     dicts: Arc<DictionarySet>,
     /// Shared per graph with the stores [`Self::without_graphs`] derives.
     graph_indexes: HashMap<GraphId, Arc<GraphIndex>>,
+    pool: Option<PoolIndex>,
     /// o_type table: full list (for iteration / serialization).
     o_type_table: Vec<OTypeTableEntry>,
     /// O(1) lookup: o_type value → index into o_type_table.
@@ -381,10 +450,6 @@ pub struct BinaryIndexStore {
     /// narrowing the gap between what is measured and what ships.
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
     residency_mode: bool,
-    cache_dir: PathBuf,
-    /// Shared disk artifact cache — kept alive here so the global `CACHE_REGISTRY`
-    /// weak ref survives across calls, avoiding repeated dir scans on every write.
-    _disk_cache: Arc<super::artifact_cache::DiskArtifactCache>,
     leaflet_cache: Option<Arc<LeafletCache>>,
     /// Remote leaf metadata cache keyed by leaf CID.
     ///
@@ -401,6 +466,13 @@ pub struct BinaryIndexStore {
     base_t: i64,
     language_tags: Vec<String>,
     lex_sorted_string_ids: bool,
+    /// Decimal-encoding policy of the loaded root. Governs how query constants
+    /// encode so they match stored rows (inline vs NumBig arena).
+    decimal_encoding: fluree_db_core::DecimalEncoding,
+    /// How the loaded root types its NumBig arena values. Governs the o_type
+    /// a big-number constant or novelty fact encodes to, as
+    /// `decimal_encoding` does for decimals.
+    num_big_typing: fluree_db_core::NumBigTyping,
     /// Ledger-fixed split mode for canonical IRI encoding.
     /// Set from the snapshot's `ns_split_mode` via `set_ns_split_mode()`.
     ns_split_mode: NsSplitMode,
@@ -411,6 +483,7 @@ pub struct BinaryIndexStore {
     /// configuration (`set_ns_split_mode`, namespace augmentation), which
     /// cannot occur once the store is behind `Arc`.
     p_sid_table: std::sync::OnceLock<Arc<[Sid]>>,
+    scan_hidden_p_ids: std::sync::OnceLock<Box<[u32]>>,
     /// Per persisted predicate, the subject id of its IRI, each resolved on
     /// its first use. See [`Self::predicate_subject_id`].
     pred_subject_ids: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>>,
@@ -435,14 +508,26 @@ pub struct BinaryIndexStore {
     leaf_list_subjects: RwLock<HashMap<ContentId, Arc<[u64]>>>,
     /// Per graph, its list census. See [`Self::list_census`].
     list_census: RwLock<HashMap<GraphId, Arc<HashMap<u32, ListCensus>>>>,
+    /// The root's statistics store summaries, once a reader loads them for
+    /// the per-graph stats; the next root's load reuses its segments.
+    stats_view: std::sync::OnceLock<Arc<super::stats_store_view::StatsStoreView>>,
+    /// The root's per-graph class tables, when its statistics store keeps
+    /// them. See [`Self::class_table`].
+    class_tables: super::class_tables::ClassTables,
+    /// The root's value tables decoded to values, with the root they were
+    /// decoded for. See [`Self::decoded_value_counts`].
+    value_counts: std::sync::OnceLock<(ContentId, Option<Arc<ValueCountsByPredicate>>)>,
 }
 
-/// One predicate's compactly stored lists in a graph's index: the subjects
-/// holding members under it (one list each) and the members.
+/// One predicate's compactly stored lists in a graph's index: the lists,
+/// the members, and the lists the nested ones hold.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ListCensus {
     pub lists: u64,
     pub members: u64,
+    /// Inner lists: each begins at one leaf, which counts it in its
+    /// `opens` ([`fluree_db_core::list_index::Leaf`]).
+    pub inner: u64,
 }
 
 /// Lowercase the root's language tags, preserving position.
@@ -472,7 +557,7 @@ impl BinaryIndexStore {
     /// `DictNovelty` alongside it, and to seed the namespace table with
     /// [`Self::augment_namespace_codes`] from the snapshot's
     /// `shared_namespaces()` so ID→IRI resolution can complete.
-    pub fn empty(cache_dir: PathBuf) -> Self {
+    pub fn empty() -> Self {
         Self {
             store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dicts: Arc::new(DictionarySet {
@@ -483,6 +568,7 @@ impl BinaryIndexStore {
                 subject_reverse_tree: None,
                 string_forward_packs: ForwardPackReader::empty(),
                 string_reverse_tree: None,
+                term_dict: None,
                 subject_count: 0,
                 string_count: 0,
                 namespace_codes: Arc::new(HashMap::new()),
@@ -492,13 +578,12 @@ impl BinaryIndexStore {
                 dt_sids: Vec::new(),
             }),
             graph_indexes: HashMap::new(),
+            pool: None,
             o_type_table: Vec::new(),
             o_type_index: HashMap::new(),
             #[cfg(any(target_arch = "wasm32", feature = "residency"))]
             residency_mode: false,
             cas: None,
-            _disk_cache: crate::read::artifact_cache::DiskArtifactCache::for_dir(&cache_dir),
-            cache_dir,
             leaflet_cache: None,
             remote_leaf_metadata: RwLock::new(HashMap::new()),
             remote_leaf_open_counts: RwLock::new(HashMap::new()),
@@ -507,9 +592,12 @@ impl BinaryIndexStore {
             base_t: 0,
             language_tags: Vec::new(),
             lex_sorted_string_ids: false,
+            decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
+            num_big_typing: fluree_db_core::NumBigTyping::Declared,
             ns_split_mode: NsSplitMode::default(),
             ns_split_mode_set: true,
             p_sid_table: std::sync::OnceLock::new(),
+            scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
             p_id_by_sid: std::sync::OnceLock::new(),
             decimal_only_proofs: RwLock::new(HashMap::new()),
@@ -519,6 +607,9 @@ impl BinaryIndexStore {
             list_predicate_ids: std::sync::OnceLock::new(),
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
+            stats_view: std::sync::OnceLock::new(),
+            class_tables: Default::default(),
+            value_counts: std::sync::OnceLock::new(),
         }
     }
 
@@ -526,21 +617,19 @@ impl BinaryIndexStore {
     pub async fn load_from_root_bytes(
         cs: Arc<dyn ContentStore>,
         bytes: &[u8],
-        cache_dir: &Path,
         leaflet_cache: Option<Arc<LeafletCache>>,
     ) -> io::Result<Self> {
         let root = IndexRoot::decode(bytes)?;
-        Self::load_from_root_v6(cs, &root, cache_dir, leaflet_cache).await
+        Self::load_from_root_v6(cs, &root, leaflet_cache).await
     }
 
     /// Load from a parsed IndexRoot.
     pub async fn load_from_root_v6(
         cs: Arc<dyn ContentStore>,
         root: &IndexRoot,
-        cache_dir: &Path,
         leaflet_cache: Option<Arc<LeafletCache>>,
     ) -> io::Result<Self> {
-        Self::load_from_root_v6_reusing(cs, root, cache_dir, leaflet_cache, None).await
+        Self::load_from_root_v6_reusing(cs, root, leaflet_cache, None, None).await
     }
 
     /// [`Self::load_from_root_v6`] for a reload of the same ledger: every
@@ -555,24 +644,38 @@ impl BinaryIndexStore {
     /// keyed purely on content ids, so a mismatched or absent `prev` only
     /// costs the fresh load. The store id is still fresh: a publish can
     /// re-rank dictionary ids, and the overlay translation cache keys on it.
+    ///
+    /// A branch manifest or dictionary branch `written` holds (the build of
+    /// `root` wrote it in this process) is taken from there, not storage.
     pub async fn load_from_root_v6_reusing(
         cs: Arc<dyn ContentStore>,
         root: &IndexRoot,
-        cache_dir: &Path,
         leaflet_cache: Option<Arc<LeafletCache>>,
         prev: Option<&BinaryIndexStore>,
+        written: Option<&WrittenObjects>,
+    ) -> io::Result<Self> {
+        // Boxed: a store load is rare and I/O-bound, and inlined, it nests
+        // deep in the futures of the query and load paths that reach it.
+        Box::pin(Self::load_root(cs, root, leaflet_cache, prev, written)).await
+    }
+
+    async fn load_root(
+        cs: Arc<dyn ContentStore>,
+        root: &IndexRoot,
+        leaflet_cache: Option<Arc<LeafletCache>>,
+        prev: Option<&BinaryIndexStore>,
+        written: Option<&WrittenObjects>,
     ) -> io::Result<Self> {
         tracing::debug!("BinaryIndexStore::load_from_root_v6 starting");
-        fluree_db_core::disk_cache::ensure_cache_dir(cache_dir)?;
         let phase = Instant::now();
 
         // ── Dict loading ──────────────────────────────────────────────────────────────
         let dicts = build_dictionary_set(
             Arc::clone(&cs),
             root,
-            cache_dir,
             leaflet_cache.as_ref(),
             prev.map(|p| &*p.dicts),
+            written,
         )
         .await?;
 
@@ -580,13 +683,9 @@ impl BinaryIndexStore {
         let phase = Instant::now();
 
         // ── Per-graph specialty arenas ───────────────────────────────
-        let mut per_graph_arenas = load_per_graph_arenas(
-            Arc::clone(&cs),
-            &root.graph_arenas,
-            cache_dir,
-            leaflet_cache.as_ref(),
-        )
-        .await?;
+        let mut per_graph_arenas =
+            load_per_graph_arenas(Arc::clone(&cs), &root.graph_arenas, leaflet_cache.as_ref())
+                .await?;
 
         let arenas_us = phase.elapsed().as_micros() as u64;
         let phase = Instant::now();
@@ -599,61 +698,150 @@ impl BinaryIndexStore {
             let branch = BranchManifest {
                 leaves: dgo.leaves.clone(),
             };
-            let gi = graph_indexes.entry(0).or_insert_with(|| GraphIndex {
-                orders: HashMap::new(),
-                order_cids: HashMap::new(),
-                numbig: HashMap::new(),
-                vectors: HashMap::new(),
-                spatial: HashMap::new(),
-                fulltext: HashMap::new(),
-            });
+            let gi = graph_indexes.entry(0).or_insert_with(GraphIndex::empty);
             gi.orders.insert(dgo.order, Arc::new(branch));
         }
 
-        // Named graphs: FBR3 branch manifests from CAS, or from the previous
-        // store when the cid is unchanged.
-        for ng in &root.named_graphs {
-            for (order, branch_cid) in &ng.orders {
-                let carried = prev
-                    .and_then(|p| p.graph_indexes.get(&ng.g_id))
-                    .filter(|gi| gi.order_cids.get(order) == Some(branch_cid))
-                    .and_then(|gi| gi.orders.get(order))
-                    .cloned();
-                let branch = match carried {
-                    Some(branch) => branch,
-                    None => {
-                        let branch_bytes =
-                            fetch_cached_bytes_cid(cs.as_ref(), branch_cid, cache_dir).await?;
-                        Arc::new(read_branch_from_bytes(&branch_bytes)?)
-                    }
-                };
-                let gi = graph_indexes.entry(ng.g_id).or_insert_with(|| GraphIndex {
-                    orders: HashMap::new(),
-                    order_cids: HashMap::new(),
-                    numbig: HashMap::new(),
-                    vectors: HashMap::new(),
-                    spatial: HashMap::new(),
-                    fulltext: HashMap::new(),
-                });
-                gi.orders.insert(*order, branch);
-                gi.order_cids.insert(*order, branch_cid.clone());
+        // Branch manifests — each named graph's own and the pooled tree's —
+        // from CAS, or from the previous store when the cid is unchanged.
+        let mut pool_orders: HashMap<RunSortOrder, Arc<BranchManifest>> = HashMap::new();
+        let mut pool_order_cids: HashMap<RunSortOrder, ContentId> = HashMap::new();
+        for (tree, order, branch_cid) in root.branches() {
+            let carried = match tree {
+                BranchTree::Graph(g_id) => prev
+                    .and_then(|p| p.graph_indexes.get(&g_id))
+                    .filter(|gi| gi.order_cids.get(&order) == Some(branch_cid))
+                    .and_then(|gi| gi.orders.get(&order)),
+                BranchTree::Pool => prev
+                    .and_then(|p| p.pool.as_ref())
+                    .filter(|pi| pi.order_cids.get(&order) == Some(branch_cid))
+                    .and_then(|pi| pi.orders.get(&order)),
+            }
+            .cloned();
+            let branch = match carried {
+                Some(branch) => branch,
+                None => {
+                    let branch_bytes = super::written::fetch(cs.as_ref(), written, branch_cid)
+                        .await
+                        .map_err(storage_io_error)?;
+                    Arc::new(read_branch_from_bytes(&branch_bytes)?)
+                }
+            };
+            match tree {
+                BranchTree::Graph(g_id) => {
+                    let gi = graph_indexes.entry(g_id).or_insert_with(GraphIndex::empty);
+                    gi.orders.insert(order, branch);
+                    gi.order_cids.insert(order, branch_cid.clone());
+                }
+                BranchTree::Pool => {
+                    pool_orders.insert(order, branch);
+                    pool_order_cids.insert(order, branch_cid.clone());
+                }
             }
         }
 
+        let mut pool_deltas = HashMap::new();
+        let deltas_started = Instant::now();
+        // Orders whose runs need fetching: (order, run cids, runs already
+        // decoded, their events).
+        let mut pending: Vec<(
+            RunSortOrder,
+            Vec<ContentId>,
+            usize,
+            Vec<crate::read::types::OverlayOp>,
+        )> = Vec::new();
+        for (order, runs) in root.pool.iter().flat_map(|p| &p.deltas) {
+            if runs.is_empty() {
+                continue;
+            }
+            let cids: Vec<ContentId> = runs.iter().map(|r| r.cid.clone()).collect();
+            // A build appends runs, so the previous store's merged events
+            // usually cover a prefix of them.
+            let carried = prev
+                .and_then(|p| p.pool.as_ref())
+                .and_then(|pi| pi.deltas.get(order))
+                .filter(|(prev_cids, _)| cids.starts_with(prev_cids));
+            match carried {
+                Some((prev_cids, events)) if prev_cids.len() == cids.len() => {
+                    pool_deltas.insert(*order, (cids, Arc::clone(events)));
+                }
+                Some((prev_cids, events)) => {
+                    pending.push((*order, cids, prev_cids.len(), events.to_vec()));
+                }
+                None => pending.push((*order, cids, 0, Vec::new())),
+            }
+        }
+        // Every order's missing runs at once.
+        let fetches: Vec<(usize, ContentId)> = pending
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (_, cids, done, _))| cids[*done..].iter().map(move |c| (i, c.clone())))
+            .collect();
+        let runs_fetched = fetches.len();
+        let fetched: Vec<(usize, Vec<crate::read::types::OverlayOp>)> = {
+            use futures::stream::{StreamExt, TryStreamExt};
+            let cs = &cs;
+            futures::stream::iter(fetches)
+                .map(|(i, cid)| async move {
+                    let bytes = cs.get(&cid).await.map_err(storage_io_error)?;
+                    Ok::<_, io::Error>((i, crate::format::pool_delta::decode_delta_run(&bytes)?.1))
+                })
+                .buffered(crate::format::pool_delta::RUN_FETCH_WIDTH)
+                .try_collect()
+                .await?
+        };
+        for (i, events) in fetched {
+            pending[i].3.extend(events);
+        }
+        for (order, cids, _, mut events) in pending {
+            crate::read::types::sort_overlay_ops_stable(&mut events, order);
+            pool_deltas.insert(order, (cids, Arc::from(events)));
+        }
+        if !pool_deltas.is_empty() {
+            tracing::debug!(
+                orders = pool_deltas.len(),
+                runs = pool_deltas
+                    .values()
+                    .map(|(cids, _)| cids.len())
+                    .sum::<usize>(),
+                runs_fetched,
+                events = pool_deltas.values().map(|(_, e)| e.len()).sum::<usize>(),
+                elapsed_ms = deltas_started.elapsed().as_millis() as u64,
+                "pool deltas loaded"
+            );
+        }
+
+        let mut pool = root.pool.as_ref().map(|routing| {
+            let graphs: Vec<GraphId> = routing.graph_ids().collect();
+            let mut member = vec![false; graphs.last().map_or(0, |&g| g as usize + 1)];
+            for &g in &graphs {
+                member[g as usize] = true;
+            }
+            PoolIndex {
+                member,
+                graphs,
+                unindexed: 0,
+                orders: pool_orders,
+                order_cids: pool_order_cids,
+                deltas: pool_deltas,
+            }
+        });
+
         // Inject per-graph arenas into graph indexes.
         for (g_id, arenas) in per_graph_arenas.drain() {
-            let gi = graph_indexes.entry(g_id).or_insert_with(|| GraphIndex {
-                orders: HashMap::new(),
-                order_cids: HashMap::new(),
-                numbig: HashMap::new(),
-                vectors: HashMap::new(),
-                spatial: HashMap::new(),
-                fulltext: HashMap::new(),
-            });
+            let gi = graph_indexes.entry(g_id).or_insert_with(GraphIndex::empty);
             gi.numbig = arenas.numbig;
             gi.vectors = arenas.vectors;
             gi.spatial = arenas.spatial;
             gi.fulltext = arenas.fulltext;
+        }
+
+        if let Some(pool) = pool.as_mut() {
+            pool.unindexed = pool
+                .graphs
+                .iter()
+                .filter(|g| !graph_indexes.contains_key(g))
+                .count();
         }
 
         let leaf_count: usize = graph_indexes
@@ -678,7 +866,6 @@ impl BinaryIndexStore {
             .map(|(i, e)| (e.o_type, i))
             .collect();
 
-        let disk_cache = super::artifact_cache::DiskArtifactCache::for_dir(cache_dir);
         Ok(Self {
             store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dicts: Arc::new(dicts),
@@ -686,13 +873,12 @@ impl BinaryIndexStore {
                 .into_iter()
                 .map(|(g_id, gi)| (g_id, Arc::new(gi)))
                 .collect(),
+            pool,
             o_type_table,
             o_type_index,
             #[cfg(any(target_arch = "wasm32", feature = "residency"))]
             residency_mode: cs.miss_register().is_some(),
             cas: Some(cs),
-            cache_dir: cache_dir.to_path_buf(),
-            _disk_cache: disk_cache,
             leaflet_cache,
             remote_leaf_metadata: RwLock::new(HashMap::new()),
             remote_leaf_open_counts: RwLock::new(HashMap::new()),
@@ -701,9 +887,12 @@ impl BinaryIndexStore {
             base_t: root.base_t,
             language_tags: normalize_root_lang_tags(&root.language_tags),
             lex_sorted_string_ids: root.lex_sorted_string_ids,
+            decimal_encoding: root.decimal_encoding(),
+            num_big_typing: root.num_big_typing,
             ns_split_mode: root.ns_split_mode,
             ns_split_mode_set: true,
             p_sid_table: std::sync::OnceLock::new(),
+            scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
             p_id_by_sid: std::sync::OnceLock::new(),
             decimal_only_proofs: RwLock::new(HashMap::new()),
@@ -713,7 +902,32 @@ impl BinaryIndexStore {
             list_predicate_ids: std::sync::OnceLock::new(),
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
+            stats_view: std::sync::OnceLock::new(),
+            class_tables: super::class_tables::ClassTables::reusing(
+                root.class_store.clone(),
+                prev.map(|p| &p.class_tables),
+            ),
+            value_counts: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The value tables of `root`, decoded by `decode` once for this store:
+    /// a store is one root, so each root decodes once however many ledgers
+    /// the process serves. A store asked for another root decodes without
+    /// keeping the result.
+    pub fn decoded_value_counts(
+        &self,
+        root: &ContentId,
+        decode: impl FnOnce() -> Option<Arc<ValueCountsByPredicate>>,
+    ) -> Option<Arc<ValueCountsByPredicate>> {
+        let mut decode = Some(decode);
+        let (cached_root, counts) = self
+            .value_counts
+            .get_or_init(|| (root.clone(), (decode.take().expect("decoded once"))()));
+        if cached_root == root {
+            return counts.clone();
+        }
+        decode.and_then(|decode| decode())
     }
 
     // ── Public accessors ───────────────────────────────────────────
@@ -729,6 +943,114 @@ impl BinaryIndexStore {
     #[cfg(test)]
     fn dicts_mut(&mut self) -> &mut DictionarySet {
         Arc::get_mut(&mut self.dicts).expect("a test store does not share its dictionaries")
+    }
+
+    /// The per-graph property stats of this store's root, read from its
+    /// statistics store `refs`. The summaries stay with this store, so
+    /// loading the next root's through it as `prev` decodes only the hot
+    /// object and the segments compaction rewrote.
+    pub async fn graph_stats(
+        &self,
+        refs: &crate::StatsStoreRefs,
+        prev: Option<&BinaryIndexStore>,
+        written: Option<&WrittenObjects>,
+    ) -> io::Result<Vec<fluree_db_core::index_stats::GraphStatsEntry>> {
+        use super::stats_store_view::StatsStoreView;
+        if let Some(view) = self.stats_view.get() {
+            return Ok(view.graph_stats());
+        }
+        let cs = self
+            .cas
+            .as_deref()
+            .ok_or_else(|| io::Error::other("statistics store read needs a content store"))?;
+        let started = Instant::now();
+        let (view, load) = StatsStoreView::load(
+            cs,
+            refs,
+            prev.and_then(|p| p.stats_view.get()).map(|v| &**v),
+            written,
+        )
+        .await?;
+        let graphs = view.graph_stats();
+        tracing::debug!(
+            objects_read = load.objects_read,
+            bytes_read = load.bytes_read,
+            segments_reused = load.segments_reused,
+            graphs = graphs.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "per-graph stats read from the statistics store"
+        );
+        let _ = self.stats_view.set(Arc::new(view));
+        Ok(graphs)
+    }
+
+    /// Graph `g_id`'s class table when this store's root keeps the
+    /// per-graph tables in its statistics store and the table has been read
+    /// under the predicate keys `keys` ([`Self::load_class_tables`]); `None`
+    /// when it is unknown here.
+    pub fn class_table(
+        &self,
+        g_id: GraphId,
+        keys: &HashMap<fluree_db_core::Sid, fluree_db_core::Sid>,
+    ) -> Option<fluree_db_core::index_stats::SharedList<fluree_db_core::index_stats::ClassStatEntry>>
+    {
+        self.class_tables.cached(g_id, keys)
+    }
+
+    /// Where a snapshot of this store's root finds the class tables read
+    /// from its statistics store (`LedgerSnapshot::set_class_table_source`):
+    /// this store's, sharing what it reads. `None` when the root keeps them
+    /// inline.
+    pub fn class_table_source(
+        &self,
+    ) -> Option<Arc<dyn fluree_db_core::index_stats::ClassTableSource>> {
+        let cs = self.cas.as_ref().filter(|_| self.class_tables.in_store())?;
+        Some(Arc::new(super::class_tables::StoredClassTables::new(
+            self.class_tables.clone(),
+            Arc::clone(cs),
+        )))
+    }
+
+    /// This store's class tables: what it has read of its root's class
+    /// family.
+    pub fn class_tables(&self) -> &super::class_tables::ClassTables {
+        &self.class_tables
+    }
+
+    /// Whether this store's root keeps its per-graph class tables in its
+    /// statistics store.
+    pub fn class_tables_in_store(&self) -> bool {
+        self.class_tables.in_store()
+    }
+
+    /// Read the class tables of `g_ids` from the statistics store, unless
+    /// already read, keying each predicate `keys` names by the Sid it maps
+    /// to (the snapshot's `stats_predicate_keys`).
+    pub async fn load_class_tables(
+        &self,
+        g_ids: &[GraphId],
+        keys: &HashMap<fluree_db_core::Sid, fluree_db_core::Sid>,
+        written: Option<&WrittenObjects>,
+    ) -> io::Result<()> {
+        if !self.class_tables.in_store() {
+            return Ok(());
+        }
+        let cs = self
+            .cas
+            .as_deref()
+            .ok_or_else(|| io::Error::other("class table read needs a content store"))?;
+        let started = Instant::now();
+        let load = self.class_tables.load(cs, written, g_ids, keys).await?;
+        if load.objects_read > 0 {
+            tracing::debug!(
+                objects_read = load.objects_read,
+                bytes_read = load.bytes_read,
+                graphs = load.graphs,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "class tables read from the statistics store"
+            );
+        }
+        Ok(())
     }
 
     pub fn max_t(&self) -> i64 {
@@ -757,8 +1079,9 @@ impl BinaryIndexStore {
         self.lex_sorted_string_ids
     }
 
-    /// This store less what it holds of `g_ids`: their branches, leaves and
-    /// arenas. Everything else — the dictionaries, the other graphs, the leaf
+    /// This store less what it holds of `g_ids`: their branches, leaves,
+    /// arenas and pooled-tree membership. Everything else — the
+    /// dictionaries, the other graphs, the pooled tree itself, the leaf
     /// caches — is shared, so this costs a map clone, not a load.
     ///
     /// For a ledger that dropped those graphs after this store's `max_t`:
@@ -771,33 +1094,61 @@ impl BinaryIndexStore {
     /// The derived store gets its own id: a cache keyed by store id may hold
     /// what this store read of the removed graphs.
     pub fn without_graphs(&self, g_ids: &[GraphId]) -> Self {
-        // Short u16 slices scan cheaply, so keep those allocation-free.
-        // Large drops must not scan the list for every indexed graph
+        // Short slices scan cheaply, so keep those allocation-free. Large
+        // drops must not scan the list for every indexed or pooled graph
         // (quadratic for DROP ALL); amortize the set over a large store too.
         const LINEAR_DROP_LIMIT: usize = 512;
+        let stored = self.graph_indexes.len() + self.pool.as_ref().map_or(0, |p| p.graphs.len());
         let dropped: Option<std::collections::HashSet<GraphId>> = (g_ids.len() > LINEAR_DROP_LIMIT
-            && self.graph_indexes.len() > LINEAR_DROP_LIMIT)
+            && stored > LINEAR_DROP_LIMIT)
             .then(|| g_ids.iter().copied().collect());
+        let is_dropped = |g_id: &GraphId| {
+            dropped
+                .as_ref()
+                .map_or_else(|| g_ids.contains(g_id), |ids| ids.contains(g_id))
+        };
+        let graph_indexes: HashMap<GraphId, Arc<GraphIndex>> = self
+            .graph_indexes
+            .iter()
+            .filter(|(g_id, _)| !is_dropped(g_id))
+            .map(|(g_id, gi)| (*g_id, Arc::clone(gi)))
+            .collect();
+        let pool = self.pool.as_ref().map(|pool| {
+            let mut member = pool.member.clone();
+            for &g_id in g_ids {
+                if let Some(slot) = member.get_mut(g_id as usize) {
+                    *slot = false;
+                }
+            }
+            let graphs: Vec<GraphId> = pool
+                .graphs
+                .iter()
+                .copied()
+                .filter(|g_id| !is_dropped(g_id))
+                .collect();
+            let unindexed = graphs
+                .iter()
+                .filter(|g| !graph_indexes.contains_key(g))
+                .count();
+            PoolIndex {
+                member,
+                graphs,
+                unindexed,
+                orders: pool.orders.clone(),
+                order_cids: pool.order_cids.clone(),
+                deltas: pool.deltas.clone(),
+            }
+        });
         Self {
             store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dicts: Arc::clone(&self.dicts),
-            graph_indexes: self
-                .graph_indexes
-                .iter()
-                .filter(|(g_id, _)| {
-                    !dropped
-                        .as_ref()
-                        .map_or_else(|| g_ids.contains(g_id), |ids| ids.contains(*g_id))
-                })
-                .map(|(g_id, gi)| (*g_id, Arc::clone(gi)))
-                .collect(),
+            graph_indexes,
+            pool,
             o_type_table: self.o_type_table.clone(),
             o_type_index: self.o_type_index.clone(),
             #[cfg(any(target_arch = "wasm32", feature = "residency"))]
             residency_mode: self.residency_mode,
             cas: self.cas.clone(),
-            cache_dir: self.cache_dir.clone(),
-            _disk_cache: Arc::clone(&self._disk_cache),
             leaflet_cache: self.leaflet_cache.clone(),
             remote_leaf_metadata: RwLock::new(HashMap::new()),
             remote_leaf_open_counts: RwLock::new(HashMap::new()),
@@ -806,9 +1157,12 @@ impl BinaryIndexStore {
             base_t: self.base_t,
             language_tags: self.language_tags.clone(),
             lex_sorted_string_ids: self.lex_sorted_string_ids,
+            decimal_encoding: self.decimal_encoding,
+            num_big_typing: self.num_big_typing,
             ns_split_mode: self.ns_split_mode,
             ns_split_mode_set: self.ns_split_mode_set,
             p_sid_table: std::sync::OnceLock::new(),
+            scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
             p_id_by_sid: std::sync::OnceLock::new(),
             decimal_only_proofs: RwLock::new(HashMap::new()),
@@ -818,16 +1172,103 @@ impl BinaryIndexStore {
             list_predicate_ids: std::sync::OnceLock::new(),
             leaf_list_subjects: RwLock::new(HashMap::new()),
             list_census: RwLock::new(HashMap::new()),
+            stats_view: self.stats_view.clone(),
+            class_tables: self.class_tables.without(g_ids),
+            // Decoded from the snapshot's stats, which a drop changes.
+            value_counts: std::sync::OnceLock::new(),
         }
     }
 
-    /// Whether this store holds an index (branches or arenas) for `g_id`.
+    /// Whether this store holds an index for `g_id`: branches or arenas of
+    /// its own, or rows in the pooled tree.
     pub fn has_graph_index(&self, g_id: GraphId) -> bool {
-        self.graph_indexes.contains_key(&g_id)
+        self.graph_indexes.contains_key(&g_id) || self.is_pooled(g_id)
     }
 
-    /// Get the branch manifest for a graph + sort order.
-    pub fn branch_for_order(
+    /// The loaded root's decimal-encoding policy. Query constants must encode
+    /// under this policy so they match stored `(o_type, o_key)` rows.
+    #[inline]
+    pub fn decimal_encoding(&self) -> fluree_db_core::DecimalEncoding {
+        self.decimal_encoding
+    }
+
+    /// How the loaded root types its NumBig arena values. A big-number
+    /// constant or novelty fact must take the o_type this names to match
+    /// stored rows, and a scan over every NumBig row reads
+    /// [`NumBigTyping::o_types`](fluree_db_core::NumBigTyping::o_types).
+    #[inline]
+    pub fn num_big_typing(&self) -> fluree_db_core::NumBigTyping {
+        self.num_big_typing
+    }
+
+    /// Whether `g_id` lives in the pooled tree. A pooled graph has no tree of
+    /// its own: [`Self::dedicated_branch`] returns `None` for it, and readers
+    /// scan [`Self::pool_branch`] filtered to the graph instead.
+    #[inline]
+    pub fn is_pooled(&self, g_id: GraphId) -> bool {
+        self.pool.as_ref().is_some_and(|p| p.contains(g_id))
+    }
+
+    /// Graphs held by the pooled tree, sorted.
+    pub fn pooled_graph_ids(&self) -> &[GraphId] {
+        self.pool.as_ref().map_or(&[], |p| p.graphs.as_slice())
+    }
+
+    /// The pooled tree's branch for a pooled order.
+    pub fn pool_branch(&self, order: RunSortOrder) -> Option<&Arc<BranchManifest>> {
+        self.pool.as_ref().and_then(|p| p.orders.get(&order))
+    }
+
+    /// The events a pooled secondary order holds beyond its branch, sorted by
+    /// its key, which every cursor over that branch merges in (see
+    /// [`crate::format::pool_delta`]).
+    pub fn pool_delta(&self, order: RunSortOrder) -> Option<&Arc<[crate::read::types::OverlayOp]>> {
+        self.pool
+            .as_ref()
+            .and_then(|p| p.deltas.get(&order))
+            .map(|(_, events)| events)
+    }
+
+    /// The tree a scan of one graph in `order` reads: the graph's own branch,
+    /// or — for a pooled graph — the pooled tree in the corresponding pooled
+    /// order, with the graph to filter rows on.
+    ///
+    /// A pooled scan reads GSPO for SPOT and PSOT (one graph's rows are
+    /// contiguous there, and with the graph fixed they come back in SPOT
+    /// order, which for a fixed predicate is PSOT's), and POST/OPST with the
+    /// graph last (value lookups are selective across graphs). In every case
+    /// the rows of the one graph arrive in `order`'s sequence.
+    pub fn graph_tree(&self, g_id: GraphId, order: RunSortOrder) -> Option<GraphTree> {
+        if self.is_pooled(g_id) {
+            let pooled = Self::pooled_order_for(order);
+            return self.pool_branch(pooled).map(|branch| GraphTree {
+                branch: Arc::clone(branch),
+                order: pooled,
+                g_filter: Some(g_id),
+            });
+        }
+        self.dedicated_branch(g_id, order).map(|branch| GraphTree {
+            branch: Arc::clone(branch),
+            order,
+            g_filter: None,
+        })
+    }
+
+    /// The pooled order a single-graph scan in `order` reads (see
+    /// [`Self::graph_tree`]).
+    #[inline]
+    pub fn pooled_order_for(order: RunSortOrder) -> RunSortOrder {
+        match order.base() {
+            RunSortOrder::Spot | RunSortOrder::Psot => RunSortOrder::Gspo,
+            base => base.pooled(),
+        }
+    }
+
+    /// The branch manifest of a graph's own tree for `order` (the default
+    /// graph's included). `None` for a pooled graph: a reader that can scan
+    /// one reads [`Self::graph_tree`] instead, and paths that read a
+    /// graph's leaf metadata whole (the fast paths) decline it.
+    pub fn dedicated_branch(
         &self,
         g_id: GraphId,
         order: RunSortOrder,
@@ -866,15 +1307,13 @@ impl BinaryIndexStore {
             && Arc::ptr_eq(&self.dicts.prefix_trie, &other.dicts.prefix_trie)
     }
 
-    /// Best-effort concurrent prewarm of the remote leaves a `[min_key, max_key]`
+    /// Best-effort concurrent prewarm of the leaves a `[min_key, max_key]`
     /// scan over `order` will touch. Routes via the same `BranchManifest` +
     /// comparator the read path uses, so the warmed leaves are exactly those the
-    /// scan reads. Only warms the disk cache — results are byte-identical.
-    ///
-    /// Only for a store the disk cache serves (see `uses_disk_cache`); leaves
-    /// that resolve to a local path are skipped too (a local read is already
-    /// cheap). Bounded by the shared `budget`; per-leaf failures are logged
-    /// and ignored — the scan fetches them the old way.
+    /// scan reads. Warms the store's local tier ([`ContentStore::prefetch`],
+    /// which a local store ignores) — results are byte-identical. Bounded by
+    /// the shared `budget`; per-leaf failures are logged and ignored — the
+    /// scan fetches them the old way.
     pub async fn prefetch_leaves_for_range(
         &self,
         g_id: GraphId,
@@ -884,101 +1323,57 @@ impl BinaryIndexStore {
         budget: &Arc<tokio::sync::Semaphore>,
     ) {
         use crate::format::run_record_v2::cmp_v2_for_order;
-        use futures::stream::StreamExt;
 
         let Some(cs) = self.cas.as_ref() else {
             return;
         };
-        if !uses_disk_cache(cs.as_ref()) {
-            return;
-        }
-        let Some(branch) = self.branch_for_order(g_id, order) else {
+        let Some(branch) = self.dedicated_branch(g_id, order) else {
             return;
         };
 
         let cmp = cmp_v2_for_order(order);
         let range = branch.find_leaves_in_range(min_key, max_key, cmp);
-
-        let mut seen: std::collections::HashSet<ContentId> = std::collections::HashSet::new();
-        let mut targets: Vec<ContentId> = Vec::new();
-        for entry in &branch.leaves[range] {
-            let cid = &entry.leaf_cid;
-            if cs.resolve_local_path(cid).is_some() {
-                continue;
-            }
-            if seen.insert(cid.clone()) {
-                targets.push(cid.clone());
-            }
-        }
-
-        if targets.is_empty() {
-            return;
-        }
-
-        let width = budget.available_permits().max(1);
-        let target_count = targets.len();
-        let cache_dir = self.cache_dir.clone();
-
-        futures::stream::iter(targets)
-            .for_each_concurrent(width, |cid| {
-                let budget = Arc::clone(budget);
-                let cache_dir = cache_dir.clone();
-                let cs = Arc::clone(cs);
-                async move {
-                    let Ok(_permit) = budget.acquire().await else {
-                        return;
-                    };
-                    if let Err(e) = fetch_cached_bytes_cid(cs.as_ref(), &cid, &cache_dir).await {
-                        tracing::debug!(%cid, error = %e, "range leaf prefetch failed; continuing");
-                    }
-                }
-            })
-            .await;
-
+        let targets = branch.leaves[range]
+            .iter()
+            .map(|entry| entry.leaf_cid.clone());
+        let warmed = prefetch_all(cs, targets, budget, "range leaf").await;
         tracing::debug!(
             g_id,
             ?order,
-            leaves = target_count,
-            width,
+            leaves = warmed,
             "leaf range prefetch complete"
         );
     }
 
-    /// Residency mode: prewarm the reverse-dict leaves that overlay
-    /// translation of the given novelty entries will touch, in one
-    /// concurrent fetch round at load time.
+    /// Residency mode: the reverse-dict leaves that overlay translation of
+    /// the given novelty entries will touch and that are not yet resident,
+    /// for [`Self::prefetch_wants`] to fetch in one concurrent round at load
+    /// time.
     ///
     /// Query-time overlay translation resolves every novelty subject and
     /// string against the persisted reverse trees through SYNC lookups
     /// (`find_subject_id_by_parts` / `find_string_id`); without this
     /// prewarm, each distinct cold reverse-tree leaf costs a retry round on
     /// a residency-mode peer. Routing mirrors the lookups exactly
-    /// (`touched_leaf_addresses` over the same key encodings), and fetching
-    /// goes through the store's fetch-pins contract
-    /// ([`super::need_fetch::fetch_wants`]) — no filesystem involvement, so
-    /// it is wasm-safe. Best-effort: failures are logged by the caller via
-    /// the returned outcome; lookups fall back to the retry loop.
+    /// (`touched_leaf_addresses` over the same key encodings).
     ///
-    /// No-op (returning an empty outcome) outside residency mode.
+    /// Sync and apart from the fetch, so the callers' iterator types stay
+    /// out of the fetch future, which sits on the ledger-load path.
+    ///
+    /// Empty outside residency mode.
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
-    pub async fn prefetch_novelty_reverse_wants<'a>(
+    pub fn novelty_reverse_wants<'a>(
         &self,
         subjects: impl Iterator<Item = (u16, &'a str)>,
         strings: impl Iterator<Item = &'a str>,
-        width: usize,
-    ) -> super::need_fetch::FetchOutcome {
-        use super::need_fetch::{fetch_wants, FetchKind, FetchOutcome, Want};
+    ) -> Vec<super::need_fetch::Want> {
+        use super::need_fetch::{FetchKind, Want};
 
-        let empty = FetchOutcome {
-            wanted: 0,
-            newly_resident: 0,
-            failures: Vec::new(),
-        };
         if !self.residency_mode() {
-            return empty;
+            return Vec::new();
         }
         let Some(cs) = self.cas.as_ref() else {
-            return empty;
+            return Vec::new();
         };
 
         let mut seen: std::collections::HashSet<ContentId> = std::collections::HashSet::new();
@@ -990,8 +1385,9 @@ impl BinaryIndexStore {
                 })
                 .collect();
             for address in tree.touched_leaf_addresses(keys.iter().map(Vec::as_slice)) {
-                if let Some(cid) = tree.remote_leaf_cid(address) {
-                    if cs.resolve_cached_bytes(cid).is_none() && seen.insert(cid.clone()) {
+                if let Some(cid) = tree.leaf_cid(address) {
+                    if !super::need_fetch::is_resident(cs.as_ref(), cid) && seen.insert(cid.clone())
+                    {
                         wants.push(Want {
                             cid: cid.clone(),
                             kind: FetchKind::DictLeaf,
@@ -1001,12 +1397,12 @@ impl BinaryIndexStore {
             }
         }
         if let Some(tree) = self.dicts.string_reverse_tree.as_ref() {
-            // String reverse keys are the raw UTF-8 value bytes (see
-            // `find_string_id`).
+            // The tree keys the values by its own scheme.
             let keys: Vec<&[u8]> = strings.map(str::as_bytes).collect();
             for address in tree.touched_leaf_addresses(keys.iter().copied()) {
-                if let Some(cid) = tree.remote_leaf_cid(address) {
-                    if cs.resolve_cached_bytes(cid).is_none() && seen.insert(cid.clone()) {
+                if let Some(cid) = tree.leaf_cid(address) {
+                    if !super::need_fetch::is_resident(cs.as_ref(), cid) && seen.insert(cid.clone())
+                    {
                         wants.push(Want {
                             cid: cid.clone(),
                             kind: FetchKind::DictLeaf,
@@ -1015,86 +1411,65 @@ impl BinaryIndexStore {
                 }
             }
         }
+        wants
+    }
 
-        if wants.is_empty() {
-            return empty;
+    /// Residency mode: fetch [`Self::novelty_reverse_wants`] into the
+    /// resident tier, `width` at a time, through the store's fetch-pins
+    /// contract ([`super::need_fetch::fetch_wants`]) — no filesystem
+    /// involvement, so it is wasm-safe. Best-effort: failures are logged by
+    /// the caller via the returned outcome; lookups fall back to the retry
+    /// loop.
+    #[cfg(any(target_arch = "wasm32", feature = "residency"))]
+    pub async fn prefetch_wants(
+        &self,
+        wants: Vec<super::need_fetch::Want>,
+        width: usize,
+    ) -> super::need_fetch::FetchOutcome {
+        match self.cas.as_ref() {
+            Some(cs) if !wants.is_empty() => {
+                super::need_fetch::fetch_wants(cs.as_ref(), wants, width).await
+            }
+            _ => super::need_fetch::FetchOutcome {
+                wanted: 0,
+                newly_resident: 0,
+                failures: Vec::new(),
+            },
         }
-        fetch_wants(cs.as_ref(), wants, width).await
     }
 
     /// Best-effort concurrent prewarm of the subject reverse-tree leaves a batch
     /// of `(ns_code, suffix)` reverse lookups will touch. Encodes keys exactly as
     /// [`Self::find_subject_id_by_parts`] does (`subject_reverse_key` over the same
     /// `subject_reverse_tree`), so the warmed leaves are precisely those a
-    /// subsequent serial `reverse_lookup` reads. Only warms the disk cache —
-    /// lookup results are byte-identical.
-    ///
-    /// Remote-only: skipped if there is no CAS or the reverse tree has no disk
-    /// cache dir (a local/in-memory reader is already cheap). Bounded by the
-    /// shared `budget`; per-leaf failures are logged and ignored — the serial
-    /// lookup fetches them the old way.
+    /// subsequent serial `reverse_lookup` reads. Warms the store's local tier
+    /// ([`ContentStore::prefetch`]) — lookup results are byte-identical.
+    /// Bounded by the shared `budget`; per-leaf failures are logged and
+    /// ignored — the serial lookup fetches them the old way.
     pub async fn prefetch_subject_reverse_leaves(
         &self,
         parts: &[(u16, String)],
         budget: &Arc<tokio::sync::Semaphore>,
     ) {
-        use futures::stream::StreamExt;
-
         let Some(cs) = self.cas.as_ref() else {
             return;
         };
         let Some(tree) = self.dicts.subject_reverse_tree.as_ref() else {
             return;
         };
-        let Some(cache_dir) = tree.disk_cache_dir().map(Path::to_path_buf) else {
-            return;
-        };
-
         let keys: Vec<Vec<u8>> = parts
             .iter()
             .map(|(ns_code, suffix)| {
                 crate::dict::reverse_leaf::subject_reverse_key(*ns_code, suffix.as_bytes())
             })
             .collect();
-
-        let mut seen: std::collections::HashSet<ContentId> = std::collections::HashSet::new();
-        let mut targets: Vec<ContentId> = Vec::new();
-        for address in tree.touched_leaf_addresses(keys.iter().map(Vec::as_slice)) {
-            if let Some(cid) = tree.remote_leaf_cid(address) {
-                if seen.insert(cid.clone()) {
-                    targets.push(cid.clone());
-                }
-            }
-        }
-
-        if targets.is_empty() {
-            return;
-        }
-
-        let width = budget.available_permits().max(1);
-        let target_count = targets.len();
-
-        futures::stream::iter(targets)
-            .for_each_concurrent(width, |cid| {
-                let budget = Arc::clone(budget);
-                let cache_dir = cache_dir.clone();
-                let cs = Arc::clone(cs);
-                async move {
-                    let Ok(_permit) = budget.acquire().await else {
-                        return;
-                    };
-                    if let Err(e) = fetch_cached_bytes_cid(cs.as_ref(), &cid, &cache_dir).await {
-                        tracing::debug!(%cid, error = %e, "subject reverse leaf prefetch failed; continuing");
-                    }
-                }
-            })
-            .await;
-
-        tracing::debug!(
-            leaves = target_count,
-            width,
-            "subject reverse leaf prefetch complete"
-        );
+        let targets: Vec<ContentId> = tree
+            .touched_leaf_addresses(keys.iter().map(Vec::as_slice))
+            .into_iter()
+            .filter_map(|address| tree.leaf_cid(address).cloned())
+            .collect();
+        let warmed = prefetch_all(cs, targets, budget, "subject reverse leaf").await;
+        tracing::debug!(leaves = warmed, "subject reverse leaf prefetch complete");
     }
 
     fn note_remote_leaf_open(&self, leaf_cid: &ContentId) -> usize {
@@ -1104,27 +1479,23 @@ impl BinaryIndexStore {
         *count
     }
 
-    /// Fetch leaf bytes by CID: local path first, then CAS with caching.
-    /// Leaf bytes served from the shared mmap cache when the leaf is on
-    /// local disk (or promoted to the disk cache), falling back to an owned
-    /// read for remote leaves. Point-lookup scan lanes read whole leaves
-    /// through this instead of [`Self::get_leaf_bytes_sync`], which copies
-    /// the full file into a fresh `Vec` on every call.
-    pub fn get_leaf_bytes_shared(&self, leaf_cid: &ContentId) -> io::Result<SharedLeafBytes> {
+    /// Whole leaf bytes: the shared mapping or the store's own bytes when the
+    /// leaf is on this machine, else fetched. Point-lookup scan lanes read
+    /// whole leaves through this; a local leaf is mapped once and shared
+    /// through the [`LeafletCache`] rather than read per call.
+    pub fn get_leaf_bytes_shared(&self, leaf_cid: &ContentId) -> io::Result<ContentBytes> {
         #[cfg(any(target_arch = "wasm32", feature = "residency"))]
         if self.residency_mode() {
-            return self
-                .resident_leaf_bytes(leaf_cid, super::need_fetch::FetchKind::IndexLeaf)
-                .map(SharedLeafBytes::Shared);
+            return self.resident_leaf_bytes(leaf_cid, super::need_fetch::FetchKind::IndexLeaf);
         }
         self.get_leaf_bytes_shared_native(leaf_cid)
     }
 
     /// True when the content store carries a sync residency tier (it exposes
     /// a miss register): sync reads are then served exclusively from
-    /// `resolve_cached_bytes` + `NeedFetch` misses, never the filesystem or
-    /// bridge tiers. Always true for browser stores; native stores opt in
-    /// (tests) by exposing a register.
+    /// `get_local` + `NeedFetch` misses, never the filesystem or bridge
+    /// tiers. Always true for browser stores; native stores opt in (tests)
+    /// by exposing a register.
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
     pub(crate) fn residency_mode(&self) -> bool {
         self.residency_mode
@@ -1137,16 +1508,16 @@ impl BinaryIndexStore {
         self.cas.as_ref()
     }
 
-    /// Residency tier: serve `cid` from the content store's
-    /// `resolve_cached_bytes` or surface a typed [`super::need_fetch::NeedFetch`]
-    /// miss (recorded in the store's miss register) for an async caller to
-    /// fetch and retry. No I/O, no blocking.
+    /// Residency tier: serve `cid` from the content store's `get_local` or
+    /// surface a typed [`super::need_fetch::NeedFetch`] miss (recorded in the
+    /// store's miss register) for an async caller to fetch and retry. No
+    /// I/O, no blocking.
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
     fn resident_leaf_bytes(
         &self,
         cid: &ContentId,
         kind: super::need_fetch::FetchKind,
-    ) -> io::Result<Arc<[u8]>> {
+    ) -> io::Result<ContentBytes> {
         let cs = self
             .cas
             .as_ref()
@@ -1154,108 +1525,107 @@ impl BinaryIndexStore {
         super::need_fetch::resident_or_need_fetch(cs.as_ref(), cid, kind)
     }
 
-    fn get_leaf_bytes_shared_native(&self, leaf_cid: &ContentId) -> io::Result<SharedLeafBytes> {
+    fn get_leaf_bytes_shared_native(&self, leaf_cid: &ContentId) -> io::Result<ContentBytes> {
+        let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref());
         if let Some(cs) = self.cas.as_ref() {
-            let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref());
-            let mut local = cs.resolve_local_path(leaf_cid);
-            if local.is_none() && uses_disk_cache(cs.as_ref()) {
-                let promoted = self.cache_dir.join(leaf_cid.to_string());
-                if promoted.exists() {
-                    local = Some(promoted);
-                }
-            }
-            if let Some(path) = local {
-                let load = || -> io::Result<Arc<memmap2::Mmap>> {
-                    let file = std::fs::File::open(&path)?;
-                    // SAFETY: leaf files are immutable, content-addressed
-                    // CAS artifacts — never modified after write.
-                    Ok(Arc::new(unsafe { memmap2::Mmap::map(&file)? }))
-                };
-                let result = if let Some(cache) = &self.leaflet_cache {
-                    cache.try_get_or_load_leaf_mmap(leaf_id, load)
-                } else {
-                    load()
-                };
-                match result {
-                    Ok(mmap) => return Ok(SharedLeafBytes::Mmap(mmap)),
-                    // Path raced away (GC/promotion churn): fall back to the
-                    // owned read, which retries resolution from scratch.
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            if let Some(bytes) = cs.resolve_cached_bytes(leaf_cid) {
-                return Ok(SharedLeafBytes::Shared(bytes));
+            if let Some(bytes) = self.local_leaf_bytes(cs, leaf_cid, leaf_id)? {
+                return Ok(bytes);
             }
         }
-        self.get_leaf_bytes_sync(leaf_cid)
-            .map(SharedLeafBytes::Owned)
+        self.fetch_whole_leaf(leaf_cid, leaf_id)
     }
 
-    pub fn get_leaf_bytes_sync(&self, leaf_cid: &ContentId) -> io::Result<Vec<u8>> {
+    /// A leaf's bytes when they are on this machine: the shared cache entry
+    /// or the store's local tier (for a remote store, its disk cache). `None`
+    /// means the leaf has to be fetched.
+    ///
+    /// Bytes the store already shares (memory storage) are returned as they
+    /// are; caching them again would charge the budget for memory the store
+    /// holds anyway. Mapped and heap bytes enter the cache, so a local leaf is
+    /// opened and mapped once rather than per read. The lookup runs outside
+    /// the cache's single-flight loader: nothing here fetches over the
+    /// sync→async bridge, and the loader's `block_in_place` would otherwise
+    /// be paid on every open of a leaf the cache never holds. The exception
+    /// is a store whose local reads decrypt: there the loader runs the read
+    /// once per leaf, off the async worker, however many cursors open it.
+    fn local_leaf_bytes(
+        &self,
+        cs: &Arc<dyn ContentStore>,
+        leaf_cid: &ContentId,
+        leaf_id: u128,
+    ) -> io::Result<Option<ContentBytes>> {
+        if let Some(cache) = &self.leaflet_cache {
+            if cs.costly_local_reads() {
+                return cache.try_get_or_load_leaf_bytes(leaf_id, || {
+                    cs.get_local(leaf_cid).map_err(storage_io_error)
+                });
+            }
+            if let Some(bytes) = cache.get_leaf_bytes(leaf_id) {
+                return Ok(Some(bytes));
+            }
+        }
+        let Some(bytes) = cs.get_local(leaf_cid).map_err(storage_io_error)? else {
+            return Ok(None);
+        };
+        if matches!(bytes, ContentBytes::Shared(_)) {
+            return Ok(Some(bytes));
+        }
+        Ok(Some(match &self.leaflet_cache {
+            Some(cache) => cache.get_or_insert_leaf_bytes(leaf_id, bytes),
+            None => bytes,
+        }))
+    }
+
+    pub fn get_leaf_bytes_sync(&self, leaf_cid: &ContentId) -> io::Result<ContentBytes> {
         #[cfg(any(target_arch = "wasm32", feature = "residency"))]
         if self.residency_mode() {
-            return self
-                .resident_leaf_bytes(leaf_cid, super::need_fetch::FetchKind::IndexLeaf)
-                .map(|bytes| bytes.to_vec());
+            return self.resident_leaf_bytes(leaf_cid, super::need_fetch::FetchKind::IndexLeaf);
         }
         self.get_leaf_bytes_sync_native(leaf_cid)
     }
 
-    fn get_leaf_bytes_sync_native(&self, leaf_cid: &ContentId) -> io::Result<Vec<u8>> {
+    fn get_leaf_bytes_sync_native(&self, leaf_cid: &ContentId) -> io::Result<ContentBytes> {
         let cs = self
             .cas
             .as_ref()
             .ok_or_else(|| io::Error::other("no content store"))?;
-
-        // Try local path first.
-        if let Some(local_path) = cs.resolve_local_path(leaf_cid) {
-            match std::fs::read(&local_path) {
-                Ok(bytes) => return Ok(bytes),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    tracing::debug!(
-                        path = %local_path.display(),
-                        leaf = %leaf_cid,
-                        "local leaf path disappeared during read; falling back to remote fetch"
-                    );
-                }
-                Err(err) => return Err(err),
-            }
+        if let Some(bytes) = cs.get_local(leaf_cid).map_err(storage_io_error)? {
+            return Ok(bytes);
         }
-
-        // Bytes the store holds in memory: one copy into the owned buffer
-        // this returns. The shared readers borrow them instead.
-        if let Some(bytes) = cs.resolve_cached_bytes(leaf_cid) {
-            return Ok(bytes.to_vec());
-        }
-
-        self.fetch_remote_leaf_whole(cs, leaf_cid)
-    }
-
-    /// The whole leaf through the disk cache: a cached copy when present,
-    /// else one store GET persisted there, shared by concurrent callers.
-    /// Stores the cache must not serve are read directly, still coalesced.
-    fn fetch_remote_leaf_whole(
-        &self,
-        cs: &Arc<dyn ContentStore>,
-        leaf_cid: &ContentId,
-    ) -> io::Result<Vec<u8>> {
+        // Fetch over the sync→async bridge without deadlocking current-thread
+        // runtimes.
         let cs = Arc::clone(cs);
         let cid = leaf_cid.clone();
-        let cache_dir = self.cache_dir.clone();
         let timeout = cas_sync_timeout();
         run_sync_on_runtime(async move {
-            let fut = fetch_cached_bytes_cid(cs.as_ref(), &cid, &cache_dir);
-            match timeout {
-                Some(dur) => tokio::time::timeout(dur, fut).await.map_err(|_| {
-                    io::Error::other(format!(
-                        "CAS fetch timed out after {}ms (cid={})",
-                        dur.as_millis(),
-                        cid
-                    ))
-                })?,
-                None => fut.await,
+            let fut = cs.get(&cid);
+            if let Some(dur) = timeout {
+                tokio::time::timeout(dur, fut)
+                    .await
+                    .map_err(|_| {
+                        io::Error::other(format!(
+                            "CAS fetch timed out after {}ms (cid={})",
+                            dur.as_millis(),
+                            cid
+                        ))
+                    })?
+                    .map_err(|e| io::Error::other(format!("CAS fetch failed: {e}")))
+            } else {
+                fut.await
+                    .map_err(|e| io::Error::other(format!("CAS fetch failed: {e}")))
             }
+        })
+    }
+
+    /// Fetch a remote leaf whole and keep it in the cache, so later opens
+    /// neither fetch nor range-read it. Whatever backs the fetched bytes,
+    /// the store does not serve them locally, so the cache is what holds
+    /// them.
+    fn fetch_whole_leaf(&self, leaf_cid: &ContentId, leaf_id: u128) -> io::Result<ContentBytes> {
+        let bytes = self.get_leaf_bytes_sync(leaf_cid)?;
+        Ok(match &self.leaflet_cache {
+            Some(cache) => cache.get_or_insert_leaf_bytes(leaf_id, bytes),
+            None => bytes,
         })
     }
 
@@ -1263,12 +1633,13 @@ impl BinaryIndexStore {
 
     /// Open a leaf for reading, choosing the optimal access strategy.
     ///
-    /// - Local filesystem: returns `FullBlobLeafHandle` (OS page cache is optimal)
-    /// - Held in memory by the store: returns `SharedBlobLeafHandle` (borrowed,
-    ///   no copy)
-    /// - Cached locally: returns `FullBlobLeafHandle` (read from disk cache)
-    /// - Remote (S3/etc): returns `RangeReadLeafHandle` (header+dir only, lazy
-    ///   column fetch via byte-range reads)
+    /// - On this machine (a local file, the store's memory, or a copy
+    ///   promoted into the disk cache): a `FullBlobLeafHandle` over the
+    ///   shared bytes, with the directory shared through the cache.
+    /// - Remote (S3/etc): a `RangeReadLeafHandle` (header+dir only, lazy
+    ///   column fetch via byte-range reads), promoted to a whole-blob fetch
+    ///   once the leaf is opened again — or at once, for a store that
+    ///   cannot read ranges without fetching the whole object.
     pub fn open_leaf_handle(
         &self,
         leaf_cid: &ContentId,
@@ -1298,9 +1669,8 @@ impl BinaryIndexStore {
 
     /// Residency-mode leaf open: whole leaf (and sidecar when replaying)
     /// must be resident; a miss surfaces as `NeedFetch` and is recorded in
-    /// the miss register. The local-path/mmap and range-read tiers are
-    /// bypassed — on wasm there is no filesystem, and the residency tier
-    /// holds full blobs.
+    /// the miss register. The local and range-read tiers are bypassed — on
+    /// wasm there is no filesystem, and the residency tier holds full blobs.
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
     fn open_resident_leaf_handle(
         &self,
@@ -1317,7 +1687,7 @@ impl BinaryIndexStore {
             }
             _ => None,
         };
-        Ok(Box::new(super::leaf_access::SharedBlobLeafHandle::new(
+        Ok(Box::new(super::leaf_access::FullBlobLeafHandle::new(
             bytes, sidecar, leaf_id,
         )?))
     }
@@ -1329,9 +1699,7 @@ impl BinaryIndexStore {
         need_replay: bool,
         remote_fetch: RemoteLeafFetch,
     ) -> io::Result<Box<dyn super::leaf_access::LeafHandle>> {
-        use super::leaf_access::{
-            fetch_header_and_directory, FullBlobLeafHandle, RangeReadLeafHandle,
-        };
+        use super::leaf_access::{fetch_header_and_directory, RangeReadLeafHandle};
         let cs = self
             .cas
             .as_ref()
@@ -1339,53 +1707,29 @@ impl BinaryIndexStore {
 
         let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref());
 
-        // Fast path 0: the mapping is already shared through the cache, so no
-        // path needs resolving. Both local and promoted leaves land in the same
-        // cache under the same key, and the `stat` behind `resolve_local_path`
-        // was a tenth of a wide nested-loop probe once every leaf it touched
-        // was warm.
-        if let Some(mmap) = self
-            .leaflet_cache
-            .as_ref()
-            .and_then(|cache| cache.get_leaf_mmap(leaf_id))
-        {
-            return self.leaf_handle_from_mmap(mmap, leaf_id, sidecar_cid, need_replay);
+        if let Some(source) = self.local_leaf_source(cs, leaf_cid, leaf_id, true)? {
+            return self.leaf_handle_from_source(
+                cs,
+                leaf_cid,
+                leaf_id,
+                source,
+                sidecar_cid,
+                need_replay,
+            );
+        }
+        if let Some(bytes) = self.local_leaf_bytes(cs, leaf_cid, leaf_id)? {
+            return self.leaf_handle_from_bytes(bytes, leaf_id, sidecar_cid, need_replay);
         }
 
-        // Fast path 1: local filesystem — mmap so the raw bytes stay in OS page
-        // cache (only touched pages fault in) with the directory served from the
-        // shared cache. Avoids copying the whole (possibly grown) leaf blob and
-        // re-decoding its directory on every read.
-        if let Some(local_path) = cs.resolve_local_path(leaf_cid) {
-            return self.open_mmapped_leaf(&local_path, leaf_id, sidecar_cid, need_replay);
-        }
-
-        // Fast path 1b: the store holds the bytes in memory — borrow them,
-        // with the directory shared through the cache as for a mapped leaf.
-        if let Some(bytes) = cs.resolve_cached_bytes(leaf_cid) {
-            return self.leaf_handle_from_resident(bytes, leaf_id, sidecar_cid, need_replay);
-        }
-
-        // Fast path 2: locally cached (remote-promoted) — same mmap path; a
-        // missing cache file falls through to the range-read paths below.
-        // Skipped for a store the cache does not serve.
-        if uses_disk_cache(cs.as_ref()) {
-            let cache_path = self.cache_dir.join(leaf_cid.to_string());
-            match self.open_mmapped_leaf(&cache_path, leaf_id, sidecar_cid, need_replay) {
-                Ok(handle) => return Ok(handle),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
-
-        if remote_fetch == RemoteLeafFetch::Whole {
+        // The whole-leaf policy, and a store whose range reads fetch the whole
+        // object anyway, fetch a leaf whole on its first open.
+        if remote_fetch == RemoteLeafFetch::Whole || !cs.supports_ranged_reads() {
             tracing::debug!(leaf = %leaf_cid, need_replay, source = "remote_whole", "binary leaf open");
-            let bytes = self.fetch_remote_leaf_whole(cs, leaf_cid)?;
-            return self.leaf_handle_from_resident(bytes.into(), leaf_id, sidecar_cid, need_replay);
+            let bytes = self.fetch_whole_leaf(leaf_cid, leaf_id)?;
+            return self.leaf_handle_from_bytes(bytes, leaf_id, sidecar_cid, need_replay);
         }
 
         let touch_count = self.note_remote_leaf_open(leaf_cid);
-
         // A directory-only open (`open_leaf_dir`) caches the directory in the
         // leaflet cache, keyed by the leaf's content id: it is the directory a
         // second fetch would return.
@@ -1400,23 +1744,21 @@ impl BinaryIndexStore {
                     .and_then(|cache| cache.get_leaf_dir(leaf_id))
                     .map(|dir| (*dir).clone())
             });
+
+        // A leaf opened again is fetched whole rather than range-read again.
+        if known_dir.is_some() && touch_count >= HOT_REMOTE_LEAF_PROMOTION_TOUCHES {
+            tracing::debug!(
+                leaf = %leaf_cid,
+                need_replay,
+                source = "remote_whole",
+                touch_count,
+                "fetching remote leaf whole"
+            );
+            let bytes = self.fetch_whole_leaf(leaf_cid, leaf_id)?;
+            return self.leaf_handle_from_bytes(bytes, leaf_id, sidecar_cid, need_replay);
+        }
+
         if let Some(dir) = known_dir {
-            if touch_count >= HOT_REMOTE_LEAF_PROMOTION_TOUCHES {
-                tracing::debug!(
-                    leaf = %leaf_cid,
-                    need_replay,
-                    source = "remote_promote_disk",
-                    touch_count,
-                    "promoting hot remote leaf to disk cache"
-                );
-                let bytes = self.get_leaf_bytes_sync(leaf_cid)?;
-                let sidecar = if need_replay {
-                    self.fetch_sidecar_bytes_sync(sidecar_cid)?
-                } else {
-                    None
-                };
-                return Ok(Box::new(FullBlobLeafHandle::new(bytes, sidecar, leaf_id)?));
-            }
             let sc_cid = if need_replay {
                 sidecar_cid.cloned()
             } else {
@@ -1427,10 +1769,8 @@ impl BinaryIndexStore {
                 dir.clone(),
                 dir.payload_base as u64,
                 leaf_id,
-                Arc::new(ContentStoreRangeFetcher::new(
-                    Arc::clone(cs),
-                    self.cache_dir.clone(),
-                )) as Arc<dyn super::leaf_access::RangeReadFetcher>,
+                Arc::new(ContentStoreRangeFetcher::new(Arc::clone(cs)))
+                    as Arc<dyn super::leaf_access::RangeReadFetcher>,
                 sc_cid,
             )));
         }
@@ -1443,17 +1783,14 @@ impl BinaryIndexStore {
             touch_count,
             "binary leaf open"
         );
-        let fetcher = Arc::new(ContentStoreRangeFetcher::new(
-            Arc::clone(cs),
-            self.cache_dir.clone(),
-        ));
+        let fetcher = Arc::new(ContentStoreRangeFetcher::new(Arc::clone(cs)));
 
         let (dir, payload_base, whole) = fetch_header_and_directory(fetcher.as_ref(), leaf_cid)?;
         self.remote_leaf_metadata
             .write()
             .insert(leaf_cid.clone(), dir.clone());
         if let Some(bytes) = whole {
-            return self.leaf_handle_from_resident(bytes.into(), leaf_id, sidecar_cid, need_replay);
+            return self.leaf_handle_from_bytes(bytes.into(), leaf_id, sidecar_cid, need_replay);
         }
 
         let sc_cid = if need_replay {
@@ -1472,83 +1809,95 @@ impl BinaryIndexStore {
         )))
     }
 
-    /// Open just a leaf's decoded directory — no column payload access.
+    /// A leaf on this machine read by range, for a store whose whole-leaf
+    /// local read decrypts the leaf: only the segments a read touches are
+    /// decrypted, and the leaf is never held whole. `None` when the store
+    /// reads the leaf whole (an older envelope), or the leaf is not here.
     ///
-    /// For directory-only walks (metadata counts, leaflet skips) this reads
-    /// only the header+directory prefix (a few KB) instead of the full leaf
-    /// blob, regardless of whether the leaf is local, disk-cached, or remote
-    /// (`ContentStoreRangeFetcher` resolves locality with positional reads).
-    /// Decoded directories are cached in the shared [`LeafletCache`] keyed by
-    /// leaf CID — content-addressed, so entries never go stale.
-    ///
-    /// Open a local (or locally-cached) leaf via mmap, with the decoded
-    /// directory served from the shared `LeafletCache`. The raw bytes stay in OS
-    /// page cache (only touched pages fault in) — no whole-blob copy, and the
-    /// directory is parsed once per leaf CID. See [`super::leaf_access::MmapLeafHandle`].
-    fn open_mmapped_leaf(
+    /// With `keep`, the source enters the cache, so a leaf is opened (mapped,
+    /// its key derived) once rather than per open; a directory walk that
+    /// touches many leaves it never scans passes `false`. A leaf the cache
+    /// already holds whole is read from that.
+    fn local_leaf_source(
         &self,
-        path: &Path,
+        cs: &Arc<dyn ContentStore>,
+        leaf_cid: &ContentId,
         leaf_id: u128,
-        sidecar_cid: Option<&ContentId>,
-        need_replay: bool,
-    ) -> io::Result<Box<dyn super::leaf_access::LeafHandle>> {
-        // SAFETY: leaf files are immutable, content-addressed CAS artifacts —
-        // never modified after write, so the mapping's bytes are stable.
-        // The mapping is created once per leaf and shared through the cache:
-        // the open+mmap (and later munmap) syscall cycle dominated the fixed
-        // cost of an indexed point lookup. `Mmap` does not hold the file
-        // descriptor, so cached mappings cost address space, not fds.
-        let load = || -> io::Result<Arc<memmap2::Mmap>> {
-            let file = std::fs::File::open(path)?;
-            Ok(Arc::new(unsafe { memmap2::Mmap::map(&file)? }))
+        keep: bool,
+    ) -> io::Result<Option<Arc<dyn fluree_db_core::RangeSource>>> {
+        if !cs.costly_local_reads() {
+            return Ok(None);
+        }
+        if let Some(cache) = &self.leaflet_cache {
+            if let Some(source) = cache.get_ranged_leaf(leaf_id) {
+                return Ok(Some(source));
+            }
+            if cache.get_leaf_bytes(leaf_id).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(source) = cs.get_local_ranged(leaf_cid).map_err(storage_io_error)? else {
+            return Ok(None);
         };
-        let mmap = if let Some(cache) = &self.leaflet_cache {
-            cache.try_get_or_load_leaf_mmap(leaf_id, load)?
-        } else {
-            load()?
-        };
-        self.leaf_handle_from_mmap(mmap, leaf_id, sidecar_cid, need_replay)
+        Ok(Some(match &self.leaflet_cache {
+            Some(cache) if keep => {
+                // Its decrypted units are kept too, so a reader that loads
+                // columns without the decoded cache does not decrypt again.
+                let source: Arc<dyn fluree_db_core::RangeSource> = Arc::new(
+                    super::cached_units::CachedUnits::new(source, Arc::clone(cache)),
+                );
+                cache.get_or_insert_ranged_leaf(leaf_id, source)
+            }
+            _ => source,
+        }))
     }
 
-    /// Build the handle for a leaf whose bytes are already mapped, sharing
-    /// the decoded directory through the cache.
-    fn leaf_handle_from_mmap(
+    /// The handle for a leaf read by range from a local source, its
+    /// directory shared through the cache like a whole leaf's.
+    fn leaf_handle_from_source(
         &self,
-        mmap: Arc<memmap2::Mmap>,
+        cs: &Arc<dyn ContentStore>,
+        leaf_cid: &ContentId,
         leaf_id: u128,
+        source: Arc<dyn fluree_db_core::RangeSource>,
         sidecar_cid: Option<&ContentId>,
         need_replay: bool,
     ) -> io::Result<Box<dyn super::leaf_access::LeafHandle>> {
-        // Content-addressed directory: parse once per leaf CID, reused across
-        // opens. `leaf_id` == xxh3_128(leaf_cid) is the same key `open_leaf_dir`
-        // and warm-on-write use.
-        let dir = if let Some(cache) = &self.leaflet_cache {
-            cache.try_get_or_load_leaf_dir(leaf_id, || {
-                let header = crate::format::leaf::decode_leaf_header_v3(&mmap[..])?;
-                crate::format::leaf::decode_leaf_dir_v3_with_base(&mmap[..], &header).map(Arc::new)
-            })?
-        } else {
-            let header = crate::format::leaf::decode_leaf_header_v3(&mmap[..])?;
-            Arc::new(crate::format::leaf::decode_leaf_dir_v3_with_base(
-                &mmap[..],
-                &header,
-            )?)
+        let read_unit = source.read_unit();
+        let fetcher: Arc<dyn super::leaf_access::RangeReadFetcher> = Arc::new(
+            LocalSourceFetcher::new(leaf_cid.clone(), source, Arc::clone(cs)),
+        );
+        let load_dir = || {
+            super::leaf_access::fetch_header_and_directory(fetcher.as_ref(), leaf_cid)
+                .map(|(dir, _, _)| Arc::new(dir))
+        };
+        let dir = match &self.leaflet_cache {
+            Some(cache) => cache.try_get_or_load_leaf_dir(leaf_id, load_dir)?,
+            None => load_dir()?,
         };
         let sidecar = if need_replay {
-            self.fetch_sidecar_bytes_sync(sidecar_cid)?
+            sidecar_cid.cloned()
         } else {
             None
         };
-        Ok(Box::new(super::leaf_access::MmapLeafHandle::new(
-            mmap, dir, sidecar, leaf_id,
-        )))
+        Ok(Box::new(
+            super::leaf_access::RangeReadLeafHandle::over_local_source(
+                leaf_cid.clone(),
+                dir,
+                leaf_id,
+                fetcher,
+                sidecar,
+                read_unit,
+            ),
+        ))
     }
 
-    /// Build the handle for a leaf whose bytes the store holds in memory,
-    /// sharing the decoded directory through the cache.
-    fn leaf_handle_from_resident(
+    /// Build the handle for a leaf whose bytes are on this machine, sharing
+    /// the decoded directory through the cache: content-addressed, so it is
+    /// parsed once per leaf CID however many times the leaf is opened.
+    fn leaf_handle_from_bytes(
         &self,
-        bytes: Arc<[u8]>,
+        bytes: ContentBytes,
         leaf_id: u128,
         sidecar_cid: Option<&ContentId>,
         need_replay: bool,
@@ -1563,25 +1912,40 @@ impl BinaryIndexStore {
             decode()?
         };
         let sidecar = if need_replay {
-            self.fetch_sidecar_bytes_sync(sidecar_cid)?.map(Arc::from)
+            self.fetch_sidecar_bytes_sync(sidecar_cid)?
         } else {
             None
         };
-        Ok(Box::new(
-            super::leaf_access::SharedBlobLeafHandle::with_dir(bytes, dir, sidecar, leaf_id),
-        ))
+        Ok(Box::new(super::leaf_access::FullBlobLeafHandle::with_dir(
+            bytes, dir, sidecar, leaf_id,
+        )))
     }
 
-    /// Callers that may need `load_columns` must use [`Self::open_leaf_handle`].
+    /// Open just a leaf's decoded directory — no column payload access.
+    ///
+    /// For directory-only walks (metadata counts, leaflet skips). Decoded
+    /// directories are cached in the shared [`LeafletCache`] keyed by leaf
+    /// CID — content-addressed, so entries never go stale. Callers that may
+    /// need `load_columns` must use [`Self::open_leaf_handle`].
     pub fn open_leaf_dir(&self, leaf_cid: &ContentId) -> io::Result<Arc<DecodedLeafDirV3>> {
         let key = xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref());
         if let Some(cache) = &self.leaflet_cache {
-            return cache.try_get_or_load_leaf_dir(key, || self.load_leaf_dir_uncached(leaf_cid));
+            return cache
+                .try_get_or_load_leaf_dir(key, || self.load_leaf_dir_uncached(leaf_cid, key));
         }
-        self.load_leaf_dir_uncached(leaf_cid)
+        self.load_leaf_dir_uncached(leaf_cid, key)
     }
 
-    fn load_leaf_dir_uncached(&self, leaf_cid: &ContentId) -> io::Result<Arc<DecodedLeafDirV3>> {
+    /// A local leaf's directory is decoded from its bytes without entering
+    /// them into the cache: a directory walk touches many leaves it never
+    /// scans, and only the header and directory pages of each are read. A
+    /// remote leaf's directory comes from a prefix range read, so the walk
+    /// never downloads column payloads.
+    fn load_leaf_dir_uncached(
+        &self,
+        leaf_cid: &ContentId,
+        leaf_id: u128,
+    ) -> io::Result<Arc<DecodedLeafDirV3>> {
         // A prior full open may already have memoized this remote leaf's
         // directory — reuse it rather than re-fetching.
         if let Some(dir) = self.remote_leaf_metadata.read().get(leaf_cid) {
@@ -1591,7 +1955,31 @@ impl BinaryIndexStore {
             .cas
             .as_ref()
             .ok_or_else(|| io::Error::other("no content store"))?;
-        let fetcher = ContentStoreRangeFetcher::new(Arc::clone(cs), self.cache_dir.clone());
+        if let Some(source) = self.local_leaf_source(cs, leaf_cid, leaf_id, false)? {
+            let fetcher = LocalSourceFetcher::new(leaf_cid.clone(), source, Arc::clone(cs));
+            let (dir, _, _) = super::leaf_access::fetch_header_and_directory(&fetcher, leaf_cid)?;
+            return Ok(Arc::new(dir));
+        }
+        let local = match self
+            .leaflet_cache
+            .as_ref()
+            .and_then(|cache| cache.get_leaf_bytes(leaf_id))
+        {
+            Some(bytes) => Some(bytes),
+            None => cs.get_local(leaf_cid).map_err(storage_io_error)?,
+        };
+        let local = match local {
+            Some(bytes) => Some(bytes),
+            // Range reads that fetch the whole leaf anyway: fetch it once.
+            None if !cs.supports_ranged_reads() => Some(self.fetch_whole_leaf(leaf_cid, leaf_id)?),
+            None => None,
+        };
+        if let Some(bytes) = local {
+            let header = crate::format::leaf::decode_leaf_header_v3(&bytes)?;
+            return crate::format::leaf::decode_leaf_dir_v3_with_base(&bytes, &header)
+                .map(Arc::new);
+        }
+        let fetcher = ContentStoreRangeFetcher::new(Arc::clone(cs));
         let (dir, _, _) = super::leaf_access::fetch_header_and_directory(&fetcher, leaf_cid)?;
         Ok(Arc::new(dir))
     }
@@ -1604,7 +1992,7 @@ impl BinaryIndexStore {
     pub fn fetch_sidecar_bytes_sync(
         &self,
         sidecar_cid: Option<&ContentId>,
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> io::Result<Option<ContentBytes>> {
         let sc_cid = match sidecar_cid {
             Some(cid) => cid,
             None => return Ok(None),
@@ -1613,10 +2001,9 @@ impl BinaryIndexStore {
         if self.residency_mode() {
             return self
                 .resident_leaf_bytes(sc_cid, super::need_fetch::FetchKind::HistorySidecar)
-                .map(|bytes| Some(bytes.to_vec()));
+                .map(Some);
         }
-        let bytes = self.get_leaf_bytes_sync(sc_cid)?;
-        Ok(Some(bytes))
+        self.get_leaf_bytes_sync(sc_cid).map(Some)
     }
 
     // ── Value decoding ─────────────────────────────────────────────
@@ -1644,6 +2031,7 @@ impl BinaryIndexStore {
             DecodeKind::Bool => Ok(FlakeValue::Boolean(o_key != 0)),
             DecodeKind::I64 => Ok(FlakeValue::Long(key.decode_i64())),
             DecodeKind::F64 => Ok(FlakeValue::Double(key.decode_f64())),
+            DecodeKind::Decimal => Ok(FlakeValue::Decimal(Box::new(key.decode_decimal()))),
             // The temporal types own their canonical form; building them from
             // the key directly is what makes an indexed value identical to the
             // same value parsed from a commit (see fluree_db_core::temporal).
@@ -1811,6 +2199,7 @@ impl BinaryIndexStore {
             DecodeKind::SpatialArena => Err(io::Error::other(
                 "spatial arena decode not yet implemented in V6",
             )),
+            DecodeKind::TripleTermDict => self.decode_triple_term(o_key),
         }
     }
 
@@ -1954,14 +2343,14 @@ impl BinaryIndexStore {
     ///   predicate without a list index (all share `o_i = LIST_INDEX_NONE`),
     ///   so `(s, p, o_i)` alone is not unique.
     ///
-    /// `o_i` should be `u32::MAX` (`LIST_INDEX_NONE`) for non-list
+    /// `o_i` should be `LIST_INDEX_NONE` for non-list
     /// vector facts.
     pub fn find_vector_handle_by_fact(
         self: &Arc<Self>,
         g_id: GraphId,
         s_id: u64,
         p_id: u32,
-        o_i: u32,
+        o_i: u64,
         value: &[f32],
     ) -> io::Result<Option<u32>> {
         use crate::format::run_record::RunSortOrder;
@@ -1969,9 +2358,8 @@ impl BinaryIndexStore {
         use crate::read::column_types::{BinaryFilter, ColumnProjection, ColumnSet};
         use fluree_db_core::o_type::OType;
 
-        let branch = match self.branch_for_order(g_id, RunSortOrder::Spot) {
-            Some(b) => Arc::clone(b),
-            None => return Ok(None),
+        let Some(tree) = self.graph_tree(g_id, RunSortOrder::Spot) else {
+            return Ok(None);
         };
         let arena = self
             .graph_indexes
@@ -1983,13 +2371,27 @@ impl BinaryIndexStore {
             p_id: Some(p_id),
             o_type: Some(OType::VECTOR.as_u16()),
             o_i: Some(o_i),
+            g_id: tree.g_filter,
             ..Default::default()
         };
-        let projection = ColumnProjection::for_scan(ColumnSet::EMPTY, false, RunSortOrder::Spot);
-        let mut cursor = BinaryCursor::scan_all(
+        let projection = ColumnProjection::for_scan(ColumnSet::EMPTY, false, tree.order);
+        // The fact's (graph, subject, predicate) run; the graph bounds only
+        // the pooled tree's keys.
+        let bound = |low: bool| crate::format::run_record_v2::RunRecordV2 {
+            s_id: fluree_db_core::subject_id::SubjectId(s_id),
+            o_key: if low { 0 } else { u64::MAX },
+            p_id,
+            t: if low { 0 } else { u32::MAX },
+            o_i: if low { 0 } else { u64::MAX },
+            o_type: if low { 0 } else { u16::MAX },
+            g_id,
+        };
+        let mut cursor = BinaryCursor::new(
             Arc::clone(self),
-            RunSortOrder::Spot,
-            branch,
+            tree.order,
+            tree.branch,
+            &bound(true),
+            &bound(false),
             filter,
             projection,
         );
@@ -1999,7 +2401,7 @@ impl BinaryIndexStore {
                 if batch.s_id.get(i) == s_id
                     && batch.p_id.get(i) == p_id
                     && batch.o_type.get_or(i, 0) == OType::VECTOR.as_u16()
-                    && batch.o_i.get_or(i, u32::MAX) == o_i
+                    && batch.o_i.get_or(i, LIST_INDEX_NONE) == o_i
                 {
                     let candidate_handle = batch.o_key.get(i) as u32;
                     if let Some(arena) = arena {
@@ -2237,6 +2639,19 @@ impl BinaryIndexStore {
         })
     }
 
+    /// Persisted p_ids of the predicates wildcard scans hide
+    /// ([`fluree_db_core::is_scan_hidden_predicate`]). Empty unless the
+    /// ledger's history holds legacy annotation bundles, so a
+    /// variable-predicate scan of any other ledger checks no row.
+    pub fn scan_hidden_p_ids(&self) -> &[u32] {
+        self.scan_hidden_p_ids.get_or_init(|| {
+            fluree_vocab::reifies_iris::ALL
+                .iter()
+                .filter_map(|iri| self.find_predicate_id(iri))
+                .collect()
+        })
+    }
+
     /// The persisted subject id of predicate `p_id`'s IRI: `Some` when that
     /// IRI is also a subject or a ref object in this index, `None` when it is
     /// only ever a predicate (or `p_id` is not a persisted predicate).
@@ -2409,6 +2824,7 @@ impl BinaryIndexStore {
             OType::XSD_DOUBLE => Some(Sid::new(namespaces::XSD, xsd_names::DOUBLE)),
             OType::XSD_FLOAT => Some(Sid::new(namespaces::XSD, xsd_names::FLOAT)),
             OType::XSD_DECIMAL => Some(Sid::new(namespaces::XSD, xsd_names::DECIMAL)),
+            OType::XSD_DECIMAL_INLINE => Some(Sid::new(namespaces::XSD, xsd_names::DECIMAL)),
             OType::XSD_DATE => Some(Sid::new(namespaces::XSD, xsd_names::DATE)),
             OType::XSD_TIME => Some(Sid::new(namespaces::XSD, xsd_names::TIME)),
             OType::XSD_DATE_TIME => Some(Sid::new(namespaces::XSD, xsd_names::DATE_TIME)),
@@ -2442,6 +2858,11 @@ impl BinaryIndexStore {
             OType::VECTOR => Some(Sid::new(namespaces::FLUREE_DB, "embeddingVector")),
             OType::FULLTEXT => Some(Sid::new(namespaces::FLUREE_DB, "fullText")),
             OType::GEO_POINT => Some(Sid::new(namespaces::OGC_GEO, geo_names::WKT_LITERAL)),
+            OType::TRIPLE_TERM => Some(fluree_db_core::triple_term_datatype_sid().clone()),
+            // A typed NumBig o_type names the datatype of its inline twin.
+            ot if ot.is_num_big_typed() => ot
+                .inline_twin()
+                .and_then(|twin| self.resolve_datatype_sid(twin.as_u16())),
 
             // Types without a stable datatype (or not representable as typed literals)
             // return None so callers can either skip constraints or use a safe fallback.
@@ -2452,12 +2873,11 @@ impl BinaryIndexStore {
     /// Resolve the datatype Sid for a decoded value, disambiguating o_types
     /// that name no single datatype.
     ///
-    /// The `NUM_BIG_OVERFLOW` arena holds both overflow `xsd:integer` (BigInt)
-    /// and `xsd:decimal` (BigDecimal) values, so [`resolve_datatype_sid`] can't
-    /// name its type from `o_type` alone and returns `None`. Fall back to the
-    /// decoded value's variant so the datatype isn't lost — otherwise arena-
-    /// served big numerics render with an empty `@type` while their novelty
-    /// counterparts (still o_type-tagged) render correctly (issue #1329).
+    /// Only the by-value [`OType::NUM_BIG_OVERFLOW`] of a `main` (v2) root
+    /// needs it: that o_type holds overflow `xsd:integer` (BigInt) and
+    /// `xsd:decimal` (BigDecimal) values alike, so [`resolve_datatype_sid`]
+    /// returns `None` and the decoded value's variant names the datatype
+    /// (issue #1329). A typed NumBig o_type names its own datatype.
     ///
     /// [`resolve_datatype_sid`]: Self::resolve_datatype_sid
     pub fn resolve_datatype_sid_for_value(&self, o_type: u16, val: &FlakeValue) -> Option<Sid> {
@@ -2468,17 +2888,25 @@ impl BinaryIndexStore {
     /// Resolve the datatype Sid of a decoded `EncodedLit` — the `dt_id`-keyed
     /// twin of [`resolve_datatype_sid_for_value`].
     ///
-    /// Every NUM_BIG `EncodedLit` carries `dt_id = DECIMAL`, because the scan
-    /// cannot tell an overflow `xsd:integer` from an `xsd:decimal` without
-    /// decoding. The decoded value's variant therefore wins over `dt_id`. Any
-    /// site that turns a decoded `EncodedLit` into a typed term must resolve
-    /// its datatype here; one that reads `dt_sids()` directly reports overflow
-    /// integers as `xsd:decimal` and keys them apart from decoded copies of
-    /// the same value (issue #1329).
+    /// A NumBig `EncodedLit` carries `dt_id = INTEGER` or `DECIMAL` for a typed
+    /// row (`object_binding`). A by-value row's datatype is unknown until it is
+    /// decoded, so its `EncodedLit` carries
+    /// [`DatatypeDictId::NUM_BIG_BY_VALUE`], resolved here from the decoded
+    /// value. Every other `dt_id` names the datatype, so a value never
+    /// overrides it. Any site that turns a decoded `EncodedLit` into a typed
+    /// term must resolve its datatype here; one that reads `dt_sids()`
+    /// directly finds no datatype for a by-value row. A triple-term
+    /// `EncodedLit` carries no `dt_id` either.
     ///
     /// [`resolve_datatype_sid_for_value`]: Self::resolve_datatype_sid_for_value
     pub fn resolve_dt_id_sid_for_value(&self, dt_id: u16, val: &FlakeValue) -> Option<Sid> {
-        val.overflow_numeric_datatype_sid()
+        (dt_id == DatatypeDictId::NUM_BIG_BY_VALUE.as_u16())
+            .then(|| val.overflow_numeric_datatype_sid())
+            .flatten()
+            .or_else(|| {
+                val.is_triple_term()
+                    .then(|| fluree_db_core::triple_term_datatype_sid().clone())
+            })
             .or_else(|| self.dt_sids().get(dt_id as usize).cloned())
     }
 
@@ -2515,9 +2943,17 @@ impl BinaryIndexStore {
         }
     }
 
-    fn find_full_iri_subject_fallback(&self, iri: &str) -> io::Result<Option<(u16, u64)>> {
+    /// `missed`, when given, is a key already looked up and not found: it is
+    /// not looked up again.
+    fn find_full_iri_subject_fallback(
+        &self,
+        iri: &str,
+        missed: Option<(u16, &str)>,
+    ) -> io::Result<Option<(u16, u64)>> {
         for ns_code in [namespaces::EMPTY, namespaces::OVERFLOW] {
-            if !self.dicts.subject_forward_packs.contains_key(&ns_code) {
+            if missed == Some((ns_code, iri))
+                || !self.dicts.subject_forward_packs.contains_key(&ns_code)
+            {
                 continue;
             }
             if let Some(s_id) = self.reverse_lookup_subject_key(ns_code, iri.as_bytes())? {
@@ -2533,16 +2969,40 @@ impl BinaryIndexStore {
     /// If not, it only consults full-IRI subject namespaces that are actually
     /// present in the persisted dictionaries.
     pub fn find_subject_id(&self, iri: &str) -> io::Result<Option<u64>> {
+        self.find_subject_id_skipping(iri, None)
+    }
+
+    /// [`Self::find_subject_id`] once [`Self::find_subject_id_by_parts`] has
+    /// missed for `(ns_code, name)`, the parts of a `Sid` naming `iri`. Under
+    /// canonical encoding the IRI's split is usually those parts, and a second
+    /// lookup of that key would search the same leaf for it again, so it is
+    /// skipped; every other key the IRI could be stored under is tried.
+    pub fn find_subject_id_after_parts_miss(
+        &self,
+        ns_code: u16,
+        name: &str,
+        iri: &str,
+    ) -> io::Result<Option<u64>> {
+        self.find_subject_id_skipping(iri, Some((ns_code, name)))
+    }
+
+    fn find_subject_id_skipping(
+        &self,
+        iri: &str,
+        missed: Option<(u16, &str)>,
+    ) -> io::Result<Option<u64>> {
         let (canonical_prefix, canonical_suffix) = canonical_split(iri, self.ns_split_mode);
         if let Some(&ns_code) = self.dicts.namespace_reverse.get(canonical_prefix) {
-            if let Some(s_id) =
-                self.reverse_lookup_subject_key(ns_code, canonical_suffix.as_bytes())?
-            {
-                return Ok(Some(s_id));
+            if missed != Some((ns_code, canonical_suffix)) {
+                if let Some(s_id) =
+                    self.reverse_lookup_subject_key(ns_code, canonical_suffix.as_bytes())?
+                {
+                    return Ok(Some(s_id));
+                }
             }
         }
         Ok(self
-            .find_full_iri_subject_fallback(iri)?
+            .find_full_iri_subject_fallback(iri, missed)?
             .map(|(_ns_code, s_id)| s_id))
     }
 
@@ -2558,7 +3018,7 @@ impl BinaryIndexStore {
             }
         }
         Ok(self
-            .find_full_iri_subject_fallback(iri)?
+            .find_full_iri_subject_fallback(iri, None)?
             .map(|(ns_code, _s_id)| Sid::new(ns_code, iri)))
     }
 
@@ -2796,6 +3256,13 @@ impl BinaryIndexStore {
             .any(|(_, arena)| arena.has_duplicate_handles())
     }
 
+    /// Type this store's NumBig values as a root of `typing` would. For tests
+    /// of the by-value typing a `main` root uses.
+    #[doc(hidden)]
+    pub fn set_num_big_typing_for_test(&mut self, typing: fluree_db_core::NumBigTyping) {
+        self.num_big_typing = typing;
+    }
+
     /// Install `arena` as `(g_id, p_id)`'s NumBig arena. For tests that need
     /// an arena shape no current build writes, such as a legacy arena with
     /// scale-variant duplicates.
@@ -2840,16 +3307,119 @@ impl BinaryIndexStore {
         Some(proven)
     }
 
+    /// True when the index carries a triple-term dictionary.
+    pub fn has_term_dict(&self) -> bool {
+        self.dicts.term_dict.is_some()
+    }
+
+    /// The triple-term dictionary, if the index carries one.
+    pub fn term_dict(&self) -> Option<&TermDictReader> {
+        self.dicts.term_dict.as_ref()
+    }
+
+    /// The `OType::TRIPLE_TERM` handle for an encoded base edge, if interned.
+    pub fn find_term_handle(
+        &self,
+        key: &fluree_db_core::triple_term::TermKey,
+    ) -> io::Result<Option<u64>> {
+        match &self.dicts.term_dict {
+            Some(td) => td.find_handle(key),
+            None => Ok(None),
+        }
+    }
+
+    /// The encoded base edge behind a triple-term handle.
+    pub fn resolve_term_key(
+        &self,
+        handle: u64,
+    ) -> io::Result<Option<fluree_db_core::triple_term::TermKey>> {
+        match &self.dicts.term_dict {
+            Some(td) => td.resolve(handle),
+            None => Ok(None),
+        }
+    }
+
+    /// A term key's object. Every kind the main index keys graph-wide decodes
+    /// as it does there; a decimal, big-integer or vector object is keyed by
+    /// the string id of its canonical form instead of an arena handle.
+    pub fn decode_term_object(
+        &self,
+        key: &fluree_db_core::triple_term::TermKey,
+    ) -> io::Result<FlakeValue> {
+        use fluree_db_core::triple_term::{is_lexical_term_object, parse_lexical_term_object};
+        if !is_lexical_term_object(key.o_type) {
+            return self.decode_value_v3(
+                key.o_type.as_u16(),
+                key.o_key,
+                key.p_id,
+                fluree_db_core::DEFAULT_GRAPH_ID,
+            );
+        }
+        let form = self.resolve_string_value(key.o_key as u32)?;
+        parse_lexical_term_object(key.o_type, &form).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "term object form {form:?} is not a {:#06x} value",
+                    key.o_type.as_u16()
+                ),
+            )
+        })
+    }
+
+    /// Materialize a triple-term handle: the base edge's subject, predicate
+    /// and object as SIDs and a value, with the object's datatype and tag.
+    fn decode_triple_term(&self, handle: u64) -> io::Result<FlakeValue> {
+        let key = self.resolve_term_key(handle)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("triple-term handle {handle:#x} not in the term dictionary"),
+            )
+        })?;
+        let (ns, suffix) = self.resolve_subject_parts(key.s_id)?;
+        let p = self.predicate_sid(key.p_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "triple-term handle {handle:#x}: unknown predicate id {}",
+                    key.p_id
+                ),
+            )
+        })?;
+        let o_type = key.o_type.as_u16();
+        let o = self.decode_term_object(&key)?;
+        let dt = self
+            .resolve_datatype_sid_for_value(o_type, &o)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("triple-term handle {handle:#x}: no datatype for o_type {o_type:#06x}"),
+                )
+            })?;
+        let lang = self.resolve_lang_tag(o_type).map(str::to_string);
+        Ok(FlakeValue::TripleTerm(Box::new(
+            fluree_db_core::TripleTermValue {
+                s: Sid::new(ns, suffix),
+                p,
+                o,
+                dt,
+                lang,
+            },
+        )))
+    }
+
     /// The predicates with list rows (`o_i`, an RDF-list position) in any
-    /// graph, read from POST leaflet directories once per store: the index is
-    /// immutable, so the set holds for the store's lifetime. Only directories
-    /// are read, except that a list-bearing leaflet spanning several
-    /// predicates has its predicate and position columns range-read; no whole
-    /// leaf is fetched. Concurrent first callers may each walk the branch.
+    /// graph, read once per store from the leaflet directories of each
+    /// graph's POST tree and of the pooled GSPO, which every build merges, so
+    /// it holds the pooled graphs' rows without the secondary orders' delta
+    /// runs. The index is immutable, so the set holds for the store's
+    /// lifetime. Only directories are read, except that a list-bearing
+    /// leaflet spanning several predicates has its predicate and position
+    /// columns range-read; no whole leaf is fetched. Concurrent first callers
+    /// may each walk the branches.
     pub fn list_predicate_ids(&self) -> io::Result<Arc<std::collections::HashSet<u32>>> {
         use crate::format::column_block::ColumnId;
         use crate::format::leaflet::flags::HAS_O_I;
-        use crate::format::run_record::LIST_INDEX_NONE;
         use crate::read::column_types::{ColumnProjection, ColumnSet};
 
         if let Some(ids) = self.list_predicate_ids.get() {
@@ -2863,10 +3433,16 @@ impl BinaryIndexStore {
             output: columns,
             internal: ColumnSet::EMPTY,
         };
-        for g_id in self.graph_ids() {
-            let Some(branch) = self.branch_for_order(g_id, RunSortOrder::Post) else {
-                continue;
-            };
+        let trees = self
+            .graph_ids()
+            .into_iter()
+            .filter_map(|g_id| self.dedicated_branch(g_id, RunSortOrder::Post))
+            .map(|branch| (branch, RunSortOrder::Post))
+            .chain(
+                self.pool_branch(RunSortOrder::Gspo)
+                    .map(|branch| (branch, RunSortOrder::Gspo)),
+            );
+        for (branch, order) in trees {
             for leaf in &branch.leaves {
                 let dir = self.open_leaf_dir(&leaf.leaf_cid)?;
                 let mut handle = None;
@@ -2882,7 +3458,7 @@ impl BinaryIndexStore {
                         Some(handle) => handle,
                         None => handle.insert(self.open_leaf_handle_ranged(&leaf.leaf_cid)?),
                     };
-                    let batch = handle.load_columns(idx, &projection, RunSortOrder::Post)?;
+                    let batch = handle.load_columns(idx, &projection, order)?;
                     for row in 0..batch.row_count {
                         if batch.o_i.get_or(row, LIST_INDEX_NONE) != LIST_INDEX_NONE {
                             ids.insert(batch.p_id.get_or(row, 0));
@@ -2900,7 +3476,8 @@ impl BinaryIndexStore {
     /// of the index: read once per graph for the store's life from the PSOT
     /// leaflets of [`Self::list_predicate_ids`] flagged as holding list rows.
     /// PSOT sorts a predicate's rows by subject, so each run of a subject's
-    /// members is one list.
+    /// members is one list. A pooled graph has no PSOT of its own and reads
+    /// as having none; the fast paths that use a census decline pooled graphs.
     pub fn list_census(&self, g_id: GraphId) -> io::Result<Arc<HashMap<u32, ListCensus>>> {
         use crate::format::column_block::ColumnId;
         use crate::format::leaflet::flags::HAS_O_I;
@@ -2911,7 +3488,7 @@ impl BinaryIndexStore {
             return Ok(Arc::clone(census));
         }
         let mut census: HashMap<u32, ListCensus> = HashMap::new();
-        if let Some(branch) = self.branch_for_order(g_id, RunSortOrder::Psot) {
+        if let Some(branch) = self.dedicated_branch(g_id, RunSortOrder::Psot) {
             let mut columns = ColumnSet::EMPTY;
             for column in [ColumnId::SId, ColumnId::PId, ColumnId::OI] {
                 columns.insert(column);
@@ -2923,6 +3500,9 @@ impl BinaryIndexStore {
             for &p_id in self.list_predicate_ids()?.iter() {
                 let mut found = ListCensus::default();
                 let mut last_owner = None;
+                // The lists of the subject at hand: its rows are adjacent,
+                // in object order, so its lists come in any order.
+                let mut owner_lists: Vec<u32> = Vec::new();
                 let leaves = branch
                     .leaves
                     .iter()
@@ -2951,8 +3531,19 @@ impl BinaryIndexStore {
                             found.members += 1;
                             let owner = batch.s_id.get(row);
                             if last_owner != Some(owner) {
-                                found.lists += 1;
+                                owner_lists.clear();
                                 last_owner = Some(owner);
+                            }
+                            let place = batch.o_i.get_or(row, LIST_INDEX_NONE);
+                            let (list, position) = ((place >> 32) as u32, place as u32 as i32);
+                            if !owner_lists.contains(&list) {
+                                owner_lists.push(list);
+                                found.lists += 1;
+                            }
+                            if fluree_db_core::list_index::is_nested(list) {
+                                found.inner += u64::from(
+                                    fluree_db_core::list_index::Leaf::of(list, position).opens,
+                                );
                             }
                         }
                     }
@@ -2968,25 +3559,56 @@ impl BinaryIndexStore {
     }
 
     /// Whether subject `s_id` has list rows in graph `g_id`'s index. Reads
-    /// the directories of the SPOT leaves holding its rows and, once per leaf
-    /// for the store's life, the subject and position columns of a leaflet
-    /// flagged as holding list rows.
+    /// the directories of the SPOT leaves (GSPO for a pooled graph) holding
+    /// its rows and, once per leaf for the store's life, the subject and
+    /// position columns of a leaflet flagged as holding list rows. A pooled
+    /// leaf's subjects span its graphs, so for a pooled graph a `true` can
+    /// come from another graph's list; a `false` is exact.
     pub fn subject_holds_lists(&self, g_id: GraphId, s_id: u64) -> io::Result<bool> {
-        let Some(branch) = self.branch_for_order(g_id, RunSortOrder::Spot) else {
-            return Ok(false);
+        use crate::format::run_record_v2::{cmp_v2_g_spot, RunRecordV2};
+
+        let (branch, leaves, order) = if self.is_pooled(g_id) {
+            let Some(branch) = self.pool_branch(RunSortOrder::Gspo) else {
+                return Ok(false);
+            };
+            let key = |low: bool| RunRecordV2 {
+                s_id: fluree_db_core::subject_id::SubjectId(s_id),
+                o_key: if low { 0 } else { u64::MAX },
+                p_id: if low { 0 } else { u32::MAX },
+                t: if low { 0 } else { u32::MAX },
+                o_i: if low { 0 } else { u64::MAX },
+                o_type: if low { 0 } else { u16::MAX },
+                g_id,
+            };
+            let leaves = branch.find_leaves_in_range(&key(true), &key(false), cmp_v2_g_spot);
+            (branch, leaves, RunSortOrder::Gspo)
+        } else {
+            let Some(branch) = self.dedicated_branch(g_id, RunSortOrder::Spot) else {
+                return Ok(false);
+            };
+            (
+                branch,
+                branch.find_leaves_for_subject(s_id),
+                RunSortOrder::Spot,
+            )
         };
-        for leaf in &branch.leaves[branch.find_leaves_for_subject(s_id)] {
-            if self.leaf_list_subjects(leaf)?.binary_search(&s_id).is_ok() {
+        for leaf in &branch.leaves[leaves] {
+            if self
+                .leaf_list_subjects(leaf, order)?
+                .binary_search(&s_id)
+                .is_ok()
+            {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// The subjects with list rows in SPOT leaf `leaf`, sorted.
+    /// The subjects with list rows in leaf `leaf` of an `order` tree, sorted.
     fn leaf_list_subjects(
         &self,
         leaf: &crate::format::branch::LeafEntry,
+        order: RunSortOrder,
     ) -> io::Result<Arc<[u64]>> {
         use crate::format::column_block::ColumnId;
         use crate::format::leaflet::flags::HAS_O_I;
@@ -3014,7 +3636,7 @@ impl BinaryIndexStore {
                 Some(handle) => handle,
                 None => handle.insert(self.open_leaf_handle_ranged(&leaf.leaf_cid)?),
             };
-            let batch = handle.load_columns(idx, &projection, RunSortOrder::Spot)?;
+            let batch = handle.load_columns(idx, &projection, order)?;
             for row in 0..batch.row_count {
                 if batch.o_i.get_or(row, LIST_INDEX_NONE) != LIST_INDEX_NONE {
                     subjects.push(batch.s_id.get(row));
@@ -3039,6 +3661,15 @@ impl BinaryIndexStore {
             .map_or(0, |tree| tree.leaf_lookups())
     }
 
+    /// String value → id lookups since load that searched a dictionary leaf.
+    #[cfg(feature = "test-counters")]
+    pub fn string_reverse_leaf_lookups(&self) -> u64 {
+        self.dicts
+            .string_reverse_tree
+            .as_ref()
+            .map_or(0, |tree| tree.leaf_lookups())
+    }
+
     pub fn find_subject_id_by_parts(&self, ns_code: u16, suffix: &str) -> io::Result<Option<u64>> {
         match &self.dicts.subject_reverse_tree {
             Some(tree) => {
@@ -3047,6 +3678,23 @@ impl BinaryIndexStore {
                 tree.reverse_lookup(&key)
             }
             None => Ok(None),
+        }
+    }
+
+    /// [`Self::find_subject_id_by_parts`] for many subjects, reading each
+    /// reverse-tree leaf once.
+    pub fn find_subject_ids_by_parts(&self, parts: &[(u16, &str)]) -> io::Result<Vec<Option<u64>>> {
+        match &self.dicts.subject_reverse_tree {
+            Some(tree) => {
+                let keys: Vec<Vec<u8>> = parts
+                    .iter()
+                    .map(|&(ns_code, suffix)| {
+                        crate::dict::reverse_leaf::subject_reverse_key(ns_code, suffix.as_bytes())
+                    })
+                    .collect();
+                tree.reverse_lookup_many(keys.iter().map(Vec::as_slice))
+            }
+            None => Ok(vec![None; parts.len()]),
         }
     }
 
@@ -3082,24 +3730,63 @@ impl BinaryIndexStore {
         }
     }
 
-    /// Find all string IDs whose value starts with `prefix`.
-    ///
-    /// Uses a range scan on the reverse string tree over the key range
-    /// `[prefix, prefix || 0xFF)`. (0xFF sorts after all valid UTF-8 bytes.)
-    pub fn find_strings_by_prefix(&self, prefix: &str) -> io::Result<Vec<u32>> {
+    /// [`Self::find_string_id`] for many values, reading each reverse-tree
+    /// leaf once.
+    pub fn find_string_ids(&self, values: &[&str]) -> io::Result<Vec<Option<u32>>> {
         match &self.dicts.string_reverse_tree {
-            Some(tree) => {
-                let start_key = prefix.as_bytes();
-                let mut end_key = prefix.as_bytes().to_vec();
-                end_key.push(0xFF);
-                let entries = tree.reverse_range_scan(start_key, &end_key)?;
-                Ok(entries
-                    .into_iter()
-                    .filter_map(|(_, id)| u32::try_from(id).ok())
-                    .collect())
-            }
-            None => Ok(Vec::new()),
+            Some(tree) => Ok(tree
+                .reverse_lookup_many(values.iter().map(|v| v.as_bytes()))?
+                .into_iter()
+                .map(|opt| opt.map(|id| id as u32))
+                .collect()),
+            None => Ok(vec![None; values.len()]),
         }
+    }
+
+    /// How the string reverse tree keys values, if there is one.
+    pub fn string_key_rules(&self) -> Option<crate::dict::key_scheme::KeyRules<'_>> {
+        self.dicts
+            .string_reverse_tree
+            .as_ref()
+            .map(|tree| tree.key_rules())
+    }
+
+    /// Find all string IDs whose value starts with `prefix`, in no
+    /// particular order.
+    ///
+    /// Range-scans the reverse string tree over the key ranges its scheme
+    /// gives for the prefix; a hashed key matching only the first part of a
+    /// long prefix is checked against its value, of which a group holds at
+    /// most a few (see [`KeyScheme`]).
+    ///
+    /// [`KeyScheme`]: crate::dict::key_scheme::KeyScheme
+    pub fn find_strings_by_prefix(&self, prefix: &str) -> io::Result<Vec<u32>> {
+        let Some(tree) = &self.dicts.string_reverse_tree else {
+            return Ok(Vec::new());
+        };
+        let mut ids = Vec::new();
+        for range in tree.key_rules().prefix_ranges(prefix.as_bytes()) {
+            // An open range ends just past the tree's last key.
+            let end = range.end.unwrap_or_else(|| {
+                let mut end = tree
+                    .branch()
+                    .leaves
+                    .last()
+                    .map(|leaf| leaf.last_key.clone())
+                    .unwrap_or_default();
+                end.push(0);
+                end
+            });
+            for id in tree.reverse_range_scan_ids(&range.start, &end)? {
+                let Ok(id) = u32::try_from(id) else {
+                    continue;
+                };
+                if !range.check || self.resolve_string_value(id)?.starts_with(prefix) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     /// Number of predicates in the persisted dictionary.
@@ -3280,9 +3967,20 @@ impl BinaryIndexStore {
             })
     }
 
+    /// Number of graphs in the index: `graph_ids().len()` without the walk.
+    pub fn graph_count(&self) -> usize {
+        self.graph_indexes.len() + self.pool.as_ref().map_or(0, |p| p.unindexed)
+    }
+
     /// Returns all graph IDs present in the index.
     pub fn graph_ids(&self) -> Vec<GraphId> {
-        self.graph_indexes.keys().copied().collect()
+        let mut ids: Vec<GraphId> = self.graph_indexes.keys().copied().collect();
+        ids.extend(
+            self.pooled_graph_ids()
+                .iter()
+                .filter(|g| !self.graph_indexes.contains_key(g)),
+        );
+        ids
     }
 
     /// Lookup graph IRI → `GraphId`. Returns `None` if the IRI is not known.
@@ -3338,16 +4036,16 @@ impl BinaryIndexStore {
         Ok(0)
     }
 
-    /// Pre-warm forward-dictionary pages (string + subject packs) into the OS
-    /// page cache, up to `budget_bytes` total across all packs. Returns the
-    /// number of bytes touched.
+    /// Pre-warm forward-dictionary pages (string, subject, then triple-term
+    /// packs) into the OS page cache, up to `budget_bytes` total across all
+    /// packs. Returns the number of bytes touched.
     ///
     /// The index root and reverse-dict tree readers are already resident after
     /// [`load_from_root_v6`](Self::load_from_root_v6); this targets the forward
     /// packs, which are opened lazily and otherwise load on the first query
     /// that resolves an IRI/string ID. String packs are warmed first (broadest
-    /// query impact), then per-namespace subject packs. Warming stops once the
-    /// budget is exhausted.
+    /// query impact), then per-namespace subject packs, then triple-term packs.
+    /// Warming stops once the budget is exhausted.
     ///
     /// Blocking (page faults / sequential reads) — call from a blocking context
     /// such as `tokio::task::spawn_blocking`, never on the hot async path.
@@ -3358,6 +4056,11 @@ impl BinaryIndexStore {
                 break;
             }
             warmed += reader.prewarm(budget_bytes - warmed);
+        }
+        if let Some(terms) = &self.dicts.term_dict {
+            if warmed < budget_bytes {
+                warmed += terms.prewarm(budget_bytes - warmed);
+            }
         }
         warmed
     }
@@ -3387,25 +4090,12 @@ impl BinaryIndexStore {
     ///
     /// `lang_id` is 1-based (0 means "no language tag"). `i_val` of `i32::MIN`
     /// means "no list index". Returns `None` if neither language nor index is set.
-    pub fn decode_meta(&self, lang_id: u16, i_val: i32) -> Option<FlakeMeta> {
-        let has_lang = lang_id != 0;
-        let has_idx = i_val != i32::MIN; // i32::MIN is the ListIndex::none() sentinel
-
-        if !has_lang && !has_idx {
-            return None;
-        }
-
-        let mut meta = FlakeMeta::new();
-        if has_lang {
-            // language_tags is 0-based; lang_id is 1-based
-            if let Some(tag) = self.language_tags.get((lang_id as usize).wrapping_sub(1)) {
-                meta = FlakeMeta::with_lang(tag.clone());
-            }
-        }
-        if has_idx {
-            meta.i = Some(i_val);
-        }
-        Some(meta)
+    pub fn decode_meta(&self, lang_id: u16, i_val: u64) -> Option<FlakeMeta> {
+        // language_tags is 0-based; lang_id is 1-based
+        let lang = (lang_id != 0)
+            .then(|| self.language_tags.get((lang_id as usize).wrapping_sub(1)))
+            .flatten();
+        FlakeMeta::from_packed(lang.map(String::as_str), i_val)
     }
 
     /// Decode a value from `(o_type, o_key)` without graph/predicate context.
@@ -4131,6 +4821,26 @@ impl TermView {
         self.namespace_codes_fallback.clone()
     }
 
+    /// A provisional triple-term handle's term, from dictionary novelty;
+    /// `None` for an indexed handle.
+    fn novelty_term(
+        dn: &fluree_db_core::dict_novelty::DictNovelty,
+        handle: u64,
+    ) -> Option<io::Result<FlakeValue>> {
+        let index = fluree_db_core::triple_term::novelty_term_index(handle)?;
+        Some(
+            dn.terms
+                .resolve(index)
+                .map(|term| FlakeValue::TripleTerm(Box::new(term.clone())))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("provisional triple-term handle {handle:#x} not in novelty"),
+                    )
+                }),
+        )
+    }
+
     /// [`BinaryGraphView::decode_value`] for graph `g_id`'s rows.
     fn decode_value_in(
         &self,
@@ -4157,6 +4867,11 @@ impl TermView {
                     DecodeKind::JsonArena => {
                         if let Some(s) = self.resolve_novel_string(dn, o_key as u32) {
                             return Ok(FlakeValue::Json(s));
+                        }
+                    }
+                    DecodeKind::TripleTermDict => {
+                        if let Some(term) = Self::novelty_term(dn, o_key) {
+                            return term;
                         }
                     }
                     DecodeKind::Duration => {
@@ -4233,6 +4948,10 @@ impl TermView {
                 } else if o_kind == ObjKind::JSON_ID.as_u8() {
                     if let Some(s) = self.resolve_novel_string(dn, o_key as u32) {
                         return Ok(FlakeValue::Json(s));
+                    }
+                } else if o_kind == ObjKind::TRIPLE_TERM.as_u8() {
+                    if let Some(term) = Self::novelty_term(dn, o_key) {
+                        return term;
                     }
                 }
             }
@@ -4572,9 +5291,9 @@ impl TermView {
 async fn build_dictionary_set(
     cs: Arc<dyn ContentStore>,
     root: &IndexRoot,
-    cache_dir: &Path,
     leaflet_cache: Option<&Arc<LeafletCache>>,
     prev: Option<&DictionarySet>,
+    written: Option<&WrittenObjects>,
 ) -> io::Result<DictionarySet> {
     let started = Instant::now();
     // Predicates (inline in root).
@@ -4601,13 +5320,13 @@ async fn build_dictionary_set(
     for (ns_code, ns_refs) in &root.dict_refs.forward_packs.subject_fwd_ns_packs {
         let reader = ForwardPackReader::from_pack_refs_reusing(
             Arc::clone(&cs),
-            cache_dir,
             ns_refs,
             KIND_SUBJECT_FWD,
             *ns_code,
             prev.and_then(|p| p.subject_forward_packs.get(ns_code)),
         )
-        .await?;
+        .await?
+        .with_page_cache(leaflet_cache.cloned());
         subject_forward_packs.insert(*ns_code, reader);
     }
     let subject_forward_us = phase.elapsed().as_micros() as u64;
@@ -4619,8 +5338,8 @@ async fn build_dictionary_set(
             &cs,
             &root.dict_refs.subject_reverse,
             leaflet_cache,
-            Some(cache_dir),
             prev.and_then(|p| p.subject_reverse_tree.as_ref()),
+            written,
         )
         .await?,
     );
@@ -4630,13 +5349,13 @@ async fn build_dictionary_set(
     let phase = Instant::now();
     let string_forward_packs = ForwardPackReader::from_pack_refs_reusing(
         Arc::clone(&cs),
-        cache_dir,
         &root.dict_refs.forward_packs.string_fwd_packs,
         KIND_STRING_FWD,
         0,
         prev.map(|p| &p.string_forward_packs),
     )
-    .await?;
+    .await?
+    .with_page_cache(leaflet_cache.cloned());
     let string_forward_us = phase.elapsed().as_micros() as u64;
 
     // String reverse tree.
@@ -4646,13 +5365,28 @@ async fn build_dictionary_set(
             &cs,
             &root.dict_refs.string_reverse,
             leaflet_cache,
-            Some(cache_dir),
             prev.and_then(|p| p.string_reverse_tree.as_ref()),
+            written,
         )
         .await?,
     );
     let string_reverse_us = phase.elapsed().as_micros() as u64;
     let phase = Instant::now();
+
+    // Triple-term dictionary (optional section).
+    let term_dict = match &root.term_dict {
+        Some(refs) => Some(
+            TermDictReader::from_refs_reusing(
+                Arc::clone(&cs),
+                refs,
+                leaflet_cache,
+                prev.and_then(|p| p.term_dict.as_ref()),
+                written,
+            )
+            .await?,
+        ),
+        None => None,
+    };
 
     // Namespace codes: shared with the previous store when it already holds
     // every entry of the root's table. Codes are never reassigned within a
@@ -4756,6 +5490,7 @@ async fn build_dictionary_set(
         subject_reverse_tree,
         string_forward_packs,
         string_reverse_tree,
+        term_dict,
         subject_count,
         string_count: root.string_watermark,
         namespace_codes,
@@ -4770,34 +5505,6 @@ async fn build_dictionary_set(
 // Arena loading (reuses V5 infrastructure)
 // ============================================================================
 
-/// Where a vector shard's bytes come from: its local CAS file when one
-/// exists, else the disk cache — which counts as present only for a store the
-/// cache serves, so a stale shard left there by an earlier run is fetched
-/// afresh rather than served.
-fn vector_shard_source(
-    cs: &dyn ContentStore,
-    shard_cid: &ContentId,
-    cache_dir: &Path,
-) -> crate::arena::vector::ShardSource {
-    let cid_hash = LeafletCache::cid_cache_key(&shard_cid.to_bytes());
-    if let Some(local) = cs.resolve_local_path(shard_cid) {
-        return crate::arena::vector::ShardSource {
-            cid_hash,
-            cid: None,
-            path: local,
-            on_disk: std::sync::atomic::AtomicBool::new(true),
-        };
-    }
-    let cache_path = cache_dir.join(format!("{shard_cid}.vas"));
-    let on_disk = uses_disk_cache(cs) && cache_path.exists();
-    crate::arena::vector::ShardSource {
-        cid_hash,
-        cid: Some(shard_cid.clone()),
-        path: cache_path,
-        on_disk: std::sync::atomic::AtomicBool::new(on_disk),
-    }
-}
-
 /// Per-graph arenas (before injection into GraphIndex).
 struct LoadedArenas {
     numbig: HashMap<u32, crate::arena::numbig::NumBigArena>,
@@ -4811,41 +5518,73 @@ struct LoadedArenas {
 async fn load_per_graph_arenas(
     cs: Arc<dyn ContentStore>,
     graph_arenas: &[crate::format::wire_helpers::GraphArenaRefs],
-    cache_dir: &Path,
     leaflet_cache: Option<&Arc<LeafletCache>>,
 ) -> io::Result<HashMap<GraphId, LoadedArenas>> {
     let mut result = HashMap::new();
 
     for ga in graph_arenas {
         let mut numbig = HashMap::new();
-        for (p_id, cid) in &ga.numbig {
+        for nb in &ga.numbig {
             let phase = Instant::now();
-            let bytes = fetch_cached_bytes(cs.as_ref(), cid, cache_dir, "nba").await?;
+            let fetched: Vec<_> = {
+                use futures::stream::{StreamExt, TryStreamExt};
+                let fetches: Vec<_> = nb
+                    .chunks
+                    .iter()
+                    .map(|chunk| {
+                        let cs = Arc::clone(&cs);
+                        let cid = chunk.cid.clone();
+                        async move { cs.get(&cid).await }
+                    })
+                    .collect();
+                futures::stream::iter(fetches)
+                    .buffered(crate::arena::numbig::NUMBIG_CHUNK_FETCH_WIDTH)
+                    .try_collect()
+                    .await
+                    .map_err(storage_io_error)?
+            };
+            let mut chunks = Vec::with_capacity(nb.chunks.len());
+            for (chunk, bytes) in nb.chunks.iter().zip(fetched) {
+                let held = crate::arena::numbig::numbig_entry_count(&bytes)?;
+                if chunk.entries != 0 && held != chunk.entries {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "NumBig chunk {} of g_id={}, p_id={} holds {held} entries, \
+                             its root names {}",
+                            chunk.cid, ga.g_id, nb.p_id, chunk.entries
+                        ),
+                    ));
+                }
+                chunks.push(bytes);
+            }
             let read_us = phase.elapsed().as_micros() as u64;
             let phase = Instant::now();
-            let arena = crate::arena::numbig::read_numbig_arena_from_bytes(&bytes)?;
+            let arena = crate::arena::numbig::read_numbig_arena_from_chunks(
+                chunks.iter().map(|bytes| &bytes[..]),
+            )?;
             tracing::debug!(
                 target: "fluree::open",
                 g_id = ga.g_id,
-                p_id,
-                bytes = bytes.len(),
+                p_id = nb.p_id,
+                chunks = chunks.len(),
+                bytes = chunks.iter().map(|b| b.len()).sum::<usize>(),
                 read_us,
                 decode_us = phase.elapsed().as_micros() as u64,
                 "NumBig arena loaded"
             );
-            numbig.insert(*p_id, arena);
+            numbig.insert(nb.p_id, arena);
         }
 
         let mut vectors = HashMap::new();
         for entry in &ga.vectors {
-            let manifest_bytes =
-                fetch_cached_bytes(cs.as_ref(), &entry.manifest, cache_dir, "vam").await?;
+            let manifest_bytes = cs.get(&entry.manifest).await.map_err(storage_io_error)?;
             let manifest = crate::arena::vector::read_vector_manifest(&manifest_bytes)?;
 
             let shard_sources: Vec<_> = entry
                 .shards
                 .iter()
-                .map(|shard_cid| vector_shard_source(cs.as_ref(), shard_cid, cache_dir))
+                .map(|shard_cid| crate::arena::vector::ShardSource::new(shard_cid.clone()))
                 .collect();
 
             // LazyVectorArena needs a LeafletCache for shard caching and
@@ -4869,8 +5608,7 @@ async fn load_per_graph_arenas(
         // native-only); the provider map stays empty. SEAM(wasm).
         #[cfg(not(target_arch = "wasm32"))]
         for sp_ref in &ga.spatial {
-            let root_bytes =
-                fetch_cached_bytes(cs.as_ref(), &sp_ref.root_cid, cache_dir, "spr").await?;
+            let root_bytes = cs.get(&sp_ref.root_cid).await.map_err(storage_io_error)?;
             let spatial_root: fluree_db_spatial::SpatialIndexRoot =
                 serde_json::from_slice(&root_bytes).map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("spatial root: {e}"))
@@ -4882,8 +5620,8 @@ async fn load_per_graph_arenas(
                 .into_iter()
                 .chain(sp_ref.leaflets.iter())
             {
-                let bytes = fetch_cached_bytes(cs.as_ref(), cid, cache_dir, "spa").await?;
-                blob_cache.insert(cid.digest_hex(), bytes);
+                let bytes = cs.get(cid).await.map_err(storage_io_error)?;
+                blob_cache.insert(cid.address_digest(), bytes.into_vec());
             }
             let blob_cache = Arc::new(blob_cache);
 
@@ -4906,8 +5644,7 @@ async fn load_per_graph_arenas(
 
         let mut fulltext = HashMap::new();
         for ft_ref in &ga.fulltext {
-            let bytes =
-                fetch_cached_bytes(cs.as_ref(), &ft_ref.arena_cid, cache_dir, "fta").await?;
+            let bytes = cs.get(&ft_ref.arena_cid).await.map_err(storage_io_error)?;
             let arena = crate::arena::fulltext::FulltextArena::decode(&bytes)?;
             fulltext.insert((ft_ref.p_id, ft_ref.lang_id), Arc::new(arena));
         }
@@ -4937,12 +5674,11 @@ async fn load_per_graph_arenas(
 /// `BinaryIndexStore::get_leaf_bytes_sync()`.
 struct ContentStoreRangeFetcher {
     cs: Arc<dyn ContentStore>,
-    cache_dir: PathBuf,
 }
 
 impl ContentStoreRangeFetcher {
-    fn new(cs: Arc<dyn ContentStore>, cache_dir: PathBuf) -> Self {
-        Self { cs, cache_dir }
+    fn new(cs: Arc<dyn ContentStore>) -> Self {
+        Self { cs }
     }
 }
 
@@ -4978,73 +5714,18 @@ impl ContentStoreRangeFetcher {
         Ok(bytes[start..end].to_vec())
     }
 
+    /// Only leaves the store does not serve locally reach this fetcher:
+    /// local ones are opened whole, or have their directory decoded in
+    /// place. A remote store's disk cache serves the range from its copy.
     fn fetch_range_native(
         &self,
         id: &ContentId,
         range: std::ops::Range<u64>,
     ) -> io::Result<Vec<u8>> {
-        fn read_range_from_file(
-            path: &Path,
-            range: std::ops::Range<u64>,
-        ) -> io::Result<Option<Vec<u8>>> {
-            let file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let len = (range.end - range.start) as usize;
-            let mut buf = vec![0u8; len];
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                let n = file.read_at(&mut buf, range.start)?;
-                buf.truncate(n);
-            }
-            #[cfg(not(unix))]
-            {
-                use std::io::{Read, Seek, SeekFrom};
-                let mut file = file;
-                file.seek(SeekFrom::Start(range.start))?;
-                let n = file.read(&mut buf)?;
-                buf.truncate(n);
-            }
-            Ok(Some(buf))
-        }
-
-        // Try local path first — positional read.
-        if let Some(local_path) = self.cs.resolve_local_path(id) {
-            match read_range_from_file(&local_path, range.clone())? {
-                Some(buf) => return Ok(buf),
-                None => {
-                    tracing::debug!(
-                        path = %local_path.display(),
-                        id = %id,
-                        "local artifact path disappeared during range read; falling back to remote fetch"
-                    );
-                }
-            }
-        }
-
-        // Bytes the store holds in memory: slice them.
-        if let Some(bytes) = self.cs.resolve_cached_bytes(id) {
-            let start = (range.start as usize).min(bytes.len());
-            let end = (range.end as usize).min(bytes.len());
-            return Ok(bytes[start..end].to_vec());
-        }
-
-        // Check cache, for a store the cache serves.
-        if uses_disk_cache(self.cs.as_ref()) {
-            let cache_path = self.cache_dir.join(id.to_string());
-            if let Some(buf) = read_range_from_file(&cache_path, range.clone())? {
-                return Ok(buf);
-            }
-        }
-
-        // Remote CAS: use async get_range via sync bridge.
         let cs = Arc::clone(&self.cs);
         let cid = id.clone();
         let timeout = cas_sync_timeout();
-        let bytes = run_sync_on_runtime(async move {
+        run_sync_on_runtime(async move {
             let fut = cs.get_range(&cid, range.clone());
             if let Some(dur) = timeout {
                 tokio::time::timeout(dur, fut)
@@ -5062,14 +5743,87 @@ impl ContentStoreRangeFetcher {
                 fut.await
                     .map_err(|e| io::Error::other(format!("CAS range fetch failed: {e}")))
             }
-        })?;
-        Ok(bytes)
+        })
+    }
+}
+
+/// Range reads of a leaf from a local source: synchronous, so never over
+/// the sync→async bridge. The leaf's history sidecar is read from its own
+/// source, opened once per handle, or from what the store serves for it.
+struct LocalSourceFetcher {
+    leaf_cid: ContentId,
+    source: Arc<dyn fluree_db_core::RangeSource>,
+    cs: Arc<dyn ContentStore>,
+    #[allow(clippy::type_complexity)]
+    sidecar: std::sync::OnceLock<(ContentId, Option<Arc<dyn fluree_db_core::RangeSource>>)>,
+}
+
+impl LocalSourceFetcher {
+    fn new(
+        leaf_cid: ContentId,
+        source: Arc<dyn fluree_db_core::RangeSource>,
+        cs: Arc<dyn ContentStore>,
+    ) -> Self {
+        Self {
+            leaf_cid,
+            source,
+            cs,
+            sidecar: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl super::leaf_access::RangeReadFetcher for LocalSourceFetcher {
+    fn fetch_range(&self, id: &ContentId, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
+        if *id == self.leaf_cid {
+            return self.source.read_range(range).map_err(storage_io_error);
+        }
+        let sidecar = match self.sidecar.get() {
+            Some((sidecar_id, source)) if sidecar_id == id => source.clone(),
+            _ => {
+                let opened = self.cs.get_local_ranged(id).map_err(storage_io_error)?;
+                let _ = self.sidecar.set((id.clone(), opened.clone()));
+                opened
+            }
+        };
+        if let Some(source) = sidecar {
+            return source.read_range(range).map_err(storage_io_error);
+        }
+        if let Some(bytes) = self.cs.get_local(id).map_err(storage_io_error)? {
+            let len = bytes.len() as u64;
+            let start = range.start.min(len) as usize;
+            let end = range.end.min(len).max(range.start.min(len)) as usize;
+            return Ok(bytes[start..end].to_vec());
+        }
+        ContentStoreRangeFetcher::new(Arc::clone(&self.cs)).fetch_range(id, range)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A store decodes its root's value tables once, and another root's
+    /// each time without keeping them.
+    #[test]
+    fn value_tables_decode_once_for_the_stores_root() {
+        use fluree_db_core::ContentKind;
+        let store = BinaryIndexStore::empty();
+        let root = ContentId::new(ContentKind::IndexRoot, b"root-a");
+        let other = ContentId::new(ContentKind::IndexRoot, b"root-b");
+        let decodes = std::sync::atomic::AtomicUsize::new(0);
+        let decode = || {
+            decodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(Arc::new(ValueCountsByPredicate::new()))
+        };
+        let first = store.decoded_value_counts(&root, decode).unwrap();
+        let again = store.decoded_value_counts(&root, decode).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        store.decoded_value_counts(&other, decode).unwrap();
+        store.decoded_value_counts(&other, decode).unwrap();
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
 
     /// A lazy arena of `shards`, each a shard of capacity `capacity`, over
     /// files in `dir`.
@@ -5090,19 +5844,36 @@ pub(crate) mod tests {
 
     /// [`vector_arena_of`] reading through `cache`.
     fn vector_arena_cached(
-        dir: &std::path::Path,
+        _dir: &std::path::Path,
         capacity: u32,
         dims: u16,
         shards: &[Vec<Vec<f32>>],
         cache: Arc<LeafletCache>,
     ) -> crate::arena::vector::LazyVectorArena {
-        use crate::arena::vector::tests::write_test_shard;
+        let store = crate::arena::vector::tests::test_store();
+        vector_arena_in(store, capacity, dims, shards, cache).0
+    }
+
+    /// [`vector_arena_cached`] with its shards in `store`, and their ids.
+    fn vector_arena_in(
+        store: Arc<dyn fluree_db_core::ContentStore>,
+        capacity: u32,
+        dims: u16,
+        shards: &[Vec<Vec<f32>>],
+        cache: Arc<LeafletCache>,
+    ) -> (
+        crate::arena::vector::LazyVectorArena,
+        Vec<fluree_db_core::ContentId>,
+    ) {
+        use crate::arena::vector::tests::write_test_shard_in;
         use crate::arena::vector::{ShardInfo, VectorManifest};
         let mut sources = Vec::new();
         let mut infos = Vec::new();
+        let mut cids = Vec::new();
         for (i, vectors) in shards.iter().enumerate() {
             let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
-            let (_, source) = write_test_shard(dir, &format!("s{i}.vas"), dims, &refs);
+            let source = write_test_shard_in(store.as_ref(), dims, &refs);
+            cids.push(source.cid.clone());
             sources.push(source);
             infos.push(ShardInfo {
                 cas: format!("s{i}"),
@@ -5118,7 +5889,9 @@ pub(crate) mod tests {
             total_count: shards.iter().map(|v| v.len() as u32).sum(),
             shards: infos,
         };
-        crate::arena::vector::LazyVectorArena::new(manifest, sources, cache, None)
+        let arena =
+            crate::arena::vector::LazyVectorArena::new(manifest, sources, cache, Some(store));
+        (arena, cids)
     }
 
     /// A view of graph 0 of a store holding `arena` as predicate `p_id`'s
@@ -5144,7 +5917,7 @@ pub(crate) mod tests {
     fn store_with_vector_arenas(
         arenas: Vec<(GraphId, u32, crate::arena::vector::LazyVectorArena)>,
     ) -> BinaryIndexStore {
-        let mut store = BinaryIndexStore::empty(std::env::temp_dir());
+        let mut store = BinaryIndexStore::empty();
         let mut graphs: HashMap<GraphId, GraphIndex> = HashMap::new();
         for (g_id, p_id, arena) in arenas {
             graphs
@@ -5313,15 +6086,21 @@ pub(crate) mod tests {
     /// failure surfaces rather than reading as an answer.
     #[test]
     fn vector_keys_read_no_shard_once_the_identity_table_is_built() {
-        let dir = std::env::temp_dir().join("fluree_vector_keys_no_shard_read");
-        std::fs::create_dir_all(&dir).unwrap();
         let values: [[f32; 2]; 5] = [[1.0, 0.0], [0.5, 0.5], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5]];
         let shards: Vec<Vec<Vec<f32>>> = values
             .chunks(2)
             .map(|c| c.iter().map(|v| v.to_vec()).collect())
             .collect();
         let cache = Arc::new(LeafletCache::with_max_bytes(10 * 1024 * 1024));
-        let arena = vector_arena_cached(&dir, 2, 2, &shards, Arc::clone(&cache));
+        // Shards of their own, so dropping them leaves every other test's.
+        let store = Arc::new(fluree_db_core::MemoryContentStore::new());
+        let (arena, cids) = vector_arena_in(
+            Arc::clone(&store) as Arc<dyn fluree_db_core::ContentStore>,
+            2,
+            2,
+            &shards,
+            Arc::clone(&cache),
+        );
         let view = view_with_vector_arena(7, arena);
         let table = view
             .store()
@@ -5330,8 +6109,9 @@ pub(crate) mod tests {
             .unwrap();
 
         cache.invalidate_all();
-        for i in 0..shards.len() {
-            std::fs::remove_file(dir.join(format!("s{i}.vas"))).unwrap();
+        for cid in &cids {
+            use fluree_db_core::ContentStore;
+            futures::executor::block_on(store.release(cid)).unwrap();
         }
         let view = BinaryGraphView::new(view.clone_store(), 0);
         let keys: Vec<ArenaVector> = (0..5)
@@ -5363,7 +6143,6 @@ pub(crate) mod tests {
                 .is_err(),
             "a comparison that needs the components reads them"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Comparisons of table-resolved keys pin the shards they read, shared by
@@ -5582,41 +6361,16 @@ pub(crate) mod tests {
     /// register as its resident tier.
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
     fn residency_vector_arena(
-        dir: &std::path::Path,
         store: &Arc<crate::read::need_fetch::tests::MissInjectingStore>,
         shards: u32,
     ) -> crate::arena::vector::LazyVectorArena {
-        use crate::arena::vector::tests::write_test_shard;
-        use crate::arena::vector::{LazyVectorArena, ShardInfo, ShardSource, VectorManifest};
-        use fluree_db_core::content_kind::DictKind;
-        std::fs::create_dir_all(dir).unwrap();
+        use crate::arena::vector::tests::write_test_shard_in;
+        use crate::arena::vector::{LazyVectorArena, ShardInfo, VectorManifest};
         let (mut sources, mut infos) = (Vec::new(), Vec::new());
         for i in 0..shards {
             let vectors: Vec<Vec<f32>> = (0..2).map(|j| vec![i as f32, j as f32]).collect();
             let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
-            let (path, _) = write_test_shard(dir, &format!("s{i}.vas"), 2, &refs);
-            let bytes = std::fs::read(&path).unwrap();
-            let cid = run_sync_on_runtime({
-                let inner = store.inner.clone();
-                async move {
-                    inner
-                        .put(
-                            ContentKind::DictBlob {
-                                dict: DictKind::VectorShard { p_id: 7 },
-                            },
-                            &bytes,
-                        )
-                        .await
-                        .map_err(|e| io::Error::other(e.to_string()))
-                }
-            })
-            .unwrap();
-            sources.push(ShardSource {
-                cid_hash: LeafletCache::cid_cache_key(format!("{}-s{i}", dir.display()).as_bytes()),
-                cid: Some(cid),
-                path: dir.join(format!("absent-{i}")),
-                on_disk: std::sync::atomic::AtomicBool::new(false),
-            });
+            sources.push(write_test_shard_in(&store.inner, 2, &refs));
             infos.push(ShardInfo {
                 cas: format!("s{i}"),
                 count: 2,
@@ -5676,10 +6430,9 @@ pub(crate) mod tests {
     #[test]
     fn a_cold_identity_table_build_fetches_its_arena_in_one_round() {
         use crate::read::need_fetch::tests::MissInjectingStore;
-        let dir = std::env::temp_dir().join("fluree_vector_identity_residency");
         let store = Arc::new(MissInjectingStore::new());
         let shards = 8u32;
-        let arena = residency_vector_arena(&dir, &store, shards);
+        let arena = residency_vector_arena(&store, shards);
         let (rounds, table) = with_fetch_rounds(&store, shards, || {
             VectorIdentity::build(&arena, &fluree_db_core::QueryCancellation::disabled())
         });
@@ -5689,7 +6442,6 @@ pub(crate) mod tests {
         );
         assert!(table.duplicate_free());
         assert!(table.of(2 * shards - 1).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A reader that registers the shards of the vectors it is about to read
@@ -5700,10 +6452,9 @@ pub(crate) mod tests {
     #[test]
     fn registered_vector_reads_fetch_their_shards_in_one_round() {
         use crate::read::need_fetch::tests::MissInjectingStore;
-        let dir = std::env::temp_dir().join("fluree_vector_registered_reads");
         let store = Arc::new(MissInjectingStore::new());
         let shards = 8u32;
-        let arena = residency_vector_arena(&dir, &store, shards);
+        let arena = residency_vector_arena(&store, shards);
         // One vector of each shard, in no shard order.
         let handles: Vec<u32> = [5u32, 0, 7, 2, 6, 1, 4, 3]
             .iter()
@@ -5722,7 +6473,6 @@ pub(crate) mod tests {
         });
         assert_eq!(rounds, 1, "{rounds} retry rounds for {shards} shards");
         assert_eq!(read[0], Some(vec![5.0, 1.0]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A build stops once its query is cancelled, with the reason as the
@@ -5795,8 +6545,7 @@ pub(crate) mod tests {
     /// one that carries none is refused before any graph's arena is read.
     #[test]
     fn an_arena_literal_without_a_graph_is_refused() {
-        let dir = std::env::temp_dir().join(format!("arena-graph-{}", std::process::id()));
-        let terms = TermView::new(Arc::new(BinaryIndexStore::empty(dir)), None);
+        let terms = TermView::new(Arc::new(BinaryIndexStore::empty()), None);
         for kind in [ObjKind::NUM_BIG, ObjKind::VECTOR_ID] {
             let err = terms
                 .decode_value_from_kind(kind.as_u8(), 0, 1, 0, 0, NO_ARENA_GRAPH)
@@ -5824,6 +6573,7 @@ pub(crate) mod tests {
     use fluree_db_core::o_type::OType;
     use fluree_db_core::subject_id::SubjectId;
     use fluree_db_core::MemoryContentStore;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
     use crate::dict::builder;
@@ -5839,7 +6589,7 @@ pub(crate) mod tests {
         inner: MemoryContentStore,
         get_calls: Arc<AtomicUsize>,
         range_calls: Arc<AtomicUsize>,
-        permits_plaintext_cache: bool,
+        ranged: bool,
         get_delay: Duration,
     }
 
@@ -5849,7 +6599,7 @@ pub(crate) mod tests {
                 inner: MemoryContentStore::new(),
                 get_calls: Arc::new(AtomicUsize::new(0)),
                 range_calls: Arc::new(AtomicUsize::new(0)),
-                permits_plaintext_cache: true,
+                ranged: true,
                 get_delay: Duration::ZERO,
             }
         }
@@ -5863,10 +6613,10 @@ pub(crate) mod tests {
             }
         }
 
-        /// Answers like a store that decrypts on read.
-        fn forbidding_plaintext_cache() -> Self {
+        /// Answers like a store whose range reads fetch the whole object.
+        fn without_ranged_reads() -> Self {
             Self {
-                permits_plaintext_cache: false,
+                ranged: false,
                 ..Self::new()
             }
         }
@@ -5886,7 +6636,10 @@ pub(crate) mod tests {
             self.inner.has(id).await
         }
 
-        async fn get(&self, id: &ContentId) -> fluree_db_core::Result<Vec<u8>> {
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
             self.get_calls.fetch_add(1, AtomicOrdering::Relaxed);
             if !self.get_delay.is_zero() {
                 tokio::time::sleep(self.get_delay).await;
@@ -5915,12 +6668,8 @@ pub(crate) mod tests {
             self.inner.get_range(id, range).await
         }
 
-        fn permits_plaintext_cache(&self) -> bool {
-            self.permits_plaintext_cache
-        }
-
-        fn is_remote(&self) -> bool {
-            true
+        fn supports_ranged_reads(&self) -> bool {
+            self.ranged && self.inner.supports_ranged_reads()
         }
     }
 
@@ -5946,6 +6695,15 @@ pub(crate) mod tests {
         );
     }
 
+    /// `store` behind a disk artifact cache in `dir`, as assembly fronts a
+    /// remote store.
+    fn disk_cached(store: &CountingContentStore, dir: &std::path::Path) -> Arc<dyn ContentStore> {
+        Arc::new(fluree_db_core::disk_cache::CachedContentStore::new(
+            Arc::new(store.clone()),
+            fluree_db_core::disk_cache::DiskArtifactCache::for_dir(dir),
+        ))
+    }
+
     pub(crate) fn temp_cache_dir() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let suffix = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
@@ -5965,8 +6723,8 @@ pub(crate) mod tests {
     /// Delegates to the production [`BinaryIndexStore::empty`] and re-attaches
     /// the CAS handle plus the `max_t` these tests assume, so there is one
     /// definition of "field-complete and empty" to keep current.
-    pub(crate) fn empty_store(cs: Arc<dyn ContentStore>, cache_dir: PathBuf) -> BinaryIndexStore {
-        let mut store = BinaryIndexStore::empty(cache_dir);
+    pub(crate) fn empty_store(cs: Arc<dyn ContentStore>) -> BinaryIndexStore {
+        let mut store = BinaryIndexStore::empty();
         #[cfg(any(target_arch = "wasm32", feature = "residency"))]
         {
             store.residency_mode = cs.miss_register().is_some();
@@ -5978,8 +6736,7 @@ pub(crate) mod tests {
 
     #[test]
     fn masking_graphs_keeps_shared_indexes_and_handles_unordered_duplicate_ids() {
-        let cache = temp_cache_dir();
-        let mut store = empty_store(Arc::new(MemoryContentStore::new()), cache.clone());
+        let mut store = empty_store(Arc::new(MemoryContentStore::new()));
         for g_id in 0..2048 {
             store.graph_indexes.insert(
                 g_id,
@@ -5994,8 +6751,8 @@ pub(crate) mod tests {
             );
         }
         let mut many: Vec<GraphId> = (0..2048).step_by(2).rev().collect();
-        many.extend([2, 2, u16::MAX]);
-        for dropped in [Vec::new(), vec![6, 2, 6, u16::MAX], many] {
+        many.extend([2, 2, GraphId::MAX]);
+        for dropped in [Vec::new(), vec![6, 2, 6, GraphId::MAX], many] {
             let masked = store.without_graphs(&dropped);
             assert_ne!(masked.store_id, store.store_id);
             assert!(Arc::ptr_eq(&masked.dicts, &store.dicts));
@@ -6007,7 +6764,6 @@ pub(crate) mod tests {
                 }
             }
         }
-        std::fs::remove_dir_all(cache).unwrap();
     }
 
     fn make_rec(s_id: u64, p_id: u32, o_type: u16, o_key: u64, t: u32) -> RunRecordV2 {
@@ -6016,7 +6772,7 @@ pub(crate) mod tests {
             o_key,
             p_id,
             t,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             o_type,
             g_id: 0,
         }
@@ -6117,19 +6873,18 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl ContentStore for FailNthContentStore {
-        fn permits_plaintext_cache(&self) -> bool {
-            self.inner.permits_plaintext_cache()
-        }
-
-        fn is_remote(&self) -> bool {
-            self.inner.is_remote()
+        fn supports_ranged_reads(&self) -> bool {
+            self.inner.supports_ranged_reads()
         }
 
         async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
             self.inner.has(id).await
         }
 
-        async fn get(&self, id: &ContentId) -> fluree_db_core::Result<Vec<u8>> {
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
             self.check_injected_failure()?;
             self.inner.get(id).await
         }
@@ -6178,8 +6933,7 @@ pub(crate) mod tests {
         })
         .expect("seed leaf");
 
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
         binary_store.set_remote_leaf_fetch(policy);
         let binary_store = Arc::new(binary_store);
         let branch = Arc::new(crate::format::branch::BranchManifest {
@@ -6216,7 +6970,6 @@ pub(crate) mod tests {
             }
         }
         let cas_calls = store.cas_calls();
-        let _ = std::fs::remove_dir_all(cache_dir);
         (rows, errors, cas_calls)
     }
 
@@ -6306,9 +7059,8 @@ pub(crate) mod tests {
         }
         let leaf_cids: Vec<ContentId> = entries.iter().map(|e| e.leaf_cid.clone()).collect();
 
-        let cache_dir = temp_cache_dir();
         let cs: Arc<dyn ContentStore> = Arc::clone(&store) as Arc<dyn ContentStore>;
-        let binary_store = Arc::new(empty_store(cs, cache_dir.clone()));
+        let binary_store = Arc::new(empty_store(cs));
         assert!(
             binary_store.residency_mode(),
             "a register-bearing store must put the read path in residency mode"
@@ -6368,7 +7120,6 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(rows, 10, "both leaves' rows after one fetch round");
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     /// One leaf-open miss on a large routed scan registers a BOUNDED
@@ -6420,9 +7171,8 @@ pub(crate) mod tests {
         }
         let leaf_cids: Vec<ContentId> = entries.iter().map(|e| e.leaf_cid.clone()).collect();
 
-        let cache_dir = temp_cache_dir();
         let cs: Arc<dyn ContentStore> = Arc::clone(&store) as Arc<dyn ContentStore>;
-        let binary_store = Arc::new(empty_store(cs, cache_dir.clone()));
+        let binary_store = Arc::new(empty_store(cs));
         let branch = Arc::new(crate::format::branch::BranchManifest { leaves: entries });
         let mut cursor = BinaryCursor::scan_all(
             Arc::clone(&binary_store),
@@ -6453,7 +7203,6 @@ pub(crate) mod tests {
             !want_cids.contains(&&leaf_cids[EXPECTED_WINDOW]),
             "leaf {EXPECTED_WINDOW} is past the window and must not be registered"
         );
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     /// F8: the novelty reverse-leaf prefetcher must pin exactly the routed
@@ -6487,7 +7236,7 @@ pub(crate) mod tests {
             "fixture must produce a multi-leaf tree, got {}",
             result.branch.leaves.len()
         );
-        let mut remote_cids = HashMap::new();
+        let mut cids = HashMap::new();
         for (artifact, branch_leaf) in result.leaves.iter().zip(result.branch.leaves.iter()) {
             let cid = run_sync_on_runtime({
                 let store = Arc::clone(&store);
@@ -6501,19 +7250,17 @@ pub(crate) mod tests {
                 }
             })
             .expect("seed reverse leaf");
-            remote_cids.insert(branch_leaf.address.clone(), cid);
+            cids.insert(branch_leaf.address.clone(), cid);
         }
         let tree = DictTreeReader::new(
             result.branch,
-            LeafSource::CasOnDemand {
+            LeafSource::Cas {
                 cs: Arc::clone(&cs),
-                local_files: HashMap::new(),
-                remote_cids,
+                cids,
             },
         );
 
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::clone(&cs), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::clone(&cs));
         binary_store.dicts_mut().subject_reverse_tree = Some(Arc::new(tree));
         let binary_store = Arc::new(binary_store);
 
@@ -6538,13 +7285,11 @@ pub(crate) mod tests {
             let binary_store = Arc::clone(&binary_store);
             let parts = parts.clone();
             async move {
-                Ok(binary_store
-                    .prefetch_novelty_reverse_wants(
-                        parts.iter().map(|(ns, s)| (*ns, s.as_str())),
-                        std::iter::empty(),
-                        4,
-                    )
-                    .await)
+                let wants = binary_store.novelty_reverse_wants(
+                    parts.iter().map(|(ns, s)| (*ns, s.as_str())),
+                    std::iter::empty(),
+                );
+                Ok(binary_store.prefetch_wants(wants, 4).await)
             }
         })
         .unwrap();
@@ -6572,28 +7317,19 @@ pub(crate) mod tests {
             "pure hits must not record wants: {} pending",
             register.len()
         );
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
-    /// Each disk-cache read path, given a cache entry left by an earlier run
-    /// under the same CID: a permitting store serves it (the control that
-    /// makes the other half non-vacuous), a store that decrypts on read
-    /// ignores it and serves its own bytes.
+    /// A store whose range reads fetch the whole object (encrypted remote
+    /// storage, assembled without a disk cache) gets each leaf
+    /// fetched whole on its first open, full or directory-only, and the
+    /// fetched bytes serve every later open.
     #[test]
-    fn stale_cache_entries_are_served_only_when_plaintext_cache_permitted() {
-        use crate::read::leaf_access::RangeReadFetcher;
-        const STALE: &[u8] = b"stale plaintext left by an earlier run";
-
-        for permits in [true, false] {
-            let store = if permits {
-                CountingContentStore::new()
-            } else {
-                CountingContentStore::forbidding_plaintext_cache()
-            };
+    fn leaves_of_a_store_without_ranged_reads_are_fetched_whole_once() {
+        for dir_first in [false, true] {
+            let store = CountingContentStore::without_ranged_reads();
             let leaf_bytes = build_test_leaf_bytes();
             let leaf_cid = run_sync_on_runtime({
                 let store = store.clone();
-                let leaf_bytes = leaf_bytes.clone();
                 async move {
                     store
                         .put(ContentKind::IndexLeaf, &leaf_bytes)
@@ -6602,52 +7338,29 @@ pub(crate) mod tests {
                 }
             })
             .expect("store leaf bytes");
-            let cs: Arc<dyn ContentStore> = Arc::new(store.clone());
-            let cache_dir = temp_cache_dir();
-            std::fs::write(cache_dir.join(leaf_cid.to_string()), STALE).unwrap();
-            let shard_path = cache_dir.join(format!("{leaf_cid}.vas"));
-            std::fs::write(&shard_path, STALE).unwrap();
-            let binary_store = empty_store(Arc::clone(&cs), cache_dir.clone());
-            let expected: &[u8] = if permits { STALE } else { &leaf_bytes };
+            let mut binary_store = empty_store(Arc::new(store.clone()));
+            binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
 
-            assert_eq!(
-                binary_store.get_leaf_bytes_sync(&leaf_cid).unwrap(),
-                expected,
-                "get_leaf_bytes_sync, permits={permits}"
-            );
-            assert_eq!(
-                &*binary_store.get_leaf_bytes_shared(&leaf_cid).unwrap(),
-                expected,
-                "get_leaf_bytes_shared, permits={permits}"
-            );
-            let fetcher = ContentStoreRangeFetcher::new(Arc::clone(&cs), cache_dir.clone());
-            assert_eq!(
-                fetcher.fetch_range(&leaf_cid, 0..8).unwrap(),
-                &expected[..8],
-                "range fetch, permits={permits}"
-            );
-            let shard = vector_shard_source(cs.as_ref(), &leaf_cid, &cache_dir);
-            assert_eq!(
-                shard.on_disk.load(AtomicOrdering::Acquire),
-                permits,
-                "vector shard counted as on disk, permits={permits}"
-            );
-            // The stale entry is not a valid leaf: a permitting store fails
-            // to open it, a forbidding one never looks and opens its own.
-            let opened = binary_store.open_leaf_handle(&leaf_cid, None, false);
-            assert_eq!(
-                opened.is_ok(),
-                !permits,
-                "open_leaf_handle, permits={permits}"
-            );
-            if !permits {
-                assert_eq!(
-                    std::fs::read(cache_dir.join(leaf_cid.to_string())).unwrap(),
-                    STALE,
-                    "a forbidding store must not overwrite the cache either"
-                );
+            if dir_first {
+                let dir = binary_store.open_leaf_dir(&leaf_cid).expect("dir open");
+                assert_eq!(dir.entries.len(), 1);
             }
-            let _ = std::fs::remove_dir_all(cache_dir);
+            for _ in 0..3 {
+                let handle = binary_store
+                    .open_leaf_handle(&leaf_cid, None, false)
+                    .expect("open");
+                assert_eq!(handle.dir().entries[0].row_count, 5);
+            }
+            assert_eq!(
+                store.range_calls(),
+                0,
+                "dir_first={dir_first}: no range reads"
+            );
+            assert_eq!(
+                store.get_calls(),
+                1,
+                "dir_first={dir_first}: one whole fetch serves every open"
+            );
         }
     }
 
@@ -6666,7 +7379,12 @@ pub(crate) mod tests {
         })
         .expect("store leaf bytes");
         let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(
+            fluree_db_core::disk_cache::CachedContentStore::new(
+                Arc::new(store.clone()),
+                fluree_db_core::disk_cache::DiskArtifactCache::for_dir(&cache_dir),
+            ),
+        ));
         binary_store.set_remote_leaf_fetch(RemoteLeafFetch::Ranged);
 
         let handle = binary_store
@@ -6736,8 +7454,7 @@ pub(crate) mod tests {
             }
         })
         .expect("store leaf bytes");
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
         binary_store.set_remote_leaf_fetch(RemoteLeafFetch::Ranged);
 
         let handle = binary_store
@@ -6748,8 +7465,6 @@ pub(crate) mod tests {
             .expect("load columns");
         assert_eq!(batch.row_count, 5);
         assert_eq!((store.get_calls(), store.range_calls()), (0, 1));
-
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     #[test]
@@ -6767,7 +7482,7 @@ pub(crate) mod tests {
         })
         .expect("store leaf bytes");
         let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(disk_cached(&store, &cache_dir));
         binary_store.set_remote_leaf_fetch(RemoteLeafFetch::Whole);
         binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
 
@@ -6797,7 +7512,7 @@ pub(crate) mod tests {
 
         // A second store over the same cache dir (a restarted process) opens
         // the persisted copy without touching the remote store.
-        let mut restarted = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut restarted = empty_store(disk_cached(&store, &cache_dir));
         restarted.set_remote_leaf_fetch(RemoteLeafFetch::Whole);
         for s in [&binary_store, &restarted] {
             let handle = s.open_leaf_handle(&leaf_cid, None, false).expect("reopen");
@@ -6812,7 +7527,7 @@ pub(crate) mod tests {
     /// leaf is fetched, even under the `Whole` policy.
     #[test]
     fn list_predicates_are_read_without_fetching_a_whole_leaf() {
-        let member = |s: u64, p: u32, o: u64, i: u32| RunRecordV2 {
+        let member = |s: u64, p: u32, o: u64, i: u64| RunRecordV2 {
             o_i: i,
             ..make_rec(s, p, OType::XSD_INTEGER.as_u16(), o, 1)
         };
@@ -6853,8 +7568,7 @@ pub(crate) mod tests {
                 sidecar_cid: None,
             });
         }
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
         binary_store.set_remote_leaf_fetch(RemoteLeafFetch::Whole);
         binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
         binary_store.graph_indexes.insert(
@@ -6875,14 +7589,13 @@ pub(crate) mod tests {
         let ids = binary_store.list_predicate_ids().expect("list predicates");
         assert_eq!(*ids, std::collections::HashSet::from([6, 7]));
         assert_eq!(store.get_calls(), 0, "no whole-leaf GET");
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     /// A subject's list rows are found exactly: a neighbor sharing the
     /// list-bearing leaflet holds none, and no whole leaf is fetched.
     #[test]
     fn a_subjects_list_rows_are_found_exactly() {
-        let member = |s: u64, o: u64, i: u32| RunRecordV2 {
+        let member = |s: u64, o: u64, i: u64| RunRecordV2 {
             o_i: i,
             ..make_rec(s, 7, OType::XSD_INTEGER.as_u16(), o, 1)
         };
@@ -6911,8 +7624,7 @@ pub(crate) mod tests {
             }
         })
         .expect("store leaf bytes");
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
         binary_store.set_remote_leaf_fetch(RemoteLeafFetch::Whole);
         binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
         let leaf = crate::format::branch::LeafEntry {
@@ -6943,7 +7655,6 @@ pub(crate) mod tests {
             (false, true, false, false)
         );
         assert_eq!(store.get_calls(), 0, "no whole-leaf GET");
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     #[test]
@@ -6961,7 +7672,7 @@ pub(crate) mod tests {
         })
         .expect("store leaf bytes");
         let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(disk_cached(&store, &cache_dir));
         binary_store.set_remote_leaf_fetch(RemoteLeafFetch::Whole);
         let binary_store = Arc::new(binary_store);
 
@@ -7016,8 +7727,7 @@ pub(crate) mod tests {
         std::fs::write(&leaf_path, &leaf_bytes).expect("write local leaf file");
         store.local.write().insert(leaf_cid.clone(), leaf_path);
 
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
         binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
 
         // The first open resolves the file and maps it into the shared cache.
@@ -7044,7 +7754,6 @@ pub(crate) mod tests {
         assert_eq!(store.cas_calls.load(AtomicOrdering::Relaxed), 0);
 
         let _ = std::fs::remove_dir_all(local_dir);
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     #[test]
@@ -7061,8 +7770,7 @@ pub(crate) mod tests {
             }
         })
         .expect("store leaf bytes");
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
         binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
 
         let dir = binary_store
@@ -7099,8 +7807,6 @@ pub(crate) mod tests {
         assert_eq!(handle.dir().entries.len(), dir.entries.len());
         assert_eq!(handle.dir().entries[0].row_count, dir.entries[0].row_count);
         assert_eq!(handle.dir().payload_base, dir.payload_base);
-
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     /// A ranged open of a remote leaf whose directory a directory-only open
@@ -7119,8 +7825,7 @@ pub(crate) mod tests {
             }
         })
         .expect("store leaf bytes");
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
         binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
 
         let dir = binary_store.open_leaf_dir(&leaf_cid).expect("dir open");
@@ -7136,8 +7841,6 @@ pub(crate) mod tests {
         assert_eq!(store.get_calls(), 0);
         assert_eq!(handle.dir().entries.len(), dir.entries.len());
         assert_eq!(handle.dir().payload_base, dir.payload_base);
-
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     /// Content store whose blobs resolve to local files. `get`/`get_range`
@@ -7164,19 +7867,14 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl ContentStore for LocalFileContentStore {
-        fn permits_plaintext_cache(&self) -> bool {
-            self.inner.permits_plaintext_cache()
-        }
-
-        fn is_remote(&self) -> bool {
-            false
-        }
-
         async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
             self.inner.has(id).await
         }
 
-        async fn get(&self, id: &ContentId) -> fluree_db_core::Result<Vec<u8>> {
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
             self.cas_calls.fetch_add(1, AtomicOrdering::Relaxed);
             self.inner.get(id).await
         }
@@ -7202,10 +7900,104 @@ pub(crate) mod tests {
             self.inner.get_range(id, range).await
         }
 
-        fn resolve_local_path(&self, id: &ContentId) -> Option<PathBuf> {
+        fn get_local(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<Option<fluree_db_core::ContentBytes>> {
             self.local_path_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            self.local.read().get(id).cloned()
+            let Some(path) = self.local.read().get(id).cloned() else {
+                return Ok(None);
+            };
+            // SAFETY: the test never rewrites a file it has stored.
+            unsafe { fluree_db_core::ContentBytes::open(&path) }
+                .map_err(|e| fluree_db_core::Error::io(e.to_string()))
         }
+    }
+
+    /// A store whose local reads cost work per call, as storage that
+    /// encrypts at rest does: each `get_local` takes a while and hands out
+    /// fresh heap bytes.
+    #[derive(Debug, Clone)]
+    struct DecryptingContentStore {
+        inner: MemoryContentStore,
+        local_reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ContentStore for DecryptingContentStore {
+        async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
+            self.inner.has(id).await
+        }
+
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
+            self.inner.get(id).await
+        }
+
+        async fn put(&self, kind: ContentKind, bytes: &[u8]) -> fluree_db_core::Result<ContentId> {
+            self.inner.put(kind, bytes).await
+        }
+
+        async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
+            self.inner.put_with_id(id, bytes).await
+        }
+
+        async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+            self.inner.release(id).await
+        }
+
+        fn get_local(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<Option<fluree_db_core::ContentBytes>> {
+            self.local_reads.fetch_add(1, AtomicOrdering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok(self.inner.get_local(id)?.map(|bytes| bytes.to_vec().into()))
+        }
+
+        fn costly_local_reads(&self) -> bool {
+            true
+        }
+    }
+
+    /// Cursors that open one leaf at once on a store whose local reads
+    /// decrypt share one read, rather than each decrypting the whole leaf.
+    #[test]
+    fn concurrent_opens_of_a_leaf_that_decrypts_locally_read_it_once() {
+        let store = DecryptingContentStore {
+            inner: MemoryContentStore::new(),
+            local_reads: Arc::new(AtomicUsize::new(0)),
+        };
+        let leaf_bytes = build_test_leaf_bytes();
+        let leaf_cid = run_sync_on_runtime({
+            let store = store.clone();
+            async move {
+                store
+                    .put(ContentKind::IndexLeaf, &leaf_bytes)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))
+            }
+        })
+        .expect("store leaf bytes");
+        let mut binary_store = empty_store(Arc::new(store.clone()));
+        binary_store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(4)));
+
+        let openers = 8;
+        let start = std::sync::Barrier::new(openers);
+        std::thread::scope(|s| {
+            for _ in 0..openers {
+                s.spawn(|| {
+                    start.wait();
+                    let handle = binary_store
+                        .open_leaf_handle(&leaf_cid, None, false)
+                        .expect("open");
+                    assert_eq!(handle.dir().entries.len(), 1);
+                });
+            }
+        });
+        assert_eq!(store.local_reads.load(AtomicOrdering::SeqCst), 1);
     }
 
     /// A store that holds its blobs in memory and hands them out shared, as
@@ -7233,19 +8025,14 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl ContentStore for ResidentContentStore {
-        fn permits_plaintext_cache(&self) -> bool {
-            true
-        }
-
-        fn is_remote(&self) -> bool {
-            false
-        }
-
         async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
             self.inner.has(id).await
         }
 
-        async fn get(&self, id: &ContentId) -> fluree_db_core::Result<Vec<u8>> {
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
             self.inner.get(id).await
         }
 
@@ -7269,8 +8056,16 @@ pub(crate) mod tests {
             self.inner.get_range(id, range).await
         }
 
-        fn resolve_cached_bytes(&self, id: &ContentId) -> Option<Arc<[u8]>> {
-            self.resident.read().get(id).cloned()
+        fn get_local(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<Option<fluree_db_core::ContentBytes>> {
+            Ok(self
+                .resident
+                .read()
+                .get(id)
+                .cloned()
+                .map(fluree_db_core::ContentBytes::Shared))
         }
     }
 
@@ -7290,8 +8085,7 @@ pub(crate) mod tests {
             }
         })
         .expect("store leaf bytes");
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
 
         // Without a leaflet cache, then with one: a full open, a
         // directory-only open and whole-leaf bytes all borrow the resident
@@ -7311,9 +8105,9 @@ pub(crate) mod tests {
                 let shared = binary_store
                     .get_leaf_bytes_shared(&leaf_cid)
                     .expect("resident bytes");
-                let resident = store.resolve_cached_bytes(&leaf_cid).unwrap();
+                let resident = store.get_local(&leaf_cid).unwrap().unwrap();
                 assert!(
-                    matches!(shared, SharedLeafBytes::Shared(ref bytes) if Arc::ptr_eq(bytes, &resident)),
+                    shared.ptr_eq(&resident),
                     "whole-leaf bytes must be the store's own allocation"
                 );
                 assert_eq!(
@@ -7321,7 +8115,14 @@ pub(crate) mod tests {
                         .get_leaf_bytes_sync(&leaf_cid)
                         .expect("owned copy"),
                     leaf_bytes,
-                    "an owned copy is taken from the resident bytes"
+                    "the resident bytes are served"
+                );
+            }
+            if let Some(cache) = &binary_store.leaflet_cache {
+                let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref());
+                assert!(
+                    cache.get_leaf_bytes(leaf_id).is_none(),
+                    "bytes the store already shares must not be charged to the cache"
                 );
             }
         }
@@ -7339,13 +8140,6 @@ pub(crate) mod tests {
             binary_store.remote_leaf_metadata.read().is_empty(),
             "a resident leaf must not take the remote range-read path"
         );
-        assert!(
-            std::fs::read_dir(&cache_dir)
-                .map(|entries| entries.count() == 0)
-                .unwrap_or(true),
-            "nothing of a resident leaf lands in the disk cache"
-        );
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     #[test]
@@ -7370,8 +8164,7 @@ pub(crate) mod tests {
         std::fs::write(&leaf_path, &leaf_bytes).expect("write local leaf file");
         store.local.write().insert(leaf_cid.clone(), leaf_path);
 
-        let cache_dir = temp_cache_dir();
-        let mut binary_store = empty_store(Arc::new(store.clone()), cache_dir.clone());
+        let mut binary_store = empty_store(Arc::new(store.clone()));
 
         // No leaflet cache: every open must still resolve via the local file.
         let dir = binary_store
@@ -7399,9 +8192,18 @@ pub(crate) mod tests {
             0,
             "cached local dir opens must not touch CAS either"
         );
+        let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref());
+        assert!(
+            binary_store
+                .leaflet_cache
+                .as_ref()
+                .unwrap()
+                .get_leaf_bytes(leaf_id)
+                .is_none(),
+            "a directory walk must not charge the leaf's bytes to the cache"
+        );
 
         let _ = std::fs::remove_dir_all(local_dir);
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     #[test]
@@ -7411,11 +8213,7 @@ pub(crate) mod tests {
         // Neither special namespace has a prefix: its stored name is the IRI.
         for ns_code in [namespaces::EMPTY, namespaces::OVERFLOW] {
             for initialized in [true, false] {
-                let cache_dir = temp_cache_dir();
-                let mut store = Arc::new(empty_store(
-                    Arc::new(MemoryContentStore::new()),
-                    cache_dir.clone(),
-                ));
+                let mut store = Arc::new(empty_store(Arc::new(MemoryContentStore::new())));
                 let iri = "https://example.org/product/new?x=1&y=2";
                 let mut dn = if initialized {
                     DictNovelty::with_watermarks(vec![], 0)
@@ -7449,7 +8247,6 @@ pub(crate) mod tests {
                     );
                 let persisted = BinaryGraphView::new(store, 0);
                 assert_eq!(persisted.resolve_subject_iri(s_id).unwrap(), iri);
-                let _ = std::fs::remove_dir_all(cache_dir);
             }
         }
     }
@@ -7477,8 +8274,7 @@ pub(crate) mod tests {
             (namespaces::OVERFLOW, "https://example.org/zed"),
         ];
 
-        let cache_dir = temp_cache_dir();
-        let mut store = empty_store(Arc::new(MemoryContentStore::new()), cache_dir.clone());
+        let mut store = empty_store(Arc::new(MemoryContentStore::new()));
         store.set_ns_split_mode(NsSplitMode::MostGranular);
         // Full-IRI namespaces have no prefix, as in a real store.
         store.dicts_mut().namespace_codes = Arc::new(HashMap::from([
@@ -7533,7 +8329,6 @@ pub(crate) mod tests {
                 assert!(lookups > 0, "{suffix} takes the reverse lookup");
             }
         }
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     /// An OVERFLOW subject decodes to its stored `Sid`, in subject and object
@@ -7549,8 +8344,7 @@ pub(crate) mod tests {
         const VENDORS: u16 = 100;
         const VENDORS_PREFIX: &str = "http://vendors.example/v/";
         for (twin_ns, twin_suffix) in [(namespaces::EMPTY, IRI), (VENDORS, "1")] {
-            let cache_dir = temp_cache_dir();
-            let mut store = empty_store(Arc::new(MemoryContentStore::new()), cache_dir.clone());
+            let mut store = empty_store(Arc::new(MemoryContentStore::new()));
             store.set_ns_split_mode(NsSplitMode::MostGranular);
             if twin_ns == VENDORS {
                 store.dicts_mut().namespace_codes =
@@ -7596,7 +8390,6 @@ pub(crate) mod tests {
                 FlakeValue::Ref(stored),
                 "twin under {twin_ns}"
             );
-            let _ = std::fs::remove_dir_all(cache_dir);
         }
     }
 
@@ -7604,8 +8397,7 @@ pub(crate) mod tests {
     fn subject_decodes_are_memoized_per_view() {
         use fluree_db_core::tracking::{Tracker, TrackingOptions};
 
-        let cache_dir = temp_cache_dir();
-        let mut store = empty_store(Arc::new(MemoryContentStore::new()), cache_dir.clone());
+        let mut store = empty_store(Arc::new(MemoryContentStore::new()));
         store.dicts_mut().namespace_codes =
             Arc::new(HashMap::from([(100, "https://example.org/".to_string())]));
         store.dicts_mut().subject_forward_packs.insert(
@@ -7642,7 +8434,6 @@ pub(crate) mod tests {
             assert_eq!(view.resolve_subject_sid(s_id).unwrap(), sid);
         }
         assert_eq!(tracker.current_micro_fuel().unwrap(), fuel_after_sid);
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     #[test]
@@ -7650,8 +8441,7 @@ pub(crate) mod tests {
         use fluree_db_core::dict_novelty::DictNovelty;
 
         for initialized in [true, false] {
-            let cache_dir = temp_cache_dir();
-            let mut store = empty_store(Arc::new(MemoryContentStore::new()), cache_dir.clone());
+            let mut store = empty_store(Arc::new(MemoryContentStore::new()));
             store.dicts_mut().namespace_codes = Arc::new(HashMap::from([
                 (100, "https://example.org/".to_string()),
                 (namespaces::BLANK_NODE, "_:".to_string()),
@@ -7684,14 +8474,12 @@ pub(crate) mod tests {
             assert!(err.to_string().contains("no namespace prefix for code=102"));
             let missing = SubjectId::new(namespaces::OVERFLOW, 999).as_u64();
             assert!(view.resolve_subject_iri(missing).is_err());
-            let _ = std::fs::remove_dir_all(cache_dir);
         }
     }
 
     #[test]
     fn find_subject_id_uses_full_iri_fallback_when_store_has_it() {
-        let cache_dir = temp_cache_dir();
-        let mut store = empty_store(Arc::new(MemoryContentStore::new()), cache_dir);
+        let mut store = empty_store(Arc::new(MemoryContentStore::new()));
 
         let full_iri = "https://dblp.org/streams/conf/IEEEpact";
         let s_id = SubjectId::new(namespaces::OVERFLOW, 7).as_u64();
@@ -7719,15 +8507,85 @@ pub(crate) mod tests {
         );
     }
 
+    /// After a by-parts miss, the IRI's other keys are tried and the one that
+    /// missed is not: a subject stored whole, or under the IRI's split, is
+    /// still found, and the split that just missed is not searched again.
+    #[cfg(feature = "test-counters")]
+    #[test]
+    fn a_lookup_after_a_parts_miss_skips_the_key_that_missed() {
+        use crate::dict::reverse_leaf::subject_reverse_key;
+        const EX: u16 = 100;
+        let prefix = "https://example.org/";
+        let whole = "https://example.org/whole";
+        let split = "https://example.org/split";
+        let mut store = empty_store(Arc::new(MemoryContentStore::new()));
+        store.set_ns_split_mode(NsSplitMode::MostGranular);
+        store.dicts_mut().namespace_codes = Arc::new(HashMap::from([(EX, prefix.to_string())]));
+        store.dicts_mut().namespace_reverse = Arc::new(HashMap::from([(prefix.to_string(), EX)]));
+        let whole_id = SubjectId::new(namespaces::OVERFLOW, 7).as_u64();
+        let split_id = SubjectId::new(EX, 8).as_u64();
+        let mut entries = vec![
+            ReverseEntry {
+                key: subject_reverse_key(namespaces::OVERFLOW, whole.as_bytes()),
+                id: whole_id,
+            },
+            ReverseEntry {
+                key: subject_reverse_key(EX, b"split"),
+                id: split_id,
+            },
+        ];
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        store.dicts_mut().subject_reverse_tree = Some(Arc::new(build_reverse_reader(entries)));
+        store.dicts_mut().subject_forward_packs.insert(
+            namespaces::OVERFLOW,
+            ForwardPackReader::from_memory(vec![Arc::from(
+                make_subject_pack_bytes(&[(7, whole.as_bytes())]).into_boxed_slice(),
+            )])
+            .unwrap(),
+        );
+
+        let lookups = |f: &dyn Fn() -> Option<u64>| {
+            let before = store.subject_reverse_leaf_lookups();
+            let found = f();
+            (found, store.subject_reverse_leaf_lookups() - before)
+        };
+        // The split missed: only the whole-IRI key is left, and it is absent.
+        // (Both keys sort inside the tree, so each reaches a leaf.)
+        let absent = "https://example.org/unknown";
+        assert_eq!(
+            lookups(&|| store
+                .find_subject_id_after_parts_miss(EX, "unknown", absent)
+                .unwrap()),
+            (None, 1)
+        );
+        assert_eq!(
+            lookups(&|| store.find_subject_id(absent).unwrap()),
+            (None, 2)
+        );
+        // Stored whole: found after the split misses.
+        assert_eq!(
+            lookups(&|| store
+                .find_subject_id_after_parts_miss(EX, "whole", whole)
+                .unwrap()),
+            (Some(whole_id), 1)
+        );
+        // The whole IRI missed: the split is still tried, and finds it.
+        assert_eq!(
+            lookups(&|| store
+                .find_subject_id_after_parts_miss(namespaces::OVERFLOW, split, split)
+                .unwrap()),
+            (Some(split_id), 1)
+        );
+    }
+
     /// A dt id past the `OType` payload width can only come from a damaged or
     /// future-format row. Decoding it yields an unknown value.
     #[test]
     fn decode_value_from_kind_dt_past_payload_width_is_null() {
         use fluree_db_core::o_type::OType;
 
-        let cache_dir = temp_cache_dir();
         let cs: Arc<dyn ContentStore> = Arc::new(CountingContentStore::new());
-        let store = empty_store(cs, cache_dir);
+        let store = empty_store(cs);
 
         for dt in [OType::MAX_PAYLOAD + 1, u16::MAX] {
             let o_kind = ObjKind::LEX_ID.as_u8();
@@ -7750,9 +8608,8 @@ pub(crate) mod tests {
     fn decode_value_from_kind_num_int_with_float_datatype() {
         use fluree_db_core::ids::DatatypeDictId;
 
-        let cache_dir = temp_cache_dir();
         let cs: Arc<dyn ContentStore> = Arc::new(CountingContentStore::new());
-        let store = empty_store(cs, cache_dir);
+        let store = empty_store(cs);
 
         let int_key = ObjKey::encode_i64(1_350_000).as_u64();
 
@@ -7960,6 +8817,427 @@ pub(crate) mod tests {
             Err(_) => {
                 panic!("run_sync_on_runtime wedged no-runtime fan-out on shared helper runtime")
             }
+        }
+    }
+
+    /// Leaves of a store whose whole local reads decrypt everything, read
+    /// through a range source instead.
+    pub(crate) mod ranged_local {
+        use super::*;
+        use crate::read::column_loader::{load_columns_cached_via_handle, LeafletDecodeSpec};
+        use crate::read::column_types::{ColumnProjection, ColumnSet};
+        use crate::read::leaf_access::{FullBlobLeafHandle, LeafHandle};
+        use fluree_db_core::RangeSource;
+        use std::ops::Range;
+        use std::sync::Mutex;
+
+        /// Plaintext served by range, recording each request, standing in
+        /// for a segmented envelope whose reads cost `unit`-byte segments.
+        #[derive(Debug)]
+        pub(crate) struct RecordingSource {
+            bytes: Vec<u8>,
+            unit: u64,
+            identity: u128,
+            reads: Mutex<Vec<Range<u64>>>,
+        }
+
+        impl RecordingSource {
+            pub(crate) fn reads(&self) -> Vec<Range<u64>> {
+                self.reads.lock().unwrap().clone()
+            }
+        }
+
+        impl RangeSource for RecordingSource {
+            fn len(&self) -> u64 {
+                self.bytes.len() as u64
+            }
+
+            fn read_range(&self, range: Range<u64>) -> fluree_db_core::Result<Vec<u8>> {
+                self.reads.lock().unwrap().push(range.clone());
+                let len = self.bytes.len() as u64;
+                let start = range.start.min(len) as usize;
+                let end = range.end.min(len).max(range.start.min(len)) as usize;
+                Ok(self.bytes[start..end].to_vec())
+            }
+
+            fn read_unit(&self) -> u64 {
+                self.unit
+            }
+
+            fn cache_weight(&self) -> usize {
+                1024
+            }
+
+            fn cache_identity(&self) -> u128 {
+                self.identity
+            }
+        }
+
+        /// A store whose local reads decrypt: whole reads are counted, and
+        /// `ranged` stores open a [`RecordingSource`] per object.
+        #[derive(Debug, Clone)]
+        pub(crate) struct SegmentedContentStore {
+            inner: MemoryContentStore,
+            ranged: bool,
+            unit: u64,
+            pub(crate) whole_reads: Arc<AtomicUsize>,
+            pub(crate) opens: Arc<AtomicUsize>,
+            pub(crate) sources: Arc<Mutex<Vec<Arc<RecordingSource>>>>,
+        }
+
+        impl SegmentedContentStore {
+            pub(crate) fn new(ranged: bool) -> Self {
+                Self {
+                    inner: MemoryContentStore::new(),
+                    ranged,
+                    unit: 4096,
+                    whole_reads: Arc::new(AtomicUsize::new(0)),
+                    opens: Arc::new(AtomicUsize::new(0)),
+                    sources: Arc::new(Mutex::new(Vec::new())),
+                }
+            }
+
+            pub(crate) fn put_sync(&self, kind: ContentKind, bytes: &[u8]) -> ContentId {
+                let inner = self.inner.clone();
+                let bytes = bytes.to_vec();
+                run_sync_on_runtime(async move {
+                    inner
+                        .put(kind, &bytes)
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))
+                })
+                .expect("store bytes")
+            }
+
+            /// Every range read so far, across sources.
+            pub(crate) fn reads(&self) -> Vec<Range<u64>> {
+                self.sources
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|s| s.reads())
+                    .collect()
+            }
+        }
+
+        #[async_trait]
+        impl ContentStore for SegmentedContentStore {
+            async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
+                self.inner.has(id).await
+            }
+
+            async fn get(
+                &self,
+                id: &ContentId,
+            ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
+                self.inner.get(id).await
+            }
+
+            async fn put(
+                &self,
+                kind: ContentKind,
+                bytes: &[u8],
+            ) -> fluree_db_core::Result<ContentId> {
+                self.inner.put(kind, bytes).await
+            }
+
+            async fn put_with_id(
+                &self,
+                id: &ContentId,
+                bytes: &[u8],
+            ) -> fluree_db_core::Result<()> {
+                self.inner.put_with_id(id, bytes).await
+            }
+
+            async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+                self.inner.release(id).await
+            }
+
+            fn get_local(
+                &self,
+                id: &ContentId,
+            ) -> fluree_db_core::Result<Option<fluree_db_core::ContentBytes>> {
+                self.whole_reads.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(self.inner.get_local(id)?.map(|bytes| bytes.to_vec().into()))
+            }
+
+            fn get_local_ranged(
+                &self,
+                id: &ContentId,
+            ) -> fluree_db_core::Result<Option<Arc<dyn RangeSource>>> {
+                if !self.ranged {
+                    return Ok(None);
+                }
+                let Some(bytes) = self.inner.get_local(id)? else {
+                    return Ok(None);
+                };
+                self.opens.fetch_add(1, AtomicOrdering::SeqCst);
+                let source = Arc::new(RecordingSource {
+                    bytes: bytes.to_vec(),
+                    unit: self.unit,
+                    // One object of one store, as an envelope's identity is.
+                    identity: xxhash_rust::xxh3::xxh3_128(&id.to_bytes()),
+                    reads: Mutex::new(Vec::new()),
+                });
+                self.sources.lock().unwrap().push(Arc::clone(&source));
+                Ok(Some(source))
+            }
+
+            fn costly_local_reads(&self) -> bool {
+                true
+            }
+        }
+
+        fn setup(ranged: bool) -> (SegmentedContentStore, BinaryIndexStore, ContentId, Vec<u8>) {
+            let info = build_large_test_leaf_info();
+            let cs = SegmentedContentStore::new(ranged);
+            let leaf_cid = cs.put_sync(ContentKind::IndexLeaf, &info.leaf_bytes);
+            let mut store = empty_store(Arc::new(cs.clone()));
+            store.leaflet_cache = Some(Arc::new(LeafletCache::with_max_mb(64)));
+            (cs, store, leaf_cid, info.leaf_bytes)
+        }
+
+        fn spec(leaf_cid: &ContentId, leaflet_idx: u32, columns: ColumnSet) -> LeafletDecodeSpec {
+            LeafletDecodeSpec {
+                leaf_id: xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref()),
+                leaflet_idx,
+                order: RunSortOrder::Post,
+                decode_set: columns,
+            }
+        }
+
+        fn okey_and_sid() -> ColumnSet {
+            let mut columns = ColumnSet::EMPTY;
+            columns.insert(crate::format::column_block::ColumnId::OKey);
+            columns.insert(crate::format::column_block::ColumnId::SId);
+            columns
+        }
+
+        fn bytes_read(reads: &[Range<u64>], len: u64) -> u64 {
+            reads
+                .iter()
+                .map(|r| r.end.min(len) - r.start.min(len))
+                .sum()
+        }
+
+        /// One leaflet of a large leaf costs its directory and that
+        /// leaflet's column blocks; the whole leaf is never read, and the
+        /// columns match a whole-blob decode.
+        #[test]
+        fn a_leaflet_read_decrypts_only_what_it_needs() {
+            let (cs, store, leaf_cid, leaf_bytes) = setup(true);
+            let cache = store.leaflet_cache.clone().unwrap();
+            let handle = store.open_leaf_handle(&leaf_cid, None, false).unwrap();
+            let leaflets = handle.dir().entries.len();
+            assert!(leaflets > 4, "the fixture spans several leaflets");
+
+            let batch = load_columns_cached_via_handle(
+                handle.as_ref(),
+                &cache,
+                spec(&leaf_cid, 3, okey_and_sid()),
+            )
+            .unwrap();
+            let whole = FullBlobLeafHandle::new(leaf_bytes.clone(), None, 0).unwrap();
+            let projection = ColumnProjection {
+                output: okey_and_sid(),
+                internal: ColumnSet::EMPTY,
+            };
+            let expected = whole
+                .load_columns(3, &projection, RunSortOrder::Post)
+                .unwrap();
+            assert_eq!(batch.row_count, expected.row_count);
+            for row in 0..batch.row_count {
+                assert_eq!(batch.o_key.get_or(row, 0), expected.o_key.get_or(row, 0));
+                assert_eq!(batch.s_id.get_or(row, 0), expected.s_id.get_or(row, 0));
+            }
+
+            assert_eq!(
+                cs.whole_reads.load(AtomicOrdering::SeqCst),
+                0,
+                "no whole read"
+            );
+            let len = leaf_bytes.len() as u64;
+            let read = bytes_read(&cs.reads(), len);
+            assert!(
+                read < len / 2,
+                "read {read} of a {len}-byte leaf for one leaflet of {leaflets}"
+            );
+        }
+
+        /// A leaflet the cache holds decoded is served without reading the
+        /// leaf, and the leaf's source is opened once across opens.
+        #[test]
+        fn decoded_leaflets_and_open_sources_are_reused() {
+            let (cs, store, leaf_cid, _) = setup(true);
+            let cache = store.leaflet_cache.clone().unwrap();
+            for _ in 0..3 {
+                let handle = store.open_leaf_handle(&leaf_cid, None, false).unwrap();
+                load_columns_cached_via_handle(
+                    handle.as_ref(),
+                    &cache,
+                    spec(&leaf_cid, 2, okey_and_sid()),
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                cs.opens.load(AtomicOrdering::SeqCst),
+                1,
+                "source opened once"
+            );
+            let reads = cs.reads();
+            let handle = store.open_leaf_handle(&leaf_cid, None, false).unwrap();
+            load_columns_cached_via_handle(
+                handle.as_ref(),
+                &cache,
+                spec(&leaf_cid, 2, okey_and_sid()),
+            )
+            .unwrap();
+            assert_eq!(cs.reads(), reads, "a cached leaflet reads nothing");
+        }
+
+        /// A scan reads leaflet by leaflet: never the whole leaf at once,
+        /// and about the leaf's bytes in total.
+        #[test]
+        fn a_scan_never_holds_the_leaf_whole() {
+            let (cs, store, leaf_cid, leaf_bytes) = setup(true);
+            let cache = store.leaflet_cache.clone().unwrap();
+            let handle = store.open_leaf_handle(&leaf_cid, None, false).unwrap();
+            for idx in 0..handle.dir().entries.len() {
+                load_columns_cached_via_handle(
+                    handle.as_ref(),
+                    &cache,
+                    spec(&leaf_cid, idx as u32, okey_and_sid()),
+                )
+                .unwrap();
+            }
+            let len = leaf_bytes.len() as u64;
+            let reads = cs.reads();
+            let largest = reads
+                .iter()
+                .map(|r| r.end.min(len) - r.start)
+                .max()
+                .unwrap();
+            assert!(largest < len / 4, "largest read {largest} of {len}");
+            assert!(bytes_read(&reads, len) <= len + 4096 * reads.len() as u64);
+            assert_eq!(cs.whole_reads.load(AtomicOrdering::SeqCst), 0);
+        }
+
+        /// Readers that load columns without the decoded cache, as scan
+        /// fast paths do, read each of a leaf's units from the source once:
+        /// the decrypted units are kept in the leaflet cache.
+        #[test]
+        fn uncached_column_loads_read_each_unit_once() {
+            let (cs, store, leaf_cid, _) = setup(true);
+            let projection = ColumnProjection {
+                output: okey_and_sid(),
+                internal: ColumnSet::EMPTY,
+            };
+            let scan = || {
+                let handle = store.open_leaf_handle(&leaf_cid, None, false).unwrap();
+                for idx in 0..handle.dir().entries.len() {
+                    handle
+                        .load_columns(idx, &projection, RunSortOrder::Post)
+                        .unwrap();
+                }
+            };
+            scan();
+            let reads = cs.reads();
+            assert!(
+                reads.iter().all(|r| r.start % 4096 == 0),
+                "whole units: {reads:?}"
+            );
+            scan();
+            assert_eq!(
+                cs.reads().len(),
+                reads.len(),
+                "a second scan decrypts nothing"
+            );
+            let cache = store.leaflet_cache.as_ref().unwrap();
+            assert!(cache
+                .occupancy()
+                .iter()
+                .any(|(kind, _, _)| *kind == "source-unit"));
+        }
+
+        /// A directory walk reads the leaf's prefix and keeps nothing but
+        /// the decoded directory.
+        #[test]
+        fn a_directory_walk_reads_the_prefix_and_keeps_no_source() {
+            let (cs, store, leaf_cid, _) = setup(true);
+            let dir = store.open_leaf_dir(&leaf_cid).unwrap();
+            assert!(!dir.entries.is_empty());
+            let reads = cs.reads();
+            assert!(
+                reads
+                    .iter()
+                    .all(|r| r.start < crate::read::leaf_access::SPECULATIVE_HEADER_DIR_BYTES),
+                "{reads:?}"
+            );
+            let cache = store.leaflet_cache.as_ref().unwrap();
+            assert!(
+                cache
+                    .occupancy()
+                    .iter()
+                    .all(|(kind, _, _)| *kind != "ranged-leaf"),
+                "a walk does not keep the source"
+            );
+            assert_eq!(cs.whole_reads.load(AtomicOrdering::SeqCst), 0);
+        }
+
+        /// Column blocks within one read unit of each other are one read,
+        /// so a segment between them is not decrypted twice: POST stores
+        /// `o_key`, `s_id`, `t` in that order, and the `s_id` block skipped
+        /// here is wider than the default gap but narrower than the unit.
+        #[test]
+        fn blocks_within_a_read_unit_are_one_read() {
+            let info = build_large_test_leaf_info();
+            let cs = SegmentedContentStore {
+                unit: 64 * 1024,
+                ..SegmentedContentStore::new(true)
+            };
+            let leaf_cid = cs.put_sync(ContentKind::IndexLeaf, &info.leaf_bytes);
+            let store = empty_store(Arc::new(cs.clone()));
+            let handle = store.open_leaf_handle(&leaf_cid, None, false).unwrap();
+            let entry = &handle.dir().entries[5];
+            let sid = entry
+                .column_refs
+                .iter()
+                .find(|r| r.col_id == crate::format::column_block::ColumnId::SId.to_u16())
+                .unwrap();
+            assert!(
+                sid.compressed_len > 4096,
+                "the skipped block outgrows the default gap"
+            );
+
+            let before = cs.reads().len();
+            let mut columns = ColumnSet::EMPTY;
+            columns.insert(crate::format::column_block::ColumnId::OKey);
+            columns.insert(crate::format::column_block::ColumnId::T);
+            let projection = ColumnProjection {
+                output: columns,
+                internal: ColumnSet::EMPTY,
+            };
+            handle
+                .load_columns(5, &projection, RunSortOrder::Post)
+                .unwrap();
+            assert_eq!(cs.reads().len() - before, 1);
+        }
+
+        /// A store that reads a leaf only whole (an older envelope) keeps
+        /// the whole-leaf lane.
+        #[test]
+        fn a_leaf_without_a_ranged_source_is_read_whole() {
+            let (cs, store, leaf_cid, _) = setup(false);
+            let cache = store.leaflet_cache.clone().unwrap();
+            let handle = store.open_leaf_handle(&leaf_cid, None, false).unwrap();
+            load_columns_cached_via_handle(
+                handle.as_ref(),
+                &cache,
+                spec(&leaf_cid, 1, okey_and_sid()),
+            )
+            .unwrap();
+            assert_eq!(cs.whole_reads.load(AtomicOrdering::SeqCst), 1);
+            assert!(cs.reads().is_empty());
         }
     }
 }

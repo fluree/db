@@ -158,6 +158,9 @@ fn products() -> Vec<Product> {
         ("decimal_in", "150.5"),
         ("decimal_out", "220"),
         ("decimal_below", "-20.5"),
+        ("overflow_decimal_in", "150.1234567890123456789"),
+        ("overflow_decimal_out", "220.1234567890123456789"),
+        ("overflow_decimal_below", "-20.1234567890123456789"),
     ] {
         out.push(p(
             id,
@@ -167,6 +170,52 @@ fn products() -> Vec<Product> {
             vec![id],
         ));
     }
+    // Compared by a FILTER at single precision: the two edge values are
+    // inside the window as written but round to its strict bounds as floats.
+    for (id, value) in [
+        ("float_in", "150.25"),
+        ("float_at_upper", "219.999999"),
+        ("float_at_lower", "-19.9999999"),
+    ] {
+        out.push(p(
+            id,
+            vec!["f1"],
+            vec![numeric(value, "float")],
+            vec![json!(500)],
+            vec![id],
+        ));
+    }
+    // The rare anchor's products the capped walk leaves to the subject
+    // probes, which test each value against the window as FILTER would: a
+    // float at single precision (100099.999 rounds to 100100, on the strict
+    // upper bound), values no numeric comparison matches, and numerics just
+    // inside the bound.
+    let typed = |value: &str, iri: &str| json!({"@value": value, "@type": iri});
+    for (id, n1) in [
+        ("rare_float_at_upper", numeric("100099.999", "float")),
+        ("rare_short_in", numeric("150", "short")),
+        (
+            "rare_decimal_in",
+            numeric("100099.9999999999999", "decimal"),
+        ),
+        ("rare_double_in", numeric("100099.99", "double")),
+        ("rare_bool", json!(true)),
+        ("rare_text", json!("150")),
+        ("rare_lang", json!({"@value": "150", "@language": "en"})),
+        ("rare_date", numeric("2024-01-01", "date")),
+        ("rare_duration", numeric("P1Y", "duration")),
+        ("rare_custom", typed("150", "http://example.org/ns/units")),
+        ("rare_ref", json!({"@id": "ex:R1"})),
+    ] {
+        out.push(p(id, vec!["f_rare"], vec![n1], vec![json!(500)], vec![id]));
+    }
+    out.push(p(
+        "rare_float_n2_at_upper",
+        vec!["f_rare"],
+        vec![json!(150)],
+        vec![numeric("100499.999", "float")],
+        vec!["rare_float_n2_at_upper"],
+    ));
     for (id, value) in [
         ("big_in", "9223372036854776001"),
         ("big_out", "9223372036854776120"),
@@ -179,6 +228,30 @@ fn products() -> Vec<Product> {
             vec![id],
         ));
     }
+    // List values: 130 is the second item of the first list and the first
+    // item of the others, so the facts of `list_x` and `list_z` order one way
+    // by list index and the other way by subject.
+    out.push(p(
+        "list_x",
+        vec!["f1"],
+        vec![json!({"@list": [900, 130]})],
+        vec![json!(500)],
+        vec!["list_x"],
+    ));
+    out.push(p(
+        "list_y",
+        vec!["f1"],
+        vec![json!({"@list": [130, 900]})],
+        vec![json!(500)],
+        vec!["list_y"],
+    ));
+    out.push(p(
+        "list_z",
+        vec!["f1"],
+        vec![json!({"@list": [130, 900]})],
+        vec![json!(500)],
+        vec!["list_z"],
+    ));
     // Bulk products so the planner's driving-row estimate clears the lane's
     // minimum on the indexed ledger; deterministic LCG values, ~12% / ~17%
     // of them inside each range as in BSBM. Each carries a few features so
@@ -241,19 +314,39 @@ fn expected_date_labels(products: &[Product]) -> Vec<String> {
     labels
 }
 
+/// A value as a FILTER compares it: an `xsd:float` at single precision
+/// (the window bounds are integers, which a float comparison reads as floats
+/// exactly), anything else exactly.
 fn numeric_value(v: &JsonValue) -> Option<BigDecimal> {
     if let Some(n) = v.as_i64() {
-        Some(n.into())
-    } else {
-        BigDecimal::from_str(v.get("@value")?.as_str()?).ok()
+        return Some(n.into());
     }
+    let lexical = v.get("@value")?.as_str()?;
+    let datatype = v.get("@type")?.as_str()?;
+    // A literal of another datatype is no number, however it reads.
+    if !datatype.starts_with("http://www.w3.org/2001/XMLSchema#") {
+        return None;
+    }
+    if datatype.ends_with("#float") {
+        let single: f32 = lexical.parse().ok()?;
+        return BigDecimal::try_from(single).ok();
+    }
+    BigDecimal::from_str(lexical).ok()
+}
+
+/// The numbers among `values`, a list counting as each of its items.
+fn numbers(values: &[JsonValue]) -> impl Iterator<Item = BigDecimal> + '_ {
+    values
+        .iter()
+        .flat_map(|v| match v.get("@list").and_then(JsonValue::as_array) {
+            Some(items) => items.iter().collect::<Vec<_>>(),
+            None => vec![v],
+        })
+        .filter_map(numeric_value)
 }
 
 fn in_range(values: &[JsonValue], center: i64, half: i64) -> bool {
-    values
-        .iter()
-        .filter_map(numeric_value)
-        .any(|n| n < center + half && n > center - half)
+    numbers(values).any(|n| n < center + half && n > center - half)
 }
 
 /// (label) rows the DISTINCT query must return, in label order.
@@ -390,6 +483,18 @@ fn semijoin_outcomes(store: &span_capture::SpanStore, before: usize) -> Vec<Stri
         .collect()
 }
 
+/// How each assembly of a predicate's novelty ops since `before` went: the
+/// segments whose kept ops it reused, and the ops it merged into them.
+fn assemblies(store: &span_capture::SpanStore, before: usize) -> Vec<(usize, usize)> {
+    store.find_events("overlay ops: assembled from segments")[before..]
+        .iter()
+        .map(|e| {
+            let field = |name: &str| e.fields[name].parse().expect("a count");
+            (field("reused"), field("merged"))
+        })
+        .collect()
+}
+
 async fn rows_of(
     fluree: &MemoryFluree,
     view: &fluree_db_api::GraphDb,
@@ -400,6 +505,24 @@ async fn rows_of(
         .await
         .expect("sparql query");
     normalize_rows(&res.to_jsonld(&view.snapshot).expect("to_jsonld"))
+}
+
+/// [`Q5_SHAPE`]'s labels from the generic join and FILTER: both values are
+/// projected, so neither probe is folded into a semi-join.
+async fn generic_labels(fluree: &MemoryFluree, view: &fluree_db_api::GraphDb) -> Vec<String> {
+    let sparql = Q5_SHAPE.replace(
+        "SELECT DISTINCT ?product ?label WHERE",
+        "SELECT DISTINCT ?label ?s1 ?s2 WHERE",
+    );
+    assert_ne!(sparql, Q5_SHAPE);
+    let mut labels: Vec<String> = rows_of(fluree, view, &sparql)
+        .await
+        .iter()
+        .filter_map(|row| row.as_array()?.first()?.as_str().map(str::to_string))
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels
 }
 
 /// The label column of the Q5-shaped query's rows, sorted.
@@ -451,9 +574,14 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
         expected.iter().any(|l| l == "e") && expected.iter().any(|l| l == "g2"),
         "fixture sanity: multi-valued and duplicate-candidate cases are in range"
     );
+    assert!(
+        expected.iter().any(|l| l == "float_in")
+            && !expected.iter().any(|l| l.starts_with("float_at")),
+        "fixture sanity: a float inside the window, and two on its bounds at single precision"
+    );
 
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, LEDGER);
+    let ledger0 = genesis_ledger(&fluree, LEDGER).await;
     let ledger = fluree
         .insert(ledger0, &graph(&products))
         .await
@@ -472,6 +600,10 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
     let view = fluree.db(LEDGER).await.expect("indexed view");
     let before = events.find_events("fast-path outcome").len();
     assert_eq!(labels_of(&fluree, &view, Q5_SHAPE).await, expected);
+    // The generic join and FILTER, which no fold reaches, agree.
+    for v in [&novelty_view, &view] {
+        assert_eq!(generic_labels(&fluree, v).await, expected);
+    }
     let outcomes = semijoin_outcomes(&events, before);
     assert!(
         !outcomes.is_empty() && outcomes.iter().all(|o| o == "proceed"),
@@ -520,6 +652,7 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
         let mut labels: Vec<String> = products
             .iter()
             .filter(|p| p.features.contains(&"f_rare") && p.id != "R")
+            .filter(|p| in_range(&p.n1, 100, 100_000) && in_range(&p.n2, 500, 100_000))
             .flat_map(|p| p.labels.iter().cloned())
             .collect();
         labels.sort();
@@ -583,12 +716,14 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
         "the folded probes must not remain as joins: {names:?}"
     );
 
-    // Novelty on top of the index: a product that exists only in the overlay
-    // (subject id minted after the index) must be found by the overlay-merged
-    // probes the walk declines to, keyed consistently with the driving rows.
+    // Novelty on top of the index: the walk reconciles its rows against the
+    // predicate's novelty, so every batch is still answered from a built
+    // index. A product that exists only in the overlay (subject id minted
+    // after the index) is keyed consistently with the driving rows.
+    let indexed = fluree.ledger(LEDGER).await.expect("reload");
     let ledger2 = fluree
         .insert(
-            ledger,
+            indexed,
             &json!({
                 "@context": {"ex": "http://example.org/ns/"},
                 "@graph": [{
@@ -597,6 +732,12 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
                     "ex:n1": 105,
                     "ex:n2": 505,
                     "ex:label": "n"
+                }, {
+                    "@id": "ex:O",
+                    "ex:feature": [{"@id": "ex:f1"}],
+                    "ex:n1": 105,
+                    "ex:n2": 505,
+                    "ex:label": "o"
                 }]
             }),
         )
@@ -605,13 +746,158 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
         .ledger;
     assert!(ledger2.t() > 1, "overlay commit landed");
     let view2 = fluree.db(LEDGER).await.expect("view with novelty");
-    let mut expected_with_novelty = expected.clone();
-    expected_with_novelty.push("n".to_string());
-    expected_with_novelty.sort();
+    let with = |base: &[String], add: &[&str], remove: &[&str]| {
+        let mut labels: Vec<String> = base
+            .iter()
+            .filter(|l| !remove.contains(&l.as_str()))
+            .cloned()
+            .chain(add.iter().map(std::string::ToString::to_string))
+            .collect();
+        labels.sort();
+        labels
+    };
+    let expected_with_novelty = with(&expected, &["n", "o"], &[]);
+    let before = events.find_events("fast-path outcome").len();
     assert_eq!(
         labels_of(&fluree, &view2, Q5_SHAPE).await,
         expected_with_novelty,
-        "novelty-only product with in-range values is kept"
+        "novelty-only products with in-range values are kept"
+    );
+    let outcomes = semijoin_outcomes(&events, before);
+    assert!(
+        !outcomes.is_empty() && outcomes.iter().all(|o| o == "proceed"),
+        "novelty on the walked predicate keeps the walk: {outcomes:?}"
+    );
+
+    // Values of indexed products retracted, replaced and added in novelty.
+    let xsd = |value: &str, kind: &str| {
+        json!({
+            "@value": value, "@type": format!("http://www.w3.org/2001/XMLSchema#{kind}")
+        })
+    };
+    let ledger3 = fluree
+        .update(
+            ledger2,
+            &json!({
+                "@context": {"ex": "http://example.org/ns/"},
+                "delete": [
+                    // the only in-range value: out
+                    {"@id": "ex:A", "ex:n1": 150},
+                    // an out-of-range value replaced by one in range: in
+                    {"@id": "ex:B", "ex:n1": 300},
+                    // one of two in-range values: stays
+                    {"@id": "ex:K", "ex:n1": 110},
+                    // the in-range one of two values: out
+                    {"@id": "ex:E", "ex:n1": 190},
+                    // the second condition's only in-range value: out
+                    {"@id": "ex:G", "ex:n2": 340},
+                    // a value the commit before this one asserted, so its
+                    // retraction meets the assertion in the kept ops: out
+                    {"@id": "ex:O", "ex:n2": 505},
+                    // every item of two lists, whose in-range items share
+                    // their value with a third list's: out, the third stays
+                    {"@id": "ex:list_x", "ex:n1": "?x"},
+                    {"@id": "ex:list_z", "ex:n1": "?z"}
+                ],
+                "where": [
+                    {"@id": "ex:list_x", "ex:n1": "?x"},
+                    {"@id": "ex:list_z", "ex:n1": "?z"}
+                ],
+                "insert": [
+                    {"@id": "ex:B", "ex:n1": 200},
+                    // an out-of-range value beside an in-range one: stays
+                    {"@id": "ex:C", "ex:n1": 1000},
+                    // a float inside the window, and one on its bound at
+                    // single precision
+                    {"@id": "ex:F", "ex:n1": xsd("150.25", "float")},
+                    {"@id": "ex:I", "ex:n1": xsd("219.999999", "float")},
+                    // a double, for a product whose integer is on the bound
+                    {"@id": "ex:J", "ex:n2": xsd("330.5", "double")},
+                    // a second in-range value on a product already in
+                    {"@id": "ex:N", "ex:n1": 106}
+                ]
+            }),
+        )
+        .await
+        .expect("overlay update")
+        .ledger;
+    let view3 = fluree.db(LEDGER).await.expect("view with novelty");
+    let expected_changed = with(
+        &expected_with_novelty,
+        &["b", "f", "j"],
+        &["a", "e", "g1", "g2", "list_x", "list_z", "o"],
+    );
+    let before = events.find_events("fast-path outcome").len();
+    let assembled = events
+        .find_events("overlay ops: assembled from segments")
+        .len();
+    assert_eq!(
+        labels_of(&fluree, &view3, Q5_SHAPE).await,
+        expected_changed,
+        "the walk skips retracted values and adds asserted ones"
+    );
+    // The ops read before this commit are kept: its own are merged into them.
+    let assemblies_after_update = assemblies(&events, assembled);
+    assert!(
+        assemblies_after_update
+            .iter()
+            .any(|&(reused, merged)| reused > 0 && merged > 0),
+        "a commit's ops are merged into the kept ones: {assemblies_after_update:?}"
+    );
+    let outcomes = semijoin_outcomes(&events, before);
+    assert!(
+        !outcomes.is_empty() && outcomes.iter().all(|o| o == "proceed"),
+        "retracts and typed asserts keep the walk: {outcomes:?}"
+    );
+    assert_eq!(generic_labels(&fluree, &view3).await, expected_changed);
+
+    // A big number is not keyed inline, so novelty holding one leaves the
+    // predicate to the probes, with the same rows.
+    let ledger4 = fluree
+        .insert(
+            ledger3,
+            &json!({
+                "@context": {"ex": "http://example.org/ns/"},
+                "@id": "ex:D",
+                "ex:n1": xsd("9223372036854776001", "integer")
+            }),
+        )
+        .await
+        .expect("overlay insert")
+        .ledger;
+    assert!(ledger4.t() > 3, "overlay commits landed");
+    let view4 = fluree.db(LEDGER).await.expect("view with novelty");
+    let before = events.find_events("fast-path outcome").len();
+    let assembled = events
+        .find_events("overlay ops: assembled from segments")
+        .len();
+    assert_eq!(labels_of(&fluree, &view4, Q5_SHAPE).await, expected_changed);
+    // This commit wrote `ex:n1` alone: the kept ops of `ex:n2` stand as they are.
+    let assemblies_after_insert = assemblies(&events, assembled);
+    assert!(
+        assemblies_after_insert
+            .iter()
+            .any(|&(reused, merged)| reused > 0 && merged == 0),
+        "a commit that wrote none of a predicate leaves its ops: {assemblies_after_insert:?}"
+    );
+    let outcomes = semijoin_outcomes(&events, before);
+    assert!(
+        outcomes.iter().any(|o| o == "fallback:gate_declined"),
+        "a big number in novelty declines the walk: {outcomes:?}"
+    );
+
+    // Indexed, the same rows from the walk alone.
+    rebuild_and_publish_index(&fluree, LEDGER).await;
+    let reindexed = support::graphdb_from_ledger(&fluree.ledger(LEDGER).await.expect("reload"));
+    let before = events.find_events("fast-path outcome").len();
+    assert_eq!(
+        labels_of(&fluree, &reindexed, Q5_SHAPE).await,
+        expected_changed
+    );
+    let outcomes = semijoin_outcomes(&events, before);
+    assert!(
+        !outcomes.is_empty() && outcomes.iter().all(|o| o == "proceed"),
+        "{outcomes:?}"
     );
 
     // A live value var keeps the real join for THAT probe (the still-dead n2
@@ -652,7 +938,7 @@ async fn check_constant_filter(
             .filter(|p| p.features.iter().any(|f| ["f1", "f2"].contains(f)))
             .filter(|p| in_range(&p.n2, ANCHOR_N2, 170))
             .filter(|p| {
-                p.n1.iter().filter_map(numeric_value).any(|v| {
+                numbers(&p.n1).any(|v| {
                     v > -20
                         && v < 220
                         && match op {

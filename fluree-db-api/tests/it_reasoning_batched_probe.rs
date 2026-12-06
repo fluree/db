@@ -402,13 +402,13 @@ fn assert_lane(store: &SpanStore, before: &Mark, lane: Lane, label: &str) {
 }
 
 async fn indexed_and_oracle(fluree: &Fluree, ledger_id: &str, oracle_id: &str) {
-    let ledger = genesis_ledger_for_fluree(fluree, ledger_id);
+    let ledger = genesis_ledger_for_fluree(fluree, ledger_id).await;
     fluree.insert(ledger, &seed_data()).await.expect("insert");
     fluree
         .reindex(ledger_id, ReindexOptions::default())
         .await
         .expect("reindex");
-    let oracle = genesis_ledger_for_fluree(fluree, oracle_id);
+    let oracle = genesis_ledger_for_fluree(fluree, oracle_id).await;
     fluree
         .insert(oracle, &seed_data())
         .await
@@ -559,10 +559,25 @@ GRAPH ex:inferred { ex:c ex:age 30 . ex:d ex:age 40 . ex:q ex:grandparent ex:r .
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/reasoning-batched-graph:main";
     let oracle_id = "it/reasoning-batched-graph-oracle:main";
+    // The batched lanes don't read a pooled graph under reasoning, so keep
+    // `ex:inferred` in trees of its own, as a large graph would be.
+    let dedicated = format!(
+        "@prefix f: <https://ns.flur.ee/db#> .
+GRAPH <urn:fluree:{ledger_id}#config> {{
+  <urn:config:main> a f:LedgerConfig ;
+    f:indexingDefaults [ f:graphPlacement f:PlacementDedicated ] .
+}}
+"
+    );
     for id in [ledger_id, oracle_id] {
+        let data = if id == ledger_id {
+            format!("{DATA}{dedicated}")
+        } else {
+            DATA.to_string()
+        };
         let ledger = fluree
-            .stage_owned(genesis_ledger_for_fluree(&fluree, id))
-            .upsert_turtle(DATA)
+            .stage_owned(genesis_ledger_for_fluree(&fluree, id).await)
+            .upsert_turtle(&data)
             .execute()
             .await
             .expect("seed")
@@ -674,7 +689,7 @@ ex:a ex:parent ex:b . ex:b ex:parent ex:c . ex:c ex:name "Cee" .
     let oracle_id = "it/reasoning-batched-rules-oracle:main";
     for id in [ledger_id, oracle_id] {
         let mut ledger = fluree
-            .stage_owned(genesis_ledger_for_fluree(&fluree, id))
+            .stage_owned(genesis_ledger_for_fluree(&fluree, id).await)
             .upsert_turtle(DATA)
             .execute()
             .await
@@ -730,6 +745,209 @@ ex:a ex:parent ex:b . ex:b ex:parent ex:c . ex:c ex:name "Cee" .
     );
 }
 
+/// A join step with both ends bound (the edge closing a triangle) has a
+/// batched pair lane, which is not among the lanes that decode for an eager
+/// caller. Under eager materialization it stays off and the step runs per
+/// row: a rule whose body closes a triangle derives from asserted and
+/// derived closing edges alike, and a reasoning query over the triangle
+/// reads both. The routing is pinned as well as the rows, so admitting the
+/// lane under reasoning has to come with a reason to change this test.
+#[tokio::test(flavor = "current_thread")]
+async fn a_closing_edge_under_reasoning_is_joined_per_row() {
+    const PAIR_LANE: &str = "join_flush_batched_pair_binary";
+    // Typed ends keep the cyclic-pattern operator off the triangle, so its
+    // closing edge is a join step.
+    const TRIANGLE: &str = "?x a ex:Student . ?y a ex:Faculty . ?z a ex:Course . \
+         ?x ex:advisor ?y . ?y ex:teacherOf ?z . ?x ex:takesCourse ?z";
+    let mut data = String::from("@prefix ex: <http://example.org/ns/> .\n");
+    for i in 0..40 {
+        // Each student takes their advisor's course; odd ones only audit it.
+        let takes = if i % 2 == 0 { "takesCourse" } else { "audits" };
+        data.push_str(&format!(
+            "ex:s{i} a ex:Student ; ex:advisor ex:f{f} ; ex:{takes} ex:c{f} ; ex:takesCourse ex:other{i} .\n",
+            f = i % 4
+        ));
+    }
+    for f in 0..4 {
+        data.push_str(&format!(
+            "ex:f{f} a ex:Faculty ; ex:teacherOf ex:c{f} . ex:c{f} a ex:Course .\n"
+        ));
+    }
+    let rules = [
+        (
+            "audited",
+            "CONSTRUCT { ?x ex:takesCourse ?z } WHERE { ?x ex:audits ?z }",
+        ),
+        (
+            "taughtByAdvisor",
+            "CONSTRUCT { ?x ex:taughtByAdvisor ?z } WHERE { ?x a ex:Student . ?y a ex:Faculty . ?z a ex:Course . ?x ex:advisor ?y . ?y ex:teacherOf ?z . ?x ex:takesCourse ?z }",
+        ),
+    ];
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/reasoning-batched-pair:main";
+    let oracle_id = "it/reasoning-batched-pair-oracle:main";
+    for id in [ledger_id, oracle_id] {
+        let mut ledger = fluree
+            .stage_owned(genesis_ledger_for_fluree(&fluree, id).await)
+            .upsert_turtle(&data)
+            .execute()
+            .await
+            .expect("seed")
+            .ledger;
+        for (name, construct) in rules {
+            let rule = json!({
+                "@context": {"f": "https://ns.flur.ee/db#"},
+                "@id": format!("http://example.org/ns/rule/{name}"),
+                "f:rule": {"@type": "f:sparql", "@value": format!("{SPARQL_PREFIXES}{construct}")}
+            });
+            ledger = fluree.insert(ledger, &rule).await.expect("rule").ledger;
+        }
+    }
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+
+    let derived = format!(
+        "# PRAGMA reasoning: datalog\n{SPARQL_PREFIXES}\
+         SELECT ?s ?o WHERE {{ ?s ex:taughtByAdvisor ?o }}"
+    );
+    let triangle = format!(
+        "# PRAGMA reasoning: datalog\n{SPARQL_PREFIXES}\
+         SELECT ?x ?z WHERE {{ {TRIANGLE} }}"
+    );
+    let expected = sorted(
+        (0..40)
+            .map(|i| json!([format!("ex:s{i}"), format!("ex:c{}", i % 4)]))
+            .collect(),
+    );
+
+    let (store, guard) = init_test_tracing();
+    tracing::callsite::rebuild_interest_cache();
+    let indexed = fluree.db(ledger_id).await.expect("indexed view");
+    for query in [&derived, &triangle] {
+        assert_eq!(
+            query_rows(&fluree, &indexed, QueryInput::Sparql(query)).await,
+            expected,
+            "over the index: {query}"
+        );
+    }
+    drop(guard);
+    assert!(
+        !store.has_span(PAIR_LANE),
+        "the pair lane ran under eager materialization; spans: {:?}",
+        store.span_names()
+    );
+
+    // The same triangle without reasoning takes the lane: the fixture
+    // reaches it, so its absence above is the guard's doing.
+    let plain = format!("{SPARQL_PREFIXES}SELECT ?x ?z WHERE {{ {TRIANGLE} }}");
+    let (store, guard) = init_test_tracing();
+    tracing::callsite::rebuild_interest_cache();
+    let asserted = query_rows(&fluree, &indexed, QueryInput::Sparql(&plain)).await;
+    drop(guard);
+    assert_eq!(asserted.len(), 20, "asserted closing edges only");
+    assert!(
+        store.has_span(PAIR_LANE),
+        "the fixture should reach the pair lane; spans: {:?}",
+        store.span_names()
+    );
+
+    let oracle = fluree.db(oracle_id).await.expect("oracle view");
+    for query in [&derived, &triangle] {
+        assert_eq!(
+            query_rows(&fluree, &oracle, QueryInput::Sparql(query)).await,
+            expected,
+            "per row: {query}"
+        );
+    }
+}
+
+/// Two eager overlays over one state derive different `ex:friend` facts
+/// (OWL 2 RL symmetry, a datalog rule); a lane's translated ops for one are
+/// never served to the other. Stored filler edges outnumber the club in the
+/// planner's stats, so the club drives and the lane probes `ex:friend`.
+#[tokio::test(flavor = "current_thread")]
+async fn translated_ops_are_kept_apart_per_reasoning_mode() {
+    const DATA: &str = r"
+@prefix ex: <http://example.org/ns/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+ex:friend a owl:SymmetricProperty .
+ex:club ex:member ex:a, ex:b, ex:c, ex:d .
+ex:a ex:friend ex:b .
+ex:c ex:teammate ex:d .
+ex:p0 ex:friend ex:q0 . ex:p1 ex:friend ex:q1 . ex:p2 ex:friend ex:q2 .
+ex:p3 ex:friend ex:q3 . ex:p4 ex:friend ex:q4 . ex:p5 ex:friend ex:q5 .
+";
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/reasoning-modes-apart:main";
+    let ledger = fluree
+        .stage_owned(genesis_ledger_for_fluree(&fluree, ledger_id).await)
+        .upsert_turtle(DATA)
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+    let rule = json!({
+        "@context": {"f": "https://ns.flur.ee/db#"},
+        "@id": "http://example.org/ns/rule/teammates",
+        "f:rule": {"@type": "f:sparql", "@value": format!(
+            "{SPARQL_PREFIXES}CONSTRUCT {{ ?x ex:friend ?y }} WHERE {{ ?x ex:teammate ?y }}"
+        )}
+    });
+    fluree.insert(ledger, &rule).await.expect("rule");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+
+    let query = |mode: &str| {
+        (
+            json!({
+                "@context": ctx(),
+                "select": ["?x", "?y"],
+                "where": [
+                    {"@id": "ex:club", "ex:member": "?x"},
+                    {"@id": "?x", "ex:friend": "?y"}
+                ],
+                "reasoning": mode
+            }),
+            format!(
+                "# PRAGMA reasoning: {mode}\n{SPARQL_PREFIXES}\
+                 SELECT ?x ?y WHERE {{ ex:club ex:member ?x . ?x ex:friend ?y }}"
+            ),
+        )
+    };
+    let symmetric = sorted(vec![json!(["ex:a", "ex:b"]), json!(["ex:b", "ex:a"])]);
+    let teammates = sorted(vec![json!(["ex:a", "ex:b"]), json!(["ex:c", "ex:d"])]);
+
+    let (store, guard) = init_test_tracing();
+    tracing::callsite::rebuild_interest_cache();
+    let view = fluree.db(ledger_id).await.expect("view");
+    for (mode, expected) in [
+        ("owl2rl", &symmetric),
+        ("datalog", &teammates),
+        ("owl2rl", &symmetric),
+    ] {
+        let (jsonld, sparql) = query(mode);
+        for (surface, input) in [
+            ("JSON-LD", QueryInput::JsonLd(&jsonld)),
+            ("SPARQL", QueryInput::Sparql(&sparql)),
+        ] {
+            let label = format!("{mode} ({surface})");
+            let lane = Lane::Join(SUBJECT_LANE);
+            let before = mark(&store, lane);
+            assert_eq!(
+                &query_rows(&fluree, &view, input).await,
+                expected,
+                "{label}"
+            );
+            assert_lane(&store, &before, lane, &label);
+        }
+    }
+    drop(guard);
+}
+
 /// A pattern that is nothing but a cycle of edges has an operator of its own.
 /// A reasoning query and a datalog rule body are owed decoded bindings, and
 /// the operator decodes what it emits for them, so it keeps running there: a
@@ -772,7 +990,7 @@ async fn a_cycle_under_reasoning_takes_the_cyclic_join() {
     let oracle_id = "it/reasoning-cycle-oracle:main";
     for id in [ledger_id, oracle_id] {
         let mut ledger = fluree
-            .stage_owned(genesis_ledger_for_fluree(&fluree, id))
+            .stage_owned(genesis_ledger_for_fluree(&fluree, id).await)
             .upsert_turtle(&data)
             .execute()
             .await
@@ -855,89 +1073,4 @@ async fn a_cycle_under_reasoning_takes_the_cyclic_join() {
             "per row: {name}"
         );
     }
-}
-
-/// Two eager overlays over one state derive different `ex:friend` facts
-/// (OWL 2 RL symmetry, a datalog rule); a lane's translated ops for one are
-/// never served to the other. Stored filler edges outnumber the club in the
-/// planner's stats, so the club drives and the lane probes `ex:friend`.
-#[tokio::test(flavor = "current_thread")]
-async fn translated_ops_are_kept_apart_per_reasoning_mode() {
-    const DATA: &str = r"
-@prefix ex: <http://example.org/ns/> .
-@prefix owl: <http://www.w3.org/2002/07/owl#> .
-ex:friend a owl:SymmetricProperty .
-ex:club ex:member ex:a, ex:b, ex:c, ex:d .
-ex:a ex:friend ex:b .
-ex:c ex:teammate ex:d .
-ex:p0 ex:friend ex:q0 . ex:p1 ex:friend ex:q1 . ex:p2 ex:friend ex:q2 .
-ex:p3 ex:friend ex:q3 . ex:p4 ex:friend ex:q4 . ex:p5 ex:friend ex:q5 .
-";
-    let fluree = FlureeBuilder::memory().build_memory();
-    let ledger_id = "it/reasoning-modes-apart:main";
-    let ledger = fluree
-        .stage_owned(genesis_ledger_for_fluree(&fluree, ledger_id))
-        .upsert_turtle(DATA)
-        .execute()
-        .await
-        .expect("seed")
-        .ledger;
-    let rule = json!({
-        "@context": {"f": "https://ns.flur.ee/db#"},
-        "@id": "http://example.org/ns/rule/teammates",
-        "f:rule": {"@type": "f:sparql", "@value": format!(
-            "{SPARQL_PREFIXES}CONSTRUCT {{ ?x ex:friend ?y }} WHERE {{ ?x ex:teammate ?y }}"
-        )}
-    });
-    fluree.insert(ledger, &rule).await.expect("rule");
-    fluree
-        .reindex(ledger_id, ReindexOptions::default())
-        .await
-        .expect("reindex");
-
-    let query = |mode: &str| {
-        (
-            json!({
-                "@context": ctx(),
-                "select": ["?x", "?y"],
-                "where": [
-                    {"@id": "ex:club", "ex:member": "?x"},
-                    {"@id": "?x", "ex:friend": "?y"}
-                ],
-                "reasoning": mode
-            }),
-            format!(
-                "# PRAGMA reasoning: {mode}\n{SPARQL_PREFIXES}\
-                 SELECT ?x ?y WHERE {{ ex:club ex:member ?x . ?x ex:friend ?y }}"
-            ),
-        )
-    };
-    let symmetric = sorted(vec![json!(["ex:a", "ex:b"]), json!(["ex:b", "ex:a"])]);
-    let teammates = sorted(vec![json!(["ex:a", "ex:b"]), json!(["ex:c", "ex:d"])]);
-
-    let (store, guard) = init_test_tracing();
-    tracing::callsite::rebuild_interest_cache();
-    let view = fluree.db(ledger_id).await.expect("view");
-    for (mode, expected) in [
-        ("owl2rl", &symmetric),
-        ("datalog", &teammates),
-        ("owl2rl", &symmetric),
-    ] {
-        let (jsonld, sparql) = query(mode);
-        for (surface, input) in [
-            ("JSON-LD", QueryInput::JsonLd(&jsonld)),
-            ("SPARQL", QueryInput::Sparql(&sparql)),
-        ] {
-            let label = format!("{mode} ({surface})");
-            let lane = Lane::Join(SUBJECT_LANE);
-            let before = mark(&store, lane);
-            assert_eq!(
-                &query_rows(&fluree, &view, input).await,
-                expected,
-                "{label}"
-            );
-            assert_lane(&store, &before, lane, &label);
-        }
-    }
-    drop(guard);
 }

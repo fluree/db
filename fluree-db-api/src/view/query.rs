@@ -20,6 +20,7 @@ use fluree_db_query::execute::{
 };
 use fluree_db_query::ir::{GraphName, Pattern};
 use fluree_db_query::r2rml::{R2rmlProvider, R2rmlTableProvider};
+use fluree_db_query::temporal_mode::DefaultGraphShape;
 use serde_json::Value as JsonValue;
 
 /// A query lowered for one view, before planning.
@@ -490,7 +491,7 @@ impl Fluree {
         // 0. Tracker for fuel limits only (no tracking overhead for non-tracked
         // calls). Charge the floor up front so a sub-floor `max-fuel` is
         // rejected before we spend parse/plan work; no-op when fuel isn't tracked.
-        let fuel_limit = input_fuel_limit(&input, sparql_ast.as_ref());
+        let fuel_limit = options.fuel_limit(input_fuel_limit(&input, sparql_ast.as_ref()));
         let tracker = limits_tracker(fuel_limit);
         charge_query_floor(&tracker).map_err(fluree_db_query::QueryError::from)?;
 
@@ -624,7 +625,7 @@ impl Fluree {
             self.plan_and_execute_round(db, &vars, &parsed, &tracker, options, &mut before_execute)
                 .await?
         };
-        let (batches, plan_ms, exec_ms) = match run {
+        let (batches, plan_ms, exec_ms, read_view) = match run {
             ViewRun::Executed(executed) => executed,
             ViewRun::Answered(answer) => return Ok(ViewRun::Answered(answer)),
         };
@@ -637,14 +638,17 @@ impl Fluree {
         );
 
         // 5. Build result
-        Ok(ViewRun::Executed(build_query_result(
-            vars,
-            parsed,
-            batches,
-            Some(db.t),
-            Some(db.overlay.clone()),
-            db.binary_graph(),
-        )))
+        Ok(ViewRun::Executed(
+            build_query_result(
+                vars,
+                parsed,
+                batches,
+                Some(read_view.t),
+                None,
+                read_view.binary_graph(),
+            )
+            .reading(read_view),
+        ))
     }
 
     /// Execute a Cypher (openCypher 9 subset) query against a GraphDb.
@@ -845,14 +849,23 @@ impl Fluree {
         tracker: &Tracker,
     ) -> Result<QueryResult> {
         let plan_start = fluree_db_core::clock::Instant::now();
-        let executable = self
+        let mut executable = self
             .build_executable_for_view(db, &parsed, options.server_identity.as_ref())
             .await?;
+        let served = self
+            .serve_from_reasoning_index(db, &mut executable, Some(tracker))
+            .await?;
+        let db = served.as_ref().unwrap_or(db);
         let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
 
         let exec_start = fluree_db_core::clock::Instant::now();
-        let batches = self
-            .execute_view_internal(db, &vars, &executable, tracker, options)
+        let noop = crate::NoOpR2rmlProvider::new();
+        let r2rml = crate::R2rmlProviders {
+            provider: &noop,
+            table_provider: &noop,
+        };
+        let (batches, reasoned_overlay) = self
+            .execute_view_read(db, &vars, &executable, tracker, r2rml, options)
             .await?;
         let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -863,14 +876,16 @@ impl Fluree {
             "cypher query phases"
         );
 
-        Ok(build_query_result(
+        let mut result = build_query_result(
             vars,
             parsed,
             batches,
             Some(db.t),
             Some(db.overlay.clone()),
             db.binary_graph(),
-        ))
+        );
+        result = result.with_read_view(db, reasoned_overlay);
+        Ok(result)
     }
 
     /// Execute a query against a GraphDb with explicit R2RML providers.
@@ -942,7 +957,7 @@ impl Fluree {
                 tracker
             }
             None => {
-                limits_only = tracker_for_input_limits(&input, sparql_ast.as_ref());
+                limits_only = tracker_for_input_limits(&input, sparql_ast.as_ref(), &options);
                 &limits_only
             }
         };
@@ -976,13 +991,17 @@ impl Fluree {
         guard_graph_source_patterns(db, &parsed, QuerySyntax::of(&input))?;
 
         // 2. Build executable with optional reasoning override
-        let executable = self
+        let mut executable = self
             .build_executable_for_view(db, &parsed, options.server_identity.as_ref())
             .await?;
+        let served = self
+            .serve_from_reasoning_index(db, &mut executable, Some(tracker))
+            .await?;
+        let db = served.as_ref().unwrap_or(db);
 
         // 4. Execute
-        let batches = self
-            .execute_view_internal_with_r2rml(
+        let (batches, read) = self
+            .execute_view_read(
                 db,
                 &vars,
                 &executable,
@@ -1004,19 +1023,38 @@ impl Fluree {
             Some(db.overlay.clone()),
             db.binary_graph(),
         );
+        result = result.with_read_view(db, read);
         mark_graph_source_result(&mut result, db);
         Ok(result)
     }
 
+    /// What an explain of `view` plans with: for a root view, the planner
+    /// stats execution reads and its semantic-elision gate, so the reported
+    /// plans are the ones that run. A governed view plans without statistics
+    /// (see `prepare_explain_view`).
+    async fn explain_scope<'a>(
+        &self,
+        view: &'a GraphDb,
+    ) -> Result<crate::explain::ExplainScope<'a>> {
+        let root = view.is_root();
+        let union_eligible = super::union_graph::may_read_union_default_graph(view);
+        Ok(crate::explain::ExplainScope {
+            allow_semantic_elision: root,
+            db: root.then(|| view.as_graph_db_ref()),
+            union_eligible,
+            union_by_default: union_eligible && self.reads_union_default_graph(view, None).await?,
+            union_view: union_eligible.then_some(view),
+        })
+    }
+
     /// Explain may show query structure, but a scoped caller must not learn
-    /// unrestricted cardinalities (including annotation-derived counts).
+    /// unrestricted cardinalities.
     /// Keep the normal snapshot on the root path; only governed explains clone.
     async fn prepare_explain_view(&self, db: &GraphDb) -> Result<GraphDb> {
         let mut view = self.wrap_policy_defaults(db.clone()).await?;
         if !view.is_root() {
             let snapshot = std::sync::Arc::make_mut(&mut view.snapshot);
             snapshot.stats = None;
-            snapshot.annotation_index = None;
         }
         Ok(view)
     }
@@ -1030,7 +1068,7 @@ impl Fluree {
             &db.snapshot,
             query_json,
             db.default_context.as_ref(),
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1054,9 +1092,52 @@ impl Fluree {
             sparql,
             db.default_context.as_ref(),
             params,
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
+    }
+
+    /// `EXPLAIN ANALYZE`: run the query as [`Self::query_with_options`] does
+    /// and report the operator tree that executed, each node with its
+    /// estimate, its actual rows, batches and calls, its inclusive elapsed
+    /// time, and the fast paths it took or declined (see
+    /// [`fluree_db_query::analyze`]). Inner trees an operator builds while it
+    /// runs, such as a subquery's body, are measured as they run.
+    ///
+    /// `query-ms` is the whole query call; `prepare-ms` the top-level
+    /// prepares in it. Results are counted and discarded, so formatting is
+    /// not measured. Root views only: under a policy the measured
+    /// cardinalities would reveal what the policy hides from estimates.
+    pub async fn explain_analyze(
+        &self,
+        db: &GraphDb,
+        q: impl Into<QueryInput<'_>>,
+        options: QueryExecutionOptions,
+    ) -> Result<JsonValue> {
+        let db = self.wrap_policy_defaults(db.clone()).await?;
+        if !db.is_root() {
+            return Err(ApiError::invalid_query(
+                "EXPLAIN ANALYZE is not available under a policy",
+            ));
+        }
+        let input = q.into();
+        let profile = fluree_db_query::analyze::QueryProfile::new();
+        let start = fluree_db_core::clock::Instant::now();
+        let result = profile
+            .scope(self.query_with_options(&db, input, options))
+            .await?;
+        let query_ms = start.elapsed().as_secs_f64() * 1e3;
+        let rows = result.row_count();
+        drop(result);
+        let mut report = profile.report();
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert(
+                "query-ms".into(),
+                serde_json::json!((query_ms * 1e3).round() / 1e3),
+            );
+            obj.insert("rows".into(), serde_json::json!(rows));
+        }
+        Ok(serde_json::json!({ "analyze": report }))
     }
 
     /// Explain a Cypher query plan against a GraphDb.
@@ -1076,7 +1157,7 @@ impl Fluree {
             cypher,
             db.default_context.as_ref(),
             params,
-            db.is_root(),
+            &self.explain_scope(&db).await?,
         )
         .map(|result| explain_policy_notice(result, &db))
     }
@@ -1215,13 +1296,18 @@ impl Fluree {
         // ledger's config defaults, so a fault in the config graph surfaces
         // here; a blanket 400 would tell the caller their request was bad
         // when nothing about the request is.
-        let executable =
+        let mut executable =
             Box::pin(self.build_executable_for_view(db, &parsed, options.server_identity.as_ref()))
                 .await
                 .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let served = self
+            .serve_from_reasoning_index(db, &mut executable, Some(&tracker))
+            .await
+            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let db = served.as_ref().unwrap_or(db);
 
         // Execute with tracking
-        let batches =
+        let (batches, read) =
             Box::pin(self.execute_view_tracked(db, &vars, &executable, &tracker, &options))
                 .await
                 .map_err(|e| {
@@ -1237,7 +1323,8 @@ impl Fluree {
             Some(db.t),
             Some(db.overlay.clone()),
             db.binary_graph(),
-        );
+        )
+        .with_read_view(db, read);
 
         // CONSTRUCT/DESCRIBE graph results must be formatted as JSON-LD.
         if query_result.output.construct_template().is_some()
@@ -1364,12 +1451,17 @@ impl Fluree {
         guard_graph_source_patterns(db, &parsed, QuerySyntax::of(&input))
             .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
 
-        let executable = self
+        let mut executable = self
             .build_executable_for_view(db, &parsed, options.server_identity.as_ref())
             .await
             .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let served = self
+            .serve_from_reasoning_index(db, &mut executable, Some(&tracker))
+            .await
+            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let db = served.as_ref().unwrap_or(db);
 
-        let batches = self
+        let (batches, read) = self
             .execute_view_tracked_with_r2rml(db, &vars, &executable, &tracker, r2rml, &options)
             .await
             .map_err(|e| {
@@ -1385,6 +1477,7 @@ impl Fluree {
             Some(db.overlay.clone()),
             db.binary_graph(),
         );
+        query_result = query_result.with_read_view(db, read);
         mark_graph_source_result(&mut query_result, db);
 
         if query_result.output.construct_template().is_some()
@@ -1631,7 +1724,7 @@ impl Fluree {
     }
 
     /// Plan and execute one round against a given fuel tracker, returning the
-    /// batches plus the plan/exec timings.
+    /// batches, the plan/exec timings and the state the round read.
     ///
     /// Both cfg arms of the query entry path call this, so they differ only
     /// in the retry wrapper around it and cannot drift apart. That matters
@@ -1651,10 +1744,13 @@ impl Fluree {
         tracker: &Tracker,
         options: &QueryExecutionOptions,
         before_execute: &mut (impl FnMut(&ExecutableQuery) -> Option<T> + Send),
-    ) -> Result<ViewRun<(Vec<crate::Batch>, f64, f64), T>> {
+    ) -> Result<ViewRun<(Vec<crate::Batch>, f64, f64, super::ReadView), T>> {
         let plan_start = fluree_db_core::clock::Instant::now();
-        let executable = self
+        let mut executable = self
             .build_executable_for_view(db, parsed, options.server_identity.as_ref())
+            .await?;
+        let served = self
+            .serve_from_reasoning_index(db, &mut executable, Some(tracker))
             .await?;
         let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
         if let Some(answer) = before_execute(&executable) {
@@ -1662,14 +1758,122 @@ impl Fluree {
         }
 
         let exec_start = fluree_db_core::clock::Instant::now();
-        let batches = self
-            .execute_view_internal(db, vars, &executable, tracker, options)
+        let db = served.as_ref().unwrap_or(db);
+        let noop = crate::NoOpR2rmlProvider::new();
+        let (batches, read) = self
+            .execute_view_read(
+                db,
+                vars,
+                &executable,
+                tracker,
+                crate::R2rmlProviders {
+                    provider: &noop,
+                    table_provider: &noop,
+                },
+                options,
+            )
             .await?;
+        let read_view = match read {
+            Some(overlay) => super::ReadView::of(&db.reasoned(overlay)),
+            None => super::ReadView::of(db),
+        };
         Ok(ViewRun::Executed((
             batches,
             plan_ms,
             exec_start.elapsed().as_secs_f64() * 1000.0,
+            read_view,
         )))
+    }
+
+    /// [`Self::serve_from_reasoning_index`] for a dataset: served only when
+    /// every member is a graph of the primary view's ledger at its `t`, so
+    /// the head, which holds every graph, can stand in for all of them.
+    pub(crate) async fn serve_dataset_from_reasoning_index(
+        &self,
+        dataset: &crate::view::DataSetDb,
+        executable: &mut ExecutableQuery,
+        tracker: Option<&Tracker>,
+    ) -> Result<Option<crate::view::DataSetDb>> {
+        let Some(primary) = dataset.primary() else {
+            return Ok(None);
+        };
+        if executable.reasoning.modes.datalog {
+            let runtime = self
+                .runtime_dataset(dataset, executable.query.union_default_graph)
+                .await?;
+            if !rules_answered_by_an_index(DefaultGraphShape::of(Some(&runtime))) {
+                return Ok(None);
+            }
+        }
+        let within_ledger = dataset
+            .default
+            .iter()
+            .chain(dataset.named.values())
+            .all(|v| {
+                v.ledger_id == primary.ledger_id
+                    && v.t == primary.t
+                    && v.commit_id == primary.commit_id
+                    && v.instance_bits == primary.instance_bits
+            });
+        if dataset.is_history_mode() || !within_ledger {
+            if executable.reasoning.modes.freshness
+                == fluree_db_query::ir::ReasoningFreshness::Strict
+                && crate::reasoning_index::program::materializes(&executable.reasoning)
+            {
+                return Err(ApiError::ReasoningIndexNotReady {
+                    ledger_id: primary.ledger_id.to_string(),
+                    t: primary.t,
+                });
+            }
+            return Ok(None);
+        }
+        let Some(served) = self
+            .reasoning_index_for(
+                primary,
+                &executable.reasoning,
+                // A root primary says nothing about the other members.
+                dataset.any_non_root_policy(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let state = &served.generation.state;
+        let mut swapped = dataset.clone();
+        for view in swapped.default.iter_mut().chain(swapped.named.values_mut()) {
+            *view = crate::reasoning_index::serve::generation_view(view, state);
+        }
+        executable.reasoning =
+            crate::reasoning_index::program::served_reasoning(&executable.reasoning);
+        record_served(tracker, served.tally);
+        Ok(Some(swapped))
+    }
+
+    /// Swap in a reasoning index when one can answer `executable` against
+    /// `db`: the generation's view to run it against, with reasoning turned off
+    /// and the index reported in the tracker's reasoning slot.
+    pub(crate) async fn serve_from_reasoning_index(
+        &self,
+        db: &GraphDb,
+        executable: &mut ExecutableQuery,
+        tracker: Option<&Tracker>,
+    ) -> Result<Option<GraphDb>> {
+        if executable.reasoning.modes.datalog {
+            let union = super::union_default_dataset(db, executable);
+            if !rules_answered_by_an_index(DefaultGraphShape::of(union.as_ref())) {
+                return Ok(None);
+            }
+        }
+        let Some(served) = self
+            .reasoning_index_for(db, &executable.reasoning, !db.is_root())
+            .await?
+        else {
+            return Ok(None);
+        };
+        executable.reasoning =
+            crate::reasoning_index::program::served_reasoning(&executable.reasoning);
+        record_served(tracker, served.tally);
+        Ok(Some(served.view))
     }
 
     /// Build an executable for a single view.
@@ -1697,7 +1901,78 @@ impl Fluree {
                 .await?,
         );
 
+        // A union is a multi-graph dataset even when the caller supplied one
+        // view. Hydration cannot yet retain each member's reasoned read state.
+        if !db.is_root()
+            && executable.query.union_default_graph == Some(true)
+            && executable.reasoning.modes.has_any_enabled()
+            && executable.query.output.has_hydration()
+        {
+            return Err(ApiError::Query(
+                fluree_db_query::QueryError::UnsupportedFeature(
+                    "a multi-graph crawl in a reasoning query under a view policy; \
+                     use a single-graph view, select variables, or query without reasoning"
+                        .to_string(),
+                ),
+            ));
+        }
+
+        self.refuse_suppressed_view_history(&db, parsed, &executable, None, &db.snapshot)
+            .await?;
+
         Ok(executable)
+    }
+
+    /// Refuse a read of `db` that needs history its ledger's retention
+    /// suppressed. `parsed` holds ids `encoded_with`'s namespace table
+    /// assigned (a dataset's primary's, for each of its ledgers). A read of
+    /// current state costs a lookup in memory, with no I/O or waiting on
+    /// the ledger; see [`Fluree::view_freshness`].
+    pub(crate) async fn refuse_suppressed_view_history(
+        &self,
+        db: &GraphDb,
+        parsed: &fluree_db_query::ir::Query,
+        executable: &ExecutableQuery,
+        history_range: Option<(i64, i64)>,
+        encoded_with: &fluree_db_core::LedgerSnapshot,
+    ) -> Result<()> {
+        use crate::retention::suppression::Freshness;
+        self.ensure_read_ready(&db.ledger_id).await?;
+        let earlier_point = history_range.is_some() || db.historical;
+        let freshness = self.view_freshness(db).await?;
+        self.refuse_stale_search_sources(parsed, earlier_point)
+            .await?;
+        if !earlier_point {
+            match freshness {
+                Freshness::Current => return Ok(()),
+                // Behind, with no removal to refuse a read for.
+                Freshness::Behind {
+                    journal: Some(holds),
+                } if !holds.removals() => return Ok(()),
+                Freshness::Behind { .. } => {}
+            }
+        }
+        let reads = || {
+            use crate::retention::suppression::{reads_of, with_policy_reads, Reads};
+            if executable.reasoning.modes.has_any_enabled() {
+                Reads::Everything
+            } else {
+                with_policy_reads(reads_of(parsed, encoded_with), db.policy(), encoded_with)
+            }
+        };
+        let (from_t, to_t) = match history_range {
+            Some((from, to)) => (Some(from), to),
+            None => (None, db.t),
+        };
+        self.refuse_suppressed_history(
+            &db.ledger_id,
+            crate::retention::suppression::HistoricalRead {
+                to_t,
+                from_t,
+                reads,
+            },
+        )
+        .await
     }
 
     /// Apply a view's reasoning configuration to an executable.
@@ -1848,12 +2123,13 @@ impl Fluree {
                 // Query-time `rules` and `rulesFrom` turn datalog on, so
                 // under a default the query's own modes run and they never
                 // reach this replacement.
-                let (max_facts, max_seconds, max_memory_mb, evaluation_time, ontology) = (
+                let (max_facts, max_seconds, max_memory_mb, evaluation_time, ontology, freshness) = (
                     executable.reasoning.modes.max_facts,
                     executable.reasoning.modes.max_seconds,
                     executable.reasoning.modes.max_memory_mb,
                     executable.reasoning.modes.evaluation_time.take(),
                     executable.reasoning.modes.ontology.take(),
+                    executable.reasoning.modes.freshness,
                 );
                 executable.reasoning.modes = effective.clone();
                 executable.reasoning.modes.max_facts = max_facts;
@@ -1863,6 +2139,7 @@ impl Fluree {
                 if ontology.is_some() {
                     executable.reasoning.modes.ontology = ontology;
                 }
+                executable.reasoning.modes.freshness = freshness;
             }
         }
 
@@ -2323,13 +2600,8 @@ impl Fluree {
             ));
         }
 
-        let Some(bundle) = crate::ontology_imports::resolve_schema_bundle(
-            db_ref.snapshot,
-            db_ref.overlay,
-            db_ref.t,
-            reasoning,
-        )
-        .await?
+        let Some(bundle) =
+            crate::ontology_imports::resolve_schema_bundle(*db_ref, reasoning).await?
         else {
             return Ok(None);
         };
@@ -2384,6 +2656,26 @@ impl Fluree {
         r2rml: crate::R2rmlProviders<'_>,
         options: &QueryExecutionOptions,
     ) -> Result<Vec<crate::Batch>> {
+        self.execute_view_read(db, vars, executable, tracker, r2rml, options)
+            .await
+            .map(|(batches, _)| batches)
+    }
+
+    /// [`Self::execute_view_internal_with_r2rml`], also returning the overlay
+    /// the query read when reasoning derived facts: the view's own with the
+    /// derived facts merged over it.
+    async fn execute_view_read(
+        &self,
+        db: &GraphDb,
+        vars: &crate::VarRegistry,
+        executable: &ExecutableQuery,
+        tracker: &Tracker,
+        r2rml: crate::R2rmlProviders<'_>,
+        options: &QueryExecutionOptions,
+    ) -> Result<(
+        Vec<crate::Batch>,
+        Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
+    )> {
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);
         // Single-graph view: no dataset-level history detection — current state.
@@ -2420,9 +2712,16 @@ impl Fluree {
         );
         config.dataset = union.as_ref();
 
-        execute_prepared(db_ref, vars, prepared, config)
+        let read = prepared.derived_overlay.clone().map(|derived| {
+            std::sync::Arc::new(fluree_db_query::ReasoningOverlay::shared(
+                std::sync::Arc::clone(&db.overlay),
+                derived,
+            )) as std::sync::Arc<dyn fluree_db_core::OverlayProvider>
+        });
+        let batches = execute_prepared(db_ref, vars, prepared, config)
             .await
-            .map_err(query_error_to_api_error)
+            .map_err(query_error_to_api_error)?;
+        Ok((batches, read))
     }
 
     /// Execute against a GraphDb with policy awareness (tracked variant).
@@ -2435,7 +2734,13 @@ impl Fluree {
         executable: &ExecutableQuery,
         tracker: &Tracker,
         options: &QueryExecutionOptions,
-    ) -> std::result::Result<Vec<crate::Batch>, fluree_db_query::QueryError> {
+    ) -> std::result::Result<
+        (
+            Vec<crate::Batch>,
+            Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
+        ),
+        fluree_db_query::QueryError,
+    > {
         let noop = crate::NoOpR2rmlProvider::new();
         self.execute_view_tracked_with_r2rml(
             db,
@@ -2459,7 +2764,13 @@ impl Fluree {
         tracker: &Tracker,
         r2rml: crate::R2rmlProviders<'_>,
         options: &QueryExecutionOptions,
-    ) -> std::result::Result<Vec<crate::Batch>, fluree_db_query::QueryError> {
+    ) -> std::result::Result<
+        (
+            Vec<crate::Batch>,
+            Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
+        ),
+        fluree_db_query::QueryError,
+    > {
         // Record whether policy governs this request, before executing: the
         // state comes from the prepared view, so it is reported even when
         // execution returns no rows or fails part-way.
@@ -2499,7 +2810,14 @@ impl Fluree {
         );
         config.dataset = union.as_ref();
 
-        execute_prepared(db_ref, vars, prepared, config).await
+        let read = prepared.derived_overlay.clone().map(|derived| {
+            std::sync::Arc::new(fluree_db_query::ReasoningOverlay::shared(
+                std::sync::Arc::clone(&db.overlay),
+                derived,
+            )) as std::sync::Arc<dyn fluree_db_core::OverlayProvider>
+        });
+        let batches = execute_prepared(db_ref, vars, prepared, config).await?;
+        Ok((batches, read))
     }
 }
 
@@ -2682,14 +3000,11 @@ fn quoted_list(items: &[&str]) -> String {
 /// Some` (set by `load_view`); a native ledger reached with `.with_r2rml()`
 /// attached but no mapping stays `None` → unchanged.
 ///
-/// `from_graph_source` has the sparql_json formatter CURIE-compact raw
-/// graph-source `Binding::Iri` node references (F9). A virtual source also has
-/// no `t`: the genesis view's 0 is a placeholder, and advertising it would have
-/// a client (the MCP pagination protocol) pin the next page to `@t:0`, which a
-/// graph source refuses.
+/// A virtual source has no `t`: the genesis view's 0 is a placeholder, and
+/// advertising it would have a client (the MCP pagination protocol) pin the
+/// next page to `@t:0`, which a graph source refuses.
 fn mark_graph_source_result(result: &mut QueryResult, db: &GraphDb) {
-    result.from_graph_source = db.graph_source_id.is_some();
-    if result.from_graph_source {
+    if db.graph_source_id.is_some() {
         result.t = None;
     }
 }
@@ -3391,5 +3706,38 @@ mod graph_source_guard_tests {
             .expect("a native ledger must still evaluate `edge+`");
         let rows: usize = result.batches.iter().map(fluree_db_query::Batch::len).sum();
         assert_eq!(rows, 2, "`edge+` from n1 reaches n2 and n3");
+    }
+}
+
+/// Whether a reasoning index may answer a datalog program over a default graph
+/// of this shape. A query whose default graph the rules would not read whole
+/// (several graphs merged, or several named graphs and no default graph) runs
+/// its reasoning in the query instead, where a non-empty rule set is refused
+/// ([`refuse_unreadable_inputs`](fluree_db_query::datalog_rules::refuse_unreadable_inputs)).
+/// Served from an index, the same query would answer over one graph's rules
+/// while it was refused whenever the index was not ready.
+fn rules_answered_by_an_index(shape: DefaultGraphShape) -> bool {
+    shape.rules_read_it_whole()
+}
+
+/// Report in the tracker's reasoning slot that a reasoning index answered.
+fn record_served(tracker: Option<&Tracker>, tally: fluree_db_core::ReasoningIndexTally) {
+    if let Some(tracker) = tracker {
+        tracker.record_reasoning(fluree_db_core::ReasoningTally {
+            capped: false,
+            capped_reason: None,
+            derived_facts: Some(0),
+            iterations: Some(0),
+            duration_ms: 0,
+            capped_rules: Vec::new(),
+            pending_rules: Vec::new(),
+            evaluation_time: None,
+            rules_fired: Default::default(),
+            rule_set: None,
+            rules: Vec::new(),
+            rules_source: None,
+            data: None,
+            index: Some(Box::new(tally)),
+        });
     }
 }

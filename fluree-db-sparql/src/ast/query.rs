@@ -81,6 +81,9 @@ pub struct Pragmas {
     /// ones (JSON-LD `rulesFrom`). Collected verbatim; validates during
     /// lowering.
     pub rules_from: Option<String>,
+    /// `# PRAGMA reasoning-freshness: exact|strict|asOf|default` — how a
+    /// reasoning index may answer the query (JSON-LD `reasoningFreshness`).
+    pub reasoning_freshness: Option<String>,
     /// `# PRAGMA include-system-facts: true` — surface the `f:reifies*`
     /// edge-annotation encoding in variable-predicate scans (JSON-LD
     /// `opts.includeSystemFacts`). Queries only.

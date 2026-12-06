@@ -2,6 +2,7 @@ use crate::config;
 use crate::context;
 use crate::detect;
 use crate::error::{CliError, CliResult};
+use crate::remote_client::RemoteLedgerClient;
 use fluree_db_api::server_defaults::FlureeDir;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,14 +14,56 @@ pub struct ImportOpts {
     pub chunk_size_mb: usize,
     /// Namespace salting minted blank-node ids. `None` = the ledger id.
     pub skolem_namespace: Option<String>,
-    pub leaflet_rows: usize,
-    pub leaflets_per_leaf: usize,
     /// CSV/Cypher import: how relationship (edge) properties are encoded.
     pub edge_policy: fluree_db_api::csv_import::EdgePolicy,
     /// CSV/Cypher import: base IRI namespace for minted ids/predicates/classes.
     /// `None` = the format's default (CSV: `http://example.org/`; Cypher: bare
     /// namespace-0 names).
     pub base_iri: Option<String>,
+}
+
+/// Where a create goes when it is not made in this project's storage: the
+/// remote `--remote` names, or the local server running on that storage.
+pub struct Destination {
+    client: RemoteLedgerClient,
+    remote: Option<String>,
+}
+
+impl Destination {
+    pub async fn remote(name: &str, dirs: &FlureeDir) -> CliResult<Self> {
+        Ok(Self {
+            client: context::build_remote_client(name, dirs).await?,
+            remote: Some(name.to_string()),
+        })
+    }
+
+    pub fn local_server(client: RemoteLedgerClient) -> Self {
+        Self {
+            client,
+            remote: None,
+        }
+    }
+
+    fn label(&self) -> String {
+        match &self.remote {
+            Some(name) => format!("remote '{name}'"),
+            None => "the local server".to_string(),
+        }
+    }
+
+    /// The fallback a refused server-side import points at.
+    fn create_locally_hint(&self, ledger: &str) -> String {
+        match &self.remote {
+            Some(name) => format!("create locally then `fluree publish {name} {ledger}`"),
+            None => "stop the server (`fluree server stop`) and create it locally".to_string(),
+        }
+    }
+
+    async fn finish(&self, dirs: &FlureeDir) {
+        if let Some(name) = &self.remote {
+            context::persist_refreshed_tokens(&self.client, name, dirs).await;
+        }
+    }
 }
 
 /// Where a bulk import's data goes.
@@ -32,31 +75,52 @@ pub(crate) enum ImportTarget<'a> {
     Graph(&'a str),
 }
 
-/// `fluree create <ledger> --remote <name>` — create an empty ledger on the
-/// remote server. Only the empty-create case is supported; bulk imports
-/// (`--from`, `--memory`) require local data ingestion and are dispatched
-/// before this is reached. Active-ledger pointer is **not** touched —
-/// remote storage is separate from local.
-pub async fn run_remote(ledger: &str, remote_name: &str, dirs: &FlureeDir) -> CliResult<()> {
-    let client = context::build_remote_client(remote_name, dirs).await?;
+/// `fluree create <ledger>` on a server — create an empty ledger there.
+/// Bulk imports from memory history (`--memory`) need local data ingestion
+/// and are dispatched before this is reached. The active-ledger pointer is
+/// **not** touched.
+pub async fn run_remote(
+    ledger: &str,
+    dest: &Destination,
+    dirs: &FlureeDir,
+    list_storage: fluree_db_api::ListStorage,
+) -> CliResult<()> {
     let ledger_id = context::to_ledger_id(ledger)?;
-    let response = client.create_ledger(&ledger_id).await.map_err(|e| {
-        CliError::Remote(format!(
-            "failed to create '{ledger}' on remote '{remote_name}': {e}"
-        ))
-    })?;
-    context::persist_refreshed_tokens(&client, remote_name, dirs).await;
+    let lists = (list_storage == fluree_db_api::ListStorage::Rdf).then_some("rdf");
+    let response = dest
+        .client
+        .create_ledger(&ledger_id, lists)
+        .await
+        .map_err(|e| {
+            CliError::Remote(format!(
+                "failed to create '{ledger}' on {}: {e}",
+                dest.label()
+            ))
+        })?;
+    dest.finish(dirs).await;
 
     let resolved = response
         .get("ledger")
         .and_then(|v| v.as_str())
         .unwrap_or(&ledger_id);
-    println!("Created ledger '{resolved}' on remote '{remote_name}'");
+    println!(
+        "Created ledger '{resolved}'{} on {}",
+        lists_note(list_storage),
+        dest.label()
+    );
     Ok(())
 }
 
-/// `fluree create <ledger> --remote <name> --from <archive>.flpack` — restore a
-/// ledger onto a remote server from a local `.flpack` archive. The remote
+/// What `fluree create` adds to its report for a ledger's list storage.
+fn lists_note(list_storage: fluree_db_api::ListStorage) -> &'static str {
+    match list_storage {
+        fluree_db_api::ListStorage::Compact => "",
+        fluree_db_api::ListStorage::Rdf => " storing RDF lists",
+    }
+}
+
+/// `fluree create <ledger> --from <archive>.flpack` on a server — restore a
+/// ledger onto it from a local `.flpack` archive. The remote
 /// creates the ledger under `ledger` (which may differ from the archived
 /// ledger's name). No local state is written — remote storage is separate.
 ///
@@ -65,7 +129,7 @@ pub async fn run_remote(ledger: &str, remote_name: &str, dirs: &FlureeDir) -> Cl
 /// when the server is size-capped and the archive exceeds its direct limit.
 pub async fn run_remote_flpack_import(
     ledger: &str,
-    remote_name: &str,
+    dest: &Destination,
     path: &Path,
     dirs: &FlureeDir,
 ) -> CliResult<()> {
@@ -73,18 +137,18 @@ pub async fn run_remote_flpack_import(
         .map_err(|e| CliError::Input(format!("failed to stat {}: {e}", path.display())))?;
     let size = meta.len();
 
-    let client = context::build_remote_client(remote_name, dirs).await?;
     let ledger_id = context::to_ledger_id(ledger)?;
+    let label = dest.label();
 
-    let cap = client.fetch_import_capability().await;
+    let cap = dest.client.fetch_import_capability().await;
     let result = if cap.needs_negotiated_upload(size) {
-        run_remote_flpack_negotiated(&client, ledger, &ledger_id, remote_name, path, size).await?
+        run_remote_flpack_negotiated(&dest.client, ledger, &ledger_id, &label, path, size).await?
     } else {
-        run_remote_flpack_direct(&client, ledger, &ledger_id, remote_name, path, size).await?
+        run_remote_flpack_direct(&dest.client, ledger, &ledger_id, &label, path, size).await?
     };
-    context::persist_refreshed_tokens(&client, remote_name, dirs).await;
+    dest.finish(dirs).await;
 
-    print_remote_import_summary(remote_name, &ledger_id, &result);
+    print_remote_import_summary(&label, &ledger_id, &result);
     Ok(())
 }
 
@@ -93,23 +157,22 @@ async fn run_remote_flpack_direct(
     client: &crate::remote_client::RemoteLedgerClient,
     ledger: &str,
     ledger_id: &str,
-    remote_name: &str,
+    label: &str,
     path: &Path,
     size: u64,
 ) -> CliResult<serde_json::Value> {
     use colored::Colorize;
     eprintln!(
-        "Importing '{}' to remote '{}' from {} ({})...",
+        "Importing '{}' to {} from {} ({})...",
         ledger.cyan(),
-        remote_name,
+        label,
         path.display(),
         format_human_bytes(size),
     );
-    client.import_ledger(ledger_id, path).await.map_err(|e| {
-        CliError::Remote(format!(
-            "failed to import '{ledger}' to remote '{remote_name}': {e}"
-        ))
-    })
+    client
+        .import_ledger(ledger_id, path)
+        .await
+        .map_err(|e| CliError::Remote(format!("failed to import '{ledger}' to {label}: {e}")))
 }
 
 /// Negotiated path: mint an upload slot, PUT the archive out-of-band, notify
@@ -118,16 +181,16 @@ async fn run_remote_flpack_negotiated(
     client: &crate::remote_client::RemoteLedgerClient,
     ledger: &str,
     ledger_id: &str,
-    remote_name: &str,
+    label: &str,
     path: &Path,
     size: u64,
 ) -> CliResult<serde_json::Value> {
     use colored::Colorize;
 
     eprintln!(
-        "Uploading '{}' to remote '{}' via presigned upload ({})...",
+        "Uploading '{}' to {} via presigned upload ({})...",
         ledger.cyan(),
-        remote_name,
+        label,
         format_human_bytes(size),
     );
 
@@ -136,7 +199,7 @@ async fn run_remote_flpack_negotiated(
     let mint = client
         .mint_import_upload(ledger_id, Some(size))
         .await
-        .map_err(|e| CliError::Remote(format!("failed to start upload to '{remote_name}': {e}")))?;
+        .map_err(|e| CliError::Remote(format!("failed to start upload to {label}: {e}")))?;
     let import_id = mint["import_id"]
         .as_str()
         .ok_or_else(|| CliError::Remote("mint response missing import_id".to_string()))?
@@ -157,7 +220,7 @@ async fn run_remote_flpack_negotiated(
         .await
         .map_err(|e| CliError::Remote(format!("failed to start remote import: {e}")))?;
 
-    eprintln!("Upload complete; restoring on '{remote_name}'...");
+    eprintln!("Upload complete; restoring on {label}...");
 
     // 4. Poll status to a terminal state.
     poll_remote_import(client, &import_id).await
@@ -292,60 +355,62 @@ async fn poll_remote_import(
     }
 }
 
-/// `fluree create <ledger> --remote <name> --from <data>` for non-`.flpack`
+/// `fluree create <ledger> --from <data>` on a server, for non-`.flpack`
 /// inputs: upload the raw source file to a server advertising
 /// `source-upload` and let it run the bulk-import pipeline (the same formats
 /// `fluree create --from` takes locally). Single files only — a directory
 /// can't ride one upload slot; pack it or create locally and publish.
 pub async fn run_remote_source_import(
     ledger: &str,
-    remote_name: &str,
+    dest: &Destination,
     path: &Path,
     dirs: &FlureeDir,
     import_opts: &ImportOpts,
 ) -> CliResult<()> {
     use colored::Colorize;
 
+    let label = dest.label();
     if !path.is_file() {
         return Err(CliError::Usage(format!(
-            "--remote --from requires a single file ({} is a directory); \
-             create locally then `fluree publish {remote_name} {ledger}`, or export \
-             to .flpack (`fluree export <ledger> --format ledger -o out.flpack`).",
-            path.display()
+            "creating on {label} from data takes a single file ({} is a directory); \
+             {}, or export to .flpack (`fluree export <ledger> --format ledger -o out.flpack`).",
+            path.display(),
+            dest.create_locally_hint(ledger),
         )));
     }
-    let client = context::build_remote_client(remote_name, dirs).await?;
+    let client = &dest.client;
     let ledger_id = context::to_ledger_id(ledger)?;
 
     let cap = client.fetch_import_capability().await;
     if !cap.supports_source_upload() {
         return Err(CliError::Usage(format!(
-            "remote '{remote_name}' does not offer server-side bulk import (source-upload); \
+            "{label} does not offer server-side bulk import (source-upload); \
              export to .flpack first (`fluree export <ledger> --format ledger -o out.flpack`), \
-             or create locally then `fluree publish {remote_name} {ledger}`."
+             or {}.",
+            dest.create_locally_hint(ledger),
         )));
     }
 
     let result = upload_source_import(
-        &client,
+        client,
         &cap,
         &ledger_id,
-        remote_name,
+        &label,
         path,
         import_opts,
         ImportTarget::NewLedger,
     )
     .await?;
-    context::persist_refreshed_tokens(&client, remote_name, dirs).await;
+    dest.finish(dirs).await;
 
     let resolved = result["ledger_id"].as_str().unwrap_or(&ledger_id);
     let t = result["t"].as_i64().unwrap_or(0);
     let flakes = result["flake_count"].as_u64().unwrap_or(0);
     println!(
-        "{} Imported '{}' to remote '{}' — t={}, {} flakes",
+        "{} Imported '{}' to {} — t={}, {} flakes",
         "✓".green(),
         resolved,
-        remote_name,
+        label,
         t,
         flakes,
     );
@@ -372,7 +437,7 @@ pub(crate) async fn upload_source_import(
 
     if import_opts.skolem_namespace.is_some() && !cap.supports_skolem_source_upload() {
         return Err(CliError::Usage(format!(
-            "'{server_label}' would ignore --skolem-namespace (it does not offer \
+            "{server_label} would ignore --skolem-namespace (it does not offer \
              source-upload-skolem); upgrade it, or import without the option"
         )));
     }
@@ -389,7 +454,7 @@ pub(crate) async fn upload_source_import(
     };
 
     eprintln!(
-        "Uploading '{}' to '{}' for server-side bulk import ({}, {})...",
+        "Uploading '{}' to {} for server-side bulk import ({}, {})...",
         ledger_id.cyan(),
         server_label,
         filename,
@@ -406,9 +471,7 @@ pub(crate) async fn upload_source_import(
             import_opts.skolem_namespace.as_deref(),
         )
         .await
-        .map_err(|e| {
-            CliError::Remote(format!("failed to start upload to '{server_label}': {e}"))
-        })?;
+        .map_err(|e| CliError::Remote(format!("failed to start upload to {server_label}: {e}")))?;
     let import_id = mint["import_id"]
         .as_str()
         .ok_or_else(|| CliError::Remote("mint response missing import_id".to_string()))?
@@ -425,25 +488,30 @@ pub(crate) async fn upload_source_import(
         .await
         .map_err(|e| CliError::Remote(format!("failed to start remote import: {e}")))?;
 
-    eprintln!("Upload complete; importing on '{server_label}'...");
+    eprintln!("Upload complete; importing on {server_label}...");
     poll_remote_import(client, &import_id).await
 }
 
 /// Print the shared success summary for a remote import (both paths).
-fn print_remote_import_summary(remote_name: &str, ledger_id: &str, result: &serde_json::Value) {
+fn print_remote_import_summary(label: &str, ledger_id: &str, result: &serde_json::Value) {
     use colored::Colorize;
     let resolved = result["ledger_id"].as_str().unwrap_or(ledger_id);
     let commits = result["commits"].as_u64().unwrap_or(0);
     let txn_blobs = result["txn_blobs"].as_u64().unwrap_or(0);
     let index_artifacts = result["index_artifacts"].as_u64().unwrap_or(0);
+    let erased = match result["erased_commits"].as_u64().unwrap_or(0) {
+        0 => String::new(),
+        n => format!(", {n} erased commits"),
+    };
     println!(
-        "{} Imported '{}' to remote '{}' — {} commits, {} txn blobs, {} index artifacts",
+        "{} Imported '{}' to {} — {} commits, {} txn blobs, {} index artifacts{}",
         "✓".green(),
         resolved,
-        remote_name,
+        label,
         commits,
         txn_blobs,
         index_artifacts,
+        erased,
     );
 }
 
@@ -454,6 +522,7 @@ pub async fn run(
     verbose: bool,
     quiet: bool,
     import_opts: &ImportOpts,
+    list_storage: fluree_db_api::ListStorage,
 ) -> CliResult<()> {
     // Refuse if this alias is already tracked (mutual exclusion)
     let store = config::TomlSyncConfigStore::new(dirs.config_dir().to_path_buf());
@@ -579,9 +648,10 @@ pub async fn run(
         }
         None => {
             // Create empty ledger
-            fluree.create_ledger(ledger).await?;
+            let options = fluree_db_api::CreateLedgerOptions { list_storage };
+            fluree.create_ledger_with(ledger, options).await?;
             config::write_active_ledger(dirs.data_dir(), ledger)?;
-            println!("Created ledger '{ledger}'");
+            println!("Created ledger '{ledger}'{}", lists_note(list_storage));
         }
     }
 
@@ -722,12 +792,6 @@ async fn run_bulk_import(
     if let Some(ns) = import_opts.skolem_namespace.as_deref() {
         builder = builder.skolem_namespace(ns);
     }
-    if import_opts.leaflet_rows != 25_000 {
-        builder = builder.leaflet_rows(import_opts.leaflet_rows);
-    }
-    if import_opts.leaflets_per_leaf != 10 {
-        builder = builder.leaflets_per_leaf(import_opts.leaflets_per_leaf);
-    }
     let settings = builder.effective_import_settings();
     let mem_auto = import_opts.memory_budget_mb == 0;
     let par_auto = import_opts.parallelism == 0;
@@ -785,9 +849,7 @@ async fn run_bulk_import(
                     "memory_budget_mb": settings.memory_budget_mb,
                     "parallelism": settings.parallelism,
                     "chunk_size_mb": settings.chunk_size_mb,
-                    "max_inflight_chunks": settings.max_inflight_chunks,
-                    "leaflet_rows": import_opts.leaflet_rows,
-                    "leaflets_per_leaf": import_opts.leaflets_per_leaf
+                    "max_inflight_chunks": settings.max_inflight_chunks
                 },
                 "status": "running",
                 "last_phase": "starting"
@@ -1085,74 +1147,6 @@ async fn run_bulk_import(
         println!();
     }
 
-    // Annotation arena auto-seal pass.
-    //
-    // The bulk-import path writes `IndexRoot.annotation_index = None`
-    // even when the imported dataset contains `f:reifies*` flakes —
-    // `build_indexes_from_commits` doesn't drive the annotation
-    // arena builder, so a freshly-imported ledger always lands in
-    // arena-less / scan-fallback state until a reindex.
-    //
-    // To close the workflow gap, we follow a successful annotation-
-    // bearing import with `Fluree::reindex(...)`, which DOES seal the
-    // arena via the api's `AttachmentEventsProvider`. The cost is one
-    // extra index pass on annotation-bearing imports — the same work
-    // a user would otherwise run manually via `fluree index` as a
-    // second step. Non-annotation imports skip this entirely (the
-    // sticky bit gate on `Fluree::reindex` and the early-return in
-    // the indexer's arena builder both make it cheap to be wrong).
-    if result.has_annotations && matches!(target, ImportTarget::Graph(_)) {
-        // Resealing here would rebuild the whole ledger's index, not just
-        // the graph's, so it is left for the user to schedule.
-        if !quiet {
-            eprintln!(
-                "{} The graph holds statement annotations, so the ledger's annotation arena \
-                 was set aside; quoted-triple queries read by scan until `fluree reindex {ledger}` \
-                 seals it again.",
-                "info:".cyan().bold()
-            );
-        }
-    } else if result.has_annotations {
-        if !quiet {
-            eprintln!(
-                "{} Sealing annotation arena (one-shot reindex pass) — ledger contains `f:reifies*` flakes…",
-                "info:".cyan().bold()
-            );
-        }
-        match fluree
-            .reindex(ledger, fluree_db_api::ReindexOptions::default())
-            .await
-        {
-            Ok(_) => {
-                // Report what actually landed: the reindex can complete
-                // without sealing anything (no attachment-event coverage),
-                // and an unsealed ledger answers quoted-triple queries
-                // through the slow generic join chain.
-                let sealed = fluree
-                    .ledger(ledger)
-                    .await
-                    .map(|state| state.snapshot.annotation_index.is_some())
-                    .unwrap_or(false);
-                if !quiet {
-                    if sealed {
-                        eprintln!("{} Annotation arena sealed.", "info:".cyan().bold());
-                    } else {
-                        eprintln!(
-                            "{} Annotation arena was not sealed (no attachment events resolved); quoted-triple queries fall back to the generic join chain until `fluree reindex` seals it.",
-                            "warning:".yellow().bold()
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "{} Annotation arena seal failed (import succeeded; arena will land on the next `fluree index`): {e}",
-                    "warning:".yellow().bold()
-                );
-            }
-        }
-    }
-
     // Success: remove the crash breadcrumb so the presence of files in
     // `<data_dir>/crash/` continues to be a strong signal of *failed/crashed*
     // runs that need investigation.
@@ -1210,13 +1204,18 @@ async fn run_flpack_import(
     config::write_active_ledger(dirs.data_dir(), ledger)?;
 
     let objects = result.commits + result.txn_blobs + result.index_artifacts;
+    let erased = match result.erased_commits {
+        0 => String::new(),
+        n => format!(", {n} erased commits"),
+    };
     println!(
-        "{} Imported '{}' — {} commits, {} txn blobs, {} index artifacts ({} objects)",
+        "{} Imported '{}' — {} commits, {} txn blobs, {} index artifacts{} ({} objects)",
         "✓".green(),
         result.ledger_id,
         result.commits,
         result.txn_blobs,
         result.index_artifacts,
+        erased,
         objects,
     );
 

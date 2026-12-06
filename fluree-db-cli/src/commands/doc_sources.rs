@@ -82,16 +82,26 @@ pub struct Opened {
 }
 
 impl Opened {
-    /// `dirs` is the project a ledger source lives in; a file needs none.
-    pub async fn open(source: &Source, dirs: Option<&FlureeDir>) -> CliResult<Self> {
+    /// `project` is the command's own instance on the project's storage, if
+    /// it has one open: a ledger source is read through it, since a second
+    /// instance on that storage would be refused. `dirs` is the project a
+    /// ledger source lives in; a file needs none.
+    pub async fn open(
+        source: &Source,
+        project: Option<&Fluree>,
+        dirs: Option<&FlureeDir>,
+    ) -> CliResult<Self> {
         match &source.kind {
             SourceKind::Ledger(alias) => {
-                let Some(dirs) = dirs else {
-                    return Err(CliError::Config(format!(
-                        "{alias}: a ledger source needs a project (fluree init), or name a .ttl, .nt, .jsonld or .json file"
-                    )));
+                let fluree = match (project, dirs) {
+                    (Some(fluree), _) => fluree.clone(),
+                    (None, Some(dirs)) => context::build_fluree(dirs).await?,
+                    (None, None) => {
+                        return Err(CliError::Config(format!(
+                            "{alias}: a ledger source needs a project (fluree init), or name a .ttl, .nt, .jsonld or .json file"
+                        )));
+                    }
                 };
-                let fluree = context::build_fluree(dirs).await?;
                 let ledger_id = context::to_ledger_id(alias)?;
                 let graph_source = if fluree.ledger_exists(&ledger_id).await? {
                     false
@@ -194,8 +204,12 @@ fn describe(t: &GraphSourceType) -> String {
     }
 }
 
-pub async fn load_model(source: &Source, dirs: &FlureeDir) -> CliResult<Model> {
-    let opened = Opened::open(source, Some(dirs)).await?;
+pub async fn load_model(
+    source: &Source,
+    project: Option<&Fluree>,
+    dirs: &FlureeDir,
+) -> CliResult<Model> {
+    let opened = Opened::open(source, project, Some(dirs)).await?;
     let mut builder = ModelBuilder::default();
     for query in Model::class_queries() {
         builder.add_class_rows(&opened.rows(&query).await?);
@@ -259,7 +273,7 @@ pub async fn load_gazetteer(
     let mut counts = Vec::new();
     for source in sources {
         check_class_scope(source)?;
-        let opened = Opened::open(source, Some(dirs)).await?;
+        let opened = Opened::open(source, target.map(|(fluree, _)| fluree), Some(dirs)).await?;
         let mut n = 0;
         for (query, predicate) in Gazetteer::queries(source.class.as_deref()) {
             let rows = opened.rows(&query).await?;
@@ -300,9 +314,11 @@ pub async fn load_gazetteer(
 }
 
 /// An ontology as RDF, for a reader that is sent the ontology itself: a
-/// file read as it is, or a ledger's default graph.
+/// file read as it is, or a ledger's default graph. `project` as for
+/// [`Opened::open`].
 pub async fn load_rdf(
     source: &Source,
+    project: Option<&Fluree>,
     dirs: Option<&FlureeDir>,
 ) -> CliResult<fluree_graph_ir::Graph> {
     use fluree_db_doc::reader::request::parse_turtle;
@@ -310,7 +326,7 @@ pub async fn load_rdf(
     let graph = match &source.kind {
         SourceKind::File(path) => read_rdf_file(path, &label)?,
         SourceKind::Ledger(alias) => {
-            let opened = Opened::open(source, dirs).await?;
+            let opened = Opened::open(source, project, dirs).await?;
             if opened.graph_source {
                 return Err(CliError::Usage(format!(
                     "--ontology {alias}: a graph source cannot be an ontology; export one to a file, or name a ledger"
@@ -361,6 +377,7 @@ pub struct LoadedCatalog {
 /// `#Class` when it has one.
 pub async fn load_catalog(
     sources: &[Source],
+    project: Option<&Fluree>,
     dirs: Option<&FlureeDir>,
 ) -> CliResult<LoadedCatalog> {
     use fluree_graph_ir::Term;
@@ -387,7 +404,7 @@ pub async fn load_catalog(
             }
             continue;
         }
-        let opened = Opened::open(source, dirs).await?;
+        let opened = Opened::open(source, project, dirs).await?;
         let anchor = |extra: (&str, &str)| {
             let mut node = serde_json::json!({ "@id": "?s", extra.0: extra.1 });
             if let Some(c) = &source.class {

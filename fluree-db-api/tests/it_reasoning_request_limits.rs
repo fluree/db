@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 async fn ledger_with(fluree: &fluree_db_api::Fluree, ledger_id: &str, data: Value) -> MemoryLedger {
-    let ledger = genesis_ledger(fluree, ledger_id);
+    let ledger = genesis_ledger(fluree, ledger_id).await;
     fluree.insert(ledger, &data).await.expect("seed").ledger
 }
 
@@ -166,7 +166,12 @@ async fn fuel_covers_materialization_of(
 
     let mut limited = query.clone();
     limited["opts"]["max-fuel"] = json!(f64::midpoint(cold, warm));
-    let fresh = ledger_with(&fluree, &format!("{ledger_id}-limited"), data).await;
+    // A second ledger, not a branch of the first: the suffix goes on the name.
+    let limited_id = match ledger_id.split_once(':') {
+        Some((name, branch)) => format!("{name}-limited:{branch}"),
+        None => format!("{ledger_id}-limited"),
+    };
+    let fresh = ledger_with(&fluree, &limited_id, data).await;
     let err = query_jsonld_tracked(&fluree, &fresh, &limited)
         .await
         .expect_err("materializing exceeds the limit");

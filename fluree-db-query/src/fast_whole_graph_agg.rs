@@ -25,8 +25,9 @@
 //! - `min/max(?prop)` over the left join ignore nulls and duplicates — the
 //!   POST boundary-key reduction ([`crate::fast_min_max_string`]).
 //! - `avg/sum(?prop)`: the rows carrying `?prop` are exactly one per `P`
-//!   value, so the predicate-scoped POST fold
-//!   ([`crate::fast_predicate_scalar_agg`]) matches the pipeline.
+//!   value, so the predicate's integer summary, or else the
+//!   predicate-scoped POST fold ([`crate::fast_predicate_scalar_agg`]),
+//!   matches the pipeline.
 //!
 //! With two or more accessor optionals the per-subject rows multiply
 //! (`#P1(n) × #P2(n)`), which changes duplicate-sensitive aggregates — the
@@ -42,9 +43,9 @@
 //! stats per issue #1266; rows from PSOT directories).
 //!
 //! Beyond the single-row scalar shape, `GROUP BY ?prop` + `COUNT(*)` (the
-//! Cypher histogram `RETURN n.age, COUNT(*)`) folds to a predicate-scoped
-//! POST run-length group count (values are physically contiguous in POST)
-//! plus one null-group row (`subjects − subj(P)` — the left join gives
+//! Cypher histogram `RETURN n.age, COUNT(*)`) folds to the predicate's exact
+//! value table, or else a predicate-scoped POST run-length group count
+//! (values are physically contiguous in POST), plus one null-group row (`subjects − subj(P)` — the left join gives
 //! property-less subjects a single unbound-key row).
 //!
 //! The directory-only [`compute_clean`] lane requires the strict metadata-lane
@@ -73,7 +74,9 @@ use crate::fast_path_common::{
     count_rows_for_predicate_psot, count_to_i64, fast_path_store, normalize_pred_sid,
     FastPathOperator,
 };
-use crate::fast_predicate_scalar_agg::{scan_predicate_scalar_agg, ScalarAggKind, SumExprI64};
+use crate::fast_predicate_scalar_agg::{
+    integer_summary_answer, scan_predicate_scalar_agg, ScalarAggKind, SumExprI64,
+};
 use crate::ir::grouping::{AggregateFn, Aggregation, Grouping, InputSemantics};
 use crate::ir::triple::{Ref, Term};
 use crate::ir::Expression;
@@ -82,7 +85,7 @@ use crate::operator::BoxedOperator;
 use crate::var_registry::VarId;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::BinaryIndexStore;
-use fluree_db_core::{FlakeValue, GraphId, Sid};
+use fluree_db_core::{FlakeValue, Sid};
 use std::sync::Arc;
 
 /// One aggregate of the recognized shape, mapped to its fold.
@@ -372,6 +375,8 @@ pub(crate) fn whole_graph_scalar_aggs_operator(
 ) -> FastPathOperator {
     let schema: Arc<[VarId]> = Arc::from(plan.schema.clone().into_boxed_slice());
     let closure_schema = schema.clone();
+    // Only a class anchor reads the class table, and only on the clean lane.
+    let class_anchor = matches!(plan.anchor, Anchor::Class(_));
     FastPathOperator::with_schema(
         schema,
         move |ctx| {
@@ -393,6 +398,7 @@ pub(crate) fn whole_graph_scalar_aggs_operator(
         fallback,
         "whole-graph scalar aggregates",
     )
+    .reading_class_table_when(move |ctx| class_anchor && fast_path_store(ctx).is_some())
 }
 
 /// Clean-HEAD fold: subject universe and every aggregate answered from index
@@ -481,15 +487,7 @@ fn compute_clean(
         FoldKind::Scalars(tasks) => {
             let mut row = Vec::with_capacity(tasks.len());
             for task in tasks {
-                let Some(binding) = compute_task(
-                    *task,
-                    store,
-                    ctx.binary_g_id,
-                    subjects,
-                    accessor.as_ref(),
-                    &ctx.tracker,
-                    &ctx.cancellation,
-                )?
+                let Some(binding) = compute_task(*task, ctx, store, subjects, accessor.as_ref())?
                 else {
                     return Ok(None);
                 };
@@ -648,10 +646,10 @@ fn overlay_all_subjects_count(
             if declined {
                 return;
             }
-            // Mirror the pipeline's `?n ?p ?o` visibility: `f:reifies*` is
-            // invisible to the scan but present in SPOT — its subjects must
-            // not be counted.
-            if fluree_db_core::is_reserved_reifies_predicate(&flake.p) {
+            // Mirror the pipeline's `?n ?p ?o` visibility: legacy
+            // `f:reifies*` is invisible to the scan but present in SPOT — its
+            // subjects must not be counted.
+            if fluree_db_core::is_scan_hidden_predicate(&flake.p) {
                 declined = true;
                 return;
             }
@@ -833,6 +831,9 @@ fn compute_task_overlay(
             } else {
                 ScalarAggKind::Sum(SumExprI64::Identity)
             };
+            if let Some(output) = integer_summary_answer(ctx, &a.pred, kind)? {
+                return Ok(Some(output.into_binding()));
+            }
             match crate::fast_predicate_scalar_agg::scan_predicate_scalar_agg_overlay(
                 ctx,
                 store,
@@ -905,25 +906,19 @@ fn overlay_minmax_numeric(
 }
 
 /// The per-graph class stats entry for `class_sid`, if present.
-fn class_stats<'a>(
-    ctx: &'a crate::context::ExecutionContext<'_>,
+fn class_stats(
+    ctx: &crate::context::ExecutionContext<'_>,
     class_sid: &Sid,
-) -> Option<&'a fluree_db_core::index_stats::ClassStatEntry> {
-    ctx.active_snapshot
-        .stats
-        .as_ref()?
-        .graphs
-        .as_ref()?
-        .iter()
-        .find(|g| g.g_id == ctx.binary_g_id)?
-        .classes
-        .as_ref()?
+) -> Option<fluree_db_core::index_stats::ClassStatEntry> {
+    crate::fast_path_common::graph_class_table(ctx, ctx.binary_g_id)?
         .iter()
         .find(|c| &c.class_sid == class_sid)
+        .cloned()
 }
 
-/// `GROUP BY ?prop COUNT(*)`: per-value counts from a POST run-length pass
-/// (values are contiguous in POST order) plus one null-group row for
+/// `GROUP BY ?prop COUNT(*)`: per-value counts from the predicate's exact
+/// value table when the index keeps one, else from a POST run-length pass
+/// (values are contiguous in POST order), plus one null-group row for
 /// subjects without the property. Declines on very wide histograms and on
 /// stores the group-count walk cannot serve.
 #[allow(clippy::too_many_arguments)]
@@ -937,30 +932,54 @@ fn compute_histogram(
     count_col: usize,
     filter: Option<&Expression>,
 ) -> Result<Option<Batch>> {
-    // Bound the output (one batch) and guarantee the top-K walk keeps every
-    // group: the directory-level distinct-object count must fit the cap.
-    match count_distinct_objects_for_predicate(
-        store,
-        ctx.binary_g_id,
-        accessor.p_id,
-        &ctx.tracker,
-        &ctx.cancellation,
-    )? {
-        Some(distinct) if (distinct as usize) <= HISTOGRAM_MAX_GROUPS => {}
-        _ => return Ok(None),
-    }
-    let Some(groups) = crate::fast_path_common::answer_or_decline(
-        crate::fast_group_count_firsts::group_count_v6(
-            store,
-            ctx.binary_g_id,
-            &accessor.pred,
-            HISTOGRAM_MAX_GROUPS,
-            &ctx.cancellation,
-            &ctx.tracker,
-        ),
-    )?
-    else {
-        return Ok(None);
+    use crate::fast_group_count_firsts::{
+        group_count_from_table, group_count_v6, GROUP_BY_OBJECT_COUNT_TABLE_SITE,
+    };
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
+
+    let from_table = match ctx.index_scope() {
+        Some(crate::index_scope::IndexScope::One(member)) => {
+            crate::fast_path_common::exact_value_table(ctx, &member, &accessor.pred)
+                .map(|(_, table)| group_count_from_table(&table, HISTOGRAM_MAX_GROUPS))
+        }
+        _ => None,
+    };
+    stamp_fast_path(
+        GROUP_BY_OBJECT_COUNT_TABLE_SITE,
+        match from_table {
+            Some(_) => FastPathOutcome::Proceed,
+            None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+        },
+    );
+    let groups = match from_table {
+        Some(groups) => groups,
+        None => {
+            // Bound the output (one batch) and guarantee the top-K walk keeps
+            // every group: the directory-level distinct-object count must fit
+            // the cap.
+            match count_distinct_objects_for_predicate(
+                store,
+                ctx.binary_g_id,
+                accessor.p_id,
+                &ctx.tracker,
+                &ctx.cancellation,
+            )? {
+                Some(distinct) if (distinct as usize) <= HISTOGRAM_MAX_GROUPS => {}
+                _ => return Ok(None),
+            }
+            let Some(groups) = crate::fast_path_common::answer_or_decline(group_count_v6(
+                store,
+                ctx.binary_g_id,
+                &accessor.pred,
+                HISTOGRAM_MAX_GROUPS,
+                &ctx.cancellation,
+                &ctx.tracker,
+            ))?
+            else {
+                return Ok(None);
+            };
+            groups
+        }
     };
 
     let view = fluree_db_binary_index::BinaryGraphView::with_novelty(
@@ -1034,13 +1053,12 @@ struct AccessorCounts {
 
 fn compute_task(
     task: AggTask,
+    ctx: &crate::context::ExecutionContext<'_>,
     store: &Arc<BinaryIndexStore>,
-    g_id: GraphId,
     subjects: u64,
     accessor: Option<&AccessorCounts>,
-    tracker: &fluree_db_core::Tracker,
-    cancellation: &fluree_db_core::QueryCancellation,
 ) -> Result<Option<Binding>> {
+    let (g_id, tracker, cancellation) = (ctx.binary_g_id, &ctx.tracker, &ctx.cancellation);
     if task.needs_accessor() && accessor.is_none() {
         return Ok(None);
     }
@@ -1091,14 +1109,11 @@ fn compute_task(
             } else {
                 ScalarAggKind::Sum(SumExprI64::Identity)
             };
-            match scan_predicate_scalar_agg(
-                store,
-                g_id,
-                &accessor.unwrap().pred,
-                kind,
-                tracker,
-                cancellation,
-            )? {
+            let pred = &accessor.unwrap().pred;
+            if let Some(output) = integer_summary_answer(ctx, pred, kind)? {
+                return Ok(Some(output.into_binding()));
+            }
+            match scan_predicate_scalar_agg(store, g_id, pred, kind, tracker, cancellation)? {
                 Some(output) => Ok(Some(output.into_binding())),
                 None => Ok(None),
             }
@@ -1113,27 +1128,22 @@ fn compute_task(
 /// reads, so their presence makes the fold inexact.
 ///
 /// Two deliberate choices:
-/// - Candidates come from the store's predicate **dictionary**, not the
-///   per-graph stats: the incremental index build can persist delta-only
-///   per-graph property stats (base entries lost), so a stats-driven check
-///   can silently pass on a graph that does carry hidden facts.
+/// - Candidates come from the store's predicate **dictionary**
+///   (`scan_hidden_p_ids`), not the per-graph stats: the incremental index
+///   build can persist delta-only per-graph property stats (base entries
+///   lost), so a stats-driven check can silently pass on a graph that does
+///   carry hidden facts.
 /// - Each hidden candidate is confirmed by its **row count in the queried
 ///   graph** (`count_rows_for_predicate_psot`, directory-only): the
 ///   dictionary is global across graphs, so a `f:reifies*` predicate minted
 ///   by annotations in another graph is always present in it — bare
-///   membership would permanently decline every annotated ledger.
+///   membership would decline every graph of the ledger.
 pub(crate) fn graph_has_scan_hidden_predicates(
     ctx: &crate::context::ExecutionContext<'_>,
     store: &BinaryIndexStore,
 ) -> Result<bool> {
-    for p_id in 0..store.predicate_count() {
-        let Some(sid) = store.predicate_sid(p_id) else {
-            // Unresolvable dictionary entry — err toward declining.
-            return Ok(true);
-        };
-        if fluree_db_core::is_reserved_reifies_predicate(&sid)
-            && count_rows_for_predicate_psot(store, ctx.binary_g_id, p_id)? > 0
-        {
+    for &p_id in store.scan_hidden_p_ids() {
+        if count_rows_for_predicate_psot(store, ctx.binary_g_id, p_id)? > 0 {
             return Ok(true);
         }
     }

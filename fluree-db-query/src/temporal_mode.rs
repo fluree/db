@@ -81,6 +81,11 @@ pub struct PlanningContext {
     /// (which assume bag cardinality over the union). Only ever `true` in
     /// current mode — history datasets keep per-event (assert/retract) rows.
     pub multi_default_graph: bool,
+    /// Whether the default graph is a union of two or more graphs, in any mode
+    /// (unlike [`Self::multi_default_graph`]). An annotated edge then reads its
+    /// base edge and its link one member at a time, so the two come from the
+    /// same graph.
+    pub default_graph_union: bool,
     /// How many graphs the query's default graph reads ([`ScopeKind::of`]):
     /// the planner's twin of [`ExecutionContext::scope_kind`], from the same
     /// definition. A plan choice that reads one graph (the fused fast paths,
@@ -133,6 +138,13 @@ pub enum DefaultGraphShape {
 }
 
 impl DefaultGraphShape {
+    /// Whether rules that run over one graph read this default graph whole:
+    /// it is one graph, or there is none and at most one named graph, which
+    /// the rules run over and the query reads under `GRAPH`.
+    pub fn rules_read_it_whole(self) -> bool {
+        matches!(self, Self::One | Self::OnlyNamed(0 | 1))
+    }
+
     /// The shape of the default graph a query over `dataset` reads (`None`:
     /// the ledger's own default graph).
     pub fn of(dataset: Option<&crate::dataset::DataSet<'_>>) -> Self {
@@ -155,6 +167,7 @@ impl PlanningContext {
             mode: TemporalMode::Current,
             allow_semantic_elision: false,
             multi_default_graph: false,
+            default_graph_union: false,
             index_scope_kind: ScopeKind::None,
             default_graph: DefaultGraphShape::One,
             spans_ledgers: false,
@@ -171,6 +184,7 @@ impl PlanningContext {
             mode: TemporalMode::History,
             allow_semantic_elision: false,
             multi_default_graph: false,
+            default_graph_union: false,
             index_scope_kind: ScopeKind::None,
             default_graph: DefaultGraphShape::One,
             spans_ledgers: false,
@@ -199,6 +213,7 @@ impl PlanningContext {
     #[inline]
     pub const fn with_multi_default_graph(mut self, multi: bool) -> Self {
         self.multi_default_graph = multi && self.mode.is_current();
+        self.default_graph_union = multi;
         self
     }
 

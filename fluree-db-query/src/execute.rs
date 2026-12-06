@@ -48,13 +48,18 @@ pub use runner::ExecutableQuery;
 
 // Re-export internal helpers for use in lib.rs
 pub use where_plan::build_where_operators_seeded;
-pub(crate) use where_plan::collect_var_stats;
-pub use where_plan::expand_edge_annotation_patterns;
+
 pub(crate) use where_plan::{analyze_property_join_plan, collect_inner_join_block};
+pub use where_plan::{expand_edge_annotation_patterns, expand_edge_annotation_patterns_for};
 
 // Re-export operator tree builder and runner for custom execution pipelines
-pub use operator_tree::{build_operator_tree, fast_paths_disabled, set_fast_paths_disabled};
-pub use reasoning_prep::explain_derived_facts;
+pub use operator_tree::{
+    build_operator_tree, fast_paths_disabled, root_row_goal, set_fast_paths_disabled,
+};
+pub use reasoning_prep::{
+    compute_derived_facts, compute_derived_facts_incremental, compute_derived_facts_uncached,
+    explain_derived_facts, DerivedFactsOutcome,
+};
 pub use runner::{run_operator, run_operator_streaming};
 
 // Re-export pushdown utilities for tests

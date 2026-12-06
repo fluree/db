@@ -15,6 +15,7 @@ use fluree_db_core::Tracker;
 
 use crate::format::branch::BranchManifest;
 use crate::format::run_record::RunSortOrder;
+use crate::format::run_record::LIST_INDEX_NONE;
 use crate::format::run_record_v2::cmp_v2_for_order;
 use crate::format::run_record_v2::{read_ordered_key_v2, RunRecordV2};
 use crate::read::types::cmp_overlay_vs_record;
@@ -76,6 +77,24 @@ pub struct BinaryCursor {
     /// once past the range, instead of walking every directory entry.
     range_min: Option<RunRecordV2>,
     range_max: Option<RunRecordV2>,
+    /// Sorted lead keys a batched probe wants; leaflets whose directory key
+    /// range holds none of them are skipped. See [`Self::set_wanted_keys`].
+    wanted_keys: Option<Arc<[u64]>>,
+    /// A pooled secondary order's delta events, folded into the overlay ops
+    /// on the first `next_batch` (once the caller has set novelty and `to_t`).
+    pending_delta: Option<Arc<[OverlayOp]>>,
+}
+
+/// The delta a cursor over `order` of `store` merges: a pooled secondary
+/// order's events beyond its branch, if any.
+fn pending_delta(store: &BinaryIndexStore, order: RunSortOrder) -> Option<Arc<[OverlayOp]>> {
+    if !order.is_pooled() || order == RunSortOrder::Gspo {
+        return None;
+    }
+    store
+        .pool_delta(order)
+        .filter(|events| !events.is_empty())
+        .cloned()
 }
 
 /// State for a leaf that's been opened via `LeafHandle`.
@@ -96,7 +115,9 @@ impl BinaryCursor {
     ) -> Self {
         let cmp = cmp_v2_for_order(order);
         let leaf_range = branch.find_leaves_in_range(min_key, max_key, cmp);
+        let pending_delta = pending_delta(&store, order);
         Self {
+            pending_delta,
             store,
             order,
             branch,
@@ -117,6 +138,7 @@ impl BinaryCursor {
             tracker: None,
             range_min: Some(*min_key),
             range_max: Some(*max_key),
+            wanted_keys: None,
         }
     }
 
@@ -129,7 +151,9 @@ impl BinaryCursor {
         projection: ColumnProjection,
     ) -> Self {
         let leaf_count = branch.leaves.len();
+        let pending_delta = pending_delta(&store, order);
         Self {
+            pending_delta,
             store,
             order,
             branch,
@@ -148,7 +172,24 @@ impl BinaryCursor {
             tracker: None,
             range_min: None,
             range_max: None,
+            wanted_keys: None,
         }
+    }
+
+    /// The number of leaves this cursor routes: those its key range can
+    /// reach, each opened as the cursor passes it.
+    pub fn leaf_count(&self) -> usize {
+        self.leaf_range.len()
+    }
+
+    /// Restrict a batched probe to leaflets that can hold one of `keys`
+    /// (sorted, deduplicated), by [`crate::format::leaf::LeafletDirEntryV3::may_hold_keys`] under
+    /// the filter's predicate. A gap between wanted keys then costs a directory-key
+    /// compare per leaflet instead of a decode or cache probe, which keeps
+    /// gap-tolerant chunking cheap however fine the leaflets are.
+    pub fn set_wanted_keys(&mut self, keys: Arc<[u64]>) {
+        debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        self.wanted_keys = Some(keys);
     }
 
     /// Attach a fuel tracker. Charges one index touch
@@ -200,25 +241,10 @@ impl BinaryCursor {
              assert/retract lifecycles via resolve_overlay_ops() before set_overlay_ops()"
         );
         // `merge_overlay_into_batch` compares each base row against overlay ops
-        // on the FULL V3 identity (s_id, p_id, o_type, o_key, o_i). If the
-        // projection omits any of these, the base column reads as `AbsentDefault`
-        // (p_id→0, o_type→0, o_i→u32::MAX), corrupting the sort/identity compare
-        // and over/under-counting. Production masks this because the leaflet
-        // cache always loads `ColumnProjection::all()`, but a cache-less store
-        // would miscount — so require the identity columns explicitly here.
-        debug_assert!(
-            ops.is_empty() || {
-                let eff = self.projection.effective();
-                eff.contains(ColumnId::SId)
-                    && eff.contains(ColumnId::PId)
-                    && eff.contains(ColumnId::OType)
-                    && eff.contains(ColumnId::OKey)
-                    && eff.contains(ColumnId::OI)
-            },
-            "overlay merge requires the full V3 identity (SId, PId, OType, OKey, OI) \
-             in the cursor projection; got {:?}",
-            self.projection
-        );
+        // on the FULL V3 identity (s_id, p_id, o_type, o_key, o_i). A leaflet
+        // an op falls in decodes every column (`leaflet_decode_set`), cached or
+        // not, so the projection need not carry the identity: a scan that reads
+        // no list places decodes none where no novelty merges.
         self.overlay_ops = ops;
         self.overlay_pos = start;
         self.overlay_end = end;
@@ -247,9 +273,11 @@ impl BinaryCursor {
     /// but widens it defensively so a narrowed decode can never starve a
     /// downstream read:
     /// - `has_ov`: the overlay merge reads every base column → decode ALL.
-    /// - non-empty filter: `filter_batch` reads s/p/o_type/o_key/o_i (mostly
-    ///   `Const`/absent, so free to include).
-    /// - `need_replay`: leaflet replay reads `t`.
+    /// - non-empty filter: `filter_batch` reads s/p/o_type/o_key (mostly
+    ///   `Const`/absent, so free to include), and `o_i` when the filter tests
+    ///   it — a leaflet of a property holding lists stores one per row.
+    /// - `need_replay`: leaflet replay reads `t`, and `o_i`, matching rows to
+    ///   history on the full fact identity.
     ///
     /// For a plain current-time scan this drops `t` (and any other unprojected
     /// column), so its `Block` is neither decoded nor allocated. The leaflet
@@ -261,14 +289,11 @@ impl BinaryCursor {
         }
         let mut set = self.projection.effective();
         if !self.filter.is_empty() {
-            set.insert(ColumnId::SId);
-            set.insert(ColumnId::OKey);
-            set.insert(ColumnId::PId);
-            set.insert(ColumnId::OType);
-            set.insert(ColumnId::OI);
+            set = set.union(self.filter.columns());
         }
         if self.need_replay() {
             set.insert(ColumnId::T);
+            set.insert(ColumnId::OI);
         }
         set
     }
@@ -287,19 +312,17 @@ impl BinaryCursor {
             return;
         }
 
-        let leaf_entry = &self.branch.leaves[leaf_idx];
-        let next_first = if leaf_idx + 1 < self.branch.leaves.len() {
-            Some(&self.branch.leaves[leaf_idx + 1].first_key)
-        } else {
-            None
+        // overlay_pos already excludes every consumed op. Keep all remaining
+        // ops before this leaf too: one may sort into the gap after the
+        // preceding leaf's last leaflet and before this leaf's first key.
+        // Advancing to first_key would silently discard that novelty row.
+        let end = match self.branch.leaves.get(leaf_idx + 1) {
+            Some(next) => ops.partition_point(|op| {
+                cmp_overlay_vs_record(op, &next.first_key, self.order).is_lt()
+            }),
+            None => ops.len(),
         };
-
-        let is_first = leaf_idx == self.leaf_range.start;
-        let (start_offset, end_offset) =
-            compute_overlay_window(ops, &leaf_entry.first_key, next_first, self.order, is_first);
-
-        self.overlay_pos += start_offset;
-        self.leaf_overlay_end = self.overlay_pos + (end_offset - start_offset);
+        self.leaf_overlay_end = self.overlay_pos + end;
     }
 
     /// After a leaf-open failure in residency mode, record a bounded
@@ -337,12 +360,12 @@ impl BinaryCursor {
             .saturating_add(PREFETCH_WINDOW)
             .min(self.leaf_range.end);
         for entry in &self.branch.leaves[from_leaf_idx..window_end] {
-            if cs.resolve_cached_bytes(&entry.leaf_cid).is_none() {
+            if !super::need_fetch::is_resident(cs.as_ref(), &entry.leaf_cid) {
                 register.record(&entry.leaf_cid, FetchKind::IndexLeaf);
             }
             if self.need_replay() {
                 if let Some(sc_cid) = &entry.sidecar_cid {
-                    if cs.resolve_cached_bytes(sc_cid).is_none() {
+                    if !super::need_fetch::is_resident(cs.as_ref(), sc_cid) {
                         register.record(sc_cid, FetchKind::HistorySidecar);
                     }
                 }
@@ -355,6 +378,9 @@ impl BinaryCursor {
     /// Returns `None` when all leaflets in all leaves are exhausted
     /// (and overlay-only ops have been emitted).
     pub fn next_batch(&mut self) -> io::Result<Option<ColumnBatch>> {
+        if self.pending_delta.is_some() {
+            self.fold_in_delta();
+        }
         loop {
             if self.exhausted {
                 return Ok(None);
@@ -430,6 +456,14 @@ impl BinaryCursor {
                             &entry.first_key,
                             &entry.last_key,
                         )
+                    {
+                        continue;
+                    }
+                    if !has_ov
+                        && !needs_history_replay
+                        && self.wanted_keys.as_ref().is_some_and(|keys| {
+                            !entry.may_hold_keys(self.order, self.filter.p_id, keys)
+                        })
                     {
                         continue;
                     }
@@ -623,6 +657,34 @@ impl BinaryCursor {
         }
     }
 
+    /// Fold the pooled delta's events in this cursor's range, resolved at
+    /// `to_t`, under the overlay ops the caller set (newer, so they win).
+    fn fold_in_delta(&mut self) {
+        let Some(delta) = self.pending_delta.take() else {
+            return;
+        };
+        let (start, end) = match (&self.range_min, &self.range_max) {
+            (Some(min), Some(max)) => {
+                crate::read::types::overlay_window_for_range(&delta, min, max, self.order)
+            }
+            _ => (0, delta.len()),
+        };
+        let mut resolved = crate::read::types::resolve_events_at(&delta[start..end], self.to_t);
+        resolved.retain(|op| self.filter.matches_graph(op.g_id));
+        if resolved.is_empty() {
+            return;
+        }
+        let combined = crate::read::types::merge_resolved_ops(
+            &resolved,
+            &self.overlay_ops[self.overlay_pos..self.overlay_end],
+            self.order,
+        );
+        self.overlay_end = combined.len();
+        self.overlay_ops = combined.into();
+        self.overlay_pos = 0;
+        self.leaf_overlay_end = self.overlay_end;
+    }
+
     // ========================================================================
     // Overlay merge
     // ========================================================================
@@ -638,13 +700,8 @@ impl BinaryCursor {
     ) -> ColumnBatch {
         let order = self.order;
         let to_t = self.to_t;
-
-        let mut out_s_id: Vec<u64> = Vec::new();
-        let mut out_o_key: Vec<u64> = Vec::new();
-        let mut out_p_id: Vec<u32> = Vec::new();
-        let mut out_o_type: Vec<u16> = Vec::new();
-        let mut out_o_i: Vec<u32> = Vec::new();
-        let mut out_t: Vec<u32> = Vec::new();
+        let pooled = order.is_pooled();
+        let mut out = OutRows::new(pooled);
 
         let mut ri = 0usize;
         let row_count = base.row_count;
@@ -667,15 +724,7 @@ impl BinaryCursor {
                 }
 
                 if ov.op && ov.t <= to_t && self.filter_overlay(ov) {
-                    push_overlay_row(
-                        ov,
-                        &mut out_s_id,
-                        &mut out_o_key,
-                        &mut out_p_id,
-                        &mut out_o_type,
-                        &mut out_o_i,
-                        &mut out_t,
-                    );
+                    out.push_overlay(ov);
                 }
                 self.overlay_pos += 1;
                 continue;
@@ -683,16 +732,7 @@ impl BinaryCursor {
 
             if self.overlay_pos >= ov_end {
                 // Overlay exhausted for this leaf — drain remaining rows.
-                push_batch_row(
-                    &base,
-                    ri,
-                    &mut out_s_id,
-                    &mut out_o_key,
-                    &mut out_p_id,
-                    &mut out_o_type,
-                    &mut out_o_i,
-                    &mut out_t,
-                );
+                out.push_row(&base, ri);
                 ri += 1;
                 continue;
             }
@@ -703,89 +743,51 @@ impl BinaryCursor {
             let r_p = base.p_id.get_or(ri, 0);
             let r_ot = base.o_type.get_or(ri, 0);
             let r_ok = base.o_key.get(ri);
-            let r_oi = base.o_i.get_or(ri, u32::MAX);
+            let r_oi = base.o_i.get_or(ri, LIST_INDEX_NONE);
+            // Only the pooled tree has a graph column to compare.
+            let r_g = if pooled { base.g_id.get_or(ri, 0) } else { 0 };
 
-            match cmp_row_vs_overlay(r_s, r_p, r_ot, r_ok, r_oi, ov, order) {
+            match cmp_row_vs_overlay(r_s, r_p, r_ot, r_ok, r_oi, r_g, ov, order) {
                 std::cmp::Ordering::Less => {
                     // Row sorts before overlay → emit row.
-                    push_batch_row(
-                        &base,
-                        ri,
-                        &mut out_s_id,
-                        &mut out_o_key,
-                        &mut out_p_id,
-                        &mut out_o_type,
-                        &mut out_o_i,
-                        &mut out_t,
-                    );
+                    out.push_row(&base, ri);
                     ri += 1;
                 }
                 std::cmp::Ordering::Greater => {
                     // Overlay sorts before row → emit assert, skip retract.
                     if ov.op && ov.t <= to_t && self.filter_overlay(ov) {
-                        push_overlay_row(
-                            ov,
-                            &mut out_s_id,
-                            &mut out_o_key,
-                            &mut out_p_id,
-                            &mut out_o_type,
-                            &mut out_o_i,
-                            &mut out_t,
-                        );
+                        out.push_overlay(ov);
                     }
                     self.overlay_pos += 1;
                 }
                 std::cmp::Ordering::Equal => {
-                    // Same sort position — check full identity (all 5 fields).
+                    // Same sort position — check full identity (the five fact
+                    // fields, plus the graph in the pooled tree).
                     let same_identity = r_s == ov.s_id
                         && r_p == ov.p_id
                         && r_ot == ov.o_type
                         && r_ok == ov.o_key
-                        && r_oi == ov.o_i;
+                        && r_oi == ov.o_i
+                        && (!pooled || r_g == ov.g_id);
 
                     if same_identity {
                         // Same fact: assert → overlay replaces row; retract → omit row.
                         if ov.op && ov.t <= to_t && self.filter_overlay(ov) {
-                            push_overlay_row(
-                                ov,
-                                &mut out_s_id,
-                                &mut out_o_key,
-                                &mut out_p_id,
-                                &mut out_o_type,
-                                &mut out_o_i,
-                                &mut out_t,
-                            );
+                            out.push_overlay(ov);
                         }
                         // Both consumed.
                         ri += 1;
                         self.overlay_pos += 1;
                     } else {
                         // Sort-position tie but different identity — emit row, retry overlay.
-                        push_batch_row(
-                            &base,
-                            ri,
-                            &mut out_s_id,
-                            &mut out_o_key,
-                            &mut out_p_id,
-                            &mut out_o_type,
-                            &mut out_o_i,
-                            &mut out_t,
-                        );
+                        out.push_row(&base, ri);
                         ri += 1;
                     }
                 }
             }
         }
 
-        ColumnBatch {
-            row_count: out_s_id.len(),
-            s_id: ColumnData::Block(out_s_id.into()),
-            o_key: ColumnData::Block(out_o_key.into()),
-            p_id: ColumnData::Block(out_p_id.into()),
-            o_type: ColumnData::Block(out_o_type.into()),
-            o_i: ColumnData::Block(out_o_i.into()),
-            t: ColumnData::Block(out_t.into()),
-        }
+        out.into_batch()
     }
 
     /// Emit remaining overlay ops as a batch (overlay-only path).
@@ -793,12 +795,7 @@ impl BinaryCursor {
     /// Called when all indexed leaves are exhausted but overlay ops remain.
     /// These represent facts that exist only in novelty (e.g., new subjects).
     fn emit_overlay_only(&mut self) -> ColumnBatch {
-        let mut out_s_id: Vec<u64> = Vec::new();
-        let mut out_o_key: Vec<u64> = Vec::new();
-        let mut out_p_id: Vec<u32> = Vec::new();
-        let mut out_o_type: Vec<u16> = Vec::new();
-        let mut out_o_i: Vec<u32> = Vec::new();
-        let mut out_t: Vec<u32> = Vec::new();
+        let mut out = OutRows::new(self.order.is_pooled());
 
         while self.overlay_pos < self.overlay_end {
             let ov = &self.overlay_ops[self.overlay_pos];
@@ -811,26 +808,10 @@ impl BinaryCursor {
                 continue;
             }
 
-            push_overlay_row(
-                ov,
-                &mut out_s_id,
-                &mut out_o_key,
-                &mut out_p_id,
-                &mut out_o_type,
-                &mut out_o_i,
-                &mut out_t,
-            );
+            out.push_overlay(ov);
         }
 
-        ColumnBatch {
-            row_count: out_s_id.len(),
-            s_id: ColumnData::Block(out_s_id.into()),
-            o_key: ColumnData::Block(out_o_key.into()),
-            p_id: ColumnData::Block(out_p_id.into()),
-            o_type: ColumnData::Block(out_o_type.into()),
-            o_i: ColumnData::Block(out_o_i.into()),
-            t: ColumnData::Block(out_t.into()),
-        }
+        out.into_batch()
     }
 
     /// Check if an overlay op passes the current filter.
@@ -838,6 +819,7 @@ impl BinaryCursor {
     fn filter_overlay(&self, ov: &OverlayOp) -> bool {
         self.filter
             .matches(ov.s_id, ov.p_id, ov.o_type, ov.o_key, ov.o_i)
+            && self.filter.matches_graph(ov.g_id)
     }
 }
 
@@ -845,43 +827,73 @@ impl BinaryCursor {
 // Helpers
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
-fn push_batch_row(
-    batch: &ColumnBatch,
-    i: usize,
-    s_id: &mut Vec<u64>,
-    o_key: &mut Vec<u64>,
-    p_id: &mut Vec<u32>,
-    o_type: &mut Vec<u16>,
-    o_i: &mut Vec<u32>,
-    t: &mut Vec<u32>,
-) {
-    s_id.push(batch.s_id.get(i));
-    o_key.push(batch.o_key.get(i));
-    p_id.push(batch.p_id.get_or(i, 0));
-    o_type.push(batch.o_type.get_or(i, 0));
-    o_i.push(batch.o_i.get_or(i, u32::MAX));
-    t.push(batch.t.get_or(i, 0));
+/// Rows of a merged output batch, column by column. The graph column is kept
+/// only for pooled orders.
+struct OutRows {
+    s_id: Vec<u64>,
+    o_key: Vec<u64>,
+    p_id: Vec<u32>,
+    o_type: Vec<u16>,
+    o_i: Vec<u64>,
+    t: Vec<u32>,
+    g_id: Option<Vec<fluree_db_core::GraphId>>,
 }
 
-fn push_overlay_row(
-    ov: &OverlayOp,
-    s_id: &mut Vec<u64>,
-    o_key: &mut Vec<u64>,
-    p_id: &mut Vec<u32>,
-    o_type: &mut Vec<u16>,
-    o_i: &mut Vec<u32>,
-    t: &mut Vec<u32>,
-) {
-    s_id.push(ov.s_id);
-    o_key.push(ov.o_key);
-    p_id.push(ov.p_id);
-    o_type.push(ov.o_type);
-    o_i.push(ov.o_i);
-    t.push(u32::try_from(ov.t.max(0)).unwrap_or_else(|_| {
-        tracing::warn!(overlay_t = ov.t, "overlay t does not fit u32, clamping");
-        u32::MAX
-    }));
+impl OutRows {
+    fn new(pooled: bool) -> Self {
+        Self {
+            s_id: Vec::new(),
+            o_key: Vec::new(),
+            p_id: Vec::new(),
+            o_type: Vec::new(),
+            o_i: Vec::new(),
+            t: Vec::new(),
+            g_id: pooled.then(Vec::new),
+        }
+    }
+
+    fn push_row(&mut self, batch: &ColumnBatch, i: usize) {
+        self.s_id.push(batch.s_id.get(i));
+        self.o_key.push(batch.o_key.get(i));
+        self.p_id.push(batch.p_id.get_or(i, 0));
+        self.o_type.push(batch.o_type.get_or(i, 0));
+        self.o_i.push(batch.o_i.get_or(i, LIST_INDEX_NONE));
+        self.t.push(batch.t.get_or(i, 0));
+        if let Some(g) = &mut self.g_id {
+            g.push(batch.g_id.get_or(i, 0));
+        }
+    }
+
+    fn push_overlay(&mut self, ov: &OverlayOp) {
+        self.s_id.push(ov.s_id);
+        self.o_key.push(ov.o_key);
+        self.p_id.push(ov.p_id);
+        self.o_type.push(ov.o_type);
+        self.o_i.push(ov.o_i);
+        self.t.push(u32::try_from(ov.t.max(0)).unwrap_or_else(|_| {
+            tracing::warn!(overlay_t = ov.t, "overlay t does not fit u32, clamping");
+            u32::MAX
+        }));
+        if let Some(g) = &mut self.g_id {
+            g.push(ov.g_id);
+        }
+    }
+
+    fn into_batch(self) -> ColumnBatch {
+        ColumnBatch {
+            row_count: self.s_id.len(),
+            s_id: ColumnData::Block(self.s_id.into()),
+            o_key: ColumnData::Block(self.o_key.into()),
+            p_id: ColumnData::Block(self.p_id.into()),
+            o_type: ColumnData::Block(self.o_type.into()),
+            o_i: ColumnData::Block(self.o_i.into()),
+            t: ColumnData::Block(self.t.into()),
+            g_id: match self.g_id {
+                Some(g) => ColumnData::Block(g.into()),
+                None => ColumnData::AbsentDefault,
+            },
+        }
+    }
 }
 
 // ============================================================================
@@ -898,14 +910,18 @@ fn filter_batch(filter: &BinaryFilter, batch: &ColumnBatch, order: RunSortOrder)
     // outside the range have a different leading value, so they can't match a
     // filter that pins it — the output is identical to a full scan.
     let (start, end) = leading_bound_range(filter, batch, order);
+    // Only a scan of one pooled graph filters on the graph column.
+    let check_graph = filter.g_id.is_some();
     let mut matching: Vec<usize> = Vec::new();
     for i in start..end {
         let s_id = batch.s_id.get(i); // always present
         let o_key = batch.o_key.get(i); // always present
         let p_id = batch.p_id.get_or(i, 0);
         let o_type = batch.o_type.get_or(i, 0);
-        let o_i = batch.o_i.get_or(i, u32::MAX);
-        if filter.matches(s_id, p_id, o_type, o_key, o_i) {
+        let o_i = batch.o_i.get_or(i, LIST_INDEX_NONE);
+        if filter.matches(s_id, p_id, o_type, o_key, o_i)
+            && (!check_graph || filter.matches_graph(batch.g_id.get_or(i, 0)))
+        {
             matching.push(i);
         }
     }
@@ -935,25 +951,32 @@ fn leading_bound_range(
 ) -> (usize, usize) {
     let full = (0usize, batch.row_count);
     match order {
+        // GSPO: (g_id, s_id, p_id, o_type, o_key)
+        RunSortOrder::Gspo => cascade(full, &batch.g_id, filter.g_id)
+            .and_then(|r| cascade(r, &batch.s_id, filter.s_id))
+            .and_then(|r| cascade(r, &batch.p_id, filter.p_id))
+            .and_then(|r| cascade(r, &batch.o_type, filter.o_type))
+            .and_then(|r| cascade(r, &batch.o_key, filter.o_key))
+            .into_range(),
         // SPOT: (s_id, p_id, o_type, o_key)
-        RunSortOrder::Spot => cascade(full, &batch.s_id, filter.s_id)
+        RunSortOrder::Spot | RunSortOrder::SpotG => cascade(full, &batch.s_id, filter.s_id)
             .and_then(|r| cascade(r, &batch.p_id, filter.p_id))
             .and_then(|r| cascade(r, &batch.o_type, filter.o_type))
             .and_then(|r| cascade(r, &batch.o_key, filter.o_key))
             .into_range(),
         // PSOT: (p_id, s_id, o_type, o_key)
-        RunSortOrder::Psot => cascade(full, &batch.p_id, filter.p_id)
+        RunSortOrder::Psot | RunSortOrder::PsotG => cascade(full, &batch.p_id, filter.p_id)
             .and_then(|r| cascade(r, &batch.s_id, filter.s_id))
             .and_then(|r| cascade(r, &batch.o_type, filter.o_type))
             .and_then(|r| cascade(r, &batch.o_key, filter.o_key))
             .into_range(),
         // POST: (p_id, o_type, o_key, o_i, s_id)
-        RunSortOrder::Post => cascade(full, &batch.p_id, filter.p_id)
+        RunSortOrder::Post | RunSortOrder::PostG => cascade(full, &batch.p_id, filter.p_id)
             .and_then(|r| cascade(r, &batch.o_type, filter.o_type))
             .and_then(|r| cascade(r, &batch.o_key, filter.o_key))
             .into_range(),
         // OPST: (o_type, o_key, o_i, p_id, s_id)
-        RunSortOrder::Opst => cascade(full, &batch.o_type, filter.o_type)
+        RunSortOrder::Opst | RunSortOrder::OpstG => cascade(full, &batch.o_type, filter.o_type)
             .and_then(|r| cascade(r, &batch.o_key, filter.o_key))
             .into_range(),
     }
@@ -1013,6 +1036,7 @@ fn gather_batch(src: &ColumnBatch, indices: &[usize]) -> ColumnBatch {
         o_type: gather_column(&src.o_type, indices),
         o_i: gather_column(&src.o_i, indices),
         t: gather_column(&src.t, indices),
+        g_id: gather_column(&src.g_id, indices),
     }
 }
 
@@ -1025,47 +1049,6 @@ fn gather_column<T: Copy>(col: &ColumnData<T>, indices: &[usize]) -> ColumnData<
         ColumnData::Const(v) => ColumnData::Const(*v),
         ColumnData::AbsentDefault => ColumnData::AbsentDefault,
     }
-}
-
-/// Compute the overlay op window `[start, end)` for a given leaf.
-///
-/// For the first leaf in the scan range (`is_first_leaf = true`), includes
-/// all pre-leaf overlay ops so the merge loop can emit novelty-only rows
-/// that sort before the first indexed data. Without this, subjects whose
-/// sort keys precede all leaflets are silently dropped. See issue #95.
-pub(crate) fn compute_overlay_window(
-    ops: &[OverlayOp],
-    leaf_first_key: &crate::format::run_record_v2::RunRecordV2,
-    next_leaf_first_key: Option<&crate::format::run_record_v2::RunRecordV2>,
-    order: crate::format::run_record::RunSortOrder,
-    is_first_leaf: bool,
-) -> (usize, usize) {
-    use super::types::cmp_overlay_vs_record;
-    use std::cmp::Ordering;
-
-    if ops.is_empty() {
-        return (0, 0);
-    }
-
-    // Start: skip ops that sort before this leaf's first_key.
-    // Exception: for the FIRST leaf in the scan range, include all pre-leaf
-    // overlay ops. The merge loop handles them correctly via the "overlay
-    // sorts before row" case (emits asserts, skips retracts).
-    let start = if is_first_leaf {
-        0
-    } else {
-        ops.partition_point(|ov| cmp_overlay_vs_record(ov, leaf_first_key, order) == Ordering::Less)
-    };
-
-    // End: find first op >= next leaf's first_key (or all remaining if last leaf).
-    let end = match next_leaf_first_key {
-        Some(next_key) => {
-            ops.partition_point(|ov| cmp_overlay_vs_record(ov, next_key, order) == Ordering::Less)
-        }
-        None => ops.len(),
-    };
-
-    (start, end)
 }
 
 #[cfg(test)]
@@ -1082,9 +1065,10 @@ mod tests {
             p_id,
             o_type: 0,
             o_key: 0,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             t: 1,
             op: true,
+            g_id: 0,
         }
     }
 
@@ -1100,64 +1084,79 @@ mod tests {
         }
     }
 
+    /// An assertion between two leaves was left unconsumed by the first
+    /// leaf, then skipped when the next leaf sliced at its first key.
+    /// Include before/between/after rows, a missing retraction, and ops on
+    /// the next leaf's boundaries to catch both loss and double emission.
     #[test]
-    fn first_leaf_includes_pre_leaf_ops() {
-        // Overlay ops with s_id=5 sort BEFORE leaf first_key s_id=10.
-        let ops = vec![make_op(5, 1), make_op(5, 2), make_op(5, 3)];
-        let leaf_key = make_key(10, 0);
-        let next_key = make_key(20, 0);
+    fn overlay_rows_between_leaves_are_emitted_once() {
+        use crate::format::branch::{BranchManifest, LeafEntry};
+        use crate::format::leaf::LeafWriter;
+        use crate::read::binary_index_store::tests::empty_store;
+        use fluree_db_core::{ContentKind, ContentStore, MemoryContentStore};
 
-        // First leaf: should include pre-leaf ops (start=0).
-        let (start, end) =
-            compute_overlay_window(&ops, &leaf_key, Some(&next_key), RunSortOrder::Spot, true);
-        assert_eq!(start, 0, "first leaf should NOT skip pre-leaf ops");
-        assert_eq!(end, 3, "all ops sort before next leaf");
-
-        // Non-first leaf: should skip pre-leaf ops.
-        let (start, end) =
-            compute_overlay_window(&ops, &leaf_key, Some(&next_key), RunSortOrder::Spot, false);
-        assert_eq!(start, 3, "non-first leaf should skip pre-leaf ops");
-        assert_eq!(end, 3, "no ops remain for this leaf");
-    }
-
-    #[test]
-    fn end_boundary_with_next_leaf() {
-        // Ops spanning two leaves: s_ids 5, 15, 25.
-        // Leaf covers [10, 20), so only s_id=15 belongs to it.
-        let ops = vec![make_op(5, 0), make_op(15, 0), make_op(25, 0)];
-        let leaf_key = make_key(10, 0);
-        let next_key = make_key(20, 0);
-
-        // Non-first leaf: skip pre-leaf op (s_id=5), include s_id=15, exclude s_id=25.
-        let (start, end) =
-            compute_overlay_window(&ops, &leaf_key, Some(&next_key), RunSortOrder::Spot, false);
-        assert_eq!(start, 1, "skip 1 pre-leaf op");
-        assert_eq!(end, 2, "include s_id=15, exclude s_id=25");
-    }
-
-    #[test]
-    fn last_leaf_includes_all_remaining() {
-        let ops = vec![make_op(50, 0), make_op(100, 0), make_op(200, 0)];
-        let leaf_key = make_key(40, 0);
-
-        let (start, end) = compute_overlay_window(
-            &ops,
-            &leaf_key,
-            None, // last leaf — no next
+        for order in [
             RunSortOrder::Spot,
-            false,
-        );
-        assert_eq!(start, 0, "no ops sort before this leaf");
-        assert_eq!(end, 3, "last leaf gets all remaining ops");
-    }
-
-    #[test]
-    fn empty_ops() {
-        let ops: Vec<OverlayOp> = vec![];
-        let leaf_key = make_key(10, 0);
-
-        let (start, end) = compute_overlay_window(&ops, &leaf_key, None, RunSortOrder::Spot, true);
-        assert_eq!((start, end), (0, 0));
+            RunSortOrder::Psot,
+            RunSortOrder::Post,
+            RunSortOrder::Opst,
+        ] {
+            let mem = MemoryContentStore::new();
+            let mut leaves = Vec::new();
+            for subjects in [[10, 20], [40, 50]] {
+                let mut writer = LeafWriter::new(order, 1, 100_000, 1);
+                writer.set_skip_history(true);
+                for s in subjects {
+                    let mut row = make_key(s, 1);
+                    row.o_key = s;
+                    row.o_i = LIST_INDEX_NONE;
+                    row.t = 1;
+                    writer.push_record(row).unwrap();
+                }
+                let leaf = writer.finish().unwrap().remove(0);
+                let cid = crate::read::binary_index_store::run_sync_on_runtime({
+                    let mem = mem.clone();
+                    let bytes = leaf.leaf_bytes;
+                    async move {
+                        mem.put(ContentKind::IndexLeaf, &bytes)
+                            .await
+                            .map_err(|e| io::Error::other(e.to_string()))
+                    }
+                })
+                .unwrap();
+                leaves.push(LeafEntry {
+                    first_key: leaf.first_key,
+                    last_key: leaf.last_key,
+                    row_count: leaf.total_rows,
+                    leaf_cid: cid,
+                    sidecar_cid: None,
+                });
+            }
+            let cs: Arc<dyn ContentStore> = Arc::new(mem);
+            let mut cursor = BinaryCursor::scan_all(
+                Arc::new(empty_store(cs)),
+                order,
+                Arc::new(BranchManifest { leaves }),
+                BinaryFilter::default(),
+                ColumnProjection::all(),
+            );
+            let ops: Vec<_> = [1, 5, 15, 30, 35, 40, 50, 60, 99]
+                .into_iter()
+                .map(|s| {
+                    let mut op = make_op(s, 1);
+                    op.o_key = s;
+                    op.op = s != 35 && s != 50;
+                    op
+                })
+                .collect();
+            // The two outside ops belong to other cursors sharing this Arc.
+            cursor.set_overlay_ops_window(ops.into(), 1, 8);
+            let mut subjects = Vec::new();
+            while let Some(batch) = cursor.next_batch().unwrap() {
+                subjects.extend((0..batch.row_count).map(|i| batch.s_id.get(i)));
+            }
+            assert_eq!(subjects, [5, 10, 15, 20, 30, 40, 60], "{order:?}");
+        }
     }
 
     /// `emit_overlay_only` must stop at `overlay_end`, not at
@@ -1170,12 +1169,12 @@ mod tests {
     #[test]
     fn overlay_only_emits_exactly_the_window() {
         use crate::format::branch::BranchManifest;
-        use crate::read::binary_index_store::tests::{empty_store, temp_cache_dir};
+        use crate::read::binary_index_store::tests::empty_store;
         use crate::read::column_types::{BinaryFilter, ColumnProjection};
         use fluree_db_core::{ContentStore, MemoryContentStore};
 
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let store = Arc::new(empty_store(cs, temp_cache_dir()));
+        let store = Arc::new(empty_store(cs));
         // No leaves: `next_batch` goes straight to the overlay-only path.
         let branch = Arc::new(BranchManifest { leaves: Vec::new() });
         let ops: Arc<[OverlayOp]> = vec![
@@ -1223,6 +1222,7 @@ mod tests {
             o_type: ColumnData::Block(vec![1, 1, 1, 1, 1, 2].into()),
             o_i: ColumnData::AbsentDefault,
             t: ColumnData::AbsentDefault,
+            g_id: ColumnData::AbsentDefault,
         };
         let filter = BinaryFilter {
             o_type: Some(1),
@@ -1254,6 +1254,7 @@ mod tests {
             o_type: ColumnData::Const(1),
             o_i: ColumnData::AbsentDefault,
             t: ColumnData::AbsentDefault,
+            g_id: ColumnData::AbsentDefault,
         };
         // PSOT: (p_id, s_id, ...) — p_id is Const(7) and matches; s_id then
         // narrows to the s_id=11 run.
@@ -1272,5 +1273,192 @@ mod tests {
         };
         let (start, end) = leading_bound_range(&filter, &batch, RunSortOrder::Psot);
         assert_eq!(start, end, "const mismatch yields an empty range");
+    }
+
+    /// A batched probe's wanted keys skip every leaflet in the cursor's range
+    /// that holds none of them, without losing a wanted row.
+    #[test]
+    fn wanted_keys_skip_leaflets_without_a_wanted_subject() {
+        use crate::format::branch::{BranchManifest, LeafEntry};
+        use crate::format::leaf::LeafWriter;
+        use crate::read::binary_index_store::tests::empty_store;
+        use crate::read::column_types::{BinaryFilter, ColumnProjection};
+        use fluree_db_core::content_kind::ContentKind;
+        use fluree_db_core::{ContentStore, MemoryContentStore};
+
+        let mut writer = LeafWriter::new(RunSortOrder::Spot, 4, 100_000, 1);
+        writer.set_skip_history(true);
+        for s in 1..=200u64 {
+            let mut rec = make_key(s, 1);
+            rec.o_key = s;
+            writer.push_record(rec).unwrap();
+        }
+        let leaf = writer.finish().unwrap().remove(0);
+        let mem = MemoryContentStore::new();
+        let cid = crate::read::binary_index_store::run_sync_on_runtime({
+            let mem = mem.clone();
+            let bytes = leaf.leaf_bytes.clone();
+            async move {
+                mem.put(ContentKind::IndexLeaf, &bytes)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))
+            }
+        })
+        .unwrap();
+        let cs: Arc<dyn ContentStore> = Arc::new(mem);
+        let store = Arc::new(empty_store(cs));
+        let branch = Arc::new(BranchManifest {
+            leaves: vec![LeafEntry {
+                first_key: leaf.first_key,
+                last_key: leaf.last_key,
+                row_count: leaf.total_rows,
+                leaf_cid: cid,
+                sidecar_cid: None,
+            }],
+        });
+        let scan = |wanted: Option<&[u64]>| {
+            let mut cursor = BinaryCursor::new(
+                Arc::clone(&store),
+                RunSortOrder::Spot,
+                Arc::clone(&branch),
+                &make_key(1, 0),
+                &make_key(200, u32::MAX),
+                BinaryFilter::default(),
+                ColumnProjection::all(),
+            );
+            if let Some(keys) = wanted {
+                cursor.set_wanted_keys(Arc::from(keys));
+            }
+            let mut batches = 0;
+            let mut s_ids = Vec::new();
+            while let Some(batch) = cursor.next_batch().unwrap() {
+                batches += 1;
+                s_ids.extend((0..batch.row_count).map(|i| batch.s_id.get(i)));
+            }
+            (batches, s_ids)
+        };
+
+        assert_eq!(scan(None).0, 50);
+        let (batches, s_ids) = scan(Some(&[10, 150]));
+        assert_eq!(batches, 2, "only the two leaflets holding a wanted subject");
+        assert_eq!(s_ids, vec![9, 10, 11, 12, 149, 150, 151, 152]);
+        let (batches, s_ids) = scan(Some(&[12, 13]));
+        assert_eq!(
+            batches, 2,
+            "a wanted key equal to a leaflet's last or first subject keeps it"
+        );
+        assert_eq!(s_ids, (9..=16).collect::<Vec<u64>>());
+    }
+
+    /// A row's list place is decoded only where it is read: not for a filter
+    /// on the other columns, but for a filter on the place itself, and for a
+    /// replay, which matches rows to history on the full fact identity.
+    #[test]
+    fn list_places_decode_only_where_read() {
+        use crate::format::branch::{BranchManifest, LeafEntry};
+        use crate::format::leaf::LeafWriter;
+        use crate::read::binary_index_store::tests::empty_store;
+        use crate::read::column_types::{BinaryFilter, ColumnProjection, ColumnSet};
+        use fluree_db_core::content_kind::ContentKind;
+        use fluree_db_core::{ContentStore, MemoryContentStore};
+
+        let mut writer = LeafWriter::new(RunSortOrder::Spot, 4, 100_000, 1);
+        writer.set_skip_history(true);
+        for s in 1..=200u64 {
+            let mut rec = make_key(s, 1);
+            rec.o_key = s;
+            rec.o_i = s;
+            writer.push_record(rec).unwrap();
+        }
+        let leaf = writer.finish().unwrap().remove(0);
+        let mem = MemoryContentStore::new();
+        let cid = crate::read::binary_index_store::run_sync_on_runtime({
+            let mem = mem.clone();
+            let bytes = leaf.leaf_bytes.clone();
+            async move {
+                mem.put(ContentKind::IndexLeaf, &bytes)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))
+            }
+        })
+        .unwrap();
+        let cs: Arc<dyn ContentStore> = Arc::new(mem);
+        let store = Arc::new(empty_store(cs));
+        let branch = Arc::new(BranchManifest {
+            leaves: vec![LeafEntry {
+                first_key: leaf.first_key,
+                last_key: leaf.last_key,
+                row_count: leaf.total_rows,
+                leaf_cid: cid,
+                sidecar_cid: None,
+            }],
+        });
+        let cursor = |filter: BinaryFilter| {
+            BinaryCursor::new(
+                Arc::clone(&store),
+                RunSortOrder::Spot,
+                Arc::clone(&branch),
+                &make_key(1, 0),
+                &make_key(200, u32::MAX),
+                filter,
+                ColumnProjection {
+                    output: ColumnSet::CORE,
+                    internal: ColumnSet::EMPTY,
+                },
+            )
+        };
+        let on_predicate = BinaryFilter {
+            p_id: Some(1),
+            ..Default::default()
+        };
+
+        let mut values = cursor(on_predicate.clone());
+        assert!(!values.leaflet_decode_set(false).contains(ColumnId::OI));
+        let batch = values.next_batch().unwrap().expect("a batch");
+        assert!(batch.o_i.is_absent(), "no list place decoded");
+        assert_eq!(batch.row_count, 4);
+
+        let mut at_place = cursor(BinaryFilter {
+            o_i: Some(5),
+            ..on_predicate.clone()
+        });
+        assert!(at_place.leaflet_decode_set(false).contains(ColumnId::OI));
+        let mut s_ids = Vec::new();
+        while let Some(batch) = at_place.next_batch().unwrap() {
+            s_ids.extend((0..batch.row_count).map(|i| batch.s_id.get(i)));
+        }
+        assert_eq!(s_ids, [5], "the filter tests the decoded place");
+
+        let mut replaying = cursor(on_predicate.clone());
+        replaying.set_to_t(0);
+        let set = replaying.leaflet_decode_set(false);
+        assert!(set.contains(ColumnId::OI) && set.contains(ColumnId::T));
+
+        // A narrow projection, as the batched lookups ask for: a graph
+        // filter decodes the graph, which no row would match undecoded.
+        let narrow = |filter: BinaryFilter| {
+            let mut output = ColumnSet::EMPTY;
+            output.insert(ColumnId::SId);
+            output.insert(ColumnId::OKey);
+            BinaryCursor::new(
+                Arc::clone(&store),
+                RunSortOrder::Spot,
+                Arc::clone(&branch),
+                &make_key(1, 0),
+                &make_key(200, u32::MAX),
+                filter,
+                ColumnProjection {
+                    output,
+                    internal: ColumnSet::EMPTY,
+                },
+            )
+        };
+        let in_graph = narrow(BinaryFilter {
+            g_id: Some(3),
+            ..on_predicate.clone()
+        });
+        assert!(in_graph.leaflet_decode_set(false).contains(ColumnId::GId));
+        let any_graph = narrow(on_predicate);
+        assert!(!any_graph.leaflet_decode_set(false).contains(ColumnId::GId));
     }
 }

@@ -57,8 +57,8 @@ use crate::eval::PreparedBoolExpression;
 use crate::execute::build_where_operators_seeded;
 use crate::fast_path_common::{
     classify_predicates_under_policy, leaf_entries_for_predicate, policy_lane_for_predicate,
-    subject_probe_lane_plan, try_normalize_pred_sid, LaneOutput, PredicateFastPath, ProbeLanePlan,
-    ProbeOps, POLICY_PREDICATE_SCAN_SITE,
+    post_walk_lane_plan, subject_probe_lane_plan, try_normalize_pred_sid, LaneOutput,
+    PredicateFastPath, ProbeLanePlan, ProbeOps, SharedOverlayOps, POLICY_PREDICATE_SCAN_SITE,
 };
 use crate::group_aggregate::{binding_to_group_key_normalized, GroupKeyOwned};
 use crate::ir::triple::{Ref, Term, TriplePattern};
@@ -73,8 +73,10 @@ use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_binary_index::format::column_block::ColumnId;
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::read_ordered_key_v2;
 use fluree_db_binary_index::read::column_types::{ColumnData, ColumnProjection, ColumnSet};
+use fluree_db_binary_index::read::types::OverlayOp;
 use fluree_db_binary_index::{BinaryIndexStore, ColumnBatch, RunSortOrder};
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::{FlakeValue, GraphId, ObjKey, ObjKind, ObjectBounds};
@@ -102,7 +104,7 @@ const WALK_ROWS_PER_DRIVING_ROW: usize = 16;
 const MAX_WALKS_PER_CONDITION: usize = 4;
 
 fn walkable_numeric(o_type: OType) -> bool {
-    o_type.is_numeric() || o_type == OType::NUM_BIG_OVERFLOW
+    o_type.is_numeric() || o_type.is_num_big()
 }
 
 fn walk_row_floor() -> usize {
@@ -200,7 +202,9 @@ impl Envelope {
 
 /// A value of the probed predicate as the semi-join keeps it: inline numerics
 /// stay raw so the row check is a comparison, anything else keeps its binding
-/// for the expression path.
+/// for the expression path. An `xsd:float` is stored as the double nearest
+/// its shortest decimal form but compares widened from single precision, so
+/// it takes the expression path too.
 #[derive(Clone, Debug)]
 enum WalkValue {
     Int(i64),
@@ -214,7 +218,14 @@ impl WalkValue {
             Binding::EncodedLit { o_kind, o_key, .. } if *o_kind == ObjKind::NUM_INT.as_u8() => {
                 WalkValue::Int(ObjKey::from_u64(*o_key).decode_i64())
             }
-            Binding::EncodedLit { o_kind, o_key, .. } if *o_kind == ObjKind::NUM_F64.as_u8() => {
+            Binding::EncodedLit {
+                o_kind,
+                o_key,
+                dt_id,
+                ..
+            } if *o_kind == ObjKind::NUM_F64.as_u8()
+                && *dt_id != fluree_db_core::ids::DatatypeDictId::FLOAT.as_u16() =>
+            {
                 WalkValue::Float(ObjKey::from_u64(*o_key).decode_f64())
             }
             Binding::Lit {
@@ -223,8 +234,9 @@ impl WalkValue {
             } => WalkValue::Int(*n),
             Binding::Lit {
                 val: FlakeValue::Double(d),
+                dtc,
                 ..
-            } => WalkValue::Float(*d),
+            } if !crate::eval::is_xsd_float(dtc) => WalkValue::Float(*d),
             other => WalkValue::Other(Box::new(other.clone())),
         }
     }
@@ -236,6 +248,13 @@ impl WalkValue {
             WalkValue::Other(_) => None,
         }
     }
+}
+
+/// What a batch's subject probe returned: the subjects with a value inside
+/// the batch's one window, or every probed value for the rows to check.
+enum Probed {
+    Subjects(Vec<u64>),
+    Values(ValueIndex),
 }
 
 /// Values of one condition's predicate for a set of subjects, in one flat
@@ -381,6 +400,106 @@ fn key_bounds(envelope: &Envelope, kind: DecodeKind) -> Option<(u64, u64)> {
             Some((lo, hi))
         }
         _ => None,
+    }
+}
+
+/// One numeric type's novelty on the walked predicate: the resolved ops a
+/// walk reconciles its rows of that type against.
+struct WalkNovelty {
+    o_type: u16,
+    ops: SharedOverlayOps,
+    /// The type's ops within `ops`, in `(o_key, o_i, s_id)` order as the
+    /// walked rows are.
+    run: std::ops::Range<usize>,
+    /// The ops of the run a walked row stood in for.
+    consumed: Vec<bool>,
+    /// The ops, within the run, whose key the envelope can select: the most
+    /// the walk can add.
+    in_range: std::ops::Range<usize>,
+    /// The ops, within the run, of the last key asked about; walked rows
+    /// arrive in key runs.
+    window: Option<(u64, std::ops::Range<usize>)>,
+}
+
+impl WalkNovelty {
+    /// The predicate's novelty by numeric type, from its POST-ordered
+    /// resolved `ops`. `None` when the envelope has no key range for a type
+    /// the ops hold (a big number is not keyed inline), which the walk
+    /// leaves to the probes.
+    fn of(ops: &SharedOverlayOps, envelope: &Envelope) -> Option<Vec<Self>> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < ops.len() {
+            let ot = ops[start].o_type;
+            let run = start..start + ops[start..].partition_point(|o| o.o_type == ot);
+            start = run.end;
+            let o_type = OType::from_u16(ot);
+            if !walkable_numeric(o_type) {
+                continue;
+            }
+            // A float's key orders its stored double, so every key is asked
+            // and the filter decides, as for a walked float row.
+            let (lo, hi) = if o_type == OType::XSD_FLOAT {
+                (u64::MIN, u64::MAX)
+            } else {
+                key_bounds(envelope, o_type.decode_kind())?
+            };
+            let typed = &ops[run.clone()];
+            let first = typed.partition_point(|o| o.o_key < lo);
+            let in_range = first..first + typed[first..].partition_point(|o| o.o_key <= hi);
+            out.push(Self {
+                o_type: ot,
+                ops: Arc::clone(ops),
+                consumed: vec![false; run.len()],
+                run,
+                in_range,
+                window: None,
+            });
+        }
+        Some(out)
+    }
+
+    fn typed(&self) -> &[OverlayOp] {
+        &self.ops[self.run.clone()]
+    }
+
+    /// Whether novelty retracts the walked row `row` of `batch`, whose key
+    /// is `o_key`. An op on the row is not one to add afterwards.
+    fn drops(&mut self, batch: &ColumnBatch, row: usize, o_key: u64) -> bool {
+        let window = match &self.window {
+            Some((key, window)) if *key == o_key => window.clone(),
+            _ => {
+                let typed = self.typed();
+                let first = typed.partition_point(|o| o.o_key < o_key);
+                let window = first..first + typed[first..].partition_point(|o| o.o_key == o_key);
+                self.window = Some((o_key, window.clone()));
+                window
+            }
+        };
+        if window.is_empty() {
+            return false;
+        }
+        let fact = (batch.o_i.get_or(row, LIST_INDEX_NONE), batch.s_id.get(row));
+        let win = &self.typed()[window.clone()];
+        let pos = win.partition_point(|o| (o.o_i, o.s_id) < fact);
+        match win.get(pos) {
+            Some(op) if (op.o_i, op.s_id) == fact => {
+                let retracted = !op.op;
+                self.consumed[window.start + pos] = true;
+                retracted
+            }
+            _ => false,
+        }
+    }
+
+    /// The `(s_id, o_key)` novelty asserts in the envelope's key range that
+    /// no walked row stood in for.
+    fn added(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let typed = self.typed();
+        self.in_range
+            .clone()
+            .filter(move |i| typed[*i].op && !self.consumed[*i])
+            .map(move |i| (typed[i].s_id, typed[i].o_key))
     }
 }
 
@@ -634,8 +753,8 @@ impl RangeSemiJoinOperator {
         };
         if ctx.is_multi_ledger()
             || ctx.is_history_range()
-            || !ctx.overlay_free_single_graph()
             || ctx.to_t < store.max_t()
+            || store.is_pooled(ctx.binary_g_id)
         {
             return Ok(WalkOutcome::Declined);
         }
@@ -658,8 +777,20 @@ impl RangeSemiJoinOperator {
             PredicateFastPath::Empty => return empty(),
             PredicateFastPath::Decline => return Ok(WalkOutcome::Declined),
         }
+        // With novelty on the predicate, the walk reconciles its rows against
+        // the predicate's resolved ops: a retracted row is skipped and an
+        // asserted one added.
+        let mut novelty = match post_walk_lane_plan(ctx, store, &pred_sid, LaneOutput::Encoded)? {
+            ProbeLanePlan::Clean => Vec::new(),
+            ProbeLanePlan::Merge(ops) => match WalkNovelty::of(&ops, envelope) {
+                Some(novelty) => novelty,
+                None => return Ok(WalkOutcome::Declined),
+            },
+            ProbeLanePlan::Decline => return Ok(WalkOutcome::Declined),
+        };
         let g_id = ctx.binary_g_id;
-        // Overlay-free and the predicate is not in the index: nothing can match.
+        // No novelty on the predicate and it is not in the index: nothing can
+        // match.
         let Some(p_id) = store.sid_to_p_id(&pred_sid) else {
             return empty();
         };
@@ -672,15 +803,17 @@ impl RangeSemiJoinOperator {
         let mixed = narrow
             .union(ColumnSet::single(ColumnId::OType))
             .union(ColumnSet::single(ColumnId::PId));
+        // A row is reconciled by its whole identity, list index included.
+        let reconciled = ColumnSet::single(ColumnId::OI);
         let cap = walk_row_floor().max(WALK_ROWS_PER_DRIVING_ROW * self.probed_rows);
 
         // Pass 1: locate the in-range rows per leaflet and count them.
         let mut leaflets: Vec<WalkedLeaflet> = Vec::new();
-        let mut total = 0usize;
+        let mut total: usize = novelty.iter().map(|n| n.in_range.len()).sum();
         for leaf_entry in leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id) {
             ctx.check_cancelled()?;
             let leaf = prepare_leaf_for_scan(store, leaf_entry, false)?;
-            for (leaflet_idx, entry) in leaf.dir.entries.iter().enumerate() {
+            for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
                 if entry.row_count == 0 || entry.p_const.is_some_and(|p| p != p_id) {
                     continue;
                 }
@@ -692,29 +825,45 @@ impl RangeSemiJoinOperator {
                         if !walkable_numeric(o_type) {
                             continue;
                         }
-                        match key_bounds(envelope, o_type.decode_kind()) {
-                            Some((lo, hi)) => {
-                                // The routing keys bound the rows, but history
-                                // can widen them into another o_type, whose
-                                // o_key does not compare with `lo`/`hi`.
-                                let bounds = crate::join::post_o_key_bounds(
-                                    &read_ordered_key_v2(RunSortOrder::Post, &entry.first_key),
-                                    &read_ordered_key_v2(RunSortOrder::Post, &entry.last_key),
-                                    (p_id, ot),
-                                );
-                                match bounds {
-                                    Some((first, last)) if last >= lo && first <= hi => {}
-                                    _ => continue,
+                        // A float's key orders its stored double, not the
+                        // single-precision value a FILTER compares, so its
+                        // rows are checked one by one, as a mixed leaflet's.
+                        if o_type == OType::XSD_FLOAT {
+                            None
+                        } else {
+                            match key_bounds(envelope, o_type.decode_kind()) {
+                                Some((lo, hi)) => {
+                                    // The routing keys bound the rows, but history
+                                    // can widen them into another o_type, whose
+                                    // o_key does not compare with `lo`/`hi`.
+                                    let bounds = crate::join::post_o_key_bounds(
+                                        &read_ordered_key_v2(RunSortOrder::Post, &entry.first_key),
+                                        &read_ordered_key_v2(RunSortOrder::Post, &entry.last_key),
+                                        (p_id, ot),
+                                    );
+                                    match bounds {
+                                        Some((first, last)) if last >= lo && first <= hi => {}
+                                        _ => continue,
+                                    }
+                                    Some((ot, lo, hi))
                                 }
-                                Some((ot, lo, hi))
+                                None => None,
                             }
-                            None => None,
                         }
                     }
                     _ => None,
                 };
+                let touched = match key_range {
+                    Some((ot, _, _)) => novelty.iter().any(|n| n.o_type == ot),
+                    None => !novelty.is_empty(),
+                };
+                let output = if key_range.is_some() { narrow } else { mixed };
                 let proj = ColumnProjection {
-                    output: if key_range.is_some() { narrow } else { mixed },
+                    output: if touched {
+                        output.union(reconciled)
+                    } else {
+                        output
+                    },
                     internal: ColumnSet::EMPTY,
                 };
                 let batch = leaf.load_leaflet(store, leaflet_idx, &proj, None, &ctx.tracker)?;
@@ -770,8 +919,14 @@ impl RangeSemiJoinOperator {
             match leaflet.keyed {
                 Some((ot, start, end)) => {
                     let kind = OType::from_u16(ot).decode_kind();
+                    let mut novelty = novelty.iter_mut().find(|n| n.o_type == ot);
                     for row in start..end {
                         let o_key = batch.o_key.get(row);
+                        if let Some(novelty) = novelty.as_deref_mut() {
+                            if novelty.drops(batch, row, o_key) {
+                                continue;
+                            }
+                        }
                         let value = match kind {
                             DecodeKind::I64 => WalkValue::Int(ObjKey::from_u64(o_key).decode_i64()),
                             DecodeKind::F64 => {
@@ -797,6 +952,11 @@ impl RangeSemiJoinOperator {
                             continue;
                         }
                         let o_key = batch.o_key.get(row);
+                        if let Some(novelty) = novelty.iter_mut().find(|n| n.o_type == ot) {
+                            if novelty.drops(batch, row, o_key) {
+                                continue;
+                            }
+                        }
                         let val = store.decode_value_v3(ot, o_key, p_id, g_id).map_err(|e| {
                             QueryError::Internal(format!("decode_value_v3 (range walk): {e}"))
                         })?;
@@ -805,7 +965,9 @@ impl RangeSemiJoinOperator {
                         }
                         let value = match val {
                             FlakeValue::Long(n) => WalkValue::Int(n),
-                            FlakeValue::Double(d) => WalkValue::Float(d),
+                            FlakeValue::Double(d) if OType::from_u16(ot) != OType::XSD_FLOAT => {
+                                WalkValue::Float(d)
+                            }
                             other => WalkValue::Other(Box::new(materialized_object_binding(
                                 store, ot, p_id, other, None, None,
                             ))),
@@ -814,6 +976,27 @@ impl RangeSemiJoinOperator {
                         rows += 1;
                     }
                 }
+            }
+        }
+        // The values novelty asserts and no walked row stood in for.
+        for novelty in &novelty {
+            let o_type = OType::from_u16(novelty.o_type);
+            for (s_id, o_key) in novelty.added() {
+                let value = match o_type.decode_kind() {
+                    DecodeKind::I64 => WalkValue::Int(ObjKey::from_u64(o_key).decode_i64()),
+                    DecodeKind::F64 if o_type != OType::XSD_FLOAT => {
+                        WalkValue::Float(ObjKey::from_u64(o_key).decode_f64())
+                    }
+                    _ => WalkValue::Other(Box::new(decoded_binding(
+                        store,
+                        g_id,
+                        p_id,
+                        novelty.o_type,
+                        o_key,
+                    )?)),
+                };
+                values.push(GroupKeyOwned::Sid(s_id), value);
+                rows += 1;
             }
         }
         tracing::debug!(
@@ -853,7 +1036,16 @@ impl RangeSemiJoinOperator {
             }
             _ => ProbeLanePlan::Decline,
         };
-        let mut probed: Option<ValueIndex> = None;
+        // One numeric window for the whole batch (BSBM Q5's anchor bounds
+        // every row alike): the probe compares each value against it and
+        // returns only the subjects with a value inside, no values. Its bound
+        // check is the one `value_passes` makes on a numeric value, and a
+        // non-numeric value fails it as the filter's type error does.
+        let batch_bounds = match distinct {
+            [only] if only.numeric => Some(&only.exact),
+            _ => None,
+        };
+        let mut probed: Option<Probed> = None;
         if let (Some(store), Some(pred_sid), false) =
             (&store, &pred_sid, matches!(lane, ProbeLanePlan::Decline))
         {
@@ -879,23 +1071,30 @@ impl RangeSemiJoinOperator {
                 &SubjectProbeParams {
                     pred_sid,
                     subject_ids: &subject_ids,
-                    object_bounds: None,
+                    object_bounds: batch_bounds,
                     bound_object: None,
-                    emit_object: true,
+                    emit_object: batch_bounds.is_none(),
                     dict_overlay: dict_overlay.as_ref(),
                 },
                 probe_ops.as_mut(),
             )?;
-            let mut values = ValueIndex::with_capacity(matches.len());
-            for m in &matches {
-                if let Some(object) = &m.object {
-                    values.push(
-                        GroupKeyOwned::Sid(m.subject_id),
-                        WalkValue::from_binding(object),
-                    );
+            probed = Some(if batch_bounds.is_some() {
+                let mut subjects: Vec<u64> = matches.iter().map(|m| m.subject_id).collect();
+                subjects.sort_unstable();
+                subjects.dedup();
+                Probed::Subjects(subjects)
+            } else {
+                let mut values = ValueIndex::with_capacity(matches.len());
+                for m in &matches {
+                    if let Some(object) = &m.object {
+                        values.push(
+                            GroupKeyOwned::Sid(m.subject_id),
+                            WalkValue::from_binding(object),
+                        );
+                    }
                 }
-            }
-            probed = Some(values);
+                Probed::Values(values)
+            });
         }
 
         let mut fallback_rows = Vec::new();
@@ -908,7 +1107,10 @@ impl RangeSemiJoinOperator {
                 continue;
             };
             let passes = match (batch.get(row, self.subject_var), &probed) {
-                (Some(Binding::EncodedSid { s_id, .. }), Some(values)) => {
+                (Some(Binding::EncodedSid { s_id, .. }), Some(Probed::Subjects(subjects))) => {
+                    subjects.binary_search(s_id).is_ok()
+                }
+                (Some(Binding::EncodedSid { s_id, .. }), Some(Probed::Values(values))) => {
                     let mut any = false;
                     for value in values.values_of(&GroupKeyOwned::Sid(*s_id)) {
                         if self.value_passes(c, interval, batch, row, value, ctx)? {
@@ -988,13 +1190,16 @@ impl RangeSemiJoinOperator {
             Pattern::Triple(cond.probe(self.subject_var)),
             Pattern::Filter(cond.filter.clone()),
         ];
-        let mut inner = build_where_operators_seeded(
-            Some(Box::new(seed)),
-            &patterns,
-            None,
-            Some(&[row_var]),
-            &self.planning,
-        )?;
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(seed)),
+                &patterns,
+                None,
+                Some(&[row_var]),
+                &self.planning,
+            )?,
+            0,
+        );
         for row in rows {
             keep[*row] = false;
         }
@@ -1060,6 +1265,14 @@ fn decoded_binding(
 impl Operator for RangeSemiJoinOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.input())]
+    }
+
+    /// The child, while no dedup stage built at `open()` holds it.
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        match self.fallback_dedup {
+            Some(_) => Vec::new(),
+            None => self.child.iter_mut().collect(),
+        }
     }
 
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {

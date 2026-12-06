@@ -148,7 +148,8 @@ The helper performs, in order:
 7. **Caching.** On cache hit the materialized artifact is returned
    directly. On miss the artifact is inserted under the key
    `(ArtifactKind, canonical_model_ledger_id, graph_iri, head)`,
-   where `head` is M's `resolved_t` together with its head commit id.
+   where `head` is M's `resolved_t` together with its head commit id,
+   together with the model ledger's instance.
 
 A `ResolvedGraph` is term-neutral and t-fixed:
 
@@ -324,9 +325,10 @@ commit is what keeps it from being served the dropped ledger's
 artifacts. The artifact stored under a key is read at that commit too,
 so an instance sharing storage with the one that dropped and recreated
 M never fills the new key from its cached handle of the dropped
-ledger. New commits to M produce new keys without explicit
-invalidation; unreferenced entries age out under the cache's eviction
-policy. There is no "watermark-on-write" channel.
+ledger. The global cache also keys on M's instance, so no entry
+crosses a drop and recreate. New commits to M produce new keys
+without explicit invalidation; unreferenced entries age out under the
+cache's eviction policy. There is no "watermark-on-write" channel.
 
 The cache value is the term-neutral `ResolvedGraph` (IRIs, not Sids).
 Per-data-ledger interning is not part of the cache key — the cache

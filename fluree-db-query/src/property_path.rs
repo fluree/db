@@ -92,7 +92,7 @@ fn check_pair_limit(ctx: &ExecutionContext<'_>, pairs: usize) -> Result<()> {
 /// properties are already excluded by the `Ref`-object filter in the scan.
 #[inline]
 pub(crate) fn is_reserved_edge_predicate(p: &Sid) -> bool {
-    fluree_db_core::is_rdf_type(p) || fluree_db_core::is_reserved_reifies_predicate(p)
+    fluree_db_core::is_rdf_type(p) || fluree_db_core::is_scan_hidden_predicate(p)
 }
 
 /// Re-encode a pattern-constant predicate `Sid` into the active graph's dict,
@@ -761,7 +761,7 @@ impl PropertyPathOperator {
             // cancellation poll, so it polls here — a large `?s :p* ?o` stays
             // killable by the query timeout instead of running to completion.
             crate::fast_path_common::bail_if_cancelled(&ctx.cancellation)?;
-            if fluree_db_core::is_reserved_reifies_predicate(&flake.p) {
+            if fluree_db_core::is_scan_hidden_predicate(&flake.p) {
                 continue;
             }
             let Flake { s, o, dt, m, .. } = flake;
@@ -1704,25 +1704,11 @@ impl PropertyPathOperator {
                     // graphs are active. An id that cannot be resolved is an error, not
                     // an unbound endpoint.
                     Some(b @ Binding::EncodedSid { s_id, .. }) => {
-                        let view = ctx
-                            .term_view()
-                            .or_else(|| {
-                                binary_store.map(|store| {
-                                    fluree_db_binary_index::TermView::new(
-                                        Arc::clone(store),
-                                        ctx.dict_novelty.clone(),
-                                    )
-                                    .with_namespace_codes_fallback(
-                                        ctx.namespace_codes_fallback.clone(),
-                                    )
-                                    .with_tracker(ctx.tracker.clone())
-                                })
-                            })
-                            .ok_or_else(|| {
-                                QueryError::Internal(format!(
-                                    "property path endpoint {b:?} has no store to decode it"
-                                ))
-                            })?;
+                        let view = ctx.store_term_view().ok_or_else(|| {
+                            QueryError::Internal(format!(
+                                "property path endpoint {b:?} has no store to decode it"
+                            ))
+                        })?;
                         let iri = view
                             .resolve_subject_iri(*s_id)
                             .map_err(|e| QueryError::from_io("property path endpoint", e))?;
@@ -1863,6 +1849,9 @@ impl Operator for PropertyPathOperator {
             .as_deref()
             .map(|c| vec![crate::plan_node::PlanChild::child(c)])
             .unwrap_or_default()
+    }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        self.child.iter_mut().collect()
     }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.in_schema)

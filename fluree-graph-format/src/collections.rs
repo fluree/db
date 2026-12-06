@@ -29,11 +29,22 @@ impl<'g> Collections<'g> {
     ) -> Self {
         let foldable =
             |t: &Term| is_blank(t) && t.as_iri().is_none_or(|iri| !iri.starts_with("_:fdb-"));
-        // A reified triple, or one a reifier names, keeps its cells as written.
+        // A reified triple, a node a reifier names or is, and a node inside a
+        // triple term keep their cells as written.
         let mut named: HashSet<&Term> = HashSet::new();
-        for t in reifiers.keys() {
+        for (t, rs) in reifiers {
             named.insert(t.subject());
             named.insert(t.object());
+            blank_nodes(t.subject(), &mut named);
+            blank_nodes(t.object(), &mut named);
+            for &r in rs {
+                blank_nodes(r, &mut named);
+            }
+        }
+        for t in graph.triples() {
+            if let Term::TripleTerm(_) = t.object() {
+                blank_nodes(t.object(), &mut named);
+            }
         }
         let kept = |t: &Term| named.contains(t) || shared.contains(t);
         let mut cells: HashMap<&Term, (Option<&Term>, Option<&Term>, usize)> = HashMap::new();
@@ -136,31 +147,50 @@ impl<'g> Collections<'g> {
 }
 
 /// A document scopes a blank-node label to all its graphs, so a node more
-/// than one graph names must keep its label.
+/// than one graph names, and a blank graph name, must keep its label.
 pub(crate) fn blank_nodes_in_several_graphs(dataset: &Dataset) -> StdSet<&Term> {
     let mut shared = StdSet::new();
     if dataset.named.is_empty() {
         return shared;
     }
     let mut seen: StdMap<&Term, usize> = StdMap::new();
-    let graphs = std::iter::once(&dataset.default).chain(dataset.named.values());
-    for (i, graph) in graphs.enumerate() {
+    for (i, (name, graph)) in dataset.graphs().enumerate() {
+        if let Some(name) = name {
+            blank_nodes(name, &mut shared);
+        }
+        let mut here = HashSet::new();
         for t in graph.triples() {
-            for term in [t.subject(), t.object()] {
-                if is_blank(term) && *seen.entry(term).or_insert(i) != i {
-                    shared.insert(term);
-                }
+            blank_nodes(t.subject(), &mut here);
+            blank_nodes(t.object(), &mut here);
+        }
+        for r in graph.reifications() {
+            blank_nodes(&r.reifier, &mut here);
+            blank_nodes(r.triple.subject(), &mut here);
+            blank_nodes(r.triple.object(), &mut here);
+        }
+        for blank in here {
+            if *seen.entry(blank).or_insert(i) != i {
+                shared.insert(blank);
             }
         }
     }
     shared
 }
 
+/// Every blank node in `term`, inside triple terms too.
+fn blank_nodes<'a>(term: &'a Term, out: &mut impl Extend<&'a Term>) {
+    match term {
+        Term::TripleTerm(parts) => parts.iter().for_each(|part| blank_nodes(part, out)),
+        term if is_blank(term) => out.extend([term]),
+        _ => {}
+    }
+}
+
 fn is_blank(term: &Term) -> bool {
     match term {
         Term::BlankNode(_) => true,
         Term::Iri(iri) => iri.starts_with("_:"),
-        Term::Literal { .. } => false,
+        Term::Literal { .. } | Term::TripleTerm(_) => false,
     }
 }
 

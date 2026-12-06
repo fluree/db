@@ -139,15 +139,16 @@ to performance are:
 **Four covering permutations:** `SPOT`, `PSOT`, `POST`, and `OPST`
 ([`fluree-db-core/src/comparator.rs`](../../fluree-db-core/src/comparator.rs)).
 Every triple pattern shape except one resolves to a contiguous range scan on one
-of them (see [Limits](#limits-and-deliberate-trade-offs)).
+of them (see [Limits](#limits-and-deliberate-trade-offs)). The pooled tree that
+small named graphs share keeps the same four with the graph compared last
+(`SPOT-g` and so on), plus `GSPO`, where each graph's rows are contiguous.
 
 `OPST` holds **all object types**, not only references. Because it leads with the
 object, its leaflets are segmented by `o_type`: IRI references form one
 contiguous partition and each literal type forms its own. This makes both reverse
 traversal (`?s ?p <iri>`, with `o_type = IRI_REF` pinned) and bound-literal scans
-inexpensive. For example, `fast_string_prefix_count_all` answers `COUNT(*)` with
-`FILTER(STRSTARTS(?o,"Com"))` by scanning OPST slices bounded by the string
-dictionary ID range for that prefix. `BinaryScanOperator` therefore prefers OPST
+inexpensive. For example, a scan with `FILTER(STRSTARTS(?o,"Com"))` can read
+only the OPST slices bounded by the string dictionary ID range for that prefix. `BinaryScanOperator` therefore prefers OPST
 when only the object is bound (subject and predicate unbound), with one exception
 described under [Limits](#limits-and-deliberate-trade-offs).
 
@@ -157,16 +158,19 @@ keys. Joins, grouping, and deduplication operate on integers. A query that does
 not project a value does not decode it.
 
 **Order-preserving encodings.** Integer (within `i64`), floating-point, temporal,
-and boolean objects are encoded so that `o_key` byte order matches value order
-within each `o_type`. This allows `ORDER BY DESC(?o) LIMIT k`, `MIN`, and `MAX`
-to be answered without a full scan (Layer 5). `xsd:decimal` values and integers
-outside `i64` are stored as arena handles, which carry no value order.
+and boolean objects, and `xsd:decimal` values of up to 17 significant digits, are
+encoded so that `o_key` byte order matches value order within each `o_type`. This
+allows `ORDER BY DESC(?o) LIMIT k`, `MIN`, and `MAX` to be answered without a full
+scan (Layer 5). Longer decimals and integers outside `i64` are stored as arena
+handles, which carry no value order.
 
 **Independently compressed per-column blocks.** A V3 leaflet stores one zstd
-block per column (`SId`, `PId`, `OType`, `OKey`, `OI`, `T`), each with its own
-`ColumnBlockRef`. The cursor decodes only the columns in its projection. The
-generic scan requests the four identity columns plus `OI`; fast paths and join
-probes request narrower sets. `T` is skipped on a current-time read of a leaf
+block per column (`SId`, `PId`, `OType`, `OKey`, `OI`, `T`, and `GId` in the
+pooled tree), each with its own `ColumnBlockRef`. The cursor decodes only the
+columns in its projection. The generic scan requests the four identity columns
+(and `GId` in the pooled tree); it adds `OI` only to hide list members, read
+history, or record a union member's facts. Fast paths and join probes request
+narrower sets. `T` is skipped on a current-time read of a leaf
 the overlay does not touch.
 
 Three columns can be omitted from the block set. POST/PSOT leaflets are
@@ -174,29 +178,30 @@ predicate-homogeneous, so `p_id` is stored once as `p_const`. OPST leaflets are
 type-homogeneous by segmentation, so `o_type` is stored as `o_type_const`, and
 POST/PSOT leaflets do the same when they are single-typed; SPOT leaflets always
 carry an `OType` column. The `OI` block is omitted when no row is a list member.
-Each column has a fixed width (`u64` for `SId` and `OKey`, `u32` for `PId`, `T`
-and `OI`, `u16` for `OType`), and zstd removes the redundancy.
+Each column has a fixed width (`u64` for `SId`, `OKey` and `OI`, `u32` for `PId`
+and `T`, `u16` for `OType`), and zstd removes the redundancy. The pooled tree's
+`GId` column is 2 bytes wide, or 4 in a leaflet holding a graph id past `u16`.
 
 **History is stored outside the leaflet.** Time-travel data is a separate
 content-addressed object, the per-leaf **history sidecar** (`FHS1`), located via
 `LeafEntry.sidecar_cid` on the branch manifest. It holds per-leaflet segments of
-31-byte `HistEntryV2` transition records sorted newest-first. A current-state
+36-byte `HistEntryV2` transition records (40 in the pooled tree, which records
+each entry's graph) sorted newest-first. A current-state
 query does not fetch, decompress, or cache any history data, and the leaflet
 cache excludes sidecar data. Time-travel support therefore adds no cost to
 current-state queries.
 
 **Leaflet directories.** Each leaf's uncompressed header carries a
-`LeafletDirEntryV3` per leaflet: `row_count`, `lead_group_count`, 26-byte
+`LeafletDirEntryV3` per leaflet: `row_count`, `lead_group_count`, 30-byte
 `first_key` / `last_key` routing keys, the constant `p_const` / `o_type_const`
-values, and the per-column block references. Several optimizations depend on
-this directory. Routing keys bound a leaflet's rows (they are widened over the
-history it holds), so they serve bounds arguments: when the `(p, o)` prefixes of
-`first_key(i)` and `first_key(i+1)` are equal in POST order, every row of
-leaflet `i` has that `(p, o)`, and the leaflet can be counted without
-decompression. Answers that need a row's own value (distinct counts across
-leaflets, a predicate's MIN/MAX) take it from the keys only where the leaflet
-holds no history, and read it from the leaflet's lead column otherwise
-([Index format](index-format.md#leaf-file-fli3-fli)).
+values, the per-column block references, and the groups of the leaflet's first
+and last rows. Several optimizations depend on this directory. Routing keys
+bound a leaflet's rows (they are widened over the history it holds), so they
+serve bounds arguments: when `first_key(i)` and `first_key(i+1)` share a
+`(p, o)` prefix in POST order, every row of leaflet `i` has it, and the leaflet
+can be counted without decompression. Answers that need a row's own value
+(distinct counts across leaflets, a predicate's MIN/MAX) read the stored groups
+instead ([Index format](index-format.md#leaf-file-fli3-fli)).
 
 The same directory entry also carries the leaflet's history locator
 (`history_offset`, `history_len`, `history_min_t`, `history_max_t`): an offset
@@ -215,36 +220,66 @@ batches. A `ColumnProjection` / `ColumnSet`
 declares which columns the consumer needs, and unrequested columns are not
 decoded.
 
-**Late materialization.** When the persisted index is authoritative for decoding,
-scans emit encoded bindings (`EncodedSid`, `EncodedPid`, `EncodedLit`) instead of
-IRIs and values. Joins, filters on encoded keys, grouping, and deduplication
-operate on these integers, and values are decoded once, at projection, for the
-rows that remain.
+**Late materialization.** On an indexed ledger, scans emit encoded bindings
+(`EncodedSid`, `EncodedPid`, `EncodedLit`) instead of IRIs and values. With
+novelty pending, subjects and IRI objects stay encoded too: an overlay row
+carries the ids the store's dictionaries and the dictionary novelty give its
+terms. Predicates and literals from novelty, rows the overlay cannot translate,
+and contexts owed decoded bindings (rule bodies, config and policy reads) are
+decoded at the scan. Joins, filters on encoded keys, grouping, and
+deduplication operate on these integers, and values are decoded once, at
+projection, for the rows that remain.
 
 **Overlay merging in the cursor.** The cursor skips base rows retracted by the
 overlay, injects overlay assertions, and applies `to_t` before the operator above
 receives a row. Correctness under uncommitted writes and time travel is
 therefore a property of the scan layer for every operator that reads through the
 cursor. The batched join and cyclic-BGP probes read leaflets directly and
-reconcile novelty through `ProbeOps`, which mirrors the cursor's merge.
+reconcile novelty through `ProbeOps`, which mirrors the cursor's merge. Three
+other lanes read a predicate's novelty ops, sorted in the index order they
+read, beside its rows. The range semijoin's walk skips the POST rows novelty
+retracts and adds its asserts in the bound's key range. The star top-k fast
+path merges the ops into each predicate it reads, in POST or PSOT. A scan with
+a pushed numeric bound seeks the bound's key window when every novelty op on
+the predicate has the index's numeric type.
 
-Graph scoping is enforced at the same boundary. Each graph has its own branch
-manifests, so a scan reads only that graph's leaves, and `BinaryGraphView`
-decodes arena-backed values through that graph's arenas.
+Graph scoping is enforced at the same boundary. A graph with a tree of its own
+has its own branch manifests, so a scan reads only that graph's leaves. Small
+named graphs share the pooled tree, and a scan of one filters that tree's rows on
+their graph column. `BinaryGraphView` decodes arena-backed values through the
+graph's arenas.
 
 **Caching.** Decoded leaflet regions and dictionary leaves share one
 frequency-aware memory budget
 ([`LeafletCache`](../../fluree-db-binary-index/src/read/leaflet_cache.rs)), keyed
 by content-addressed leaf identity and leaflet index. Entries hold base columns
 only; overlay merging and time-travel replay run after the cache, so one entry
-serves every `t` and overlay. The budget is split by key hash into about one
-shard per core (the core count rounded up to a power of two), capped so that each
-shard holds at least 256 MiB (a small budget stays one pool), so cache hits on
-different cores do not contend on one shared structure. Each shard enforces its share at its own housekeeping pass, so
-between passes a burst of inserts can run the pool over budget by more as the
-shard count grows. Remote blobs are fetched through a single-flight disk cache
+serves every `t` and overlay. On encrypted storage, part of the budget is first
+reserved for whole decrypted dictionary packs (`cache_dictionary_max_mb`, 60% by
+default) and for fenced reverse dictionary leaves; each reservation goes back to
+the leaflet pool as far as the data opened cannot use it. The leaflet pool is
+split by key hash into about one shard per core (the core count rounded up to a
+power of two), capped so that each shard holds at least 256 MiB (a small budget
+stays one pool), so cache hits on different cores do not contend on one shared
+structure. Each shard enforces its share at its own housekeeping pass, so between
+passes a burst of inserts can run the pool over budget by more as the shard count
+grows. Remote blobs are fetched through a single-flight disk cache
 ([`disk_cache.rs`](../../fluree-db-core/src/disk_cache.rs)), so concurrent
 requests for the same blob share one fetch.
+
+**Caches of derived data.** A process cache of anything derived from ledger
+state (a query result, materialized reasoning, a GraphQL schema, class
+memberships, the planner's statistics view) keys on a
+[`ReadState`](../../fluree-db-core/src/read_state.rs) and adds only what is its
+own, such as the query text or a rule set. A `ReadState` names one graph of a
+ledger in one index, through one overlay, as of one `t`. The index root is part
+of it because `t`, the index `t` and the overlay's content version do not tell a
+ledger from one dropped and created again under its id, a rebased branch, or a
+rewritten index. A state that nothing names apart (indexed facts with no root
+id, an overlay with no content version) is not cached. The statistics view uses
+the ledger-wide form that names the overlay by its epoch, so that a historical
+read, which replays its novelty on every call, finds the view the last replay
+built.
 
 ## Layer 3: The planner
 
@@ -274,6 +309,17 @@ and finally the pattern written first, so planning is deterministic.
 Greedy placement keeps planning cost small relative to execution, even for large
 WHERE clauses. Plan quality therefore depends primarily on the estimator rather
 than on search.
+
+One exception revisits the start. For a group of 3 to 8 connected triples with
+only FILTERs beside them, none of which bounds a triple's object (execution
+moves a bounded triple to the front itself), with nothing bound on entry and
+statistics for every predicate,
+the planner completes the greedy order from up to three other starting triples
+anchored by a constant subject or object, and sums each order's estimated step
+rows. A start estimated at no more than half of the greedy one's total replaces
+it. Only anchored starts compete: an unanchored scan is weighed by averages
+(rows per class, types per edge) that a typed chain can miss several times
+over. A small row goal keeps the greedy start (see Row goals below).
 
 ### Estimation
 
@@ -376,6 +422,8 @@ plan an optimization replaced, use the
 The default is `NestedLoopJoinOperator`, which binds each left row into the right
 pattern. For a fixed predicate correlated on its subject or its object, and for a
 subject-bound existence check, it batches distinct left-side keys into one probe.
+In the pooled tree only the subject lane batches, and only where the indexed rows
+are the whole answer; other shapes bind row by row.
 The planner selects a specialized operator when the shape warrants it.
 
 **`HashJoinOperator`** ([`hash_join.rs`](../../fluree-db-query/src/hash_join.rs))
@@ -437,8 +485,9 @@ numeric datatypes, and the join check compares terms.
 **Term equality across forms.** On an indexed ledger the scan emits terms
 encoded (`EncodedPid` for a predicate position, `EncodedSid` for a subject or
 reference object, `EncodedLit` for a literal); decoded producers such as
-`VALUES`, `BIND`, and scans over novelty carry the same terms decoded, and the
-batched lanes bind a subject minted since the last index by its novelty ID.
+`VALUES`, `BIND`, and the scan's own decoded rows (novelty literals and rows the
+overlay cannot translate) carry the same terms decoded, and a subject minted
+since the last index is bound by its novelty ID.
 The surfaces that key or compare terms (hash joins, `DISTINCT`, `GROUP BY` and
 its aggregates, `MINUS`, `EXISTS`, `VALUES`, `OPTIONAL`'s join check, the
 nested-loop join's check on a slot it could not bind, `BIND` onto a bound
@@ -474,7 +523,9 @@ produced before the consumer is satisfied, not which rows the query returns.
 `LIMIT + OFFSET` is treated as a hint about startup cost. The planner prefers a
 streaming nested-loop join to building a large hash table first (EXPLAIN reports
 the rejected hash join as `small-row-goal`), and probe windows start small and
-grow geometrically. `PropertyJoinOperator` similarly reads a bound-object anchor
+grow geometrically. A short join chain keeps its greedy starting pattern rather than
+the start estimated to produce the fewest rows over the whole chain, since only
+the first rows matter. `PropertyJoinOperator` similarly reads a bound-object anchor
 in growing chunks and emits each chunk's rows before reading the next, so an
 outer `LIMIT` can stop it early. When a row budget reaches this subject-probe
 path, its first window uses `LIMIT + OFFSET` without the general join's minimum
@@ -546,8 +597,8 @@ planned and executed paths can be compared without a lock on the hot path.
 |---|---|---|
 | [`fast_post_order_limit`](../../fluree-db-query/src/fast_post_order_limit.rs) | `ORDER BY DESC(?o) LIMIT k`, optionally with `?s a <Class>` | POST is ordered `(p_id, o_type, o_key, o_i, s_id)`, so for an order-preserving `o_type` the end of the predicate range holds the top-k. Leaves are read backward, only surviving rows are decoded, and reading stops at `OFFSET+LIMIT`. Separate base and overlay-merging variants |
 | [`fast_string_fold`](../../fluree-db-query/src/fast_string_fold.rs) | `COUNT(*)` with `REGEX`/`CONTAINS`; `SUM(STRLEN(?o))` and variants | POST places equal strings adjacently, so the function is evaluated once per distinct value (`O(distinct)` rather than `O(rows)`), reading the dictionary in ascending ID order |
-| [`fast_string_prefix_count_all`](../../fluree-db-query/src/fast_string_prefix_count_all.rs) | `COUNT(*)` with `REGEX(?o,"^pfx")` / `STRSTARTS` | Where string IDs are in lexical order (a bulk-imported index, until it is first reindexed), a prefix maps to contiguous dictionary ID ranges and bounded OPST slices instead of a full partition scan; elsewhere, or with unindexed novelty, it declines |
-| [`fast_star_const_order_topk`](../../fluree-db-query/src/fast_star_const_order_topk.rs) | Constant-object star + numeric filter + label `ORDER BY … LIMIT` | Intersects OPST subject lists for each constant constraint, applies the numeric filter to those subjects only, and fetches labels for the remaining rows |
+| [`fast_string_prefix_count_all`](../../fluree-db-query/src/fast_string_prefix_count_all.rs) | `COUNT(*)` with `REGEX(?o,"^pfx")` / `STRSTARTS` | Where string IDs are in lexical order (a bulk-imported index, until it is first reindexed), a prefix maps to contiguous dictionary ID ranges: POST leaflets wholly inside them are counted from their directories, and only boundary leaflets and leaflets novelty touches are decoded, novelty reconciled by full fact identity. Elsewhere it declines |
+| [`fast_star_const_order_topk`](../../fluree-db-query/src/fast_star_const_order_topk.rs) | Constant-object star + numeric filter + label `ORDER BY … LIMIT` | Intersects the POST subject lists of each constant constraint, merging novelty into each read, applies the numeric filter to those subjects only, and fetches labels for the remaining rows |
 
 ### Fused aggregates
 
@@ -633,10 +684,12 @@ immediately; they do not wait for index maintenance. Background indexing is
 threshold-driven (`reindex-min-bytes` as a soft trigger, `reindex-max-bytes` for
 backpressure). Normally it resolves only the commits in the novelty window and
 merges them into the affected leaf blobs **copy-on-write**, leaving the rest of
-the index unchanged, and publishes the new root atomically. It falls back to a
-full rebuild when there is no prior index, when the window spans more than
-`incremental_max_commits` commits (10,000 by default), or when the incremental
-pass aborts. See
+the index unchanged, and publishes the new root atomically. The pooled tree's
+graph-last orders instead append the window as a delta run, which a compaction
+later folds in. It falls back to a full rebuild when there is no prior index,
+when the published index is of an earlier format, when the window spans more
+than `incremental_max_commits` commits (10,000 by default), or when the
+incremental pass fails with a retryable error. See
 [Background indexing](../indexing-and-search/background-indexing.md).
 
 Because an incremental reindex reuses unchanged blobs by address, it rewrites
@@ -691,7 +744,8 @@ where correctness permits, and loosening the gate could make an aggregate query
 that previously streamed memory-bound with no benefit.
 
 **Planning is greedy.** There is no dynamic-programming join enumeration. On
-very large WHERE clauses, a plan prefix chosen early is not revisited. In
+very large WHERE clauses, a plan prefix chosen early is not revisited; only a
+short chain's start is (see [Placement algorithm](#placement-algorithm)). In
 exchange, planning time stays small and plans are deterministic. Because plan
 quality depends on the estimator's handling of specific shapes, a shape the
 estimator does not model may be ordered poorly. `EXPLAIN` shows the resulting
@@ -725,11 +779,15 @@ ledger without a non-root policy; composite paths and the other cases traverse
 node by node, still from the bound endpoint but more slowly. Bind an endpoint
 where the query allows it.
 
-**Fast paths have preconditions.** All require single-ledger execution and no
-`from_t`. Most require root or no policy; single-predicate fast paths also run
-under a policy that provably does not cover their predicate. Fast paths that
-read only the index directory need a current index, with no unindexed novelty.
-Cursor-based ones tolerate novelty, and the count planner and `+`-path counts
+**Fast paths have preconditions.** All require single-ledger execution, no
+`from_t`, and a graph with index trees of its own; a small named graph in the
+pooled tree takes the generic pipeline. Most require root or no policy; single-predicate fast paths also run
+under a policy that provably does not cover their predicate. Most fast paths
+that read only the index directory need a current index, with no unindexed
+novelty; the string-prefix and numeric-range counts reconcile novelty on the
+predicate block by block, and the string folds run under novelty that does not
+touch their predicate. Cursor-based ones tolerate novelty, as do the range semijoin's walk and the
+star top-k path, which merge the predicate's novelty ops; the count planner and `+`-path counts
 also answer a `to_t` before the index point by replaying the history sidecar.
 Where a precondition fails, the generic pipeline returns the same results,
 without the fast-path speedup.

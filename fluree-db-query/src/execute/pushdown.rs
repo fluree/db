@@ -42,7 +42,6 @@ pub fn extract_bounds_from_filters(
             consumed_indices.push(idx);
         }
     }
-
     (bounds, consumed_indices)
 }
 
@@ -137,6 +136,19 @@ pub fn count_filter_vars(expr: &Expression) -> usize {
     vars.len()
 }
 
+/// Two constraints on the same component of one term variable that name
+/// different terms. Nothing satisfies both, and a bound holds one term per
+/// component, so the second filter must stay in the plan (and empties it)
+/// rather than be consumed.
+fn term_predicates_conflict(a: &ObjectBounds, b: &ObjectBounds) -> bool {
+    fn differ<T: PartialEq>(x: &Option<T>, y: &Option<T>) -> bool {
+        matches!((x, y), (Some(x), Some(y)) if x != y)
+    }
+    differ(&a.term_predicate, &b.term_predicate)
+        || differ(&a.term_subject, &b.term_subject)
+        || differ(&a.term_object, &b.term_object)
+}
+
 /// Merge two ObjectBounds, taking the tighter constraint for each bound
 ///
 /// For lower bounds, takes the higher value (more restrictive).
@@ -149,8 +161,12 @@ pub fn count_filter_vars(expr: &Expression) -> usize {
 /// either would drop the other's filter. So do string bounds of two
 /// datatypes (a typed string bound and a plain one, or two typed ones of
 /// different datatypes): they are different terms, and a bound carries one
-/// datatype.
+/// datatype. So do two triple-term constraints that name different terms for
+/// one component ([`term_predicates_conflict`]).
 pub fn merge_object_bounds(a: &ObjectBounds, b: &ObjectBounds) -> Option<ObjectBounds> {
+    if term_predicates_conflict(a, b) {
+        return None;
+    }
     let has_string = |x: &ObjectBounds| {
         [&x.lower, &x.upper]
             .into_iter()
@@ -184,6 +200,12 @@ pub fn merge_object_bounds(a: &ObjectBounds, b: &ObjectBounds) -> Option<ObjectB
     Some(ObjectBounds {
         lower: merge_lower_bound(a.lower.as_ref(), b.lower.as_ref()),
         upper: merge_upper_bound(a.upper.as_ref(), b.upper.as_ref()),
+        term_predicate: a
+            .term_predicate
+            .clone()
+            .or_else(|| b.term_predicate.clone()),
+        term_subject: a.term_subject.clone().or_else(|| b.term_subject.clone()),
+        term_object: a.term_object.clone().or_else(|| b.term_object.clone()),
         temporal_string_ordering,
         string_datatype: a
             .string_datatype
@@ -408,7 +430,7 @@ mod tests {
             lower: a(),
             upper: a(),
             temporal_string_ordering: false,
-            string_datatype: None,
+            ..ObjectBounds::new()
         };
         let merged = |x: &ObjectBounds, y: &ObjectBounds| {
             merge_object_bounds(x, y).unwrap().temporal_string_ordering

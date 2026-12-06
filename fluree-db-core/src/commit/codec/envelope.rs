@@ -15,8 +15,8 @@ use super::varint::{
     decode_varint, encode_varint, read_exact, read_u8, zigzag_decode, zigzag_encode,
 };
 use crate::ns_encoding::NsSplitMode;
-use crate::ContentId;
 use crate::{CommitId, TxnMetaEntry, TxnMetaValue, TxnSignature, MAX_TXN_META_ENTRIES};
+use crate::{ContentId, GraphId};
 use std::collections::HashMap;
 
 // --- Presence flag bits ---
@@ -43,15 +43,18 @@ const KNOWN_FLAGS: u8 = FLAG_TXN_META
     | FLAG_GRAPH_DROPS
     | FLAG_TXN_SIGNATURE;
 
-/// Maximum number of named graph entries per commit.
-pub const MAX_GRAPH_DELTA_ENTRIES: usize = 256;
+/// Maximum number of named graph entries per commit: one bulk-import file can
+/// introduce a whole document collection's graphs.
+pub const MAX_GRAPH_DELTA_ENTRIES: usize = 1 << 20;
 
 /// Maximum length of a graph IRI in bytes.
 pub const MAX_GRAPH_IRI_LENGTH: usize = 8192;
 
-/// Maximum number of graphs one commit drops: every graph id there is, so a
-/// `DROP ALL` is never refused for its size.
-pub const MAX_GRAPH_DROP_ENTRIES: usize = u16::MAX as usize + 1;
+/// Maximum number of graphs one commit drops: every graph a drop may take
+/// (the default graph and each user graph id), so a `DROP ALL` is never
+/// refused for its size.
+pub const MAX_GRAPH_DROP_ENTRIES: usize =
+    (GraphId::MAX - crate::graph_registry::FIRST_USER_GRAPH_ID) as usize + 2;
 
 /// Maximum byte length for a length-prefixed CID blob.
 /// Fluree SHA-256 CIDs are exactly 39 bytes; 128 provides headroom
@@ -83,7 +86,7 @@ pub struct CodecEnvelope {
     /// User-provided transaction metadata (replay-safe)
     pub txn_meta: Vec<TxnMetaEntry>,
     /// Named graph IRI to g_id mappings introduced by this commit.
-    pub graph_delta: HashMap<u16, String>,
+    pub graph_delta: HashMap<GraphId, String>,
     /// Graphs this commit drops, by IRI, ascending. See
     /// [`crate::Commit::graph_drops`].
     pub graph_drops: Vec<String>,
@@ -223,16 +226,47 @@ pub fn encode_envelope_fields(
     // ns_split_mode (trailing optional extension)
     if let Some(mode) = envelope.ns_split_mode {
         buf.push(1);
-        buf.push(
-            mode.to_byte().map_err(|e| {
-                CommitCodecError::EnvelopeDecode(format!("ns_split_mode encode: {e}"))
-            })?,
-        );
+        encode_split_mode(mode, buf)?;
     } else {
         buf.push(0);
     }
 
     Ok(())
+}
+
+/// In the envelope's split-mode field, an escape: the mode is the extended id
+/// in the next byte. A 4.x decoder reads the escape as `HostPlusN(254)` and
+/// refuses the byte after it as trailing, so a commit declaring an extended
+/// mode is refused rather than replayed under a split the ledger never used.
+const SPLIT_MODE_EXTENDED: u8 = 0xFF;
+
+/// Extended split-mode id of [`NsSplitMode::NamedLocal`].
+const EXTENDED_NAMED_LOCAL: u8 = 0;
+
+fn encode_split_mode(mode: NsSplitMode, buf: &mut Vec<u8>) -> Result<(), CommitCodecError> {
+    match mode {
+        NsSplitMode::NamedLocal => {
+            buf.extend_from_slice(&[SPLIT_MODE_EXTENDED, EXTENDED_NAMED_LOCAL]);
+        }
+        NsSplitMode::MostGranular | NsSplitMode::HostPlusN(_) => {
+            buf.push(mode.to_byte().map_err(|e| {
+                CommitCodecError::EnvelopeDecode(format!("ns_split_mode encode: {e}"))
+            })?);
+        }
+    }
+    Ok(())
+}
+
+fn decode_split_mode(data: &[u8], pos: &mut usize) -> Result<NsSplitMode, CommitCodecError> {
+    match read_u8(data, pos)? {
+        SPLIT_MODE_EXTENDED => match read_u8(data, pos)? {
+            EXTENDED_NAMED_LOCAL => Ok(NsSplitMode::NamedLocal),
+            id => Err(CommitCodecError::EnvelopeDecode(format!(
+                "unknown extended ns_split_mode {id}"
+            ))),
+        },
+        byte => Ok(NsSplitMode::from_byte(byte)),
+    }
 }
 
 /// Encode the envelope fields of a commit into `buf`.
@@ -370,8 +404,7 @@ pub fn decode_envelope(data: &[u8]) -> Result<CodecEnvelope, CommitCodecError> {
     let ns_split_mode = if pos < data.len() {
         let has_mode = read_u8(data, &mut pos)? != 0;
         if has_mode {
-            let mode_byte = read_u8(data, &mut pos)?;
-            Some(NsSplitMode::from_byte(mode_byte))
+            Some(decode_split_mode(data, &mut pos)?)
         } else {
             None
         }
@@ -489,10 +522,10 @@ fn decode_ns_delta(data: &[u8], pos: &mut usize) -> Result<HashMap<u16, String>,
 }
 
 // =============================================================================
-// graph_delta (HashMap<u16, String>)
+// graph_delta (HashMap<GraphId, String>)
 // =============================================================================
 
-fn encode_graph_delta(delta: &HashMap<u16, String>, buf: &mut Vec<u8>) {
+fn encode_graph_delta(delta: &HashMap<GraphId, String>, buf: &mut Vec<u8>) {
     encode_varint(delta.len() as u64, buf);
     let mut entries: Vec<_> = delta.iter().collect();
     entries.sort_by_key(|(g_id, _)| **g_id);
@@ -505,12 +538,17 @@ fn encode_graph_delta(delta: &HashMap<u16, String>, buf: &mut Vec<u8>) {
 fn decode_graph_delta(
     data: &[u8],
     pos: &mut usize,
-) -> Result<HashMap<u16, String>, CommitCodecError> {
+) -> Result<HashMap<GraphId, String>, CommitCodecError> {
     let count = decode_varint(data, pos)? as usize;
-    let mut map = HashMap::with_capacity(count);
+    if count > MAX_GRAPH_DELTA_ENTRIES {
+        return Err(CommitCodecError::LimitExceeded(format!(
+            "graph_delta has {count} entries, max is {MAX_GRAPH_DELTA_ENTRIES}"
+        )));
+    }
+    let mut map = HashMap::with_capacity(count.min(4096));
     for _ in 0..count {
         let raw = decode_varint(data, pos)?;
-        let g_id = u16::try_from(raw).map_err(|_| CommitCodecError::GIdOutOfRange(raw))?;
+        let g_id = GraphId::try_from(raw).map_err(|_| CommitCodecError::GIdOutOfRange(raw))?;
         let iri = decode_len_str(data, pos)?;
         map.insert(g_id, iri);
     }
@@ -817,6 +855,26 @@ mod tests {
         );
     }
 
+    /// Graph ids past 16 bits round-trip; a count past the cap is refused
+    /// before anything is allocated for it.
+    #[test]
+    fn graph_delta_ids_are_32_bit_and_counts_are_capped() {
+        let mut commit = make_minimal_commit();
+        commit.graph_delta = HashMap::from([(70_000, "http://example.org/g70000".into())]);
+        let mut buf = Vec::new();
+        encode_envelope(&commit, &mut buf).unwrap();
+        let d = decode_envelope(&buf).unwrap();
+        assert_eq!(
+            d.graph_delta.get(&70_000).map(String::as_str),
+            Some("http://example.org/g70000")
+        );
+
+        let mut over = Vec::new();
+        encode_varint(MAX_GRAPH_DELTA_ENTRIES as u64 + 1, &mut over);
+        let err = decode_graph_delta(&over, &mut 0).unwrap_err();
+        assert!(err.to_string().contains("graph_delta has"), "{err}");
+    }
+
     #[test]
     fn test_decode_old_format_without_trailing_data() {
         // Simulate envelope without trailing graph_delta
@@ -882,6 +940,53 @@ mod tests {
         buf.push(0); // no ns_split_mode
         let err = decode_envelope(&buf).unwrap_err();
         assert!(err.to_string().contains("ascending"), "{err}");
+    }
+
+    #[test]
+    fn test_named_local_is_an_extended_split_mode() {
+        let mut commit = make_minimal_commit();
+        commit.ns_split_mode = Some(NsSplitMode::NamedLocal);
+        let mut buf = Vec::new();
+        encode_envelope(&commit, &mut buf).unwrap();
+        // A 4.x decoder reads 0xFF as the mode and refuses the id after it as
+        // a trailing byte.
+        assert_eq!(
+            buf[buf.len() - 3..],
+            [1, SPLIT_MODE_EXTENDED, EXTENDED_NAMED_LOCAL]
+        );
+        assert_eq!(
+            decode_envelope(&buf).unwrap().ns_split_mode,
+            Some(NsSplitMode::NamedLocal)
+        );
+    }
+
+    #[test]
+    fn test_earlier_split_modes_keep_their_byte() {
+        for (mode, byte) in [
+            (NsSplitMode::MostGranular, 0),
+            (NsSplitMode::HostPlusN(1), 2),
+        ] {
+            let mut commit = make_minimal_commit();
+            commit.ns_split_mode = Some(mode);
+            let mut buf = Vec::new();
+            encode_envelope(&commit, &mut buf).unwrap();
+            assert_eq!(buf[buf.len() - 2..], [1, byte], "{mode:?}");
+            assert_eq!(decode_envelope(&buf).unwrap().ns_split_mode, Some(mode));
+        }
+    }
+
+    #[test]
+    fn test_unknown_extended_split_mode_rejected() {
+        let mut commit = make_minimal_commit();
+        commit.ns_split_mode = Some(NsSplitMode::NamedLocal);
+        let mut buf = Vec::new();
+        encode_envelope(&commit, &mut buf).unwrap();
+        *buf.last_mut().unwrap() = 1;
+        let err = decode_envelope(&buf).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown extended ns_split_mode 1"),
+            "{err}"
+        );
     }
 
     #[test]

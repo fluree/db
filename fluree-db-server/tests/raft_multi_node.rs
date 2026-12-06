@@ -800,6 +800,36 @@ async fn single_node_round_trip_via_http() {
         .await;
 }
 
+/// A cluster member's builds stage under `--index-staging-dir`. Its first
+/// build of a ledger is a full rebuild, which leaves
+/// `{dir}/{name}/{branch}/tmp_import` behind once it has removed its session
+/// directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_members_builds_stage_under_the_index_staging_dir() {
+    let staging = TempDir::new().expect("staging tempdir");
+    let config = ServerConfig {
+        index_staging_dir: Some(staging.path().to_path_buf()),
+        ..Default::default()
+    };
+    let cluster = TestCluster::spawn_with_config(1, LivenessConfig::default(), config).await;
+    cluster.bootstrap().await;
+
+    let leader = cluster.current_leader().await.expect("leader");
+    let ledger = "staging:main";
+    cluster.create_ledger(leader, ledger).await;
+    cluster.insert_subject(leader, ledger, "a", "A").await;
+
+    let staged = staging.path().join("staging/main/tmp_import");
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !staged.is_dir() {
+        assert!(
+            Instant::now() < deadline,
+            "no build staged under the index staging dir"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Writes sent to a follower are forwarded to the leader, replicated,
 /// and visible on every node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1083,9 +1113,9 @@ async fn merged_history_push() -> fluree_db_api::PushCommitsRequest {
                 let txn_bytes = store.get(txn).await.unwrap();
                 request
                     .blobs
-                    .insert(txn.to_string(), Base64Bytes(txn_bytes));
+                    .insert(txn.to_string(), Base64Bytes(txn_bytes.into_vec()));
             }
-            out.push(Base64Bytes(bytes));
+            out.push(Base64Bytes(bytes.into_vec()));
         }
     }
     request
@@ -1140,16 +1170,143 @@ async fn push_with_merges_through_a_follower() {
     use fluree_db_core::ContentStore;
     let side = fluree_db_core::commit::codec::read_commit(&request.merged_commits[0].0).unwrap();
     let txn = side.txn.expect("dev's commit has a txn blob");
-    let stored = cluster.nodes[0]
-        ._state
-        .fluree
-        .content_store(ledger)
+    let fluree = &cluster.nodes[0]._state.fluree;
+    let stored = fluree
+        .content_store(&fluree.storage_namespace(ledger).await.unwrap())
         .get(&txn)
         .await;
     assert!(
         stored.is_ok(),
         "txn blob {txn} of dev's commit is not stored"
     );
+}
+
+/// A no-op update on a ledger created with no commit, whose branch a
+/// follower's worker runs: the follower completes the entry through the
+/// leader, and the client gets the no-op's receipt at `t` 0, as outside a
+/// cluster, on the first try and on a retry under the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_op_on_a_ledger_with_no_commit_completes_through_the_leader() {
+    use fluree_db_consensus::raft::ownership::owner;
+    use fluree_db_consensus::raft::state_machine::RefKey;
+
+    init_test_tracing();
+    let cluster = TestCluster::spawn(3).await;
+    cluster.bootstrap().await;
+    let leader = cluster.current_leader().await.expect("leader");
+    let mut voters = read_eligible_voters(&cluster, leader).await;
+    if voters.is_empty() {
+        voters = cluster.nodes.iter().map(|n| n.node_id).collect();
+    }
+    let name = (0..)
+        .map(|i| format!("raft-noop-{i}"))
+        .find(|name| owner(&RefKey::new(name, "main"), &voters).is_some_and(|o| o != leader))
+        .expect("a name a follower owns");
+    let ledger = format!("{name}:main");
+    cluster.create_ledger(leader, &ledger).await;
+
+    let update = json!({
+        "ledger": ledger,
+        "where": {"@id": "?s", "http://example.org/p": "?o"},
+        "delete": {"@id": "?s", "http://example.org/p": "?o"}
+    });
+    for attempt in ["first", "retry"] {
+        let resp = cluster
+            .client
+            .post(format!("{}/v1/fluree/update", cluster.public_url(leader)))
+            .header("content-type", "application/json")
+            .header("Idempotency-Key", "noop")
+            .body(update.to_string())
+            .send()
+            .await
+            .expect("update request");
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.expect("json body");
+        assert!(status.is_success(), "{attempt}: {status}: {body}");
+        assert_eq!(body["t"], 0, "{attempt}: {body}");
+    }
+
+    cluster
+        .insert_subject(leader, &ledger, "alice", "Alice")
+        .await;
+    for node in &cluster.nodes {
+        cluster
+            .wait_for_names(node.node_id, &ledger, &["Alice"], DEFAULT_TIMEOUT)
+            .await;
+    }
+}
+
+/// Writes that find novelty full, on a branch a follower's worker runs,
+/// wait for the leader's indexer to drain it and then commit: every one is
+/// answered with its commit. The worker's view has to take up each index
+/// the leader publishes for a wait to end. (The embedded node's
+/// `a_write_that_finds_novelty_full_commits_once_a_build_drains_it` holds
+/// the build back past the staging retries; here the indexer is real and
+/// usually faster.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_that_find_novelty_full_commit_once_the_indexer_drains_it() {
+    use fluree_db_consensus::raft::ownership::owner;
+    use fluree_db_consensus::raft::state_machine::RefKey;
+
+    init_test_tracing();
+    // A write below is about 34 KB of novelty: two do not fit.
+    let config = ServerConfig {
+        reindex_min_bytes: 1,
+        reindex_max_bytes: Some(56_000),
+        ..ServerConfig::default()
+    };
+    let cluster = TestCluster::spawn_with_config(3, LivenessConfig::default(), config).await;
+    cluster.bootstrap().await;
+    let leader = cluster.current_leader().await.expect("leader");
+    let mut voters = read_eligible_voters(&cluster, leader).await;
+    if voters.is_empty() {
+        voters = cluster.nodes.iter().map(|n| n.node_id).collect();
+    }
+    let name = (0..)
+        .map(|i| format!("raft-novelty-{i}"))
+        .find(|name| owner(&RefKey::new(name, "main"), &voters).is_some_and(|o| o != leader))
+        .expect("a name a follower owns");
+    let ledger = format!("{name}:main");
+    cluster.create_ledger(leader, &ledger).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("client");
+    let writes = (0..12).map(|round| {
+        let graph: Vec<serde_json::Value> = (0..200)
+            .map(|i| {
+                json!({
+                    "@id": format!("ex:r{round}-{i}"),
+                    "ex:name": format!("Item {round}-{i}"),
+                    "ex:rank": i
+                })
+            })
+            .collect();
+        let body = json!({
+            "ledger": ledger,
+            "@context": {"ex": "http://example.org/"},
+            "insert": graph
+        });
+        let request = client
+            .post(format!("{}/v1/fluree/update", cluster.public_url(leader)))
+            .header("content-type", "application/json")
+            .header("Idempotency-Key", format!("round-{round}"))
+            .body(body.to_string());
+        async move {
+            let resp = request.send().await.expect("update request");
+            let status = resp.status();
+            (round, status, resp.text().await.unwrap_or_default())
+        }
+    });
+    let mut ts = Vec::new();
+    for (round, status, body) in futures::future::join_all(writes).await {
+        assert!(status.is_success(), "round {round}: {status}: {body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("json");
+        ts.push(body["t"].as_i64().expect("t"));
+    }
+    ts.sort_unstable();
+    assert_eq!(ts, (1..=12).collect::<Vec<_>>());
 }
 
 /// Regression test for the event-bus wiring bug fixed in this branch.
@@ -1686,22 +1843,16 @@ async fn liveness_monitor_demotes_killed_follower() {
     cluster.bootstrap().await;
 
     let leader_id = cluster.current_leader().await.expect("leader present");
-    // The thresholds are tight enough that a voter this test binary's other
-    // clusters starve of CPU right after bootstrap can be demoted, and is
-    // promoted again once it answers. Start from the full set.
     let expected_voters: BTreeSet<NodeId> = (1..=CLUSTER_SIZE).collect();
-    let deadline = Instant::now() + DEFAULT_TIMEOUT;
-    loop {
-        let initial_eligible = read_eligible_voters(&cluster, leader_id).await;
-        if initial_eligible == expected_voters {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "post-bootstrap eligible set must reach the full voter set; got {initial_eligible:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // Under load, a voter still applying the membership change can lag past
+    // `max_healthy_lag` for long enough to be demoted, and is promoted again
+    // once it keeps pace. Wait that out rather than read the set once.
+    let initial_eligible =
+        wait_for_eligible_voters(&cluster, leader_id, &expected_voters, DEFAULT_TIMEOUT).await;
+    assert_eq!(
+        initial_eligible, expected_voters,
+        "post-bootstrap eligible set must be the full voter set; got {initial_eligible:?}"
+    );
 
     // Pick a follower (any of the four non-leaders) and shut it down.
     let target = cluster
@@ -1789,6 +1940,24 @@ async fn read_eligible_voters(cluster: &TestCluster, node_id: NodeId) -> BTreeSe
         .expect("test node always has raft integration");
     let state = integration.shared_state.read().await;
     state.worker_eligible_voters.clone()
+}
+
+/// Poll `worker_eligible_voters` on `via_node` until it is `expected`,
+/// or `timeout` elapses. Returns the last set read.
+async fn wait_for_eligible_voters(
+    cluster: &TestCluster,
+    via_node: NodeId,
+    expected: &BTreeSet<NodeId>,
+    timeout: Duration,
+) -> BTreeSet<NodeId> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let eligible = read_eligible_voters(cluster, via_node).await;
+        if &eligible == expected || Instant::now() >= deadline {
+            return eligible;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Poll `worker_eligible_voters` on `via_node` until `voter` is
@@ -1949,21 +2118,35 @@ fn source_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Every node journals the shared payload root under its own log. Writes
-/// through every node leave one owned log per node; a node's payloads are
-/// on disk, and only its log directory carries its lock.
+/// Every node journals the shared payload root under its own log. A
+/// follower forwards a write to the leader and stores nothing, so each node
+/// is given a ledger whose commit worker it is, and stores that ledger's
+/// commits. Every node then owns a log, and only its log directory carries
+/// its lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_node_journals_the_shared_root_under_its_own_log() {
+    use fluree_db_consensus::raft::{ownership, state_machine::RefKey};
+
     let cluster = TestCluster::spawn(3).await;
     cluster.bootstrap().await;
-    let ledger = "raft:owners";
-    cluster
-        .create_ledger(cluster.nodes[0].node_id, ledger)
-        .await;
+    let leader = cluster.current_leader().await.expect("leader");
+    let voters: BTreeSet<NodeId> = cluster.nodes.iter().map(|n| n.node_id).collect();
+    assert_eq!(
+        wait_for_eligible_voters(&cluster, leader, &voters, DEFAULT_TIMEOUT).await,
+        voters,
+        "every voter takes commit workers"
+    );
     for node in &cluster.nodes {
-        let subject = format!("via{}", node.node_id);
+        let name = (0..64)
+            .map(|k| format!("owners{k}"))
+            .find(|name| {
+                ownership::owner(&RefKey::new(name.as_str(), "main"), &voters) == Some(node.node_id)
+            })
+            .expect("a ledger whose worker is this node");
+        let ledger = format!("{name}:main");
+        cluster.create_ledger(node.node_id, &ledger).await;
         cluster
-            .insert_subject(node.node_id, ledger, &subject, &subject)
+            .insert_subject(node.node_id, &ledger, "via", "via")
             .await;
     }
     let owners = cluster._shared_data_tmp.path().join(".fluree-wal/owners");
@@ -1971,7 +2154,7 @@ async fn every_node_journals_the_shared_root_under_its_own_log() {
         let lock = owners.join(format!("node-{}", node.node_id)).join("LOCK");
         assert!(
             lock.exists(),
-            "node {} received a write and must own a log at {}",
+            "node {} stored a ledger's commits and must own a log at {}",
             node.node_id,
             lock.display()
         );
@@ -2106,6 +2289,252 @@ async fn a_survivors_miss_applies_the_stopped_workers_log() {
         commits.iter().all(|p| p.exists()),
         "the survivor's miss applied the stopped worker's log and restored every commit"
     );
+}
+
+impl TestCluster {
+    /// Insert `subject ex:name name` with a TTL of `ttl_secs` via the chosen
+    /// node.
+    async fn insert_expiring(
+        &self,
+        via_node: NodeId,
+        ledger: &str,
+        subject: &str,
+        name: &str,
+        ttl_secs: u64,
+    ) {
+        let url = format!("{}/v1/fluree/insert", self.public_url(via_node));
+        let body = json!({
+            "@context": { "ex": "http://example.org/" },
+            "@id": format!("ex:{subject}"),
+            "ex:name": { "@value": name, "@ttl": ttl_secs },
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("fluree-ledger", ledger)
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("insert request");
+        assert!(
+            resp.status().is_success(),
+            "insert({subject}) via node {via_node} returned {}: {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default()
+        );
+    }
+
+    async fn retention_status(&self, via_node: NodeId, ledger: &str) -> serde_json::Value {
+        let url = format!("{}/v1/fluree/retention/{ledger}", self.public_url(via_node));
+        let resp = self.client.get(&url).send().await.expect("status request");
+        assert!(resp.status().is_success(), "status: {}", resp.status());
+        resp.json().await.expect("status json")
+    }
+}
+
+fn retention_config() -> ServerConfig {
+    ServerConfig {
+        retention_interval_secs: 1,
+        indexer_catchup_interval_secs: 1,
+        ..Default::default()
+    }
+}
+
+/// A TTL write through a follower is committed by the queue, registered by
+/// the leader's indexer, and expired by the leader's retention worker through
+/// the cluster committer: every node sees the value go, and the value
+/// without a lifetime stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ttl_expires_through_the_raft_queue() {
+    init_test_tracing();
+    let cluster =
+        TestCluster::spawn_with_config(3, LivenessConfig::default(), retention_config()).await;
+    cluster.bootstrap().await;
+    let follower = cluster.pick_follower().await;
+    let leader = cluster.current_leader().await.expect("leader");
+    let ledger = "raft:ttl";
+    cluster.create_ledger(follower, ledger).await;
+    cluster
+        .insert_subject(follower, ledger, "kept", "Kept")
+        .await;
+    cluster
+        .insert_expiring(follower, ledger, "temp", "Temp", 1)
+        .await;
+    for node in &cluster.nodes {
+        cluster
+            .wait_for_names(node.node_id, ledger, &["Kept"], Duration::from_secs(30))
+            .await;
+    }
+    let status = cluster.retention_status(leader, ledger).await;
+    assert_eq!(status["active"], json!(true), "{status}");
+    assert_eq!(status["maintenanceRunning"], json!(true), "{status}");
+    // The registration is replicated: a follower reads it too.
+    let status = cluster.retention_status(follower, ledger).await;
+    assert_eq!(status["active"], json!(true), "{status}");
+}
+
+/// The schedule outlives its leader: a value written before the leader
+/// stops is expired by the next leader's worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ttl_survives_leader_failover() {
+    init_test_tracing();
+    let mut cluster =
+        TestCluster::spawn_with_config(3, LivenessConfig::default(), retention_config()).await;
+    cluster.bootstrap().await;
+    let ledger = "raft:ttl-failover";
+    let first = cluster.nodes[0].node_id;
+    cluster.create_ledger(first, ledger).await;
+    cluster.insert_subject(first, ledger, "kept", "Kept").await;
+    cluster
+        .insert_expiring(first, ledger, "temp", "Temp", 4)
+        .await;
+    let old_leader = cluster.current_leader().await.expect("leader");
+    cluster
+        .wait_for_names(old_leader, ledger, &["Kept", "Temp"], DEFAULT_TIMEOUT)
+        .await;
+    cluster.shutdown_node(old_leader).await;
+    let new_leader = cluster
+        .wait_for_leader_change(old_leader, DEFAULT_TIMEOUT)
+        .await;
+    for node in cluster.nodes.iter().filter(|n| n.is_alive()) {
+        cluster
+            .wait_for_names(node.node_id, ledger, &["Kept"], Duration::from_secs(30))
+            .await;
+    }
+    let status = cluster.retention_status(new_leader, ledger).await;
+    assert_eq!(status["active"], json!(true), "{status}");
+}
+
+impl TestCluster {
+    /// Remove every occurrence of `subject ex:name name` through the chosen
+    /// node; the removal receipt.
+    async fn remove_name(
+        &self,
+        via_node: NodeId,
+        ledger: &str,
+        subject: &str,
+        name: &str,
+    ) -> serde_json::Value {
+        let url = format!("{}/v1/fluree/remove/{ledger}", self.public_url(via_node));
+        let body = json!({ "matching": [{
+            "subject": format!("http://example.org/{subject}"),
+            "predicate": "http://example.org/name",
+            "object": name,
+        }]});
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(30))
+            .json(&body)
+            .send()
+            .await
+            .expect("remove request");
+        assert!(resp.status().is_success(), "remove: {}", resp.status());
+        resp.json().await.expect("receipt json")
+    }
+
+    /// `subject`'s names as of `t`, read on the chosen node: the status and
+    /// body.
+    async fn names_as_of(
+        &self,
+        via_node: NodeId,
+        ledger: &str,
+        subject: &str,
+        t: i64,
+    ) -> (StatusCode, serde_json::Value) {
+        let url = format!("{}/v1/fluree/query", self.public_url(via_node));
+        let body = json!({
+            "@context": { "ex": "http://example.org/" },
+            "from": format!("{ledger}@t:{t}"),
+            "select": ["?name"],
+            "where": { "@id": format!("ex:{subject}"), "ex:name": "?name" }
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .expect("query request");
+        let status = resp.status();
+        (status, resp.json().await.unwrap_or_default())
+    }
+}
+
+/// A removal returns once every replica has applied it, so each one then
+/// refuses the removed history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_replica_acknowledges_a_removal() {
+    init_test_tracing();
+    let cluster =
+        TestCluster::spawn_with_config(3, LivenessConfig::default(), retention_config()).await;
+    cluster.bootstrap().await;
+    let ledger = "raft:remove";
+    let follower = cluster.pick_follower().await;
+    cluster.create_ledger(follower, ledger).await;
+    cluster.insert_subject(follower, ledger, "a", "A1").await;
+    cluster.insert_subject(follower, ledger, "b", "B").await;
+
+    let receipt = cluster.remove_name(follower, ledger, "a", "A1").await;
+    assert!(receipt.get("unacknowledgedReplicas").is_none(), "{receipt}");
+    for node in &cluster.nodes {
+        let (status, body) = cluster.names_as_of(node.node_id, ledger, "a", 1).await;
+        assert_eq!(status, StatusCode::GONE, "node {}: {body}", node.node_id);
+        // Another subject's history is still served.
+        let (status, body) = cluster.names_as_of(node.node_id, ledger, "b", 2).await;
+        assert_eq!(status, StatusCode::OK, "node {}: {body}", node.node_id);
+    }
+}
+
+/// A removal names the replicas that did not apply it. A replica cut off
+/// from the quorum serves history from the journal it has learned, waiting
+/// on no leader: the removals it applied stay refused, and the rest of the
+/// ledger's history is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_without_a_quorum_serves_history_from_its_journal() {
+    init_test_tracing();
+    let mut cluster =
+        TestCluster::spawn_with_config(3, LivenessConfig::default(), retention_config()).await;
+    cluster.bootstrap().await;
+    let ledger = "raft:remove-lag";
+    let leader = cluster.current_leader().await.expect("leader");
+    cluster.create_ledger(leader, ledger).await;
+    cluster.insert_subject(leader, ledger, "a", "A1").await;
+    cluster.insert_subject(leader, ledger, "b", "B").await;
+    cluster.insert_subject(leader, ledger, "c", "C").await;
+    cluster.remove_name(leader, ledger, "a", "A1").await;
+
+    let followers: Vec<NodeId> = cluster
+        .nodes
+        .iter()
+        .map(|n| n.node_id)
+        .filter(|id| *id != leader)
+        .collect();
+    let (down, last) = (followers[0], followers[1]);
+    cluster
+        .wait_for_names(last, ledger, &["B", "C"], DEFAULT_TIMEOUT)
+        .await;
+    cluster.shutdown_node(down).await;
+    let receipt = cluster.remove_name(leader, ledger, "b", "B").await;
+    let pending = receipt["unacknowledgedReplicas"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{receipt}"));
+    assert_eq!(pending.len(), 1, "{receipt}");
+    assert!(
+        pending[0]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("node {down} ")),
+        "{receipt}"
+    );
+
+    cluster.shutdown_node(leader).await;
+    let (status, body) = cluster.names_as_of(last, ledger, "b", 3).await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    let (status, body) = cluster.names_as_of(last, ledger, "c", 3).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(cluster.query_names(last, ledger).await, vec!["C"]);
 }
 
 /// The commit and index `t` `node`'s replicated state records for

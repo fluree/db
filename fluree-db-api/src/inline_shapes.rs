@@ -21,7 +21,6 @@ use fluree_db_query::schema_bundle::SchemaBundleFlakes;
 use fluree_db_transact::flake_sink::FlakeSink;
 use fluree_db_transact::namespace::NamespaceRegistry;
 use fluree_db_transact::TransactError;
-use fluree_graph_ir::GraphSink;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 
@@ -49,9 +48,8 @@ pub(crate) fn parse_inline_shapes_to_bundle(
 
     // Pre-register @context prefixes so IRIs the parser produces
     // align with the user's intended namespace boundaries.
-    register_jsonld_prefixes(shapes_json, &mut sink);
-
-    let expanded = fluree_graph_json_ld::expand(shapes_json)
+    let expanded = fluree_graph_json_ld::root_context_for_sink(shapes_json, &mut sink)
+        .and_then(|ctx| fluree_graph_json_ld::expand_with_root_context(shapes_json, &ctx, false))
         .map_err(|e| TransactError::Parse(format!("inline shapes JSON-LD expand error: {e}")))?;
     fluree_graph_json_ld::adapter::to_graph_events(&expanded, &mut sink).map_err(|e| {
         TransactError::Parse(format!("inline shapes JSON-LD event conversion error: {e}"))
@@ -88,40 +86,4 @@ fn bundle_from_sink(sink: FlakeSink<'_>) -> Result<Option<Arc<SchemaBundleFlakes
         TransactError::Parse(format!("inline shapes bundle construction failed: {e}"))
     })?;
     Ok(Some(Arc::new(bundle)))
-}
-
-/// Register JSON-LD `@context` prefix mappings into the sink's
-/// namespace allocator before `expand()` runs. Mirrors the helper
-/// in `fluree-db-transact/src/import.rs` so the trie ends up with
-/// the same prefix codes whether shapes arrive via inline-opts or
-/// via a normal staged transaction.
-fn register_jsonld_prefixes(doc: &JsonValue, sink: &mut FlakeSink<'_>) {
-    fn visit_context(ctx: &JsonValue, sink: &mut FlakeSink<'_>) {
-        match ctx {
-            JsonValue::Object(obj) => {
-                for (key, val) in obj {
-                    if key.starts_with('@') {
-                        continue;
-                    }
-                    if let Some(iri) = val.as_str() {
-                        sink.on_prefix(key, iri);
-                    } else if let Some(obj_val) = val.as_object() {
-                        if let Some(id) = obj_val.get("@id").and_then(|v| v.as_str()) {
-                            sink.on_prefix(key, id);
-                        }
-                    }
-                }
-            }
-            JsonValue::Array(arr) => {
-                for item in arr {
-                    visit_context(item, sink);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(ctx) = doc.get("@context") {
-        visit_context(ctx, sink);
-    }
 }

@@ -709,12 +709,17 @@ pub struct ReasoningTally {
     /// commit that produced that `t`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<ReasoningDataTally>,
+    /// Set when a persisted reasoning index answered the query instead of
+    /// query-time reasoning: which index, which generation, and its basis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Box<ReasoningIndexTally>>,
 }
 
 impl ReasoningTally {
     /// The tally a caller under a non-root view policy is shown: whether the
-    /// run was capped, its time, the rule set's opaque digest (`rule_set`)
-    /// and the data it read (`data`), and nothing else.
+    /// run was capped, its time, the rule set's opaque digest (`rule_set`),
+    /// the data it read (`data`) and the reasoning index that answered
+    /// (`index`), and nothing else.
     ///
     /// The rules a run used are the administrator's, read from graphs (and
     /// ledgers) the policy may hide, so what names them is left out: their
@@ -785,6 +790,19 @@ pub struct RuleTally {
     pub id: String,
     /// SHA-256 (hex) of the rule's text, as stored or supplied.
     pub hash: String,
+}
+
+/// The reasoning index that served a query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningIndexTally {
+    pub index_id: String,
+    pub generation: u64,
+    /// The `t` of the commit the generation was computed from: the `t` the
+    /// whole query read at.
+    pub basis_t: i64,
+    /// That commit's content id.
+    pub basis_commit: String,
 }
 
 fn format_time_ms(duration: Duration) -> String {

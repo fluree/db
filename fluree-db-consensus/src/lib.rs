@@ -30,6 +30,7 @@ pub use fluree_raft_core::http;
 pub mod local;
 #[cfg(feature = "raft")]
 pub mod raft;
+pub mod retention;
 
 pub use caching::{CachingCommitter, DEFAULT_IDEMPOTENCY_TTL};
 pub use local::LocalCommitter;
@@ -225,6 +226,11 @@ pub enum TransactionBody {
         graph_iri: Option<String>,
         payload: GraphBody,
     },
+    /// A retention worker's expiration batch: exact retractions verified
+    /// against one head (`fluree_db_api::retention::RetentionBatch`, encoded
+    /// as hex), committed only while that head is current. Appended last, as
+    /// above.
+    Retention { batch: String },
 }
 
 /// The triples of a [`TransactionBody::GraphInsert`].
@@ -261,6 +267,7 @@ impl TransactionBody {
             Self::JsonLdUpdate(_) => "update",
             Self::JsonLdGraphSync { .. } | Self::RdfGraphSync { .. } => "graph-sync",
             Self::GraphInsert { .. } => "graph-insert",
+            Self::Retention { .. } => "retention",
             Self::Sparql(_) => "sparql-update",
             Self::Cypher { .. } => "cypher",
         }
@@ -323,6 +330,10 @@ impl TransactionBody {
                         hasher.update(text.as_bytes());
                     }
                 }
+            }
+            Self::Retention { batch } => {
+                hasher.update(b"retention");
+                hasher.update(batch.as_bytes());
             }
             Self::TurtleInsert(text) => {
                 hasher.update(b"turtle-insert");
@@ -401,6 +412,8 @@ pub enum BodyKind {
     RdfGraphSync,
     /// Graph insert. Appended last (see `JsonLdGraphSync`).
     GraphInsert,
+    /// Retention expiration batch. Appended last (see `JsonLdGraphSync`).
+    Retention,
 }
 
 impl From<&TransactionBody> for BodyKind {
@@ -412,6 +425,7 @@ impl From<&TransactionBody> for BodyKind {
             TransactionBody::JsonLdGraphSync { .. } => BodyKind::JsonLdGraphSync,
             TransactionBody::RdfGraphSync { .. } => BodyKind::RdfGraphSync,
             TransactionBody::GraphInsert { .. } => BodyKind::GraphInsert,
+            TransactionBody::Retention { .. } => BodyKind::Retention,
             TransactionBody::TurtleInsert(_) => BodyKind::TurtleInsert,
             TransactionBody::TurtleUpsert(_) => BodyKind::TurtleUpsert,
             TransactionBody::TrigUpsert(_) => BodyKind::TrigUpsert,
@@ -827,7 +841,19 @@ pub struct PushRequest {
     /// Commit blobs that merges in `commits` brought in, parents before
     /// children. See [`fluree_db_api::PushCommitsRequest::merged_commits`].
     pub merged_commits: Vec<Vec<u8>>,
+    /// The CIDs of `commits` and `merged_commits`, when the sender named
+    /// them (see [`fluree_db_api::PushCommitsRequest::commit_ids`]); empty
+    /// means each is the SHA2-256 of its bytes.
+    pub commit_ids: Vec<fluree_db_core::ContentId>,
+    pub merged_commit_ids: Vec<fluree_db_core::ContentId>,
     pub governance: GovernanceOptions,
+    /// Erased history and retention the push carries (see
+    /// [`fluree_db_api::PushCommitsRequest::erasure_frames`]).
+    pub erasure_frames: Vec<Vec<u8>>,
+    pub base_erasures: Vec<fluree_db_api::BaseErasure>,
+    pub retention: Option<serde_json::Value>,
+    /// What the principal may do beyond pushing commits.
+    pub authority: fluree_db_api::PushAuthority,
 }
 
 /// Receipt returned once a push is durably accepted.
@@ -978,6 +1004,19 @@ pub enum SubmissionError {
     #[error("{message}")]
     CommitNotFound { message: String },
 
+    /// The ledger was dropped, restored or replaced since the writer loaded
+    /// it (HTTP 409, `err:db/Fenced`). Typed because an `Execution` 409
+    /// reads as a commit conflict, which is safe to retry; this is not until
+    /// the writer reloads. `message` names the ledger.
+    #[error("{message}")]
+    Fenced { message: String },
+
+    /// A create, drop, restore or purge of the ledger is under way (HTTP 409,
+    /// `err:db/LifecycleConflict`). Typed for the same reason as
+    /// [`Self::Fenced`].
+    #[error("{message}")]
+    LifecycleConflict { message: String },
+
     /// The ledger config could not be read while executing the submission
     /// (HTTP 500, `err:storage/ReadFailure`): a storage failure, not
     /// anything in the request, and not capacity pressure. Typed so the HTTP
@@ -1044,6 +1083,8 @@ impl SubmissionError {
             Self::NoveltyBackpressure { .. } | Self::NoveltyDeltaTooLarge { .. } => true,
             // Decided before commit construction, like the novelty refusals.
             Self::DatatypeLimitExceeded { .. } | Self::CommitNotFound { .. } => true,
+            // Refused at publication: the commit never landed.
+            Self::Fenced { .. } | Self::LifecycleConflict { .. } => true,
             // Read before commit construction: the submission did not commit,
             // and a keyed retry re-executes it.
             Self::ConfigUnavailable { .. } => true,
@@ -1080,6 +1121,15 @@ impl SubmissionError {
 #[async_trait]
 pub trait Committer: Send + Sync {
     /// Stage and commit a transaction.
+    /// The ledger's current instance, as the bits of its ULID
+    /// ([`LedgerState::instance_bits`](fluree_db_api::LedgerState::instance_bits)),
+    /// when this committer can tell cheaply; `None` when it cannot. An
+    /// idempotency cache uses it to tell a ledger from one dropped before it
+    /// under the same name, whose answers it must not give.
+    async fn ledger_instance(&self, _ledger_id: &str) -> Option<u128> {
+        None
+    }
+
     async fn transact(
         &self,
         request: TransactionRequest,

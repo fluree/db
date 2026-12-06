@@ -4,6 +4,9 @@
 //! where left results drive right scans. It enforces var unification - shared
 //! vars between left and right must match exactly.
 
+mod replay;
+mod wildcard;
+
 use crate::binary_scan::{EmitMask, ResolvedIds};
 use crate::binding::{Batch, Binding, RowAccess};
 use crate::context::ExecutionContext;
@@ -28,12 +31,14 @@ use crate::operator::{
 use crate::union_fact::{FactRef, UnionFactSet};
 use crate::var_registry::VarId;
 use async_trait::async_trait;
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
+use fluree_db_binary_index::read::batched_lookup::WildcardDirection;
 use fluree_db_binary_index::{BinaryGraphView, BinaryIndexStore, TermView};
 use fluree_db_core::clock::Instant;
+use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
-use fluree_db_core::{
-    DatatypeDictId, GraphId, IndexType, OType, ObjectBounds, Sid, BATCHED_JOIN_SIZE,
-};
+use fluree_db_core::value_id::ObjKind;
+use fluree_db_core::{DatatypeDictId, GraphId, IndexType, ObjectBounds, Sid, BATCHED_JOIN_SIZE};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -42,6 +47,12 @@ use tracing::Instrument;
 /// Emit a debug flush summary only when the batched existence probe did non-trivial
 /// work; the per-join success path is otherwise far too noisy for perf captures.
 const BATCHED_EXISTS_DEBUG_MIN_ACCUM: usize = 8;
+
+/// Routing-stamp site for the batched subject–object pair join (see
+/// `fast_path_outcome`): `proceed` when a join of that shape runs batched,
+/// `fallback:kill_switch` or `fallback:gate_declined` when it runs per row.
+/// Rows whose object is not a reference take the per-row path either way.
+pub const BATCHED_PAIR_JOIN_SITE: &str = "batched-pair-join";
 const BATCHED_EXISTS_DEBUG_MIN_MS: u64 = 10;
 /// Entries the decoded-key memo holds before it starts over.
 const BATCHED_KEY_MEMO_CAP: usize = 1 << 18;
@@ -65,10 +76,12 @@ const OBJECT_PROBE_CANCEL_STRIDE: usize = 1 << 12;
 type LaneKey = (u16, u64);
 
 /// The matches a bound-object flush holds for one object of `o_type`. Refs
-/// are read whole: a join to a large class is drained far more often than it
-/// is sampled, and one walk serves every left row that shares the class.
+/// and triple-term handles are read whole: a join to a large class is drained
+/// far more often than it is sampled, and one walk serves every left row that
+/// shares the class.
 fn object_probe_match_cap(o_type: u16) -> usize {
-    if o_type == fluree_db_core::o_type::OType::IRI_REF.as_u16() {
+    use fluree_db_core::o_type::OType;
+    if o_type == OType::IRI_REF.as_u16() || o_type == OType::TRIPLE_TERM.as_u16() {
         usize::MAX
     } else {
         OBJECT_PROBE_STRING_MATCH_CAP
@@ -164,21 +177,19 @@ impl GroupedCountDrain {
 }
 
 /// Prepared per-leaf inputs shared by the batched probe paths and the range
-/// semijoin walk. Owns the leaf blob, decoded header/dir, the leaf-id hash,
-/// and the optional sidecar bytes; [`LeafScan::load_leaflet`] reads one
-/// leaflet from them.
+/// semijoin walk: the opened leaf and its leaf-id hash.
+/// [`LeafScan::load_leaflet`] reads one leaflet through it, so a leaflet the
+/// cache holds decoded is served without reading the leaf at all.
 pub(crate) struct LeafScan {
-    pub(crate) leaf_bytes: fluree_db_binary_index::SharedLeafBytes,
-    pub(crate) header: fluree_db_binary_index::format::leaf::LeafHeaderV3,
-    pub(crate) dir: fluree_db_binary_index::format::leaf::DecodedLeafDirV3,
-    pub(crate) leaf_id: u128,
-    /// Sidecar bytes for time-travel replay. `None` at `max_t` (the base
-    /// leaflet alone is authoritative); always fetched when `need_replay`
-    /// is true so `replay_leaflet_at_t` can reconstruct historical state.
-    pub(crate) sidecar_bytes: Option<Vec<u8>>,
+    handle: Box<dyn fluree_db_binary_index::read::leaf_access::LeafHandle>,
+    leaf_id: u128,
 }
 
 impl LeafScan {
+    pub(crate) fn dir(&self) -> &fluree_db_binary_index::format::leaf::DecodedLeafDirV3 {
+        self.handle.dir()
+    }
+
     /// Load one leaflet's `proj` columns, through the store's leaflet cache
     /// when it has one, and replay it to `replay_to` on a historical read. An
     /// empty-after-retract leaflet starts empty so the replay can rebuild it.
@@ -192,12 +203,13 @@ impl LeafScan {
         tracker: &fluree_db_core::Tracker,
     ) -> Result<fluree_db_binary_index::ColumnBatch> {
         use fluree_db_binary_index::read::column_loader::{
-            load_leaflet_columns, load_leaflet_columns_cached, LeafletDecodeSpec,
+            load_columns_cached_via_handle, LeafletDecodeSpec,
         };
 
         crate::fast_path_common::charge_leaflet(tracker)?;
 
-        let entry = &self.dir.entries[leaflet_idx];
+        let dir = self.handle.dir();
+        let entry = &dir.entries[leaflet_idx];
         let batch = if entry.row_count == 0 {
             fluree_db_binary_index::ColumnBatch::empty()
         } else {
@@ -208,36 +220,24 @@ impl LeafScan {
                         leaflet_idx: u32::try_from(leaflet_idx).map_err(|_| {
                             QueryError::Internal("leaflet idx exceeds u32".to_string())
                         })?,
-                        order: self.header.order,
+                        order: dir.order,
                         decode_set: proj.effective(),
                     };
-                    load_leaflet_columns_cached(
-                        &self.leaf_bytes,
-                        entry,
-                        self.dir.payload_base,
-                        cache,
-                        spec,
-                    )
+                    load_columns_cached_via_handle(self.handle.as_ref(), cache, spec)
                 }
-                None => load_leaflet_columns(
-                    &self.leaf_bytes,
-                    entry,
-                    self.dir.payload_base,
-                    proj,
-                    self.header.order,
-                ),
+                None => self.handle.load_columns(leaflet_idx, proj, dir.order),
             }
             .map_err(|e| QueryError::from_io("load columns", e))?
         };
         let Some(to_t) = replay_to else {
             return Ok(batch);
         };
-        let replayed = fluree_db_binary_index::replay_leaflet_at_t(
+        let replayed = fluree_db_binary_index::replay_leaflet_at_t_with(
             &batch,
             entry,
-            self.sidecar_bytes.as_deref(),
             to_t,
-            self.header.order,
+            dir.order,
+            || self.handle.load_sidecar_segment(leaflet_idx),
         )
         .map_err(|e| QueryError::Internal(format!("replay leaflet: {e}")))?;
         Ok(replayed.unwrap_or(batch))
@@ -318,71 +318,23 @@ pub(crate) fn prepare_leaf_for_scan(
     leaf_entry: &fluree_db_binary_index::format::branch::LeafEntry,
     need_replay: bool,
 ) -> Result<LeafScan> {
-    use fluree_db_binary_index::format::leaf::{
-        decode_leaf_dir_v3_with_base, decode_leaf_header_v3,
-    };
-
-    let leaf_bytes = store
-        .get_leaf_bytes_shared(&leaf_entry.leaf_cid)
-        .map_err(|e| QueryError::Internal(format!("fetch leaf: {e}")))?;
-    let sidecar_bytes: Option<Vec<u8>> = if need_replay {
-        store
-            .fetch_sidecar_bytes_sync(leaf_entry.sidecar_cid.as_ref())
-            .map_err(|e| QueryError::Internal(format!("fetch sidecar: {e}")))?
-    } else {
-        None
-    };
-    let header = decode_leaf_header_v3(&leaf_bytes)
-        .map_err(|e| QueryError::Internal(format!("read leaf header: {e}")))?;
-    let dir = decode_leaf_dir_v3_with_base(&leaf_bytes, &header)
-        .map_err(|e| QueryError::Internal(format!("decode leaf dir: {e}")))?;
+    let handle = store
+        .open_leaf_handle(
+            &leaf_entry.leaf_cid,
+            leaf_entry.sidecar_cid.as_ref(),
+            need_replay,
+        )
+        .map_err(|e| QueryError::Internal(format!("open leaf: {e}")))?;
     let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_entry.leaf_cid.to_bytes().as_ref());
-
-    Ok(LeafScan {
-        leaf_bytes,
-        header,
-        dir,
-        leaf_id,
-        sidecar_bytes,
-    })
-}
-
-/// Whether a PSOT leaflet's directory entry leaves room for any of the sorted
-/// `s_ids` under `p_id`, judged before its columns are loaded.
-///
-/// A scattered probe set spans most of the predicate partition but touches
-/// few of its leaflets, so this declines the rest before the column load and
-/// p-run walk. Only predicate-homogeneous leaflets are judged: a mixed one
-/// restarts `s_id` at each predicate boundary, so its key range is no
-/// subject interval. A history replay is never declined: the writers widen
-/// keys over the history they keep (#1624), but the probe does not lean on
-/// that to reach a subject that exists only at an earlier `t`.
-fn psot_leaflet_may_hold_subjects(
-    entry: &fluree_db_binary_index::format::leaf::LeafletDirEntryV3,
-    p_id: u32,
-    s_ids: &[u64],
-    replays_history: bool,
-) -> bool {
-    use fluree_db_binary_index::format::run_record_v2::read_ordered_key_v2;
-    use fluree_db_binary_index::RunSortOrder;
-
-    if entry.p_const != Some(p_id) || replays_history {
-        return true;
-    }
-    let lo = read_ordered_key_v2(RunSortOrder::Psot, &entry.first_key)
-        .s_id
-        .as_u64();
-    let hi = read_ordered_key_v2(RunSortOrder::Psot, &entry.last_key)
-        .s_id
-        .as_u64();
-    holds_any_subject(s_ids, lo, hi)
+    Ok(LeafScan { handle, leaf_id })
 }
 
 /// Whether a PSOT leaf can hold any of the sorted `s_ids` under `p_id`,
 /// judged from its branch keys before the leaf is opened. The keys bound
 /// `p_id`'s subjects, open-ended where the leaf starts or ends inside another
-/// predicate. A history replay is never declined, as for
-/// [`psot_leaflet_may_hold_subjects`].
+/// predicate. A history replay is never declined: the writers widen keys over
+/// the history they keep (#1624), but the probe does not lean on that to
+/// reach a subject that exists only at an earlier `t`.
 fn psot_leaf_may_hold_subjects(
     leaf: &fluree_db_binary_index::format::branch::LeafEntry,
     p_id: u32,
@@ -430,16 +382,16 @@ fn holds_any_subject(s_ids: &[u64], lo: u64, hi: u64) -> bool {
     s_ids.get(next).is_some_and(|&s| s <= hi)
 }
 
-/// The `[start, end)` rows of `p_id` in a loaded PSOT leaflet. A
-/// predicate-homogeneous leaflet is all `p_id`, so it skips the row walks.
+/// The row range of `p_id` in a PSOT leaflet; the whole leaflet when it holds
+/// one predicate.
 ///
 /// `p_const` is taken over the live rows. A history replay can restore rows
 /// of another predicate (indexes built before v4.1.6 filed a fully retracted
 /// predicate's history under the next predicate's leaflet), so a replayed
 /// leaflet is walked.
-fn psot_p_run(
-    entry: &fluree_db_binary_index::format::leaf::LeafletDirEntryV3,
+fn psot_predicate_run(
     batch: &fluree_db_binary_index::ColumnBatch,
+    entry: &fluree_db_binary_index::format::leaf::LeafletDirEntryV3,
     p_id: u32,
     replays_history: bool,
 ) -> (usize, usize) {
@@ -456,54 +408,64 @@ fn psot_p_run(
     (p_start, p_end)
 }
 
-/// Binary search for the first row in `batch.s_id[start..end]` where `s_id >= target`.
-#[inline]
-fn lower_bound_s_id(
-    batch: &fluree_db_binary_index::ColumnBatch,
-    start: usize,
+/// Successive subject runs within the subject-sorted rows `[start, end)` of a
+/// PSOT batch. Targets must ascend: each search gallops forward from where the
+/// previous run ended, so dense wanted sets cost O(1) per subject and sparse
+/// ones O(log gap), instead of two searches over the whole range per subject.
+struct SubjectRuns<'a> {
+    s_id: &'a fluree_db_binary_index::read::column_types::ColumnData<u64>,
+    pos: usize,
     end: usize,
-    target: u64,
-) -> usize {
-    let mut lo = start;
-    let mut hi = end;
-    while lo < hi {
-        let mid = usize::midpoint(lo, hi);
-        if batch.s_id.get(mid) < target {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
 }
 
-/// Binary search for the first row in `batch.s_id[start..end]` where `s_id > target`.
-#[inline]
-fn upper_bound_s_id(
-    batch: &fluree_db_binary_index::ColumnBatch,
-    start: usize,
-    end: usize,
-    target: u64,
-) -> usize {
-    let mut lo = start;
-    let mut hi = end;
-    while lo < hi {
-        let mid = usize::midpoint(lo, hi);
-        if batch.s_id.get(mid) <= target {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+impl<'a> SubjectRuns<'a> {
+    fn new(batch: &'a fluree_db_binary_index::ColumnBatch, start: usize, end: usize) -> Self {
+        Self {
+            s_id: &batch.s_id,
+            pos: start,
+            end,
         }
     }
-    lo
+
+    /// Rows holding `target`; empty when absent.
+    fn next_run(&mut self, target: u64) -> std::ops::Range<usize> {
+        let start = self.gallop(self.pos, |s| s < target);
+        let end = self.gallop(start, |s| s <= target);
+        self.pos = end;
+        start..end
+    }
+
+    /// First row in `[from, end)` where `before` fails; `before` must hold on
+    /// a prefix of the rows.
+    #[inline]
+    fn gallop(&self, from: usize, before: impl Fn(u64) -> bool) -> usize {
+        let mut lo = from;
+        let mut hi = from;
+        let mut step = 1;
+        while hi < self.end && before(self.s_id.get(hi)) {
+            lo = hi + 1;
+            hi = lo + step;
+            step *= 2;
+        }
+        let mut hi = hi.min(self.end);
+        while lo < hi {
+            let mid = usize::midpoint(lo, hi);
+            if before(self.s_id.get(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct BatchedSubjectProbeMatch {
     pub subject_id: u64,
     pub object: Option<Binding>,
-    /// The fact's list position; `u32::MAX` when it is not a list item.
-    pub o_i: u32,
+    /// The fact's list place; `LIST_INDEX_NONE` when it is not a list item.
+    pub o_i: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -839,8 +801,8 @@ struct SubjectMatch<'m> {
     accum: &'m [usize],
     /// The object the row binds.
     object: &'m Binding,
-    /// The fact's list position; `u32::MAX` when it is not a list item.
-    o_i: u32,
+    /// The fact's list place; `LIST_INDEX_NONE` when it is not a list item.
+    o_i: u64,
 }
 
 /// The batched probes over a default graph of several graphs of one ledger
@@ -853,12 +815,14 @@ struct UnionProbe {
     plans: Vec<ProbeLanePlan>,
 }
 
-/// Where a batched subject probe reads: one graph's PSOT leaves, or every
-/// member of a union ([`UnionProbe`]).
+/// Where a batched subject probe reads: one graph's PSOT leaves (a pooled
+/// graph's run of the pooled GSPO), or every member of a union
+/// ([`UnionProbe`]).
 enum SubjectProbeSource<'b> {
     One {
         branch: &'b fluree_db_binary_index::BranchManifest,
         leaf_range: std::ops::Range<usize>,
+        pooled_graph: Option<GraphId>,
         probe_ops: Option<ProbeOps>,
     },
     Union(Arc<UnionProbe>),
@@ -876,11 +840,11 @@ struct UnionMatch {
     /// and the fact is keyed on it through [`UnionFactSet::insert`], which keys an
     /// arena literal (it carries its graph) by value.
     object: Binding,
-    o_i: u32,
+    o_i: u64,
 }
 
 impl UnionMatch {
-    fn new(key: u64, member: usize, object: &Binding, o_i: u32) -> Self {
+    fn new(key: u64, member: usize, object: &Binding, o_i: u64) -> Self {
         Self {
             key,
             member,
@@ -889,8 +853,8 @@ impl UnionMatch {
         }
     }
 
-    fn list_index(&self) -> Option<u32> {
-        (self.o_i != u32::MAX).then_some(self.o_i)
+    fn list_index(&self) -> Option<u64> {
+        (self.o_i != LIST_INDEX_NONE).then_some(self.o_i)
     }
 }
 
@@ -961,8 +925,8 @@ fn is_batched_eligible(
 /// - no object bounds or datatype/language constraints
 ///
 /// This enables one batched probe of the predicate's POST rows for a set of
-/// bound objects (refs and string terms) rather than opening one scan per left
-/// row.
+/// bound objects (refs, string terms and triple-term handles) rather than
+/// opening one scan per left row.
 fn is_batched_object_eligible(
     bind_instructions: &[BindInstruction],
     right_pattern: &TriplePattern,
@@ -1033,6 +997,28 @@ fn is_batched_subject_exists_eligible(
     has_subject_bind && pred_fixed && obj_fixed && no_obj_bind && no_constraint
 }
 
+/// Check if the right pattern is eligible for a batched subject–object pair
+/// join: `(?s, fixed_p, ?o)` with both `?s` and `?o` bound from the left, the
+/// step that closes a cycle (`?x :advisor ?y . ?y :teacherOf ?z . ?x
+/// :takesCourse ?z`). The per-row path opens one scan per left row for it.
+///
+/// Only the shape is checked here. Rows whose object is not a reference take
+/// the per-row path at runtime, since the lane matches by reference id and
+/// literals keep the scan's term rules.
+fn is_batched_pair_eligible(
+    bind_instructions: &[BindInstruction],
+    right_pattern: &TriplePattern,
+    has_object_bounds: bool,
+) -> bool {
+    let bound = |position| bind_instructions.iter().any(|b| b.position == position);
+    bound(PatternPosition::Subject)
+        && bound(PatternPosition::Object)
+        && right_pattern.p.is_sid()
+        && matches!(&right_pattern.s, Ref::Var(_))
+        && matches!(&right_pattern.o, Term::Var(_))
+        && !has_object_bounds
+        && right_pattern.dtc.is_none()
+}
 /// Matched subjects of one bound-object flush, one list per probed object.
 enum ObjectMatches {
     /// Subject ids; a row binds one as `EncodedSid`.
@@ -1117,7 +1103,7 @@ enum ObjectProbeStep {
 /// propagates through the join.
 pub struct NestedLoopJoinOperator {
     /// Left (driving) operator
-    left: Box<dyn Operator>,
+    left: BoxedOperator,
     /// Right pattern template (will be instantiated per left row)
     right_pattern: TriplePattern,
     /// Schema from left operator
@@ -1152,12 +1138,18 @@ pub struct NestedLoopJoinOperator {
     /// draining an entire left batch up front, which makes top-level LIMITs much
     /// more responsive on wide joins like `?s rdf:type <Class> ; ?p ?o`.
     active_right_scan: Option<BoxedOperator>,
-    /// Left-row provenance for `active_right_scan`.
+    /// Left-row provenance for the active right scan or replay.
     active_right_batch_ref: Option<BatchRef>,
-    /// Left-row index for `active_right_scan`.
+    /// Left-row index for the active right scan or replay.
     active_right_left_row: usize,
+    /// Small independent scans can be replayed after the first streamed pass.
+    right_replay: Option<replay::ScanReplay>,
+    active_replay_batch: Option<usize>,
+    logged_replay: bool,
     /// Optional object bounds for range filter pushdown
     object_bounds: Option<ObjectBounds>,
+    wildcard_direction: Option<WildcardDirection>,
+    wildcard_stream: Option<wildcard::WildcardJoin>,
     /// Scan only the right pattern's rows that are not list members (see
     /// [`crate::binary_scan::BinaryScanOperator::hiding_list_members`]); the
     /// batched lanes, which read leaflets directly, are off.
@@ -1168,6 +1160,12 @@ pub struct NestedLoopJoinOperator {
     batched_object_eligible: bool,
     /// Whether this join is eligible for batched subject existence join
     batched_exists_eligible: bool,
+    /// Whether this join is eligible for the batched subject–object pair join
+    /// ([`is_batched_pair_eligible`])
+    batched_pair_eligible: bool,
+    /// The object id of each `batched_accumulator` entry, in step with it,
+    /// for the pair join
+    batched_pair_objects: Vec<u64>,
     /// Column index in left batch for the subject binding (batched mode)
     subject_left_col: Option<usize>,
     /// Column index in left batch for the object binding (batched object mode)
@@ -1242,6 +1240,8 @@ pub struct NestedLoopJoinOperator {
     /// this join (shape-eligible but rejected by cost/force), for `EXPLAIN`.
     /// `None` when no hash join was ever a candidate. Never read on the hot path.
     hj_decision: Option<crate::hash_join::HashJoinDecision>,
+    /// The planner's estimate for this step, for `EXPLAIN` only.
+    step_estimate: Option<crate::plan_node::StepEstimate>,
 }
 
 impl NestedLoopJoinOperator {
@@ -1303,7 +1303,7 @@ impl NestedLoopJoinOperator {
     /// * `inline_ops` - Inline operators evaluated on combined rows
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left: Box<dyn Operator>,
+        left: BoxedOperator,
         left_schema: Arc<[VarId]>,
         right_pattern: TriplePattern,
         object_bounds: Option<ObjectBounds>,
@@ -1394,21 +1394,31 @@ impl NestedLoopJoinOperator {
 
         let has_bounds = object_bounds.is_some();
 
-        let batched_eligible = is_batched_eligible(&bind_instructions, &right_pattern);
+        let wildcard_direction = wildcard::eligible(&bind_instructions, &right_pattern, has_bounds);
+        let batched_eligible = is_batched_eligible(&bind_instructions, &right_pattern)
+            || wildcard_direction == Some(WildcardDirection::Outgoing);
         let batched_object_eligible = !batched_eligible
-            && is_batched_object_eligible(&bind_instructions, &right_pattern, has_bounds);
+            && (is_batched_object_eligible(&bind_instructions, &right_pattern, has_bounds)
+                || wildcard_direction == Some(WildcardDirection::IncomingRefs));
         let batched_exists_eligible = !batched_eligible
             && !batched_object_eligible
             && is_batched_subject_exists_eligible(&bind_instructions, &right_pattern);
-        let subject_left_col = if batched_eligible || batched_exists_eligible {
-            bind_instructions
-                .iter()
-                .find(|b| b.position == PatternPosition::Subject)
-                .map(|b| b.left_col)
-        } else {
-            None
-        };
-        let object_left_col = if batched_object_eligible {
+        let batched_pair_eligible = !batched_eligible
+            && !batched_object_eligible
+            && !batched_exists_eligible
+            && wildcard_direction.is_none()
+            && right_scan_inline_ops.is_empty()
+            && is_batched_pair_eligible(&bind_instructions, &right_pattern, has_bounds);
+        let subject_left_col =
+            if batched_eligible || batched_exists_eligible || batched_pair_eligible {
+                bind_instructions
+                    .iter()
+                    .find(|b| b.position == PatternPosition::Subject)
+                    .map(|b| b.left_col)
+            } else {
+                None
+            };
+        let object_left_col = if batched_object_eligible || batched_pair_eligible {
             bind_instructions
                 .iter()
                 .find(|b| b.position == PatternPosition::Object)
@@ -1416,15 +1426,18 @@ impl NestedLoopJoinOperator {
         } else {
             None
         };
-        let batched_predicate =
-            if batched_eligible || batched_object_eligible || batched_exists_eligible {
-                match &right_pattern.p {
-                    Ref::Sid(sid) => Some(sid.clone()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+        let batched_predicate = if batched_eligible
+            || batched_object_eligible
+            || batched_exists_eligible
+            || batched_pair_eligible
+        {
+            match &right_pattern.p {
+                Ref::Sid(sid) => Some(sid.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         Self {
             left,
@@ -1443,10 +1456,17 @@ impl NestedLoopJoinOperator {
             active_right_scan: None,
             active_right_batch_ref: None,
             active_right_left_row: 0,
+            right_replay: None,
+            active_replay_batch: None,
+            logged_replay: false,
             object_bounds,
+            wildcard_direction,
+            wildcard_stream: None,
             batched_eligible,
             batched_object_eligible,
             batched_exists_eligible,
+            batched_pair_eligible,
+            batched_pair_objects: Vec::new(),
             hide_list_members: false,
             subject_left_col,
             object_left_col,
@@ -1472,6 +1492,7 @@ impl NestedLoopJoinOperator {
             union_probe: None,
             mode,
             hj_decision: None,
+            step_estimate: None,
         }
     }
 
@@ -1482,6 +1503,8 @@ impl NestedLoopJoinOperator {
         self.batched_eligible = false;
         self.batched_object_eligible = false;
         self.batched_exists_eligible = false;
+        self.batched_pair_eligible = false;
+        self.wildcard_direction = None;
         self
     }
 
@@ -1655,6 +1678,23 @@ impl NestedLoopJoinOperator {
             .collect()
     }
 
+    /// Ordinary indexed scans whose inputs cannot depend on a driving row.
+    fn independent_scan_eligible(&self, ctx: &ExecutionContext<'_>) -> bool {
+        self.bind_instructions.is_empty()
+            && self.right_scan_inline_ops.is_empty()
+            && !self.left.is_identity_seed()
+            && !crate::execute::fast_paths_disabled()
+            && self.mode.is_current()
+            && ctx.from_t.is_none()
+            && ctx.binary_store.is_some()
+            && ctx.dataset.is_none()
+            && !ctx.is_multi_ledger()
+            && !ctx.eager_materialization
+            && !ctx.reasoning_active
+            && ctx.policy_enforcer.as_ref().is_none_or(|p| p.is_root())
+            && ctx.overlay().is_effectively_empty()
+    }
+
     fn bounds_for_row(
         &self,
         _left_batch: &Batch,
@@ -1670,6 +1710,9 @@ impl Operator for NestedLoopJoinOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.left.as_ref())]
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.left]
+    }
     fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert(
@@ -1683,7 +1726,14 @@ impl Operator for NestedLoopJoinOperator {
         if let Some(d) = &self.hj_decision {
             d.write_details(&mut m);
         }
+        if let Some(e) = &self.step_estimate {
+            e.write_details(&mut m);
+        }
         m
+    }
+    fn set_step_estimate(&mut self, estimate: crate::plan_node::StepEstimate) -> bool {
+        self.step_estimate = Some(estimate);
+        true
     }
     fn schema(&self) -> &[VarId] {
         effective_schema(&self.out_schema, &self.combined_schema)
@@ -1695,11 +1745,15 @@ impl Operator for NestedLoopJoinOperator {
     /// to cap the batched accumulator's first flush, which lets backpressure
     /// stop the left scan once the top-level `LIMIT` is satisfied.
     fn set_row_budget(&mut self, budget: usize) {
-        // The bound-object probe reads only the leaflets holding its objects,
-        // so its first window can open at the budget itself. A chain of joins
-        // each holding back a whole `MIN_FLUSH` window drains far more of the
-        // driving scan than a small `LIMIT` needs.
-        self.flush_schedule = if self.batched_object_eligible {
+        // The bound-object and wildcard probes read only the leaflets holding
+        // their keys, so their first window is taken in steps. A chain of
+        // joins each holding back a whole `MIN_FLUSH` window drains far more
+        // of the driving scan than a small `LIMIT` needs. The wildcard probe
+        // emits a window in key order, so its steps must not move with the
+        // budget: `OFFSET` pages of one answer would each see another order.
+        self.flush_schedule = if self.wildcard_direction.is_some() {
+            FlushSchedule::budgeted_in_fixed_steps(budget, BATCHED_JOIN_SIZE)
+        } else if self.batched_object_eligible {
             FlushSchedule::budgeted_in_steps(budget, BATCHED_JOIN_SIZE)
         } else {
             FlushSchedule::budgeted(budget, BATCHED_JOIN_SIZE)
@@ -1740,6 +1794,15 @@ impl Operator for NestedLoopJoinOperator {
         self.active_right_left_row = 0;
         self.logged_runtime_mode = false;
         self.union_probe = None;
+        self.active_replay_batch = None;
+        self.logged_replay = false;
+        // No shared variables means substitution cannot change this scan.
+        // Do not cache pushed FILTERs: even a variable-free expression may be
+        // volatile (RAND/UUID) or inspect correlated state through EXISTS.
+        // Keep the initial scope to ordinary indexed single-graph snapshots.
+        self.right_replay = self
+            .independent_scan_eligible(ctx)
+            .then(|| replay::ScanReplay::new(ctx));
         self.batched_key_memo.clear();
         self.batched_overlay_deferred = false;
         self.batched_keys_unresolved = false;
@@ -1800,7 +1863,11 @@ impl Operator for NestedLoopJoinOperator {
         if !self.batched_overlay_deferred {
             self.batched_overlay_mode = self.compute_batched_overlay_mode(ctx)?;
         }
-        let use_batched = (self.batched_eligible || self.batched_object_eligible || self.batched_exists_eligible)
+        let pair_lane = self.batched_pair_eligible && !crate::fast_paths_disabled();
+        let use_batched = (self.batched_eligible
+            || self.batched_object_eligible
+            || self.batched_exists_eligible
+            || pair_lane)
                 && ctx.binary_store.is_some()
                 && (self.batched_overlay_deferred
                     || !matches!(self.batched_overlay_mode, ProbeLanePlan::Decline))
@@ -1809,6 +1876,8 @@ impl Operator for NestedLoopJoinOperator {
                 // does. Multi-ledger eager rows also need `IriMatch`
                 // provenance, which only the per-row path stamps.
                 && !(ctx.eager_materialization && ctx.is_multi_ledger())
+                // The pair lane does not decode what it emits.
+                && !(ctx.eager_materialization && self.batched_pair_eligible)
                 // The batched lanes read one graph's leaves (`binary_g_id`'s).
                 && ctx.reads_exactly_one_graph()
                 // Object-batched path currently emits `Binding::EncodedSid` for the new
@@ -1837,6 +1906,21 @@ impl Operator for NestedLoopJoinOperator {
                     crate::fast_path_outcome::FastPathOutcome::Proceed,
                 );
             }
+            if self.batched_pair_eligible {
+                use crate::fast_path_outcome::{
+                    stamp_fast_path, FastPathFallback, FastPathOutcome,
+                };
+                stamp_fast_path(
+                    BATCHED_PAIR_JOIN_SITE,
+                    if use_batched {
+                        FastPathOutcome::Proceed
+                    } else if !pair_lane {
+                        FastPathOutcome::Fallback(FastPathFallback::KillSwitch)
+                    } else {
+                        FastPathOutcome::Fallback(FastPathFallback::GateDeclined)
+                    },
+                );
+            }
             self.logged_runtime_mode = true;
         }
         // Over a union of graphs of one ledger the one-graph lanes stand
@@ -1859,6 +1943,12 @@ impl Operator for NestedLoopJoinOperator {
         // Process until we have output or exhaust input
         loop {
             ctx.check_cancelled()?;
+            if let Some(mut stream) = self.wildcard_stream.take() {
+                if let Some(batch) = stream.next_batch(self, ctx)? {
+                    self.wildcard_stream = Some(stream);
+                    return Ok(trim_batch(&self.out_schema, batch));
+                }
+            }
             // 1. Pre-built output from batched flush
             if let Some(batch) = self.batched_output.pop_front() {
                 return Ok(trim_batch(&self.out_schema, batch));
@@ -1873,6 +1963,27 @@ impl Operator for NestedLoopJoinOperator {
                 continue;
             }
 
+            // Replay one batch at a time through the existing combination and
+            // inline-expression path. Duplicate rows and output backpressure
+            // have exactly the same handling as a freshly opened scan.
+            if let Some(index) = self.active_replay_batch {
+                let batch = self.right_replay.as_ref().and_then(|r| r.batch(index));
+                if let Some(batch) = batch {
+                    self.active_replay_batch = Some(index + 1);
+                    self.pending_output.push_back((
+                        self.active_right_batch_ref
+                            .clone()
+                            .expect("replay left batch"),
+                        self.active_right_left_row,
+                        batch,
+                    ));
+                } else {
+                    self.active_replay_batch = None;
+                    self.active_right_batch_ref = None;
+                }
+                continue;
+            }
+
             // 3. Resume an in-flight right scan for the current left row.
             if let Some(scan) = &mut self.active_right_scan {
                 ctx.check_cancelled()?;
@@ -1881,6 +1992,14 @@ impl Operator for NestedLoopJoinOperator {
 
                 match next {
                     Some(batch) if !batch.is_empty() => {
+                        if let Some(replay) = &mut self.right_replay {
+                            if !replay.record(&batch) {
+                                self.right_replay = None;
+                                tracing::debug!(
+                                    "independent scan replay declined at capacity or binding guard"
+                                );
+                            }
+                        }
                         let batch_ref = self
                             .active_right_batch_ref
                             .clone()
@@ -1894,6 +2013,9 @@ impl Operator for NestedLoopJoinOperator {
                     }
                     Some(_) => continue,
                     None => {
+                        if let Some(replay) = &mut self.right_replay {
+                            replay.finish();
+                        }
                         if let Some(mut scan) = self.active_right_scan.take() {
                             scan.close();
                         }
@@ -1979,11 +2101,15 @@ impl Operator for NestedLoopJoinOperator {
                 // - Subject-batched: key is subject s_id (bound to right subject).
                 // - Object-batched: key is the object's (o_type, o_key) (bound to right object).
                 let left_col = self.batched_left_col();
-                let object_lane = self.batched_object_eligible;
+                // The wildcard cursor reads refs only.
+                let object_lane = self.object_lane_keys();
+                let mut pair_object = None;
                 let resolved: Option<LaneKey> = {
                     let left_batch = self.current_left_batch.as_ref().unwrap();
                     let binding = left_batch.get_by_col(left_row, left_col);
-                    if self.batched_overlay_deferred && key_reads_dictionary(binding, object_lane) {
+                    let key = if self.batched_overlay_deferred
+                        && key_reads_dictionary(binding, object_lane)
+                    {
                         // The deferred plan may send these rows per-row,
                         // which never reads the id.
                         self.batched_keys_unresolved = true;
@@ -1993,12 +2119,31 @@ impl Operator for NestedLoopJoinOperator {
                             .eager_materialization
                             .then_some(&mut self.batched_key_memo);
                         resolve_lane_key(ctx, memo, binding, object_lane)
-                    }
+                    };
+                    key.filter(|_| {
+                        // The pair join matches a reference object by id; any
+                        // other object (a literal, unbound) keeps the per-row
+                        // path and its term rules.
+                        if !self.batched_pair_eligible {
+                            return true;
+                        }
+                        pair_object =
+                            match left_batch.get_by_col(left_row, self.object_left_col.unwrap()) {
+                                object @ (Binding::EncodedSid { .. } | Binding::Sid { .. }) => {
+                                    resolve_left_key(ctx, None, object)
+                                }
+                                _ => None,
+                            };
+                        pair_object.is_some()
+                    })
                 };
 
                 if let Some(key) = resolved {
                     let batch_idx = self.ensure_current_batch_stored();
                     self.batched_accumulator.push((batch_idx, left_row, key));
+                    if let Some(object) = pair_object {
+                        self.batched_pair_objects.push(object);
+                    }
                     if self.batched_accumulator.len() >= self.flush_schedule.size() {
                         ctx.check_cancelled()?;
                         self.flush_batched_accumulator_for_ctx(ctx, false).await?;
@@ -2014,6 +2159,20 @@ impl Operator for NestedLoopJoinOperator {
             } else {
                 // Non-batched path: existing per-row join
                 let batch_idx = self.ensure_current_batch_stored();
+                if self
+                    .right_replay
+                    .as_ref()
+                    .is_some_and(replay::ScanReplay::is_complete)
+                {
+                    self.active_replay_batch = Some(0);
+                    self.active_right_batch_ref = Some(BatchRef::Stored(batch_idx));
+                    self.active_right_left_row = left_row;
+                    if !self.logged_replay {
+                        tracing::debug!("independent scan replay engaged");
+                        self.logged_replay = true;
+                    }
+                    continue;
+                }
                 self.open_per_row_scan(ctx, batch_idx, left_row, cached_view.as_ref())
                     .await?;
             }
@@ -2021,6 +2180,47 @@ impl Operator for NestedLoopJoinOperator {
     }
 
     async fn drain_count(&mut self, ctx: &ExecutionContext<'_>) -> Result<Option<u64>> {
+        // Only a fresh stream can be counted as a product. Once next_batch has
+        // run, the remaining rows may start in the middle of a driving row.
+        // Pair-dependent FILTER/BIND expressions must use normal row evaluation.
+        if self.state == OperatorState::Open
+            && !self.logged_runtime_mode
+            && self.inline_ops.is_empty()
+            && self.independent_scan_eligible(ctx)
+        {
+            ctx.check_cancelled()?;
+            let left_count = crate::operator::count_operator(self.left.as_mut(), ctx).await?;
+            let right_count = if left_count == 0 {
+                0
+            } else {
+                let mut right = make_right_scan(
+                    self.right_pattern.clone(),
+                    self.object_bounds.clone(),
+                    self.right_emit,
+                    Vec::new(),
+                    self.right_index_hint,
+                    None,
+                    self.mode,
+                    self.hide_list_members,
+                );
+                right.open(ctx).await?;
+                let count = crate::operator::count_operator(right.as_mut(), ctx).await;
+                right.close();
+                count?
+            };
+            let count = left_count
+                .checked_mul(right_count)
+                .ok_or_else(|| QueryError::execution("COUNT(*) overflow in independent join"))?;
+            ctx.check_cancelled()?;
+            self.right_replay = None;
+            self.state = OperatorState::Exhausted;
+            tracing::debug!(
+                left_count,
+                right_count,
+                "independent join count product engaged"
+            );
+            return Ok(Some(count));
+        }
         // Reuse the regular driver and all its runtime admission/fallback
         // rules. Only subject probes without BIND on joined rows avoid emission.
         if !self.state.can_next()
@@ -2129,6 +2329,9 @@ impl Operator for NestedLoopJoinOperator {
 
     fn close(&mut self) {
         self.left.close();
+        self.right_replay = None;
+        self.active_replay_batch = None;
+        self.wildcard_stream = None;
         self.current_left_batch = None;
         self.current_left_batch_stored_idx = None;
         self.pending_output.clear();
@@ -2375,7 +2578,7 @@ impl NestedLoopJoinOperator {
     /// the per-row path, as they would have when accumulated.
     fn resolve_accumulated_keys(&mut self, ctx: &ExecutionContext<'_>) {
         let left_col = self.batched_left_col();
-        let object_lane = self.batched_object_eligible;
+        let object_lane = self.object_lane_keys();
         let mut memo = ctx
             .eager_materialization
             .then_some(&mut self.batched_key_memo);
@@ -2397,10 +2600,17 @@ impl NestedLoopJoinOperator {
             });
     }
 
+    /// Whether left rows key the bound-object lane's literal and term objects.
+    /// The wildcard cursor reads refs only.
+    fn object_lane_keys(&self) -> bool {
+        self.batched_object_eligible && self.wildcard_direction.is_none()
+    }
+
     /// Hand the accumulated rows to the per-row path. Their stored batches
     /// stay: the backlog drains before another flush can clear them.
     fn reroute_accumulator_per_row(&mut self) {
         self.batched_keys_unresolved = false;
+        self.batched_pair_objects.clear();
         self.per_row_backlog.extend(
             self.batched_accumulator
                 .drain(..)
@@ -2454,6 +2664,11 @@ impl NestedLoopJoinOperator {
         }
 
         let accum_len = self.batched_accumulator.len();
+        if let Some(direction) = self.wildcard_direction {
+            self.wildcard_stream = Some(wildcard::WildcardJoin::new(self, ctx));
+            tracing::debug!(?direction, accum_len, "batched wildcard join engaged");
+            return Ok(());
+        }
         if self.batched_object_eligible {
             self.flush_batched_object_accumulator_binary(ctx)
                 .instrument(tracing::debug_span!(
@@ -2467,6 +2682,15 @@ impl NestedLoopJoinOperator {
             self.flush_batched_exists_accumulator_binary(ctx)
                 .instrument(tracing::debug_span!(
                     "join_flush_batched_exists_binary",
+                    accum_len,
+                    batch_size = ctx.batch_size,
+                    to_t = ctx.to_t,
+                ))
+                .await
+        } else if self.batched_pair_eligible {
+            self.flush_batched_pair_accumulator_binary(ctx)
+                .instrument(tracing::debug_span!(
+                    "join_flush_batched_pair_binary",
                     accum_len,
                     batch_size = ctx.batch_size,
                     to_t = ctx.to_t,
@@ -2487,6 +2711,7 @@ impl NestedLoopJoinOperator {
     /// Clear all batched accumulator state after a flush or early return.
     fn clear_batched_state(&mut self) {
         self.batched_accumulator.clear();
+        self.batched_pair_objects.clear();
         // Backlog rows still read their stored batches; the backlog drains
         // before any further left row, so the next flush clears them.
         if self.per_row_backlog.is_empty() {
@@ -2576,6 +2801,11 @@ impl NestedLoopJoinOperator {
                         && member.to_t() == certified.to_t() => {}
                 _ => return decline(FastPathFallback::StoreMismatch),
             }
+            // A pooled member has only the subject lane, as a pooled graph
+            // has on its own (`compute_batched_overlay_mode`).
+            if !self.batched_eligible && store.is_pooled(member_ctx.binary_g_id) {
+                return decline(FastPathFallback::GateDeclined);
+            }
             // `Encoded`: the union variant emits encoded rows and never runs
             // under eager materialization (declined above).
             let plan = if self.batched_object_eligible {
@@ -2617,12 +2847,53 @@ impl NestedLoopJoinOperator {
             Some(pred) => &[pred],
             None => &[],
         };
-        if let Some(plan) =
-            crate::fast_path_common::probe_lane_admission(ctx, preds, self.batched_lane_output())
-        {
+        // A pooled graph has only the subject lane, read from the pooled GSPO,
+        // and only where persisted rows are the whole answer.
+        if crate::fast_path_common::active_graph_pooled(ctx) {
+            let subject_lane_only = self.batched_eligible
+                && !self.batched_object_eligible
+                && !self.batched_exists_eligible
+                && !self.batched_pair_eligible
+                && self.wildcard_direction.is_none();
+            return Ok(if subject_lane_only {
+                crate::fast_path_common::pooled_probe_lane(ctx, preds)
+            } else {
+                ProbeLanePlan::Decline
+            });
+        }
+        let admitted =
+            crate::fast_path_common::probe_lane_admission(ctx, preds, self.batched_lane_output());
+        if self.wildcard_direction.is_some() {
+            // The shared cursor reads persisted state only. Keep the first
+            // query lane restricted to HEAD, one ledger/graph, and no novelty.
+            return Ok(
+                if !matches!(admitted, Some(ProbeLanePlan::Decline))
+                    && !crate::fast_paths_disabled()
+                    && self.mode.is_current()
+                    && ctx.from_t.is_none()
+                    && !ctx.is_multi_ledger()
+                    && !ctx.eager_materialization
+                    && !ctx.reasoning_active
+                    && matches!(ctx.active_graphs(), ActiveGraphs::Single)
+                    && ctx.overlay_free_single_graph()
+                    && ctx
+                        .binary_store
+                        .as_ref()
+                        .is_some_and(|s| ctx.to_t >= s.max_t())
+                {
+                    ProbeLanePlan::Clean
+                } else {
+                    ProbeLanePlan::Decline
+                },
+            );
+        }
+        if let Some(plan) = admitted {
             return Ok(plan);
         }
-        if !(self.batched_eligible || self.batched_object_eligible || self.batched_exists_eligible)
+        if !(self.batched_eligible
+            || self.batched_object_eligible
+            || self.batched_exists_eligible
+            || self.batched_pair_eligible)
         {
             return Ok(ProbeLanePlan::Decline);
         }
@@ -2753,11 +3024,169 @@ impl NestedLoopJoinOperator {
             o_key: u64::MAX,
             p_id,
             t: u32::MAX,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             o_type: u16::MAX,
             g_id: _g_id,
         };
         branch.find_leaves_in_range(&min_key, &max_key, cmp)
+    }
+
+    /// GSPO leaves holding graph `g_id`'s rows for subjects in
+    /// `[min_s_id, max_s_id]`.
+    fn find_gspo_leaf_range(
+        branch: &fluree_db_binary_index::BranchManifest,
+        g_id: GraphId,
+        min_s_id: u64,
+        max_s_id: u64,
+    ) -> std::ops::Range<usize> {
+        use fluree_db_binary_index::format::run_record_v2::{cmp_v2_g_spot, RunRecordV2};
+        let key = |s_id: u64, low: bool| RunRecordV2 {
+            s_id: SubjectId::from_u64(s_id),
+            o_key: if low { 0 } else { u64::MAX },
+            p_id: if low { 0 } else { u32::MAX },
+            t: if low { 0 } else { u32::MAX },
+            o_i: if low { 0 } else { u64::MAX },
+            o_type: if low { 0 } else { u16::MAX },
+            g_id,
+        };
+        branch.find_leaves_in_range(&key(min_s_id, true), &key(max_s_id, false), cmp_v2_g_spot)
+    }
+
+    /// [`Self::scan_matches`] for a pooled graph: within GSPO the graph's rows
+    /// are one run ordered by subject, so each leaflet narrows to the graph by
+    /// its graph column and the predicate is checked per row. Persisted rows
+    /// only: the lane admits a pooled graph only overlay-free at the index's
+    /// `t`.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_matches_pooled(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        store: &BinaryIndexStore,
+        branch: &fluree_db_binary_index::BranchManifest,
+        leaf_range: std::ops::Range<usize>,
+        p_id: u32,
+        g_id: GraphId,
+        unique_s_ids: &[u64],
+        s_id_to_accum: &FxHashMap<u64, Vec<usize>>,
+        dict_overlay: &Option<crate::dict_overlay::DictOverlay>,
+        on_match: &mut dyn FnMut(SubjectMatch<'_>) -> Result<()>,
+    ) -> Result<()> {
+        use fluree_db_binary_index::format::run_record_v2::read_ordered_key_v2;
+        use fluree_db_binary_index::RunSortOrder;
+
+        let (Some(&s_min), Some(&s_max)) = (unique_s_ids.first(), unique_s_ids.last()) else {
+            return Ok(());
+        };
+        let proj = fluree_db_binary_index::ColumnProjection::all();
+        for leaf_idx in leaf_range {
+            ctx.check_cancelled()?;
+            let leaf = prepare_leaf_for_scan(store, &branch.leaves[leaf_idx], false)?;
+            for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
+                if entry.row_count == 0 {
+                    continue;
+                }
+                let first = read_ordered_key_v2(RunSortOrder::Gspo, &entry.first_key);
+                let last = read_ordered_key_v2(RunSortOrder::Gspo, &entry.last_key);
+                if (first.g_id, first.s_id.as_u64()) > (g_id, s_max)
+                    || (last.g_id, last.s_id.as_u64()) < (g_id, s_min)
+                {
+                    continue;
+                }
+                ctx.check_cancelled()?;
+                let batch = leaf.load_leaflet(store, leaflet_idx, &proj, None, &ctx.tracker)?;
+                let key = |i: usize| (batch.g_id.get_or(i, 0), batch.s_id.get(i));
+                let start = partition_rows(batch.row_count, |i| key(i) < (g_id, s_min));
+                let end = partition_rows(batch.row_count, |i| key(i) <= (g_id, s_max));
+                for row in start..end {
+                    if batch.p_id.get_or(row, 0) != p_id {
+                        continue;
+                    }
+                    let s_id = batch.s_id.get(row);
+                    let Some(accum_indices) = s_id_to_accum.get(&s_id) else {
+                        continue;
+                    };
+                    let o_type_val = entry
+                        .o_type_const
+                        .unwrap_or_else(|| batch.o_type.get_or(row, 0));
+                    let o_key_val = batch.o_key.get(row);
+                    let o_i_val = batch.o_i.get_or(row, LIST_INDEX_NONE);
+                    if !self.batched_row_matches_object_bounds(
+                        store, g_id, p_id, o_type_val, o_key_val,
+                    )? {
+                        continue;
+                    }
+                    let obj_binding = if o_type_val == OType::IRI_REF.as_u16()
+                        || o_type_val == OType::BLANK_NODE.as_u16()
+                    {
+                        Binding::encoded_sid(o_key_val)
+                    } else {
+                        build_probe_object_binding(
+                            ctx,
+                            store,
+                            dict_overlay.as_ref(),
+                            p_id,
+                            o_type_val,
+                            o_key_val,
+                            o_i_val,
+                            batch.t.get_or(row, 0) as i64,
+                        )?
+                    };
+                    on_match(SubjectMatch {
+                        s_id,
+                        accum: accum_indices,
+                        object: &obj_binding,
+                        o_i: o_i_val,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a subject probe of `p_id` over `unique_s_ids` (sorted, non-empty)
+    /// reads graph `g_id` under `plan`: a pooled graph's run of the pooled
+    /// GSPO, otherwise the graph's PSOT leaves. `None` when the graph has no
+    /// PSOT branch, so holds nothing for the probe; a merge over one is
+    /// refused ([`branch_or_none`]).
+    fn one_graph_subject_source<'s>(
+        store: &'s BinaryIndexStore,
+        g_id: GraphId,
+        p_id: u32,
+        unique_s_ids: &[u64],
+        plan: &ProbeLanePlan,
+    ) -> Result<Option<SubjectProbeSource<'s>>> {
+        use fluree_db_binary_index::RunSortOrder;
+        let (s_min, s_max) = (
+            unique_s_ids[0],
+            *unique_s_ids.last().expect("non-empty probe"),
+        );
+        // One reconciler per flush: probed keys recur across flushes with new
+        // left rows, so consumed-state must not outlive this flush.
+        let probe_ops = match plan {
+            ProbeLanePlan::Merge(ops) => ProbeOps::new(ops.clone()),
+            _ => None,
+        };
+        if store.is_pooled(g_id) {
+            let branch = store
+                .pool_branch(RunSortOrder::Gspo)
+                .ok_or_else(|| QueryError::Internal("pooled GSPO index not found".into()))?;
+            return Ok(Some(SubjectProbeSource::One {
+                branch,
+                leaf_range: Self::find_gspo_leaf_range(branch, g_id, s_min, s_max),
+                pooled_graph: Some(g_id),
+                probe_ops,
+            }));
+        }
+        let merging = matches!(plan, ProbeLanePlan::Merge(_));
+        let Some(branch) = branch_or_none(store, g_id, RunSortOrder::Psot, merging)? else {
+            return Ok(None);
+        };
+        Ok(Some(SubjectProbeSource::One {
+            branch,
+            leaf_range: Self::find_psot_leaf_range(branch, g_id, p_id, s_min, s_max),
+            pooled_graph: None,
+            probe_ops,
+        }))
     }
 
     /// Phase 4, from wherever the probe reads ([`SubjectProbeSource`]).
@@ -2777,6 +3206,7 @@ impl NestedLoopJoinOperator {
             SubjectProbeSource::One {
                 branch,
                 leaf_range,
+                pooled_graph,
                 probe_ops,
             } => self.scan_matches(
                 ctx,
@@ -2784,6 +3214,7 @@ impl NestedLoopJoinOperator {
                 branch,
                 leaf_range.clone(),
                 p_id,
+                *pooled_graph,
                 unique_s_ids,
                 s_id_to_accum,
                 dict_overlay,
@@ -2816,7 +3247,6 @@ impl NestedLoopJoinOperator {
         plans: &[ProbeLanePlan],
         on_match: &mut dyn FnMut(SubjectMatch<'_>) -> Result<()>,
     ) -> Result<()> {
-        use fluree_db_binary_index::RunSortOrder;
         let ActiveGraphs::Many(graphs) = ctx.active_graphs() else {
             return Err(QueryError::Internal(
                 "a union probe ran without the union's graphs".into(),
@@ -2825,36 +3255,27 @@ impl NestedLoopJoinOperator {
         let mut matches: Vec<UnionMatch> = Vec::new();
         for (member, (graph, plan)) in graphs.iter().zip(plans).enumerate() {
             let member_ctx = ctx.with_graph_ref(graph);
-            // A member with no branch holds nothing for the probe, and a merge
-            // over one is refused ([`branch_or_none`]), as on one graph.
-            let merging = matches!(plan, ProbeLanePlan::Merge(_));
-            let Some(branch) =
-                branch_or_none(store, member_ctx.binary_g_id, RunSortOrder::Psot, merging)?
+            // A member with no branch holds nothing for the probe, as on one
+            // graph.
+            let Some(mut source) = Self::one_graph_subject_source(
+                store,
+                member_ctx.binary_g_id,
+                p_id,
+                unique_s_ids,
+                plan,
+            )?
             else {
                 continue;
             };
-            let leaf_range = Self::find_psot_leaf_range(
-                branch,
-                member_ctx.binary_g_id,
-                p_id,
-                unique_s_ids[0],
-                *unique_s_ids.last().expect("non-empty probe"),
-            );
             let dict_overlay = make_dict_overlay(&member_ctx, store);
-            let mut probe_ops = match plan {
-                ProbeLanePlan::Merge(ops) => ProbeOps::new(ops.clone()),
-                _ => None,
-            };
-            self.scan_matches(
+            self.probe_subjects(
                 &member_ctx,
                 store,
-                branch,
-                leaf_range,
                 p_id,
                 unique_s_ids,
                 s_id_to_accum,
                 &dict_overlay,
-                probe_ops.as_mut(),
+                &mut source,
                 &mut |m| {
                     matches.push(UnionMatch::new(m.s_id, member, m.object, m.o_i));
                     Ok(())
@@ -2903,6 +3324,7 @@ impl NestedLoopJoinOperator {
         branch: &fluree_db_binary_index::BranchManifest,
         leaf_range: std::ops::Range<usize>,
         p_id: u32,
+        pooled_graph: Option<GraphId>,
         unique_s_ids: &[u64],
         s_id_to_accum: &FxHashMap<u64, Vec<usize>>,
         dict_overlay: &Option<crate::dict_overlay::DictOverlay>,
@@ -2923,6 +3345,22 @@ impl NestedLoopJoinOperator {
         // when it skips nothing; such a probe opens every leaf in range.
         let check_leaves = unique_s_ids.len() < 2 * leaf_range.len();
 
+        if let Some(g_id) = pooled_graph {
+            debug_assert!(probe_ops.is_none(), "pooled subject lane runs overlay-free");
+            return self.scan_matches_pooled(
+                ctx,
+                store,
+                branch,
+                leaf_range,
+                p_id,
+                g_id,
+                unique_s_ids,
+                s_id_to_accum,
+                dict_overlay,
+                on_match,
+            );
+        }
+
         for leaf_idx in leaf_range {
             ctx.check_cancelled()?;
             let leaf_entry = &branch.leaves[leaf_idx];
@@ -2934,7 +3372,7 @@ impl NestedLoopJoinOperator {
             leaves_opened += 1;
             let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
 
-            for (leaflet_idx, entry) in leaf.dir.entries.iter().enumerate() {
+            for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
                 ctx.check_cancelled()?;
                 // An empty-after-retract leaflet (`row_count == 0`) is preserved
                 // by the indexer for time-travel replay. Skip only when there is
@@ -2949,7 +3387,12 @@ impl NestedLoopJoinOperator {
                 if entry.p_const.is_some() && entry.p_const != Some(p_id) {
                     continue;
                 }
-                if !psot_leaflet_may_hold_subjects(entry, p_id, unique_s_ids, needs_history_replay)
+                if !needs_history_replay
+                    && !entry.may_hold_keys(
+                        fluree_db_binary_index::RunSortOrder::Psot,
+                        Some(p_id),
+                        unique_s_ids,
+                    )
                 {
                     continue;
                 }
@@ -2962,7 +3405,8 @@ impl NestedLoopJoinOperator {
                 let o_type_const = entry.o_type_const_for(needs_history_replay);
                 ctx.check_cancelled()?;
 
-                let (p_start, p_end) = psot_p_run(entry, &batch, p_id, needs_history_replay);
+                let (p_start, p_end) =
+                    psot_predicate_run(&batch, entry, p_id, needs_history_replay);
                 if p_start == p_end {
                     continue;
                 }
@@ -2978,28 +3422,28 @@ impl NestedLoopJoinOperator {
                 // Stream matched rows straight into the object-decode + on_match
                 // path in PSOT `(p_id, s_id, ...)` order — no per-leaflet `matches`
                 // Vec to allocate, grow, and replay.
+                let mut runs = SubjectRuns::new(&batch, p_start, p_end);
                 for &s_id in &unique_s_ids[subj_start..subj_end] {
                     let Some(accum_indices) = s_id_to_accum.get(&s_id) else {
                         continue;
                     };
-                    let row_start = lower_bound_s_id(&batch, p_start, p_end, s_id);
-                    let row_end = upper_bound_s_id(&batch, p_start, p_end, s_id);
-                    if row_start == row_end {
+                    let rows = runs.next_run(s_id);
+                    if rows.is_empty() {
                         continue;
                     }
                     // One window of this subject's novelty ops per (leaflet,
                     // subject); empty (the common case) keeps the row loop free
                     // of per-row overlay work.
                     let probe_window = probe_ops
-                        .as_ref()
+                        .as_mut()
                         .map(|p| p.subject_window(s_id))
                         .filter(|w| !w.is_empty());
-                    for row in row_start..row_end {
+                    for row in rows {
                         matched_rows += 1;
                         let o_type_val =
                             o_type_const.unwrap_or_else(|| batch.o_type.get_or(row, 0));
                         let o_key_val = batch.o_key.get(row);
-                        let o_i_val = batch.o_i.get_or(row, u32::MAX);
+                        let o_i_val = batch.o_i.get_or(row, LIST_INDEX_NONE);
                         if let (Some(probe), Some(win)) = (probe_ops.as_mut(), &probe_window) {
                             if probe.base_row_fate(win, p_id, o_type_val, o_key_val, o_i_val)
                                 == RowFate::Drop
@@ -3270,8 +3714,6 @@ impl NestedLoopJoinOperator {
     /// This avoids opening/decompressing leaflets once per subject, which can be
     /// catastrophically slow for large left batches.
     async fn flush_batched_accumulator_binary(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
-        use fluree_db_binary_index::RunSortOrder;
-
         if self.batched_accumulator.is_empty() {
             return Ok(());
         }
@@ -3299,37 +3741,21 @@ impl NestedLoopJoinOperator {
         }
         let mut source = match self.union_plans() {
             Some(union) => SubjectProbeSource::Union(union),
-            None => {
-                // A graph the index has no PSOT branch for holds nothing for
-                // the probe, so its left rows (from novelty) match nothing.
-                // A merge over one is refused ([`branch_or_none`]).
-                let merging = matches!(self.batched_overlay_mode, ProbeLanePlan::Merge(_));
-                let Some(branch) =
-                    branch_or_none(&store, ctx.binary_g_id, RunSortOrder::Psot, merging)?
-                else {
+            // A graph the index has no PSOT branch for holds nothing for the
+            // probe, so its left rows (from novelty) match nothing.
+            None => match Self::one_graph_subject_source(
+                &store,
+                ctx.binary_g_id,
+                p_id,
+                &unique_s_ids,
+                &self.batched_overlay_mode,
+            )? {
+                Some(source) => source,
+                None => {
                     self.clear_batched_state();
                     return Ok(());
-                };
-                let leaf_range = Self::find_psot_leaf_range(
-                    branch,
-                    ctx.binary_g_id,
-                    p_id,
-                    unique_s_ids[0],
-                    *unique_s_ids.last().unwrap(),
-                );
-                // One reconciler per flush: probed keys recur across flushes
-                // with new left rows, so consumed-state must not outlive this
-                // flush.
-                let probe_ops = match &self.batched_overlay_mode {
-                    ProbeLanePlan::Merge(ops) => ProbeOps::new(ops.clone()),
-                    _ => None,
-                };
-                SubjectProbeSource::One {
-                    branch,
-                    leaf_range,
-                    probe_ops,
                 }
-            }
+            },
         };
 
         // Phase 4+5: Scan leaves, scatter matches by accumulator position, emit
@@ -4050,6 +4476,98 @@ impl NestedLoopJoinOperator {
         }
         Ok(())
     }
+
+    /// Batched subject–object pair join: count each accumulated row's
+    /// `(subject, object)` pair in PSOT and emit the row once per live
+    /// matching flake, as the per-row scan would (list positions repeat a
+    /// pair; duplicate left rows each emit).
+    async fn flush_batched_pair_accumulator_binary(
+        &mut self,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<()> {
+        if self.batched_accumulator.is_empty() {
+            return Ok(());
+        }
+        debug_assert_eq!(
+            self.batched_accumulator.len(),
+            self.batched_pair_objects.len()
+        );
+        let store = ctx.binary_store.as_ref().unwrap().clone();
+        let entry_pairs: Vec<(u64, u64)> = self
+            .batched_accumulator
+            .iter()
+            .zip(&self.batched_pair_objects)
+            .map(|(&(_, _, (_, s_id)), &o_id)| (s_id, o_id))
+            .collect();
+        let mut pairs = entry_pairs.clone();
+        pairs.sort_unstable();
+        pairs.dedup();
+
+        let mut probe_ops = match &self.batched_overlay_mode {
+            ProbeLanePlan::Merge(ops) => ProbeOps::new(ops.clone()),
+            _ => None,
+        };
+        let PairProbe {
+            counts,
+            leaves_opened,
+            leaflets_loaded,
+        } = batched_pair_probe_binary(
+            ctx,
+            &store,
+            self.batched_predicate
+                .as_ref()
+                .expect("batched predicate set"),
+            &pairs,
+            probe_ops.as_mut(),
+        )?;
+
+        let mut scatter: Vec<Vec<Vec<Binding>>> = vec![Vec::new(); entry_pairs.len()];
+        let mut matched_rows: u64 = 0;
+        for (accum_idx, pair) in entry_pairs.iter().enumerate() {
+            let at = pairs
+                .binary_search(pair)
+                .expect("pair of an accumulated row");
+            if counts[at] == 0 {
+                continue;
+            }
+            let (batch_idx, row_idx, _) = self.batched_accumulator[accum_idx];
+            let left_batch = self.stored_left_batches.get(batch_idx).ok_or_else(|| {
+                QueryError::Internal("batched pair join: left batch missing".into())
+            })?;
+            for _ in 0..counts[at] {
+                let mut combined = Vec::with_capacity(self.combined_schema.len());
+                for col in 0..self.left_schema.len() {
+                    combined.push(left_batch.get_by_col(row_idx, col).clone());
+                }
+                if !apply_inline(
+                    &self.inline_ops,
+                    &self.combined_schema,
+                    &mut combined,
+                    Some(ctx),
+                )? {
+                    continue;
+                }
+                scatter[accum_idx].push(combined);
+                matched_rows += 1;
+            }
+        }
+        if let Some(probe) = &probe_ops {
+            tracing::debug!(
+                dropped_rows = probe.dropped_rows,
+                injected_rows = probe.injected_rows,
+                "join batched pair flush merged novelty overlay"
+            );
+        }
+        tracing::debug!(
+            accum_len = entry_pairs.len(),
+            pairs = pairs.len(),
+            leaves_opened,
+            leaflets_loaded,
+            matched_rows,
+            "join batched pair flush complete"
+        );
+        self.emit_scatter_to_output(scatter, ctx.batch_size)
+    }
 }
 
 fn term_matches_probe_value(
@@ -4120,9 +4638,9 @@ fn key_reads_dictionary(binding: &Binding, object_lane: bool) -> bool {
 ///
 /// A ref keys its subject id. The bound-object lane also keys a string term —
 /// `"abc"`, `"abc"@en`, `"abc"^^ex:custom` — on the exact `(o_type, o_key)` the
-/// per-row scan seeks for it, so the two read the same rows. Every other
-/// literal matches across datatypes there (`1` joins `1.0`) and has no single
-/// key.
+/// per-row scan seeks for it, so the two read the same rows, and a triple-term
+/// handle on its handle, as overlay ops key it. Every other literal matches
+/// across datatypes there (`1` joins `1.0`) and has no single key.
 fn resolve_lane_key(
     ctx: &ExecutionContext<'_>,
     memo: Option<&mut FxHashMap<Sid, Option<u64>>>,
@@ -4131,6 +4649,12 @@ fn resolve_lane_key(
 ) -> Option<LaneKey> {
     use fluree_db_core::o_type::OType;
     match binding {
+        // Per row the scan would decode the term only to re-derive its handle.
+        Binding::EncodedLit { o_kind, o_key, .. }
+            if object_lane && *o_kind == ObjKind::TRIPLE_TERM.as_u8() =>
+        {
+            Some((OType::TRIPLE_TERM.as_u16(), *o_key))
+        }
         Binding::EncodedLit {
             o_kind,
             o_key,
@@ -4188,7 +4712,7 @@ fn subject_lane_object_binding(
     p_id: u32,
     o_type: u16,
     o_key: u64,
-    o_i: u32,
+    o_i: u64,
     t: i64,
 ) -> Result<Binding> {
     use fluree_db_core::o_type::OType;
@@ -4227,7 +4751,7 @@ fn build_probe_object_binding(
     p_id: u32,
     o_type_val: u16,
     o_key_val: u64,
-    o_i: u32,
+    o_i: u64,
     t: i64,
 ) -> Result<Binding> {
     if let Some(binding) =
@@ -4292,6 +4816,29 @@ fn decode_overlay_object(
                 ov.resolve_string_value(o_key as u32)
                     .map_err(|e| decode_err("resolve_string_value", &e))?,
             ),
+            // A generic duration's key is the string id of its canonical
+            // lexical form, which novelty may hold; parsed as the store's
+            // decoder parses it.
+            (DecodeKind::Duration, Some(ov)) => {
+                let lexical = ov
+                    .resolve_string_value(o_key as u32)
+                    .map_err(|e| decode_err("resolve_string_value", &e))?;
+                match fluree_db_core::temporal::Duration::parse(&lexical) {
+                    Ok(d) => FlakeValue::Duration(Box::new(d)),
+                    Err(_) => FlakeValue::String(lexical),
+                }
+            }
+            (DecodeKind::TripleTermDict, _)
+                if fluree_db_core::triple_term::novelty_term_index(o_key).is_some() =>
+            {
+                let term = fluree_db_core::triple_term::novelty_term_index(o_key)
+                    .zip(ctx.dict_novelty.as_ref())
+                    .and_then(|(index, dn)| dn.terms.resolve(index))
+                    .ok_or_else(|| {
+                        decode_err("novelty term", &format!("no term for handle {o_key:#x}"))
+                    })?;
+                FlakeValue::TripleTerm(Box::new(term.clone()))
+            }
             _ => store
                 .decode_value_v3(o_type, o_key, p_id, ctx.binary_g_id)
                 .map_err(|e| decode_err("decode_value_v3", &e))?,
@@ -4400,7 +4947,7 @@ pub(crate) fn for_each_object_probe_match(
     // wrong rows with no error.
     debug_assert!(
         store
-            .branch_for_order(ctx.binary_g_id, RunSortOrder::Post)
+            .dedicated_branch(ctx.binary_g_id, RunSortOrder::Post)
             .is_some_and(|post| std::ptr::eq(&**post, branch)),
         "bound-object probe walk handed a branch that is not the graph's POST branch"
     );
@@ -4414,7 +4961,7 @@ pub(crate) fn for_each_object_probe_match(
     let mut live: Vec<u64> = Vec::new();
     let (p_id, o_type) = want;
     let cmp = cmp_v2_for_order(RunSortOrder::Post);
-    let key = |o_key: u64, o_i: u32, s_id: u64| RunRecordV2 {
+    let key = |o_key: u64, o_i: u64, s_id: u64| RunRecordV2 {
         s_id: SubjectId(s_id),
         o_key,
         p_id,
@@ -4425,7 +4972,7 @@ pub(crate) fn for_each_object_probe_match(
     };
     let leaves = branch.find_leaves_in_range(
         &key(first_obj, 0, 0),
-        &key(last_obj, u32::MAX, u64::MAX),
+        &key(last_obj, LIST_INDEX_NONE, u64::MAX),
         cmp,
     );
 
@@ -4479,7 +5026,7 @@ pub(crate) fn for_each_object_probe_match(
 
         ctx.check_cancelled()?;
         let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
-        for (leaflet_idx, entry) in leaf.dir.entries.iter().enumerate() {
+        for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
             let needs_history_replay = entry.replays_history(replay_to);
             if entry.row_count == 0 && !needs_history_replay {
                 continue;
@@ -4536,7 +5083,7 @@ pub(crate) fn for_each_object_probe_match(
                     live.clear();
                     for row in run {
                         let s_id = batch.s_id.get_or(row, 0);
-                        let o_i = batch.o_i.get_or(row, u32::MAX);
+                        let o_i = batch.o_i.get_or(row, LIST_INDEX_NONE);
                         if probe.base_row_fate(window, s_id, o_i) != RowFate::Drop {
                             live.push(s_id);
                         }
@@ -4615,8 +5162,208 @@ pub(crate) fn for_each_object_probe_match(
     Ok(leaflets_read)
 }
 
+/// A probe's object filter verdicts by stored object, for the objects whose
+/// decode reads a dictionary or an arena. A label check over thousands of
+/// subjects meets one class thousands of times and decodes it once.
+#[derive(Default)]
+struct ObjectVerdicts {
+    seen: FxHashMap<(u16, u64), bool>,
+    hits: usize,
+    distinct_objects: bool,
+}
+
+impl ObjectVerdicts {
+    /// Past this many objects the probe stops remembering new ones.
+    const MAX: usize = 1024;
+
+    fn verdict(
+        &mut self,
+        o_type: u16,
+        o_key: u64,
+        decide: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        if self.distinct_objects || !OType::from_u16(o_type).is_dict_backed() {
+            return decide();
+        }
+        if let Some(&passes) = self.seen.get(&(o_type, o_key)) {
+            self.hits += 1;
+            return Ok(passes);
+        }
+        let passes = decide()?;
+        if self.seen.len() < Self::MAX {
+            self.seen.insert((o_type, o_key), passes);
+        } else if self.hits < Self::MAX {
+            // Nearly every row brought a new object: the lookups buy nothing.
+            self.distinct_objects = true;
+            self.seen = FxHashMap::default();
+        }
+        Ok(passes)
+    }
+}
+
+/// One probed row's emitted object: `None` when the row fails the probe's
+/// object bound or bound term, `Some(None)` when it matches but the object is
+/// not emitted.
+#[allow(clippy::too_many_arguments)]
+fn subject_probe_row_object(
+    ctx: &ExecutionContext<'_>,
+    store: &BinaryIndexStore,
+    params: &SubjectProbeParams<'_>,
+    p_id: u32,
+    batch: &fluree_db_binary_index::ColumnBatch,
+    row: usize,
+    o_type: u16,
+    verdicts: &mut ObjectVerdicts,
+) -> Result<Option<Option<Binding>>> {
+    let o_key = batch.o_key.get(row);
+    if params.object_bounds.is_some() || params.bound_object.is_some() {
+        let passes = verdicts.verdict(o_type, o_key, || {
+            let decoded = store
+                .decode_value_v3(o_type, o_key, p_id, ctx.binary_g_id)
+                .map_err(|e| {
+                    QueryError::Internal(format!(
+                        "decode_value_v3 (batched subject probe filter): {e}"
+                    ))
+                })?;
+            Ok(params
+                .object_bounds
+                .is_none_or(|bounds| bounds.matches_encoded(&decoded, OType::from_u16(o_type)))
+                && params
+                    .bound_object
+                    .is_none_or(|term| term_matches_probe_value(store, term, &decoded)))
+        })?;
+        if !passes {
+            return Ok(None);
+        }
+    }
+    if !params.emit_object {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(build_probe_object_binding(
+        ctx,
+        store,
+        params.dict_overlay,
+        p_id,
+        o_type,
+        o_key,
+        batch.o_i.get_or(row, LIST_INDEX_NONE),
+        batch.t.get_or(row, 0) as i64,
+    )?)))
+}
+
+/// [`batched_subject_probe_binary`] for a pooled graph: the graph's rows are
+/// one run of the pooled GSPO, ordered by subject, so each leaflet narrows to
+/// the graph and the probed subject span, and the predicate is checked per
+/// row. Matches come out ordered by subject, then object, as PSOT's do.
+/// Persisted rows only: the lane admits a pooled graph only overlay-free at
+/// the index's `t`.
+fn pooled_subject_probe(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    params: &SubjectProbeParams<'_>,
+    p_id: u32,
+) -> Result<Vec<BatchedSubjectProbeMatch>> {
+    use fluree_db_binary_index::format::run_record_v2::{
+        cmp_v2_g_spot, read_ordered_key_v2, RunRecordV2,
+    };
+    use fluree_db_binary_index::{ColumnProjection, RunSortOrder};
+
+    let g_id = ctx.binary_g_id;
+    let Some(branch) = store.pool_branch(RunSortOrder::Gspo) else {
+        return Ok(Vec::new());
+    };
+    let mut unique_s_ids = params.subject_ids.to_vec();
+    unique_s_ids.sort_unstable();
+    unique_s_ids.dedup();
+    let (Some(&s_min), Some(&s_max)) = (unique_s_ids.first(), unique_s_ids.last()) else {
+        return Ok(Vec::new());
+    };
+    let key = |s_id: u64, low: bool| RunRecordV2 {
+        s_id: SubjectId::from_u64(s_id),
+        o_key: if low { 0 } else { u64::MAX },
+        p_id: if low { 0 } else { u32::MAX },
+        t: if low { 0 } else { u32::MAX },
+        o_i: if low { 0 } else { u64::MAX },
+        o_type: if low { 0 } else { u16::MAX },
+        g_id,
+    };
+    let leaf_range =
+        branch.find_leaves_in_range(&key(s_min, true), &key(s_max, false), cmp_v2_g_spot);
+    let proj = ColumnProjection::all();
+    let mut out = Vec::new();
+    let mut verdicts = ObjectVerdicts::default();
+    for leaf_idx in leaf_range {
+        ctx.check_cancelled()?;
+        let leaf = prepare_leaf_for_scan(store, &branch.leaves[leaf_idx], false)?;
+        for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
+            if entry.row_count == 0 {
+                continue;
+            }
+            let first = read_ordered_key_v2(RunSortOrder::Gspo, &entry.first_key);
+            let last = read_ordered_key_v2(RunSortOrder::Gspo, &entry.last_key);
+            if (first.g_id, first.s_id.as_u64()) > (g_id, s_max)
+                || (last.g_id, last.s_id.as_u64()) < (g_id, s_min)
+            {
+                continue;
+            }
+            ctx.check_cancelled()?;
+            let batch = leaf.load_leaflet(store, leaflet_idx, &proj, None, &ctx.tracker)?;
+            let at = |i: usize| (batch.g_id.get_or(i, 0), batch.s_id.get(i));
+            let mut row = partition_rows(batch.row_count, |i| at(i) < (g_id, s_min));
+            let end = partition_rows(batch.row_count, |i| at(i) <= (g_id, s_max));
+            let mut next_subject = 0usize;
+            while row < end {
+                let s_id = batch.s_id.get(row);
+                next_subject += unique_s_ids[next_subject..].partition_point(|&s| s < s_id);
+                if unique_s_ids.get(next_subject) != Some(&s_id) {
+                    row += 1;
+                    continue;
+                }
+                if batch.p_id.get_or(row, 0) == p_id {
+                    let o_type = entry
+                        .o_type_const
+                        .unwrap_or_else(|| batch.o_type.get_or(row, 0));
+                    if let Some(object) = subject_probe_row_object(
+                        ctx,
+                        store,
+                        params,
+                        p_id,
+                        &batch,
+                        row,
+                        o_type,
+                        &mut verdicts,
+                    )? {
+                        out.push(BatchedSubjectProbeMatch {
+                            subject_id: s_id,
+                            object,
+                            o_i: batch.o_i.get_or(row, LIST_INDEX_NONE),
+                        });
+                    }
+                }
+                row += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// First row index in `0..rows` where `before` turns false (`before` must be
+/// monotone: true then false).
+fn partition_rows(rows: usize, before: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0usize, rows);
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        if before(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// The union probe's walk over objects of `o_type`: OPST, handing over each
-/// match's list position,
+/// match's list place,
 /// which a union's fact identity keys on ([`union_keep`]). The one-graph
 /// lanes walk POST ([`for_each_object_probe_match`]), which hands over a run's
 /// subjects alone.
@@ -4640,7 +5387,7 @@ fn for_each_object_probe_match_by_fact(
     objs: &[u64],
     mut probe_ops: Option<&mut ObjectProbeOps>,
     with_list_index: bool,
-    mut visit: impl FnMut(usize, u64, u32) -> Result<()>,
+    mut visit: impl FnMut(usize, u64, u64) -> Result<()>,
 ) -> Result<()> {
     use fluree_db_binary_index::format::run_record_v2::{
         cmp_v2_for_order, read_ordered_key_v2, RunRecordV2,
@@ -4670,7 +5417,7 @@ fn for_each_object_probe_match_by_fact(
             o_key: o_s_id,
             p_id,
             t: u32::MAX,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             o_type,
             g_id: ctx.binary_g_id,
         };
@@ -4687,7 +5434,7 @@ fn for_each_object_probe_match_by_fact(
         let leaf_entry = &branch.leaves[leaf_idx];
         let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
 
-        for (leaflet_idx, entry) in leaf.dir.entries.iter().enumerate() {
+        for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
             ctx.check_cancelled()?;
             let needs_history_replay = entry.replays_history(replay_to);
             if entry.row_count == 0 && !needs_history_replay {
@@ -4696,7 +5443,12 @@ fn for_each_object_probe_match_by_fact(
             if entry.p_const.is_some() && entry.p_const != Some(p_id) {
                 continue;
             }
-            if entry.o_type_const.is_some() && entry.o_type_const != Some(o_type) {
+            // `o_type_const` describes the leaflet's live rows; a replay can
+            // restore rows of another type.
+            if entry
+                .o_type_const_for(needs_history_replay)
+                .is_some_and(|ot| ot != o_type)
+            {
                 continue;
             }
 
@@ -4766,7 +5518,7 @@ fn for_each_object_probe_match_by_fact(
                         continue;
                     };
                     let s_id = batch.s_id.get_or(row, 0);
-                    let o_i_val = batch.o_i.get_or(row, u32::MAX);
+                    let o_i_val = batch.o_i.get_or(row, LIST_INDEX_NONE);
                     if let Some(probe) = probe_ops.as_mut() {
                         let win = probe.object_window(o_key);
                         if probe.base_row_fate(&win, s_id, o_i_val) == RowFate::Drop {
@@ -4832,9 +5584,9 @@ fn for_each_object_probe_match_by_fact(
                     // Read only where it is needed: the overlay merge, and a
                     // union's fact identity.
                     let o_i_val = if probe_window.is_some() || with_list_index {
-                        batch.o_i.get_or(r, u32::MAX)
+                        batch.o_i.get_or(r, LIST_INDEX_NONE)
                     } else {
-                        u32::MAX
+                        LIST_INDEX_NONE
                     };
                     if let (Some(probe), Some(win)) = (probe_ops.as_mut(), &probe_window) {
                         if probe.base_row_fate(win, s_id, o_i_val) == RowFate::Drop {
@@ -4863,7 +5615,7 @@ fn for_each_object_probe_match_by_fact(
             for s_id in injected {
                 // The union probe merges no novelty yet (`plan_union_probe`
                 // declines it), so no caller reads a novelty fact's position.
-                visit(obj_idx, s_id, u32::MAX)?;
+                visit(obj_idx, s_id, LIST_INDEX_NONE)?;
             }
         }
     }
@@ -4959,6 +5711,10 @@ fn batched_subject_probe_binary_uncharged(
     let Some(p_id) = p_id_or_none(store, params.pred_sid, || Ok(merging))? else {
         return Ok(Vec::new());
     };
+    if store.is_pooled(ctx.binary_g_id) {
+        debug_assert!(probe_ops.is_none(), "pooled subject lane runs overlay-free");
+        return pooled_subject_probe(ctx, store, params, p_id);
+    }
     let Some(branch) = branch_or_none(
         store,
         ctx.binary_g_id,
@@ -4991,7 +5747,7 @@ fn batched_subject_probe_binary_uncharged(
         o_key: u64::MAX,
         p_id,
         t: u32::MAX,
-        o_i: u32::MAX,
+        o_i: LIST_INDEX_NONE,
         o_type: u16::MAX,
         g_id: ctx.binary_g_id,
     };
@@ -5001,6 +5757,7 @@ fn batched_subject_probe_binary_uncharged(
     let proj = ColumnProjection::all();
     let mut out = Vec::new();
     let mut leaves_opened = 0u64;
+    let mut verdicts = ObjectVerdicts::default();
 
     for leaf_idx in leaf_range {
         ctx.check_cancelled()?;
@@ -5011,7 +5768,7 @@ fn batched_subject_probe_binary_uncharged(
         leaves_opened += 1;
         let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
 
-        for (leaflet_idx, entry) in leaf.dir.entries.iter().enumerate() {
+        for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
             ctx.check_cancelled()?;
             let needs_history_replay = entry.replays_history(replay_to);
             if entry.row_count == 0 && !needs_history_replay {
@@ -5020,7 +5777,10 @@ fn batched_subject_probe_binary_uncharged(
             if entry.p_const.is_some() && entry.p_const != Some(p_id) {
                 continue;
             }
-            if !psot_leaflet_may_hold_subjects(entry, p_id, &unique_s_ids, needs_history_replay) {
+
+            if !needs_history_replay
+                && !entry.may_hold_keys(RunSortOrder::Psot, Some(p_id), &unique_s_ids)
+            {
                 continue;
             }
 
@@ -5028,7 +5788,7 @@ fn batched_subject_probe_binary_uncharged(
             let o_type_const = entry.o_type_const_for(needs_history_replay);
             ctx.check_cancelled()?;
 
-            let (p_start, p_end) = psot_p_run(entry, &batch, p_id, needs_history_replay);
+            let (p_start, p_end) = psot_predicate_run(&batch, entry, p_id, needs_history_replay);
             if p_start == p_end {
                 continue;
             }
@@ -5041,22 +5801,22 @@ fn batched_subject_probe_binary_uncharged(
                 continue;
             }
 
+            let mut runs = SubjectRuns::new(&batch, p_start, p_end);
             for &s_id in &unique_s_ids[subj_start..subj_end] {
-                let row_start = lower_bound_s_id(&batch, p_start, p_end, s_id);
-                let row_end = upper_bound_s_id(&batch, p_start, p_end, s_id);
-                if row_start == row_end {
+                let rows = runs.next_run(s_id);
+                if rows.is_empty() {
                     continue;
                 }
                 let probe_window = probe_ops
-                    .as_ref()
+                    .as_mut()
                     .map(|p| p.subject_window(s_id))
                     .filter(|w| !w.is_empty());
 
-                for row in row_start..row_end {
+                for row in rows {
                     let o_type_val = o_type_const.unwrap_or_else(|| batch.o_type.get_or(row, 0));
                     let o_key_val = batch.o_key.get(row);
                     if let (Some(probe), Some(win)) = (probe_ops.as_mut(), &probe_window) {
-                        let o_i_val = batch.o_i.get_or(row, u32::MAX);
+                        let o_i_val = batch.o_i.get_or(row, LIST_INDEX_NONE);
                         if probe.base_row_fate(win, p_id, o_type_val, o_key_val, o_i_val)
                             == RowFate::Drop
                         {
@@ -5064,46 +5824,22 @@ fn batched_subject_probe_binary_uncharged(
                         }
                     }
 
-                    if params.object_bounds.is_some() || params.bound_object.is_some() {
-                        let decoded = store
-                            .decode_value_v3(o_type_val, o_key_val, p_id, ctx.binary_g_id)
-                            .map_err(|e| {
-                                QueryError::Internal(format!(
-                                    "decode_value_v3 (batched subject probe filter): {e}"
-                                ))
-                            })?;
-                        if let Some(bounds) = params.object_bounds {
-                            if !bounds.matches_encoded(&decoded, OType::from_u16(o_type_val)) {
-                                continue;
-                            }
-                        }
-                        if let Some(term) = params.bound_object {
-                            if !term_matches_probe_value(store, term, &decoded) {
-                                continue;
-                            }
-                        }
+                    if let Some(object) = subject_probe_row_object(
+                        ctx,
+                        store,
+                        params,
+                        p_id,
+                        &batch,
+                        row,
+                        o_type_val,
+                        &mut verdicts,
+                    )? {
+                        out.push(BatchedSubjectProbeMatch {
+                            subject_id: s_id,
+                            object,
+                            o_i: batch.o_i.get_or(row, LIST_INDEX_NONE),
+                        });
                     }
-
-                    let object = if params.emit_object {
-                        Some(build_probe_object_binding(
-                            ctx,
-                            store,
-                            params.dict_overlay,
-                            p_id,
-                            o_type_val,
-                            o_key_val,
-                            batch.o_i.get_or(row, u32::MAX),
-                            batch.t.get_or(row, 0) as i64,
-                        )?)
-                    } else {
-                        None
-                    };
-
-                    out.push(BatchedSubjectProbeMatch {
-                        subject_id: s_id,
-                        object,
-                        o_i: batch.o_i.get_or(row, u32::MAX),
-                    });
                 }
             }
         }
@@ -5167,6 +5903,189 @@ fn batched_subject_probe_binary_uncharged(
     Ok(out)
 }
 
+/// What [`batched_pair_probe_binary`] found and read.
+struct PairProbe {
+    /// Live rows holding each requested pair, in `pairs` order.
+    counts: Vec<u32>,
+    leaves_opened: usize,
+    leaflets_loaded: usize,
+}
+
+/// For each `(subject, reference object)` pair of `pairs` (sorted,
+/// deduplicated), the number of live rows of `pred_sid` holding it: base
+/// PSOT rows the overlay does not retract, then novelty-only asserts when
+/// `probe_ops` merges some. Above one only for list positions.
+///
+/// Reads none of a subject's other objects: it opens only the leaves a
+/// lookup of each pair selects (as the per-row scan's cursor does), loads a
+/// leaflet only when its key range holds a wanted pair, and finds each
+/// pair's rows by binary search within its subject's run, so a high-degree
+/// subject costs a seek, not its neighbourhood, and distant pairs do not
+/// open the leaves between them.
+fn batched_pair_probe_binary(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    pred_sid: &Sid,
+    pairs: &[(u64, u64)],
+    mut probe_ops: Option<&mut ProbeOps>,
+) -> Result<PairProbe> {
+    use fluree_db_binary_index::format::run_record_v2::{
+        cmp_v2_for_order, read_ordered_key_v2, RunRecordV2,
+    };
+    use fluree_db_binary_index::{ColumnProjection, RunSortOrder};
+
+    let mut probe = PairProbe {
+        counts: vec![0u32; pairs.len()],
+        leaves_opened: 0,
+        leaflets_loaded: 0,
+    };
+    if pairs.is_empty() {
+        return Ok(probe);
+    }
+    if store.is_pooled(ctx.binary_g_id) {
+        return Err(QueryError::Internal(
+            "batched pair join reached a pooled graph, which its admission declines".into(),
+        ));
+    }
+    let merging = probe_ops.is_some();
+    let Some(p_id) = p_id_or_none(store, pred_sid, || Ok(merging))? else {
+        return Ok(probe);
+    };
+    let counts = &mut probe.counts;
+    let iri_ref = OType::IRI_REF.as_u16();
+    // Pairs share `p_id` and `o_type`, so this orders them as `(s, o)` does.
+    let wanted = |&(s_id, o_id): &(u64, u64)| (p_id, s_id, iri_ref, o_id);
+    let prefix = |r: &RunRecordV2| (r.p_id, r.s_id.as_u64(), r.o_type, r.o_key);
+
+    if let Some(branch) = branch_or_none(store, ctx.binary_g_id, RunSortOrder::Psot, merging)? {
+        let bound = |&(s_id, o_id): &(u64, u64), o_i: u64, t: u32| RunRecordV2 {
+            s_id: SubjectId::from_u64(s_id),
+            o_key: o_id,
+            p_id,
+            t,
+            o_i,
+            o_type: iri_ref,
+            g_id: ctx.binary_g_id,
+        };
+        let cmp = cmp_v2_for_order(RunSortOrder::Psot);
+        // Sorted pairs select ascending leaf ranges.
+        let mut leaves: Vec<usize> = Vec::new();
+        for pair in pairs {
+            let range = branch.find_leaves_in_range(
+                &bound(pair, 0, 0),
+                &bound(pair, LIST_INDEX_NONE, u32::MAX),
+                cmp,
+            );
+            let after = leaves.last().map_or(0, |&l| l + 1);
+            leaves.extend(range.start.max(after)..range.end);
+        }
+        let need_replay = ctx.to_t < store.max_t();
+        let replay_to = need_replay.then_some(ctx.to_t);
+        let to_t_u32 = u32::try_from(ctx.to_t).unwrap_or(u32::MAX);
+        let proj = ColumnProjection::all();
+
+        for leaf_idx in leaves {
+            ctx.check_cancelled()?;
+            let leaf = prepare_leaf_for_scan(store, &branch.leaves[leaf_idx], need_replay)?;
+            probe.leaves_opened += 1;
+            for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
+                ctx.check_cancelled()?;
+                let needs_history_replay =
+                    need_replay && entry.history_len > 0 && entry.history_max_t > to_t_u32;
+                if entry.row_count == 0 && !needs_history_replay {
+                    continue;
+                }
+                if entry.p_const.is_some() && entry.p_const != Some(p_id) {
+                    continue;
+                }
+                // Rows a history replay restores can lie outside the keys.
+                let (lo, hi) = if needs_history_replay {
+                    (0, pairs.len())
+                } else {
+                    let first = prefix(&read_ordered_key_v2(RunSortOrder::Psot, &entry.first_key));
+                    let last = prefix(&read_ordered_key_v2(RunSortOrder::Psot, &entry.last_key));
+                    (
+                        pairs.partition_point(|pair| wanted(pair) < first),
+                        pairs.partition_point(|pair| wanted(pair) <= last),
+                    )
+                };
+                if lo >= hi {
+                    continue;
+                }
+
+                let batch =
+                    leaf.load_leaflet(store, leaflet_idx, &proj, replay_to, &ctx.tracker)?;
+                probe.leaflets_loaded += 1;
+                ctx.check_cancelled()?;
+                let (p_start, p_end) =
+                    psot_predicate_run(&batch, entry, p_id, needs_history_replay);
+                if p_start == p_end {
+                    continue;
+                }
+                // The batch's own column: a replayed leaflet can hold rows of
+                // a type its current `o_type_const` does not name.
+                let object_at = |row: usize| (batch.o_type.get_or(row, 0), batch.o_key.get(row));
+                let mut runs = SubjectRuns::new(&batch, p_start, p_end);
+                let mut i = lo;
+                while i < hi {
+                    let s_id = pairs[i].0;
+                    let next = i + pairs[i..hi].partition_point(|pair| pair.0 == s_id);
+                    let rows = runs.next_run(s_id);
+                    let window = probe_ops
+                        .as_mut()
+                        .map(|p| p.subject_window(s_id))
+                        .filter(|w| !w.is_empty());
+                    // A subject's rows order by `(o_type, o_key, o_i)`.
+                    let mut from = rows.start;
+                    for (k, &(_, o_id)) in pairs.iter().enumerate().take(next).skip(i) {
+                        let target = (iri_ref, o_id);
+                        let start = from
+                            + partition_rows(rows.end - from, |r| object_at(from + r) < target);
+                        let end = start
+                            + partition_rows(rows.end - start, |r| object_at(start + r) <= target);
+                        for row in start..end {
+                            if let (Some(probe), Some(win)) = (probe_ops.as_mut(), &window) {
+                                let o_i = batch.o_i.get_or(row, LIST_INDEX_NONE);
+                                if probe.base_row_fate(win, p_id, iri_ref, o_id, o_i)
+                                    == RowFate::Drop
+                                {
+                                    continue;
+                                }
+                            }
+                            counts[k] += 1;
+                        }
+                        from = end;
+                    }
+                    i = next;
+                }
+            }
+        }
+    }
+
+    // Novelty-only asserts of the probed pairs. A requested pair's base rows
+    // were all visited above, so its re-asserts are already consumed.
+    if let Some(probe) = probe_ops {
+        let mut i = 0;
+        while i < pairs.len() {
+            let s_id = pairs[i].0;
+            let next = i + pairs[i..].partition_point(|pair| pair.0 == s_id);
+            let objects = &pairs[i..next];
+            probe.drain_asserts_for_subject(s_id, |op| {
+                if op.o_type == iri_ref {
+                    if let Ok(k) = objects.binary_search_by_key(&op.o_key, |&(_, o_id)| o_id) {
+                        counts[i + k] += 1;
+                    }
+                }
+                Ok(())
+            })?;
+            i = next;
+        }
+    }
+
+    charge_probe_rows(ctx, counts.iter().map(|&n| n as usize).sum())?;
+    Ok(probe)
+}
+
 /// Walk a batch of subjects across several predicates in SPOT order,
 /// charging the rows it returns. See [`batched_subject_probe_binary`] for
 /// why the charge lives in the primitive rather than at the call sites.
@@ -5219,9 +6138,7 @@ fn batched_subject_star_spot_uncharged(
     dict_overlay: Option<&crate::dict_overlay::DictOverlay>,
     mut probe_ops: Option<&mut ProbeOps>,
 ) -> Result<Vec<BatchedSpotStarMatch>> {
-    use fluree_db_binary_index::format::run_record_v2::{
-        cmp_v2_for_order, read_ordered_key_v2, RunRecordV2,
-    };
+    use fluree_db_binary_index::format::run_record_v2::{cmp_v2_for_order, RunRecordV2};
     use fluree_db_binary_index::{ColumnProjection, RunSortOrder};
 
     if subject_ids.is_empty() || predicates.is_empty() {
@@ -5279,7 +6196,7 @@ fn batched_subject_star_spot_uncharged(
         p_id: u32::MAX,
         o_key: u64::MAX,
         t: u32::MAX,
-        o_i: u32::MAX,
+        o_i: LIST_INDEX_NONE,
         o_type: u16::MAX,
         g_id: ctx.binary_g_id,
     };
@@ -5300,21 +6217,18 @@ fn batched_subject_star_spot_uncharged(
         leaves_opened += 1;
         let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
 
-        for (leaflet_idx, entry) in leaf.dir.entries.iter().enumerate() {
+        for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
             let needs_history_replay = entry.replays_history(replay_to);
             if entry.row_count == 0 && !needs_history_replay {
                 continue;
             }
             // Without replay the directory keys bound the leaflet's rows, so a
             // leaflet holding none of the probed subjects is skipped unread.
-            if !needs_history_replay {
-                let first_s = read_ordered_key_v2(RunSortOrder::Spot, &entry.first_key).s_id;
-                let last_s = read_ordered_key_v2(RunSortOrder::Spot, &entry.last_key).s_id;
-                let next = unique_s_ids.partition_point(|&s| s < first_s.as_u64());
-                if unique_s_ids.get(next).is_none_or(|&s| s > last_s.as_u64()) {
-                    leaflets_skipped += 1;
-                    continue;
-                }
+            if !needs_history_replay
+                && !entry.may_hold_keys(RunSortOrder::Spot, None, &unique_s_ids)
+            {
+                leaflets_skipped += 1;
+                continue;
             }
             leaflets_read += 1;
             leaflets_replayed += u64::from(needs_history_replay);
@@ -5335,18 +6249,18 @@ fn batched_subject_star_spot_uncharged(
                 continue;
             }
 
+            let mut runs = SubjectRuns::new(&batch, 0, row_count);
             for &s_id in &unique_s_ids[subj_start..subj_end] {
-                let row_start = lower_bound_s_id(&batch, 0, row_count, s_id);
-                let row_end = upper_bound_s_id(&batch, row_start, row_count, s_id);
-                if row_start == row_end {
+                let rows = runs.next_run(s_id);
+                if rows.is_empty() {
                     continue;
                 }
                 let probe_window = probe_ops
-                    .as_ref()
+                    .as_mut()
                     .map(|p| p.subject_window(s_id))
                     .filter(|w| !w.is_empty());
 
-                for row in row_start..row_end {
+                for row in rows {
                     let p_id = entry.p_const.unwrap_or_else(|| batch.p_id.get_or(row, 0));
                     let Some(predicate) = predicates_by_id.get(&p_id).copied() else {
                         continue;
@@ -5355,7 +6269,7 @@ fn batched_subject_star_spot_uncharged(
                     let o_type_val = o_type_const.unwrap_or_else(|| batch.o_type.get_or(row, 0));
                     let o_key_val = batch.o_key.get(row);
                     if let (Some(probe), Some(win)) = (probe_ops.as_mut(), &probe_window) {
-                        let o_i_val = batch.o_i.get_or(row, u32::MAX);
+                        let o_i_val = batch.o_i.get_or(row, LIST_INDEX_NONE);
                         if probe.base_row_fate(win, p_id, o_type_val, o_key_val, o_i_val)
                             == RowFate::Drop
                         {
@@ -5391,7 +6305,7 @@ fn batched_subject_star_spot_uncharged(
                             p_id,
                             o_type_val,
                             o_key_val,
-                            batch.o_i.get_or(row, u32::MAX),
+                            batch.o_i.get_or(row, LIST_INDEX_NONE),
                             batch.t.get_or(row, 0) as i64,
                         )?)
                     } else {
@@ -5478,6 +6392,46 @@ mod tests {
     use fluree_db_binary_index::format::leaf::LeafletDirEntryV3;
     use fluree_db_binary_index::{ColumnBatch, ColumnData};
     use fluree_db_core::Sid;
+
+    fn subject_batch(s_ids: Vec<u64>) -> fluree_db_binary_index::ColumnBatch {
+        let mut batch = fluree_db_binary_index::ColumnBatch::empty();
+        batch.row_count = s_ids.len();
+        batch.s_id = fluree_db_binary_index::read::column_types::ColumnData::Block(s_ids.into());
+        batch
+    }
+
+    #[test]
+    fn subject_runs_match_full_searches() {
+        // Runs of 1..=5 rows with gaps of 1..=4 between subjects.
+        let mut rows = Vec::new();
+        let mut s = 10u64;
+        let mut x = 7u64;
+        for _ in 0..400 {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rows.extend(std::iter::repeat_n(s, (x >> 61) as usize % 5 + 1));
+            s += (x >> 33) % 4 + 1;
+        }
+        let max = s;
+        let batch = subject_batch(rows.clone());
+        // Slices off both ends so runs start mid-batch, as after a p-run cut.
+        let (start, end) = (3, rows.len() - 2);
+        for stride in [1u64, 2, 3, 7, 50, 400] {
+            let wanted: Vec<u64> = (0..max + 5).step_by(stride as usize).collect();
+            let mut runs = SubjectRuns::new(&batch, start, end);
+            for &target in &wanted {
+                let expect_lo = start + rows[start..end].partition_point(|&r| r < target);
+                let expect_hi = start + rows[start..end].partition_point(|&r| r <= target);
+                let got = runs.next_run(target);
+                if expect_lo == expect_hi {
+                    assert!(got.is_empty(), "stride {stride} target {target}: {got:?}");
+                } else {
+                    assert_eq!(got, expect_lo..expect_hi, "stride {stride} target {target}");
+                }
+            }
+        }
+    }
 
     fn leaf_spanning(
         first: (u32, u64),
@@ -5574,6 +6528,7 @@ mod tests {
             lead_group_count: 1,
             first_key: key(first),
             last_key: key(last),
+            live_edges: fluree_db_binary_index::format::leaf::LiveEdges::Legacy,
             p_const,
             o_type_const: None,
             flags: 0,
@@ -5596,12 +6551,23 @@ mod tests {
     }
 
     #[test]
+    fn subject_runs_on_const_column() {
+        let mut batch = fluree_db_binary_index::ColumnBatch::empty();
+        batch.row_count = 6;
+        batch.s_id = fluree_db_binary_index::read::column_types::ColumnData::Const(42);
+        let mut runs = SubjectRuns::new(&batch, 0, 6);
+        assert!(runs.next_run(41).is_empty());
+        assert_eq!(runs.next_run(42), 0..6);
+        assert!(runs.next_run(43).is_empty());
+    }
+
+    #[test]
     fn p_run_walks_mixed_and_replayed_leaflets() {
         let mixed = psot_leaflet(None, (5, 0), (9, 0));
         let rows = batch_of_predicates(&[5, 5, 7, 7, 7, 9]);
-        assert_eq!(psot_p_run(&mixed, &rows, 7, false), (2, 5));
-        assert_eq!(psot_p_run(&mixed, &rows, 9, false), (5, 6));
-        assert_eq!(psot_p_run(&mixed, &rows, 6, false), (2, 2));
+        assert_eq!(psot_predicate_run(&rows, &mixed, 7, false), (2, 5));
+        assert_eq!(psot_predicate_run(&rows, &mixed, 9, false), (5, 6));
+        assert_eq!(psot_predicate_run(&rows, &mixed, 6, false), (2, 2));
 
         let homogeneous = psot_leaflet(Some(7), (7, 0), (7, 9));
         let live = ColumnBatch {
@@ -5609,30 +6575,12 @@ mod tests {
             p_id: ColumnData::Const(7),
             ..ColumnBatch::empty()
         };
-        assert_eq!(psot_p_run(&homogeneous, &live, 7, false), (0, 4));
+        assert_eq!(psot_predicate_run(&live, &homogeneous, 7, false), (0, 4));
 
         // Replay restored rows of predicate 5 into the leaflet whose live rows
         // are all 7, so `p_const` no longer describes the batch.
         let replayed = batch_of_predicates(&[5, 5, 7, 7]);
-        assert_eq!(psot_p_run(&homogeneous, &replayed, 7, true), (2, 4));
-    }
-
-    #[test]
-    fn leaflet_keys_decline_only_at_head_and_only_when_homogeneous() {
-        let probed = [10, 20, 30];
-        let may_hold = |p_const, first, last, replays| {
-            psot_leaflet_may_hold_subjects(&psot_leaflet(p_const, first, last), 7, &probed, replays)
-        };
-        // Both key endpoints are inclusive.
-        assert!(may_hold(Some(7), (7, 11), (7, 20), false));
-        assert!(may_hold(Some(7), (7, 30), (7, 40), false));
-        assert!(!may_hold(Some(7), (7, 11), (7, 19), false));
-        assert!(!may_hold(Some(7), (7, 31), (7, 99), false));
-        // A mixed leaflet's keys are no subject interval.
-        assert!(may_hold(None, (5, 11), (7, 19), false));
-        // A replay can restore subjects the live keys leave out.
-        assert!(may_hold(Some(7), (7, 11), (7, 19), true));
-        assert!(may_hold(Some(7), (7, 31), (7, 99), true));
+        assert_eq!(psot_predicate_run(&replayed, &homogeneous, 7, true), (2, 4));
     }
 
     fn count_join(inline_ops: Vec<InlineOperator>, batches: Vec<Batch>) -> NestedLoopJoinOperator {
@@ -6455,9 +7403,72 @@ mod tests {
         assert!(!join.batched_eligible);
         assert!(!join.batched_object_eligible);
         assert!(join.batched_exists_eligible);
+        assert!(!join.batched_pair_eligible);
         assert_eq!(join.subject_left_col, Some(0));
         assert!(join.object_left_col.is_none());
         assert!(join.right_new_vars.is_empty());
+    }
+
+    #[test]
+    fn test_join_enables_batched_pair_only_with_both_ends_bound() {
+        struct MockOp;
+        #[async_trait]
+        impl Operator for MockOp {
+            fn schema(&self) -> &[VarId] {
+                &[]
+            }
+            async fn open(&mut self, _: &ExecutionContext<'_>) -> Result<()> {
+                Ok(())
+            }
+            async fn next_batch(&mut self, _: &ExecutionContext<'_>) -> Result<Option<Batch>> {
+                Ok(None)
+            }
+            fn close(&mut self) {}
+        }
+        let join = |left: Vec<VarId>, s: VarId, o: VarId, bounds: Option<ObjectBounds>| {
+            NestedLoopJoinOperator::new(
+                Box::new(MockOp),
+                Arc::from(left.into_boxed_slice()),
+                TriplePattern::new(
+                    Ref::Var(s),
+                    Ref::Sid(Sid::new(100, "takesCourse")),
+                    Term::Var(o),
+                ),
+                bounds,
+                Vec::new(),
+                EmitMask::ALL,
+                crate::temporal_mode::TemporalMode::Current,
+            )
+        };
+
+        let closing = join(vec![VarId(0), VarId(1), VarId(2)], VarId(0), VarId(2), None);
+        assert!(closing.batched_pair_eligible);
+        assert!(!closing.batched_eligible);
+        assert!(!closing.batched_object_eligible);
+        assert!(!closing.batched_exists_eligible);
+        assert_eq!(closing.subject_left_col, Some(0));
+        assert_eq!(closing.object_left_col, Some(2));
+        assert!(closing.right_new_vars.is_empty());
+
+        let self_loop = join(vec![VarId(0)], VarId(0), VarId(0), None);
+        assert!(self_loop.batched_pair_eligible);
+        assert_eq!(self_loop.subject_left_col, Some(0));
+        assert_eq!(self_loop.object_left_col, Some(0));
+
+        let object_free = join(vec![VarId(0)], VarId(0), VarId(1), None);
+        assert!(!object_free.batched_pair_eligible);
+        assert!(object_free.batched_eligible);
+
+        let bounded = join(
+            vec![VarId(0), VarId(1)],
+            VarId(0),
+            VarId(1),
+            Some(ObjectBounds::new()),
+        );
+        assert!(!bounded.batched_pair_eligible);
+
+        let listed = join(vec![VarId(0), VarId(1)], VarId(0), VarId(1), None).hiding_list_members();
+        assert!(!listed.batched_pair_eligible);
     }
 
     #[test]

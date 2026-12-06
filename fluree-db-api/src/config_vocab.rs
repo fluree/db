@@ -20,8 +20,11 @@ pub(crate) const GROUP_POINTERS: &[&str] = &[
     config_iris::DATALOG_DEFAULTS,
     config_iris::TRANSACT_DEFAULTS,
     config_iris::FULL_TEXT_DEFAULTS,
+    config_iris::RETENTION_DEFAULTS,
     config_iris::SERVING_DEFAULTS,
     config_iris::QUERY_DEFAULTS,
+    config_iris::INDEXING_DEFAULTS,
+    config_iris::DATA_MODEL,
 ];
 
 /// Edges from a config node to another config node. The node an edge points
@@ -34,8 +37,11 @@ pub(crate) const CONFIG_EDGES: &[&str] = &[
     config_iris::DATALOG_DEFAULTS,
     config_iris::TRANSACT_DEFAULTS,
     config_iris::FULL_TEXT_DEFAULTS,
+    config_iris::RETENTION_DEFAULTS,
     config_iris::SERVING_DEFAULTS,
     config_iris::QUERY_DEFAULTS,
+    config_iris::INDEXING_DEFAULTS,
+    config_iris::DATA_MODEL,
     config_iris::GRAPH_OVERRIDES,
     config_iris::OVERRIDE_CONTROL,
     config_iris::SHAPES_SOURCE,
@@ -60,8 +66,11 @@ pub(crate) const SINGLE_VALUED: &[&str] = &[
     config_iris::DATALOG_DEFAULTS,
     config_iris::TRANSACT_DEFAULTS,
     config_iris::FULL_TEXT_DEFAULTS,
+    config_iris::RETENTION_DEFAULTS,
     config_iris::SERVING_DEFAULTS,
     config_iris::QUERY_DEFAULTS,
+    config_iris::INDEXING_DEFAULTS,
+    config_iris::DATA_MODEL,
     config_iris::DEFAULT_ALLOW,
     config_iris::POLICY_SOURCE,
     config_iris::SHACL_ENABLED,
@@ -81,6 +90,8 @@ pub(crate) const SINGLE_VALUED: &[&str] = &[
     config_iris::SERVE_BLOCKS,
     config_iris::PUBLIC_VISIBILITY,
     config_iris::UNION_DEFAULT_GRAPH,
+    config_iris::GRAPH_PLACEMENT,
+    config_iris::LIST_STORAGE,
     config_iris::UNIQUE_ENABLED,
     config_iris::DEFAULT_LANGUAGE,
     config_iris::TARGET_GRAPH,
@@ -95,6 +106,8 @@ pub(crate) const SINGLE_VALUED: &[&str] = &[
     config_iris::ONTOLOGY_IRI,
     config_iris::GRAPH_REF_PROP,
     config_iris::FULL_TEXT_TARGET,
+    config_iris::NO_HISTORY,
+    config_iris::TTL,
 ];
 
 /// Config predicates the reader takes several values of.
@@ -114,6 +127,42 @@ pub(crate) const CONFIG_CLASSES: &[&str] = &[config_iris::LEDGER_CONFIG, config_
 /// anywhere but the config graph are a config written to the wrong graph.
 pub(crate) fn conventional_config_subject(ledger_id: &str) -> String {
     format!("urn:fluree:{ledger_id}:config:ledger")
+}
+
+/// The first transaction of a ledger that stores lists as `list_storage`:
+/// the data model on its conventional config subject. `None` for compact
+/// lists, the default, which the config need not state.
+pub fn list_storage_txn(
+    ledger_id: &str,
+    list_storage: fluree_db_core::ledger_config::ListStorage,
+) -> Option<serde_json::Value> {
+    use fluree_db_core::ledger_config::ListStorage;
+    let value = match list_storage {
+        ListStorage::Compact => return None,
+        ListStorage::Rdf => "f:RdfLists",
+    };
+    Some(serde_json::json!({
+        "@context": {"f": fluree_vocab::fluree::DB},
+        "@id": conventional_config_subject(ledger_id),
+        "@type": "f:LedgerConfig",
+        "@graph": "config",
+        "f:dataModel": {
+            "@id": format!("urn:fluree:{ledger_id}:config:dataModel"),
+            "f:listStorage": {"@id": value}
+        }
+    }))
+}
+
+/// Why a create left `ledger_id` storing compact lists: the ledger was made,
+/// at `t` 0, and the transaction recording its list storage failed with
+/// `cause`. Its name is taken, so it is completed, not created again.
+pub fn list_storage_unrecorded(ledger_id: &str, cause: &dyn std::fmt::Display) -> String {
+    format!(
+        "ledger {ledger_id} was created at t 0, but recording its list storage failed: \
+         {cause}. It stores compact lists until its first transaction writes \
+         f:dataModel [ f:listStorage f:RdfLists ] on its f:LedgerConfig, alone, before \
+         any data"
+    )
 }
 
 /// Whether `p` is a predicate the config reader reads: a group pointer or
@@ -210,7 +259,8 @@ mod tests {
     }
 
     /// The pointer that names each setting group of a [`LedgerConfig`]
-    /// (`f:graphOverrides` aside: several values, read as overrides). The
+    /// (`f:graphOverrides` aside: several values, read as overrides), and
+    /// `f:dataModel`, read on its own by `resolve_data_model`. The
     /// destructure names every field, so a group added to `LedgerConfig`
     /// stops this compiling until it is listed here, and so reaches the
     /// checks below.
@@ -225,8 +275,10 @@ mod tests {
             datalog,
             transact,
             full_text,
+            retention,
             serving,
             query,
+            indexing,
             graph_overrides: _,
         } = config;
         vec![
@@ -236,8 +288,11 @@ mod tests {
             (config_iris::DATALOG_DEFAULTS, datalog.is_some()),
             (config_iris::TRANSACT_DEFAULTS, transact.is_some()),
             (config_iris::FULL_TEXT_DEFAULTS, full_text.is_some()),
+            (config_iris::RETENTION_DEFAULTS, retention.is_some()),
             (config_iris::SERVING_DEFAULTS, serving.is_some()),
             (config_iris::QUERY_DEFAULTS, query.is_some()),
+            (config_iris::INDEXING_DEFAULTS, indexing.is_some()),
+            (config_iris::DATA_MODEL, false),
         ]
     }
 
@@ -266,6 +321,8 @@ mod tests {
         config_iris::TRUST_POLICY,
         config_iris::FULL_TEXT_DEFAULTS_CLASS,
         config_iris::FULL_TEXT_PROPERTY_CLASS,
+        config_iris::RETENTION_DEFAULTS_CLASS,
+        config_iris::RETENTION_PROPERTY_CLASS,
         config_iris::VALIDATION_REJECT,
         config_iris::VALIDATION_WARN,
         config_iris::DEFAULT_GRAPH,
@@ -277,6 +334,10 @@ mod tests {
         config_iris::OVERRIDE_ALL,
         config_iris::IDENTITY_RESTRICTED,
         config_iris::ENFORCE_UNIQUE,
+        config_iris::PLACEMENT_AUTO,
+        config_iris::PLACEMENT_DEDICATED,
+        config_iris::COMPACT_LISTS,
+        config_iris::RDF_LISTS,
     ];
 
     /// Every term `fluree_vocab::config_iris` defines is a config field the
@@ -338,7 +399,8 @@ mod tests {
                 f:reasoningDefaults <urn:c:reasoning> ; f:datalogDefaults <urn:c:datalog> ;
                 f:transactDefaults <urn:c:transact> ; f:fullTextDefaults <urn:c:ft> ;
                 f:servingDefaults <urn:c:serving> ; f:queryDefaults <urn:c:query> ;
-                f:graphOverrides <urn:c:g1> .
+                f:retentionDefaults <urn:c:ret> ; f:indexingDefaults <urn:c:indexing> ;
+                f:dataModel <urn:c:dm> ; f:graphOverrides <urn:c:g1> .
               <urn:c:policy> f:defaultAllow false ; f:policySource <urn:c:ref> ;
                 f:policyClass ex:Reader ; f:overrideControl <urn:c:oc> .
               <urn:c:oc> f:controlMode f:IdentityRestricted ; f:allowedIdentities <did:key:z6Mk> .
@@ -360,8 +422,12 @@ mod tests {
               <urn:c:transact> f:uniqueEnabled true ; f:constraintsSource <urn:c:ref> .
               <urn:c:ft> f:defaultLanguage \"en\" ; f:property <urn:c:ftp> .
               <urn:c:ftp> f:target ex:title .
+              <urn:c:ret> f:property <urn:c:retp> .
+              <urn:c:retp> f:target ex:counter ; f:ttl 60 ; f:noHistory false .
               <urn:c:serving> f:serveQuery true ; f:serveBlocks true ; f:publicVisibility true .
               <urn:c:query> f:unionDefaultGraph true .
+              <urn:c:indexing> f:graphPlacement f:PlacementAuto .
+              <urn:c:dm> f:listStorage f:CompactLists .
               <urn:c:g1> a f:GraphConfig ; f:targetGraph ex:g1 ; f:shaclDefaults <urn:c:shacl2> .
               <urn:c:shacl2> f:shaclEnabled false .
             }";
@@ -381,8 +447,16 @@ mod tests {
             state.t(),
         )
         .await;
+        // The data model is read on its own, by every write.
+        let data_model = crate::config_resolver::resolve_data_model(
+            &state.snapshot,
+            state.novelty.as_ref(),
+            state.t(),
+        )
+        .await;
         let read = read_recorder::stop();
         config.expect("resolves").expect("a config");
+        data_model.expect("resolves").expect("a data model");
 
         let fields: BTreeSet<&str> = CONFIG_EDGES
             .iter()

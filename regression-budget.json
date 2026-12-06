@@ -16,10 +16,20 @@
         "tiny": 10.0,
         "small": 5.0
       },
+      "format_node_iris": {
+        "tiny": 10.0,
+        "small": 5.0
+      },
       "vector_query": {
         "small": 5.0
       },
       "fulltext_query": {
+        "small": 5.0
+      },
+      "query_string_prefix_count": {
+        "small": 5.0
+      },
+      "query_numeric_range_count": {
         "small": 5.0
       },
       "import_bulk": {
@@ -82,16 +92,6 @@
         "small": 5.0,
         "medium": 3.0
       },
-      "annotation_hydration": {
-        "tiny": 10.0,
-        "small": 5.0,
-        "medium": 5.0
-      },
-      "annotation_planner": {
-        "tiny": 10.0,
-        "small": 5.0,
-        "medium": 5.0
-      },
       "annotation_varlength_probe": {
         "tiny": 10.0,
         "small": 5.0,
@@ -108,6 +108,11 @@
         "medium": 3.0
       },
       "query_hot_negation_count": {
+        "tiny": 10.0,
+        "small": 5.0,
+        "medium": 3.0
+      },
+      "query_hot_annotation_links": {
         "tiny": 10.0,
         "small": 5.0,
         "medium": 3.0
@@ -137,6 +142,11 @@
         "small": 5.0,
         "medium": 3.0
       },
+      "query_hot_pooled_graphs": {
+        "tiny": 10.0,
+        "small": 5.0,
+        "medium": 3.0
+      },
       "query_hot_construct_formats": {
         "tiny": 10.0,
         "small": 5.0,
@@ -148,6 +158,11 @@
         "medium": 3.0
       },
       "query_hot_values_star": {
+        "tiny": 10.0,
+        "small": 5.0,
+        "medium": 3.0
+      },
+      "query_hot_point_lookup": {
         "tiny": 10.0,
         "small": 5.0,
         "medium": 3.0
@@ -173,6 +188,9 @@
       "dataset_build": {
         "tiny": 10.0,
         "small": 5.0
+      },
+      "content_hash": {
+        "small": 5.0
       }
     },
     "fluree-db-server": {
@@ -188,6 +206,11 @@
     "fluree-db-query": {
       "vector_math": {
         "small": 3.0
+      }
+    },
+    "fluree-db-binary-index": {
+      "reverse_leaf": {
+        "small": 5.0
       }
     },
     "fluree-db-spatial": {

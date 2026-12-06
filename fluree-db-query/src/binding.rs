@@ -144,7 +144,9 @@ pub enum Binding {
         p_id: u32,
         dt_id: u16,
         lang_id: u16,
-        i_val: i32,
+        /// The list place, packed ([`fluree_db_core::list_index`]):
+        /// `list_index::NONE` for a value that is no list member.
+        i_val: u64,
         t: i64,
         arena_g_id: fluree_db_core::GraphId,
     },
@@ -342,6 +344,25 @@ impl UnmatchedOptional {
 }
 
 impl Binding {
+    /// A triple term's object as a binding: a node, or a literal with the
+    /// term's datatype or language tag, which `"chat"@fr` and `"5"^^xsd:int`
+    /// must keep (a nested term is such a literal).
+    pub fn term_object(term: &fluree_db_core::TripleTermValue) -> Binding {
+        match &term.o {
+            FlakeValue::Ref(sid) => Binding::sid(sid.clone()),
+            other => Binding::Lit {
+                val: other.clone(),
+                dtc: match &term.lang {
+                    Some(lang) => DatatypeConstraint::LangTag(Arc::from(lang.as_str())),
+                    None => DatatypeConstraint::Explicit(term.dt.clone()),
+                },
+                t: None,
+                op: None,
+                p_id: None,
+            },
+        }
+    }
+
     /// Create a new literal binding
     ///
     /// # Panics
@@ -1806,16 +1827,17 @@ mod tests {
         let hash = |b: &Binding| {
             BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(b)
         };
-        let lit = |o_kind: u8, p_id: u32, arena_g_id: u16| Binding::EncodedLit {
-            o_kind,
-            o_key: 0,
-            p_id,
-            dt_id: 0,
-            lang_id: 0,
-            i_val: i32::MIN,
-            t: 0,
-            arena_g_id,
-        };
+        let lit =
+            |o_kind: u8, p_id: u32, arena_g_id: fluree_db_core::GraphId| Binding::EncodedLit {
+                o_kind,
+                o_key: 0,
+                p_id,
+                dt_id: 0,
+                lang_id: 0,
+                i_val: fluree_db_core::list_index::NONE,
+                t: 0,
+                arena_g_id,
+            };
         for kind in [
             fluree_db_core::ObjKind::NUM_BIG,
             fluree_db_core::ObjKind::VECTOR_ID,

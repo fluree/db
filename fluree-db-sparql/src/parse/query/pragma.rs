@@ -22,6 +22,7 @@ const NAMES: &[(&str, Form)] = &[
     ("reasoning-max-seconds", Form::Reasoning),
     ("reasoning-max-memory-mb", Form::Reasoning),
     ("reasoning-time", Form::Reasoning),
+    ("reasoning-freshness", Form::Reasoning),
     ("rules-from", Form::Reasoning),
     ("include-system-facts", Form::Query),
     ("union-default-graph", Form::Query),
@@ -148,6 +149,7 @@ impl Request<'_> {
             // A ledger address; validates during lowering, as the reasoning
             // values do.
             "rules-from" => pragmas.rules_from = Some(value.to_string()),
+            "reasoning-freshness" => pragmas.reasoning_freshness = Some(value.to_string()),
             "include-system-facts" => pragmas.include_system_facts = Some(boolean(name, value)?),
             "union-default-graph" => pragmas.union_default_graph = Some(boolean(name, value)?),
             "min-t" => {

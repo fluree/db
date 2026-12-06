@@ -224,6 +224,9 @@ impl Operator for UnionOperator {
     fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
         vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        vec![&mut self.child]
+    }
     fn schema(&self) -> &[VarId] {
         &self.effective_schema
     }
@@ -321,16 +324,19 @@ impl Operator for UnionOperator {
                     None
                 };
 
-            for branch_patterns in &self.branches {
+            for (branch_slot, branch_patterns) in (0u32..).zip(&self.branches) {
                 self.branch_execs += 1;
                 let seed = SeedOperator::from_batch_row(&input_batch, row_idx);
-                let mut branch_op = build_where_operators_seeded(
-                    Some(Box::new(seed)),
-                    branch_patterns,
-                    self.stats.clone(),
-                    branch_downstream_vars,
-                    &self.planning,
-                )?;
+                let mut branch_op = crate::analyze::adopt(
+                    build_where_operators_seeded(
+                        Some(Box::new(seed)),
+                        branch_patterns,
+                        self.stats.clone(),
+                        branch_downstream_vars,
+                        &self.planning,
+                    )?,
+                    branch_slot,
+                );
 
                 // F17: give each freshly-built branch tree the LIMIT budget so
                 // its scan caps its materialize window at `budget` rows instead

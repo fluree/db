@@ -118,6 +118,26 @@ impl fmt::Display for GeoPointBits {
     }
 }
 
+/// An RDF 1.2 triple term: the identity of a triple `(s, p, o)`, carrying the
+/// object's datatype and language tag.
+///
+/// Graph-independent and without a list index, per RDF 1.2 Concepts: identical
+/// triples in different graphs are the same term, and the link flake's own
+/// graph scopes a reification to an occurrence. This is the materialized form
+/// carried by commits and novelty; the index stores a dictionary handle in
+/// `o_key` under [`crate::o_type::OType::TRIPLE_TERM`].
+///
+/// Serializes as a map (`s`, `p`, `o`, `dt`, `lang`), which no other
+/// `FlakeValue` variant accepts, so it is unambiguous under `serde(untagged)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TripleTermValue {
+    pub s: Sid,
+    pub p: Sid,
+    pub o: FlakeValue,
+    pub dt: Sid,
+    pub lang: Option<String>,
+}
+
 /// The shortest fixed-point rendering of `value` that `same` accepts.
 fn shortest_decimal(value: f64, same: impl Fn(f64) -> bool) -> String {
     (0..=12)
@@ -184,6 +204,9 @@ pub enum FlakeValue {
     Json(String),
     /// Geographic point (geo:wktLiteral POINT) — packed 60-bit lat/lng
     GeoPoint(GeoPointBits),
+    /// RDF 1.2 triple term (`<<( s p o )>>`). Boxed: the term embeds a
+    /// full object value, and the enum must stay narrow on the scan path.
+    TripleTerm(Box<TripleTermValue>),
     /// Null/None value
     Null,
 }
@@ -245,14 +268,48 @@ impl FlakeValue {
             FlakeValue::String(_) => 18,
             FlakeValue::Json(_) => 19,
             FlakeValue::GeoPoint(_) => 20,
+            FlakeValue::TripleTerm(_) => 21,
             // Vector MUST be highest discriminant: empty Vector is used as max() sentinel
-            FlakeValue::Vector(_) => 21,
+            FlakeValue::Vector(_) => 22,
         }
     }
 
     /// Check if this is a reference (object pointing to another subject)
     pub fn is_ref(&self) -> bool {
         matches!(self, FlakeValue::Ref(_))
+    }
+
+    /// A decimal read from text or another value, as it is stored: without
+    /// the trailing zeros it was written with, so `1.50` is `1.5`, as the
+    /// index keys it. Arithmetic keeps the scale it computes.
+    pub fn decimal(value: BigDecimal) -> Self {
+        use num_traits::{ToPrimitive, Zero};
+        // Most decimals have no trailing zero to strip, and `normalized()`
+        // round-trips the digits through base 10 even then.
+        let normalize = {
+            let (digits, scale) = value.as_bigint_and_scale();
+            if digits.is_zero() {
+                scale != 0
+            } else {
+                digits.magnitude().to_u64().is_none_or(|m| m % 10 == 0)
+            }
+        };
+        FlakeValue::Decimal(Box::new(if normalize { value.normalized() } else { value }))
+    }
+
+    /// A double read from text or a number, as it is stored: `-0.0` as `0.0`,
+    /// as the index keys it.
+    pub fn double(value: f64) -> Self {
+        FlakeValue::Double(if value == 0.0 { 0.0 } else { value })
+    }
+
+    /// An `xsd:float` as it is stored: a single-precision value, held as the
+    /// double that prints its canonical form
+    /// ([`fluree_graph_ir::float_as_stored_double`]), with `-0.0` as `0.0`.
+    /// `"3.14159265358979"` and `"3.1415927"` are one float, and a numeral
+    /// beyond the float range is `INF`.
+    pub fn float(value: f32) -> Self {
+        FlakeValue::double(fluree_graph_ir::float_as_stored_double(value))
     }
 
     /// Check if this is any numeric type (Long, Double, BigInt, Decimal)
@@ -286,11 +343,11 @@ impl FlakeValue {
 
     /// Whether two different terms whose values are of this kind can share a
     /// persisted index key, so that storage, which merges ops by key, holds
-    /// them as one fact. A big integer is keyed by its value alone, whatever
-    /// XSD subtype it was written with, and every null shares one key. For
-    /// every other kind the key is a function of the term that no two terms
-    /// share: a `dateTime` or `time` is keyed to the microsecond, which is
-    /// all it holds.
+    /// them as one fact. A `main` root keys a big integer by its value alone,
+    /// whatever XSD subtype it was written with (a v5 root keys the subtype
+    /// too), and every null shares one key. For every other kind the key is a
+    /// function of the term that no two terms share: a `dateTime` or `time`
+    /// is keyed to the microsecond, which is all it holds.
     ///
     /// A double is listed although no two double terms share a key: its key
     /// is its value under its datatype, with every NaN as one and -0.0 as
@@ -321,23 +378,17 @@ impl FlakeValue {
             | FlakeValue::Vector(_)
             | FlakeValue::Json(_)
             | FlakeValue::GeoPoint(_) => false,
+            // Keyed by its edge's subject, predicate and object keys, so only
+            // its object's key can merge two terms.
+            FlakeValue::TripleTerm(term) => term.o.index_key_may_merge_terms(),
         }
     }
 
-    /// Whether the index keys this value by the value alone, whatever XSD
-    /// datatype it is written with: an integer too large for 64 bits, which
-    /// its `(graph, predicate)` arena keys by value, so every subtype it is
-    /// written under is one stored fact. Decided without an index, unlike
-    /// the other kinds of [`Self::index_key_may_merge_terms`].
-    pub fn index_keys_by_value(&self) -> bool {
-        matches!(self, FlakeValue::BigInt(v) if v.to_i64().is_none())
-    }
-
-    /// Whether this value, written with datatype `dt`, keeps less in its
+    /// Whether this value, written with datatype `dt`, can keep less in its
     /// persisted index key than the term holds, so the key decodes to a
     /// different term: an integer too large for 64 bits written with an XSD
-    /// subtype (the key keeps no subtype), or a null (every null shares one
-    /// key). A query that reads such a term through its key gets the other
+    /// subtype (a `main` root's key keeps no subtype), or a null (every null
+    /// shares one key). A query that reads such a term through its key gets the other
     /// term. No double does, `±INF` and NaN included: its key decodes to a
     /// value equal to the one written.
     /// See [`Self::index_key_may_merge_terms`] for the kinds.
@@ -347,6 +398,14 @@ impl FlakeValue {
             FlakeValue::Null => true,
             _ => false,
         }
+    }
+
+    /// Whether this is an integer too large for 64 bits: a value an earlier
+    /// release's index keyed by value alone, every XSD subtype it was written
+    /// with as one fact. A commit staged against such an index retracts it
+    /// under every subtype ([`crate::Commit::num_big_typing`]).
+    pub fn is_big_integer(&self) -> bool {
+        matches!(self, FlakeValue::BigInt(v) if v.to_i64().is_none())
     }
 
     /// Check if this is any temporal type (DateTime, Date, Time, g-types)
@@ -387,6 +446,19 @@ impl FlakeValue {
     /// Check if this is a vector type
     pub fn is_vector(&self) -> bool {
         matches!(self, FlakeValue::Vector(_))
+    }
+
+    /// Check if this is an RDF 1.2 triple term
+    pub fn is_triple_term(&self) -> bool {
+        matches!(self, FlakeValue::TripleTerm(_))
+    }
+
+    /// Borrow the triple term, if this is one
+    pub fn as_triple_term(&self) -> Option<&TripleTermValue> {
+        match self {
+            FlakeValue::TripleTerm(t) => Some(t),
+            _ => None,
+        }
     }
 
     /// Try to get as i64
@@ -683,6 +755,7 @@ impl FlakeValue {
             }
             // GeoPoint: compare by packed u64 (latitude-primary ordering)
             (FlakeValue::GeoPoint(a), FlakeValue::GeoPoint(b)) => a.cmp(b),
+            (FlakeValue::TripleTerm(a), FlakeValue::TripleTerm(b)) => a.cmp(b),
             // Should not happen since discriminants are equal
             _ => Ordering::Equal,
         }
@@ -871,6 +944,25 @@ impl FlakeValue {
                 buf[1..].copy_from_slice(&bits.as_u64().to_le_bytes());
                 xxh64(&buf, 0)
             }
+            FlakeValue::TripleTerm(t) => {
+                use xxhash_rust::xxh64::Xxh64;
+                let mut hasher = Xxh64::new(0);
+                hasher.update(&[0x16]); // type tag for TripleTerm
+                hasher.update(&t.s.namespace_code.to_le_bytes());
+                hasher.update(t.s.name.as_bytes());
+                hasher.update(&[0]);
+                hasher.update(&t.p.namespace_code.to_le_bytes());
+                hasher.update(t.p.name.as_bytes());
+                hasher.update(&[0]);
+                hasher.update(&t.o.canonical_hash().to_le_bytes());
+                hasher.update(&t.dt.namespace_code.to_le_bytes());
+                hasher.update(t.dt.name.as_bytes());
+                hasher.update(&[0]);
+                if let Some(lang) = &t.lang {
+                    hasher.update(lang.as_bytes());
+                }
+                hasher.digest()
+            }
         }
     }
 }
@@ -920,6 +1012,7 @@ impl PartialEq for FlakeValue {
                                 .all(|(x, y)| x.to_bits() == y.to_bits())
                 }
                 (FlakeValue::GeoPoint(a), FlakeValue::GeoPoint(b)) => a == b,
+                (FlakeValue::TripleTerm(a), FlakeValue::TripleTerm(b)) => a == b,
                 // Numeric and temporal types already handled above
                 _ => false,
             }
@@ -1231,6 +1324,10 @@ impl std::hash::Hash for FlakeValue {
                 self.type_discriminant().hash(state);
                 bits.hash(state);
             }
+            FlakeValue::TripleTerm(t) => {
+                self.type_discriminant().hash(state);
+                t.hash(state);
+            }
         }
     }
 }
@@ -1272,6 +1369,7 @@ impl fmt::Display for FlakeValue {
                 write!(f, "]")
             }
             FlakeValue::GeoPoint(bits) => write!(f, "{bits}"),
+            FlakeValue::TripleTerm(t) => write!(f, "<<( {} {} {} )>>", t.s, t.p, t.o),
         }
     }
 }
@@ -1437,7 +1535,7 @@ pub fn parse_decimal(value: &serde_json::Value) -> Result<FlakeValue, String> {
             }
             // JSON float → Double (JSON numbers are inherently limited precision)
             if let Some(f) = n.as_f64() {
-                return Ok(FlakeValue::Double(f));
+                return Ok(FlakeValue::double(f));
             }
             Err("Invalid number for decimal".to_string())
         }
@@ -1461,14 +1559,14 @@ pub fn parse_decimal_string(s: &str) -> Result<FlakeValue, String> {
                         return Ok(FlakeValue::Long(i));
                     }
                 }
-                return Ok(FlakeValue::Double(f));
+                return Ok(FlakeValue::double(f));
             }
         }
     }
 
     // Too many digits or special case — use BigDecimal
     s.parse::<BigDecimal>()
-        .map(|bd| FlakeValue::Decimal(Box::new(bd)))
+        .map(FlakeValue::decimal)
         .map_err(|e| format!("Invalid decimal '{s}': {e}"))
 }
 
@@ -1477,13 +1575,13 @@ pub fn parse_double(value: &serde_json::Value) -> Result<FlakeValue, String> {
     match value {
         serde_json::Value::Number(n) => {
             if let Some(f) = n.as_f64() {
-                Ok(FlakeValue::Double(f))
+                Ok(FlakeValue::double(f))
             } else {
                 Err("Cannot convert to double".to_string())
             }
         }
         serde_json::Value::String(s) => fluree_graph_ir::parse_xsd_double(s)
-            .map(FlakeValue::Double)
+            .map(FlakeValue::double)
             .ok_or_else(|| format!("Invalid double '{s}': not an xsd:double lexical form")),
         _ => Err("Expected number or string for double".to_string()),
     }
@@ -1813,6 +1911,38 @@ mod tests {
         // String that exceeds i64
         let val = parse_integer(&serde_json::json!("99999999999999999999")).unwrap();
         assert!(matches!(val, FlakeValue::BigInt(_)));
+    }
+
+    #[test]
+    fn decimal_is_built_as_its_normalized_value() {
+        use std::str::FromStr;
+        for text in [
+            "1.50",
+            "100.00",
+            "-0.00",
+            "0",
+            "0.0",
+            "1.5",
+            "-1.5",
+            "123",
+            "1E+2",
+            "-120",
+            "0.000100",
+            "18446744073709551615",
+            "184467440737095516150.0",
+            "-1844674407370955161500",
+        ] {
+            let value = BigDecimal::from_str(text).unwrap();
+            let FlakeValue::Decimal(built) = FlakeValue::decimal(value.clone()) else {
+                unreachable!()
+            };
+            let normalized = value.normalized();
+            assert_eq!(
+                built.as_bigint_and_scale(),
+                normalized.as_bigint_and_scale(),
+                "{text}"
+            );
+        }
     }
 
     #[test]

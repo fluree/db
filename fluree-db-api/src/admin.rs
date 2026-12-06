@@ -13,14 +13,18 @@ use crate::{error::ApiError, tx::IndexingMode, GraphPayload, Result};
 use fluree_db_core::tracking::{Tracker, TrackingOptions};
 use fluree_db_core::ContentId;
 use fluree_db_core::{format_ledger_id, DEFAULT_BRANCH};
-use fluree_db_core::{LedgerId, LedgerName};
+use fluree_db_core::{InstanceId, LedgerId, LedgerName, StorageNamespace, StorageRoot};
 use fluree_db_indexer::{
-    current_sibling_heads, execute_sweep_while, nested_ledgers, nested_prefixes, plan_garbage,
-    plan_sweep, rebuild_index_from_commits_with_tracker, release_garbage_plan,
+    current_sibling_heads, execute_sweep_while, nested_namespaces, nested_prefixes, plan_garbage,
+    plan_sweep_with, rebuild_index_from_commits_with_tracker, release_garbage_plan,
     shared_refs_of_branches, siblings_of, BranchIndexHead, CleanGarbageConfig, MaintenanceGuard,
     SweepPlan, SweepResult,
 };
-use fluree_db_nameservice::{GraphSourceType, NsRecord};
+use fluree_db_nameservice::lifecycle::{self, BranchDrop};
+use fluree_db_nameservice::{
+    BindingState, DroppedLedger, DroppedState, GraphSourceType, NameBinding, NameServiceError,
+    NsRecord,
+};
 use fluree_db_transact::GraphSel;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -33,18 +37,16 @@ use tracing::{debug, info, warn};
 /// Mode for drop operation
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DropMode {
-    /// Retract from nameservice only (data files remain)
+    /// Keep the data: the dropped ledger can be restored or purged later.
     ///
-    /// This is the default and safest option. The ledger is marked as retracted
-    /// in the nameservice, but all data files remain on disk for potential
-    /// recovery.
+    /// This is the default and safest option.
     #[default]
     Soft,
 
-    /// Retract + delete all storage artifacts (irreversible)
+    /// Delete all storage artifacts (irreversible).
     ///
     /// **WARNING**: This is irreversible. All commit and index files will be
-    /// permanently deleted after the nameservice retraction.
+    /// permanently deleted.
     Hard,
 }
 
@@ -97,6 +99,89 @@ pub struct DropReport {
     /// top-level warnings cover whole-ledger steps (shared cleanup,
     /// branch enumeration, etc.).
     pub warnings: Vec<String>,
+    /// The dropped ledger's instance: a soft-dropped ledger is restored or
+    /// purged by it. `None` when nothing was dropped.
+    pub instance: Option<InstanceId>,
+    /// Whether the name is free again: always, once a ledger is dropped.
+    pub name_released: bool,
+    /// What became of the data; `None` when nothing was dropped.
+    pub data: Option<DroppedData>,
+}
+
+/// What a drop did with a ledger's data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedData {
+    /// Kept: the ledger can be restored or purged from the dropped list.
+    Retained,
+    /// Deleted.
+    Deleted,
+    /// Not fully deleted; purging the dropped ledger again finishes it.
+    Deleting,
+}
+
+/// A dropped ledger held in the registry, where it can be restored or
+/// purged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedLedgerInfo {
+    pub instance: InstanceId,
+    /// The name it was dropped under.
+    pub name: String,
+    /// Milliseconds since the Unix epoch.
+    pub dropped_at: i64,
+    pub state: DroppedLedgerState,
+    /// Its branches when it was dropped, not counting branches dropped
+    /// before it.
+    pub branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedLedgerState {
+    /// Soft-dropped: restorable.
+    Dropped,
+    /// A restore is under way; restoring again finishes it.
+    Restoring,
+    /// Being deleted; purging again finishes it.
+    Purging,
+}
+
+impl From<&DroppedLedger> for DroppedLedgerInfo {
+    fn from(entry: &DroppedLedger) -> Self {
+        Self {
+            instance: entry.instance.clone(),
+            name: entry.name.clone(),
+            dropped_at: entry.dropped_at,
+            state: match entry.state {
+                DroppedState::Dropped => DroppedLedgerState::Dropped,
+                DroppedState::Restoring { .. } => DroppedLedgerState::Restoring,
+                DroppedState::Purging => DroppedLedgerState::Purging,
+            },
+            branches: entry
+                .branches
+                .iter()
+                .filter(|r| !r.retracted)
+                .map(|r| r.branch.clone())
+                .collect(),
+        }
+    }
+}
+
+/// The instance folders an [orphan sweep](crate::Fluree::sweep_orphan_instances)
+/// found no ledger referencing.
+#[derive(Debug, Clone, Default)]
+pub struct OrphanSweepReport {
+    pub orphans: Vec<OrphanInstance>,
+    /// Files deleted across them: none on a dry run.
+    pub artifacts_deleted: usize,
+    pub dry_run: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrphanInstance {
+    /// `{name}/@{instance}`.
+    pub root: StorageRoot,
+    /// Files found under it.
+    pub artifacts: usize,
 }
 
 /// Report of what was deleted/retracted for a graph source
@@ -217,6 +302,37 @@ impl TriggerIndexOptions {
         self.timeout_ms = Some(timeout_ms);
         self
     }
+}
+
+/// Options for [`Fluree::maintain_index`](crate::Fluree::maintain_index).
+#[derive(Debug, Clone)]
+pub struct MaintainIndexOptions {
+    /// Wait at most this long for a build the background indexer runs.
+    pub timeout_ms: Option<u64>,
+    /// Once the index is current, fold the pooled tree's delta runs into
+    /// their bases.
+    pub compact: bool,
+}
+
+impl Default for MaintainIndexOptions {
+    fn default() -> Self {
+        Self {
+            timeout_ms: None,
+            compact: true,
+        }
+    }
+}
+
+/// Result of [`Fluree::maintain_index`](crate::Fluree::maintain_index).
+#[derive(Debug, Clone)]
+pub struct MaintainIndexResult {
+    pub ledger_id: String,
+    pub index_t: i64,
+    pub root_id: Option<fluree_db_core::ContentId>,
+    /// This call indexed pending commits.
+    pub built: bool,
+    /// This call folded the pooled tree's delta runs into their bases.
+    pub compacted: bool,
 }
 
 /// Options for reindex operation
@@ -504,6 +620,72 @@ impl WholeLedgerOperation {
     }
 }
 
+/// Delete everything under an instance root from one listing, which reaches
+/// every storage tier and any bytes a writer left there after losing a race
+/// with the drop. `@` is reserved in names, so no other ledger's files sit
+/// under the root. Returns `false`, having deleted nothing, when the root
+/// can't be listed.
+pub(crate) async fn purge_instance_root(
+    storage: &dyn fluree_db_core::Storage,
+    root: &StorageRoot,
+    branches: &[NsRecord],
+    report: &mut DropReport,
+) -> bool {
+    let method = storage.storage_method();
+    let files = match storage
+        .list_prefix(&format!("fluree:{method}://{root}/"))
+        .await
+    {
+        Ok(files) => files,
+        Err(e) => {
+            warn!(error = %e, %root, "cannot list instance root; purging per branch");
+            return false;
+        }
+    };
+    let failed: HashSet<String> = storage
+        .delete_many(&files)
+        .await
+        .into_iter()
+        .map(|(file, e)| {
+            report
+                .warnings
+                .push(format!("Failed to delete {file}: {e}"));
+            file
+        })
+        .collect();
+
+    // Credit each file to the branch whose folder holds it, the longest
+    // prefix winning since branch names may contain `/`.
+    let prefixes: Vec<String> = branches
+        .iter()
+        .map(|r| {
+            let namespace = root.namespace(r.ledger_id.branch());
+            format!("fluree:{method}://{}/", namespace.branch_prefix())
+        })
+        .collect();
+    let mut counts = vec![0usize; branches.len()];
+    for file in files.iter().filter(|f| !failed.contains(*f)) {
+        report.artifacts_deleted += 1;
+        if let Some((i, _)) = prefixes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| file.starts_with(p.as_str()))
+            .max_by_key(|(_, p)| p.len())
+        {
+            counts[i] += 1;
+        }
+    }
+    for (record, count) in branches.iter().zip(counts) {
+        report.branch_reports.push(BranchDropReport {
+            ledger_id: record.ledger_id.to_string(),
+            status: DropStatus::Dropped,
+            artifacts_deleted: count,
+            ..Default::default()
+        });
+    }
+    true
+}
+
 /// Sort branches so children come before their parents (leaf-first).
 ///
 /// Used by `drop_ledger` so that if the operation aborts mid-way the
@@ -557,30 +739,28 @@ fn sort_leaf_first(records: &mut [NsRecord]) {
 // =============================================================================
 
 impl crate::Fluree {
-    /// Drop an entire ledger — every branch under the supplied name, plus
-    /// the cross-branch `@shared/dicts/` namespace in hard mode.
+    /// Drop an entire ledger: every branch under the supplied name.
     ///
     /// # Arguments
     ///
     /// * `ledger_id` - Ledger name. See **Input forms** below for accepted shapes.
-    /// * `mode` - `Soft` (retract only) or `Hard` (retract + delete artifacts).
+    /// * `mode` - `Soft` keeps the data, `Hard` deletes it.
     ///
     /// # Operation
     ///
-    /// 1. Parses the input (rejects non-default branch suffixes).
-    /// 2. Snapshots every NsRecord under the ledger name via `all_records`
-    ///    (includes retracted-but-not-purged branches). Enumeration failures
-    ///    propagate as `Err`. If no records exist, returns `NotFound` without
-    ///    touching storage — no orphan-cleanup path is built in.
-    /// 3. Sorts branches leaf-first via `source_branch` pointers so partial
-    ///    failures leave orphan parents, never dangling children.
-    /// 4. Cancels and waits for pending background indexing on each branch.
-    /// 5. For each branch (leaf-first): deletes per-branch artifacts (hard
-    ///    mode) and retracts (soft) or drops the NS record (hard) using the
-    ///    parent-aware path so surviving parents have accurate child counts.
-    /// 6. Hard mode: wipes `{ledger_name}/@shared/dicts/` after every branch
-    ///    is gone.
-    /// 7. Disconnects each branch from the ledger cache.
+    /// Either way the name is free as soon as the drop returns, and a new
+    /// ledger can be created under it:
+    ///
+    /// 1. Stops background indexing on each branch.
+    /// 2. Marks the ledger dropping: from here it reads as absent, and
+    ///    creating the name is refused until the drop finishes.
+    /// 3. Freezes every branch, saves the ledger in the dropped-ledger
+    ///    registry, deletes its branch records and frees the name. Writers
+    ///    that loaded it before are refused from here on.
+    /// 4. `Soft`: the ledger stays in the registry, where
+    ///    [`restore_dropped`](Self::restore_dropped) brings it back and
+    ///    [`purge_dropped`](Self::purge_dropped) deletes it. `Hard`: its
+    ///    storage is deleted now, then its registry entry.
     ///
     /// # Input forms
     ///
@@ -591,20 +771,17 @@ impl crate::Fluree {
     ///
     /// # Safety
     ///
-    /// - `Soft` mode is reversible (data remains, only nameservice retracted).
+    /// - `Soft` mode is reversible until the ledger is purged.
     /// - `Hard` mode is **IRREVERSIBLE** — artifacts are permanently deleted.
     ///
     /// # Idempotency
     ///
     /// Safe to call multiple times:
-    /// - Returns `AlreadyRetracted` when every branch was already retracted.
-    /// - Returns `NotFound` (without storage action) when no NsRecords exist
-    ///   under the ledger name. Truly orphaned storage with no NsRecord
-    ///   pointer is **not** cleaned up here; that's a separate admin
-    ///   concern.
-    /// - On a real per-branch nameservice failure, returns `ApiError::Drop`
-    ///   without touching parents or `@shared/dicts/`. Retry is safe — each
-    ///   step is idempotent under partial prior progress.
+    /// - A drop that was interrupted resumes, keeping the mode it started
+    ///   with. A hard drop whose deletion failed reports `data: Deleting`;
+    ///   purging the dropped ledger finishes it.
+    /// - Returns `NotFound` (without storage action) when nothing holds the
+    ///   name.
     ///
     /// # External Indexers
     ///
@@ -614,162 +791,480 @@ impl crate::Fluree {
     pub async fn drop_ledger(&self, ledger_id: &str, mode: DropMode) -> Result<DropReport> {
         let ledger_name = parse_whole_ledger_input(ledger_id, WholeLedgerOperation::Drop)?;
         info!(ledger_name = %ledger_name, mode = ?mode, "Dropping whole ledger");
+        match self.publisher()?.get_binding(&ledger_name).await? {
+            // Nothing a drop could keep: the create is rolled back instead.
+            Some(binding) if binding.value.state == BindingState::Creating => {
+                match self.roll_back_create(&ledger_name, binding.version).await? {
+                    Some(report) => Ok(report),
+                    // It finished or was rolled back meanwhile.
+                    None => Err(ApiError::from(NameServiceError::conflict(format!(
+                        "the create of '{ledger_name}' finished while it was being dropped; retry"
+                    )))),
+                }
+            }
+            Some(binding) => {
+                self.drop_bound_ledger(&ledger_name, binding.value, mode, false)
+                    .await
+            }
+            None => {
+                info!(ledger_name = %ledger_name, "No ledger holds the name");
+                Ok(DropReport {
+                    ledger_id: ledger_name.to_string(),
+                    status: DropStatus::NotFound,
+                    ..Default::default()
+                })
+            }
+        }
+    }
 
+    /// Roll back the create holding `name` in the binding seen at `version`:
+    /// free the name, delete the records, then the data the create wrote. A
+    /// creator still running finds its claim gone and stops. `None` when the
+    /// binding has moved on since it was seen.
+    pub(crate) async fn roll_back_create(
+        &self,
+        name: &LedgerName,
+        version: u64,
+    ) -> Result<Option<DropReport>> {
+        let Some(binding) =
+            lifecycle::rollback_create(self.publisher()?, name.as_str(), version).await?
+        else {
+            return Ok(None);
+        };
+        let mut report = DropReport {
+            ledger_id: name.to_string(),
+            status: DropStatus::Dropped,
+            instance: Some(binding.instance.clone()),
+            name_released: true,
+            ..Default::default()
+        };
+        // A create always has an instance root; a root at the name is never
+        // deleted whole.
+        let deleted = match (self.admin_storage(), binding.root.instance()) {
+            (Some(storage), Some(_)) => {
+                purge_instance_root(storage, &binding.root, &[], &mut report).await
+            }
+            _ => false,
+        };
+        report.data = Some(if deleted && report.warnings.is_empty() {
+            DroppedData::Deleted
+        } else {
+            DroppedData::Deleting
+        });
+        info!(
+            ledger_name = %name,
+            instance = %binding.instance,
+            artifacts_deleted = report.artifacts_deleted,
+            "Rolled back an unfinished create"
+        );
+        Ok(Some(report))
+    }
+
+    /// Drop a ledger created under a name binding: the name is free at once,
+    /// a soft drop keeps the data in the dropped-ledger registry, and a hard
+    /// drop deletes it. Resumes a drop already in progress; with `resume`,
+    /// does only that, and drops nothing when no drop is in progress.
+    pub(crate) async fn drop_bound_ledger(
+        &self,
+        ledger_name: &LedgerName,
+        binding: NameBinding,
+        mode: DropMode,
+        resume: bool,
+    ) -> Result<DropReport> {
+        let hard = matches!(mode, DropMode::Hard);
         let mut report = DropReport {
             ledger_id: ledger_name.to_string(),
             ..Default::default()
         };
 
-        // 1. Snapshot every record under this ledger name, retracted ones
-        // included, so hard-drop cleans up retracted-but-not-purged branches
-        // too. `all_records` rather than `branch_records`: the nested-ledger
-        // check needs the whole listing anyway. Keep the snapshots in
-        // memory — the CID-walk fallback needs them after the records are
-        // purged from the nameservice.
-        // Enumeration failures propagate as errors: silently coercing them
-        // to `NotFound` would let the HTTP route fall through to the
-        // drop_graph_source path, potentially deleting an unrelated graph
-        // source with the same name.
-        let all = self.nameservice().all_records().await?;
-        let nested = nested_ledgers(&all, &ledger_name);
-        let mut branches: Vec<NsRecord> = all
-            .into_iter()
-            .filter(|r| r.ledger_id.name() == ledger_name.as_str())
+        // A resumed drop acts only while the drop it saw is still under way:
+        // one that finished meanwhile may have handed the name to a new
+        // ledger, whose indexing must not be cancelled.
+        let store = self.publisher()?;
+        if resume {
+            let still = store.get_binding(ledger_name).await?.is_some_and(|b| {
+                b.value.instance == binding.instance
+                    && matches!(b.value.state, BindingState::Dropping { .. })
+            });
+            if !still {
+                return Ok(report);
+            }
+        }
+
+        // Stop indexing before the records go, so a build cannot publish
+        // into a ledger mid-drop.
+        let branch_ids: Vec<LedgerId> = binding
+            .branches
+            .iter()
+            .filter_map(|b| ledger_name.with_branch(&b.branch).ok())
             .collect();
-
-        if branches.is_empty() {
-            report.status = DropStatus::NotFound;
-            info!(ledger_name = %ledger_name, "No branches found for ledger");
-            return Ok(report);
-        }
-
-        // Aggregate status: AlreadyRetracted iff every branch was already
-        // retracted; otherwise Dropped (matches per-branch semantics).
-        report.status = if branches.iter().all(|r| r.retracted) {
-            DropStatus::AlreadyRetracted
-        } else {
-            DropStatus::Dropped
-        };
-
-        // 2. Order branches leaf-first. A branch can appear after its parent
-        // in `all_records`; sort so children always come before the branches
-        // they point at via `source_branch`.
-        sort_leaf_first(&mut branches);
-
-        // 3. Stop indexing across all branches before touching storage. This
-        // also blocks any in-flight writes from publishing artifacts after
-        // we've started deleting.
         if let IndexingMode::Background(handle) = &self.indexing_mode {
-            for branch in &branches {
-                info!(ledger_id = %branch.ledger_id, "Cancelling pending indexing");
-                handle.cancel(&branch.ledger_id).await;
-                handle.wait_for_idle(&branch.ledger_id).await;
+            for id in &branch_ids {
+                handle.cancel(id).await;
+                handle.wait_for_idle(id).await;
             }
         }
 
-        // 4. Drop each branch (artifacts + nameservice). `@shared/dicts/` is
-        // intentionally NOT wiped here — it lives at the ledger level and
-        // gets cleaned in the next step, once every branch is gone.
-        // Soft mode uses `LedgerLifecycle::retract`; hard mode uses
-        // `BranchLifecycle::drop_branch` so the parent's child count is
-        // decremented atomically — both surfaces are available on
-        // ReadWrite and Replicated nameservices.
-        let ledger_admin = self.ledger_admin()?;
-        let branch_admin = self.branch_admin()?;
-        for branch in &branches {
-            let mut br = BranchDropReport {
-                ledger_id: branch.ledger_id.to_string(),
-                status: if branch.retracted {
-                    DropStatus::AlreadyRetracted
-                } else {
-                    DropStatus::Dropped
-                },
-                ..Default::default()
-            };
-
-            if matches!(mode, DropMode::Hard) {
-                let (count, warnings) = self
-                    .drop_artifacts(&branch.ledger_id, Some(branch), &nested)
-                    .await;
-                br.artifacts_deleted += count;
-                br.warnings.extend(warnings);
+        let dropped = if resume {
+            lifecycle::resume_drop_ledger(store, ledger_name).await?
+        } else {
+            lifecycle::drop_ledger(store, ledger_name, hard).await?
+        };
+        let Some(dropped) = dropped else {
+            // Freed by a concurrent drop between the read and the claim, or
+            // no drop to resume.
+            return Ok(report);
+        };
+        // A view of a dropped branch is refused, even on an instance that
+        // follows no event bus.
+        self.retention
+            .watch
+            .dropped(dropped.entry.branches.iter().filter_map(|r| r.fence));
+        if let Some(mgr) = &self.ledger_manager {
+            for id in &branch_ids {
+                mgr.disconnect(id).await;
             }
-
-            // Hard mode uses `AdminPublisher::drop_branch` rather than
-            // `Publisher::purge` so the parent's `branches` count is
-            // decremented atomically with the row sweep. If we abort
-            // partway through a whole-ledger drop, surviving parent
-            // records still have an accurate child count rather than a
-            // stale one. Soft mode just retracts.
-            let ns_result = if matches!(mode, DropMode::Hard) {
-                branch_admin
-                    .drop_branch(&branch.ledger_id)
-                    .await
-                    .map(|_| ())
-                    .or_else(|e| {
-                        // Race: another caller already removed the meta
-                        // row. Treat as success — the row sweep inside
-                        // drop_branch ran regardless, and the other
-                        // caller already handled the parent decrement.
-                        if matches!(e, fluree_db_nameservice::NameServiceError::NotFound(_)) {
-                            Ok(())
-                        } else {
-                            Err(e)
-                        }
-                    })
-            } else {
-                ledger_admin.retract(&branch.ledger_id).await
-            };
-            // Cache disconnect runs unconditionally — the artifact deletion
-            // and any nameservice mutation already happened above, so even
-            // on a failure-about-to-bail-out we want stale state evicted.
-            if let Some(mgr) = &self.ledger_manager {
-                mgr.disconnect(&branch.ledger_id).await;
-            }
-
-            if let Err(e) = ns_result {
-                // Real nameservice failure (already filtered out the
-                // NotFound race-as-success). Continuing would risk
-                // purging parents while children still point at them.
-                // Bail with an error; the per-branch reports for what
-                // succeeded survive in tracing logs. Idempotent retry
-                // is safe because each step (artifact deletion, NS
-                // mutation, cache disconnect) tolerates partial prior
-                // progress.
-                let msg = format!("Nameservice retract/drop: {e}");
-                warn!(ledger_id = %branch.ledger_id, error = %e, "Aborting drop_ledger on nameservice failure");
-                br.warnings.push(msg.clone());
-                report.artifacts_deleted += br.artifacts_deleted;
-                report.warnings.extend(br.warnings.iter().cloned());
-                report.branch_reports.push(br);
-                return Err(ApiError::Drop(format!(
-                    "Failed to drop branch '{}' of ledger '{}': {e}. \
-                     Stopped before touching parent branches or @shared/dicts. \
-                     Retry is safe.",
-                    branch.ledger_id, ledger_name
-                )));
-            }
-
-            report.artifacts_deleted += br.artifacts_deleted;
-            report.warnings.extend(br.warnings.iter().cloned());
-            report.branch_reports.push(br);
         }
 
-        // 5. Hard drop only: wipe the cross-branch `@shared/dicts/` namespace.
-        // Safe at this point because every branch under this ledger name has
-        // been dropped, so nothing left to reference shared dicts.
-        if matches!(mode, DropMode::Hard) {
-            let (count, warnings) = self.drop_shared_artifacts(&ledger_name).await;
+        report.status = DropStatus::Dropped;
+        report.instance = Some(dropped.instance.clone());
+        report.name_released = true;
+        report.data = Some(if dropped.hard {
+            self.purge_dropped_data(&dropped.entry, &mut report).await
+        } else {
+            let mut branches = dropped.entry.branches.clone();
+            sort_leaf_first(&mut branches);
+            report.branch_reports = branches
+                .iter()
+                .map(|record| BranchDropReport {
+                    ledger_id: record.ledger_id.to_string(),
+                    status: DropStatus::Dropped,
+                    ..Default::default()
+                })
+                .collect();
+            DroppedData::Retained
+        });
+        info!(
+            ledger_name = %ledger_name,
+            instance = %dropped.instance,
+            hard = dropped.hard,
+            artifacts_deleted = report.artifacts_deleted,
+            "Ledger dropped"
+        );
+        Ok(report)
+    }
+
+    /// Delete a dropped ledger's storage, then forget its registry entry.
+    /// Leaves the entry in `Purging` when any deletion failed, so purging
+    /// again finishes the job.
+    async fn purge_dropped_data(
+        &self,
+        entry: &DroppedLedger,
+        report: &mut DropReport,
+    ) -> DroppedData {
+        let warnings_before = report.warnings.len();
+        let mut branches = entry.branches.clone();
+        sort_leaf_first(&mut branches);
+        let purged_root = match self.admin_storage() {
+            Some(storage) if entry.root.instance().is_some() => {
+                purge_instance_root(storage, &entry.root, &branches, report).await
+            }
+            _ => false,
+        };
+        if !purged_root {
+            for mut record in branches {
+                record.storage_root = Some(entry.root.clone());
+                let (count, warnings) = self.drop_artifacts(&record.ledger_id, &record, None).await;
+                report.artifacts_deleted += count;
+                report.branch_reports.push(BranchDropReport {
+                    ledger_id: record.ledger_id.to_string(),
+                    status: DropStatus::Dropped,
+                    artifacts_deleted: count,
+                    warnings: warnings.clone(),
+                    ..Default::default()
+                });
+                report.warnings.extend(warnings);
+            }
+            let (count, warnings) = self.drop_shared_artifacts(&entry.root).await;
             report.artifacts_deleted += count;
             report.warnings.extend(warnings);
         }
 
+        if report.warnings.len() > warnings_before {
+            return DroppedData::Deleting;
+        }
+        match self.publisher() {
+            Ok(store) => match lifecycle::finish_purge(store, &entry.instance).await {
+                Ok(()) => DroppedData::Deleted,
+                Err(e) => {
+                    report.warnings.push(format!(
+                        "Data deleted but the dropped-ledger entry remains: {e}"
+                    ));
+                    DroppedData::Deleting
+                }
+            },
+            Err(e) => {
+                report.warnings.push(e.to_string());
+                DroppedData::Deleting
+            }
+        }
+    }
+
+    /// Dropped ledgers held in the registry, most recently dropped first.
+    pub async fn list_dropped(&self) -> Result<Vec<DroppedLedgerInfo>> {
+        let mut dropped: Vec<DroppedLedgerInfo> = self
+            .publisher()?
+            .list_dropped()
+            .await?
+            .iter()
+            .map(|entry| DroppedLedgerInfo::from(&entry.value))
+            .collect();
+        dropped.sort_by_key(|d| std::cmp::Reverse(d.dropped_at));
+        Ok(dropped)
+    }
+
+    /// Restore a soft-dropped ledger under the name it was dropped under.
+    /// Its branches come back with the data they had, under fresh fences, so
+    /// writers that loaded it before the drop stay refused; a branch dropped
+    /// before its ledger comes back dropped.
+    ///
+    /// Fails with a conflict when another ledger now holds the name.
+    pub async fn restore_dropped(&self, instance: &str) -> Result<DroppedLedgerInfo> {
+        let instance = InstanceId::parse(instance)?;
+        let store = self.publisher()?;
+        let entry = store
+            .get_dropped(&instance)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Dropped ledger not found: {instance}")))?
+            .value;
+        // An erasure accepted or published meanwhile would miss the ledger.
+        #[cfg(feature = "native")]
+        let _admission = match self.retention.erasure.get() {
+            Some(erasure) => Some(erasure.admission.read().await),
+            None => None,
+        };
+        let records = lifecycle::restore_dropped_with(store, &instance, |entry, records| {
+            self.prepare_restore(entry, records)
+        })
+        .await
+        .map_err(|e| match e {
+            NameServiceError::LedgerAlreadyExists(detail) => ApiError::ledger_exists(detail),
+            NameServiceError::NotFound(_) => {
+                ApiError::NotFound(format!("Dropped ledger not found: {instance}"))
+            }
+            e => e.into(),
+        })?;
+        self.resume_restored_retention(&records).await?;
+        #[cfg(feature = "native")]
+        self.sweep_after_restore(&entry.name).await;
+        info!(ledger_name = %entry.name, %instance, "Dropped ledger restored");
+        Ok(DroppedLedgerInfo::from(&entry))
+    }
+
+    /// What a restored ledger must hold before it serves beyond the configs
+    /// its drop kept: what its lineage's checkpoint has removed, including
+    /// on other copies since the drop, merged into each branch's journal and
+    /// retracted where still current. An entry from before drops kept
+    /// configs has only this.
+    pub(crate) async fn prepare_restore(
+        &self,
+        entry: fluree_db_nameservice::DroppedLedger,
+        records: Vec<fluree_db_nameservice::NsRecord>,
+    ) -> std::result::Result<(), NameServiceError> {
+        let failed = |e: ApiError| {
+            NameServiceError::storage(format!("restoring {}'s removal journal: {e}", entry.name))
+        };
+        let records: Vec<_> = records
+            .into_iter()
+            .map(|r| fluree_db_nameservice::NsRecord {
+                storage_root: r.storage_root.clone().or_else(|| Some(entry.root.clone())),
+                ..r
+            })
+            .collect();
+        let live: Vec<_> = records
+            .iter()
+            .filter(|r| !r.frozen && addressable(r))
+            .cloned()
+            .collect();
+        // Branches whose indexes a purge released, rebuilt first: nothing
+        // can load them before.
+        let released = crate::retention::erasure::purge::release::released_branches(&entry);
+        for record in live.iter().filter(|r| released.contains(&r.branch)) {
+            let restored = self.restored_record(record).await.map_err(failed)?;
+            self.rebuild_released_index(&restored, &records)
+                .await
+                .map_err(failed)?;
+        }
+        let Some(lineage) = self
+            .restored_lineage(&live, &entry.root_branch)
+            .await
+            .map_err(failed)?
+        else {
+            return Ok(());
+        };
+        for record in &live {
+            let rebuilt = released.contains(&record.branch);
+            self.restore_retention(record, None, Some(&lineage), &records, rebuilt)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// Hand the restored branches that have a retention registration back to
+    /// the retention worker: their pending work resumes.
+    pub(crate) async fn resume_restored_retention(
+        &self,
+        records: &[fluree_db_nameservice::NsRecord],
+    ) -> Result<()> {
+        let ns = self.publisher()?;
+        for record in records.iter().filter(|r| !r.frozen && addressable(r)) {
+            let id = record.ledger_id.to_string();
+            if crate::retention::registry::read(ns, self.registry_objects(), &id)
+                .await?
+                .1
+                .is_some()
+            {
+                self.retention.mark_active(&id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete a dropped ledger's data and forget it. Resumes a purge left
+    /// unfinished.
+    pub async fn purge_dropped(&self, instance: &str) -> Result<DropReport> {
+        let instance = InstanceId::parse(instance)?;
+        let entry = lifecycle::begin_purge(self.publisher()?, &instance)
+            .await
+            .map_err(|e| match e {
+                NameServiceError::NotFound(_) => {
+                    ApiError::NotFound(format!("Dropped ledger not found: {instance}"))
+                }
+                e => e.into(),
+            })?;
+        let mut report = DropReport {
+            ledger_id: entry.name.clone(),
+            status: DropStatus::Dropped,
+            instance: Some(instance.clone()),
+            name_released: true,
+            ..Default::default()
+        };
+        report.data = Some(self.purge_dropped_data(&entry, &mut report).await);
         info!(
-            ledger_name = %ledger_name,
-            branches = report.branch_reports.len(),
+            ledger_name = %entry.name,
+            %instance,
             artifacts_deleted = report.artifacts_deleted,
-            "Ledger dropped"
+            "Dropped ledger purged"
         );
+        Ok(report)
+    }
+
+    /// Delete the instance folders no ledger and no dropped ledger
+    /// references, or with `dry_run` only report them. They hold bytes a
+    /// writer stored after its ledger was purged, and the data of creates
+    /// that never finished.
+    ///
+    /// An instance is referenced by a binding or a registry entry from
+    /// before its first byte is written until after its folder is purged,
+    /// and its id is never reused, so a folder found unreferenced stays
+    /// unreferenced. Name roots (`{name}/…`, including `{name}/@shared/`)
+    /// are not instance folders and are never touched.
+    ///
+    /// Lists the whole store. Run it against the nameservice that owns the
+    /// storage: a peer's local copy may not know every ledger.
+    /// Where every ledger that keeps storage keeps it: each branch a binding
+    /// lists, in any state, and each branch of a dropped ledger the registry
+    /// keeps. Records alone miss a ledger that is dropped, or being created,
+    /// dropped or restored, whose files another ledger's drop or sweep must
+    /// still leave alone when they nest under its root.
+    pub(crate) async fn storage_namespaces(&self) -> Result<Vec<StorageNamespace>> {
+        let store = self.publisher()?;
+        let mut namespaces = Vec::new();
+        for (_, binding) in store.list_bindings().await? {
+            let root = &binding.value.root;
+            namespaces.extend(
+                binding
+                    .value
+                    .branches
+                    .iter()
+                    .map(|b| root.namespace(&b.branch)),
+            );
+        }
+        for entry in store.list_dropped().await? {
+            let root = &entry.value.root;
+            namespaces.extend(
+                entry
+                    .value
+                    .branches
+                    .iter()
+                    .map(|r| root.namespace(&r.branch)),
+            );
+        }
+        Ok(namespaces)
+    }
+
+    pub async fn sweep_orphan_instances(&self, dry_run: bool) -> Result<OrphanSweepReport> {
+        let storage = self.sweepable_storage()?;
+        let store = self.publisher()?;
+        let method = storage.storage_method();
+        let mut folders: std::collections::BTreeMap<StorageRoot, Vec<String>> = Default::default();
+        for address in storage.list_prefix(&format!("fluree:{method}://")).await? {
+            if let Some(root) = StorageRoot::instance_root_of(&address) {
+                folders.entry(root).or_default().push(address);
+            }
+        }
+
+        // Read after listing: every folder listed was referenced then, and
+        // still is unless it has since been purged.
+        let mut referenced: HashSet<InstanceId> = HashSet::new();
+        for (_, binding) in store.list_bindings().await? {
+            referenced.extend(binding.value.root.instance());
+            referenced.insert(binding.value.instance);
+        }
+        for entry in store.list_dropped().await? {
+            referenced.extend(entry.value.root.instance());
+            referenced.insert(entry.value.instance);
+        }
+
+        let mut report = OrphanSweepReport {
+            dry_run,
+            ..Default::default()
+        };
+        for (root, files) in folders {
+            let Some(instance) = root.instance() else {
+                continue;
+            };
+            // The listings are eventually consistent on some backends and
+            // not one snapshot on any: confirm by key, around the binding
+            // read, since a drop writes the registry entry before releasing
+            // the name and a restore claims the name before deleting it.
+            if referenced.contains(&instance)
+                || store.get_dropped(&instance).await?.is_some()
+                || store
+                    .get_binding(root.name())
+                    .await?
+                    .is_some_and(|b| b.value.instance == instance)
+                || store.get_dropped(&instance).await?.is_some()
+            {
+                continue;
+            }
+            report.orphans.push(OrphanInstance {
+                root: root.clone(),
+                artifacts: files.len(),
+            });
+            if dry_run {
+                continue;
+            }
+            let failed = storage.delete_many(&files).await;
+            report.artifacts_deleted += files.len() - failed.len();
+            report.warnings.extend(
+                failed
+                    .into_iter()
+                    .map(|(file, e)| format!("Failed to delete {file}: {e}")),
+            );
+            info!(%root, files = files.len(), "Orphaned instance folder swept");
+        }
         Ok(report)
     }
 
@@ -797,66 +1292,112 @@ impl crate::Fluree {
         let ledger_id = LedgerId::from_parts(ledger_name, branch)?;
         info!(ledger_id = %ledger_id, "Dropping branch");
 
+        let name = ledger_id.ledger_name();
+        if self.publisher()?.get_binding(&name).await?.is_none() {
+            return Err(ApiError::NotFound(format!("Branch not found: {ledger_id}")));
+        }
+        self.drop_bound_branch(&name, &ledger_id, None).await
+    }
+
+    /// Drop a branch of a ledger created under a name binding. The branch is
+    /// hidden at once; its data goes now, or with its last child when it has
+    /// children. A drop left unfinished resumes when dropped again.
+    /// With `resume`, finishes only a drop of the branch under that fence
+    /// already in progress, and drops nothing otherwise.
+    pub(crate) async fn drop_bound_branch(
+        &self,
+        name: &LedgerName,
+        ledger_id: &LedgerId,
+        resume: Option<fluree_db_nameservice::Fence>,
+    ) -> Result<BranchDropReport> {
         let mut report = BranchDropReport {
             ledger_id: ledger_id.to_string(),
+            status: DropStatus::Dropped,
             ..Default::default()
         };
-
-        // Look up the record first — the root check is record-based, not
-        // name-based, so we have to load before we can validate.
-        let record = self
-            .nameservice()
-            .lookup(&ledger_id)
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("Branch not found: {ledger_id}")))?;
-
-        if record.source_branch.is_none() {
-            return Err(ApiError::Http {
+        let store = self.publisher()?;
+        let fence = match resume {
+            Some(fence) => Some(fence),
+            None => store.get_binding(name).await?.and_then(|b| {
+                b.value
+                    .branches
+                    .iter()
+                    .find(|l| l.branch == ledger_id.branch())
+                    .map(|l| l.fence)
+            }),
+        };
+        let begun = match resume {
+            Some(fence) => {
+                lifecycle::resume_drop_branch(store, name, ledger_id.branch(), fence).await
+            }
+            None => lifecycle::begin_drop_branch(store, name, ledger_id.branch())
+                .await
+                .map(Some),
+        };
+        let begun = begun.map_err(|e| match e {
+            NameServiceError::NotFound(_) => {
+                ApiError::NotFound(format!("Branch not found: {ledger_id}"))
+            }
+            NameServiceError::InvalidId(_) => ApiError::Http {
                 status: 400,
                 message: format!(
-                    "Cannot drop '{branch}': it is the root of ledger '{ledger_name}'. \
-                     Use drop_ledger to remove the whole ledger."
+                    "Cannot drop '{}': it is the root of ledger '{name}'. \
+                         Use drop_ledger to remove the whole ledger.",
+                    ledger_id.branch()
                 ),
-            });
-        }
-
-        if record.retracted {
-            report.status = DropStatus::AlreadyRetracted;
+            },
+            e => e.into(),
+        })?;
+        let Some(begun) = begun else {
+            report.status = DropStatus::NotFound;
             return Ok(report);
-        }
-
-        report.status = DropStatus::Dropped;
-
-        if record.branches > 0 {
-            // Has children — retract but preserve storage
-            self.ledger_admin()?.retract(&ledger_id).await?;
-            report.deferred = true;
-
-            // Disconnect from cache
-            if let Some(mgr) = &self.ledger_manager {
-                mgr.disconnect(&ledger_id).await;
+        };
+        self.retention.watch.dropped(fence);
+        let mut next = match begun {
+            BranchDrop::Deferred { already: true } => {
+                report.status = DropStatus::AlreadyRetracted;
+                return Ok(report);
             }
+            BranchDrop::Deferred { already: false } => {
+                report.deferred = true;
+                if let Some(mgr) = &self.ledger_manager {
+                    mgr.disconnect(ledger_id).await;
+                }
+                info!(ledger_id = %ledger_id, "Branch dropped (data kept for its children)");
+                return Ok(report);
+            }
+            BranchDrop::Purge(record) => Some(*record),
+        };
 
-            info!(
-                ledger_id = %ledger_id,
-                children = record.branches,
-                "Branch retracted (deferred — has children)"
-            );
-            return Ok(report);
-        }
-
-        // Leaf branch — full drop
-        let parent_new_count = self
-            .purge_branch(&ledger_id, Some(&record), &mut report)
-            .await?;
-
-        // Cascade upward if parent is retracted with zero children
-        if let (Some(0), Some(source)) = (parent_new_count, &record.source_branch) {
-            let parent_id = LedgerId::from_parts(ledger_name, source)?;
-            self.try_cascade_drop(ledger_name, &parent_id, &mut report)
+        // The branch, then each dropped ancestor it was the last child of.
+        while let Some(record) = next.take() {
+            let branch_id = record.ledger_id.clone();
+            let (own_dicts, complete) = self
+                .delete_branch_data(&branch_id, &record, &mut report)
                 .await;
+            if !complete {
+                // Still listed: dropping it again finishes the deletion.
+                if let Some(mgr) = &self.ledger_manager {
+                    mgr.disconnect(&branch_id).await;
+                }
+                break;
+            }
+            next = match lifecycle::finish_drop_branch(store, name, &record).await {
+                Ok(parent) => parent,
+                Err(e) if branch_id != *ledger_id => {
+                    report
+                        .warnings
+                        .push(format!("Cascade drop of {branch_id}: {e}"));
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            self.release_branch_dicts(&branch_id, &record, own_dicts, &mut report)
+                .await;
+            if branch_id != *ledger_id {
+                report.cascaded.push(branch_id.to_string());
+            }
         }
-
         info!(
             ledger_id = %ledger_id,
             artifacts_deleted = report.artifacts_deleted,
@@ -910,6 +1451,17 @@ impl crate::Fluree {
     /// - `ApiError::NotFound` — the ledger does not exist, or the graph does
     ///   not.
     pub async fn drop_named_graph(
+        &self,
+        ledger_id: &str,
+        graph_iri: &str,
+    ) -> Result<DropNamedGraphReport> {
+        // Boxed, as `restore_ledger` is.
+        self.write_scope(Box::pin(self.drop_named_graph_scoped(ledger_id, graph_iri)))
+            .await
+    }
+
+    /// [`Self::drop_named_graph`], in its write scope.
+    async fn drop_named_graph_scoped(
         &self,
         ledger_id: &str,
         graph_iri: &str,
@@ -1238,32 +1790,19 @@ impl crate::Fluree {
     pub async fn has_annotations(&self, ledger_id: &str) -> Result<bool> {
         let handle = self.ledger_cached(ledger_id).await?;
         let ledger = handle.snapshot().await.to_ledger_state();
-        Ok(ledger.snapshot.has_annotations || ledger.novelty.attachments.has_annotations())
+        Ok(ledger.snapshot.has_annotations || ledger.novelty.has_annotations())
     }
 
-    /// Cancel indexing, delete storage artifacts, purge nameservice record,
-    /// and disconnect from cache. Returns the parent's new child count.
-    ///
-    /// Dictionary blobs live in the ledger-wide `@shared/dicts/` namespace,
-    /// so the branch prefix delete does not reach them. The ones only this
-    /// branch's index chain referenced go last, once the record is gone: a
-    /// sibling's collector pass may already have deferred them to this branch
-    /// (see the module docs on `fluree_db_indexer::gc`), after which nothing
-    /// else names them.
-    async fn purge_branch(
+    /// Stop indexing the branch and delete its own artifacts. Returns the
+    /// dictionary blobs its index chain referenced, for
+    /// [`Self::release_branch_dicts`] once its record is gone, and whether
+    /// every artifact was deleted.
+    async fn delete_branch_data(
         &self,
         ledger_id: &LedgerId,
-        record: Option<&NsRecord>,
+        record: &NsRecord,
         report: &mut BranchDropReport,
-    ) -> Result<Option<u32>> {
-        // Before anything is deleted: without the listing that says which
-        // nested ledgers share this branch's prefixes, the drop must fail
-        // while the record still names the files.
-        let nested = nested_ledgers(
-            &self.nameservice().all_records().await?,
-            &ledger_id.ledger_name(),
-        );
-
+    ) -> (HashSet<ContentId>, bool) {
         if let IndexingMode::Background(handle) = &self.indexing_mode {
             handle.cancel(ledger_id).await;
             handle.wait_for_idle(ledger_id).await;
@@ -1271,19 +1810,51 @@ impl crate::Fluree {
 
         // Read before the branch's roots are deleted: the chain is what says
         // which blobs it referenced.
-        let own_dicts = self
-            .shared_blobs_of(ledger_id, record, &mut report.warnings)
-            .await;
+        let own_dicts = self.shared_blobs_of(record, &mut report.warnings).await;
 
         // Branch path: only the per-branch artifacts. The rest of
         // `@shared/dicts/` stays — sibling/parent branches reference it — and
         // is wiped by `drop_ledger` once every branch is gone.
-        let (count, warnings) = self.drop_artifacts(ledger_id, record, &nested).await;
+        //
+        // Renewed while it runs, so housekeeping does not take a slow drop
+        // for a stopped one and resume it alongside.
+        let name = ledger_id.ledger_name();
+        let deleting =
+            self.drop_artifacts(ledger_id, record, record.fence.map(|fence| (&name, fence)));
+        let (count, warnings) = match (self.publisher(), record.fence) {
+            (Ok(store), Some(fence)) => crate::ledger::while_dropping_branch(
+                store,
+                &name,
+                ledger_id.branch(),
+                fence,
+                deleting,
+            )
+            .await
+            .unwrap_or_else(|| {
+                (
+                    0,
+                    vec![format!(
+                        "Stopped deleting '{ledger_id}': its drop was finished elsewhere"
+                    )],
+                )
+            }),
+            _ => deleting.await,
+        };
         report.artifacts_deleted += count;
+        let complete = warnings.is_empty();
         report.warnings.extend(warnings);
+        (own_dicts, complete)
+    }
 
-        let parent_new_count = self.branch_admin()?.drop_branch(ledger_id).await?;
-
+    /// Once a dropped branch's record is gone: evict it from the cache and
+    /// release the dictionary blobs no surviving branch references.
+    async fn release_branch_dicts(
+        &self,
+        ledger_id: &LedgerId,
+        record: &NsRecord,
+        own_dicts: HashSet<ContentId>,
+        report: &mut BranchDropReport,
+    ) {
         if let Some(mgr) = &self.ledger_manager {
             mgr.disconnect(ledger_id).await;
         }
@@ -1293,7 +1864,12 @@ impl crate::Fluree {
             // from the same chains this does, and with every surviving
             // branch's builds held off: what the survivors reference is only
             // true while none of them can publish. See
-            // `IndexerHandle::open_release_window`.
+            // `IndexerHandle::open_release_window`. Reasoning-index builds,
+            // which write outside the indexer, are held off too.
+            let _reasoning = self
+                .reasoning_index_state
+                .hold_for_reclaim(ledger_id.ledger_name().as_str())
+                .await;
             let _quiet = match &self.indexing_mode {
                 IndexingMode::Background(handle) => {
                     let gc_guard = handle.hold_gc(&ledger_id.ledger_name()).await;
@@ -1305,7 +1881,7 @@ impl crate::Fluree {
                                  branch's dictionary blobs are left for a sweep"
                                     .to_string(),
                             );
-                            return Ok(parent_new_count);
+                            return;
                         }
                     }
                 }
@@ -1314,7 +1890,7 @@ impl crate::Fluree {
             let unique_dicts = self
                 .unreferenced_by_survivors(ledger_id, own_dicts, &mut report.warnings)
                 .await;
-            let store = self.content_store(ledger_id);
+            let store = self.content_store(&record.storage_namespace());
             let fence_window = _quiet.as_ref().and_then(|(w, _)| w.fence_window());
             let failures = match fence_window {
                 Some(window) => {
@@ -1338,8 +1914,6 @@ impl crate::Fluree {
                 released, "Released dictionary blobs only the dropped branch referenced"
             );
         }
-
-        Ok(parent_new_count)
     }
 
     /// Dictionary blobs `ledger_id`'s index chain references.
@@ -1350,27 +1924,42 @@ impl crate::Fluree {
     /// branch still reads, whereas leaving the blobs costs disk until a sweep.
     async fn shared_blobs_of(
         &self,
-        ledger_id: &LedgerId,
-        record: Option<&NsRecord>,
+        record: &NsRecord,
         warnings: &mut Vec<String>,
     ) -> HashSet<ContentId> {
-        let Some(head) = record.and_then(|r| r.index_head_id.clone()) else {
-            return HashSet::new();
-        };
         let backend = self.backend();
-        let own = BranchIndexHead {
-            ledger_id: ledger_id.clone(),
-            index_head_id: Some(head),
-        };
-        match shared_refs_of_branches(backend, &[own], None).await {
-            Ok(refs) => refs,
+        let own = BranchIndexHead::of(record);
+        // The branch's reasoning indexes go with it, so what only they reach is
+        // released too.
+        let mut refs =
+            match fluree_db_indexer::gc::reasoning_indexes::shared_refs_of_branch_indexes(
+                backend,
+                self.nameservice(),
+                std::slice::from_ref(&own),
+            )
+            .await
+            {
+                Ok(refs) => refs,
+                Err(e) => {
+                    warnings.push(format!(
+                    "Could not read the branch's reasoning indexes; their dictionary blobs are left for a sweep: {e}"
+                ));
+                    HashSet::new()
+                }
+            };
+        if record.index_head_id.is_none() {
+            return refs;
+        }
+        match shared_refs_of_branches(backend, &[own]).await {
+            Ok(own_refs) => refs.extend(own_refs),
             Err(e) => {
                 warnings.push(format!(
                     "Could not read the branch's index chain; its dictionary blobs are left for a sweep: {e}"
                 ));
-                HashSet::new()
+                return HashSet::new();
             }
         }
+        refs
     }
 
     /// The blobs in `referenced` that no surviving branch of `ledger_id`'s
@@ -1413,7 +2002,7 @@ impl crate::Fluree {
                 return Vec::new();
             }
         };
-        let elsewhere = match shared_refs_of_branches(backend, &survivors, None).await {
+        let mut elsewhere = match shared_refs_of_branches(backend, &survivors).await {
             Ok(refs) => refs,
             Err(e) => {
                 warnings.push(format!(
@@ -1422,53 +2011,24 @@ impl crate::Fluree {
                 return Vec::new();
             }
         };
+        match fluree_db_indexer::gc::reasoning_indexes::shared_refs_of_branch_indexes(
+            backend,
+            self.nameservice(),
+            &survivors,
+        )
+        .await
+        {
+            Ok(refs) => elsewhere.extend(refs),
+            Err(e) => {
+                warnings.push(format!(
+                    "Could not read a sibling branch's reasoning indexes; the branch's dictionary blobs are left for a sweep: {e}"
+                ));
+                return Vec::new();
+            }
+        }
         let mut unique: Vec<ContentId> = referenced.difference(&elsewhere).cloned().collect();
         unique.sort();
         unique
-    }
-
-    /// Recursively drop retracted ancestor branches that have zero children.
-    async fn try_cascade_drop(
-        &self,
-        ledger_name: &str,
-        ancestor_id: &LedgerId,
-        report: &mut BranchDropReport,
-    ) {
-        let Ok(Some(ancestor)) = self.nameservice().lookup(ancestor_id).await else {
-            return;
-        };
-
-        if !ancestor.retracted || ancestor.branches > 0 {
-            return;
-        }
-
-        info!(ledger_id = %ancestor_id, "Cascading drop to retracted ancestor");
-
-        let parent_new_count = match self
-            .purge_branch(ancestor_id, Some(&ancestor), report)
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                report
-                    .warnings
-                    .push(format!("Cascade purge of {ancestor_id}: {e}"));
-                return;
-            }
-        };
-
-        report.cascaded.push(ancestor_id.to_string());
-
-        if let (Some(0), Some(source)) = (parent_new_count, &ancestor.source_branch) {
-            match ancestor_id.with_branch(source) {
-                Ok(next_ancestor) => {
-                    Box::pin(self.try_cascade_drop(ledger_name, &next_ancestor, report)).await;
-                }
-                Err(e) => report.warnings.push(format!(
-                    "Cascade stopped at {ancestor_id}: source branch {e}"
-                )),
-            }
-        }
     }
 
     /// Delete the branch-scoped storage artifacts for a single branch.
@@ -1479,54 +2039,77 @@ impl crate::Fluree {
     /// branch has been dropped.
     ///
     /// Uses a two-path strategy:
-    /// - **Fast path**: list each known subprefix and batch delete. Per-
-    ///   subprefix enumeration is required so that `TieredStorage` routes
-    ///   commit/txn listings to the commit tier and index/config listings
-    ///   to the index tier — a single ledger-root list misses the commit
-    ///   tier entirely in split commit/index deployments.
+    /// - **Fast path**: list each known subprefix and batch delete. Each
+    ///   subprefix is listed on the one tier that holds it, and a branch
+    ///   folder never lists its sibling branches' folders.
     /// - **Slow path**: If `list_prefix` fails (e.g., IPFS), walks the commit
     ///   chain + index tree to collect all CIDs, derives storage addresses,
     ///   and deletes each individually.
     ///
     /// Returns `(count_deleted, warnings)`.
-    async fn drop_artifacts(
+    ///
+    /// `branch_drop`, the ledger name and fence of a branch drop deleting the
+    /// branch's own folder, makes it confirm before each subprefix that the
+    /// drop is still its own ([`lifecycle::branch_drop_under_way`]): one
+    /// finished elsewhere may have let the branch be created again in the
+    /// same folder, whose files are not this drop's to delete.
+    pub(crate) async fn drop_artifacts(
         &self,
         ledger_id: &LedgerId,
-        record: Option<&fluree_db_nameservice::NsRecord>,
-        nested: &[LedgerId],
+        record: &fluree_db_nameservice::NsRecord,
+        branch_drop: Option<(&LedgerName, fluree_db_nameservice::Fence)>,
     ) -> (usize, Vec<String>) {
         let mut warnings = Vec::new();
+        let namespace = record.storage_namespace();
         let storage = match self.admin_storage() {
             Some(s) => s,
             None => {
                 // Permanent backend (IPFS): no list_prefix or delete — use
                 // CID-walk + release to unpin artifacts.
                 return self
-                    .drop_artifacts_by_cid_walk(ledger_id, record, &mut warnings)
+                    .drop_artifacts_by_cid_walk(&namespace, record, &mut warnings)
                     .await;
             }
         };
         let storage_method = storage.storage_method();
-        let branch_prefix = ledger_id.path_prefix();
+        let branch_prefix = namespace.branch_prefix();
 
         // Ledger names may contain `/`, so another ledger's files can sit
         // under this branch's prefixes (`a/main/index/child:main` inside
-        // `a:main`'s `index/`).
-        let foreign = nested_prefixes(storage_method, nested);
+        // `a:main`'s `index/`). Without the listing that says which, refuse
+        // to delete rather than guess: leftovers are recoverable, deleting
+        // another ledger's data is not.
+        let foreign: Vec<String> = match self.storage_namespaces().await {
+            Ok(namespaces) => nested_prefixes(
+                storage_method,
+                &nested_namespaces(&namespaces, namespace.root()),
+            ),
+            Err(e) => {
+                warnings.push(format!(
+                    "Not deleting artifacts for '{ledger_id}': could not list ledgers to exclude nested ones: {e}"
+                ));
+                return (0, warnings);
+            }
+        };
 
         // Enumerate explicit subprefixes. `TieredStorage` routes by substring
-        // (`/commit/`, `/txn/` → commit tier; otherwise → index tier), so we
-        // must hit each one separately. `index/` covers index roots, garbage,
+        // (`/commit/`, `/txn/` → commit tier; a ledger's other paths → index tier), so
+        // each lists one tier. `index/` covers index roots, garbage,
         // and all object subkinds (branches, leaves, dicts when per-branch);
         // `config/` covers the LedgerConfig blob and the default-context blob,
         // both stored as `ContentKind::LedgerConfig`; `blob/` holds every kind
-        // with no layout of its own, which includes the edge-annotation arenas.
+        // with no layout of its own, which includes the legacy edge-annotation arenas.
         let subprefixes = vec![
             format!("fluree:{storage_method}://{branch_prefix}/commit/"),
             format!("fluree:{storage_method}://{branch_prefix}/txn/"),
             format!("fluree:{storage_method}://{branch_prefix}/index/"),
             format!("fluree:{storage_method}://{branch_prefix}/config/"),
             format!("fluree:{storage_method}://{branch_prefix}/blob/"),
+            // Every reasoning index of the branch, files and manifests.
+            format!(
+                "fluree:{storage_method}://{branch_prefix}/{}/",
+                fluree_db_core::address_path::REASONING_SEGMENT
+            ),
         ];
 
         let mut total = 0usize;
@@ -1534,6 +2117,31 @@ impl crate::Fluree {
         let mut listing_errors: Vec<String> = Vec::new();
 
         for sub in &subprefixes {
+            if let Some((name, fence)) = branch_drop {
+                let under_way = match self.publisher() {
+                    Ok(store) => {
+                        lifecycle::branch_drop_under_way(store, name, ledger_id.branch(), fence)
+                            .await
+                            .map_err(ApiError::from)
+                    }
+                    Err(e) => Err(e),
+                };
+                match under_way {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        warnings.push(format!(
+                            "Stopped deleting '{ledger_id}': its drop was finished elsewhere"
+                        ));
+                        return (total, warnings);
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "Stopped deleting '{ledger_id}': could not confirm its drop is under way: {e}"
+                        ));
+                        return (total, warnings);
+                    }
+                }
+            }
             match storage.list_prefix(sub).await {
                 Ok(files) => {
                     any_listed = true;
@@ -1579,7 +2187,7 @@ impl crate::Fluree {
                 "list_prefix unavailable for all subprefixes, falling back to CID-walking drop"
             );
             return self
-                .drop_artifacts_by_cid_walk(ledger_id, record, &mut warnings)
+                .drop_artifacts_by_cid_walk(&namespace, record, &mut warnings)
                 .await;
         }
 
@@ -1590,7 +2198,7 @@ impl crate::Fluree {
             );
             warnings.extend(listing_errors);
             let (extra, cid_warnings) = self
-                .drop_artifacts_by_cid_walk(ledger_id, record, &mut Vec::new())
+                .drop_artifacts_by_cid_walk(&namespace, record, &mut Vec::new())
                 .await;
             total += extra;
             warnings.extend(cid_warnings);
@@ -1607,19 +2215,11 @@ impl crate::Fluree {
     /// backends (IPFS), it unpins the CID so Kubo's GC can reclaim the block.
     async fn drop_artifacts_by_cid_walk(
         &self,
-        ledger_id: &str,
-        record: Option<&fluree_db_nameservice::NsRecord>,
+        namespace: &StorageNamespace,
+        record: &fluree_db_nameservice::NsRecord,
         warnings: &mut Vec<String>,
     ) -> (usize, Vec<String>) {
-        let content_store = self.content_store(ledger_id);
-
-        let record = match record {
-            Some(r) => r,
-            None => {
-                warnings.push("No NsRecord available for CID-walking drop".to_string());
-                return (0, std::mem::take(warnings));
-            }
-        };
+        let content_store = self.content_store(namespace);
 
         let cids = match fluree_db_indexer::collect_ledger_cids(
             content_store.as_ref(),
@@ -1662,14 +2262,14 @@ impl crate::Fluree {
         (count, std::mem::take(warnings))
     }
 
-    /// Delete the cross-branch `{ledger_name}/@shared/dicts/` namespace.
+    /// Delete the cross-branch `{root}/@shared/dicts/` namespace.
     ///
-    /// Only safe once every branch under `ledger_name` has been dropped —
+    /// Only safe once every branch of the ledger has been dropped —
     /// `drop_ledger` calls this as its final step. Branch drops never call
     /// it, since sibling and parent branches may still reference shared
     /// blobs. Failures are returned as warnings, not errors: orphaned
     /// shared blobs are recoverable via a follow-up admin sweep.
-    async fn drop_shared_artifacts(&self, ledger_name: &LedgerName) -> (usize, Vec<String>) {
+    pub(crate) async fn drop_shared_artifacts(&self, root: &StorageRoot) -> (usize, Vec<String>) {
         let mut warnings = Vec::new();
         let Some(storage) = self.admin_storage() else {
             // Permanent backends (IPFS) reach shared dicts through the CID
@@ -1677,10 +2277,7 @@ impl crate::Fluree {
             return (0, warnings);
         };
         let storage_method = storage.storage_method();
-        let prefix = format!(
-            "fluree:{storage_method}://{}/dicts/",
-            ledger_name.shared_prefix()
-        );
+        let prefix = format!("fluree:{storage_method}://{}/dicts/", root.shared_prefix());
 
         match storage.list_prefix(&prefix).await {
             Ok(files) => {
@@ -1769,8 +2366,8 @@ impl crate::Fluree {
                             // Resolve CID to storage path and delete
                             let path = fluree_db_core::content_path(
                                 fluree_db_core::ContentKind::GraphSourceMapping,
-                                &graph_source_id,
-                                &cid.digest_hex(),
+                                &record.storage_namespace(),
+                                &cid.address_digest(),
                             );
                             if let Some(storage) = self.admin_storage() {
                                 if let Err(e) = storage.delete(&path).await {
@@ -2120,11 +2717,234 @@ impl crate::Fluree {
     }
 }
 
+impl crate::Fluree {
+    /// Index a ledger's pending commits, then fold the pooled tree's delta
+    /// runs into their bases. For deployments with no long-running indexer
+    /// to tidy an idle ledger, such as a function run on a schedule. With
+    /// nothing to do it costs a nameservice lookup and one root read.
+    pub async fn maintain_index(
+        &self,
+        ledger_id: &str,
+        opts: MaintainIndexOptions,
+    ) -> Result<MaintainIndexResult> {
+        let id = LedgerId::parse(ledger_id)?;
+        let record = self
+            .nameservice()
+            .lookup(&id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Ledger not found: {id}")))?;
+        let built = record.commit_t > record.index_t;
+        if built {
+            match &self.indexing_mode {
+                IndexingMode::Background(_) => {
+                    self.trigger_index(
+                        id.as_str(),
+                        TriggerIndexOptions {
+                            timeout_ms: opts.timeout_ms,
+                        },
+                    )
+                    .await?;
+                }
+                IndexingMode::Disabled => {
+                    let result = self.build_index(id.as_str()).await?;
+                    self.publisher()?
+                        .publish_index_allow_equal_fenced(
+                            &id,
+                            result.basis,
+                            result.index_t,
+                            &result.root_id,
+                        )
+                        .await?;
+                }
+            }
+        }
+        let compacted =
+            opts.compact && self.compact_pool_deltas(&id).await? == PoolCompaction::Compacted;
+        let record = self
+            .nameservice()
+            .lookup(&id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Ledger not found: {id}")))?;
+        Ok(MaintainIndexResult {
+            ledger_id: id.to_string(),
+            index_t: record.index_t,
+            root_id: record.index_head_id,
+            built,
+            compacted,
+        })
+    }
+
+    /// Fold the pooled delta into its base at the current index `t`, with
+    /// the background indexer's builds held off. Deferred while a build is
+    /// queued or running, or another maintenance operation holds the ledger:
+    /// that build, or a later call, sees the delta.
+    pub(crate) async fn compact_pool_deltas(&self, id: &LedgerId) -> Result<PoolCompaction> {
+        let _hold = match &self.indexing_mode {
+            IndexingMode::Background(handle) => {
+                let Some(guard) = handle.acquire_maintenance(id) else {
+                    debug!(ledger_id = %id, "pool compaction deferred: ledger held for maintenance");
+                    return Ok(PoolCompaction::Deferred);
+                };
+                let busy = handle
+                    .status(id)
+                    .await
+                    .is_some_and(|s| s.phase != fluree_db_indexer::IndexPhase::Idle);
+                if busy {
+                    debug!(ledger_id = %id, "pool compaction deferred: a build is queued or running");
+                    return Ok(PoolCompaction::Deferred);
+                }
+                Some(guard)
+            }
+            IndexingMode::Disabled => None,
+        };
+        let Some(record) = self.nameservice().lookup(id).await? else {
+            return Ok(PoolCompaction::NoDelta);
+        };
+        if record.index_head_id.is_none() || record.commit_t > record.index_t {
+            return Ok(PoolCompaction::Deferred);
+        }
+        let content_store = self.branched_content_store(id.as_str()).await?;
+        let mut config = fluree_db_indexer::IndexerConfig::default()
+            .with_ledger_config_provider(self.ledger_config_provider());
+        config.history_suppression = self.suppressed_history_for_index(id.as_str()).await?;
+        let Some(result) = fluree_db_indexer::compact_pool_deltas_for_record(
+            content_store.clone(),
+            &record,
+            config,
+        )
+        .await?
+        else {
+            return Ok(PoolCompaction::NoDelta);
+        };
+        content_store
+            .sync()
+            .await
+            .map_err(|e| ApiError::internal(format!("flush index artifacts: {e}")))?;
+        self.publisher()?
+            .publish_index_allow_equal_fenced(
+                id,
+                record.write_basis(),
+                result.index_t,
+                &result.root_id,
+            )
+            .await?;
+        // Same `t`, new root: the cached state adopts it, keeping its novelty.
+        // One left on the old root would read runs the next sweep deletes.
+        if let Some(ref lm) = self.ledger_manager {
+            let notify = crate::ledger_manager::NsNotify {
+                ledger_id: id.clone(),
+                record: None,
+            };
+            if let Err(e) = lm.notify(notify).await {
+                warn!(ledger_id = %id, error = %e, "compacted root not adopted; dropping the cached ledger");
+                lm.disconnect(id).await;
+            }
+        }
+        info!(ledger_id = %id, index_t = result.index_t, root_id = %result.root_id, "pooled delta compacted and published");
+        Ok(PoolCompaction::Compacted)
+    }
+}
+
+/// What [`Fluree::compact_pool_deltas`](crate::Fluree::compact_pool_deltas) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoolCompaction {
+    Compacted,
+    /// The current index holds no delta.
+    NoDelta,
+    /// A build, or another maintenance operation, comes first.
+    Deferred,
+}
+
 // =============================================================================
 // Reindex (requires AdminPublisher for allow-equal publish)
 // =============================================================================
 
 impl crate::Fluree {
+    /// `config` for a full rebuild of `ledger_id` from its commits: with the
+    /// full-text properties and graph placement its ledger config names, read
+    /// from `state`, the history retention suppresses, which a rebuild would
+    /// otherwise bring back, and the instance's staging directory unless
+    /// `config` names one.
+    pub(crate) async fn rebuild_config(
+        &self,
+        ledger_id: &LedgerId,
+        state: Option<&crate::LedgerState>,
+        mut config: fluree_db_indexer::IndexerConfig,
+    ) -> Result<fluree_db_indexer::IndexerConfig> {
+        // Read the current ledger's `f:fullTextDefaults` so the reindex routes
+        // configured plain-string values into BM25 arena building. Best-effort: if the existing
+        // index can't be loaded (e.g. first-ever reindex of a commits-only
+        // ledger) we fall back to empty — only the `@fulltext` datatype path
+        // will contribute entries, which matches pre-config behavior.
+        //
+        // An index from before config graphs were read across ledgers can
+        // hold one as an ordinary graph, where no config is read. The rebuild
+        // reads it as the config graph, so its full-text settings are read
+        // from the commits as well.
+        let from_commits = match state {
+            Some(state) if state.snapshot.graph_registry.has_config_in_user_slot() => {
+                let loaded = async {
+                    let mut unindexed =
+                        self.nameservice().lookup(ledger_id).await?.ok_or_else(|| {
+                            ApiError::NotFound(format!("Ledger not found: {ledger_id}"))
+                        })?;
+                    unindexed.index_head_id = None;
+                    let store = self.branched_content_store(ledger_id).await?;
+                    fluree_db_ledger::LedgerState::load_with_store(store, unindexed)
+                        .await
+                        .map_err(ApiError::from)
+                }
+                .await;
+                match loaded {
+                    Ok(state) => Some(state),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "reindex: failed to load the commits for the config read; configured fulltext properties will be skipped"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(state) = from_commits.as_ref().or(state) {
+            // Use `state.t()` (= max(novelty.t, snapshot.t)) so that on a
+            // first-ever reindex (no prior index, all config in novelty)
+            // the config query isn't filtered out by
+            // `Novelty::for_each_overlay_flake`'s `flake.t <= to_t` guard.
+            let to_t = state.t();
+            let snapshot = &state.snapshot;
+            let overlay: &dyn fluree_db_core::OverlayProvider = &*state.novelty;
+            match crate::config_resolver::resolve_ledger_config(snapshot, overlay, to_t).await {
+                Ok(Some(cfg)) => {
+                    let fluree_db_indexer::LedgerIndexingConfig {
+                        fulltext_properties,
+                        graph_placement,
+                    } = crate::config_resolver::indexing_config_for_indexer(&cfg);
+                    config.fulltext_configured_properties = fulltext_properties;
+                    config.graph_placement = graph_placement;
+                }
+                Ok(None) => {
+                    // No LedgerConfig — nothing to seed.
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "reindex: failed to read LedgerConfig; configured fulltext properties will be skipped and graphs placed automatically"
+                    );
+                }
+            }
+        }
+
+        // A rebuild re-derives history from the commit log: it must leave out
+        // what retention suppresses, or reindexing would bring it back.
+        config.history_suppression = self
+            .suppressed_history_for_index(ledger_id.as_str())
+            .await?;
+        Ok(self.fill_index_staging_dir(config))
+    }
+
     /// Full offline reindex from commit history
     ///
     /// Rebuilds the binary index by replaying all commits. This operation:
@@ -2167,20 +2987,14 @@ impl crate::Fluree {
         // them. Cancelling and waiting for idle is not enough on its own: a
         // build can start again the moment the wait returns. The guard is
         // held until this function exits.
-        let _maintenance = match &self.indexing_mode {
-            IndexingMode::Background(handle) => {
-                info!(ledger_id = %ledger_id, "Holding ledger for reindex");
-                Some(hold_branch_quiesced(handle, &ledger_id).await?)
-            }
-            IndexingMode::Disabled => None,
-        };
+        info!(ledger_id = %ledger_id, "Holding ledger for reindex");
+        let _maintenance = self.hold_indexers(&ledger_id).await?;
 
         // Re-fetch the record after the background indexer has quiesced: a
         // background build racing this reindex may have published between
         // the lookup above and the cancel. The stale record's
         // `index_head_id` (None, or an older root) would make the rebuild
-        // lose sight of the just-published root — including a sealed
-        // annotation arena the Augment merge in root assembly needs.
+        // lose sight of the just-published root.
         let record = self
             .nameservice()
             .lookup(&ledger_id)
@@ -2188,32 +3002,11 @@ impl crate::Fluree {
             .ok_or_else(|| ApiError::NotFound(format!("Ledger not found: {ledger_id}")))?;
 
         // 3. Build binary index from commit chain
-        let mut indexer_config = opts.indexer_config.clone().unwrap_or_default();
+        let indexer_config = opts.indexer_config.clone().unwrap_or_default();
         let gc_max_old_indexes = indexer_config.gc_max_old_indexes;
         let gc_min_time_mins = indexer_config.gc_min_time_mins;
         let gc_hard_max_old_indexes = indexer_config.gc_hard_max_old_indexes;
 
-        // Resolve attachment events and read fulltext config off a single
-        // `LedgerState` load so the reindex doesn't pay for two snapshot
-        // hydrations on the non-annotation hot path.
-        //
-        // **Attachment-events resolution.** The rebuild path
-        // (`rebuild_index_from_commits`) only consumes the concrete
-        // `IndexerConfig.attachment_events` field; the `attachment_events_provider`
-        // trait is consumed only by the orchestrator's per-job dispatch
-        // loop. So we resolve here whenever no concrete envelope is set,
-        // preferring a caller-supplied provider over the API's own and
-        // falling back to the API provider when neither is supplied.
-        // (A caller-supplied **concrete** envelope is respected as-is.)
-        //
-        // **Sticky-bit gate.** We only resolve for ledgers that have
-        // actually observed a `f:reifies*` flake. On non-annotation
-        // ledgers, going through the provider has been observed to
-        // disturb novelty bookkeeping for unrelated facts
-        // (regression caught by
-        // `it_select_star_novelty_retract::expansion_applies_novelty_retractions`).
-        // The gate keeps the M2b arena-seal path intact for annotation
-        // ledgers while restoring the pre-M2b behavior elsewhere.
         let ledger_state = match self.ledger(&ledger_id).await {
             Ok(state) => Some(state),
             Err(e) => {
@@ -2225,117 +3018,9 @@ impl crate::Fluree {
             }
         };
 
-        if indexer_config.attachment_events.is_none() {
-            let ledger_has_annotations = ledger_state
-                .as_ref()
-                .map(|st| st.snapshot.has_annotations || st.novelty.attachments.has_annotations())
-                .unwrap_or(false);
-            if ledger_has_annotations {
-                // Caller-supplied provider wins; fall back to the API's
-                // own provider. The provider trait is consumed via a
-                // ref so we don't `take()` either field — the trait
-                // implementation may itself be reusable downstream.
-                let caller_provider = indexer_config.attachment_events_provider.as_deref();
-                let api_provider = self.attachment_events_provider();
-                let chosen_caller = caller_provider;
-                let chosen_api = api_provider.as_ref().map(AsRef::as_ref);
-                let provider_ref: Option<&dyn fluree_db_indexer::AttachmentEventsProvider> =
-                    chosen_caller.or(chosen_api);
-                if let Some(provider) = provider_ref {
-                    // Pre-load via the cached path so the provider's
-                    // `try_running_attachment_events` finds the running
-                    // ledger handle even when the only LedgerState we
-                    // hold above came from a fresh-load.
-                    let _ = self.ledger_cached(&ledger_id).await;
-                    indexer_config.attachment_events = provider.attachment_events(&ledger_id).await;
-                }
-                // No provider (the CLI's client carries no ledger manager) or
-                // the provider found nothing: derive coverage from the ledger
-                // state loaded above the way the provider would, including the
-                // base-index bootstrap for a fresh bulk import. Without this
-                // the indexer receives `None`, seals no arena, and every
-                // quoted-triple query on the imported ledger takes the
-                // generic join chain.
-                #[cfg(not(target_arch = "wasm32"))]
-                if indexer_config.attachment_events.is_none() {
-                    if let Some(state) = ledger_state.as_ref() {
-                        indexer_config.attachment_events =
-                            crate::indexer_attachment_provider::attachment_events_from_state(state)
-                                .await;
-                    }
-                }
-                match indexer_config.attachment_events.as_ref() {
-                    Some(fluree_db_indexer::AttachmentEventCoverage::Authoritative(ev)) => {
-                        info!(ledger_id = %ledger_id, events = ev.len(), "reindex: sealing annotation arena from authoritative attachment events");
-                    }
-                    Some(fluree_db_indexer::AttachmentEventCoverage::Augment(ev)) => {
-                        info!(ledger_id = %ledger_id, events = ev.len(), "reindex: augmenting the previous annotation arena");
-                    }
-                    Some(fluree_db_indexer::AttachmentEventCoverage::Unknown) | None => {
-                        tracing::warn!(ledger_id = %ledger_id, "reindex: no attachment-event coverage resolved; annotation arena will not be sealed this pass");
-                    }
-                }
-            }
-        }
-
-        // Read the current ledger's `f:fullTextDefaults` so the reindex routes
-        // configured plain-string values into BM25 arena building. Reuses the
-        // `ledger_state` we already loaded above. Best-effort: if the existing
-        // index can't be loaded (e.g. first-ever reindex of a commits-only
-        // ledger) we fall back to empty — only the `@fulltext` datatype path
-        // will contribute entries, which matches pre-config behavior.
-        //
-        // An index from before config graphs were read across ledgers can
-        // hold one as an ordinary graph, where no config is read. The rebuild
-        // reads it as the config graph, so its full-text settings are read
-        // from the commits as well.
-        let from_commits = match ledger_state.as_ref() {
-            Some(state) if state.snapshot.graph_registry.has_config_in_user_slot() => {
-                let mut unindexed = record.clone();
-                unindexed.index_head_id = None;
-                let loaded = match self.branched_content_store(&ledger_id).await {
-                    Ok(store) => fluree_db_ledger::LedgerState::load_with_store(store, unindexed)
-                        .await
-                        .map_err(ApiError::from),
-                    Err(e) => Err(e),
-                };
-                match loaded {
-                    Ok(state) => Some(state),
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "reindex: failed to load the commits for the config read; configured fulltext properties will be skipped"
-                        );
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-        if let Some(state) = from_commits.as_ref().or(ledger_state.as_ref()) {
-            // Use `state.t()` (= max(novelty.t, snapshot.t)) so that on a
-            // first-ever reindex (no prior index, all config in novelty)
-            // the config query isn't filtered out by
-            // `Novelty::for_each_overlay_flake`'s `flake.t <= to_t` guard.
-            let to_t = state.t();
-            let snapshot = &state.snapshot;
-            let overlay: &dyn fluree_db_core::OverlayProvider = &*state.novelty;
-            match crate::config_resolver::resolve_ledger_config(snapshot, overlay, to_t).await {
-                Ok(Some(cfg)) => {
-                    indexer_config.fulltext_configured_properties =
-                        crate::config_resolver::configured_fulltext_properties_for_indexer(&cfg);
-                }
-                Ok(None) => {
-                    // No LedgerConfig — nothing to seed.
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "reindex: failed to read LedgerConfig; configured fulltext properties will be skipped"
-                    );
-                }
-            }
-        }
+        let indexer_config = self
+            .rebuild_config(&ledger_id, ledger_state.as_ref(), indexer_config)
+            .await?;
 
         // Reindex is a user-triggered API call; create a fuel-enabled,
         // no-limit tracker per request so the response can report total fuel.
@@ -2347,7 +3032,7 @@ impl crate::Fluree {
         });
         // Branch-aware: a branch's history runs through its source's commits.
         let store = self
-            .content_store_for_record_or_id(Some(&record), &ledger_id)
+            .content_store_for_record_or_id(Some(&record), &record.storage_namespace())
             .await?;
         let index_result = rebuild_index_from_commits_with_tracker(
             store,
@@ -2381,8 +3066,14 @@ impl crate::Fluree {
         }
 
         // 5. Publish new index (allows same t for reindex via AdminPublisher)
+        self.register_built_retention(&index_result).await?;
         self.publisher()?
-            .publish_index_allow_equal(&ledger_id, index_result.index_t, &index_result.root_id)
+            .publish_index_allow_equal_fenced(
+                &ledger_id,
+                record.write_basis(),
+                index_result.index_t,
+                &index_result.root_id,
+            )
             .await?;
         // The committed data indexed, so a halt the background indexer
         // recorded for this ledger no longer holds.
@@ -2414,7 +3105,7 @@ impl crate::Fluree {
                 "Skipping background garbage collection; index chain cannot exceed retention yet"
             );
         } else {
-            let gc_store = self.content_store(&ledger_id);
+            let gc_store = self.content_store(&record.storage_namespace());
             let gc_root_id = index_result.root_id.clone();
             let gc_backend = self.backend().clone();
             let gc_ledger_id = ledger_id.clone();
@@ -2423,6 +3114,7 @@ impl crate::Fluree {
                 IndexingMode::Background(handle) => Some(handle.clone()),
                 _ => None,
             };
+            let gc_reasoning = std::sync::Arc::clone(&self.reasoning_index_state);
             tokio::spawn(async move {
                 let gc_config = CleanGarbageConfig {
                     max_old_indexes: Some(gc_max_old_indexes),
@@ -2442,6 +3134,11 @@ impl crate::Fluree {
                     if plan.is_empty() {
                         return Ok(());
                     }
+                    // Reasoning-index builds write outside the indexer: held
+                    // off like its own builds.
+                    let _reasoning = gc_reasoning
+                        .hold_for_reclaim(gc_ledger_id.ledger_name().as_str())
+                        .await;
                     let _window = match (&gc_handle, &gc_guard) {
                         (Some(handle), Some(guard)) => {
                             match handle.open_release_window(guard).await {
@@ -2480,7 +3177,6 @@ impl crate::Fluree {
                         gc_nameservice.as_ref(),
                         &gc_ledger_id,
                         siblings.as_deref(),
-                        None,
                         _window.as_ref().and_then(|w| w.fence_window()),
                     )
                     .await
@@ -2528,10 +3224,15 @@ impl crate::Fluree {
         use fluree_db_nameservice::{ConfigCasResult, ConfigPayload, ConfigValue};
 
         let ledger_id = LedgerId::parse(ledger_id)?;
+        let record = self
+            .nameservice()
+            .lookup(&ledger_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Ledger not found: {ledger_id}")))?;
         let canonical_bytes = config.to_bytes();
 
         // Store blob in CAS.
-        let content_store = self.content_store(&ledger_id);
+        let content_store = self.content_store(&record.storage_namespace());
         let cid = content_store
             .put(ContentKind::LedgerConfig, &canonical_bytes)
             .await?;
@@ -2552,7 +3253,7 @@ impl crate::Fluree {
             }),
         );
         match publisher
-            .push_config(&ledger_id, current.as_ref(), &new_config)
+            .push_config_fenced(&ledger_id, record.fence, current.as_ref(), &new_config)
             .await?
         {
             ConfigCasResult::Updated => {}
@@ -2582,6 +3283,31 @@ mod tests {
     fn test_drop_status_default() {
         assert_eq!(DropStatus::default(), DropStatus::NotFound);
     }
+
+    /// A maintenance hold reaches the indexer a cluster's leader builds
+    /// with while its task lives, and leaves it once the task is gone.
+    #[tokio::test]
+    async fn a_maintenance_hold_reaches_the_leaders_indexer_while_it_lives() {
+        use std::sync::Arc;
+        let fluree = crate::FlureeBuilder::memory().build_client().await.unwrap();
+        let ns: Arc<dyn fluree_db_nameservice::IndexingNameService> =
+            Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+        let (_worker, leader) = fluree_db_indexer::BackgroundIndexerWorker::new(
+            fluree.backend().clone(),
+            ns,
+            fluree_db_indexer::IndexerConfig::default(),
+        );
+        let alive = Arc::new(());
+        fluree.set_leader_indexer(leader.clone(), Arc::downgrade(&alive));
+        let id = LedgerId::parse("held:main").unwrap();
+        let guards = fluree.hold_indexers(&id).await.unwrap();
+        assert!(leader.hold_quiesced(&id).await.is_none(), "held");
+        drop(guards);
+
+        drop(alive);
+        let _guards = fluree.hold_indexers(&id).await.unwrap();
+        assert!(leader.hold_quiesced(&id).await.is_some(), "not held");
+    }
 }
 
 // =============================================================================
@@ -2590,7 +3316,7 @@ mod tests {
 
 /// Take an exclusive maintenance hold on one branch, reporting a conflict
 /// rather than blocking when another operation already holds it.
-async fn hold_branch_quiesced<'a>(
+pub(crate) async fn hold_branch_quiesced<'a>(
     handle: &'a fluree_db_indexer::IndexerHandle,
     ledger_id: &'a LedgerId,
 ) -> Result<MaintenanceGuard> {
@@ -2600,6 +3326,72 @@ async fn hold_branch_quiesced<'a>(
              completes"
         ))
     })
+}
+
+/// The indexer a cluster's leader builds with, while its task lives.
+#[derive(Default)]
+pub(crate) struct LeaderIndexer(
+    parking_lot::Mutex<Option<(fluree_db_indexer::IndexerHandle, std::sync::Weak<()>)>>,
+);
+
+impl crate::Fluree {
+    /// Build with `handle` as this cluster member's leader, while `alive`
+    /// lives: a maintenance hold on a branch waits for its builds too.
+    pub fn set_leader_indexer(
+        &self,
+        handle: fluree_db_indexer::IndexerHandle,
+        alive: std::sync::Weak<()>,
+    ) {
+        *self.leader_indexer.0.lock() = Some((handle, alive));
+    }
+
+    /// The leader role's indexer, while its task lives.
+    pub(crate) fn leader_indexer(
+        &self,
+    ) -> Option<(fluree_db_indexer::IndexerHandle, std::sync::Weak<()>)> {
+        self.leader_indexer
+            .0
+            .lock()
+            .as_ref()
+            .filter(|(_, alive)| alive.strong_count() > 0)
+            .cloned()
+    }
+
+    /// Hold `ledger_id`'s indexing, quiesced, on this instance's indexer and
+    /// on the leader's while it lives.
+    pub(crate) async fn hold_indexers(
+        &self,
+        ledger_id: &LedgerId,
+    ) -> Result<Vec<MaintenanceGuard>> {
+        let mut guards = Vec::new();
+        if let IndexingMode::Background(handle) = &self.indexing_mode {
+            guards.push(hold_branch_quiesced(handle, ledger_id).await?);
+        }
+        if let Some((handle, alive)) = self.leader_indexer() {
+            if let Some(guard) = while_alive(&alive, hold_branch_quiesced(&handle, ledger_id)).await
+            {
+                guards.push(guard?);
+            }
+        }
+        Ok(guards)
+    }
+}
+
+/// `work`, unless the task `alive` tracks ends first: what `work` waits for
+/// on its indexer, a build or a collection, then never reports done.
+pub(crate) async fn while_alive<T>(
+    alive: &std::sync::Weak<()>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let ended = async {
+        while alive.strong_count() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        out = work => Some(out),
+        () = ended => None,
+    }
 }
 
 impl crate::Fluree {
@@ -2614,24 +3406,40 @@ impl crate::Fluree {
     /// no prefix to scan — but dict blobs are shared across a ledger's
     /// branches, so omitting one would reclaim dicts it still reads.
     ///
-    /// Also returns the other ledgers whose storage nests under this one's
-    /// (see [`nested_ledgers`]), from the same listing.
+    /// Also returns the ledger's storage root, and the branches of the other
+    /// ledgers whose storage nests under it (see [`nested_namespaces`]), in
+    /// any state, including dropped ones kept in the registry.
     async fn hold_ledger_for_maintenance(
         &self,
         ledger_name: &LedgerName,
-    ) -> Result<(Vec<MaintenanceGuard>, Vec<BranchIndexHead>, Vec<LedgerId>)> {
+    ) -> Result<(
+        Vec<MaintenanceGuard>,
+        crate::reasoning_index::SweepHold<'_>,
+        Vec<BranchIndexHead>,
+        Vec<fluree_db_indexer::ExtraSweepFiles>,
+        StorageRoot,
+        Vec<StorageNamespace>,
+    )> {
+        // Reasoning-index builds write outside the indexer, so they are held
+        // off here: one with files written and not yet published would see
+        // them reclaimed under it.
+        let indexes_hold = self
+            .reasoning_index_state
+            .hold_for_reclaim(ledger_name.as_str())
+            .await;
         let all = self.nameservice().all_records().await?;
-        let nested = nested_ledgers(&all, ledger_name);
         let records: Vec<_> = all
-            .into_iter()
+            .iter()
             .filter(|r| r.ledger_id.name() == ledger_name.as_str())
+            .cloned()
             .collect();
 
-        if records.is_empty() {
+        let Some(root) = records.first().map(NsRecord::storage_root) else {
             return Err(ApiError::NotFound(format!(
                 "Ledger not found: {ledger_name}"
             )));
-        }
+        };
+        let nested = nested_namespaces(&self.storage_namespaces().await?, &root);
 
         // Holds are per-branch, so a ledger-wide sweep must hold them all.
         // Guards release on drop, so an early return frees whatever was taken.
@@ -2640,10 +3448,8 @@ impl crate::Fluree {
         // external one is not covered here either way, which is the
         // single-process caveat documented on `MaintenanceGuard`.
         let mut guards = Vec::with_capacity(records.len());
-        if let IndexingMode::Background(handle) = &self.indexing_mode {
-            for record in &records {
-                guards.push(hold_branch_quiesced(handle, &record.ledger_id).await?);
-            }
+        for record in &records {
+            guards.extend(self.hold_indexers(&record.ledger_id).await?);
         }
 
         // Re-read after quiescing: a build that published between the
@@ -2655,23 +3461,24 @@ impl crate::Fluree {
             let current = self.nameservice().lookup(&record.ledger_id).await?;
             branches.push(BranchIndexHead {
                 ledger_id: record.ledger_id.clone(),
+                namespace: record.storage_namespace(),
                 index_head_id: current.and_then(|r| r.index_head_id),
             });
         }
+        // Every registered reasoning index's folders are listed, with what
+        // its retained generations reach live, so what a lost or unfinished
+        // publication left, and the base roots a rebuild copied, is
+        // reclaimed.
+        let indexes = fluree_db_indexer::gc::reasoning_indexes::index_sweep_files(
+            self.backend(),
+            self.nameservice(),
+            &branches,
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("read reasoning indexes for the sweep: {e}")))?;
+        branches.extend(indexes.participants);
 
-        Ok((guards, branches, nested))
-    }
-
-    /// Where a sweep may read index roots from local disk instead of storage.
-    ///
-    /// Only the background indexer's cache qualifies: reading through a
-    /// directory no builder writes would cost the writes and return no hits.
-    /// `None` without one, which plans against storage alone.
-    fn sweep_artifact_cache_dir(&self) -> Option<&std::path::Path> {
-        match &self.indexing_mode {
-            IndexingMode::Background(handle) => Some(handle.artifact_cache_dir()),
-            IndexingMode::Disabled => None,
-        }
+        Ok((guards, indexes_hold, branches, indexes.extra, root, nested))
     }
 
     /// The storage a sweep enumerates and deletes through.
@@ -2696,15 +3503,9 @@ impl crate::Fluree {
         // whole ledger: a sweep is ledger-wide because dict blobs are shared.
         let ledger_name = parse_whole_ledger_input(ledger_name, WholeLedgerOperation::Sweep)?;
         let storage = self.sweepable_storage()?;
-        let (_guards, branches, nested) = self.hold_ledger_for_maintenance(&ledger_name).await?;
-        Ok(plan_sweep(
-            &storage,
-            &ledger_name,
-            &branches,
-            &nested,
-            self.sweep_artifact_cache_dir(),
-        )
-        .await?)
+        let (_guards, _indexes_hold, branches, extra, root, nested) =
+            self.hold_ledger_for_maintenance(&ledger_name).await?;
+        Ok(plan_sweep_with(&storage, &self.backend, &root, &branches, &extra, &nested).await?)
     }
 
     /// Reclaim index artifacts that no live index chain references.
@@ -2717,16 +3518,11 @@ impl crate::Fluree {
         // whole ledger: a sweep is ledger-wide because dict blobs are shared.
         let ledger_name = parse_whole_ledger_input(ledger_name, WholeLedgerOperation::Sweep)?;
         let storage = self.sweepable_storage()?;
-        let (guards, branches, nested) = self.hold_ledger_for_maintenance(&ledger_name).await?;
+        let (guards, _indexes_hold, branches, extra, root, nested) =
+            self.hold_ledger_for_maintenance(&ledger_name).await?;
 
-        let plan = plan_sweep(
-            &storage,
-            &ledger_name,
-            &branches,
-            &nested,
-            self.sweep_artifact_cache_dir(),
-        )
-        .await?;
+        let plan =
+            plan_sweep_with(&storage, &self.backend, &root, &branches, &extra, &nested).await?;
         info!(
             ledger_name = %ledger_name,
             orphans = plan.orphans.len(),
@@ -2738,4 +3534,11 @@ impl crate::Fluree {
         let held = || guards.iter().all(MaintenanceGuard::held);
         Ok(execute_sweep_while(&storage, &plan, &held).await)
     }
+}
+
+/// Whether a request can name `record`'s branch. A record kept from before
+/// the id grammar is listed, dropped and restored with its ledger, and
+/// serves nothing: retention, which works by id, has nothing to hold for it.
+fn addressable(record: &fluree_db_nameservice::NsRecord) -> bool {
+    fluree_db_core::LedgerId::parse(record.ledger_id.as_str()).is_ok()
 }

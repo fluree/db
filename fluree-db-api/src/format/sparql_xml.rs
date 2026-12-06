@@ -36,6 +36,8 @@ pub fn format(
     compactor: &IriCompactor,
     _config: &FormatterConfig,
 ) -> Result<String> {
+    // Rows reach the dictionaries in order; reuse the units they land in.
+    let _units = fluree_db_binary_index::UnitMemoScope::enter();
     // CONSTRUCT/DESCRIBE produce graphs (handled by JSON-LD/Turtle etc.), not result sets.
     if result.output.construct_template().is_some() {
         return Err(FormatError::InvalidBinding(
@@ -155,7 +157,7 @@ enum TermKey {
         p_id: u32,
         dt_id: u16,
         lang_id: u16,
-        i_val: i32,
+        i_val: u64,
         arena_g_id: fluree_db_core::GraphId,
     },
     Subject(u64),
@@ -266,6 +268,25 @@ impl<'a> CellWriter<'a> {
             Binding::Sid { sid, .. } => write_sid_ref(out, self.compactor, sid)?,
             Binding::IriMatch { iri, .. } => write_iri_ref(out, iri.as_ref()),
             Binding::Iri(iri) => write_iri_ref(out, iri.as_ref()),
+            Binding::Lit {
+                val: FlakeValue::TripleTerm(term),
+                ..
+            } => {
+                out.push_str("<triple>");
+                for (name, component) in ["subject", "predicate", "object"]
+                    .into_iter()
+                    .zip(super::triple_term_components(term))
+                {
+                    out.push('<');
+                    out.push_str(name);
+                    out.push('>');
+                    self.write_term(out, &component)?;
+                    out.push_str("</");
+                    out.push_str(name);
+                    out.push('>');
+                }
+                out.push_str("</triple>");
+            }
             Binding::Lit { val, dtc, .. } => self.write_literal(out, val, dtc)?,
 
             // Encoded subject/predicate refs resolve directly to their full
@@ -485,7 +506,8 @@ mod tests {
             output: fluree_db_query::ir::QueryOutput::select_all(vec![]),
             batches: vec![],
             binary_graph: None,
-            from_graph_source: false,
+            reasoned_overlay: None,
+            read_view: None,
             advisories: Vec::new(),
         }
     }
@@ -547,7 +569,8 @@ mod tests {
             output: fluree_db_query::ir::QueryOutput::select_all(var_ids),
             batches: vec![batch],
             binary_graph: None,
-            from_graph_source: false,
+            reasoned_overlay: None,
+            read_view: None,
             advisories: Vec::new(),
         }
     }

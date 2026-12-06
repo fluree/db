@@ -249,7 +249,10 @@ async fn staging_data_mixed_data_types_numeric() {
 
     // Should preserve ordered list with mixed types
     let wes = &jsonld.as_array().unwrap()[0];
-    assert_eq!(wes["ex:aFewOfMyFavoriteThings"], json!([2011, "jabalí"]));
+    assert_eq!(
+        wes["ex:aFewOfMyFavoriteThings"],
+        json!({"@list": [2011, "jabalí"]})
+    );
 }
 
 #[tokio::test]
@@ -838,14 +841,13 @@ fn ctx_ex_schema() -> serde_json::Value {
 
 #[tokio::test]
 async fn insert_data_then_query_names() {
-    use fluree_db_api::{LedgerState, Novelty};
-    use fluree_db_core::LedgerSnapshot;
-
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/transact-insert:basic";
 
-    let db0 = LedgerSnapshot::genesis(ledger_id);
-    let ledger0 = LedgerState::new(db0, Novelty::new(0));
+    let ledger0 = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let inserted = fluree
         .insert(
@@ -881,14 +883,15 @@ async fn insert_data_then_query_names() {
 
 #[tokio::test]
 async fn insert_invalid_type_literal_errors() {
-    use fluree_db_api::{ApiError, LedgerState, Novelty};
-    use fluree_db_core::LedgerSnapshot;
+    use fluree_db_api::ApiError;
 
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/transact-insert:invalid-type";
 
-    let db0 = LedgerSnapshot::genesis(ledger_id);
-    let ledger0 = LedgerState::new(db0, Novelty::new(0));
+    let ledger0 = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let txn = json!({
         "@context": {
@@ -927,14 +930,13 @@ async fn insert_invalid_type_literal_errors() {
 
 #[tokio::test]
 async fn retract_property_removes_only_that_property() {
-    use fluree_db_api::{LedgerState, Novelty};
-    use fluree_db_core::LedgerSnapshot;
-
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/transact-retraction:prop";
 
-    let db0 = LedgerSnapshot::genesis(ledger_id);
-    let ledger0 = LedgerState::new(db0, Novelty::new(0));
+    let ledger0 = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let seeded = fluree
         .insert(
@@ -991,14 +993,13 @@ async fn retract_property_removes_only_that_property() {
 
 #[tokio::test]
 async fn retracting_ordered_lists_removes_list_values() {
-    use fluree_db_api::{LedgerState, Novelty};
-    use fluree_db_core::LedgerSnapshot;
-
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/transact-retraction:list";
 
-    let db0 = LedgerSnapshot::genesis(ledger_id);
-    let ledger0 = LedgerState::new(db0, Novelty::new(0));
+    let ledger0 = fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
 
     let ctx = json!({
         "ex": "http://example.org/ns/",
@@ -1035,7 +1036,7 @@ async fn retracting_ordered_lists_removes_list_values() {
         before_json,
         json!([{
             "@id": "ex:list-test",
-            "ex:items1": ["zero","one","two","three"],
+            "ex:items1": {"@list": ["zero","one","two","three"]},
             "ex:items2": ["four","five","six","seven"]
         }])
     );

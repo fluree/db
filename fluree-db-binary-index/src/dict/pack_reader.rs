@@ -9,22 +9,21 @@
 //!   Local and remote packs load and validate on first lookup or background warming.
 //! - **`from_memory`**: In-memory constructor for testing.
 
-#[cfg(target_arch = "wasm32")]
-use crate::wasm_compat::memmap2;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use once_cell::sync::OnceCell;
 
-use super::forward_pack::{lookup_in_pack, parse_pack_meta, ParsedPackMeta};
+use super::allowance::{reject, DictionaryAllowance, PackSlot, Promotion};
+use super::forward_pack::{
+    find_page_in_dir, lookup_in_pack, page_dir_range, parse_pack_meta, parse_pack_meta_parts,
+    PackHeader, PageDirEntry, ParsedPackMeta, PACK_HEADER_SIZE,
+};
 use crate::format::wire_helpers::PackBranchEntry;
-use fluree_db_core::{ContentId, ContentStore};
-
-/// Global atomic counter for unique temp file names (avoids collisions
-/// across concurrent pack fetches within the same process).
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+use crate::read::cached_units::{CachedUnits, MissMeter};
+use crate::read::leaflet_cache::LeafletCache;
+use fluree_db_core::{ContentBytes, ContentId, ContentStore, RangeSource};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ============================================================================
 // PackHandle — owns routing info + backing store for a single pack
@@ -45,51 +44,253 @@ enum PackInner {
     /// Pack is fully loaded: metadata parsed, backing bytes available.
     Loaded {
         meta: ParsedPackMeta,
-        backing: LoadedBacking,
+        backing: PackBacking,
     },
     /// Pack deferred: resolve locally or fetch from CAS on first lookup.
     Lazy {
         pack_cid: ContentId,
-        cache_path: PathBuf,
         loaded: OnceCell<LazyLoaded>,
     },
 }
 
-enum LoadedBacking {
-    Mmap(memmap2::Mmap),
-    InMemory(Arc<[u8]>),
-}
-
 struct LazyLoaded {
     meta: ParsedPackMeta,
-    backing: LoadedBacking,
+    backing: PackBacking,
 }
 
-impl LoadedBacking {
-    fn bytes(&self) -> &[u8] {
+/// Where a loaded pack's pages come from.
+enum PackBacking {
+    /// The whole pack: mapped, shared from the store, or on the heap.
+    Whole(ContentBytes),
+    /// A local pack whose store decrypts on read: whole while the cache's
+    /// dictionary allowance holds it, and otherwise read by range, a lookup
+    /// reading only its entry's two offsets and its value through the
+    /// leaflet cache's decrypted units.
+    Adaptive(Box<AdaptivePack>),
+}
+
+/// A pack read by range until its ranged reads have decrypted, on cache
+/// misses since it was last whole, as many bytes as it holds; then it is
+/// promoted into the dictionary allowance, which may later evict it.
+struct AdaptivePack {
+    units: CachedUnits,
+    /// Per page: whether its own entry count and final offset have been
+    /// checked against its directory entry.
+    checked: Box<[AtomicBool]>,
+    allowance: Arc<DictionaryAllowance>,
+    meter: Arc<MissMeter>,
+    /// Where the allowance's copy is, while it holds one.
+    slot: Arc<PackSlot>,
+    /// Bytes of distinct units a rental must cover before promotion.
+    min_covered: u64,
+}
+
+impl AdaptivePack {
+    fn new(
+        units: CachedUnits,
+        checked: Box<[AtomicBool]>,
+        allowance: Arc<DictionaryAllowance>,
+        coverage: f64,
+        kind: u8,
+    ) -> Self {
+        let (meter, slot) =
+            allowance.tenancy(units.identity(), units.unit_count(), units.len(), kind);
+        let min_covered = (units.len() as f64 * coverage.clamp(0.0, 1.0)).ceil() as u64;
+        Self {
+            units: units.with_meter(Arc::clone(&meter)),
+            checked,
+            allowance,
+            meter,
+            slot,
+            min_covered,
+        }
+    }
+
+    fn lookup_into(&self, meta: &ParsedPackMeta, id: u64, out: &mut Vec<u8>) -> io::Result<bool> {
+        if let Some(whole) = &*self.slot.load() {
+            whole.mark_used();
+            return Ok(lookup_whole(whole, meta, id, out));
+        }
+        if id < meta.first_id || id > meta.last_id {
+            return Ok(false);
+        }
+        let Some(page_idx) = find_page_in_dir(&meta.directory, id) else {
+            return Ok(false);
+        };
+        let found = ranged_lookup(
+            &self.units,
+            &self.checked[page_idx],
+            &meta.directory[page_idx],
+            id,
+            out,
+        )?;
+        self.consider_promotion()?;
+        Ok(found)
+    }
+
+    /// Promote once its recent rent reaches its size and its rental has
+    /// covered enough of it.
+    fn consider_promotion(&self) -> io::Result<()> {
+        let len = self.units.len();
+        if len > self.allowance.capacity() {
+            self.meter.set_reason(reject::TOO_LARGE);
+        } else if self.meter.recent_rent() < len {
+            self.meter.set_reason(reject::RENT);
+        } else {
+            let covered = self.meter.covered();
+            if self.meter.first_crossing(len) {
+                self.allowance.note_rent_reached(covered, len);
+            }
+            if covered < self.min_covered {
+                self.meter.set_reason(reject::COVERAGE);
+            } else {
+                let promotion =
+                    self.allowance
+                        .promote(self.units.identity(), len, covered, |buf| {
+                            self.units.assemble_into(buf)
+                        })?;
+                self.settle(promotion);
+            }
+        }
+        Ok(())
+    }
+
+    /// Once the pack is held whole, its rent starts again from nothing.
+    fn settle(&self, promotion: Promotion) {
+        self.meter.set_reason(promotion.reason());
+        match promotion {
+            Promotion::Promoted(pack) => {
+                if self.meter.note_promotion() > 0 {
+                    self.allowance.note_repromotion(pack.len() as u64);
+                }
+                self.meter.reset();
+                self.units.forget_cached();
+                fluree_db_core::io_stats::record_work("pack promoted whole", pack.len());
+            }
+            Promotion::Resident(_) => self.meter.reset(),
+            Promotion::Busy | Promotion::NoRoom | Promotion::TooLarge => {}
+        }
+    }
+}
+
+/// Exact byte ranges of a ranged pack.
+trait UnitRead {
+    /// Append exactly the bytes of `range`, which must lie in the pack.
+    fn extend_into(&self, range: std::ops::Range<u64>, out: &mut Vec<u8>) -> io::Result<()>;
+
+    /// The `n` little-endian u32s at `at`, read through `scratch`.
+    fn u32s<const N: usize>(&self, at: u64, scratch: &mut Vec<u8>) -> io::Result<[u32; N]> {
+        let mark = scratch.len();
+        self.extend_into(at..at + 4 * N as u64, scratch)?;
+        let mut out = [0u32; N];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let b = &scratch[mark + 4 * i..mark + 4 * i + 4];
+            *slot = u32::from_le_bytes(b.try_into().expect("four bytes"));
+        }
+        scratch.truncate(mark);
+        Ok(out)
+    }
+}
+
+/// Fail a read that came back short of `want` bytes appended since `mark`.
+fn exact(out: &mut Vec<u8>, mark: usize, want: usize) -> io::Result<()> {
+    if out.len() - mark != want {
+        out.truncate(mark);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "forward pack: read past the end of the pack",
+        ));
+    }
+    Ok(())
+}
+
+impl UnitRead for CachedUnits {
+    fn extend_into(&self, range: std::ops::Range<u64>, out: &mut Vec<u8>) -> io::Result<()> {
+        let (want, mark) = ((range.end - range.start) as usize, out.len());
+        CachedUnits::extend_into(self, range, out)?;
+        exact(out, mark, want)
+    }
+}
+
+/// Look `id` up in page `dir` of a ranged pack, appending its value to
+/// `out`. Reads the page's two offsets for `id` and then the value; on the
+/// page's first visit also its entry count and final offset, which must
+/// agree with the directory. Offsets are bounds-checked on every lookup.
+fn ranged_lookup(
+    units: &impl UnitRead,
+    checked: &AtomicBool,
+    dir: &PageDirEntry,
+    id: u64,
+    out: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let invalid = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("forward pack page: {what}"),
+        )
+    };
+    let base = u64::from(dir.page_offset);
+    let count = u64::from(dir.entry_count);
+    // `parse_pack_meta_parts` checked the page is at least this long.
+    let data_start = 4 + (count + 1) * 4;
+    let data_len = u64::from(dir.page_len) - data_start;
+    if !checked.load(Ordering::Acquire) {
+        let [entries] = units.u32s::<1>(base, out)?;
+        let [last] = units.u32s::<1>(base + 4 + count * 4, out)?;
+        if u64::from(entries) != count {
+            return Err(invalid("entry count does not match its directory entry"));
+        }
+        if u64::from(last) != data_len {
+            return Err(invalid("final offset does not match its length"));
+        }
+        checked.store(true, Ordering::Release);
+    }
+    let local = id - dir.page_first_id;
+    let [lo, hi] = units.u32s::<2>(base + 4 + local * 4, out)?;
+    if lo > hi || u64::from(hi) > data_len {
+        return Err(invalid("value offsets out of order or out of bounds"));
+    }
+    let from = base + data_start + u64::from(lo);
+    units.extend_into(from..from + u64::from(hi - lo), out)?;
+    Ok(true)
+}
+
+fn lookup_whole(bytes: &[u8], meta: &ParsedPackMeta, id: u64, out: &mut Vec<u8>) -> bool {
+    match lookup_in_pack(bytes, meta, id) {
+        Some(value) => {
+            out.extend_from_slice(value);
+            true
+        }
+        None => false,
+    }
+}
+
+impl PackBacking {
+    /// Append `id`'s value bytes to `out`; `false` when the pack lacks it.
+    fn lookup_into(&self, meta: &ParsedPackMeta, id: u64, out: &mut Vec<u8>) -> io::Result<bool> {
         match self {
-            LoadedBacking::Mmap(mmap) => mmap.as_ref(),
-            LoadedBacking::InMemory(bytes) => bytes.as_ref(),
+            PackBacking::Whole(bytes) => Ok(lookup_whole(bytes, meta, id, out)),
+            PackBacking::Adaptive(pack) => pack.lookup_into(meta, id, out),
         }
     }
 }
 
 impl PackHandle {
-    /// Get pre-parsed metadata and raw bytes. For lazy packs, triggers
-    /// fetch + cache + load + parse on first call (subsequent calls return cached).
-    fn ensure_loaded(&self, ctx: Option<&LoadContext>) -> io::Result<(&ParsedPackMeta, &[u8])> {
+    /// Get pre-parsed metadata and the pack's backing. For lazy packs,
+    /// triggers fetch + load + parse on first call (subsequent calls return
+    /// cached).
+    fn ensure_loaded(
+        &self,
+        ctx: Option<&LoadContext>,
+    ) -> io::Result<(&ParsedPackMeta, &PackBacking)> {
         match &self.inner {
-            PackInner::Loaded { meta, backing } => Ok((meta, backing.bytes())),
-            PackInner::Lazy {
-                pack_cid,
-                cache_path,
-                loaded,
-            } => {
+            PackInner::Loaded { meta, backing } => Ok((meta, backing)),
+            PackInner::Lazy { pack_cid, loaded } => {
                 let ctx = ctx.ok_or_else(|| io::Error::other("lazy pack without load context"))?;
                 let lazy = loaded.get_or_try_init(|| {
-                    fetch_and_load(self.first_id, self.last_id, pack_cid, cache_path, ctx)
+                    fetch_and_load(self.first_id, self.last_id, pack_cid, ctx)
                 })?;
-                Ok((&lazy.meta, lazy.backing.bytes()))
+                Ok((&lazy.meta, &lazy.backing))
             }
         }
     }
@@ -100,7 +301,19 @@ struct LoadContext {
     cs: Arc<dyn ContentStore>,
     expected_kind: u8,
     expected_ns_code: u16,
+    /// Where the decrypted units of packs read by range are kept, and the
+    /// dictionary allowance that holds promoted ones. Without one, a pack of
+    /// a store that decrypts on read is decrypted whole.
+    page_cache: Option<Arc<LeafletCache>>,
+    /// The share of a pack its ranged misses must have covered, besides
+    /// renting its size, before it is promoted.
+    promote_coverage: f64,
 }
+
+/// The share of a pack a rental must have covered before it is promoted: a
+/// pack whose misses keep landing on the same small region rents its size
+/// without being worth holding whole.
+const PROMOTE_COVERAGE: f64 = 0.5;
 
 // ============================================================================
 // ForwardPackReader
@@ -132,13 +345,11 @@ impl ForwardPackReader {
     /// trees eagerly, so a missing dictionary still fails at open.
     pub async fn from_pack_refs(
         cs: Arc<dyn ContentStore>,
-        cache_dir: &Path,
         refs: &[PackBranchEntry],
         expected_kind: u8,
         expected_ns_code: u16,
     ) -> io::Result<Self> {
-        Self::from_pack_refs_reusing(cs, cache_dir, refs, expected_kind, expected_ns_code, None)
-            .await
+        Self::from_pack_refs_reusing(cs, refs, expected_kind, expected_ns_code, None).await
     }
 
     /// [`Self::from_pack_refs`], carrying over every handle of `prev` whose
@@ -152,7 +363,6 @@ impl ForwardPackReader {
     /// the same kind and namespace code.
     pub async fn from_pack_refs_reusing(
         cs: Arc<dyn ContentStore>,
-        cache_dir: &Path,
         refs: &[PackBranchEntry],
         expected_kind: u8,
         expected_ns_code: u16,
@@ -183,6 +393,8 @@ impl ForwardPackReader {
                         cs,
                         expected_kind,
                         expected_ns_code,
+                        page_cache: None,
+                        promote_coverage: PROMOTE_COVERAGE,
                     }),
                 });
             }
@@ -208,15 +420,11 @@ impl ForwardPackReader {
                 }
             }
 
-            let cache_name = format!("{}.fpk", entry.pack_cid.digest_hex());
-            let cache_path = cache_dir.join(&cache_name);
-
-            // Use the same lazy path for local and remote packs. It probes
-            // local CAS and the disk cache before fetching, so opening a ledger
+            // Use the same lazy path for local and remote packs. It asks the
+            // store for local bytes before fetching, so opening a ledger
             // needs only the routing table, not every dictionary file.
             let inner = PackInner::Lazy {
                 pack_cid: entry.pack_cid.clone(),
-                cache_path,
                 loaded: OnceCell::new(),
             };
             packs.push(Arc::new(PackHandle {
@@ -247,8 +455,28 @@ impl ForwardPackReader {
                 cs,
                 expected_kind,
                 expected_ns_code,
+                page_cache: None,
+                promote_coverage: PROMOTE_COVERAGE,
             }),
         })
+    }
+
+    #[cfg(test)]
+    fn with_promote_coverage(mut self, coverage: f64) -> Self {
+        if let Some(ctx) = &mut self.load_ctx {
+            ctx.promote_coverage = coverage;
+        }
+        self
+    }
+
+    /// Read packs of a store that decrypts on read by range through
+    /// `cache`, promoting them into its dictionary allowance. Without it
+    /// they are decrypted whole.
+    pub fn with_page_cache(mut self, cache: Option<Arc<LeafletCache>>) -> Self {
+        if let Some(ctx) = &mut self.load_ctx {
+            ctx.page_cache = cache;
+        }
+        self
     }
 
     /// Create from pre-built in-memory pack bytes (for testing).
@@ -263,7 +491,7 @@ impl ForwardPackReader {
                 last_id: meta.last_id,
                 inner: PackInner::Loaded {
                     meta,
-                    backing: LoadedBacking::InMemory(bytes),
+                    backing: PackBacking::Whole(ContentBytes::Shared(bytes)),
                 },
             }));
         }
@@ -322,8 +550,14 @@ impl ForwardPackReader {
             if warmed >= budget_bytes {
                 break;
             }
-            let bytes = match pack.ensure_loaded(self.load_ctx.as_ref()) {
-                Ok((_meta, bytes)) => bytes,
+            let bytes: &[u8] = match pack.ensure_loaded(self.load_ctx.as_ref()) {
+                Ok((_, PackBacking::Whole(bytes))) => bytes,
+                // Values decrypt on use; opening read the header and
+                // directory, which is what counts against the budget.
+                Ok((meta, PackBacking::Adaptive(_))) => {
+                    warmed += (PACK_HEADER_SIZE + meta.directory.len() * 20) as u64;
+                    continue;
+                }
                 Err(error) => {
                     failed += 1;
                     first_failure.get_or_insert((
@@ -362,14 +596,8 @@ impl ForwardPackReader {
         let Some(handle) = self.find_pack(id) else {
             return Ok(false);
         };
-        let (meta, bytes) = handle.ensure_loaded(self.load_ctx.as_ref())?;
-        match lookup_in_pack(bytes, meta, id) {
-            Some(value) => {
-                out.extend_from_slice(value);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        let (meta, backing) = handle.ensure_loaded(self.load_ctx.as_ref())?;
+        backing.lookup_into(meta, id, out)
     }
 
     /// Convenience: look up and return as a `String`.
@@ -377,15 +605,14 @@ impl ForwardPackReader {
         let Some(handle) = self.find_pack(id) else {
             return Ok(None);
         };
-        let (meta, bytes) = handle.ensure_loaded(self.load_ctx.as_ref())?;
-        match lookup_in_pack(bytes, meta, id) {
-            Some(value) => {
-                let s = std::str::from_utf8(value)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                Ok(Some(s.to_string()))
-            }
-            None => Ok(None),
+        let (meta, backing) = handle.ensure_loaded(self.load_ctx.as_ref())?;
+        let mut value = Vec::new();
+        if !backing.lookup_into(meta, id, &mut value)? {
+            return Ok(None);
         }
+        String::from_utf8(value)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     /// Binary search packs by ID to find the one containing `id`.
@@ -455,7 +682,6 @@ fn fetch_and_load(
     expected_first_id: u64,
     expected_last_id: u64,
     pack_cid: &ContentId,
-    cache_path: &Path,
     ctx: &LoadContext,
 ) -> io::Result<LazyLoaded> {
     // Residency-mode stores: serve the residency tier with shared zero-copy
@@ -464,38 +690,37 @@ fn fetch_and_load(
     // one-time, exactly as on native. Checked before any filesystem probe.
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
     if ctx.cs.miss_register().is_some() {
-        let bytes = crate::read::need_fetch::resident_or_need_fetch(
+        let backing = crate::read::need_fetch::resident_or_need_fetch(
             ctx.cs.as_ref(),
             pack_cid,
             crate::read::need_fetch::FetchKind::ForwardPack,
         )?;
-        let backing = LoadedBacking::InMemory(bytes);
-        let meta = parse_pack_meta(backing.bytes())?;
-        validate_lazy_meta(&meta, expected_first_id, expected_last_id, ctx)?;
-        return Ok(LazyLoaded { meta, backing });
+        return loaded(backing, expected_first_id, expected_last_id, ctx);
     }
 
-    // Fast paths: check if something appeared since construction.
-    if let Some(path) = ctx.cs.resolve_local_path(pack_cid) {
-        let backing = load_pack_backing(&path)?;
-        let meta = parse_pack_meta(backing.bytes())?;
-        validate_lazy_meta(&meta, expected_first_id, expected_last_id, ctx)?;
-        return Ok(LazyLoaded { meta, backing });
+    if let (true, Some(cache)) = (ctx.cs.costly_local_reads(), &ctx.page_cache) {
+        if let Some(source) = ctx
+            .cs
+            .get_local_ranged(pack_cid)
+            .map_err(|e| io::Error::other(format!("forward pack {pack_cid}: {e}")))?
+        {
+            return loaded_adaptive(
+                source,
+                cache,
+                pack_cid,
+                expected_first_id,
+                expected_last_id,
+                ctx,
+            );
+        }
+        cache.note_unrangeable_pack();
     }
-    if let Some(bytes) = ctx.cs.resolve_cached_bytes(pack_cid) {
-        let backing = LoadedBacking::InMemory(bytes);
-        let meta = parse_pack_meta(backing.bytes())?;
-        validate_lazy_meta(&meta, expected_first_id, expected_last_id, ctx)?;
-        return Ok(LazyLoaded { meta, backing });
-    }
-    // A store the disk cache does not serve gets nothing written there, and
-    // nothing left there by an earlier run is consulted.
-    let disk_cache = crate::read::artifact_cache::uses_disk_cache(ctx.cs.as_ref());
-    if disk_cache && cache_path.exists() {
-        let backing = load_pack_backing(cache_path)?;
-        let meta = parse_pack_meta(backing.bytes())?;
-        validate_lazy_meta(&meta, expected_first_id, expected_last_id, ctx)?;
-        return Ok(LazyLoaded { meta, backing });
+    if let Some(backing) = ctx
+        .cs
+        .get_local(pack_cid)
+        .map_err(|e| io::Error::other(format!("forward pack {pack_cid}: {e}")))?
+    {
+        return loaded(backing, expected_first_id, expected_last_id, ctx);
     }
 
     // Remote fetch: bridge the sync lookup to the async CAS get via the shared
@@ -530,7 +755,6 @@ fn fetch_and_load(
     .map_err(|e| {
         tracing::debug!(
             cid = %pack_cid,
-            cache_path = %cache_path.display(),
             first_id = expected_first_id,
             last_id = expected_last_id,
             error = %e,
@@ -539,25 +763,71 @@ fn fetch_and_load(
         io::Error::other(format!("lazy pack fetch: {e}"))
     })?;
 
-    if !disk_cache {
-        // Heap-backed regardless of size: no disk copy outside the store.
-        let backing = LoadedBacking::InMemory(Arc::from(bytes));
-        let meta = parse_pack_meta(backing.bytes())?;
-        validate_lazy_meta(&meta, expected_first_id, expected_last_id, ctx)?;
-        return Ok(LazyLoaded { meta, backing });
-    }
+    loaded(bytes, expected_first_id, expected_last_id, ctx)
+}
 
-    // Write to cache, then re-open it. Re-opening rather than keeping `bytes`
-    // is deliberate: `load_pack_backing` is the single place that decides
-    // read-vs-mmap, so a large pack still ends up mapped (no heap duplication)
-    // and a small one still ends up on the heap, without duplicating the
-    // threshold logic here.
-    atomic_write_to_cache(cache_path, &bytes)?;
-    drop(bytes);
-
-    let backing = load_pack_backing(cache_path)?;
-    let meta = parse_pack_meta(backing.bytes())?;
+/// Parse and validate a pack's bytes.
+fn loaded(
+    backing: ContentBytes,
+    expected_first_id: u64,
+    expected_last_id: u64,
+    ctx: &LoadContext,
+) -> io::Result<LazyLoaded> {
+    let meta = parse_pack_meta(&backing)?;
     validate_lazy_meta(&meta, expected_first_id, expected_last_id, ctx)?;
+    fluree_db_core::io_stats::record_work(
+        match backing {
+            ContentBytes::Owned(_) => "pack held whole (heap)",
+            ContentBytes::Shared(_) => "pack held whole (shared)",
+            #[cfg(not(target_arch = "wasm32"))]
+            ContentBytes::Mapped(_) => "pack held whole (mapped)",
+        },
+        backing.len(),
+    );
+    Ok(LazyLoaded {
+        meta,
+        backing: PackBacking::Whole(backing),
+    })
+}
+
+/// Open a pack read by range: its header and page directory are read and
+/// validated now, its values on use.
+fn loaded_adaptive(
+    source: Arc<dyn RangeSource>,
+    cache: &Arc<LeafletCache>,
+    pack_cid: &ContentId,
+    expected_first_id: u64,
+    expected_last_id: u64,
+    ctx: &LoadContext,
+) -> io::Result<LazyLoaded> {
+    let read = |range: std::ops::Range<u64>| {
+        source
+            .read_range(range)
+            .map_err(|e| io::Error::other(format!("forward pack {pack_cid}: {e}")))
+    };
+    let header_bytes = read(0..PACK_HEADER_SIZE as u64)?;
+    let header = PackHeader::decode(&header_bytes)?;
+    let dir_bytes = read(page_dir_range(&header, source.len())?)?;
+    let meta = parse_pack_meta_parts(&header, &dir_bytes, source.len())?;
+    validate_lazy_meta(&meta, expected_first_id, expected_last_id, ctx)?;
+    fluree_db_core::io_stats::record_work(
+        "pack opened paged",
+        header_bytes.len() + dir_bytes.len(),
+    );
+    let checked = meta
+        .directory
+        .iter()
+        .map(|_| AtomicBool::new(false))
+        .collect();
+    let units = CachedUnits::new(source, Arc::clone(cache));
+    cache.note_promotable_pack(units.identity(), units.len());
+    let backing = PackBacking::Adaptive(Box::new(AdaptivePack::new(
+        units,
+        checked,
+        Arc::clone(cache.dictionary_allowance()),
+        ctx.promote_coverage,
+        ctx.expected_kind,
+    )));
     Ok(LazyLoaded { meta, backing })
 }
 
@@ -602,75 +872,6 @@ fn validate_lazy_meta(
 // Helpers
 // ============================================================================
 
-/// Packs at or below this many bytes are `read()` into the heap instead of
-/// being mapped. Override with `FLUREE_DICT_PACK_MMAP_MIN_BYTES`; 0 restores
-/// the old always-mmap behaviour.
-///
-/// **A mapping is a scarcer resource than the bytes it exposes.** Every mmap
-/// costs a VMA, and a process is hard-capped at `vm.max_map_count` (65,530 by
-/// default) *regardless of how much memory is free* — past it `mmap` returns
-/// ENOMEM, which surfaces here as "failed to load binary index: Cannot allocate
-/// memory (os error 12)" on a host with gigabytes idle. That is not a
-/// theoretical limit: dict packs are per-ID-range and never compacted, so a
-/// ledger's routing table grows without bound. Measured on one deployment,
-/// 23 ledgers held **103,426 packs** and the process carried **47,336
-/// mappings** against the 65,530 cap — every ledger load pushing it closer, and
-/// raising the container's memory limit doing nothing at all because bytes were
-/// never the constraint.
-///
-/// The size split works because pack sizes are extremely skewed: on that same
-/// deployment **91% of packs were under 4 KiB and 99.8% of the mapped ones were
-/// under 64 KiB, holding 30 MB between them.** Mapping a 113-byte file (the
-/// median!) spends a VMA and a whole page of address space to expose less than
-/// a cache line's worth of useful data. So this trades ~30 MB of heap for
-/// ~47,000 mappings, and the large packs that actually justify demand paging —
-/// 5,728 files holding 12.1 of the 12.5 GiB — still get mapped.
-const DEFAULT_MMAP_MIN_BYTES: u64 = 64 * 1024;
-
-fn mmap_min_bytes() -> u64 {
-    static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        std::env::var("FLUREE_DICT_PACK_MMAP_MIN_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_MMAP_MIN_BYTES)
-    })
-}
-
-/// Open a pack: heap-read when small, mmap when large. See
-/// [`DEFAULT_MMAP_MIN_BYTES`] for why the small case is the important one.
-fn load_pack_backing(path: &Path) -> io::Result<LoadedBacking> {
-    let file = std::fs::File::open(path).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("open pack file {}: {}", path.display(), e),
-        )
-    })?;
-
-    // A failed `metadata()` falls through to mmap rather than erroring: the
-    // threshold is an optimisation, so losing the size must not lose the read.
-    let small = match file.metadata() {
-        Ok(meta) => meta.len() <= mmap_min_bytes(),
-        Err(_) => false,
-    };
-
-    if small {
-        // `read_to_end` on a fresh Vec, not `fs::read`, so the already-open
-        // handle is reused and the path is not resolved twice (a GC/promotion
-        // unlink between the two would turn a live pack into NotFound).
-        let mut bytes = Vec::new();
-        {
-            use std::io::Read;
-            let mut file = file;
-            file.read_to_end(&mut bytes)?;
-        }
-        return Ok(LoadedBacking::InMemory(Arc::from(bytes)));
-    }
-
-    // SAFETY: The file is an immutable CAS artifact, not concurrently modified.
-    Ok(LoadedBacking::Mmap(unsafe { memmap2::Mmap::map(&file)? }))
-}
-
 /// Page size used to stride `touch_pages`. 4 KiB is the smallest common page
 /// size; reading one byte per 4 KiB faults every page on hosts with larger
 /// pages too (just with redundant in-page reads), so warming stays correct
@@ -694,40 +895,17 @@ fn touch_pages(bytes: &[u8]) -> u64 {
     bytes.len() as u64
 }
 
-/// Write bytes to a cache file atomically (temp file + rename).
-///
-/// Ensures the parent directory exists so lazy fetches succeed even if the
-/// cache directory was removed between construction and first lookup.
-fn atomic_write_to_cache(cache_path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = cache_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = cache_path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&tmp, bytes)?;
-    match std::fs::rename(&tmp, cache_path) {
-        Ok(()) => Ok(()),
-        Err(_) if cache_path.exists() => {
-            // Another process won the race — discard our tmp and use theirs.
-            let _ = std::fs::remove_file(&tmp);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
 // ============================================================================
 // Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Unique temp directory names across tests in this process.
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     use super::*;
     use crate::dict::forward_pack::{encode_forward_pack, KIND_STRING_FWD, KIND_SUBJECT_FWD};
     use crate::format::wire_helpers::PackBranchEntry;
@@ -901,14 +1079,16 @@ mod tests {
 
     /// Forces the lazy fetch path under a **current-thread** Tokio runtime.
     ///
-    /// `MemoryContentStore` always returns `None` from `resolve_local_path`,
-    /// so all packs become `Lazy`. The lookup triggers `fetch_and_load` which
-    /// uses `thread::spawn` + `Handle::block_on` — this test verifies that
-    /// pattern works on the single-threaded `#[tokio::test]` runtime.
+    /// A simulated remote store serves nothing locally, so the lookup triggers
+    /// `fetch_and_load`'s bridged fetch — this test verifies that bridge works
+    /// on the single-threaded `#[tokio::test]` runtime.
     #[tokio::test]
     async fn test_lazy_fetch_current_thread_runtime() {
         let pack_bytes = make_pack_bytes(0, 50);
-        let cs = MemoryContentStore::new();
+        let cs = fluree_db_core::content_store_for(
+            fluree_db_core::MemoryStorage::new().simulating_remote(),
+            &fluree_db_core::StorageNamespace::parse_legacy("lazy:main").unwrap(),
+        );
 
         // Store the pack in the content store.
         let cid = cs
@@ -927,19 +1107,12 @@ mod tests {
             pack_cid: cid,
         }];
 
-        let cache_dir =
-            std::env::temp_dir().join(format!("fluree_test_lazy_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&cache_dir);
-
-        let reader =
-            ForwardPackReader::from_pack_refs(Arc::new(cs), &cache_dir, &refs, KIND_STRING_FWD, 0)
-                .await
-                .unwrap();
-
-        // All packs should be Lazy (MemoryContentStore has no local path).
+        let reader = ForwardPackReader::from_pack_refs(Arc::new(cs), &refs, KIND_STRING_FWD, 0)
+            .await
+            .unwrap();
         assert_eq!(reader.pack_count(), 1);
 
-        // This triggers the lazy fetch via thread::spawn + block_on.
+        // This triggers the lazy fetch over the sync→async bridge.
         assert_eq!(
             reader.forward_lookup_str(0).unwrap(),
             Some("val_0".to_string())
@@ -955,7 +1128,6 @@ mod tests {
         assert_eq!(reader.forward_lookup_str(50).unwrap(), None);
 
         // Cleanup.
-        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     /// A reload of a routing table that still names a pack must share the
@@ -975,16 +1147,9 @@ mod tests {
             last_id: last,
             pack_cid: cid.clone(),
         };
-        let cache_dir = std::env::temp_dir().join(format!(
-            "fluree_test_pack_reuse_{}_{}",
-            std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&cache_dir);
 
         let first = ForwardPackReader::from_pack_refs(
             Arc::clone(&cs),
-            &cache_dir,
             &[entry(0, 49, &p1)],
             KIND_STRING_FWD,
             0,
@@ -1000,7 +1165,6 @@ mod tests {
 
         let second = ForwardPackReader::from_pack_refs_reusing(
             Arc::clone(&cs),
-            &cache_dir,
             &[entry(0, 49, &p1), entry(50, 99, &p2)],
             KIND_STRING_FWD,
             0,
@@ -1033,10 +1197,8 @@ mod tests {
 
         // Same cid under a different id range is a different routing entry
         // (the mismatch is checked when the new handle is used).
-        let other_cache_dir = cache_dir.join("shifted");
         let shifted = ForwardPackReader::from_pack_refs_reusing(
             Arc::clone(&cs),
-            &other_cache_dir,
             &[entry(100, 149, &p1)],
             KIND_STRING_FWD,
             0,
@@ -1049,7 +1211,6 @@ mod tests {
         // A reader for another stream never lends its handles.
         let other_stream = ForwardPackReader::from_pack_refs_reusing(
             Arc::clone(&cs),
-            &cache_dir.join("other-stream"),
             &[entry(0, 49, &p1)],
             KIND_SUBJECT_FWD,
             3,
@@ -1058,82 +1219,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(other_stream.packs_shared_with(&first), 0);
-
-        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
-    /// A small pack must be read onto the heap, not mapped — the whole point of
-    /// [`DEFAULT_MMAP_MIN_BYTES`]. Asserting on the backing VARIANT rather than
-    /// on lookups is deliberate: lookups pass either way, which is exactly why
-    /// the mapping leak went unnoticed for months. This is the only assertion
-    /// that can fail if someone reverts to always-mmap.
-    #[test]
-    fn small_packs_are_read_not_mapped() {
-        let bytes = make_pack_bytes(0, 10);
-        assert!(
-            (bytes.len() as u64) <= DEFAULT_MMAP_MIN_BYTES,
-            "fixture must be under the threshold to exercise the read path, got {} bytes",
-            bytes.len()
-        );
-
-        let dir =
-            std::env::temp_dir().join(format!("fluree_test_small_pack_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("small.fpk");
-        std::fs::write(&path, &bytes).unwrap();
-
-        let backing = load_pack_backing(&path).unwrap();
-        assert!(
-            matches!(backing, LoadedBacking::InMemory(_)),
-            "a {}-byte pack must not consume a VMA",
-            bytes.len()
-        );
-        // The bytes must survive the trip, or we have traded a mapping for a bug.
-        assert_eq!(backing.bytes(), bytes.as_slice());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Above the threshold we still map: large packs are where demand paging
-    /// actually pays, and this pins that the split is a split and not a
-    /// wholesale move to heap reads (which would pull GiB-sized packs into RAM).
-    #[test]
-    fn large_packs_are_still_mapped() {
-        let dir =
-            std::env::temp_dir().join(format!("fluree_test_large_pack_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("large.fpk");
-        // Content is irrelevant here — load_pack_backing does not parse.
-        std::fs::write(&path, vec![0u8; (DEFAULT_MMAP_MIN_BYTES + 1) as usize]).unwrap();
-
-        let backing = load_pack_backing(&path).unwrap();
-        assert!(
-            matches!(backing, LoadedBacking::Mmap(_)),
-            "packs over the threshold should still be mapped"
-        );
-        assert_eq!(backing.bytes().len(), (DEFAULT_MMAP_MIN_BYTES + 1) as usize);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The boundary is inclusive (`<=`), so a pack exactly at the threshold is
-    /// read. Pinned because an off-by-one here silently changes which side of
-    /// the split the most common pack size lands on.
-    #[test]
-    fn threshold_boundary_is_inclusive() {
-        let dir =
-            std::env::temp_dir().join(format!("fluree_test_edge_pack_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("edge.fpk");
-        std::fs::write(&path, vec![0u8; DEFAULT_MMAP_MIN_BYTES as usize]).unwrap();
-
-        assert!(matches!(
-            load_pack_backing(&path).unwrap(),
-            LoadedBacking::InMemory(_)
-        ));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     /// Test store whose local-path probes are observable independently of CAS
     /// fetches. The same files can also stand in for a populated disk cache.
     #[derive(Debug)]
@@ -1163,7 +1250,7 @@ mod tests {
         }
 
         fn path(&self, id: &ContentId) -> PathBuf {
-            self.dir.join(format!("{}.fpk", id.digest_hex()))
+            self.dir.join(format!("{}.fpk", id.address_digest()))
         }
     }
 
@@ -1175,19 +1262,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ContentStore for FilePackStore {
-        fn permits_plaintext_cache(&self) -> bool {
-            true
-        }
-
-        fn is_remote(&self) -> bool {
-            !self.local
-        }
-
         async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
             self.fallback.has(id).await
         }
-        async fn get(&self, id: &ContentId) -> fluree_db_core::Result<Vec<u8>> {
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
             self.gets.fetch_add(1, Ordering::Relaxed);
+            if self.local {
+                // Local files are the authority, as for file storage.
+                return std::fs::read(self.path(id))
+                    .map(Into::into)
+                    .map_err(|e| fluree_db_core::Error::not_found(e.to_string()));
+            }
             self.fallback.get(id).await
         }
         async fn put(&self, kind: ContentKind, bytes: &[u8]) -> fluree_db_core::Result<ContentId> {
@@ -1203,9 +1291,17 @@ mod tests {
         async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
             self.fallback.release(id).await
         }
-        fn resolve_local_path(&self, id: &ContentId) -> Option<PathBuf> {
+        fn get_local(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<Option<fluree_db_core::ContentBytes>> {
             self.resolves.fetch_add(1, Ordering::Relaxed);
-            self.local.then(|| self.path(id))
+            if !self.local {
+                return Ok(None);
+            }
+            // SAFETY: the test never rewrites a file it has stored.
+            unsafe { fluree_db_core::ContentBytes::open(&self.path(id)) }
+                .map_err(|e| fluree_db_core::Error::io(e.to_string()))
         }
     }
 
@@ -1228,11 +1324,26 @@ mod tests {
 
     #[tokio::test]
     async fn local_and_cached_packs_open_only_on_use() {
+        // A local store, then a remote one whose disk cache already holds the
+        // packs.
         for local in [true, false] {
             let cs = Arc::new(FilePackStore::new(local));
             let refs = vec![file_pack(&cs, 0, 50).await, file_pack(&cs, 100, 50).await];
+            let store: Arc<dyn ContentStore> = if local {
+                cs.clone()
+            } else {
+                let cache =
+                    fluree_db_core::disk_cache::DiskArtifactCache::for_dir(&cs.dir.join("cache"));
+                let cached = fluree_db_core::disk_cache::CachedContentStore::new(cs.clone(), cache);
+                for entry in &refs {
+                    let bytes = std::fs::read(cs.path(&entry.pack_cid)).unwrap();
+                    cached.keep_local(&entry.pack_cid, &bytes);
+                }
+                cs.resolves.store(0, Ordering::Relaxed);
+                Arc::new(cached)
+            };
             let reader =
-                ForwardPackReader::from_pack_refs(cs.clone(), &cs.dir, &refs, KIND_STRING_FWD, 0)
+                ForwardPackReader::from_pack_refs(store.clone(), &refs, KIND_STRING_FWD, 0)
                     .await
                     .unwrap();
             assert_eq!(
@@ -1251,8 +1362,7 @@ mod tests {
 
             // Reusing an unopened handle must remain lazy and share its first load.
             let reused = ForwardPackReader::from_pack_refs_reusing(
-                cs.clone(),
-                &cs.dir,
+                store.clone(),
                 &refs,
                 KIND_STRING_FWD,
                 0,
@@ -1292,16 +1402,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ContentStore for ResidentPackStore {
-        fn permits_plaintext_cache(&self) -> bool {
-            true
-        }
-        fn is_remote(&self) -> bool {
-            false
-        }
         async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
             self.inner.has(id).await
         }
-        async fn get(&self, id: &ContentId) -> fluree_db_core::Result<Vec<u8>> {
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
             self.gets.fetch_add(1, Ordering::Relaxed);
             self.inner.get(id).await
         }
@@ -1324,8 +1431,17 @@ mod tests {
         async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
             self.inner.release(id).await
         }
-        fn resolve_cached_bytes(&self, id: &ContentId) -> Option<Arc<[u8]>> {
-            self.resident.read().unwrap().get(id).cloned()
+        fn get_local(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<Option<fluree_db_core::ContentBytes>> {
+            Ok(self
+                .resident
+                .read()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .map(fluree_db_core::ContentBytes::Shared))
         }
     }
 
@@ -1352,15 +1468,9 @@ mod tests {
             last_id: 49,
             pack_cid: pack_cid.clone(),
         }];
-        let cache_dir = std::env::temp_dir().join(format!(
-            "fluree_lazy_resident_{}_{}",
-            std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let reader =
-            ForwardPackReader::from_pack_refs(cs.clone(), &cache_dir, &refs, KIND_STRING_FWD, 0)
-                .await
-                .unwrap();
+        let reader = ForwardPackReader::from_pack_refs(cs.clone(), &refs, KIND_STRING_FWD, 0)
+            .await
+            .unwrap();
 
         assert_eq!(
             reader.forward_lookup_str(7).unwrap().as_deref(),
@@ -1371,26 +1481,19 @@ mod tests {
             0,
             "a resident pack must not be fetched"
         );
-        let resident = cs.resolve_cached_bytes(&pack_cid).unwrap();
+        let resident = cs.get_local(&pack_cid).unwrap().unwrap();
         assert!(
             matches!(
                 &reader.packs[0].inner,
                 PackInner::Lazy { loaded, .. }
                     if matches!(
                         loaded.get(),
-                        Some(LazyLoaded { backing: LoadedBacking::InMemory(bytes), .. })
-                            if Arc::ptr_eq(bytes, &resident)
+                        Some(LazyLoaded { backing: PackBacking::Whole(backing), .. })
+                            if backing.ptr_eq(&resident)
                     )
             ),
             "the loaded pack must be the store's own allocation"
         );
-        assert!(
-            std::fs::read_dir(&cache_dir)
-                .map(|entries| entries.count() == 0)
-                .unwrap_or(true),
-            "nothing of a resident pack lands in the disk cache"
-        );
-        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[tokio::test]
@@ -1398,7 +1501,7 @@ mod tests {
         let cs = Arc::new(FilePackStore::new(true));
         let refs = [file_pack(&cs, 0, 50).await];
         let reader = Arc::new(
-            ForwardPackReader::from_pack_refs(cs.clone(), &cs.dir, &refs, KIND_STRING_FWD, 0)
+            ForwardPackReader::from_pack_refs(cs.clone(), &refs, KIND_STRING_FWD, 0)
                 .await
                 .unwrap(),
         );
@@ -1438,7 +1541,7 @@ mod tests {
                 last_id: last,
                 pack_cid: entry.pack_cid.clone(),
             }];
-            let reader = ForwardPackReader::from_pack_refs(cs.clone(), &cs.dir, &refs, kind, ns)
+            let reader = ForwardPackReader::from_pack_refs(cs.clone(), &refs, kind, ns)
                 .await
                 .unwrap();
             let err = reader.forward_lookup_str(7).unwrap_err();
@@ -1448,7 +1551,6 @@ mod tests {
 
         let reader = ForwardPackReader::from_pack_refs(
             cs.clone(),
-            &cs.dir,
             std::slice::from_ref(&entry),
             KIND_STRING_FWD,
             0,
@@ -1480,10 +1582,9 @@ mod tests {
             pack_cid: entry.pack_cid.clone(),
         };
         for refs in [vec![reversed], vec![entry.clone(), entry]] {
-            let err =
-                ForwardPackReader::from_pack_refs(cs.clone(), &cs.dir, &refs, KIND_STRING_FWD, 0)
-                    .await
-                    .unwrap_err();
+            let err = ForwardPackReader::from_pack_refs(cs.clone(), &refs, KIND_STRING_FWD, 0)
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
         assert_eq!(cs.resolves.load(Ordering::Relaxed), 0);
@@ -1503,10 +1604,9 @@ mod tests {
         }
         for run in 0..5 {
             let start = std::time::Instant::now();
-            let reader =
-                ForwardPackReader::from_pack_refs(cs.clone(), &cs.dir, &refs, KIND_STRING_FWD, 0)
-                    .await
-                    .unwrap();
+            let reader = ForwardPackReader::from_pack_refs(cs.clone(), &refs, KIND_STRING_FWD, 0)
+                .await
+                .unwrap();
             let open = start.elapsed();
             let first = std::time::Instant::now();
             assert_eq!(
@@ -1545,6 +1645,772 @@ mod tests {
                 open.as_micros(),
                 first.as_micros(),
                 all.as_micros()
+            );
+        }
+    }
+
+    /// Packs of a store whose whole local reads decrypt everything: read by
+    /// range through the leaflet cache's units, and promoted whole into its
+    /// dictionary allowance once their recent misses rent their size.
+    mod ranged {
+        use super::*;
+        use crate::read::binary_index_store::tests::ranged_local::SegmentedContentStore;
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        const FIRST: u64 = 1_000;
+        const COUNT: usize = 2_000;
+        const HALF: u64 = COUNT as u64 / 2;
+
+        fn value(id: u64) -> Vec<u8> {
+            format!("value-{id:08}").into_bytes()
+        }
+
+        fn pack_with_pages(first: u64, page_bytes: usize) -> Vec<u8> {
+            let entries: Vec<(u64, Vec<u8>)> = (first..first + COUNT as u64)
+                .map(|id| (id, value(id)))
+                .collect();
+            let refs: Vec<(u64, &[u8])> =
+                entries.iter().map(|(id, v)| (*id, v.as_slice())).collect();
+            encode_forward_pack(&refs, KIND_STRING_FWD, 0, page_bytes).unwrap()
+        }
+
+        /// A pack of a few large pages, so a page spans many read units.
+        fn pack_from(first: u64) -> Vec<u8> {
+            pack_with_pages(first, 32 * 1024)
+        }
+
+        fn reader_of(
+            cs: &SegmentedContentStore,
+            pack: &[u8],
+            first: u64,
+            cache: Option<Arc<LeafletCache>>,
+            kind: u8,
+        ) -> ForwardPackReader {
+            let pack_cid = cs.put_sync(
+                ContentKind::DictBlob {
+                    dict: DictKind::StringForward,
+                },
+                pack,
+            );
+            let refs = vec![PackBranchEntry {
+                first_id: first,
+                last_id: first + COUNT as u64 - 1,
+                pack_cid,
+            }];
+            let cs: Arc<dyn ContentStore> = Arc::new(cs.clone());
+            crate::read::binary_index_store::run_sync_on_runtime(async move {
+                ForwardPackReader::from_pack_refs(cs, &refs, kind, 0).await
+            })
+            .unwrap()
+            .with_page_cache(cache)
+        }
+
+        fn adaptive(
+            cs: &SegmentedContentStore,
+            first: u64,
+            cache: &Arc<LeafletCache>,
+        ) -> ForwardPackReader {
+            reader_of(
+                cs,
+                &pack_from(first),
+                first,
+                Some(Arc::clone(cache)),
+                KIND_STRING_FWD,
+            )
+        }
+
+        /// A cache whose allowance holds nothing: packs stay ranged.
+        fn ranged_cache() -> Arc<LeafletCache> {
+            Arc::new(LeafletCache::with_max_mb(16))
+        }
+
+        fn allowance_cache(bytes: u64) -> Arc<LeafletCache> {
+            Arc::new(LeafletCache::with_max_mb(16).with_dictionary_allowance(bytes))
+        }
+
+        /// An allowance whose rent never ages: for eviction and sharing, with
+        /// room for a pack or two, where a pack's own misses would otherwise
+        /// age its rent before it reaches its size.
+        fn unaging_cache(bytes: u64) -> Arc<LeafletCache> {
+            Arc::new(LeafletCache::with_max_mb(16).with_unaging_dictionary_allowance(bytes))
+        }
+
+        fn lookup(reader: &ForwardPackReader, id: u64) -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            reader
+                .forward_lookup_into(id, &mut out)
+                .unwrap()
+                .then_some(out)
+        }
+
+        /// Read the values of the pack at `first` in `ids` (offsets from
+        /// it), checking each.
+        fn read_ids(reader: &ForwardPackReader, first: u64, ids: std::ops::Range<u64>) {
+            for id in first + ids.start..first + ids.end {
+                assert_eq!(lookup(reader, id), Some(value(id)), "id {id}");
+            }
+        }
+
+        fn read_all(reader: &ForwardPackReader, first: u64) {
+            read_ids(reader, first, 0..COUNT as u64);
+        }
+
+        fn has_units(cache: &LeafletCache) -> bool {
+            cache
+                .occupancy()
+                .iter()
+                .any(|(kind, _, _)| *kind == "source-unit")
+        }
+
+        fn identity(cs: &SegmentedContentStore, first: u64) -> u128 {
+            let cid = cs.put_sync(
+                ContentKind::DictBlob {
+                    dict: DictKind::StringForward,
+                },
+                &pack_from(first),
+            );
+            xxhash_rust::xxh3::xxh3_128(&cid.to_bytes())
+        }
+
+        fn reason_of(cache: &LeafletCache) -> u8 {
+            let report = cache.dictionary_allowance().pack_report();
+            assert_eq!(report.len(), 1);
+            report[0].reason
+        }
+
+        /// A ranged lookup reads the units holding its offsets and value,
+        /// not the page: the page check on first visit, the offsets and the
+        /// value are each a unit or two of a page that spans many.
+        #[test]
+        fn ranged_lookups_read_a_few_units_of_a_page() {
+            let cs = SegmentedContentStore::new(true);
+            let pack = pack_from(FIRST);
+            let meta = parse_pack_meta(&pack).unwrap();
+            assert!(
+                meta.directory[0].page_len > 6 * 4096,
+                "a page spans many units"
+            );
+            let reader = reader_of(&cs, &pack, FIRST, Some(ranged_cache()), KIND_STRING_FWD);
+
+            let opened = {
+                assert_eq!(lookup(&reader, FIRST + 7), Some(value(FIRST + 7)));
+                cs.reads()
+            };
+            // Header and directory, then whole units through the cache.
+            let units: Vec<_> = opened[2..].to_vec();
+            assert!(units.len() <= 4, "{units:?}");
+            assert!(units
+                .iter()
+                .all(|r| r.start % 4096 == 0 && r.end - r.start == 4096));
+
+            assert_eq!(lookup(&reader, FIRST + 8), Some(value(FIRST + 8)));
+            assert_eq!(
+                cs.reads().len(),
+                opened.len(),
+                "a neighbour reads nothing new"
+            );
+            assert_eq!(cs.whole_reads.load(AtomicOrdering::SeqCst), 0);
+        }
+
+        #[test]
+        fn every_value_reads_back_by_range() {
+            for pack in [pack_with_pages(FIRST, 512), pack_from(FIRST)] {
+                let cs = SegmentedContentStore::new(true);
+                let reader = reader_of(&cs, &pack, FIRST, Some(ranged_cache()), KIND_STRING_FWD);
+                read_all(&reader, FIRST);
+                assert_eq!(lookup(&reader, FIRST + COUNT as u64), None);
+                assert_eq!(lookup(&reader, FIRST - 1), None);
+                assert_eq!(
+                    reader.forward_lookup_str(FIRST).unwrap(),
+                    Some(String::from_utf8(value(FIRST)).unwrap())
+                );
+                assert_eq!(cs.whole_reads.load(AtomicOrdering::SeqCst), 0);
+            }
+        }
+
+        /// Offsets out of order, a final offset or an entry count that
+        /// disagree with the directory: each is an error for lookups on that
+        /// page, and other pages still read.
+        #[test]
+        fn ranged_lookups_check_the_page_structure() {
+            let pack = pack_from(FIRST);
+            let meta = parse_pack_meta(&pack).unwrap();
+            let page = meta.directory[0];
+            let base = page.page_offset as usize;
+            let count = page.entry_count as usize;
+            let last = FIRST + COUNT as u64 - 1;
+            let corruptions: [(&str, usize, u32); 3] = [
+                ("entry count", base, page.entry_count + 1),
+                ("final offset", base + 4 + count * 4, 1),
+                ("offsets out of order", base + 4 + 4, u32::MAX),
+            ];
+            for (what, at, bytes) in corruptions {
+                let mut bad = pack.clone();
+                bad[at..at + 4].copy_from_slice(&bytes.to_le_bytes());
+                let cs = SegmentedContentStore::new(true);
+                let reader = reader_of(&cs, &bad, FIRST, Some(ranged_cache()), KIND_STRING_FWD);
+                let mut out = Vec::new();
+                let id = if what == "offsets out of order" {
+                    FIRST + 1
+                } else {
+                    FIRST
+                };
+                assert!(reader.forward_lookup_into(id, &mut out).is_err(), "{what}");
+                assert!(
+                    reader.forward_lookup_into(id, &mut out).is_err(),
+                    "{what} again"
+                );
+                assert_eq!(
+                    lookup(&reader, last),
+                    Some(value(last)),
+                    "{what}: other pages"
+                );
+            }
+        }
+
+        /// Warming a ranged pack opens it and decrypts no value.
+        #[test]
+        fn prewarm_reads_only_the_directory() {
+            let cs = SegmentedContentStore::new(true);
+            let reader = adaptive(&cs, FIRST, &allowance_cache(u64::MAX));
+            assert!(reader.prewarm(u64::MAX) > 0);
+            assert_eq!(cs.reads().len(), 2, "header and directory only");
+        }
+
+        /// A reader without a cache to keep units in, or a store without
+        /// ranged reads, decrypts the pack whole, once.
+        #[test]
+        fn without_a_cache_or_ranged_reads_a_pack_is_read_whole() {
+            for (ranged, cache) in [(true, None), (false, Some(ranged_cache()))] {
+                let cs = SegmentedContentStore::new(ranged);
+                let reader = reader_of(&cs, &pack_from(FIRST), FIRST, cache, KIND_STRING_FWD);
+                read_all(&reader, FIRST);
+                assert_eq!(cs.whole_reads.load(AtomicOrdering::SeqCst), 1, "{ranged}");
+                assert!(cs.reads().is_empty(), "no range reads: {ranged}");
+            }
+        }
+
+        /// A pack is read by range until its cache misses have decrypted as
+        /// many bytes as it holds — cache hits do not count — then it is
+        /// promoted whole, reusing its cached units, its units are dropped
+        /// from the cache, and lookups read nothing more.
+        #[test]
+        fn adaptive_packs_promote_once_misses_rent_their_size() {
+            let len = pack_from(FIRST).len() as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = allowance_cache(2 * len);
+            let reader = adaptive(&cs, FIRST, &cache);
+            read_ids(&reader, FIRST, 0..HALF);
+            read_ids(&reader, FIRST, 0..HALF);
+            read_ids(&reader, FIRST, 0..HALF);
+            assert_eq!(
+                cache.dictionary_allowance().stats().promoted,
+                0,
+                "hits are free"
+            );
+            assert!(has_units(&cache));
+            read_ids(&reader, FIRST, HALF..COUNT as u64);
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!((stats.promoted, stats.resident_bytes), (1, len));
+            assert_eq!(stats.assembly_decrypted + stats.assembly_reused, len);
+            assert!(stats.assembly_reused > 0, "cached units are reused");
+            assert_eq!(stats.rent_covered_bytes, len, "every unit missed once");
+            assert_eq!(
+                (stats.crossing_coverage[9], stats.promotion_coverage[9]),
+                (1, 1)
+            );
+            let reads = cs.reads().len();
+            read_all(&reader, FIRST);
+            assert_eq!(cs.reads().len(), reads, "served whole");
+            assert!(!has_units(&cache), "its units are dropped");
+            let report = cache.dictionary_allowance().pack_report();
+            assert_eq!(report.len(), 1);
+            assert!(report[0].resident && report[0].promotions == 1 && report[0].rent == 0);
+            assert_eq!(cs.whole_reads.load(AtomicOrdering::SeqCst), 0);
+        }
+
+        /// Promoting a pack that needs the room evicts the other; the evicted
+        /// pack reads by range again and rents from nothing, so reading half
+        /// of it does not promote it straight back.
+        #[test]
+        fn an_evicted_pack_reads_by_range_and_rents_again() {
+            let len = pack_from(FIRST).len() as u64;
+            let other = FIRST + 10 * COUNT as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = unaging_cache(len + len / 2);
+            let a = adaptive(&cs, FIRST, &cache);
+            let b = adaptive(&cs, other, &cache);
+            read_all(&a, FIRST);
+            read_ids(&a, FIRST, 0..HALF);
+            read_all(&b, other);
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!(
+                (stats.promoted, stats.evicted, stats.resident_bytes),
+                (2, 1, len)
+            );
+            let reads = cs.reads().len();
+            read_ids(&a, FIRST, 0..HALF);
+            assert!(cs.reads().len() > reads, "the evicted pack reads by range");
+            assert_eq!(
+                cache.dictionary_allowance().stats().promoted,
+                2,
+                "rent restarted"
+            );
+            assert_eq!(cache.dictionary_allowance().stats().repromoted, 0);
+            read_ids(&a, FIRST, HALF..COUNT as u64);
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!(
+                (stats.promoted, stats.repromoted, stats.repromoted_bytes),
+                (3, 1, len),
+                "promoted again once it rents its size again"
+            );
+            read_all(&b, other);
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!(
+                (stats.evicted, stats.repromoted),
+                (3, 2),
+                "b rents its size again and evicts a"
+            );
+        }
+
+        /// An evicted pack a reader still holds stays charged, so a promotion
+        /// needing its bytes waits; the pack's own handle stops using it at
+        /// once and reads by range.
+        #[test]
+        fn an_evicted_pack_is_charged_until_released_and_used_no_more() {
+            let len = pack_from(FIRST).len() as u64;
+            let other = FIRST + 10 * COUNT as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = unaging_cache(len + len / 2);
+            let a = adaptive(&cs, FIRST, &cache);
+            let b = adaptive(&cs, other, &cache);
+            read_all(&a, FIRST);
+            let allowance = Arc::clone(cache.dictionary_allowance());
+            let pin = allowance.resident(identity(&cs, FIRST)).expect("promoted");
+            read_all(&b, other);
+            let stats = allowance.stats();
+            assert_eq!((stats.promoted, stats.evicted, stats.used), (1, 1, len));
+            assert!(stats.no_room > 0, "b waits for the pinned bytes");
+            let reads = cs.reads().len();
+            assert_eq!(lookup(&a, FIRST + 1), Some(value(FIRST + 1)));
+            assert!(cs.reads().len() > reads, "the evicted copy is not used");
+            drop(pin);
+            assert_eq!(allowance.stats().used, 0);
+            assert_eq!(lookup(&b, other + 1), Some(value(other + 1)));
+            assert_eq!(
+                allowance.stats().promoted,
+                2,
+                "b is promoted once there is room"
+            );
+        }
+
+        fn guarded(
+            cs: &SegmentedContentStore,
+            cache: &Arc<LeafletCache>,
+            coverage: f64,
+        ) -> ForwardPackReader {
+            adaptive(cs, FIRST, cache).with_promote_coverage(coverage)
+        }
+
+        /// A pack whose misses keep landing on the same small region — its
+        /// units falling out of the cache — rents its size without covering
+        /// it: the coverage guard turns it away for that until a rental
+        /// covers half of it. Without the guard the same rental promotes.
+        #[test]
+        fn the_coverage_guard_waits_for_a_rental_to_cover_the_pack() {
+            let len = pack_from(FIRST).len() as u64;
+            for coverage in [PROMOTE_COVERAGE, 0.0] {
+                let cs = SegmentedContentStore::new(true);
+                let cache = allowance_cache(2 * len);
+                let reader = guarded(&cs, &cache, coverage);
+                for _ in 0..12 {
+                    read_ids(&reader, FIRST, 0..COUNT as u64 / 10);
+                    cache.invalidate_all();
+                }
+                let stats = cache.dictionary_allowance().stats();
+                if coverage > 0.0 {
+                    assert_eq!(stats.promoted, 0, "a small region re-missed");
+                    assert_eq!(reason_of(&cache), reject::COVERAGE);
+                    assert_eq!(
+                        stats.crossing_coverage.iter().sum::<u64>(),
+                        1,
+                        "rent reached once"
+                    );
+                    assert!(
+                        stats.crossing_coverage[..5].iter().sum::<u64>() == 1,
+                        "below half"
+                    );
+                    read_ids(&reader, FIRST, COUNT as u64 / 10..COUNT as u64 * 6 / 10);
+                    let stats = cache.dictionary_allowance().stats();
+                    assert_eq!(stats.promoted, 1, "half covered");
+                    assert!(stats.rent_covered_bytes * 2 >= len);
+                } else {
+                    assert_eq!(stats.promoted, 1, "no guard");
+                }
+                read_all(&reader, FIRST);
+            }
+        }
+
+        /// Under drifting misses — each pack missed a little at a time while
+        /// the others' misses run the rent clock — recent rent never reaches
+        /// a pack's size, so nothing is bought and the room is left unused.
+        #[test]
+        fn drifting_misses_buy_nothing() {
+            let len = pack_from(FIRST).len() as u64;
+            let others: Vec<u64> = (1..=8).map(|k| FIRST + 10 * k * COUNT as u64).collect();
+            let cs = SegmentedContentStore::new(true);
+            let cache = allowance_cache(len + len / 4);
+            let a = adaptive(&cs, FIRST, &cache);
+            let rest: Vec<_> = others.iter().map(|&f| adaptive(&cs, f, &cache)).collect();
+            for round in 0..40 {
+                read_ids(&a, FIRST, 0..COUNT as u64 / 40);
+                let k = round % 8;
+                read_ids(&rest[k], others[k], 0..COUNT as u64 * 4 / 10);
+                cache.invalidate_all();
+            }
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!((stats.promoted, stats.used), (0, 0), "room left unused");
+            assert!(stats.rent_epoch >= 8, "{} rent epochs", stats.rent_epoch);
+            let report = cache.dictionary_allowance().pack_report();
+            assert!(report
+                .iter()
+                .all(|p| p.reason == reject::RENT && p.recent_rent < len && p.rent >= len / 2));
+        }
+
+        /// A pack now in use replaces one the workload has left as soon as
+        /// its recent rent reaches its size. (With room for one and a half
+        /// packs, rent halves every pack and a half missed, so that takes b
+        /// two passes.)
+        #[test]
+        fn recent_rent_follows_a_switch() {
+            let len = pack_from(FIRST).len() as u64;
+            let other = FIRST + 10 * COUNT as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = allowance_cache(len + len / 2);
+            let a = adaptive(&cs, FIRST, &cache);
+            let b = adaptive(&cs, other, &cache);
+            for _ in 0..3 {
+                read_all(&a, FIRST);
+            }
+            read_all(&b, other);
+            assert_eq!(cache.dictionary_allowance().stats().promoted, 1);
+            cache.invalidate_all();
+            read_all(&b, other);
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!((stats.promoted, stats.evicted), (2, 1), "b replaces a");
+            let reads = cs.reads().len();
+            read_all(&b, other);
+            assert_eq!(cs.reads().len(), reads, "b served whole");
+        }
+
+        /// The rent clock counts the bytes forward-pack lookups miss, and
+        /// nothing else: not cache hits, and not what a promotion decrypts
+        /// to assemble the pack.
+        #[test]
+        fn the_rent_clock_counts_only_range_misses() {
+            let len = pack_from(FIRST).len() as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = allowance_cache(2 * len);
+            let reader = adaptive(&cs, FIRST, &cache);
+            // Unit reads: misses and assembly, not the pack's opening reads.
+            let read_bytes = |cs: &SegmentedContentStore| -> u64 {
+                cs.reads()
+                    .iter()
+                    .filter(|r| r.start % 4096 == 0 && r.end - r.start == 4096)
+                    .map(|r| r.end.min(len) - r.start)
+                    .sum()
+            };
+            read_ids(&reader, FIRST, 0..HALF);
+            let missed = read_bytes(&cs);
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!(stats.rent_counted, missed);
+            read_ids(&reader, FIRST, 0..HALF);
+            assert_eq!(
+                cache.dictionary_allowance().stats().rent_counted,
+                missed,
+                "hits"
+            );
+            cache.invalidate_all();
+            read_ids(&reader, FIRST, HALF..COUNT as u64);
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!(stats.promoted, 1);
+            assert!(
+                stats.assembly_decrypted > 0,
+                "the first half decrypted again"
+            );
+            assert_eq!(
+                stats.rent_counted,
+                read_bytes(&cs) - stats.assembly_decrypted
+            );
+        }
+
+        /// Promoted packs live in anonymous mappings of their own.
+        #[cfg(not(target_arch = "wasm32"))]
+        #[test]
+        fn promotions_are_mapped() {
+            let len = pack_from(FIRST).len() as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = unaging_cache(len);
+            let reader = adaptive(&cs, FIRST, &cache);
+            read_all(&reader, FIRST);
+            let reads = cs.reads().len();
+            read_all(&reader, FIRST);
+            assert_eq!(cs.reads().len(), reads, "served whole");
+            let pack = cache
+                .dictionary_allowance()
+                .resident(identity(&cs, FIRST))
+                .expect("promoted");
+            assert!(pack.is_mapped());
+            assert_eq!(pack.len() as u64, len);
+        }
+
+        /// Readers of the same pack share its promotion: the other reader
+        /// adopts the allowance's copy without reading.
+        #[test]
+        fn adaptive_readers_share_a_promotion() {
+            let len = pack_from(FIRST).len() as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = unaging_cache(len);
+            let first = adaptive(&cs, FIRST, &cache);
+            let second = adaptive(&cs, FIRST, &cache);
+            assert_eq!(lookup(&second, FIRST), Some(value(FIRST)));
+            read_all(&first, FIRST);
+            let reads = cs.reads().len();
+            read_all(&second, FIRST);
+            assert_eq!(cs.reads().len(), reads, "adopted, not read");
+            assert_eq!(cache.dictionary_allowance().stats().promoted, 1);
+        }
+
+        /// A pack larger than the whole allowance stays ranged however much
+        /// it rents.
+        #[test]
+        fn an_adaptive_pack_larger_than_the_allowance_stays_ranged() {
+            let len = pack_from(FIRST).len() as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = allowance_cache(len - 1);
+            let reader = adaptive(&cs, FIRST, &cache);
+            for _ in 0..3 {
+                read_all(&reader, FIRST);
+                cache.invalidate_all();
+            }
+            let stats = cache.dictionary_allowance().stats();
+            assert_eq!((stats.promoted, stats.used), (0, 0));
+            let report = cache.dictionary_allowance().pack_report();
+            assert_eq!(report.len(), 1);
+            let pack = report[0];
+            assert_eq!(
+                (pack.kind, pack.len, pack.resident, pack.reason),
+                (KIND_STRING_FWD, len, false, reject::TOO_LARGE)
+            );
+            assert!(pack.rent >= len && pack.covered <= len && pack.promotions == 0);
+        }
+
+        /// Readers on many threads — some sharing a reader, some reading the
+        /// same packs through readers of their own — promote and evict packs
+        /// under one another while the leaflet cache is dropped beneath them:
+        /// every value reads back, charges never pass the allowance, and once
+        /// the readers stop nothing evicted is still held.
+        #[test]
+        fn concurrent_readers_promote_and_evict_within_the_allowance() {
+            let len = pack_from(FIRST).len() as u64;
+            let firsts: Vec<u64> = (0..4).map(|k| FIRST + 10 * k * COUNT as u64).collect();
+            let cs = SegmentedContentStore::new(true);
+            let cache = unaging_cache(len + len / 2);
+            let shared: Vec<_> = firsts.iter().map(|&f| adaptive(&cs, f, &cache)).collect();
+            std::thread::scope(|scope| {
+                for t in 0..8u64 {
+                    let (cs, cache, shared, firsts) = (&cs, &cache, &shared, &firsts);
+                    scope.spawn(move || {
+                        let own: Vec<_> = firsts.iter().map(|&f| adaptive(cs, f, cache)).collect();
+                        for round in 0..30u64 {
+                            let k = ((t + round) % 4) as usize;
+                            let reader = if t % 2 == 0 { &shared[k] } else { &own[k] };
+                            let start = (t * 131 + round * 17) % (COUNT as u64 - 300);
+                            read_ids(reader, firsts[k], start..start + 300);
+                            if round % 7 == t % 7 {
+                                cache.invalidate_all();
+                            }
+                            let stats = cache.dictionary_allowance().stats();
+                            assert!(stats.used <= stats.capacity, "{stats:?}");
+                        }
+                    });
+                }
+            });
+            let stats = cache.dictionary_allowance().stats();
+            assert!(
+                stats.promoted > 4 && stats.evicted > 0,
+                "churned: {stats:?}"
+            );
+            assert!(stats.peak <= stats.capacity);
+            assert_eq!(stats.outstanding, 0, "{stats:?}");
+            assert_eq!(stats.used, stats.resident_bytes);
+            for (reader, &first) in shared.iter().zip(&firsts) {
+                read_all(reader, first);
+            }
+        }
+
+        /// A reload over a root that keeps a pack carries its handle over:
+        /// the promoted copy serves the new reader with no read and no second
+        /// promotion, and outlives the old reader.
+        #[test]
+        fn a_reload_carries_a_promoted_pack_over() {
+            let len = pack_from(FIRST).len() as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = allowance_cache(2 * len);
+            let pack_cid = cs.put_sync(
+                ContentKind::DictBlob {
+                    dict: DictKind::StringForward,
+                },
+                &pack_from(FIRST),
+            );
+            let refs = vec![PackBranchEntry {
+                first_id: FIRST,
+                last_id: FIRST + COUNT as u64 - 1,
+                pack_cid,
+            }];
+            let store: Arc<dyn ContentStore> = Arc::new(cs.clone());
+            let open = |prev: Option<&ForwardPackReader>| {
+                let (store, refs) = (Arc::clone(&store), refs.clone());
+                // An owned stand-in for `prev`, which the runtime cannot borrow.
+                let prev = prev.map(|p| ForwardPackReader {
+                    packs: p.packs.clone(),
+                    load_ctx: Some(LoadContext {
+                        cs: Arc::clone(&store),
+                        expected_kind: KIND_STRING_FWD,
+                        expected_ns_code: 0,
+                        page_cache: None,
+                        promote_coverage: PROMOTE_COVERAGE,
+                    }),
+                });
+                crate::read::binary_index_store::run_sync_on_runtime(async move {
+                    ForwardPackReader::from_pack_refs_reusing(
+                        store,
+                        &refs,
+                        KIND_STRING_FWD,
+                        0,
+                        prev.as_ref(),
+                    )
+                    .await
+                })
+                .unwrap()
+                .with_page_cache(Some(Arc::clone(&cache)))
+            };
+            let old = open(None);
+            read_all(&old, FIRST);
+            assert_eq!(cache.dictionary_allowance().stats().promoted, 1);
+            let new = open(Some(&old));
+            assert_eq!(new.packs_shared_with(&old), 1, "the handle carried over");
+            drop(old);
+            let reads = cs.reads().len();
+            read_all(&new, FIRST);
+            assert_eq!(cs.reads().len(), reads, "served whole");
+            assert_eq!(cache.dictionary_allowance().stats().promoted, 1);
+        }
+
+        /// Once no reader holds a pack, nothing keeps it described: its meter
+        /// leaves the report, and its promoted copy is given up to make room
+        /// for a pack in use, returning its charge.
+        #[test]
+        fn a_retired_pack_leaves_no_meter_and_gives_up_its_room() {
+            let len = pack_from(FIRST).len() as u64;
+            let other = FIRST + 10 * COUNT as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = unaging_cache(len + len / 2);
+            let retired = adaptive(&cs, FIRST, &cache);
+            read_all(&retired, FIRST);
+            drop(retired);
+            let allowance = Arc::clone(cache.dictionary_allowance());
+            assert!(allowance.pack_report().is_empty(), "no meter left");
+            assert_eq!(allowance.stats().resident_bytes, len);
+            let live = adaptive(&cs, other, &cache);
+            read_all(&live, other);
+            let stats = allowance.stats();
+            assert_eq!((stats.promoted, stats.evicted), (2, 1));
+            assert_eq!((stats.used, stats.outstanding), (len, 0));
+            assert!(allowance.resident(identity(&cs, other)).is_some());
+            assert!(allowance.resident(identity(&cs, FIRST)).is_none());
+        }
+
+        /// A pack that fails validation is an error, and takes nothing from
+        /// the allowance.
+        #[test]
+        fn a_pack_that_fails_validation_is_an_error() {
+            let cs = SegmentedContentStore::new(true);
+            let cache = allowance_cache(u64::MAX);
+            let reader = reader_of(
+                &cs,
+                &pack_from(FIRST),
+                FIRST,
+                Some(Arc::clone(&cache)),
+                KIND_SUBJECT_FWD,
+            );
+            let err = reader.forward_lookup_str(FIRST).unwrap_err();
+            assert!(err.to_string().contains("pack kind"), "{err}");
+            assert_eq!(cache.dictionary_allowance().stats().used, 0);
+        }
+
+        /// Time per lookup on the slowest of `threads` threads each looking
+        /// up `n` ids in `reader`, started together once all have warmed up;
+        /// the fastest of three runs.
+        fn lookup_ns(reader: &ForwardPackReader, threads: usize, n: u64) -> f64 {
+            let run = || {
+                let start = std::sync::Barrier::new(threads);
+                let slowest = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..threads as u64)
+                        .map(|t| {
+                            let start = &start;
+                            scope.spawn(move || {
+                                // Large enough to share no cache line with the pack.
+                                let mut out = Vec::with_capacity(16 * 1024);
+                                let mut look = |i: u64| {
+                                    out.clear();
+                                    let id = FIRST + (i * 7 + t * 13) % COUNT as u64;
+                                    assert!(reader.forward_lookup_into(id, &mut out).unwrap());
+                                };
+                                (0..COUNT as u64).for_each(&mut look);
+                                start.wait();
+                                let began = std::time::Instant::now();
+                                (0..n).for_each(&mut look);
+                                began.elapsed()
+                            })
+                        })
+                        .collect();
+                    workers.into_iter().map(|w| w.join().unwrap()).max()
+                });
+                slowest.expect("a worker").as_nanos() as f64 / n as f64
+            };
+            (0..3).map(|_| run()).fold(f64::INFINITY, f64::min)
+        }
+
+        /// Lookups in a promoted pack on several threads at once each run
+        /// about as fast as on one: they find the pack without a lock or a
+        /// count on it, so, like lookups in a pack held whole from the start,
+        /// they write nothing they share.
+        #[test]
+        fn lookups_in_a_promoted_pack_scale_across_threads() {
+            // Eight threads catch a regression in a debug build, where a
+            // lookup's own work hides most of what sharing costs: CI's eight
+            // cores are the gate, and fewer only check that lookups keep
+            // pace. Run alone (`.config/nextest.toml`).
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+            if threads < 2 {
+                eprintln!("SKIPPED: needs two cores, found {threads}");
+                return;
+            }
+            let len = pack_from(FIRST).len() as u64;
+            let cs = SegmentedContentStore::new(true);
+            let cache = unaging_cache(len);
+            let reader = adaptive(&cs, FIRST, &cache);
+            read_all(&reader, FIRST);
+            assert_eq!(cache.dictionary_allowance().stats().promoted, 1);
+            let reads = cs.reads().len();
+            let n = 500_000;
+            let one = lookup_ns(&reader, 1, n);
+            let many = lookup_ns(&reader, threads, n);
+            assert_eq!(cs.reads().len(), reads, "served whole");
+            assert!(
+                many < 3.0 * one,
+                "{threads} threads: {many:.0} ns a lookup against {one:.0} on one"
             );
         }
     }

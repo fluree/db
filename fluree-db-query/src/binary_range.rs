@@ -3,12 +3,15 @@
 //! Plugs into `range_with_overlay()` so all 25+ callers (policy, SHACL,
 //! reasoner, property paths, API) transparently query V3 indexes.
 
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use fluree_db_binary_index::format::run_record_v2::cmp_v2_for_order;
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 use fluree_db_binary_index::{
-    BinaryCursor, BinaryFilter, BinaryGraphView, BinaryIndexStore, ColumnProjection, RunSortOrder,
+    for_each_subject_run, BinaryCursor, BinaryFilter, BinaryGraphView, BinaryIndexStore,
+    BranchManifest, ColumnProjection, RunSortOrder,
 };
 use fluree_db_core::dict_novelty::DictNovelty;
 use fluree_db_core::same_t::supersedes;
@@ -193,6 +196,14 @@ fn range_translation_cache() -> &'static std::sync::Mutex<RangeTranslationLru> {
         ))
     });
     &CACHE
+}
+
+/// Drop every range-provider overlay translation kept across calls.
+pub(crate) fn clear_range_translations() {
+    range_translation_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 /// Every `store_id` that has put an entry in [`range_translation_cache`]. A
@@ -454,6 +465,64 @@ impl RangeProvider for BinaryRangeProvider {
             opts,
             overlay,
         )
+    }
+}
+
+/// The attachments an index holds, read without novelty: what novelty
+/// derives its reification links against. Holds only the store, so it never
+/// pins the ledger's dictionaries.
+pub struct IndexAttachments {
+    store: Arc<BinaryIndexStore>,
+    dict_novelty: Arc<DictNovelty>,
+    runtime_small_dicts: Arc<RuntimeSmallDicts>,
+}
+
+impl IndexAttachments {
+    pub fn new(store: Arc<BinaryIndexStore>) -> Self {
+        Self {
+            store,
+            dict_novelty: Arc::new(DictNovelty::new_uninitialized()),
+            runtime_small_dicts: Arc::new(RuntimeSmallDicts::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for IndexAttachments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexAttachments")
+            .field("max_t", &self.store.max_t())
+            .finish()
+    }
+}
+
+impl fluree_db_core::link::AttachmentBase for IndexAttachments {
+    fn attachments(
+        &self,
+        g_id: GraphId,
+        reifiers: &[Sid],
+    ) -> std::io::Result<Vec<fluree_db_core::link::AttachmentSlots>> {
+        let opts = RangeOptions::new();
+        reifiers
+            .iter()
+            .map(|reifier| {
+                let rows = binary_range_eq_v3(
+                    &self.store,
+                    &self.dict_novelty,
+                    &self.runtime_small_dicts,
+                    g_id,
+                    IndexType::Spot,
+                    &RangeMatch::new().with_subject(reifier.clone()),
+                    &opts,
+                    &fluree_db_core::NoOverlay,
+                    None,
+                )?;
+                let mut slots = fluree_db_core::link::AttachmentSlots::default();
+                for row in &rows {
+                    slots.observe(row);
+                }
+                Ok(slots)
+            })
+            .collect()
     }
 }
 
@@ -757,12 +826,22 @@ fn binary_range_eq_v3(
     }
 
     // Get branch manifest.
-    let branch = match store.branch_for_order(g_id, order) {
-        Some(b) => Arc::clone(b),
-        None => {
-            // No branch for this order — return overlay-only results if any.
-            return overlay_only_flakes(store, g_id, index, match_val, opts, overlay);
+    let Some(tree) = store.graph_tree(g_id, order) else {
+        // No branch for this order — return overlay-only results if any.
+        return overlay_only_flakes(store, g_id, index, match_val, opts, overlay);
+    };
+    let branch = tree.branch;
+    // A pooled graph reads the pooled tree filtered to it; its rows arrive in
+    // the pooled order's base, which is the index the overlay ops sort by.
+    let (order, index) = match tree.g_filter {
+        Some(g) => {
+            filter.g_id = Some(g);
+            (
+                tree.order,
+                crate::binary_scan::sort_order_to_index_type(tree.order),
+            )
         }
+        None => (order, index),
     };
 
     // Resolve the optional projection-predicate allow-list once.
@@ -793,7 +872,8 @@ fn binary_range_eq_v3(
         object_slice_filters(order, filter, &object_slices)
             .into_iter()
             .map(|filter| {
-                let use_range = filter.s_id.is_some()
+                let use_range = filter.g_id.is_some()
+                    || filter.s_id.is_some()
                     || filter.p_id.is_some()
                     || filter.o_type.is_some()
                     || filter.o_key.is_some();
@@ -812,7 +892,7 @@ fn binary_range_eq_v3(
                         o_key: filter.o_key.unwrap_or(u64::MAX),
                         p_id: filter.p_id.unwrap_or(u32::MAX),
                         t: u32::MAX,
-                        o_i: u32::MAX,
+                        o_i: LIST_INDEX_NONE,
                         o_type: filter.o_type.unwrap_or(u16::MAX),
                         g_id,
                     };
@@ -938,7 +1018,7 @@ fn binary_range_eq_v3(
             let o_type = batch.o_type.get_or(i, 0);
             let o_key = batch.o_key.get(i);
             let t = batch.t.get_or(i, 0) as i64;
-            let o_i = batch.o_i.get_or(i, u32::MAX);
+            let o_i = batch.o_i.get_or(i, LIST_INDEX_NONE);
 
             // Resolve subject. Reuse the caller-supplied Sid when present —
             // the bound `match_val.s` IS the subject for every base row this
@@ -958,30 +1038,14 @@ fn binary_range_eq_v3(
             };
             // Decode object.
             let o_val = view.decode_value(o_type, o_key, p_id)?;
-            // Resolve datatype (value-aware: NUM_BIG_OVERFLOW names no o_type).
+            // Resolve datatype (value-aware: a by-value NUM_BIG_OVERFLOW names none).
             let dt = store
                 .resolve_datatype_sid_for_value(o_type, &o_val)
                 .unwrap_or_else(|| Sid::new(0, ""));
             if match_val.dt.as_ref().is_some_and(|want| *want != dt) {
                 continue;
             }
-            // Language tag.
-            let lang = store
-                .resolve_lang_tag(o_type)
-                .map(std::string::ToString::to_string);
-            // List index.
-            let meta = if lang.is_some() || o_i != u32::MAX {
-                Some(fluree_db_core::FlakeMeta {
-                    lang,
-                    i: if o_i != u32::MAX {
-                        Some(o_i as i32)
-                    } else {
-                        None
-                    },
-                })
-            } else {
-                None
-            };
+            let meta = fluree_db_core::FlakeMeta::from_packed(store.resolve_lang_tag(o_type), o_i);
 
             let flake = fluree_db_core::Flake {
                 g: None,
@@ -1057,8 +1121,8 @@ fn resolve_sid(s_id: u64, view: &BinaryGraphView) -> std::io::Result<Sid> {
 
 /// Batched lookup for ref-valued predicate objects across many subjects (V3).
 ///
-/// For a fixed predicate, scans PSOT within the `[min_s_id, max_s_id]` range,
-/// filters to the requested subject set, and returns only IRI-ref-typed objects.
+/// For a fixed predicate, reads PSOT where the requested subjects are and
+/// returns only IRI-ref-typed objects.
 /// Used by policy (`rdf:type` lookups) and stats refresh.
 #[allow(clippy::too_many_arguments)]
 fn binary_lookup_subject_predicate_refs_batched_v3(
@@ -1116,67 +1180,40 @@ fn binary_lookup_subject_predicate_refs_batched_v3(
     s_ids.sort_unstable();
     s_ids.dedup();
 
-    let min_s_id = s_ids[0];
-    let max_s_id = *s_ids.last().unwrap();
-
-    // PSOT key bounds: restrict to [min_s_id, max_s_id] within this predicate.
-    let min_key = RunRecordV2 {
-        s_id: SubjectId::from_u64(min_s_id),
-        o_key: 0,
+    let key = |s_id: u64, low: bool| RunRecordV2 {
+        s_id: SubjectId::from_u64(s_id),
+        o_key: if low { 0 } else { u64::MAX },
         p_id,
         t: 0,
-        o_i: 0,
-        o_type: 0,
-        g_id,
-    };
-    let max_key = RunRecordV2 {
-        s_id: SubjectId::from_u64(max_s_id),
-        o_key: u64::MAX,
-        p_id,
-        t: 0,
-        o_i: u32::MAX,
-        o_type: u16::MAX,
+        o_i: if low { 0 } else { LIST_INDEX_NONE },
+        o_type: if low { 0 } else { u16::MAX },
         g_id,
     };
 
-    // Get branch manifest.
-    let branch = match store.branch_for_order(g_id, RunSortOrder::Psot) {
-        Some(b) => Arc::clone(b),
-        None => {
-            // No PSOT branch — try overlay only.
-            return batched_refs_overlay_only(
-                store,
-                dict_novelty,
-                g_id,
-                predicate,
-                subjects,
-                opts,
-                overlay,
-            );
-        }
+    let Some(tree) = store.graph_tree(g_id, RunSortOrder::Psot) else {
+        // No index for this graph — overlay-only.
+        return batched_refs_overlay_only(
+            store,
+            dict_novelty,
+            g_id,
+            predicate,
+            subjects,
+            opts,
+            overlay,
+        );
     };
+    let order = tree.order;
 
     let filter = BinaryFilter {
         p_id: Some(p_id),
+        g_id: tree.g_filter,
         ..Default::default()
     };
 
-    let projection = ColumnProjection::all();
-    let mut cursor = BinaryCursor::new(
-        Arc::clone(store),
-        RunSortOrder::Psot,
-        branch,
-        &min_key,
-        &max_key,
-        filter,
-        projection,
-    );
-
     let effective_to_t = opts.to_t.unwrap_or_else(|| store.max_t());
-    cursor.set_to_t(effective_to_t);
 
-    // Overlay merge — pre-filter to avoid translating irrelevant flakes.
-    // Only translate flakes that match the target predicate and subject set.
+    // Only overlay flakes of the predicate about the asked subjects; each
+    // cursor below merges the ones inside its own key range.
     let subject_sid_set: HashSet<&Sid> = subjects.iter().collect();
     let OverlayTranslateV3Result {
         mut ops,
@@ -1193,47 +1230,75 @@ fn binary_lookup_subject_predicate_refs_batched_v3(
         |flake| flake.p == *predicate && subject_sid_set.contains(&flake.s),
         "V3 batched refs",
     );
-
-    if !ops.is_empty() {
-        fluree_db_binary_index::read::types::sort_overlay_ops(&mut ops, RunSortOrder::Psot);
+    let ops: Arc<[fluree_db_binary_index::read::types::OverlayOp]> = if ops.is_empty() {
+        Arc::from(Vec::new())
+    } else {
+        fluree_db_binary_index::read::types::sort_overlay_ops(&mut ops, order);
         fluree_db_binary_index::read::types::resolve_overlay_ops(&mut ops);
-        cursor.set_overlay_ops(ops.into());
-    }
+        ops.into()
+    };
 
-    // Membership filter for s_id (fast O(1)).
-    let s_id_set: HashSet<u64> = s_ids.into_iter().collect();
     let iri_ref_o_type = OType::IRI_REF.as_u16();
+    let mut found: Vec<(u64, u64)> = Vec::new();
+    let (mut cursors, mut rows_read) = (0usize, 0usize);
 
-    let mut out: HashMap<Sid, Vec<Sid>> = HashMap::new();
+    // Read only where the asked subjects are, not every row between the
+    // smallest and the largest: they can be far apart, and the predicate
+    // (rdf:type) holds rows for every subject in between. One cursor per run
+    // of index leaves that each hold an asked subject, so no leaflet is read
+    // twice; it skips leaflets holding none, and a lone subject binds the
+    // filter so its leaflet is binary-searched rather than scanned.
+    for run in leaf_runs(&s_ids, &tree.branch, order, key) {
+        let (min_key, max_key) = (key(run[0], true), key(run[run.len() - 1], false));
+        let mut filter = filter.clone();
+        if let [only] = run {
+            filter.s_id = Some(*only);
+        }
+        let mut cursor = BinaryCursor::new(
+            Arc::clone(store),
+            order,
+            Arc::clone(&tree.branch),
+            &min_key,
+            &max_key,
+            filter,
+            ColumnProjection::all(),
+        );
+        cursor.set_to_t(effective_to_t);
+        cursor.set_wanted_keys(Arc::from(run));
+        let (start, end) = fluree_db_binary_index::read::types::overlay_window_for_range(
+            &ops, &min_key, &max_key, order,
+        );
+        if start < end {
+            cursor.set_overlay_ops_window(Arc::clone(&ops), start, end);
+        }
+        cursors += 1;
 
-    while let Some(batch) = cursor.next_batch()? {
-        for i in 0..batch.row_count {
-            let s_id = batch.s_id.get(i);
-            if !s_id_set.contains(&s_id) {
-                continue;
-            }
-
-            let o_type = batch.o_type.get_or(i, 0);
-            if o_type != iri_ref_o_type {
-                continue;
-            }
-
-            let o_key = batch.o_key.get(i);
-
-            // Subject Sid: prefer the original input Sid.
-            let subj_sid = match s_id_to_sid.get(&s_id) {
-                Some(s) => s.clone(),
-                None => resolve_sid(s_id, &view)?,
-            };
-
-            // Resolve object (IRI ref) to Sid.
-            let class_sid = resolve_sid(o_key, &view)?;
-
-            out.entry(subj_sid).or_default().push(class_sid);
+        while let Some(batch) = cursor.next_batch()? {
+            rows_read += batch.row_count;
+            for_each_subject_run(&batch, run, |s_id, i, batch| {
+                if batch.o_type.get_or(i, 0) == iri_ref_o_type {
+                    found.push((s_id, batch.o_key.get(i)));
+                }
+            });
         }
     }
+    let mut out: HashMap<Sid, Vec<Sid>> = HashMap::new();
+    for (s_id, o_key) in found {
+        let subj_sid = match s_id_to_sid.get(&s_id) {
+            Some(s) => s.clone(),
+            None => resolve_sid(s_id, &view)?,
+        };
+        out.entry(subj_sid)
+            .or_default()
+            .push(resolve_sid(o_key, &view)?);
+    }
+    tracing::debug!(
+        subjects = s_ids.len(),
+        cursors,
+        rows_read,
+        "batched refs lookup"
+    );
 
-    // Correctness fallback for overlay translation failures: apply raw overlay deltas now.
     if !raw_overlay.is_empty() {
         apply_raw_overlay_deltas_to_batched_refs(&mut out, &raw_overlay, predicate, effective_to_t);
     }
@@ -1245,6 +1310,38 @@ fn binary_lookup_subject_predicate_refs_batched_v3(
     }
 
     Ok(out)
+}
+
+/// Split sorted subject ids into runs whose rows lie in consecutive index
+/// leaves: a run ends where a whole leaf holds none of them. `key(s_id, low)`
+/// is the low or high key of `s_id`'s rows.
+fn leaf_runs<'a>(
+    s_ids: &'a [u64],
+    branch: &BranchManifest,
+    order: RunSortOrder,
+    key: impl Fn(u64, bool) -> RunRecordV2,
+) -> Vec<&'a [u64]> {
+    let cmp = cmp_v2_for_order(order);
+    let mut runs = Vec::new();
+    let (mut start, mut leaves_end) = (0, 0);
+    for (i, &s_id) in s_ids.iter().enumerate() {
+        let high = key(s_id, false);
+        // Rows ending inside the run's last leaf need no search.
+        if i > start
+            && leaves_end > 0
+            && cmp(&high, &branch.leaves[leaves_end - 1].last_key) != std::cmp::Ordering::Greater
+        {
+            continue;
+        }
+        let leaves = branch.find_leaves_in_range(&key(s_id, true), &high, cmp);
+        if i > start && leaves.start > leaves_end {
+            runs.push(&s_ids[start..i]);
+            start = i;
+        }
+        leaves_end = leaves.end;
+    }
+    runs.push(&s_ids[start..]);
+    runs
 }
 
 /// Apply raw overlay deltas to the batched refs output map.
@@ -1475,21 +1572,21 @@ fn binary_range_bounded_v3(
         );
     }
 
-    let branch = match store.branch_for_order(g_id, order) {
-        Some(b) => Arc::clone(b),
-        None => {
-            // No SPOT branch — return overlay-only results (already translated above).
-            return overlay_only_flakes_bounded(
-                store,
-                g_id,
-                index,
-                start_bound,
-                end_bound,
-                opts,
-                overlay,
-            );
-        }
+    let Some(tree) = store.graph_tree(g_id, order) else {
+        // No SPOT branch — return overlay-only results (already translated above).
+        return overlay_only_flakes_bounded(
+            store,
+            g_id,
+            index,
+            start_bound,
+            end_bound,
+            opts,
+            overlay,
+        );
     };
+    let branch = tree.branch;
+    // A pooled graph reads GSPO filtered to the graph (SPOT order within it).
+    let order = tree.order;
 
     // Compute s_id bounds for leaf selection (narrows the leaf range).
     let min_s_id = *s_id_set.iter().min().unwrap();
@@ -1509,12 +1606,15 @@ fn binary_range_bounded_v3(
         o_key: u64::MAX,
         p_id: u32::MAX,
         t: 0,
-        o_i: u32::MAX,
+        o_i: LIST_INDEX_NONE,
         o_type: u16::MAX,
         g_id,
     };
 
-    let filter = BinaryFilter::default();
+    let filter = BinaryFilter {
+        g_id: tree.g_filter,
+        ..Default::default()
+    };
     let projection = ColumnProjection::all();
     let mut cursor = BinaryCursor::new(
         Arc::clone(store),
@@ -1557,7 +1657,7 @@ fn binary_range_bounded_v3(
             let o_type = batch.o_type.get_or(i, 0);
             let o_key = batch.o_key.get(i);
             let t = batch.t.get_or(i, 0) as i64;
-            let o_i = batch.o_i.get_or(i, u32::MAX);
+            let o_i = batch.o_i.get_or(i, LIST_INDEX_NONE);
 
             let s_sid = resolve_sid(s_id, &view)?;
 
@@ -1581,21 +1681,7 @@ fn binary_range_bounded_v3(
             let dt = store
                 .resolve_datatype_sid_for_value(o_type, &o_val)
                 .unwrap_or_else(|| Sid::new(0, ""));
-            let lang = store
-                .resolve_lang_tag(o_type)
-                .map(std::string::ToString::to_string);
-            let meta = if lang.is_some() || o_i != u32::MAX {
-                Some(fluree_db_core::FlakeMeta {
-                    lang,
-                    i: if o_i != u32::MAX {
-                        Some(o_i as i32)
-                    } else {
-                        None
-                    },
-                })
-            } else {
-                None
-            };
+            let meta = fluree_db_core::FlakeMeta::from_packed(store.resolve_lang_tag(o_type), o_i);
 
             let flake = Flake {
                 g: None,
@@ -1718,7 +1804,7 @@ fn overlay_only_flakes_bounded(
 /// exists for `(g_id, order)`.
 ///
 /// That second trigger is broader than "genesis / pre-first-index":
-/// `branch_for_order` is keyed per graph AND order, and the bulk-import path
+/// `dedicated_branch` is keyed per graph AND order, and the bulk-import path
 /// emits SPOT unconditionally while skipping PSOT/POST/OPST when the order
 /// produced no run files (`index_build.rs`'s empty-run-dir early return),
 /// so a graph with zero rows at the indexed `t` lands here for three of the
@@ -2190,7 +2276,7 @@ mod tests {
             flakes: sorted_raw(),
             yielded: std::sync::atomic::AtomicUsize::new(0),
         };
-        let store = Arc::new(BinaryIndexStore::empty(std::env::temp_dir()));
+        let store = Arc::new(BinaryIndexStore::empty());
         let opts = RangeOptions {
             to_t: Some(10),
             ..Default::default()
@@ -2238,7 +2324,7 @@ mod tests {
     /// tests' insertions can empty of this store's entries first.
     #[test]
     fn an_empty_overlay_probe_leaves_the_translation_lru_alone() {
-        let store = Arc::new(BinaryIndexStore::empty(std::env::temp_dir()));
+        let store = Arc::new(BinaryIndexStore::empty());
         let dict_novelty = Arc::new(DictNovelty::new_uninitialized());
         let small_dicts = Arc::new(RuntimeSmallDicts::new());
         let probe = RangeMatch::subject_predicate(s("a"), s("weight"));

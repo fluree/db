@@ -236,7 +236,7 @@ async fn a_restricted_view_cannot_ask_for_an_explanation() {
 }
 
 async fn ledger_with(fluree: &MemoryFluree, ledger_id: &str, data: Value) -> MemoryLedger {
-    let ledger = crate::support::genesis_ledger(fluree, ledger_id);
+    let ledger = crate::support::genesis_ledger(fluree, ledger_id).await;
     fluree.insert(ledger, &data).await.expect("seed").ledger
 }
 
@@ -338,10 +338,9 @@ async fn a_rule_that_cannot_be_replayed_is_named() {
 async fn an_aggregate_in_a_named_graph_is_explained_from_that_graph() {
     let fluree = fluree_db_api::FlureeBuilder::memory().build_memory();
     let ledger = fluree
-        .stage_owned(crate::support::genesis_ledger(
-            &fluree,
-            "datalog/explain-graph-count:main",
-        ))
+        .stage_owned(
+            crate::support::genesis_ledger(&fluree, "datalog/explain-graph-count:main").await,
+        )
         .upsert_turtle(
             "@prefix ex: <http://example.org/> .\n\
              ex:i3 a ex:Item .\n\

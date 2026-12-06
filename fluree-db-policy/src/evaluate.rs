@@ -14,8 +14,8 @@ use crate::types::{
     TargetMode, WriteFlakeInfo,
 };
 use crate::Result;
-use fluree_db_core::{FlakeValue, GraphDbRef, GraphId, OverlayProvider, Sid, Tracker};
-use std::collections::HashSet;
+use fluree_db_core::{FlakeValue, GraphDbRef, ReadState, Sid, Tracker};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
@@ -56,57 +56,49 @@ impl<'a> FlakeEvalParams<'a> {
     }
 }
 
-/// The state a class lookup read: a graph, at `t`, through an overlay.
+/// The state a class lookup read.
 ///
 /// One context can read several states at one `t`. A plain query and a
 /// reasoning query on the same view read the same graph through different
-/// overlays, and only the reasoning one sees derived memberships, so classes
-/// resolved through one must not answer for the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ClassState {
-    g_id: GraphId,
-    t: i64,
-    overlay: OverlayState,
-}
+/// overlays, and only the reasoning one sees derived memberships; a reasoning
+/// generation shares its base's `t` and an empty overlay but reads another
+/// index. Classes resolved in one state must not answer for another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ClassState(Named);
 
-/// What tells an overlay's content apart: its content version. An overlay
-/// that cannot vouch for one gets an identity of its own each time a state is
-/// taken, shared with nothing: its epoch is unique only within its own
-/// lineage. Such a state answers only for the value it was taken as, so a
-/// caller populates and reads with the same `ClassState`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum OverlayState {
-    Version(u64),
+/// A state with no name ([`ReadState::of`]) gets an identity of its own each
+/// time one is taken, shared with nothing. It answers only for the value it
+/// was taken as, so a caller populates and reads with the same `ClassState`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Named {
+    Shared(ReadState),
     Unshared(u64),
 }
 
 static NEXT_UNSHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl ClassState {
-    pub fn new(g_id: GraphId, overlay: &dyn OverlayProvider, t: i64) -> Self {
-        let overlay = match overlay.content_version() {
-            Some(version) => OverlayState::Version(version),
-            None => OverlayState::Unshared(
-                NEXT_UNSHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            ),
-        };
-        Self { g_id, t, overlay }
-    }
-
+    /// The state `db` reads.
     pub fn of(db: GraphDbRef<'_>) -> Self {
-        Self::new(db.g_id, db.overlay, db.t)
+        Self(match ReadState::of(db) {
+            Ok(state) => Named::Shared(state),
+            Err(_) => {
+                Named::Unshared(NEXT_UNSHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            }
+        })
     }
 
-    /// Whether another lookup can take this state: false for an overlay with
-    /// no content version, whose state matches only itself.
+    /// Whether another lookup can take this state: false when its index root
+    /// or its overlay is shared with nothing, so the state matches only
+    /// itself.
     pub fn is_shared(&self) -> bool {
-        matches!(self.overlay, OverlayState::Version(_))
+        matches!(self.0, Named::Shared(_))
     }
 }
 
-/// Shared (state, subject) -> classes cache for runtime class-membership
+/// Shared state -> subject -> classes cache for runtime class-membership
 /// checks. See the `class_cache` field docs for what the state holds.
-type ClassCache = Arc<RwLock<std::collections::HashMap<(ClassState, Sid), Vec<Sid>>>>;
+type ClassCache = Arc<RwLock<HashMap<ClassState, HashMap<Sid, Vec<Sid>>>>>;
 
 /// A version of a model ledger a policy was read from: its `t` and head
 /// commit.
@@ -148,7 +140,8 @@ pub struct PolicyContext {
     ///
     /// Keyed on the overlay because a view's queries share this context: a
     /// reasoning query reads derived memberships a plain query at the same
-    /// `t` does not ([`ClassState`]).
+    /// `t` does not ([`ClassState`]). Keyed on the index root because a
+    /// reasoning generation holds them in its index at its base's `t`.
     ///
     /// What the key does not cover: a context must never span two ledgers.
     /// `GraphId` is ledger-local and `Sid` namespaces are per-ledger, so an
@@ -159,6 +152,10 @@ pub struct PolicyContext {
     /// those models at these versions too. Empty for a policy read from no
     /// other ledger.
     model_heads: Arc<std::collections::HashMap<fluree_db_core::LedgerId, PolicyModelHead>>,
+    /// The size of the namespace table the rules' terms were encoded against,
+    /// when known. A term in a namespace that table lacks is held whole, as
+    /// `Sid(EMPTY, iri)`; a state whose table is larger may encode it.
+    terms_table: Option<usize>,
 }
 
 impl PolicyContext {
@@ -171,9 +168,23 @@ impl PolicyContext {
             wrapper,
             identity: grounded_identity,
             reasoned: false,
-            class_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            class_cache: Arc::new(RwLock::new(HashMap::new())),
             model_heads: Arc::default(),
+            terms_table: None,
         }
+    }
+
+    /// This context, recording the size of the namespace table its rules'
+    /// terms were encoded against.
+    pub fn with_terms_table(mut self, namespace_count: usize) -> Self {
+        self.terms_table = Some(namespace_count);
+        self
+    }
+
+    /// The size of the namespace table the rules' terms were encoded
+    /// against, when recorded.
+    pub fn terms_table(&self) -> Option<usize> {
+        self.terms_table
     }
 
     /// This context, recording the model ledger versions it was read from.
@@ -199,6 +210,16 @@ impl PolicyContext {
             reasoned: true,
             ..self.clone()
         }
+    }
+
+    /// This context with its modify rules' terms replaced as `term` gives
+    /// ([`PolicySet::with_terms`]), or `None` when none is. It shares the
+    /// class cache, which keys entries by the state they read.
+    pub fn with_modify_terms(&self, term: &dyn Fn(&Sid) -> Option<Sid>) -> Option<Self> {
+        Some(Self {
+            wrapper: self.wrapper.with_modify_terms(term)?,
+            ..self.clone()
+        })
     }
 
     /// The view policy set this context judges reads by.
@@ -1087,40 +1108,58 @@ impl PolicyContext {
     }
 
     /// Cache subject classes for repeated lookups, within one state.
-    pub fn cache_subject_classes(&self, state: ClassState, subject: Sid, classes: Vec<Sid>) {
+    pub fn cache_subject_classes(&self, state: &ClassState, subject: Sid, classes: Vec<Sid>) {
         if let Ok(mut cache) = self.class_cache.write() {
-            cache.insert((state, subject), classes);
+            cache
+                .entry(state.clone())
+                .or_default()
+                .insert(subject, classes);
         }
     }
 
     /// Whether this context already resolved classes for `subject` in `state`.
-    pub fn has_cached_subject_classes(&self, state: ClassState, subject: &Sid) -> bool {
+    pub fn has_cached_subject_classes(&self, state: &ClassState, subject: &Sid) -> bool {
         self.class_cache
             .read()
-            .map(|c| c.contains_key(&(state, subject.clone())))
+            .map(|c| c.get(state).is_some_and(|s| s.contains_key(subject)))
             .unwrap_or(false)
     }
 
     /// Filter `subjects` down to those this context has not resolved in
     /// `state`, taking the cache lock once rather than per subject.
-    pub fn retain_uncached(&self, state: ClassState, subjects: &[Sid]) -> Vec<Sid> {
+    pub fn retain_uncached(&self, state: &ClassState, subjects: &[Sid]) -> Vec<Sid> {
+        self.retain_uncached_iter(state, subjects.iter())
+    }
+
+    /// Inspect borrowed subjects under one cache lock, cloning only misses.
+    pub fn retain_uncached_iter<'a>(
+        &self,
+        state: &ClassState,
+        subjects: impl Iterator<Item = &'a Sid>,
+    ) -> Vec<Sid> {
         match self.class_cache.read() {
-            Ok(cache) => subjects
-                .iter()
-                .filter(|s| !cache.contains_key(&(state, (*s).clone())))
-                .cloned()
-                .collect(),
+            Ok(cache) => match cache.get(state) {
+                Some(resolved) => subjects
+                    .filter(|s| !resolved.contains_key(*s))
+                    .cloned()
+                    .collect(),
+                None => subjects.cloned().collect(),
+            },
             // Poisoned: resolve everything, same as a miss.
-            Err(_) => subjects.to_vec(),
+            Err(_) => subjects.cloned().collect(),
         }
     }
 
     /// Get cached subject classes for a subject in a specific state.
-    pub fn get_cached_subject_classes(&self, state: ClassState, subject: &Sid) -> Option<Vec<Sid>> {
+    pub fn get_cached_subject_classes(
+        &self,
+        state: &ClassState,
+        subject: &Sid,
+    ) -> Option<Vec<Sid>> {
         self.class_cache
             .read()
             .ok()
-            .and_then(|cache| cache.get(&(state, subject.clone())).cloned())
+            .and_then(|cache| cache.get(state)?.get(subject).cloned())
     }
 }
 
@@ -1246,6 +1285,9 @@ pub fn filter_by_required(candidates: Vec<&PolicyRestriction>) -> Vec<&PolicyRes
 mod tests {
     use super::*;
     use crate::types::{PolicyAction, PolicySet, PropertyPolicyEntry, TargetMode};
+    use fluree_db_core::{
+        ContentId, ContentKind, GraphId, LedgerSnapshot, NoOverlay, OverlayProvider,
+    };
     use fluree_vocab::namespaces::RDFS;
 
     fn make_sid(ns: u16, name: &str) -> Sid {
@@ -1530,7 +1572,18 @@ mod tests {
 
     /// A cache state in graph `g` at `t` 1, with no overlay.
     fn at(g: GraphId) -> ClassState {
-        ClassState::new(g, &fluree_db_core::NoOverlay, 1)
+        let unindexed = LedgerSnapshot::genesis("policy:test");
+        ClassState::of(GraphDbRef::new(&unindexed, g, &NoOverlay, 1))
+    }
+
+    /// A snapshot indexed at `t` 5, naming the root `root` hashes if any.
+    fn indexed(root: Option<&[u8]>) -> LedgerSnapshot {
+        let mut snapshot = LedgerSnapshot::genesis("policy:test");
+        snapshot.t = 5;
+        if let Some(bytes) = root {
+            snapshot.set_index_root_stats(None, ContentId::new(ContentKind::IndexRoot, bytes));
+        }
+        snapshot
     }
 
     /// An overlay with only an identity, to tell states apart.
@@ -1570,28 +1623,74 @@ mod tests {
     fn class_cache_keeps_overlays_apart() {
         let ctx = PolicyContext::new(PolicyWrapper::root(), None);
         let alice = make_sid(100, "alice");
-        let state = |version, epoch| ClassState::new(3, &Stamped { version, epoch }, 1);
+        let unindexed = LedgerSnapshot::genesis("policy:test");
+        let state = |version, epoch| {
+            ClassState::of(GraphDbRef::new(
+                &unindexed,
+                3,
+                &Stamped { version, epoch },
+                1,
+            ))
+        };
 
         ctx.cache_subject_classes(
-            state(Some(7), 1),
+            &state(Some(7), 1),
             alice.clone(),
             vec![make_sid(100, "Person")],
         );
         assert!(ctx
-            .get_cached_subject_classes(state(Some(7), 2), &alice)
+            .get_cached_subject_classes(&state(Some(7), 2), &alice)
             .is_some());
         assert_eq!(
-            ctx.get_cached_subject_classes(state(Some(8), 1), &alice),
+            ctx.get_cached_subject_classes(&state(Some(8), 1), &alice),
             None
         );
-        assert_eq!(ctx.get_cached_subject_classes(state(None, 1), &alice), None);
+        assert_eq!(
+            ctx.get_cached_subject_classes(&state(None, 1), &alice),
+            None
+        );
 
         let unversioned = state(None, 1);
-        ctx.cache_subject_classes(unversioned, alice.clone(), vec![make_sid(100, "Person")]);
+        ctx.cache_subject_classes(&unversioned, alice.clone(), vec![make_sid(100, "Person")]);
         assert!(ctx
-            .get_cached_subject_classes(unversioned, &alice)
+            .get_cached_subject_classes(&unversioned, &alice)
             .is_some());
-        assert_eq!(ctx.get_cached_subject_classes(state(None, 1), &alice), None);
+        assert_eq!(
+            ctx.get_cached_subject_classes(&state(None, 1), &alice),
+            None
+        );
+    }
+
+    /// A reasoning generation reads its base's graph at its base's `t`
+    /// through an empty overlay, from another index root; neither answers for
+    /// the other. One root is one state however often it is loaded, and so is
+    /// an unindexed snapshot, but a snapshot holding indexed facts with no
+    /// root id answers only for itself.
+    #[test]
+    fn class_cache_keeps_index_roots_apart() {
+        let ctx = PolicyContext::new(PolicyWrapper::root(), None);
+        let alice = make_sid(100, "alice");
+        let state =
+            |snapshot: &LedgerSnapshot| ClassState::of(GraphDbRef::new(snapshot, 0, &NoOverlay, 5));
+        let base = state(&indexed(Some(b"base")));
+        ctx.cache_subject_classes(&base, alice.clone(), vec![make_sid(100, "Person")]);
+
+        assert!(ctx
+            .get_cached_subject_classes(&state(&indexed(Some(b"base"))), &alice)
+            .is_some());
+        assert_eq!(
+            ctx.get_cached_subject_classes(&state(&indexed(Some(b"generation"))), &alice),
+            None
+        );
+        assert_eq!(
+            ctx.get_cached_subject_classes(&state(&indexed(None)), &alice),
+            None
+        );
+
+        let rootless = indexed(None);
+        assert_ne!(state(&rootless), state(&rootless));
+        let unindexed = LedgerSnapshot::genesis("policy:test");
+        assert_eq!(state(&unindexed), state(&unindexed));
     }
 
     #[test]
@@ -1606,16 +1705,16 @@ mod tests {
         let employee = make_sid(100, "Employee");
         let patient = make_sid(100, "Patient");
 
-        ctx.cache_subject_classes(at(3), subject.clone(), vec![employee.clone()]);
-        ctx.cache_subject_classes(at(4), subject.clone(), vec![patient.clone()]);
+        ctx.cache_subject_classes(&at(3), subject.clone(), vec![employee.clone()]);
+        ctx.cache_subject_classes(&at(4), subject.clone(), vec![patient.clone()]);
 
         assert_eq!(
-            ctx.get_cached_subject_classes(at(3), &subject),
+            ctx.get_cached_subject_classes(&at(3), &subject),
             Some(vec![employee]),
             "graph 3's classes were clobbered by the graph 4 population"
         );
         assert_eq!(
-            ctx.get_cached_subject_classes(at(4), &subject),
+            ctx.get_cached_subject_classes(&at(4), &subject),
             Some(vec![patient]),
             "graph 4 did not get its own entry"
         );
@@ -1629,9 +1728,9 @@ mod tests {
         let ctx = PolicyContext::new(PolicyWrapper::root(), None);
         let subject = make_sid(100, "alice");
 
-        ctx.cache_subject_classes(at(3), subject.clone(), vec![make_sid(100, "Employee")]);
+        ctx.cache_subject_classes(&at(3), subject.clone(), vec![make_sid(100, "Employee")]);
 
-        assert_eq!(ctx.get_cached_subject_classes(at(7), &subject), None);
+        assert_eq!(ctx.get_cached_subject_classes(&at(7), &subject), None);
     }
 
     #[test]
@@ -1643,13 +1742,13 @@ mod tests {
         let alice = make_sid(100, "alice");
         let bob = make_sid(100, "bob");
 
-        assert!(!ctx.has_cached_subject_classes(at(3), &alice));
+        assert!(!ctx.has_cached_subject_classes(&at(3), &alice));
 
-        ctx.cache_subject_classes(at(3), alice.clone(), vec![make_sid(100, "Employee")]);
+        ctx.cache_subject_classes(&at(3), alice.clone(), vec![make_sid(100, "Employee")]);
 
-        assert!(ctx.has_cached_subject_classes(at(3), &alice));
-        assert!(!ctx.has_cached_subject_classes(at(4), &alice));
-        assert!(!ctx.has_cached_subject_classes(at(3), &bob));
+        assert!(ctx.has_cached_subject_classes(&at(3), &alice));
+        assert!(!ctx.has_cached_subject_classes(&at(4), &alice));
+        assert!(!ctx.has_cached_subject_classes(&at(3), &bob));
     }
 
     #[test]
@@ -1662,16 +1761,16 @@ mod tests {
         let bob = make_sid(100, "bob");
         let carol = make_sid(100, "carol");
 
-        ctx.cache_subject_classes(at(3), alice.clone(), vec![make_sid(100, "Employee")]);
-        ctx.cache_subject_classes(at(4), bob.clone(), vec![make_sid(100, "Patient")]);
+        ctx.cache_subject_classes(&at(3), alice.clone(), vec![make_sid(100, "Employee")]);
+        ctx.cache_subject_classes(&at(4), bob.clone(), vec![make_sid(100, "Patient")]);
 
         let asked = vec![alice.clone(), bob.clone(), carol.clone(), bob.clone()];
         assert_eq!(
-            ctx.retain_uncached(at(3), &asked),
+            ctx.retain_uncached(&at(3), &asked),
             vec![bob.clone(), carol, bob],
             "alice is cached in graph 3 and must be skipped; bob is cached only in graph 4"
         );
-        assert!(ctx.retain_uncached(at(3), &[alice]).is_empty());
+        assert!(ctx.retain_uncached(&at(3), &[alice]).is_empty());
     }
 
     #[test]

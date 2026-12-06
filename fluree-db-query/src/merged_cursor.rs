@@ -93,12 +93,13 @@ impl MergeDecline {
     }
 }
 
-/// Whether the index holds nothing for graph `g_id`: no branch for any order.
-/// A member with no novelty is then empty.
+/// Whether the index holds nothing for graph `g_id`: no tree of its own for
+/// any order, and no rows in the pool. A member with no novelty is then empty.
 pub(crate) fn indexes_nothing(store: &BinaryIndexStore, g_id: GraphId) -> bool {
-    RunSortOrder::all_build_orders()
-        .iter()
-        .all(|&order| store.branch_for_order(g_id, order).is_none())
+    !store.is_pooled(g_id)
+        && RunSortOrder::all_build_orders()
+            .iter()
+            .all(|&order| store.dedicated_branch(g_id, order).is_none())
 }
 
 /// Whether `o_type`'s `o_key` is a handle into an arena per
@@ -155,7 +156,7 @@ impl MergedRangeCursor {
         let mut inputs = SmallVec::new();
         for member in set.members() {
             let store = member.store();
-            let Some(branch) = store.branch_for_order(member.g_id(), order) else {
+            let Some(branch) = store.dedicated_branch(member.g_id(), order) else {
                 // A current member the index holds nothing for holds nothing:
                 // a default graph with every fact in named graphs. One with
                 // other orders' branches but not this one cannot be read.
@@ -251,11 +252,13 @@ impl MergedRangeCursor {
                 return Ok(Err(decline));
             }
             self.runs.clear();
-            let rows = match self.order {
+            // Members are read through their own trees, in a dedicated order.
+            let rows = match self.order.base() {
                 RunSortOrder::Spot => self.merge_round::<Spot>(),
                 RunSortOrder::Psot => self.merge_round::<Psot>(),
                 RunSortOrder::Post => self.merge_round::<Post>(),
                 RunSortOrder::Opst => self.merge_round::<Opst>(),
+                other => unreachable!("base() is a dedicated order, not {other:?}"),
             };
             if rows > 0 {
                 return Ok(Ok(Some(self.gather(rows))));
@@ -286,11 +289,12 @@ impl MergedRangeCursor {
                     input.finish();
                     break;
                 };
-                let (start, end, past_max) = match order {
+                let (start, end, past_max) = match order.base() {
                     RunSortOrder::Spot => trim::<Spot>(&batch, &min, &max),
                     RunSortOrder::Psot => trim::<Psot>(&batch, &min, &max),
                     RunSortOrder::Post => trim::<Post>(&batch, &min, &max),
                     RunSortOrder::Opst => trim::<Opst>(&batch, &min, &max),
+                    other => unreachable!("base() is a dedicated order, not {other:?}"),
                 };
                 input.last_batch = past_max;
                 if start >= end {
@@ -391,10 +395,13 @@ impl MergedRangeCursor {
                 runs,
                 inputs,
                 row_count,
-                u32::MAX,
+                fluree_db_core::list_index::NONE,
                 |b| &b.o_i,
             ),
             t: gather_column(wants(ColumnId::T), runs, inputs, row_count, 0, |b| &b.t),
+            // Members are read through their own trees, which carry no graph
+            // column.
+            g_id: ColumnData::AbsentDefault,
         }
     }
 }
@@ -857,7 +864,7 @@ struct Key {
     s_id: u64,
     o_key: u64,
     p_id: u32,
-    o_i: u32,
+    o_i: u64,
     o_type: u16,
 }
 
@@ -882,7 +889,7 @@ impl Key {
             s_id: batch.s_id.get(row),
             o_key: batch.o_key.get(row),
             p_id: batch.p_id.get_or(row, 0),
-            o_i: batch.o_i.get_or(row, u32::MAX),
+            o_i: batch.o_i.get_or(row, fluree_db_core::list_index::NONE),
             o_type: batch.o_type.get_or(row, 0),
         }
     }
@@ -909,7 +916,7 @@ struct FactKey {
     s_id: u64,
     o_key: u64,
     p_id: u32,
-    o_i: u32,
+    o_i: u64,
     o_type: u16,
 }
 
@@ -1023,9 +1030,9 @@ mod tests {
     use std::sync::Arc;
 
     /// `(s_id, p_id, o_type, o_key, o_i)`.
-    type Row = (u64, u32, u16, u64, u32);
+    type Row = (u64, u32, u16, u64, u64);
 
-    const NO_LIST: u32 = u32::MAX;
+    const NO_LIST: u64 = fluree_db_core::list_index::NONE;
     const STR: u16 = OType::XSD_STRING.as_u16();
     const IRI: u16 = OType::IRI_REF.as_u16();
     const INT: u16 = OType::XSD_INTEGER.as_u16();
@@ -1052,7 +1059,13 @@ mod tests {
     fn full_range() -> (RunRecordV2, RunRecordV2) {
         (
             record((0, 0, 0, 0, 0)),
-            record((u64::MAX, u32::MAX, u16::MAX, u64::MAX, u32::MAX)),
+            record((
+                u64::MAX,
+                u32::MAX,
+                u16::MAX,
+                u64::MAX,
+                fluree_db_core::list_index::NONE,
+            )),
         )
     }
 
@@ -1086,6 +1099,7 @@ mod tests {
                 ColumnData::Block(rows.iter().map(|r| r.4).collect::<Vec<_>>().into())
             },
             t: ColumnData::Block((0..rows.len() as u32).collect::<Vec<_>>().into()),
+            g_id: ColumnData::AbsentDefault,
         }
     }
 
@@ -1205,6 +1219,7 @@ mod tests {
                     RunSortOrder::Psot => Psot::cmp(&ka, &kb),
                     RunSortOrder::Post => Post::cmp(&ka, &kb),
                     RunSortOrder::Opst => Opst::cmp(&ka, &kb),
+                    other => unreachable!("not a dedicated order: {other:?}"),
                 };
                 assert_eq!(ours, cmp_v2_for_order(order)(&record(a), &record(b)));
             }
@@ -1373,7 +1388,7 @@ mod tests {
                                 for &(o_type, o_key) in &objects {
                                     if rng.below(10) < 4 {
                                         let o_i = if rng.below(4) == 0 {
-                                            rng.below(3) as u32
+                                            rng.below(3)
                                         } else {
                                             NO_LIST
                                         };
@@ -1381,7 +1396,7 @@ mod tests {
                                         // A list that repeats the value
                                         // within this member.
                                         if rng.below(6) == 0 {
-                                            let again = 3 + rng.below(3) as u32;
+                                            let again = 3 + rng.below(3);
                                             rows.push((s, p, o_type, o_key, again));
                                         }
                                     }
@@ -1432,7 +1447,7 @@ mod tests {
     #[test]
     fn a_duplicate_straddling_leaflets_is_dropped() {
         let order = RunSortOrder::Psot;
-        let r = |s: u64, o: u64, o_i: u32| -> Row { (s, 5, STR, o, o_i) };
+        let r = |s: u64, o: u64, o_i: u64| -> Row { (s, 5, STR, o, o_i) };
         // g1's leaflet ends where g2's second leaflet starts.
         let g1 = member(
             order,
@@ -1480,7 +1495,13 @@ mod tests {
         // p 5's range; the leaflets around it hold p 4 and p 6 rows, and a
         // later leaflet holds an arena row the merge must never reach.
         let min = record((0, 5, 0, 0, 0));
-        let max = record((u64::MAX, 5, u16::MAX, u64::MAX, u32::MAX));
+        let max = record((
+            u64::MAX,
+            5,
+            u16::MAX,
+            u64::MAX,
+            fluree_db_core::list_index::NONE,
+        ));
         let past = (1, 7, OType::NUM_BIG_OVERFLOW.as_u16(), 0, NO_LIST);
         let g1 = member(
             order,
@@ -1677,7 +1698,7 @@ mod tests {
     #[test]
     fn construction_declines_novelty_and_skips_a_member_with_no_branch() {
         use crate::index_scope::{IndexMember, MemberSet};
-        let store = Arc::new(BinaryIndexStore::empty(std::env::temp_dir()));
+        let store = Arc::new(BinaryIndexStore::empty());
         let (min, max) = full_range();
         let new = |set: &MemberSet<'_>| {
             MergedRangeCursor::new(

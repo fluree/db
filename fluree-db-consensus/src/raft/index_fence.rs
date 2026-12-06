@@ -24,7 +24,7 @@ use axum::routing::post;
 use axum::Router;
 use fluree_db_core::ContentId;
 use fluree_db_indexer::fence::{
-    BuildTicket, FenceArbiter, FenceError, IndexFence, WindowKind, WindowLease,
+    BuildTicket, FenceArbiter, FenceError, IndexFence, PublishPermit, WindowKind, WindowLease,
 };
 use openraft::Raft;
 use serde::{Deserialize, Serialize};
@@ -271,16 +271,11 @@ impl IndexFence for RaftIndexFence {
         &self,
         ticket: BuildTicket,
         ledger_id: &str,
+        basis: fluree_db_nameservice::WriteBasis,
         index_t: i64,
         index_id: &ContentId,
     ) -> Result<(), FenceError> {
-        let args = IndexHeadPublish {
-            ledger_id: ledger_id.to_string(),
-            index_t,
-            index_id: index_id.clone(),
-            rewrite: false,
-            ticket: Some(ticket),
-        };
+        let args = IndexHeadPublish::new(ledger_id, &basis, index_t, index_id, false, Some(ticket));
         match self.nameservice.index_head_publish_outcome(args).await {
             Ok(Err(ApplyIndexHeadError::Fenced(reason))) => Err(FenceError::Refused(reason)),
             Ok(outcome) => index_head_outcome(outcome).map_err(FenceError::Publish),
@@ -332,6 +327,22 @@ impl IndexFence for RaftIndexFence {
             FenceResponse::Renewed(renewed) => Ok(renewed),
             other => Err(unexpected(other)),
         }
+    }
+
+    async fn admit_publish(
+        &self,
+        ledger_name: &str,
+        ticket: BuildTicket,
+    ) -> Result<PublishPermit, FenceError> {
+        // Only the leader builds what publishes this way.
+        let Some(term) = self.leading_term() else {
+            return Err(FenceError::Unavailable(
+                "only the leader admits a publish outside apply_index_head".to_string(),
+            ));
+        };
+        self.arbiter
+            .begin_publish_owned(term, ledger_name, ticket)
+            .map_err(FenceError::Refused)
     }
 
     async fn close_window(&self, ledger_name: &str, lease: WindowLease) {

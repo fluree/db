@@ -170,6 +170,7 @@ Top-level parse-time options. These control how the transaction is parsed (not w
 
 Currently supported keys:
 
+- **`rejectUnmappedTerms`** (boolean, default `false`) rejects a property or class that expands to a plain name. For example, `{"opts":{"rejectUnmappedTerms":true},"@id":"urn:doc:1","foo":1}` fails with an error naming `foo`. Defining `foo` in `@context` or setting an absolute `@vocab` allows the write. An explicit null term mapping still discards that property. The Rust override is `TxnOpts.reject_unmapped_terms`. The same option checks expanded subject, predicate, object, class and datatype IRIs for malformed characters and percent escapes. A literal datatype must resolve to an absolute IRI or a supported Fluree datatype shorthand. Explicit, default and language-map tags must be well-formed BCP 47 tags. An invalid term fails the whole write. The separate `strictCompactIri` option controls the treatment of undeclared compact-looking prefixes.
 - **`strictCompactIri`** (bool, default `true`): Reject unresolved compact-looking IRIs (`prefix:suffix` where the prefix is missing from `@context`). Disable only for legacy data where bare `prefix:suffix` strings are intentional. See [IRIs and @context — Strict Compact-IRI Guard](../concepts/iri-and-context.md#strict-compact-iri-guard).
 
 Programmatic Rust callers can override `strictCompactIri` via `TxnOpts.strict_compact_iri`, which takes precedence over the JSON `opts` value.
@@ -295,7 +296,7 @@ Each commit includes rich metadata:
 - `f:message`: Optional commit message. Pure user txn-meta — supply `f:message` as a top-level property in the envelope-form transaction body, or in a TriG `<#txn-meta>` block.
 - `previous_commit_id`: ContentId of previous commit (in the commit envelope).
 
-`f:author` and `f:message` are the only predicates in Fluree's namespaces a transaction's txn-meta may carry. Any other, such as `f:t`, `f:identity` or `f:reverts`, is refused, because the commit's own provenance lives on the same subject.
+`f:author`, `f:message` and a [TTL default](ttl.md#a-transaction-default) (`f:ttl` or `f:expiresAt`) are the only predicates in Fluree's namespaces a transaction's txn-meta may carry. Any other, such as `f:t`, `f:identity` or `f:reverts`, is refused, because the commit's own provenance lives on the same subject.
 
 See [Commit Receipts](commit-receipts.md) for details.
 

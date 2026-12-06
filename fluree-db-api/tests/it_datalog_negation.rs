@@ -111,7 +111,7 @@ async fn negation_reads_a_recursive_relation_only_once_it_is_complete() {
 
 async fn invoice_ledger(ledger_id: &str) -> (fluree_db_api::Fluree, MemoryLedger) {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = crate::support::genesis_ledger(&fluree, ledger_id);
+    let ledger = crate::support::genesis_ledger(&fluree, ledger_id).await;
     let ledger = fluree
         .insert(
             ledger,
@@ -431,7 +431,7 @@ async fn a_budget_that_stops_before_a_negating_rule_fails_the_run() {
 #[tokio::test]
 async fn a_capped_owl_closure_fails_a_negating_program() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = crate::support::genesis_ledger(&fluree, "datalog/negation-owl:main");
+    let ledger = crate::support::genesis_ledger(&fluree, "datalog/negation-owl:main").await;
     let mut nodes = vec![json!({
         "@id": "ex:partOf",
         "@type": "http://www.w3.org/2002/07/owl#TransitiveProperty"
@@ -507,7 +507,7 @@ async fn the_whole_program_reference_refuses_negation() {
 /// becomes one through `ex:managerRule`. Both work at acme.
 async fn staffing_ledger(ledger_id: &str) -> (fluree_db_api::Fluree, MemoryLedger) {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger = crate::support::genesis_ledger(&fluree, ledger_id);
+    let ledger = crate::support::genesis_ledger(&fluree, ledger_id).await;
     let ledger = fluree
         .insert(
             ledger,
@@ -766,7 +766,7 @@ async fn a_fact_retracted_at_the_query_t_is_still_negated_and_counted() {
         let (writer, reader) = instances_sharing_storage();
         writer
             .insert(
-                crate::support::genesis_ledger(&writer, &ledger_id),
+                crate::support::genesis_ledger(&writer, &ledger_id).await,
                 &graph(vec![
                     typed("a", "Person"),
                     typed("c", "Person"),

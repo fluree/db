@@ -37,7 +37,7 @@ use fluree_db_novelty::{
     generate_commit_flakes, stamp_commit_flakes_dropping_forgeries,
     trace_first_parent_commits_by_id, warn_if_forged_commit_flakes_dropped, Novelty,
 };
-use fluree_vocab::namespaces::{FLUREE_COMMIT, JSON_LD, RDF, XSD};
+use fluree_vocab::namespaces::{JSON_LD, RDF, XSD};
 use fluree_vocab::{rdf_names, xsd_names};
 use futures::StreamExt;
 use std::sync::Arc;
@@ -87,6 +87,15 @@ pub struct HistoricalLedgerView {
     runtime_small_dicts: Option<Arc<RuntimeSmallDicts>>,
     /// Time bound for all queries
     to_t: i64,
+    /// The bits of the instance the view belongs to; see
+    /// [`LedgerState::instance_bits`](crate::LedgerState::instance_bits).
+    instance_bits: u128,
+    /// Drawn once: the view never changes what its overlay yields.
+    content_version: u64,
+    /// The fence of the branch record it was loaded from.
+    fence: Option<fluree_db_nameservice::Fence>,
+    /// That record's erasure generation.
+    erasure_generation: u64,
 }
 
 impl HistoricalLedgerView {
@@ -145,7 +154,7 @@ impl HistoricalLedgerView {
             return Self::load_at_with_store(store, record, target_t, head).await;
         }
 
-        let store = backend.content_store(&record.ledger_id);
+        let store = backend.content_store(&record.storage_namespace());
         Self::load_at_with_store(store, record, target_t, head).await
     }
 
@@ -190,6 +199,11 @@ impl HistoricalLedgerView {
             }
             None => (LedgerSnapshot::genesis(&record.ledger_id), 0),
         };
+        // An index copied from another branch names that branch, as the head
+        // load re-stamps (see `LedgerState::load`): the view is of this one.
+        if snapshot.ledger_id != record.ledger_id {
+            snapshot.ledger_id = record.ledger_id.clone();
+        }
 
         // Build novelty from commits between index_t and target_t.
         // When we are in overlay-only mode (use_index=false), this replays *all*
@@ -245,6 +259,14 @@ impl HistoricalLedgerView {
             overlay,
             runtime_small_dicts: None,
             to_t: target_t,
+            instance_bits: record
+                .storage_root
+                .as_ref()
+                .and_then(fluree_db_core::StorageRoot::instance_bits)
+                .unwrap_or(0),
+            content_version: fluree_db_core::overlay::next_overlay_content_version(),
+            fence: record.fence,
+            erasure_generation: record.erasure_generation,
         })
     }
 
@@ -296,6 +318,7 @@ impl HistoricalLedgerView {
         let mut lifecycle: Vec<fluree_db_core::CommitGraphLifecycle> = Vec::new();
 
         let mut commit_count = 0;
+        let mut by_value: Vec<Flake> = Vec::new();
         while let Some(result) = stream.next().await {
             let commit = result?;
             commit_count += 1;
@@ -328,13 +351,25 @@ impl HistoricalLedgerView {
             // namespace_codes which aren't fully applied until after the walk.
             let deferred_txn_meta = if !commit.txn_meta.is_empty() {
                 commit.id.as_ref().map(|cid| DeferredTxnMeta {
-                    commit_subject: Sid::new(FLUREE_COMMIT, cid.digest_hex()),
+                    commit_subject: fluree_db_core::commit_subject::commit_sid(cid),
                     entries: commit.txn_meta.clone(),
                     t: commit.t,
                 })
             } else {
                 None
             };
+
+            // What a commit staged by value retracts of a big integer is read
+            // once the index is attached (see `fluree_db_novelty::by_value`).
+            if commit.retracts_big_integers_by_value() {
+                by_value.extend(
+                    commit
+                        .flakes
+                        .iter()
+                        .filter(|f| f.o.is_big_integer())
+                        .cloned(),
+                );
+            }
 
             let meta_flakes = generate_commit_flakes(&commit, ledger_id, commit.t);
             let mut all_flakes = commit.flakes;
@@ -449,6 +484,9 @@ impl HistoricalLedgerView {
             }
             novelty.apply_commit(flakes, commit_t, &reverse_graph)?;
         }
+        crate::link_base_without_annotations(&mut novelty, snapshot)?;
+        by_value.sort_by_key(|f| f.t);
+        novelty.note_by_value_ops(&by_value, None);
 
         tracing::trace!(
             commit_count,
@@ -480,7 +518,29 @@ impl HistoricalLedgerView {
             overlay,
             runtime_small_dicts,
             to_t,
+            instance_bits: 0,
+            content_version: fluree_db_core::overlay::next_overlay_content_version(),
+            fence: None,
+            erasure_generation: 0,
         }
+    }
+
+    /// The bits of the instance the view belongs to; `0` for a ledger rooted
+    /// at its name or a view built from components.
+    pub fn instance_bits(&self) -> u128 {
+        self.instance_bits
+    }
+
+    /// The fence of the branch record the view was loaded from; `None` for
+    /// a view built from components.
+    pub fn fence(&self) -> Option<fluree_db_nameservice::Fence> {
+        self.fence
+    }
+
+    /// The erasure generation of the branch record the view was loaded
+    /// from; 0 for a view built from components.
+    pub fn erasure_generation(&self) -> u64 {
+        self.erasure_generation
     }
 
     /// Get the time bound for this view
@@ -555,10 +615,20 @@ impl OverlayProvider for HistoricalLedgerView {
         self.overlay.as_ref().map(|n| n.epoch).unwrap_or(0)
     }
 
+    fn content_version(&self) -> Option<u64> {
+        Some(self.content_version)
+    }
+
     fn overlay_flake_count(&self, g_id: GraphId) -> Option<usize> {
         self.overlay
             .as_ref()
             .map_or(Some(0), |n| n.overlay_flake_count(g_id))
+    }
+
+    fn overlay_graph_ids(&self) -> Option<Vec<GraphId>> {
+        self.overlay
+            .as_ref()
+            .map_or(Some(Vec::new()), |n| n.overlay_graph_ids())
     }
 
     fn for_each_overlay_flake(
@@ -594,6 +664,18 @@ mod tests {
         content_store_for, ContentKind, ContentStore, FlakeValue, MemoryStorage, Sid,
     };
     use fluree_db_nameservice::memory::MemoryNameService;
+
+    /// A view vouches for what its overlay yields, which never changes: one
+    /// content version for its life, and never another view's, since caches
+    /// keyed on it would otherwise answer for a different state.
+    #[test]
+    fn each_view_has_a_content_version_of_its_own() {
+        let a = HistoricalLedgerView::new(LedgerSnapshot::genesis("test:main"), None, 10);
+        let b = HistoricalLedgerView::new(LedgerSnapshot::genesis("test:main"), None, 10);
+        let version = a.content_version().expect("a view has a content version");
+        assert_eq!(a.content_version(), Some(version));
+        assert_ne!(b.content_version(), Some(version));
+    }
 
     fn make_flake(s: u16, p: u16, o: i64, t: i64) -> Flake {
         Flake::new(
@@ -690,9 +772,18 @@ mod tests {
         ledger_id: &str,
         commit: &fluree_db_novelty::Commit,
     ) -> ContentId {
-        use fluree_db_nameservice::{CasResult, RefPublisher, RefValue};
+        use fluree_db_nameservice::testing::CurrentFence;
+        use fluree_db_nameservice::{CasResult, NameServiceLookup, RefValue};
 
-        let store = content_store_for(storage.clone(), ledger_id);
+        if ns.lookup(ledger_id).await.unwrap().is_none() {
+            fluree_db_nameservice::testing::create_at_name_root(ns, ledger_id)
+                .await
+                .unwrap();
+        }
+        let store = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(ledger_id).unwrap(),
+        );
         let blob = fluree_db_core::commit::codec::write_commit(commit, false, None).unwrap();
         let cid = store.put(ContentKind::Commit, &blob.bytes).await.unwrap();
         let new = RefValue {

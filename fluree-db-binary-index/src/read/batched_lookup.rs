@@ -13,6 +13,7 @@ use super::binary_index_store::BinaryIndexStore;
 use super::column_types::{BinaryFilter, ColumnProjection, ColumnSet};
 use crate::format::column_block::ColumnId;
 use crate::format::run_record::RunSortOrder;
+use crate::format::run_record::LIST_INDEX_NONE;
 use crate::format::run_record_v2::RunRecordV2;
 use fluree_db_core::clock::Instant;
 use fluree_db_core::o_type::OType;
@@ -58,10 +59,12 @@ pub fn batched_lookup_predicate_refs(
 
     let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
 
-    let Some(branch) = store.branch_for_order(g_id, RunSortOrder::Psot) else {
+    // A pooled graph reads its GSPO rows (subject order with the graph fixed).
+    let Some(tree) = store.graph_tree(g_id, RunSortOrder::Psot) else {
         return Ok(out);
     };
-    let branch = Arc::clone(branch);
+    let branch = Arc::clone(&tree.branch);
+    let order = tree.order;
 
     let iri_ref = OType::IRI_REF.as_u16();
 
@@ -139,7 +142,7 @@ pub fn batched_lookup_predicate_refs(
     register_routed_wants(
         store,
         &branch,
-        RunSortOrder::Psot,
+        order,
         chunks.iter().map(|chunk| {
             let (min_s, max_s) = (chunk[0], *chunk.last().unwrap());
             (
@@ -157,7 +160,7 @@ pub fn batched_lookup_predicate_refs(
                     o_key: u64::MAX,
                     p_id,
                     t: 0,
-                    o_i: u32::MAX,
+                    o_i: LIST_INDEX_NONE,
                     o_type: u16::MAX,
                     g_id,
                 },
@@ -195,19 +198,20 @@ pub fn batched_lookup_predicate_refs(
             o_key: u64::MAX,
             p_id,
             t: 0,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             o_type: u16::MAX,
             g_id,
         };
 
         let filter = BinaryFilter {
             p_id: Some(p_id),
+            g_id: tree.g_filter,
             ..Default::default()
         };
 
         let mut cursor = BinaryCursor::new(
             Arc::clone(store),
-            RunSortOrder::Psot,
+            order,
             Arc::clone(&branch),
             &min_key,
             &max_key,
@@ -215,6 +219,7 @@ pub fn batched_lookup_predicate_refs(
             projection,
         );
         cursor.set_to_t(to_t);
+        cursor.set_wanted_keys(Arc::from(*chunk));
         let mut cursor = cursor.with_tracker(tracker.clone());
 
         // The cursor's p_id filter pins PSOT's leading key, so s_id is
@@ -285,119 +290,26 @@ pub fn batched_lookup_subject_properties(
     to_t: i64,
     tracker: &fluree_db_core::Tracker,
 ) -> io::Result<SubjectPropertyFlakes> {
-    let mut out: HashMap<u64, Vec<(u32, u16, u64)>> = HashMap::new();
-    if subjects.is_empty() {
-        return Ok(out);
-    }
-
-    let mut sorted_subjects = subjects.to_vec();
-    sorted_subjects.sort_unstable();
-    sorted_subjects.dedup();
-
-    let Some(branch) = store.branch_for_order(g_id, RunSortOrder::Spot) else {
-        return Ok(out);
-    };
-    let branch = Arc::clone(branch);
-
-    const MAX_SPAN: u64 = 100_000;
-    const MAX_CHUNK: usize = 1000;
-    let chunks = chunk_subjects(&sorted_subjects, MAX_SPAN, MAX_CHUNK);
-
-    // Need s_id (to filter), p_id, o_type, o_key (to reconstruct datatype/lang/ref).
-    let mut needed = ColumnSet::EMPTY;
-    needed.insert(ColumnId::SId);
-    needed.insert(ColumnId::PId);
-    needed.insert(ColumnId::OType);
-    needed.insert(ColumnId::OKey);
-    let projection = ColumnProjection {
-        output: needed,
-        internal: ColumnSet::EMPTY,
-    };
-
-    #[cfg(any(target_arch = "wasm32", feature = "residency"))]
-    register_routed_wants(
-        store,
-        &branch,
-        RunSortOrder::Spot,
-        chunks.iter().map(|chunk| {
-            let (min_s, max_s) = (chunk[0], *chunk.last().unwrap());
-            (
-                RunRecordV2 {
-                    s_id: SubjectId::from_u64(min_s),
-                    o_key: 0,
-                    p_id: 0,
-                    t: 0,
-                    o_i: 0,
-                    o_type: 0,
-                    g_id,
-                },
-                RunRecordV2 {
-                    s_id: SubjectId::from_u64(max_s),
-                    o_key: u64::MAX,
-                    p_id: u32::MAX,
-                    t: 0,
-                    o_i: u32::MAX,
-                    o_type: u16::MAX,
-                    g_id,
-                },
-            )
-        }),
-    );
-
-    for chunk in &chunks {
-        let min_s = chunk[0];
-        let max_s = *chunk.last().unwrap();
-
-        let min_key = RunRecordV2 {
-            s_id: SubjectId::from_u64(min_s),
-            o_key: 0,
-            p_id: 0,
-            t: 0,
-            o_i: 0,
-            o_type: 0,
-            g_id,
-        };
-        let max_key = RunRecordV2 {
-            s_id: SubjectId::from_u64(max_s),
-            o_key: u64::MAX,
-            p_id: u32::MAX,
-            t: 0,
-            o_i: u32::MAX,
-            o_type: u16::MAX,
-            g_id,
-        };
-
-        let mut cursor = BinaryCursor::new(
-            Arc::clone(store),
-            RunSortOrder::Spot,
-            Arc::clone(&branch),
-            &min_key,
-            &max_key,
-            BinaryFilter::default(),
-            projection,
-        );
-        cursor.set_to_t(to_t);
-        let mut cursor = cursor.with_tracker(tracker.clone());
-
-        // Batches are leaflet-granular and spill far past the wanted
-        // subjects, so testing every row is the dominant cost for small
-        // subject sets (a single-node hydration paid a full-leaflet
-        // membership scan). SPOT's primary sort key is `s_id`, so gallop
-        // instead: binary-search each wanted subject's contiguous run and
-        // copy only those rows. Spillover rows for a neighboring chunk's
-        // subjects are excluded by construction (only this chunk's ids are
-        // searched), preserving the no-double-collect invariant the
-        // per-chunk membership set used to provide.
-        while let Some(batch) = cursor.next_batch()? {
-            for_each_subject_run(&batch, chunk, |s_id, i, batch| {
-                let p_id = batch.p_id.get_or(i, 0);
-                let o_type = batch.o_type.get_or(i, 0);
-                let o_key = batch.o_key.get(i);
-                out.entry(s_id).or_default().push((p_id, o_type, o_key));
-            });
+    let mut out: SubjectPropertyFlakes = HashMap::new();
+    let mut cursor = BatchedWildcardCursor::new(
+        Arc::clone(store),
+        g_id,
+        subjects,
+        to_t,
+        WildcardDirection::Outgoing,
+        property_projection(),
+    )
+    .with_tracker(tracker.clone());
+    while let Some(matches) = cursor.next_batch()? {
+        for (s_id, i) in matches.rows {
+            let batch = &matches.batch;
+            out.entry(s_id).or_default().push((
+                batch.p_id.get_or(i, 0),
+                batch.o_type.get_or(i, 0),
+                batch.o_key.get(i),
+            ));
         }
     }
-
     Ok(out)
 }
 
@@ -408,7 +320,7 @@ pub fn batched_lookup_subject_properties(
 /// range — true for SPOT-order leaflets (subject is the primary sort key),
 /// including time-travel replayed ones, and for PSOT batches after the
 /// cursor's `p_id` filter pinned the leading key.
-fn for_each_subject_run(
+pub fn for_each_subject_run(
     batch: &super::column_types::ColumnBatch,
     wanted: &[u64],
     mut visit: impl FnMut(u64, usize, &super::column_types::ColumnBatch),
@@ -498,122 +410,217 @@ pub fn batched_lookup_inbound_refs(
     tracker: &fluree_db_core::Tracker,
 ) -> io::Result<HashMap<u64, Vec<(u32, u64)>>> {
     let mut out: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
-    if objects.is_empty() {
-        return Ok(out);
-    }
-
-    let mut sorted = objects.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-
-    let Some(branch) = store.branch_for_order(g_id, RunSortOrder::Opst) else {
-        return Ok(out);
-    };
-    let branch = Arc::clone(branch);
-    let iri_ref = OType::IRI_REF.as_u16();
-
-    const MAX_SPAN: u64 = 100_000;
-    const MAX_CHUNK: usize = 1000;
-    // chunk_subjects operates on a sorted &[u64] span — identical logic applies
-    // to object o_key spans, so reuse it verbatim.
-    let chunks = chunk_subjects(&sorted, MAX_SPAN, MAX_CHUNK);
-
-    // Need s_id (inbound subject), p_id, o_key (filter to set), o_type (ref check).
-    let mut needed = ColumnSet::EMPTY;
-    needed.insert(ColumnId::SId);
-    needed.insert(ColumnId::PId);
-    needed.insert(ColumnId::OType);
-    needed.insert(ColumnId::OKey);
-    let projection = ColumnProjection {
-        output: needed,
-        internal: ColumnSet::EMPTY,
-    };
-
-    #[cfg(any(target_arch = "wasm32", feature = "residency"))]
-    register_routed_wants(
-        store,
-        &branch,
-        RunSortOrder::Opst,
-        chunks.iter().map(|chunk| {
-            let (min_o, max_o) = (chunk[0], *chunk.last().unwrap());
-            (
-                RunRecordV2 {
-                    s_id: SubjectId::from_u64(0),
-                    o_key: min_o,
-                    p_id: 0,
-                    t: 0,
-                    o_i: 0,
-                    o_type: iri_ref,
-                    g_id,
-                },
-                RunRecordV2 {
-                    s_id: SubjectId::from_u64(u64::MAX),
-                    o_key: max_o,
-                    p_id: u32::MAX,
-                    t: 0,
-                    o_i: u32::MAX,
-                    o_type: iri_ref,
-                    g_id,
-                },
-            )
-        }),
-    );
-
-    for chunk in &chunks {
-        let min_o = chunk[0];
-        let max_o = *chunk.last().unwrap();
-
-        // OPST order = (o_type, o_key, o_i, p_id, s_id); pin o_type = IRI_REF.
-        let min_key = RunRecordV2 {
-            s_id: SubjectId::from_u64(0),
-            o_key: min_o,
-            p_id: 0,
-            t: 0,
-            o_i: 0,
-            o_type: iri_ref,
-            g_id,
-        };
-        let max_key = RunRecordV2 {
-            s_id: SubjectId::from_u64(u64::MAX),
-            o_key: max_o,
-            p_id: u32::MAX,
-            t: 0,
-            o_i: u32::MAX,
-            o_type: iri_ref,
-            g_id,
-        };
-
-        let mut cursor = BinaryCursor::new(
-            Arc::clone(store),
-            RunSortOrder::Opst,
-            Arc::clone(&branch),
-            &min_key,
-            &max_key,
-            BinaryFilter::default(),
-            projection,
-        );
-        cursor.set_to_t(to_t);
-        let mut cursor = cursor.with_tracker(tracker.clone());
-
-        // OPST sorts by (o_type, o_key, ...): binary-search the IRI_REF
-        // o_type run (boundary leaflets can carry neighboring o_types),
-        // then gallop the chunk's wanted o_keys within it. Spillover rows
-        // for a neighboring chunk's objects are excluded by construction.
-        while let Some(batch) = cursor.next_batch()? {
-            let (lo, hi) = o_type_run(&batch, iri_ref);
-            for_each_wanted_run(&batch.o_key, lo, hi, chunk, |o_key, i| {
-                out.entry(o_key)
-                    .or_default()
-                    .push((batch.p_id.get_or(i, 0), batch.s_id.get(i)));
-            });
+    let mut cursor = BatchedWildcardCursor::new(
+        Arc::clone(store),
+        g_id,
+        objects,
+        to_t,
+        WildcardDirection::IncomingRefs,
+        property_projection(),
+    )
+    .with_tracker(tracker.clone());
+    while let Some(matches) = cursor.next_batch()? {
+        for (o_key, i) in matches.rows {
+            out.entry(o_key)
+                .or_default()
+                .push((matches.batch.p_id.get_or(i, 0), matches.batch.s_id.get(i)));
         }
     }
-
     for v in out.values_mut() {
         v.sort_unstable();
         v.dedup();
     }
     Ok(out)
+}
+
+fn property_projection() -> ColumnProjection {
+    let mut needed = ColumnSet::EMPTY;
+    needed.insert(ColumnId::SId);
+    needed.insert(ColumnId::PId);
+    needed.insert(ColumnId::OType);
+    needed.insert(ColumnId::OKey);
+    ColumnProjection {
+        output: needed,
+        internal: ColumnSet::EMPTY,
+    }
+}
+
+/// Which endpoint of a wildcard-predicate lookup is bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WildcardDirection {
+    Outgoing,
+    /// Only reference-valued objects; literal probes must use another path.
+    IncomingRefs,
+}
+
+impl WildcardDirection {
+    fn order(self) -> RunSortOrder {
+        match self {
+            Self::Outgoing => RunSortOrder::Spot,
+            Self::IncomingRefs => RunSortOrder::Opst,
+        }
+    }
+}
+
+/// One leaflet and the `(bound key, row index)` matches within it. Keeping the
+/// source columns preserves list position, time, and datatype metadata for
+/// query consumers; stats and hydration can project only the columns they need.
+pub struct WildcardMatches {
+    pub batch: super::column_types::ColumnBatch,
+    pub rows: Vec<(u64, usize)>,
+}
+
+/// Streaming, gap-aware wildcard lookup shared by joins, stats and hydration.
+/// Reads persisted snapshot state at `to_t`; the caller must merge or decline
+/// novelty and enforce policy/graph visibility. Does not deduplicate facts.
+/// Each call yields at most one leaflet, including empty match sets so callers
+/// can check cancellation while traversing gaps. Output follows index order,
+/// not the order (or multiplicity) of the input keys.
+pub struct BatchedWildcardCursor {
+    store: Arc<BinaryIndexStore>,
+    tree: Option<crate::GraphTree>,
+    g_id: GraphId,
+    to_t: i64,
+    direction: WildcardDirection,
+    projection: ColumnProjection,
+    chunks: Vec<Arc<[u64]>>,
+    chunk_idx: usize,
+    cursor: Option<BinaryCursor>,
+    tracker: fluree_db_core::Tracker,
+}
+
+impl BatchedWildcardCursor {
+    pub fn new(
+        store: Arc<BinaryIndexStore>,
+        g_id: GraphId,
+        keys: &[u64],
+        to_t: i64,
+        direction: WildcardDirection,
+        projection: ColumnProjection,
+    ) -> Self {
+        let mut sorted = keys.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let chunks: Vec<Arc<[u64]>> = chunk_subjects(&sorted, 100_000, 1000)
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        // A pooled graph reads the pooled tree filtered to it (GSPO outgoing,
+        // the pooled OPST incoming); with the graph fixed the rows keep the
+        // dedicated order's sequence.
+        let tree = store.graph_tree(g_id, direction.order());
+        #[cfg(any(target_arch = "wasm32", feature = "residency"))]
+        if let Some(tree) = &tree {
+            register_routed_wants(
+                &store,
+                &tree.branch,
+                tree.order,
+                chunks
+                    .iter()
+                    .map(|chunk| Self::bounds(g_id, direction, chunk)),
+            );
+        }
+        Self {
+            store,
+            tree,
+            g_id,
+            to_t,
+            direction,
+            projection,
+            chunks,
+            chunk_idx: 0,
+            cursor: None,
+            tracker: fluree_db_core::Tracker::disabled(),
+        }
+    }
+
+    /// Charge each leaflet read to `tracker` (a no-op when it is disabled).
+    pub fn with_tracker(mut self, tracker: fluree_db_core::Tracker) -> Self {
+        self.tracker = tracker;
+        self
+    }
+
+    fn bounds(
+        g_id: GraphId,
+        direction: WildcardDirection,
+        keys: &[u64],
+    ) -> (RunRecordV2, RunRecordV2) {
+        let mut lo = RunRecordV2 {
+            s_id: SubjectId(0),
+            o_key: 0,
+            p_id: 0,
+            t: 0,
+            o_i: 0,
+            o_type: 0,
+            g_id,
+        };
+        let mut hi = RunRecordV2 {
+            s_id: SubjectId::from_u64(u64::MAX),
+            o_key: u64::MAX,
+            p_id: u32::MAX,
+            t: 0,
+            o_i: LIST_INDEX_NONE,
+            o_type: u16::MAX,
+            g_id,
+        };
+        match direction {
+            WildcardDirection::Outgoing => {
+                lo.s_id = SubjectId::from_u64(keys[0]);
+                hi.s_id = SubjectId::from_u64(*keys.last().unwrap());
+            }
+            WildcardDirection::IncomingRefs => {
+                lo.o_type = OType::IRI_REF.as_u16();
+                hi.o_type = lo.o_type;
+                lo.o_key = keys[0];
+                hi.o_key = *keys.last().unwrap();
+            }
+        }
+        (lo, hi)
+    }
+
+    pub fn next_batch(&mut self) -> io::Result<Option<WildcardMatches>> {
+        let Some(tree) = &self.tree else {
+            return Ok(None);
+        };
+        while let Some(chunk) = self.chunks.get(self.chunk_idx) {
+            if self.cursor.is_none() {
+                let (lo, hi) = Self::bounds(self.g_id, self.direction, chunk);
+                let mut cursor = BinaryCursor::new(
+                    Arc::clone(&self.store),
+                    tree.order,
+                    Arc::clone(&tree.branch),
+                    &lo,
+                    &hi,
+                    BinaryFilter {
+                        g_id: tree.g_filter,
+                        ..Default::default()
+                    },
+                    self.projection,
+                );
+                cursor.set_to_t(self.to_t);
+                cursor.set_wanted_keys(Arc::clone(chunk));
+                self.cursor = Some(cursor.with_tracker(self.tracker.clone()));
+            }
+            if let Some(batch) = self.cursor.as_mut().unwrap().next_batch()? {
+                let mut rows = Vec::new();
+                match self.direction {
+                    WildcardDirection::Outgoing => {
+                        for_each_subject_run(&batch, chunk, |key, row, _| rows.push((key, row)));
+                    }
+                    WildcardDirection::IncomingRefs => {
+                        let (lo, hi) = o_type_run(&batch, OType::IRI_REF.as_u16());
+                        for_each_wanted_run(&batch.o_key, lo, hi, chunk, |key, row| {
+                            rows.push((key, row));
+                        });
+                    }
+                }
+                return Ok(Some(WildcardMatches { batch, rows }));
+            }
+            self.cursor = None;
+            self.chunk_idx += 1;
+        }
+        Ok(None)
+    }
 }
 
 /// Residency mode: record every non-resident leaf the routed key ranges will
@@ -640,7 +647,7 @@ fn register_routed_wants(
     for (min_key, max_key) in ranges {
         let range = branch.find_leaves_in_range(&min_key, &max_key, cmp);
         for entry in &branch.leaves[range] {
-            if cs.resolve_cached_bytes(&entry.leaf_cid).is_none() {
+            if !super::need_fetch::is_resident(cs.as_ref(), &entry.leaf_cid) {
                 register.record(&entry.leaf_cid, FetchKind::IndexLeaf);
             }
         }

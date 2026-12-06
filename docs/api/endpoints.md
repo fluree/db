@@ -30,7 +30,9 @@ when the API is hosted under `/v1/fluree` or on a separate `data` subdomain).
 
 Implementations MAY also return an `import` block advertising `.flpack` import capabilities (`modes` incl. `multipart-put`, `direct_max_bytes`, multipart hints) so the CLI can negotiate the upload path — see [Negotiated upload import](#negotiated-upload-import-import-upload).
 
-Implementations MAY also return a `push` block. `"push": {"merged_commits": true}` advertises [`POST /push-merges/*ledger`](#post-push-mergesledger). The CLI refuses to push a history containing a merge to a server that does not advertise it.
+Implementations MAY also return a `push` block. `"push": {"merged_commits": true}` advertises [`POST /push-merges/*ledger`](#post-push-mergesledger). The CLI refuses to push a history containing a merge to a server that does not advertise it. `"erasures": true` advertises that a push may carry [permanently erased](../transactions/permanent-erasure.md#pushes) commits (see `erasure_frames` below); a single server on file storage takes them. The CLI refuses to push erased history to a server that does not advertise it. `"retention": true` advertises that a push may carry the removal journal (see `retention` below), and need carry no commits; a cluster does not.
+
+Implementations MAY also return an `erasure` block. `"erasure": {"proving": true}` advertises that the server takes [permanent erasure](../transactions/permanent-erasure.md) requests and proves them.
 
 ### GET {api_base_url}/whoami
 
@@ -187,7 +189,9 @@ graph targets.
 - `403 Forbidden` - Not authorized for this ledger
 - `404 Not Found` - Ledger not found
 - `409 Conflict` - Optimistic-concurrency conflict that survived the server's
-  bounded reconcile-and-retry (rare; safe to retry the request)
+  bounded reconcile-and-retry (rare; safe to retry the request), or the ledger
+  was dropped, restored or replaced since the server loaded it
+  (`err:db/Fenced`; a retry runs against the current ledger)
 - `413 Payload Too Large` - Transaction exceeds size limit
 - `500 Internal Server Error` - Server error
 
@@ -412,12 +416,17 @@ JSON object:
 - `blobs` (optional): map of `{ cid: base64Bytes }` for referenced blobs (currently: `commit.txn` when present). Provided blobs must hash-verify against their CID. A referenced txn blob that is *not* provided is accepted with a warning — the source may itself have a provenance gap (see `missing_blobs` on export), and the commit's flakes do not depend on it.
 - `missing_blobs` (optional): array of CID strings the sender knows it cannot supply. Mirrors `missing_blobs` on the export response, so a sender declares a provenance gap instead of leaving the receiver to infer it from an absent `blobs` key. Undeclared gaps are still accepted today (a sender predating this field cannot declare one) but are logged at `warn` rather than `debug`.
 - `merged_commits`: must be absent or empty on this endpoint. A push that carries merged commits goes to [`POST /push-merges/*ledger`](#post-push-mergesledger). This endpoint refuses one with `400`.
+- `commit_ids` / `merged_commit_ids` (optional): the CIDs of `commits` / `merged_commits`, in order.
+- `erasure_frames` (optional): base64-encoded pack frames (erasure, authorization and erasure-artifact frames, as [`POST /pack`](#post-packledger) sends them) carrying [permanently erased](../transactions/permanent-erasure.md#pushes) commits. An erased commit among `commits` or `merged_commits` is sent as empty bytes, named in `commit_ids`, with its chain here; nothing of its original or its transaction document travels. Taking them needs the authority `POST /erase` needs.
+- `base_erasures` (optional): `{commit, digest, steps}` for each erased commit of the history the server already has. When the server holds the original of one but not its erasure (or a shorter chain), it answers `409` with a message that ends with `this server holds erased commits whose erasures it lacks: ` and a JSON array of their CIDs; the sender pushes their chains in `erasure_frames` (in pushes of no commits, keeping each request's chains in one), then the push again. A chain the server holds that differs from the listed digest is refused with another `409`.
+- `retention` (optional): the sender's retention section for the ledger, as a `.flpack` archive carries it. Its removals are merged into the server's journal; removals the server's journal lacks need the authority `POST /remove` needs. Its history rules are ignored: the server derives them from the config commits it holds.
+- A push with no `commits` (and no `merged_commits`) that carries `erasure_frames`, `base_erasures` or `retention` takes those for the history the ledger already has, and answers with `accepted: 0` and the ledger's head.
 
 **Chain rules:**
 
 - Each commit's `t` is the prior commit's `t + 1`. The first commit's `t` is the ledger's current `t + 1`.
 - Each commit's first parent is the prior commit. The first commit's first parent is the ledger's current head. A match on a later parent is not enough. The first-parent line is the history the server replays.
-- A commit with no flakes is rejected unless it is a merge commit or drops graphs. A merge records the merge even when its conflict strategy resolved every flake away; a drop is the change of a commit that only drops.
+- A commit with no flakes is rejected unless it is a merge commit, drops graphs, records transaction metadata (an erasure's authorization), or is erased. A merge records the merge even when its conflict strategy resolved every flake away; a drop is the change of a commit that only drops; an erasure may remove every operation of a commit.
 - A commit that drops graphs applies its drops before its flakes, as it did where it was written. Only an identity without a restricting policy may push one.
 - A drop must name the default graph or a user graph registered by that commit or earlier. Unknown graphs, system graphs, and graphs first registered by a later commit in the batch are rejected. Incremental pull checks the same rule.
 - Every parent of every commit is either in the push or already stored. For a branch, that includes history from before the fork, which is stored under its source branch.
@@ -455,8 +464,9 @@ When `enabled` is `false` (external indexer mode), the caller should use `needed
 **Error Responses:**
 
 - `400 Bad Request`: the body carries `merged_commits`
-- `403 Forbidden`: policy refuses a commit, including one that drops graphs pushed by an identity with a restricting policy
-- `409 Conflict`: head changed / diverged / first commit `t` did not match next-t
+- `403 Forbidden`: policy refuses a commit, including one that drops graphs pushed by an identity with a restricting policy; or the push carries erasures, or removals the server's journal lacks, without the authority to make them
+- `409 Conflict`: head changed / diverged / first commit `t` did not match next-t; or the server asks for the erasures of commits it already has (see `base_erasures`)
+- `501 Not Implemented`: the push carries erased commits, which this server cannot store (memory or S3 storage, a cluster)
 - `422 Unprocessable Entity`: invalid commit bytes, a parent that is neither in the push nor stored, or retraction invariant violation
 - `422 Unprocessable Entity` with `err:db/DatatypeLimitExceeded`: the commits would bring the ledger past its [datatype limit](../concepts/datatypes.md#datatype-limit)
 
@@ -536,7 +546,7 @@ Authorization: Bearer <token>   (when data auth is enabled)
 }
 ```
 
-Each flake is a tuple: `[subject, predicate, object, datatype, operation]`. Operation `true` = assert (added), `false` = retract (removed). When metadata is present (language tag, list index, or named graph), a 6th element is appended.
+Each flake is a tuple: `[subject, predicate, object, datatype, operation]`. Operation `true` = assert (added), `false` = retract (removed). When metadata is present (language tag, list index, or named graph), a 6th element is appended. An RDF 1.2 triple term object (datatype `f:tripleTerm`) is itself a tuple, the triple it names: `[subject, predicate, object, datatype]`, with `{"lang": ...}` appended for a language-tagged object.
 
 **Policy filtering:** Flakes are filtered by the caller's data-auth identity (extracted from the Bearer token) and the server's configured `default_policy_class`. When neither is present, all flakes are returned (root/admin access). Flakes the caller cannot read are silently omitted — the `asserts` and `retracts` counts reflect only the visible flakes. Unlike the query endpoints, show does not accept per-request policy overrides via headers or request body.
 
@@ -841,11 +851,16 @@ Authorization: Bearer <token>   (admin token when configured)
 
 - `201 Created`: ledger restored
 - `400 Bad Request`: malformed archive (bad preamble/frame, missing manifest, or a manifest head CID not present in the archive)
-- `409 Conflict`: a ledger with that name already exists
+- `409 Conflict`: a ledger with that name already exists, on any branch
 - `401 Unauthorized`: missing or invalid admin token
 
 On any mid-stream failure the partially-created ledger is rolled back, so a
-failed import never leaves a live, half-ingested ledger behind.
+failed import never leaves a live, half-ingested ledger behind. The rollback
+removes only the ledger the import created, and the import can be retried
+under the same name. If the server stops mid-import,
+[periodic maintenance](../operations/configuration.md#periodic-maintenance)
+rolls the ledger back once its claim on the name has gone ten minutes
+without renewal.
 
 **Example:**
 
@@ -948,6 +963,7 @@ Authorization: Bearer <token>   (requires fluree.storage.* claims)
   "commit_t": 42,
   "index_head_id": "bafy...indexCid",
   "index_t": 40,
+  "index_seq": 7,
   "default_context": null,
   "retracted": false,
   "config_id": "bafy...configCid"
@@ -958,6 +974,7 @@ Authorization: Bearer <token>   (requires fluree.storage.* claims)
 |-------|-------------|
 | `ledger_id` | Canonical ledger ID (e.g., "mydb:main") |
 | `name` | Ledger name without branch (e.g., "mydb") |
+| `index_seq` | Revision of the index head: rises with every change of it, so it orders heads where `index_t` repeats or falls. `0` when not recorded |
 | `config_id` | CID of the `LedgerConfig` object (origin discovery), if set |
 
 **Status Codes:**
@@ -1062,9 +1079,13 @@ The server verifies the hash of the stored bytes against the CID before returnin
 
 If verification fails, the server returns `500 Internal Server Error` — this indicates storage corruption.
 
+**Erased commits:**
+
+A [permanently erased](../transactions/permanent-erasure.md#object-requests) commit is answered with its erasure instead of its bytes: `200 OK` with `X-Fluree-Content-Kind: erasure`, `Content-Type: application/x-fluree-erasure` and `Cache-Control: no-store`. The body is pack frames without a preamble: the ledger's retention section as a `phase: "retention"` manifest, then the commit's chain with its latest replacement, receipts and authorizations, as [`POST /pack`](#post-packledger) sends them. The answer is never `304`, since an erasure can gain steps. The transaction document of an erased commit answers `404`.
+
 **Status Codes:**
 
-- `200 OK`: Object found and integrity verified
+- `200 OK`: Object found and integrity verified, or an erased commit's erasure
 - `400 Bad Request`: Invalid CID string
 - `404 Not Found`: Object not found, disallowed kind, not authorized, or storage proxy disabled
 - `500 Internal Server Error`: Hash verification failed (storage corruption)
@@ -1187,15 +1208,18 @@ as `/commit` above.
 
 ### POST /nameservice/refs/{alias}/init
 
-Create a ledger entry in the nameservice if it does not already exist.
-Idempotent.
+Create a ledger if it does not already exist, as [`/create`](#post-create)
+does. Idempotent.
 
 **Response:**
 
 ```json
-{ "created": true }   // new ledger entry was registered
-{ "created": false }  // already existed; no change
+{ "created": true }   // new ledger was created
+{ "created": false }  // this branch already existed; no change
 ```
+
+**Status Codes:**
+- `409 Conflict` - The alias names a branch that does not exist of a ledger that already holds the name. Create the branch with [`/branch`](#post-branch).
 
 ### GET /nameservice/snapshot
 
@@ -1392,7 +1416,7 @@ curl -X POST http://localhost:8090/v1/fluree/query \
   }'
 ```
 
-### POST /query/{ledger}
+### POST /query/\{ledger\}
 
 Execute a query against a specific ledger (ledger-scoped).
 
@@ -1604,7 +1628,7 @@ WHERE {
 ORDER BY ?t'
 ```
 
-### POST /stream/query and /stream/query/{ledger}
+### POST /stream/query and /stream/query/\{ledger\}
 
 Stream SELECT results incrementally as newline-delimited JSON
 (`application/x-ndjson`) instead of buffering the whole result into one
@@ -1693,7 +1717,7 @@ Content-Type: application/json
 
 ### GET/POST /explain
 
-Return a query plan without executing the query. Accepts the same body formats and authentication as `/query` (JSON-LD, SPARQL via `application/sparql-query` or `?query=`, Cypher via `application/cypher`, and JWS/VC signed requests).
+Return a query plan without executing the query, or with `analyze=true` run it and report what executed. Accepts the same body formats and authentication as `/query` (JSON-LD, SPARQL via `application/sparql-query` or `?query=`, Cypher via `application/cypher`, and JWS/VC signed requests).
 
 **URL:**
 ```
@@ -1706,6 +1730,7 @@ POST /explain[/{ledger...}]
 - SPARQL body: returns the plan for the parsed SPARQL query. On the ledger-scoped endpoint (`/explain/{ledger}`) a `FROM` must name the path's ledger, optionally with a time pin (`FROM <mydb:main@t:5>`), and the plan is for that snapshot.
 - A time pin in the path (`/explain/{ledger}@t:5`) plans against that snapshot, with the same forms and rules as [`/query/{ledger}`](#post-queryledger). On a pinned path a SPARQL `FROM` must repeat the pin.
 - Cypher body (`Content-Type: application/cypher`): returns the plan for the lowered Cypher query. Accepts raw Cypher or the `{"cypher": "...", "params": {...}}` envelope — `$param` references are substituted before lowering, exactly like `/query`. Ledger-scoped endpoint only (the connection-scoped `/explain` returns 400 for Cypher).
+- `analyze=true` (ledger-scoped endpoint, SPARQL without `FROM`): runs the query, under the caller's identity and the `fluree-max-fuel` header as `/query` would, and returns the operator tree that executed, with actual rows and inclusive time per node. See [Explain Analyze](../query/explain.md#explain-analyze). Other lanes, the connection-scoped `/explain` and the query endpoints return 400 for it, as does a request under a policy (a ledger's configured default included). The report is diagnostic output whose shape can change between releases.
 - SPARQL UPDATE is rejected (HTTP 400) — use `/update` for updates.
 - Same ledger-scope enforcement for Bearer tokens as `/query`.
 
@@ -1715,7 +1740,7 @@ A JSON object describing the logical / physical plan. Shape mirrors the query en
 
 **Status Codes:**
 - `200 OK` — plan returned
-- `400 Bad Request` — SPARQL UPDATE sent, a `FROM` naming another ledger, or a malformed or conflicting time pin
+- `400 Bad Request` — SPARQL UPDATE sent, a `FROM` naming another ledger, a malformed or conflicting time pin, or `analyze=true` where it does not run (including a fuel limit it exceeds)
 - `401 Unauthorized` — authentication required and missing
 - `404 Not Found` — ledger not found or not authorized
 
@@ -1738,7 +1763,7 @@ curl -X POST http://localhost:8090/v1/fluree/explain/mydb \
   --data 'MATCH (n:Person {id: 7}) RETURN n'
 ```
 
-### POST/GET /graphql/{ledger...}
+### POST/GET /graphql/\{ledger...\}
 
 Execute a GraphQL request against the schema derived from the ledger's own data.
 There is nothing to register first: any ledger with typed subjects has a schema.
@@ -1802,7 +1827,7 @@ curl -X POST http://localhost:8090/v1/fluree/graphql/mydb \
   -d '{"query": "mutation { create_Person(input: {name: \"Alice\"}) { id } }"}'
 ```
 
-### GET /graphql-schema/{ledger...}
+### GET /graphql-schema/\{ledger...\}
 
 The derived schema as GraphQL SDL, including mutations when the ledger's
 `graphql:Schema` enables them.
@@ -1828,7 +1853,7 @@ type Query {
 }
 ```
 
-### GET/POST /validate/{ledger...}
+### GET/POST /validate/\{ledger...\}
 
 Validate the current state of a ledger (or one of its named graphs) against SHACL shapes and return a **validation report** — the HTTP surface of `fluree validate`. Unlike transaction-time enforcement, this never rejects anything; it reports every result it finds. Requires the `shacl` build feature (on by default).
 
@@ -1953,6 +1978,7 @@ A flat array of ledgers and graph sources. Retracted entries are omitted.
 | `type` | `Ledger`, or the graph-source family: `BM25`, `Vector`, `Geo`, `R2RML`, `Iceberg` |
 | `t` | Commit `t` for a ledger; the index watermark for a graph source |
 | `dependencies` | Source ledger aliases a graph source derives from. Omitted for ledgers. |
+| `suspended` | `true` for a BM25 or vector index whose source ledger was dropped and another created under its name: its `t` is not comparable with the new ledger's, and a sync is refused until the index is recreated. Omitted otherwise. |
 
 `dependencies` is what lets a client pair a graph source against its source's `t` from this one response — the staleness check behind `fluree bm25 list`. A dependency alias may omit the branch, in which case `main` is implied.
 
@@ -1987,6 +2013,11 @@ POST /create
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `ledger` | string | Yes | Ledger ID (e.g., "mydb" or "mydb:main") |
+| `lists` | string | No | How the ledger stores lists, fixed for its life: `"compact"` (default) or `"rdf"` ([Lists](../concepts/lists.md)). `"rdf"` records the setting by the ledger's first transaction, so the response has `t` 1 and that commit |
+
+A name holds one ledger. The branch in `ledger` becomes the new ledger's root
+branch; further branches come from [`POST /branch`](#post-branch). Creating
+`mydb:dev` while `mydb` exists on any branch returns `409`.
 
 **Response:**
 
@@ -2008,7 +2039,7 @@ POST /create
 - `201 Created` - Ledger created successfully
 - `400 Bad Request` - Invalid request body
 - `401 Unauthorized` - Bearer token required (when admin auth enabled)
-- `409 Conflict` - Ledger already exists
+- `409 Conflict` - A ledger already holds the name, or a drop of the name is still in progress
 - `500 Internal Server Error` - Server error
 
 **Examples:**
@@ -2055,18 +2086,19 @@ POST /drop
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `ledger` | string | Yes | Ledger name (e.g., `"mydb"`). Any branch-qualified form (including `"mydb:main"`) is **rejected** with a `400` — use the [`POST /drop-branch`](#post-drop-branch) endpoint (or call `drop_branch` in the Rust API) to drop a single branch. |
-| `hard` | boolean | No | If `true`, delete managed storage artifacts and purge the nameservice records. Default: `false` (soft drop). |
-
-**Scope:**
-
-`/drop` operates on the **whole ledger** — every branch under the ledger name, including any retracted-but-not-purged branches. Branches are dropped leaf-first so that if the operation aborts mid-way the surviving state stays consistent (orphan parents, never dangling children). The cross-branch `@shared/dicts/` namespace is cleaned up at the very end.
+| `hard` | boolean | No | If `true`, delete the ledger's data. Default: `false` (soft drop). |
 
 **Drop Modes:**
 
-- **Soft drop** (`hard: false`, default): Marks every branch as retracted in the nameservice and preserves storage artifacts. Aliases remain reserved; normal create/load paths treat the ledger as unavailable.
-- **Hard drop** (`hard: true`): Deletes managed storage artifacts for every branch and purges the nameservice records so the name can be reused. **This is irreversible for deleted artifacts.**
+Either way, the name is free as soon as the drop returns: a new ledger can be
+created under it, and it gets storage of its own.
 
-If no ledger is found by name, the server tries the same name as a graph source on branch `main`. Graph source hard-drop cleanup is best effort; graph-source fallback responses omit `branches_dropped` and `files_deleted`.
+- **Soft drop** (`hard: false`, default): The dropped ledger keeps its data in the dropped-ledger registry, where it can be [restored](#post-droppedrestore) under its name or [purged](#post-droppedpurge). List it with [`GET /dropped`](#get-dropped).
+- **Hard drop** (`hard: true`): Deletes the ledger's data. **This is irreversible.** If deletion is interrupted, the ledger stays in the registry as `purging` and the response reports `"data": "deleting"`; purging it finishes the job.
+
+Dropping a name whose create or import has not finished rolls that create back in either mode: nothing is kept to restore, the data it wrote is deleted, and a create still running stops. A drop that meets a restore of the same name answers `409` with `err:db/LifecycleConflict`.
+
+If no ledger is found by name, the server tries the same name as a graph source on branch `main`. Graph source hard-drop cleanup is best effort; graph-source fallback responses omit `branches_dropped`, `files_deleted`, `instance`, `name_released` and `data`.
 
 **Response:**
 
@@ -2074,40 +2106,41 @@ If no ledger is found by name, the server tries the same name as a graph source 
 {
   "ledger_id": "mydb",
   "status": "dropped",
-  "files_deleted": 73,
-  "branches_dropped": ["mydb:feature-x", "mydb:dev", "mydb:main"]
+  "instance": "01JB8ZK4X5Y6Z7A8B9C0D1E2F3",
+  "name_released": true,
+  "data": "retained"
 }
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `ledger_id` | string | Ledger name (or graph source ID if the graph-source fallback handled the request) |
-| `status` | string | Aggregate status across branches. One of: `"dropped"`, `"already_retracted"`, `"not_found"` |
-| `files_deleted` | integer | Number of managed storage artifacts deleted (sum across branches + `@shared/dicts/` cleanup); omitted when zero |
-| `branches_dropped` | string[] | Per-branch `ledger_id`s that were dropped, in leaf-first order; omitted when empty |
+| `status` | string | One of: `"dropped"`, `"not_found"`, or `"already_retracted"` for a graph source already dropped |
+| `instance` | string | The dropped ledger's instance id, by which it is restored or purged |
+| `name_released` | boolean | Whether the name is free for a new ledger |
+| `data` | string | `"retained"` (soft drop), `"deleted"`, or `"deleting"` (a purge must be retried to finish) |
+| `files_deleted` | integer | Number of storage artifacts deleted; omitted when zero |
+| `branches_dropped` | string[] | Per-branch `ledger_id`s whose data was deleted, in leaf-first order; omitted when empty |
 | `warnings` | string[] | Non-fatal cleanup warnings; omitted when empty |
 
 **Status Codes:**
 - `200 OK` - Drop successful (or already dropped/not found)
 - `400 Bad Request` - Invalid request body, or any branch-qualified ledger id was supplied
 - `401 Unauthorized` - Bearer token required (when admin auth enabled)
-- `500 Internal Server Error` - Branch enumeration failed, or another unrecoverable error
+- `500 Internal Server Error` - An unrecoverable error; retrying the drop resumes it
 
 **Drop Sequence:**
 
 1. Parses input. `"mydb"` is the canonical form; any branch-qualified id (`"mydb:main"`, `"mydb:dev"`, …) returns a `400`.
-2. Enumerates every NsRecord under the ledger name (including retracted ones).
-3. Sorts branches leaf-first via the `source_branch` parent pointers.
-4. Cancels and waits for pending background indexing on each branch.
-5. For each branch (leaf-first): deletes managed storage artifacts (hard mode) and retracts (soft) or removes the NS record (hard). Hard mode uses the parent-aware drop path so child counts on surviving parents stay accurate even under partial failure.
-6. Hard mode only: wipes the cross-branch `{ledger_name}/@shared/dicts/` namespace.
-7. Disconnects every branch from the ledger cache.
+2. Cancels and waits for pending background indexing on each branch.
+3. Marks the ledger as dropping. From here it reads as absent, no branch can be created, and creating the name returns `409` until the drop finishes.
+4. Freezes every branch against writes, records the ledger in the dropped-ledger registry, removes its branch records, and frees the name. A write from anyone who loaded the ledger before the drop fails with `409`.
+5. Hard mode only: deletes the ledger's storage, every branch and its shared dictionaries, then removes the registry entry.
+6. Disconnects every branch from the ledger cache.
 
 **Idempotency:**
 
-Safe to call multiple times:
-- Returns `"already_retracted"` when every branch was already retracted (hard mode still proceeds with cleanup for these).
-- Returns `"not_found"` without touching storage when no nameservice record exists for the ledger name. Truly orphaned artifacts with no nameservice pointer are **not** swept by `/drop`; that's a separate admin concern.
+Safe to call multiple times. A drop interrupted at any step resumes when the ledger is dropped again, keeping the mode it started with. `"not_found"` is returned without touching storage when nothing holds the name.
 
 **Examples:**
 
@@ -2117,7 +2150,7 @@ curl -X POST http://localhost:8090/v1/fluree/drop \
   -H "Content-Type: application/json" \
   -d '{"ledger": "mydb"}'
 
-# Hard drop (delete every branch's artifacts + @shared/dicts - IRREVERSIBLE)
+# Hard drop (delete the ledger's data - IRREVERSIBLE)
 curl -X POST http://localhost:8090/v1/fluree/drop \
   -H "Content-Type: application/json" \
   -d '{"ledger": "mydb", "hard": true}'
@@ -2127,14 +2160,143 @@ curl -X POST http://localhost:8090/v1/fluree/drop \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer eyJ..." \
   -d '{"ledger": "mydb", "hard": true}'
-
-# Backwards-compatible form (accepted with a warning; prefer the bare name)
-curl -X POST http://localhost:8090/v1/fluree/drop \
-  -H "Content-Type: application/json" \
-  -d '{"ledger": "mydb:main"}'
 ```
 
-### GET /context/{ledger...}
+### GET /dropped
+
+List dropped ledgers held in the registry, most recently dropped first.
+
+**URL:**
+```
+GET /dropped
+```
+
+**Authentication:** Admin-protected, like [`POST /drop`](#post-drop).
+
+**Response:**
+
+```json
+{
+  "dropped": [
+    {
+      "instance": "01JB8ZK4X5Y6Z7A8B9C0D1E2F3",
+      "name": "mydb",
+      "dropped_at": 1790467200000,
+      "state": "dropped",
+      "branches": ["main", "dev"]
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `instance` | string | Restore or purge the ledger by this id |
+| `name` | string | The name it was dropped under |
+| `dropped_at` | integer | Milliseconds since the Unix epoch |
+| `state` | string | `"dropped"`; `"restoring"` or `"purging"` when that operation was interrupted and must be retried |
+| `branches` | string[] | Its branches when it was dropped, not counting branches dropped before it |
+
+### POST /dropped/restore
+
+Restore a soft-dropped ledger under the name it was dropped under, with the
+data it had. A branch that was dropped before its ledger comes back dropped.
+A writer that loaded the ledger before it was dropped stays refused: its
+commits fail with `409`, as they do against a ledger that reuses the name.
+
+**URL:**
+```
+POST /dropped/restore
+```
+
+**Authentication:** Admin-protected.
+
+**Request Body:**
+
+```json
+{ "instance": "01JB8ZK4X5Y6Z7A8B9C0D1E2F3" }
+```
+
+**Response:** the restored ledger, in the shape of a [`GET /dropped`](#get-dropped) entry.
+
+**Status Codes:**
+- `200 OK` - Restored
+- `400 Bad Request` - `instance` is not a valid instance id
+- `404 Not Found` - No dropped ledger has this instance id
+- `409 Conflict` - Another ledger now holds the name; the dropped ledger stays in the registry. Restoring under a different name is not supported yet.
+
+### POST /dropped/purge
+
+Delete a dropped ledger's data and remove it from the registry. Resumes a
+purge, or a hard drop, whose deletion was interrupted.
+
+**URL:**
+```
+POST /dropped/purge
+```
+
+**Authentication:** Admin-protected.
+
+**Request Body:**
+
+```json
+{ "instance": "01JB8ZK4X5Y6Z7A8B9C0D1E2F3" }
+```
+
+**Response:** as for [`POST /drop`](#post-drop), with `status` `"purged"`.
+`"data": "deleting"` means some deletions failed; purge again to finish.
+
+**Status Codes:**
+- `200 OK` - Purged
+- `400 Bad Request` - `instance` is not a valid instance id
+- `404 Not Found` - No dropped ledger has this instance id
+
+### POST /dropped/sweep
+
+Delete the storage folders that no ledger and no dropped ledger owns. These
+hold files written by a writer that was still running when its ledger was
+purged, and the data of a create that never finished. Live and dropped
+ledgers are never touched, nor is data stored under a ledger's name by
+versions before instance folders.
+
+Lists the whole store. A peer forwards the request to the transaction server,
+whose nameservice knows every ledger.
+
+**URL:**
+```
+POST /dropped/sweep
+```
+
+**Authentication:** Admin-protected.
+
+**Request Body (optional):**
+
+```json
+{ "dry_run": true }
+```
+
+`dry_run` reports what would be deleted and deletes nothing. It defaults to
+`false`.
+
+**Response:**
+
+```json
+{
+  "dry_run": false,
+  "orphans": [
+    { "root": "oldledger/@01JB8ZK4X5Y6Z7A8B9C0D1E2F3", "files": 1 }
+  ],
+  "files_deleted": 1
+}
+```
+
+`warnings` is present when some deletions failed; sweep again to retry them.
+
+**Status Codes:**
+- `200 OK` - Swept (or, on a dry run, reported)
+- `400 Bad Request` - Invalid body
+
+### GET /context/\{ledger...\}
 
 Get the default JSON-LD context for a ledger.
 
@@ -2172,7 +2334,7 @@ If no default context has been set, `"@context"` is `null`.
 curl http://localhost:8090/v1/fluree/context/mydb:main
 ```
 
-### PUT /context/{ledger...}
+### PUT /context/\{ledger...\}
 
 Replace the default JSON-LD context for a ledger.
 
@@ -2307,7 +2469,7 @@ curl -X POST http://localhost:8090/v1/fluree/branch \
   -d '{"ledger": "mydb", "branch": "q2", "at": "time:2026-07-01T00:00:00Z"}'
 ```
 
-### GET /branch/{ledger-name}
+### GET /branch/\{ledger-name\}
 
 List all non-retracted branches for a ledger.
 
@@ -2395,7 +2557,7 @@ POST /drop-branch
 **Behavior:**
 
 - **Cannot drop `main`**: Returns 400 Bad Request.
-- **Leaf branch** (no children): Fully drops — deletes storage artifacts, purges NsRecord, decrements parent's child count. If the parent was previously retracted and its child count reaches 0, the parent is cascade-dropped too.
+- **Leaf branch** (no children): Fully drops — deletes storage artifacts, purges NsRecord, and unlists the branch, which takes it off its parent's child count. If the parent was previously retracted and its child count reaches 0, the parent is cascade-dropped too.
 - **Branch with children** (`branches > 0`): Retracted (hidden from listings, rejects new transactions) but storage is preserved for children. When the last child is eventually dropped, the retracted parent is cascade-purged automatically.
 
 **Status codes:**
@@ -2675,7 +2837,7 @@ curl -X POST http://localhost:8090/v1/fluree/merge \
   -d '{"ledger": "mydb", "source": "dev", "target": "main", "strategy": "take-source"}'
 ```
 
-### GET /merge-preview/{ledger-name}
+### GET /merge-preview/\{ledger-name\}
 
 Read-only preview of merging a source branch into a target branch. Returns the rich diff — ahead/behind commit summaries, conflict keys, and fast-forward eligibility — without mutating any nameservice or content store state.
 
@@ -2813,7 +2975,7 @@ curl "http://localhost:8090/v1/fluree/merge-preview/mydb?source=dev&include_chan
 curl "http://localhost:8090/v1/fluree/merge-preview/mydb?source=dev&include_changes=true&changes_after_subject=http%3A%2F%2Fexample.org%2Fns%2Falice"
 ```
 
-### GET /info/{ledger-id}
+### GET /info/\{ledger-id\}
 
 Get ledger metadata. Used by the CLI for `info`, `push`, `pull`, and `clone`.
 
@@ -2897,7 +3059,47 @@ curl "http://localhost:8090/v1/fluree/info/mydb:main" \
   -H "Authorization: Bearer eyJ..."
 ```
 
-### GET /exists/{ledger-id}
+### GET /retention/\{ledger-id\}
+
+A branch's [TTL](../transactions/ttl.md) retention status: whether it is registered for expiration processing, the commit its retention input is honored from, how far the worker has read its commits, scheduled and expired counts, the next due time, and problems that block or degrade processing.
+
+**URL:**
+```
+GET /retention/{ledger-id}
+```
+
+**Response:**
+
+```json
+{
+  "ledgerId": "mydb:main",
+  "active": true,
+  "registration": {
+    "activeSinceT": 12,
+    "watermarkT": 40,
+    "schedule": "bafy...",
+    "nextDueMs": 1792584000000,
+    "pending": 18,
+    "lastPassMs": 1792580412000,
+    "expiredTotal": 351,
+    "retries": 2
+  },
+  "maintenanceRunning": true,
+  "overdue": 0,
+  "removals": 0
+}
+```
+
+`active` is `false` (and `registration` absent) for a ledger that never wrote a lifetime or configured one. `maintenanceRunning` and `overdue` describe the node that answers: in a cluster, ask the leader.
+
+A ledger with [history retention](../transactions/history-retention.md#status) also reports `registration.journal`: its `f:noHistory` rules and removals, never the removed values. `removals` counts the journal's removals. The removals themselves, and each [erasure](../transactions/permanent-erasure.md#status) job's requester, commits, properties and last error, are audit data: they are shown only to a token with the `fluree.ledger.audit.*` permission for the ledger, on a server without data authentication too (see [audit scopes](../security/authentication.md#scope-claims)). Other readers get the counts, stages and timings.
+
+**Status Codes:**
+- `200 OK` - Ledger found
+- `401 Unauthorized` - Authentication required
+- `404 Not Found` - Ledger not found
+
+### GET /exists/\{ledger-id\}
 
 Check if a ledger exists in the nameservice.
 
@@ -3041,8 +3243,10 @@ Server-Sent Events (SSE) stream of nameservice changes for ledgers and graph sou
 
 | Event | Description |
 |-------|-------------|
-| `ns-record` | A ledger or graph source was published/updated |
-| `ns-retracted` | A ledger or graph source was deleted |
+| `ns-record` | A ledger or graph source was created, restored or updated. A ledger's record carries its `instance` |
+| `ns-retracted` | A ledger or graph source was dropped. A ledger's retraction carries the `instance` it belonged to when known |
+| `ns-refresh` | A ledger's stored history changed without its heads moving (a permanent erasure published, or a purge rewrote its index): a state cached of it is stale. Carries `erasures`, the server's erasure generation |
+| `snapshot-complete` | The snapshot sent on connecting is complete; live events follow. A resource in scope it did not name was dropped. Carries `erasures` when the server holds erasures: one other than last seen means a refresh was missed |
 
 **Authentication:** Configurable via `--events-auth-mode none|optional|required`. See [Query peers and replication](../operations/query-peers.md) for full details including auth configuration, event payloads, and peer subscription setup.
 
@@ -3519,7 +3723,8 @@ POST {api_base_url}/delta/map
 | `branch` | string | Branch name (default: `main`) |
 | `s3_region`, `s3_endpoint`, `s3_path_style` | string, string, bool | S3 options. `s3_endpoint` is guarded against the link-local/metadata range. Credentials come from the server's environment or role. |
 | `azure_tenant_id`, `azure_client_id` | string | Microsoft Entra service principal for `abfss://` locations. Omit all Azure fields to use the server's ambient Azure credentials. |
-| `azure_client_secret_env` / `azure_client_secret` | string | The principal's secret: the name of a server environment variable holding it (not stored), or a literal (stored with the graph source). Exactly one, with the two fields above. |
+| `azure_client_secret_env` / `azure_client_secret` | string | The principal's secret: the name of a server environment variable holding it (not stored), or a literal (stored with the graph source). |
+| `azure_client_certificate_env` | string | Instead of a secret, for a principal that signs in with a certificate: the name of a server environment variable holding PEM text with the certificate and its unencrypted RSA private key (not stored). A literal `azure_client_certificate` (or `io.azure.certificate`) is refused: the key would leave its holder and be stored with the source. Exactly one secret or certificate field, with the two fields above. |
 | `unity_uri` | string | Databricks workspace URL. Tables without a `tables` entry are then named in Unity Catalog (`catalog.schema.table`), which places each and issues, and renews, its credentials. Excludes `root`. Guarded against internal hosts |
 | `unity_catalog`, `unity_schema` | string | Complete a mapped table name of fewer than three parts |
 | `oauth2_client_id`, `oauth2_client_secret_env` / `oauth2_client_secret` | string | A Databricks service principal: its application id, and its OAuth secret as the name of a server environment variable (not stored; must be listed in `FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS`) or a literal (stored) |
@@ -3530,7 +3735,7 @@ POST {api_base_url}/delta/map
 | `delete_column`, `delete_values` | string, array | Materialization: the column and values that mark a row as deleted, as on `/iceberg/map`. With either this or `order_by`, a key's latest change replaces its subject whole; a change feed's deletes retract in either mode. See [Delta → Materialization](../graph-sources/delta.md#materialization). |
 | `order_by` | string | Materialization: an integer, date or timestamp column that orders one key's rows within a table version, and the rows the table still holds for a key a delete touched |
 
-The catalog and storage fields may instead be given structured, as the stored config spells them: `unity` (`{"uri", "catalog", "schema", "auth"}`, its `auth` a bearer or OAuth2 client credentials as on [`iceberg/map`](#iceberg-connection), an OAuth2 `auth` with no `scope` asking for `all-apis` as the flat form does) and `io` (`{"s3_region", "s3_endpoint", "s3_path_style", "azure"}`, `azure` being `{"type": "client_secret", "tenant_id", "client_id", "client_secret"}`). Not both forms at once. Every environment variable a request names, `azure_client_secret_env` included, must be listed in `FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS`. An unknown field, a catalog field without `unity_uri`, a partial Azure principal and two ways to authenticate are refused with `400` (`err:api/InvalidGraphSourceConfig`).
+The catalog and storage fields may instead be given structured, as the stored config spells them: `unity` (`{"uri", "catalog", "schema", "auth"}`, its `auth` a bearer or OAuth2 client credentials as on [`iceberg/map`](#iceberg-connection), an OAuth2 `auth` with no `scope` asking for `all-apis` as the flat form does) and `io` (`{"s3_region", "s3_endpoint", "s3_path_style", "azure"}`, `azure` being `{"type": "client_secret", "tenant_id", "client_id", "client_secret"}` or `{"type": "client_certificate", "tenant_id", "client_id", "certificate"}`). Not both forms at once. Every environment variable a request names, `azure_client_secret_env` and `azure_client_certificate_env` included, must be listed in `FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS`. An unknown field, a catalog field without `unity_uri`, a partial Azure principal and two ways to authenticate are refused with `400` (`err:api/InvalidGraphSourceConfig`).
 
 **Response:**
 
@@ -3755,6 +3960,70 @@ List the tracking worker's jobs and cumulative stats.
 ```
 ## Admin Endpoints
 
+### POST /index
+
+Bring a ledger's index up to date: index its pending commits, then fold the delta that writes to small shared named graphs leave into the index (see [Indexing defaults](../ledger-config/setting-groups.md#indexing-defaults)). Meant for deployments with no long-running indexer, such as a function run on a schedule; a long-running server does the same for an idle ledger on its indexer's periodic tick. With nothing to do it costs a nameservice lookup and one index root read. Admin-protected — requires the admin Bearer token when admin auth is enabled.
+
+The request returns when both steps are done. Where the server indexes in the background, the build runs there and the request waits for it. In peer mode, the request is forwarded to the transaction server.
+
+**URL:**
+```
+POST /index
+```
+
+**Request Body:**
+
+```json
+{
+  "ledger": "mydb:main"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `ledger` | string | Ledger alias (`name` or `name:branch`). Required. |
+| `compact` | bool | Fold the shared graphs' delta in once the index is current. Default `true`. |
+| `timeout-ms` | integer | Wait at most this long for the build. Unset waits until it finishes. |
+
+**Example:**
+
+```bash
+curl -X POST http://localhost:8090/v1/fluree/index \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <admin-token>' \
+  -d '{"ledger": "mydb:main"}'
+```
+
+**Response:**
+
+```json
+{
+  "ledger_id": "mydb:main",
+  "index_t": 42,
+  "root_id": "fluree:cid:bafy…",
+  "built": true,
+  "compacted": true
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `ledger_id` | Ledger alias the call ran against |
+| `index_t` | Transaction time the index covers after the call |
+| `root_id` | ContentId of the current index root; absent if the ledger has none |
+| `built` | The call indexed pending commits |
+| `compacted` | The call folded the delta into the index. A compaction keeps the index `t` and the data the same; only the layout changes. It is skipped while an index build is queued or running, and a later call sees the delta. |
+
+**Status Codes:**
+- `200 OK` — the index is current (including when there was nothing to do)
+- `400 Bad Request` — missing/invalid `ledger`
+- `401/403` — admin auth required
+- `404 Not Found` — ledger does not exist
+- `504 Gateway Timeout` — the build did not finish within `timeout-ms`
+- `500 Internal Server Error` — indexing failed
+
+From the CLI, `fluree index <ledger>` does the same; through the Rust API, `Fluree::maintain_index`.
+
 ### POST /reindex
 
 Trigger a full manual reindex for a ledger. Walks the entire commit chain and rebuilds the binary index from scratch using the server's configured indexer settings. Admin-protected — requires the admin Bearer token when admin auth is enabled.
@@ -3824,6 +4093,102 @@ curl -X POST http://localhost:8090/v1/fluree/reindex \
 - `500 Internal Server Error` — reindex failed
 
 When triggering indexing through the Rust API instead, see `Fluree::reindex` and `ReindexOptions`. For background incremental indexing (which runs automatically as commits are made), see [Background indexing](../indexing-and-search/background-indexing.md).
+
+### POST /remove/\{ledger-id\}
+
+Remove selected occurrences of facts from what a ledger serves, now and in history. See [History retention](../transactions/history-retention.md#targeted-removal). Admin-protected; the admin token's identity is recorded with each removal (`requester` in the journal, which only auditors see). In a cluster the request is forwarded to the leader.
+
+**URL:**
+```
+POST /remove/{ledger-id}
+```
+
+**Request Body:**
+
+```json
+{
+  "matching": [
+    {
+      "subject": "https://example.org/alice",
+      "predicate": "https://example.org/email",
+      "object": "alice@old.example"
+    }
+  ],
+  "occurrences": [{ "commit": "bafy...", "slot": 3 }]
+}
+```
+
+Either list may be empty. `matching[].graph` names a graph (absent for the default graph). `matching[].object` takes a JSON string (an `xsd:string`), number (under any numeric datatype) or boolean, `{"@id": ...}` for a reference, or a value object with `@type` (an absolute datatype IRI, `@json`, or an `xsd:` or `rdf:` compact IRI; selectors take no `@context`) or `@language`; it selects every value when absent. A removal cannot be undone, so a body with a field the server does not know, or a `null` object, is refused with `400` rather than read as "every value".
+
+**Response:**
+
+```json
+{
+  "requestId": "removal-5d1e...",
+  "scopeT": 41,
+  "manifest": [{ "commit": "bafy...", "slot": 3 }],
+  "retractedT": 42,
+  "generation": 4
+}
+```
+
+`retractedT` is the commit that retracted occurrences still current, if any. In a cluster, `unacknowledgedReplicas` lists replicas that had not applied the removal when the request returned.
+
+**Status Codes:**
+- `200 OK` - Removed
+- `401 Unauthorized` - Admin token required
+- `404 Not Found` - Ledger not found, or nothing in its history matches the request
+
+### POST /erase/\{ledger-id\}
+
+Permanently erase selected occurrences from the commits that hold them, under a zero-knowledge proof. See [Permanent erasure](../transactions/permanent-erasure.md). Admin-protected; the admin token's identity is recorded as the requester. In a cluster the request is forwarded to the leader.
+
+**URL:**
+```
+POST /erase/{ledger-id}
+```
+
+**Request Body:**
+
+```json
+{
+  "matching": [
+    {
+      "subject": "https://example.org/alice",
+      "predicate": "https://example.org/email",
+      "object": "alice@example.org"
+    }
+  ],
+  "occurrences": [{ "commit": "bafy...", "slot": 3 }],
+  "signatures": "verify"
+}
+```
+
+`matching` and `occurrences` select occurrences as `POST /remove/{ledger-id}` does. `signatures` is `verify` (the default: the proof verifies a signed commit's signatures) or `expose` (faster for signed commits, at a privacy cost; see [Signatures](../transactions/permanent-erasure.md#signatures)).
+
+**Response:**
+
+```json
+{
+  "requestId": "erasure-3f1c...",
+  "manifest": [{ "commit": "bafy...", "slot": 4 }, { "commit": "bafy...", "slot": 0 }],
+  "commits": 2,
+  "authorizedT": 43,
+  "stage": "proving",
+  "removals": [{ "ledgerId": "people:main", "removal": { "requestId": "removal-...", "...": "..." } }]
+}
+```
+
+The request returns once the occurrences are removed from what every branch serves and the job is recorded; proving and publishing run in the background. Follow the job in `GET /retention/{ledger-id}`. Repeating a request returns the same job.
+
+**Status Codes:**
+- `200 OK` - Accepted (or already accepted)
+- `400 Bad Request` - A malformed selector or commit id
+- `401 Unauthorized` - Admin token required
+- `404 Not Found` - Ledger not found, or nothing in its history matches the request
+- `409 Conflict` - A triple term on a ledger holding the commits spells an erased fact, or branches kept being created while the request was accepted (retry)
+- `422 Unprocessable Entity` - An affected commit cannot be erased: not a v4 SHA2-256 commit, or more than 50,000 operations. The occurrences are still removed from what the ledger serves.
+- `501 Not Implemented` - Erasure is unavailable here: memory or S3 storage, a query peer, no prover of this release, or erasure disabled
 
 ### POST /sweep
 
@@ -3927,6 +4292,71 @@ POST /sweep/plan
 
 From the CLI, use `fluree sweep <ledger> --dry-run`.
 
+### Reasoning indexes
+
+Register a reasoning program on a branch and maintain its
+[reasoning index](../query/materialized-reasoning.md). All four routes take a
+JSON body, are admin-protected, and run where the ledger's writes do: a peer
+forwards them to the transaction server.
+
+| Route | Body | Does |
+|-------|------|------|
+| `POST /reasoning-indexes/register` | `{"ledger", "program"}` | Registers `program` (the reasoning keys a query would carry, plus an optional `graph`) and returns its `indexId`. A program the branch already has an active index for returns that index. Builds nothing. |
+| `POST /reasoning-indexes/refresh` | `{"ledger", "indexId"?}` | Brings the index, or every active index of the branch, to the branch's current commit, and deletes the files of indexes retired longer ago than the retention window. |
+| `POST /reasoning-indexes/list` | `{"ledger"}` | Returns the branch's indexes: each registration, its state and its published head. |
+| `POST /reasoning-indexes/retire` | `{"ledger", "indexId"}` | Stops the index from being served or refreshed. |
+
+**Example:**
+
+```bash
+curl -X POST http://localhost:8090/v1/fluree/reasoning-indexes/register \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <admin-token>' \
+  -d '{"ledger": "mydb:main", "program": {"reasoning": "owl2rl"}}'
+# => {"ledger": "mydb:main", "indexId": "01JC..."}
+
+curl -X POST http://localhost:8090/v1/fluree/reasoning-indexes/refresh \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <admin-token>' \
+  -d '{"ledger": "mydb:main"}'
+```
+
+A refresh answers with one result per index, each naming what it did in
+`outcome`:
+
+```json
+{
+  "ledger": "mydb:main",
+  "results": [
+    {
+      "indexId": "01JC...",
+      "outcome": "published",
+      "generation": 1,
+      "kind": "rebuild",
+      "basisT": 12,
+      "stats": {"derivedOnly": 4, "derivedTotal": 4, "added": 4, "removed": 0, "closure": "full"}
+    }
+  ]
+}
+```
+
+The other outcomes are `current`, `failed`, `discarded`, `throttled`,
+`deferred`, `inFlight` and `newerEngine`; see
+[Refreshing](../query/materialized-reasoning.md#refreshing). A refresh that
+publishes nothing is still a `200`: read `outcome`.
+
+`list` adds `maintenanceFailures`, keyed by index id: the reason, attempt
+count, failure time and retry time of each refresh this server last failed.
+
+**Status Codes:**
+- `200 OK` — the request ran; for a refresh, see each result's `outcome`
+- `400 Bad Request` — invalid JSON, a malformed `indexId`, or a program that does not validate
+- `401/403` — admin auth required
+- `404 Not Found` — the ledger, or the index, does not exist
+
+From the CLI, [`fluree reasoning-indexes`](../cli/reasoning-indexes.md) does
+the same.
+
 ### POST /export/*ledger
 
 Return ledger data as RDF in the requested format (Turtle, N-Triples, N-Quads, TriG, or JSON-LD). Server-side equivalent of `fluree export`.
@@ -3987,7 +4417,7 @@ The raw RDF for the requested format. The reference server today buffers the ful
 
 ## Admin Authentication
 
-Administrative endpoints (`/create`, `/drop`, `/reindex`, branch operations, and Iceberg mapping when enabled) can be protected with Bearer token authentication.
+Administrative endpoints (`/create`, `/drop`, `/index`, `/reindex`, `/sweep`, branch operations, and Iceberg mapping when enabled) can be protected with Bearer token authentication.
 
 ### Configuration
 

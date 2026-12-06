@@ -262,13 +262,18 @@ with two adjustments, because D has nowhere to hold identity records:
 matters for `f:query` rules — and those cannot run against a virtual source
 anyway. See [Iceberg → Access policy](../graph-sources/iceberg.md#access-policy).
 
-One merge subtlety: an identity counts as a request policy input,
-so under the default `f:overrideControl` (`f:OverrideAll`) the
-request's options take precedence and the config's
-`f:defaultAllow` is **not** merged for identity-carrying requests
-(same long-standing contract as same-ledger reads). Send the
-`fluree-default-allow` header explicitly, or set a stricter
-override control if the config should always win.
+The source records which ledger its model was when it was registered. If
+that ledger is dropped and another created under its name, queries against
+the source fail with `409` (`err:db/GraphSourceSuspended`) instead of
+applying the new ledger's policies.
+
+An identity-carrying request that leaves `default-allow` unset
+gets the config's `f:defaultAllow`, as on a same-ledger read. One
+that sets it may always narrow with `false`; `true` is refused
+with a 400 unless the config sets `f:defaultAllow true` or its
+policy group names an `f:overrideControl` that lets the request
+override (see [Override
+control](../ledger-config/override-control.md#policy-fpolicydefaults)).
 
 ## Cross-ledger uniqueness constraints
 
@@ -465,10 +470,12 @@ Specifics:
   ns_registry sees the IRIs the transaction is introducing
   (e.g., `ex:Person` declared by the same tx the shape is
   validating), which the pre-stage snapshot doesn't.
-- IRIs the staged registry has never seen are dropped silently —
-  M-only IRIs can't apply to data D doesn't have, and
-  allocating a fresh namespace code for an M-only term would
-  introduce namespace churn into D for no benefit.
+- An IRI in a namespace D holds no data under — M's own
+  namespace for its shapes, say — is encoded without adding to
+  D's namespace table. It matches no data in D until D writes
+  something under that namespace: a class with no instances, a
+  path with no values, a value no node carries, a literal in a
+  datatype D has never written.
 - Inline `opts.shapes` layers **additively** on top of the
   cross-ledger source: both shape sets enforce. See
   [Cookbook: SHACL validation — Inline shapes per
@@ -719,8 +726,9 @@ clients can branch on the specific failure.
 
 There is no explicit invalidation channel. The cache key includes
 the model ledger's head at the time of capture, its `t` and head
-commit id, so new commits to M, and a new ledger created under M's
-name after a drop, produce new cache keys automatically. The next request after M advances captures the
+commit id, and its instance, so new commits to M, and a new ledger
+created under M's name after a drop, produce new cache keys
+automatically. The next request after M advances captures the
 new head; older entries age out under the cache's LRU/TinyLFU
 policy. This holds across servers sharing the storage and
 nameservice: one whose ledger cache still holds a dropped M enforces
@@ -735,6 +743,14 @@ If M is dropped while D references it, the next request against
 D that needs governance from M fails closed with
 `ModelLedgerMissing`. D isn't proactively notified — the
 failure surface is the next request.
+
+`f:ledger` names a ledger, not one incarnation of it. If another
+ledger is later created under M's name, its artifacts govern D
+from the next request, so creating a ledger under a model
+ledger's name is as privileged as writing to the model ledger.
+A [virtual graph source](#virtual-graph-sources-iceberg--sql) is
+the exception: it records the model ledger it was registered
+with.
 
 ## Related
 

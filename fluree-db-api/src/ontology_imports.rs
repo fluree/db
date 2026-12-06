@@ -32,11 +32,12 @@
 //!
 //! # Caching
 //!
-//! The bundle is cached keyed by `(ledger_id, to_t, starting_g_id,
-//! follow_imports)` via a process-global [`SchemaBundleCache`]. Because
-//! ledger config lives in the config graph (g_id=2) of the same ledger,
-//! any config change advances `t` and naturally invalidates older cache
-//! entries; no explicit invalidation is needed.
+//! The bundle is cached keyed by the [`ReadState`](fluree_db_core::ReadState)
+//! the query reads, its starting graph and whether it follows imports, via a
+//! process-global [`SchemaBundleCache`]. Because ledger config lives in the
+//! config graph (g_id=2) of the same ledger, any config change moves the
+//! state and naturally invalidates older cache entries; no explicit
+//! invalidation is needed.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -67,6 +68,9 @@ use crate::error::{ApiError, Result};
 pub struct ResolvedSchemaBundle {
     /// Ledger the bundle was resolved against.
     pub ledger_id: Arc<str>,
+    /// The state the closure was walked in, `None` when it has no name: its
+    /// flakes are then not kept.
+    pub state: Option<fluree_db_core::ReadState>,
     /// Logical `t` at which the closure was walked.
     pub to_t: i64,
     /// Deduplicated graph IDs in BFS discovery order; the starting graph
@@ -92,29 +96,31 @@ pub struct ResolvedSchemaBundle {
 ///   carries a `f:trustPolicy` / `f:rollbackGuard` — see
 ///   [`resolve_local_graph_source`] for the full list of enforced invariants.
 pub async fn resolve_schema_bundle(
-    snapshot: &LedgerSnapshot,
-    overlay: &dyn OverlayProvider,
-    to_t: i64,
+    db: GraphDbRef<'_>,
     reasoning: &ReasoningDefaults,
 ) -> Result<Option<Arc<ResolvedSchemaBundle>>> {
     let Some(schema_source) = reasoning.schema_source.as_ref() else {
         return Ok(None);
     };
+    let (snapshot, overlay, to_t) = (db.snapshot, db.overlay, db.t);
 
     let starting_g_id = resolve_local_graph_source(snapshot, schema_source, to_t)?;
 
     let follow_imports = reasoning.follow_owl_imports.unwrap_or(false);
 
-    // Cache lookup — keyed on (ledger_id, to_t, starting_g_id). Different
-    // `follow_owl_imports` / import-map settings change `t` (because config
-    // is transactional) so they don't need separate key dimensions.
-    let cache_key = SchemaBundleCacheKey {
+    // Import-map settings live in the config graph, so a change to them
+    // moves the state and needs no key dimension of its own.
+    let state = fluree_db_core::ReadState::of(db).ok();
+    let cache_key = state.map(|state| SchemaBundleCacheKey {
         ledger_id: Arc::from(snapshot.ledger_id.as_str()),
-        to_t,
+        state,
         starting_g_id,
         follow_imports,
-    };
-    if let Some(cached) = global_schema_bundle_cache().get(&cache_key) {
+    });
+    if let Some(cached) = cache_key
+        .as_ref()
+        .and_then(|key| global_schema_bundle_cache().get(key))
+    {
         refuse_dropped_sources(snapshot, to_t, &cached.sources)?;
         return Ok(Some(cached));
     }
@@ -141,10 +147,13 @@ pub async fn resolve_schema_bundle(
 
     let bundle = Arc::new(ResolvedSchemaBundle {
         ledger_id: Arc::from(snapshot.ledger_id.as_str()),
+        state,
         to_t,
         sources,
     });
-    global_schema_bundle_cache().insert(cache_key, bundle.clone());
+    if let Some(key) = cache_key {
+        global_schema_bundle_cache().insert(key, bundle.clone());
+    }
 
     Ok(Some(bundle))
 }
@@ -391,15 +400,16 @@ async fn scan_owl_imports_in_graph(
 
 /// Cache key for [`SchemaBundleCache`].
 ///
-/// `to_t` naturally captures config changes (the config graph lives in the
-/// same ledger, so any config edit advances `t`). No separate "config
-/// version" dimension is needed.
+/// The state captures config changes (the config graph lives in the same
+/// ledger, so any config edit moves it). No separate "config version"
+/// dimension is needed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SchemaBundleCacheKey {
     /// Ledger the bundle was resolved against.
     pub ledger_id: Arc<str>,
-    /// Query "as-of" `t`.
-    pub to_t: i64,
+    /// What the query reads. A `t` names a commit on one line of history
+    /// only: a rebased branch reaches it again on another commit.
+    pub state: fluree_db_core::ReadState,
     /// The `f:schemaSource` starting `GraphId`. Per-graph overrides can
     /// point different queries at different schema sources in the same
     /// ledger, so we key separately.
@@ -442,8 +452,8 @@ impl SchemaBundleCache {
         self.inner.insert(key, bundle);
     }
 
-    /// Clear the cache. Intended for tests only.
-    #[cfg(test)]
+    /// Drop every cached bundle: a purge's, whose released indexes may have
+    /// supplied one.
     pub fn clear(&self) {
         self.inner.invalidate_all();
         self.inner.run_pending_tasks();
@@ -469,13 +479,14 @@ pub fn global_schema_bundle_cache() -> &'static SchemaBundleCache {
 
 /// Cache key for [`SchemaBundleFlakesCache`].
 ///
-/// Derived directly from a [`ResolvedSchemaBundle`]: same `(ledger_id, to_t)`
-/// lifetime as the bundle cache, plus the resolved source graph list so two
-/// bundles resolving to the same sources share materialized flakes.
+/// Derived directly from a [`ResolvedSchemaBundle`]: the same state as the
+/// bundle cache, plus the resolved source graph list so two bundles
+/// resolving to the same sources share materialized flakes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SchemaBundleFlakesCacheKey {
     pub ledger_id: Arc<str>,
-    pub to_t: i64,
+    /// See [`SchemaBundleCacheKey::state`].
+    pub state: fluree_db_core::ReadState,
     pub sources: Vec<GraphId>,
 }
 
@@ -520,7 +531,7 @@ impl SchemaBundleFlakesCache {
         self.inner.insert(key, flakes);
     }
 
-    #[cfg(test)]
+    /// Drop every cached bundle's flakes, as [`SchemaBundleCache::clear`].
     pub fn clear(&self) {
         self.inner.invalidate_all();
         self.inner.run_pending_tasks();
@@ -551,12 +562,15 @@ pub async fn get_or_build_schema_bundle_flakes(
     overlay: &dyn OverlayProvider,
     bundle: &ResolvedSchemaBundle,
 ) -> Result<Arc<fluree_db_query::schema_bundle::SchemaBundleFlakes>> {
-    let key = SchemaBundleFlakesCacheKey {
+    let key = bundle.state.map(|state| SchemaBundleFlakesCacheKey {
         ledger_id: bundle.ledger_id.clone(),
-        to_t: bundle.to_t,
+        state,
         sources: bundle.sources.clone(),
-    };
-    if let Some(cached) = global_schema_bundle_flakes_cache().get(&key) {
+    });
+    if let Some(cached) = key
+        .as_ref()
+        .and_then(|key| global_schema_bundle_flakes_cache().get(key))
+    {
         return Ok(cached);
     }
 
@@ -569,14 +583,16 @@ pub async fn get_or_build_schema_bundle_flakes(
     .await
     .map_err(|e| ApiError::OntologyImport(format!("failed to materialize schema bundle: {e}")))?;
     let flakes = Arc::new(flakes);
-    global_schema_bundle_flakes_cache().insert(key, flakes.clone());
+    if let Some(key) = key {
+        global_schema_bundle_flakes_cache().insert(key, flakes.clone());
+    }
     Ok(flakes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluree_db_core::ledger_config::{OntologyImportBinding, OverrideControl};
+    use fluree_db_core::ledger_config::OntologyImportBinding;
 
     fn make_reasoning(
         schema_source: Option<GraphSourceRef>,
@@ -591,7 +607,7 @@ mod tests {
             max_facts: None,
             max_seconds: None,
             max_memory_mb: None,
-            override_control: OverrideControl::default(),
+            override_control: None,
         }
     }
 
@@ -599,9 +615,12 @@ mod tests {
     async fn no_schema_source_returns_none() {
         let snapshot = LedgerSnapshot::genesis("test:a");
         let reasoning = make_reasoning(None, None, Vec::new());
-        let bundle = resolve_schema_bundle(&snapshot, &fluree_db_core::NoOverlay, 0, &reasoning)
-            .await
-            .unwrap();
+        let bundle = resolve_schema_bundle(
+            GraphDbRef::new(&snapshot, 0, &fluree_db_core::NoOverlay, 0),
+            &reasoning,
+        )
+        .await
+        .unwrap();
         assert!(bundle.is_none());
     }
 
@@ -619,9 +638,12 @@ mod tests {
             None,
             Vec::new(),
         );
-        let err = resolve_schema_bundle(&snapshot, &fluree_db_core::NoOverlay, 0, &reasoning)
-            .await
-            .unwrap_err();
+        let err = resolve_schema_bundle(
+            GraphDbRef::new(&snapshot, 0, &fluree_db_core::NoOverlay, 0),
+            &reasoning,
+        )
+        .await
+        .unwrap_err();
         match err {
             ApiError::OntologyImport(msg) => {
                 assert!(
@@ -647,10 +669,13 @@ mod tests {
             None,
             Vec::new(),
         );
-        let bundle = resolve_schema_bundle(&snapshot, &fluree_db_core::NoOverlay, 0, &reasoning)
-            .await
-            .unwrap()
-            .expect("bundle");
+        let bundle = resolve_schema_bundle(
+            GraphDbRef::new(&snapshot, 0, &fluree_db_core::NoOverlay, 0),
+            &reasoning,
+        )
+        .await
+        .unwrap()
+        .expect("bundle");
         assert_eq!(bundle.sources, vec![DEFAULT_GRAPH_ID]);
     }
 
@@ -668,9 +693,12 @@ mod tests {
             None,
             Vec::new(),
         );
-        let err = resolve_schema_bundle(&snapshot, &fluree_db_core::NoOverlay, 0, &reasoning)
-            .await
-            .unwrap_err();
+        let err = resolve_schema_bundle(
+            GraphDbRef::new(&snapshot, 0, &fluree_db_core::NoOverlay, 0),
+            &reasoning,
+        )
+        .await
+        .unwrap_err();
         match err {
             ApiError::OntologyImport(msg) => {
                 assert!(msg.contains("not a named graph"), "unexpected: {msg}");

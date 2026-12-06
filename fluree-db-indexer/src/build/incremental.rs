@@ -16,6 +16,7 @@
 //! 4. **Dict updates**: Update reverse trees + forward packs for new subjects/strings
 //! 5. **Root assembly**: `IncrementalRootBuilder` → encode → CAS write → publish
 
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -25,20 +26,22 @@ use fluree_db_binary_index::format::branch::LeafEntry;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::format::run_record_v2::{cmp_v2_for_order, RunRecordV2};
 use fluree_db_binary_index::{BinaryPrevIndexRef, LeafletCache};
-use fluree_db_core::{ContentId, ContentKind, ContentStore};
+use fluree_db_core::{ContentBytes, ContentId, ContentKind, ContentStore};
 use futures::stream::{self, StreamExt, TryStreamExt};
 
 use crate::error::{IndexerError, Result};
+use crate::run_index::build::graph_scope::{GraphSize, PlacementPolicy};
 use crate::run_index::build::incremental_branch::{
     touched_leaf_refs, update_branch_streaming, BranchUpdateConfig, BranchUpdateMeta,
-    BranchUpdateResult,
+    BranchUpdateResult, PoolUpdate,
 };
-use crate::run_index::build::incremental_leaf::NewLeafBlob;
+use crate::run_index::build::incremental_leaf::{GraphDelta, GraphDeltas, NewLeafBlob};
 use crate::run_index::build::incremental_resolve::{
     resolve_incremental_commits_v6, IncrementalNovelty, IncrementalResolveConfig,
     IncrementalResolveError,
 };
 use crate::run_index::build::incremental_root::IncrementalRootBuilder;
+use crate::run_index::build::novelty_merge::OP_PURGE;
 use crate::{IndexResult, IndexStats, IndexerConfig};
 use tokio::sync::Semaphore;
 
@@ -90,46 +93,46 @@ impl Phase2FetchStats {
     }
 }
 
-/// Seed the read-through artifact cache with bytes this build just uploaded,
-/// so the first reader does not re-fetch them — when the store is one the
-/// cache serves at all (see `uses_disk_cache`).
+/// Offer bytes this build just uploaded to the store's local tier, so the
+/// first reader does not fetch them back ([`ContentStore::keep_local`]; a
+/// store with no tier to keep them in ignores it).
 fn cache_artifact_bytes(
     content_store: &dyn ContentStore,
-    cache_dir: &std::path::Path,
     cid: &ContentId,
     bytes: &[u8],
     artifact_kind: &'static str,
 ) {
-    if fluree_db_binary_index::read::artifact_cache::seed_disk_cache(
-        content_store,
-        cid,
-        cache_dir,
-        bytes,
-    ) {
-        tracing::trace!(
-            %cid,
-            artifact_kind,
-            bytes = bytes.len(),
-            cache_dir = %cache_dir.display(),
-            "V6 incremental: seeded artifact cache"
-        );
-    }
+    content_store.keep_local(cid, bytes);
+    tracing::trace!(
+        %cid,
+        artifact_kind,
+        bytes = bytes.len(),
+        "V6 incremental: offered artifact to the local tier"
+    );
 }
 
 async fn fetch_cached_index_bytes(
     content_store: &dyn ContentStore,
     cid: &ContentId,
-    cache_dir: &std::path::Path,
     context: impl Into<String>,
 ) -> Result<Vec<u8>> {
     let context = context.into();
-    fluree_db_binary_index::read::artifact_cache::fetch_cached_bytes_cid(
-        content_store,
-        cid,
-        cache_dir,
-    )
-    .await
-    .map_err(|e| IndexerError::StorageRead(format!("{context}: {e}")))
+    content_store
+        .get(cid)
+        .await
+        .map(ContentBytes::into_vec)
+        .map_err(|e| IndexerError::StorageRead(format!("{context}: {e}")))
+}
+
+/// `id`'s bytes, and whether the store already had them locally.
+async fn fetch_noting_local(
+    content_store: &dyn ContentStore,
+    id: &ContentId,
+) -> fluree_db_core::Result<(ContentBytes, bool)> {
+    if let Some(bytes) = content_store.get_local(id)? {
+        return Ok((bytes, true));
+    }
+    Ok((content_store.get(id).await?, false))
 }
 
 /// Append the geometries a spatial index holds as `SpatialEntry`s, one per
@@ -138,8 +141,7 @@ async fn fetch_cached_index_bytes(
 /// covering size on every rebuild.
 async fn load_prior_spatial_entries(
     content_store: &dyn ContentStore,
-    cache_dir: &std::path::Path,
-    g_id: u16,
+    g_id: fluree_db_core::GraphId,
     sp_ref: &fluree_db_binary_index::SpatialArenaRef,
     out: &mut Vec<crate::spatial_hook::SpatialEntry>,
 ) -> Result<()> {
@@ -147,7 +149,6 @@ async fn load_prior_spatial_entries(
     let root_bytes = fetch_cached_index_bytes(
         content_store,
         &sp_ref.root_cid,
-        cache_dir,
         format!("spatial root load for g{g_id}:p{p_id}"),
     )
     .await?;
@@ -162,9 +163,8 @@ async fn load_prior_spatial_entries(
         .into_iter()
         .chain(&sp_ref.leaflets)
     {
-        let bytes =
-            fetch_cached_index_bytes(content_store, cid, cache_dir, "spatial blob fetch").await?;
-        blob_cache.insert(cid.digest_hex(), bytes);
+        let bytes = fetch_cached_index_bytes(content_store, cid, "spatial blob fetch").await?;
+        blob_cache.insert(cid.address_digest(), bytes);
     }
     let blob_cache = Arc::new(blob_cache);
     let snapshot =
@@ -214,10 +214,9 @@ async fn upload_dict_blob_cached(
     dict: fluree_db_core::DictKind,
     bytes: &[u8],
     msg: &'static str,
-    cache_dir: &std::path::Path,
 ) -> Result<ContentId> {
     let cid = super::upload::upload_dict_blob(content_store, dict, bytes, msg).await?;
-    cache_artifact_bytes(content_store, cache_dir, &cid, bytes, "dict_blob");
+    cache_artifact_bytes(content_store, &cid, bytes, "dict_blob");
     Ok(cid)
 }
 
@@ -247,16 +246,17 @@ async fn run_update_branch(
     sorted_ops: Vec<u8>,
     sorted_superseded: Vec<RunRecordV2>,
     sorted_superseded_ops: Vec<u8>,
+    sorted_erase: Vec<RunRecordV2>,
     branch_config: BranchUpdateConfig,
     content_store: Arc<dyn fluree_db_core::storage::ContentStore>,
     tracker: fluree_db_core::tracking::Tracker,
     upload_budget: Arc<Semaphore>,
     upload_buffer: usize,
-    cache_dir: std::path::PathBuf,
     warm_cache: Option<Arc<LeafletCache>>,
 ) -> std::result::Result<(BranchUpdateMeta, Phase2FetchStatsSnapshot), IndexerError> {
     let parent_span = tracing::Span::current();
     let stats = Phase2FetchStats::default();
+    let (order, g_id) = (branch_config.order, branch_config.g_id);
 
     // The leaves (+ sidecars) update_branch will request: exactly the leaves
     // with a non-empty novelty slice. Computed with the same slicing logic, so
@@ -265,6 +265,7 @@ async fn run_update_branch(
         &branch_bytes,
         &sorted_records,
         &sorted_ops,
+        &sorted_erase,
         branch_config.order,
     )
     .map_err(|e| IndexerError::StorageRead(format!("compute touched leaves: {e}")))?;
@@ -293,18 +294,13 @@ async fn run_update_branch(
     let fetch_width = upload_budget.available_permits().max(1);
 
     // Required leaves: any fetch error aborts the fold (preserved).
-    let leaf_pairs: Vec<(ContentId, Vec<u8>)> = stream::iter(leaf_cids)
+    let leaf_pairs: Vec<(ContentId, ContentBytes)> = stream::iter(leaf_cids)
         .map(|cid| async {
             let _permit = upload_budget.acquire().await.expect("upload budget open");
-            let cached_before = cache_dir.join(cid.to_string()).exists();
             let started = Instant::now();
-            let bytes = fluree_db_binary_index::read::artifact_cache::fetch_cached_bytes_cid(
-                content_store.as_ref(),
-                &cid,
-                &cache_dir,
-            )
-            .await
-            .map_err(|e| IndexerError::StorageRead(format!("prefetch leaf {cid}: {e}")))?;
+            let (bytes, cached_before) = fetch_noting_local(content_store.as_ref(), &cid)
+                .await
+                .map_err(|e| IndexerError::StorageRead(format!("prefetch leaf {cid}: {e}")))?;
             stats.leaf_fetches.fetch_add(1, Ordering::Relaxed);
             stats
                 .leaf_fetch_ms
@@ -317,7 +313,7 @@ async fn run_update_branch(
             } else {
                 stats.leaf_cache_misses.fetch_add(1, Ordering::Relaxed);
             }
-            Ok::<(ContentId, Vec<u8>), IndexerError>((cid, bytes))
+            Ok::<_, IndexerError>((cid, bytes))
         })
         .buffer_unordered(fetch_width)
         .try_collect()
@@ -325,19 +321,12 @@ async fn run_update_branch(
     let leaf_map = Prefetched::new(leaf_pairs, touched.iter().map(|(leaf, _)| leaf));
 
     // Sidecars: NotFound => absent (None); other errors abort (preserved).
-    let sidecar_pairs: Vec<(ContentId, Option<Vec<u8>>)> = stream::iter(sidecar_cids)
+    let sidecar_pairs: Vec<(ContentId, Option<ContentBytes>)> = stream::iter(sidecar_cids)
         .map(|cid| async {
             let _permit = upload_budget.acquire().await.expect("upload budget open");
-            let cached_before = cache_dir.join(cid.to_string()).exists();
             let started = Instant::now();
-            match fluree_db_binary_index::read::artifact_cache::fetch_cached_bytes_cid(
-                content_store.as_ref(),
-                &cid,
-                &cache_dir,
-            )
-            .await
-            {
-                Ok(bytes) => {
+            match fetch_noting_local(content_store.as_ref(), &cid).await {
+                Ok((bytes, cached_before)) => {
                     stats.sidecar_fetches.fetch_add(1, Ordering::Relaxed);
                     stats
                         .sidecar_fetch_ms
@@ -350,11 +339,11 @@ async fn run_update_branch(
                     } else {
                         stats.sidecar_cache_misses.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok::<(ContentId, Option<Vec<u8>>), IndexerError>((cid, Some(bytes)))
+                    Ok::<_, IndexerError>((cid, Some(bytes)))
                 }
                 // A sidecar listed in the manifest may not exist in storage;
                 // treat NotFound as "absent", same as the previous path.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(fluree_db_core::Error::NotFound(_)) => {
                     stats.sidecar_absent.fetch_add(1, Ordering::Relaxed);
                     Ok((cid, None))
                 }
@@ -392,6 +381,7 @@ async fn run_update_branch(
             &sorted_ops,
             &sorted_superseded,
             &sorted_superseded_ops,
+            &sorted_erase,
             &branch_config,
             &|cid| {
                 leaf_map
@@ -415,21 +405,13 @@ async fn run_update_branch(
     let uploader = {
         let content_store = content_store.as_ref();
         let tracker = &tracker;
-        let cache_dir = &cache_dir;
         let warm_cache = warm_cache.as_ref();
         // The stream owns `rx`, so a failed put drops it (see the join below).
         stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|blob| (blob, rx))
         })
         .map(move |blob| {
-            upload_one_leaf_blob(
-                content_store,
-                tracker,
-                upload_budget_ref,
-                cache_dir,
-                blob,
-                warm_cache,
-            )
+            upload_one_leaf_blob(content_store, tracker, upload_budget_ref, blob, warm_cache)
         })
         .buffer_unordered(upload_buffer.max(1))
         .try_fold(LeafUploadCounts::default(), |mut totals, c| async move {
@@ -449,12 +431,13 @@ async fn run_update_branch(
         .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
 
     tracing::debug!(
+        ?order,
+        g_id,
         leaves = meta.new_leaf_count,
         leaf_bytes = upload_totals.leaf_bytes,
         sidecars = upload_totals.sidecar_count,
         sidecar_bytes = upload_totals.sidecar_bytes,
-        cache_dir = %cache_dir.display(),
-        "V6 Phase 2 streamed upload complete; seeded artifact cache"
+        "V6 Phase 2 streamed upload complete; offered artifacts to the local tier"
     );
 
     Ok((meta, stats.snapshot()))
@@ -500,21 +483,20 @@ fn par_batched_lookup<V: Send>(
 }
 
 /// Prefetched blobs for one branch's copy-on-write, each handed over on its
-/// last read: the CoW owns what it reads, so a blob it reads once is moved,
-/// not copied, and leaves memory as its leaf is rewritten instead of when the
-/// whole order finishes.
+/// last read, so a blob leaves memory as its leaf is rewritten instead of when
+/// the whole order finishes.
 struct Prefetched {
     blobs: std::sync::Mutex<HashMap<ContentId, PrefetchSlot>>,
 }
 
 /// A prefetched blob (`None` once handed over) and the reads still expected.
-type PrefetchSlot = (Option<Vec<u8>>, usize);
+type PrefetchSlot = (Option<ContentBytes>, usize);
 
 impl Prefetched {
     /// `blobs` as fetched, and the CID of every read the CoW will make, one
     /// per touched leaf (two leaves can share a CID).
     fn new<'a>(
-        blobs: impl IntoIterator<Item = (ContentId, Vec<u8>)>,
+        blobs: impl IntoIterator<Item = (ContentId, ContentBytes)>,
         reads: impl IntoIterator<Item = &'a ContentId>,
     ) -> Self {
         let mut expected: HashMap<&ContentId, usize> = HashMap::new();
@@ -536,7 +518,7 @@ impl Prefetched {
     /// The blob at `cid`, `None` if it was not prefetched. A read past the
     /// last expected one is an error, never `None`: for a sidecar `None`
     /// means "this leaf has no history".
-    fn take(&self, cid: &ContentId) -> std::io::Result<Option<Vec<u8>>> {
+    fn take(&self, cid: &ContentId) -> std::io::Result<Option<ContentBytes>> {
         let mut blobs = self
             .blobs
             .lock()
@@ -561,28 +543,64 @@ impl Prefetched {
 }
 
 enum Phase2TaskKind {
-    DefaultExisting { leaves: Vec<LeafEntry> },
-    DefaultFresh,
-    NamedExisting { branch_cid: ContentId },
-    NamedFresh,
+    DefaultExisting {
+        leaves: Vec<LeafEntry>,
+    },
+    NamedExisting {
+        branch_cid: ContentId,
+    },
+    /// A tree written whole from its graph's folded facts: an order the base
+    /// root lacks (built from this window alone), or a pooled graph leaving
+    /// the pool (its pooled log plus this window).
+    Folded {
+        facts: Arc<Vec<FoldedFact>>,
+    },
+}
+
+/// The tree a Phase 2 task writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeTarget {
+    /// A graph's own tree; graph 0 is the default graph, inline in the root.
+    Graph(fluree_db_core::GraphId),
+    /// The pooled tree shared by small named graphs.
+    Pool,
+}
+
+impl TreeTarget {
+    /// The graph id this tree's branch manifests record.
+    fn branch_g_id(self) -> fluree_db_core::GraphId {
+        match self {
+            Self::Graph(g_id) => g_id,
+            Self::Pool => 0,
+        }
+    }
 }
 
 struct Phase2Task {
     seq: usize,
-    g_id: u16,
+    target: TreeTarget,
+    /// Pooled tree only: graphs leaving the pool this window, sorted. The
+    /// records carry an [`OP_PURGE`] marker per identity they hold.
+    purge: Arc<Vec<fluree_db_core::GraphId>>,
     order: RunSortOrder,
     sorted_records: Vec<RunRecordV2>,
     sorted_ops: Vec<u8>,
     /// Superseded events for this (graph, order), sorted like
     /// `sorted_records`. Their real-transition subset becomes history-sidecar
-    /// entries in the leaf merge, or in the fresh branch's writer.
+    /// entries in the leaf merge, or in a folded tree.
     sorted_superseded: Vec<RunRecordV2>,
     sorted_superseded_ops: Vec<u8>,
+    /// Keys of erased events, sorted like `sorted_records`: the leaves
+    /// holding them are rewritten without them even with no novelty.
+    sorted_erase: Vec<RunRecordV2>,
     kind: Phase2TaskKind,
+    /// History entries retention leaves out of this graph.
+    history_drop:
+        Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
 }
 
 /// Graph-scoped V2 fact identity: `(g_id, s_id, p_id, o_type, o_key, o_i)`.
-type FactIdentityKey = (u16, u64, u32, u16, u64, u32);
+type FactIdentityKey = (fluree_db_core::GraphId, u64, u32, u16, u64, u64);
 
 fn fact_identity_key(rec: &RunRecordV2) -> FactIdentityKey {
     (
@@ -595,37 +613,26 @@ fn fact_identity_key(rec: &RunRecordV2) -> FactIdentityKey {
     )
 }
 
-/// Where a task's novelty goes once its base branch is known.
-enum Phase2Route {
-    DefaultMerge {
-        leaves: Vec<LeafEntry>,
-    },
-    NamedMerge {
-        branch_bytes: Vec<u8>,
-    },
-    /// No base facts in this graph and order: no branch, or one with no leaves.
-    Fresh,
-}
-
 enum Phase2TaskUpdate {
     Default {
         leaf_entries: Vec<LeafEntry>,
     },
-    Named {
+    Branch {
         branch_cid: ContentId,
     },
-    /// A fresh branch with nothing to hold: the root keeps what it had for
-    /// this order (no branch, or one with no leaves), which the next build
+    /// A graph's folded tree with nothing to hold: the root keeps what it had
+    /// for this order (no tree, or one with no leaves), which the next build
     /// again finds no base facts in.
     Unchanged,
 }
 
 struct Phase2TaskOutput {
     seq: usize,
-    g_id: u16,
+    target: TreeTarget,
     order: RunSortOrder,
-    /// The task merged into a base branch with leaves, rather than building
-    /// fresh. A graph's four tasks must agree ([`check_base_facts_agree`]).
+    /// The task merged into a base tree with leaves, rather than writing a
+    /// folded tree. A graph's four tasks must agree
+    /// ([`check_base_facts_agree`]).
     base_facts: bool,
     update: Phase2TaskUpdate,
     replaced_leaf_cids: Vec<ContentId>,
@@ -635,6 +642,84 @@ struct Phase2TaskOutput {
     /// Novelty ops whose identity matched an existing base row (SPOT task
     /// only; fresh-graph tasks have no base rows to match).
     matched: Vec<RunRecordV2>,
+    /// Pooled GSPO task only: each graph's change in rows and history.
+    graph_deltas: GraphDeltas,
+}
+
+/// Write and upload a tree for `order` holding `facts`.
+#[allow(clippy::too_many_arguments)]
+async fn write_folded_tree(
+    facts: &[FoldedFact],
+    seq: usize,
+    target: TreeTarget,
+    order: RunSortOrder,
+    config: &IndexerConfig,
+    content_store: &Arc<dyn fluree_db_core::storage::ContentStore>,
+    tracker: &fluree_db_core::tracking::Tracker,
+    upload_budget: &Semaphore,
+    upload_buffer: usize,
+    history_drop: Option<Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
+) -> Result<Phase2TaskOutput> {
+    let BranchUpdateResult {
+        leaf_entries,
+        new_leaf_blobs,
+        replaced_leaf_cids,
+        replaced_sidecar_cids,
+        branch_bytes,
+        branch_cid: expected_branch_cid,
+        graph_deltas,
+        ..
+    } = build_folded_tree(facts, order, target.branch_g_id(), config, history_drop)?;
+    let new_leaf_count = new_leaf_blobs.len();
+    // A graph whose facts net to no row and no history gets no tree: one with
+    // no leaves would route no later novelty.
+    if leaf_entries.is_empty() && target != TreeTarget::Pool {
+        return Ok(Phase2TaskOutput {
+            seq,
+            target,
+            order,
+            base_facts: false,
+            update: Phase2TaskUpdate::Unchanged,
+            replaced_leaf_cids,
+            replaced_sidecar_cids,
+            new_leaf_count,
+            fetch_stats: Phase2FetchStatsSnapshot::default(),
+            matched: Vec::new(),
+            graph_deltas,
+        });
+    }
+    upload_leaf_blobs(
+        content_store.as_ref(),
+        tracker,
+        upload_budget,
+        upload_buffer,
+        new_leaf_blobs,
+    )
+    .await?;
+    let update = if target == TreeTarget::Graph(0) {
+        Phase2TaskUpdate::Default { leaf_entries }
+    } else {
+        let branch_cid = content_store
+            .put(ContentKind::IndexBranch, &branch_bytes)
+            .await
+            .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+        debug_assert!(branch_cid == expected_branch_cid);
+        cache_artifact_bytes(&**content_store, &branch_cid, &branch_bytes, "index_branch");
+        Phase2TaskUpdate::Branch { branch_cid }
+    };
+    Ok(Phase2TaskOutput {
+        seq,
+        target,
+        order,
+        base_facts: false,
+        update,
+        replaced_leaf_cids,
+        replaced_sidecar_cids,
+        new_leaf_count,
+        fetch_stats: Phase2FetchStatsSnapshot::default(),
+        matched: Vec::new(),
+        graph_deltas,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -645,31 +730,38 @@ async fn execute_phase2_task(
     tracker: fluree_db_core::tracking::Tracker,
     upload_budget: Arc<Semaphore>,
     upload_buffer: usize,
-    cache_dir: std::path::PathBuf,
 ) -> Result<Phase2TaskOutput> {
     let Phase2Task {
         seq,
-        g_id,
+        target,
+        purge,
         order,
         sorted_records,
         sorted_ops,
         sorted_superseded,
         sorted_superseded_ops,
+        sorted_erase,
         kind,
+        history_drop,
     } = task;
+    let g_id = target.branch_g_id();
 
     let branch_config = BranchUpdateConfig {
+        pool: PoolUpdate {
+            purge: purge.as_ref().clone(),
+            // Like matches, one order's tally covers every order.
+            tally: order == RunSortOrder::Gspo,
+        },
         order,
         g_id,
         zstd_level: 1,
         leaflet_target_rows: config.leaflet_rows.max(1),
-        leaf_target_rows: config
-            .leaflet_rows
-            .max(1)
-            .saturating_mul(config.leaflets_per_leaf.max(1)),
+        leaf_target_rows: leaf_rows_for(order, config),
         // Fact identity is order-independent; collect base-row matches from
-        // the SPOT task only (they feed the Phase 3b stats deltas).
-        collect_matched: order == RunSortOrder::Spot,
+        // one task per tree — SPOT, or the pool's GSPO (they feed the Phase
+        // 3b stats deltas).
+        collect_matched: matches!(order, RunSortOrder::Spot | RunSortOrder::Gspo),
+        history_drop: history_drop.clone(),
     };
 
     let started = Instant::now();
@@ -680,40 +772,39 @@ async fn execute_phase2_task(
         .warm_cache_source
         .as_ref()
         .and_then(|s| s.warm_cache());
-    // A branch with no leaves holds no base facts, exactly like no branch at
-    // all, so it is built fresh too: the merge has no leaf to route its
-    // novelty into.
-    let route = match kind {
-        Phase2TaskKind::DefaultExisting { leaves } if !leaves.is_empty() => {
-            Phase2Route::DefaultMerge { leaves }
-        }
-        Phase2TaskKind::NamedExisting { branch_cid } => {
-            let branch_bytes = fetch_cached_index_bytes(
-                content_store.as_ref(),
-                &branch_cid,
-                &cache_dir,
-                format!("fetch V3 branch g_id={g_id} {order:?}"),
-            )
-            .await?;
-            let manifest =
-                fluree_db_binary_index::format::branch::read_branch_from_bytes(&branch_bytes)
-                    .map_err(|e| {
-                        IndexerError::StorageRead(format!(
-                            "decode V3 branch g_id={g_id} {order:?}: {e}"
-                        ))
-                    })?;
-            if manifest.leaves.is_empty() {
-                Phase2Route::Fresh
-            } else {
-                Phase2Route::NamedMerge { branch_bytes }
-            }
-        }
-        Phase2TaskKind::DefaultExisting { .. }
-        | Phase2TaskKind::DefaultFresh
-        | Phase2TaskKind::NamedFresh => Phase2Route::Fresh,
+    // An order with no leaves has nothing to merge into (slicing routes
+    // novelty only to existing leaves): write it from this window instead.
+    let fold_own_window = || {
+        let window = sorted_records
+            .iter()
+            .copied()
+            .zip(sorted_ops.iter().copied())
+            .filter(|&(_, op)| op != OP_PURGE)
+            .chain(
+                sorted_superseded
+                    .iter()
+                    .copied()
+                    .zip(sorted_superseded_ops.iter().copied()),
+            );
+        fold_graph_log(&PooledGraphLog::default(), window).0
     };
-    let output = match route {
-        Phase2Route::DefaultMerge { leaves } => {
+    let output = match kind {
+        Phase2TaskKind::DefaultExisting { leaves } if leaves.is_empty() => {
+            write_folded_tree(
+                &fold_own_window(),
+                seq,
+                target,
+                order,
+                config,
+                &content_store,
+                &tracker,
+                &upload_budget,
+                upload_buffer,
+                history_drop.clone(),
+            )
+            .await?
+        }
+        Phase2TaskKind::DefaultExisting { leaves } => {
             let branch_bytes =
                 fluree_db_binary_index::format::branch::build_branch_bytes(order, g_id, &leaves);
             let (meta, fetch_stats) = run_update_branch(
@@ -722,18 +813,18 @@ async fn execute_phase2_task(
                 sorted_ops,
                 sorted_superseded,
                 sorted_superseded_ops,
+                sorted_erase,
                 branch_config,
                 Arc::clone(&content_store),
                 tracker.clone(),
                 Arc::clone(&upload_budget),
                 upload_buffer,
-                cache_dir.clone(),
                 warm_cache.clone(),
             )
             .await?;
             Phase2TaskOutput {
                 seq,
-                g_id,
+                target,
                 order,
                 base_facts: true,
                 update: Phase2TaskUpdate::Default {
@@ -744,21 +835,48 @@ async fn execute_phase2_task(
                 new_leaf_count: meta.new_leaf_count,
                 fetch_stats,
                 matched: meta.matched,
+                graph_deltas: meta.graph_deltas,
             }
         }
-        Phase2Route::NamedMerge { branch_bytes } => {
+        Phase2TaskKind::NamedExisting { branch_cid } => {
+            let branch_bytes = fetch_cached_index_bytes(
+                content_store.as_ref(),
+                &branch_cid,
+                format!("fetch V3 branch g_id={g_id} {order:?}"),
+            )
+            .await?;
+            let branch_is_empty =
+                fluree_db_binary_index::format::branch::read_branch_from_bytes(&branch_bytes)
+                    .map_err(|e| IndexerError::StorageRead(format!("decode V3 branch: {e}")))?
+                    .leaves
+                    .is_empty();
+            if branch_is_empty {
+                return write_folded_tree(
+                    &fold_own_window(),
+                    seq,
+                    target,
+                    order,
+                    config,
+                    &content_store,
+                    &tracker,
+                    &upload_budget,
+                    upload_buffer,
+                    history_drop.clone(),
+                )
+                .await;
+            }
             let (meta, fetch_stats) = run_update_branch(
                 branch_bytes,
                 sorted_records,
                 sorted_ops,
                 sorted_superseded,
                 sorted_superseded_ops,
+                sorted_erase,
                 branch_config,
                 Arc::clone(&content_store),
                 tracker.clone(),
                 Arc::clone(&upload_budget),
                 upload_buffer,
-                cache_dir.clone(),
                 warm_cache.clone(),
             )
             .await?;
@@ -769,88 +887,44 @@ async fn execute_phase2_task(
             debug_assert!(branch_cid == meta.branch_cid);
             cache_artifact_bytes(
                 &*content_store,
-                &cache_dir,
                 &branch_cid,
                 &meta.branch_bytes,
                 "index_branch",
             );
             Phase2TaskOutput {
                 seq,
-                g_id,
+                target,
                 order,
                 base_facts: true,
-                update: Phase2TaskUpdate::Named { branch_cid },
+                update: Phase2TaskUpdate::Branch { branch_cid },
                 replaced_leaf_cids: meta.replaced_leaf_cids,
                 replaced_sidecar_cids: meta.replaced_sidecar_cids,
                 new_leaf_count: meta.new_leaf_count,
                 fetch_stats,
                 matched: meta.matched,
+                graph_deltas: meta.graph_deltas,
             }
         }
-        Phase2Route::Fresh => {
-            let fresh = build_fresh_branch_v3(
-                &sorted_records,
-                &sorted_ops,
-                &sorted_superseded,
-                &sorted_superseded_ops,
-                order,
-                g_id,
-                config,
-            )?;
-            let new_leaf_count = fresh.new_leaf_blobs.len();
-            let update = if fresh.leaf_entries.is_empty() {
-                // Every fact in the window netted to no row and no history. A
-                // root lists no order with no leaves, so the empty branch
-                // isn't published.
-                Phase2TaskUpdate::Unchanged
-            } else {
-                upload_leaf_blobs(
-                    content_store.as_ref(),
-                    &tracker,
-                    upload_budget.as_ref(),
-                    upload_buffer,
-                    fresh.new_leaf_blobs,
-                    &cache_dir,
-                )
-                .await?;
-                if g_id == 0 {
-                    Phase2TaskUpdate::Default {
-                        leaf_entries: fresh.leaf_entries,
-                    }
-                } else {
-                    let branch_cid = content_store
-                        .put(ContentKind::IndexBranch, &fresh.branch_bytes)
-                        .await
-                        .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-                    debug_assert!(branch_cid == fresh.branch_cid);
-                    cache_artifact_bytes(
-                        &*content_store,
-                        &cache_dir,
-                        &branch_cid,
-                        &fresh.branch_bytes,
-                        "index_branch",
-                    );
-                    Phase2TaskUpdate::Named { branch_cid }
-                }
-            };
-            Phase2TaskOutput {
+        Phase2TaskKind::Folded { facts } => {
+            write_folded_tree(
+                &facts,
                 seq,
-                g_id,
+                target,
                 order,
-                base_facts: false,
-                update,
-                replaced_leaf_cids: Vec::new(),
-                replaced_sidecar_cids: Vec::new(),
-                new_leaf_count,
-                fetch_stats: Phase2FetchStatsSnapshot::default(),
-                matched: Vec::new(),
-            }
+                config,
+                &content_store,
+                &tracker,
+                &upload_budget,
+                upload_buffer,
+                history_drop.clone(),
+            )
+            .await?
         }
     };
 
     tracing::debug!(
         seq,
-        g_id,
+        ?target,
         ?order,
         new_leaf_count = output.new_leaf_count,
         leaf_fetches = output.fetch_stats.leaf_fetches,
@@ -871,6 +945,223 @@ async fn execute_phase2_task(
     Ok(output)
 }
 
+/// One erased event, in a base index's ids: an assertion or retraction whose
+/// history entry an erasure removes.
+#[derive(Clone, Copy, Debug)]
+pub struct ErasedEvent {
+    pub record: RunRecordV2,
+    /// An assertion, or else a retraction.
+    pub assert: bool,
+}
+
+/// What an erasure removes from an index whose facts are not all history:
+/// see [`incremental_index_erasing`].
+#[derive(Clone, Debug, Default)]
+pub struct IndexErasure {
+    /// Events whose history entries go.
+    pub events: Vec<ErasedEvent>,
+    /// Assertions still current, as their rows: the rows go, as a
+    /// retraction would take them, and leave no history.
+    pub current: Vec<RunRecordV2>,
+}
+
+/// `base` with `events` (record, assertion) left out of history too.
+fn with_erased_events(
+    base: Option<Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
+    events: impl IntoIterator<Item = (RunRecordV2, bool)>,
+) -> Option<Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>> {
+    use fluree_db_binary_index::format::history_sidecar::HistEntryV2;
+    let mut events = events.into_iter().peekable();
+    events.peek()?;
+    let mut drop = base.map(|d| (*d).clone()).unwrap_or_default();
+    for (r, assert) in events {
+        drop.insert_event(&HistEntryV2 {
+            s_id: r.s_id,
+            p_id: r.p_id,
+            o_type: r.o_type,
+            o_key: r.o_key,
+            o_i: r.o_i,
+            t: r.t,
+            op: u8::from(assert),
+            g_id: r.g_id,
+        });
+    }
+    Some(Arc::new(drop))
+}
+
+/// Empty from `root`'s dictionaries the strings `records` used that nothing
+/// it holds refers to any more. Returns the dictionary files replaced.
+async fn empty_erased_strings(
+    content_store: &dyn ContentStore,
+    root: &mut fluree_db_binary_index::IndexRoot,
+    records: impl Iterator<Item = &RunRecordV2>,
+) -> Result<Vec<ContentId>> {
+    let strings: std::collections::BTreeSet<u64> = records
+        .filter(|r| super::erase_dicts::string_typed(r.o_type))
+        .map(|r| r.o_key)
+        .collect();
+    let unused = super::erase_dicts::unused_strings(content_store, root, &strings).await?;
+    if unused.is_empty() {
+        return Ok(Vec::new());
+    }
+    super::erase_dicts::remove_strings(content_store, &mut root.dict_refs, &unused).await
+}
+
+/// Rewrite the index at `base_root_id` without the history of `events`. Only
+/// the leaves holding them are rewritten, in every order of their graphs, and
+/// a string only they used is emptied from the dictionaries; every other
+/// artifact is the base root's. The new root keeps the base's `index_t` and
+/// links back to it.
+pub async fn erase_index_events(
+    content_store: Arc<dyn ContentStore>,
+    ledger_id: &str,
+    base_root_id: &ContentId,
+    events: &[ErasedEvent],
+    config: &IndexerConfig,
+) -> Result<IndexResult> {
+    let root_bytes = fetch_cached_index_bytes(
+        content_store.as_ref(),
+        base_root_id,
+        format!("load root {base_root_id} to erase from"),
+    )
+    .await?;
+    let base_root = fluree_db_binary_index::IndexRoot::decode(&root_bytes)
+        .map_err(|e| IndexerError::StorageRead(format!("decode root {base_root_id}: {e}")))?;
+
+    let mut by_graph: std::collections::BTreeMap<fluree_db_core::GraphId, Vec<&ErasedEvent>> =
+        std::collections::BTreeMap::new();
+    for event in events {
+        by_graph.entry(event.record.g_id).or_default().push(event);
+    }
+    let mut tasks = Vec::new();
+    for (&g_id, events) in &by_graph {
+        let drop = with_erased_events(None, events.iter().map(|e| (e.record, e.assert)))
+            .expect("events to drop");
+        for order in [
+            RunSortOrder::Spot,
+            RunSortOrder::Psot,
+            RunSortOrder::Post,
+            RunSortOrder::Opst,
+        ] {
+            let kind = if g_id == 0 {
+                match base_root
+                    .default_graph_orders
+                    .iter()
+                    .find(|o| o.order == order)
+                {
+                    Some(o) => Phase2TaskKind::DefaultExisting {
+                        leaves: o.leaves.clone(),
+                    },
+                    None => continue,
+                }
+            } else {
+                match base_root
+                    .named_graphs
+                    .iter()
+                    .find(|ng| ng.g_id == g_id)
+                    .and_then(|ng| ng.orders.iter().find(|(o, _)| *o == order))
+                {
+                    Some((_, branch_cid)) => Phase2TaskKind::NamedExisting {
+                        branch_cid: branch_cid.clone(),
+                    },
+                    None => continue,
+                }
+            };
+            let mut keys: Vec<RunRecordV2> = events.iter().map(|e| e.record).collect();
+            keys.sort_unstable_by(cmp_v2_for_order(order));
+            tasks.push(Phase2Task {
+                seq: tasks.len(),
+                target: TreeTarget::Graph(g_id),
+                purge: Arc::new(Vec::new()),
+                order,
+                sorted_records: Vec::new(),
+                sorted_ops: Vec::new(),
+                sorted_superseded: Vec::new(),
+                sorted_superseded_ops: Vec::new(),
+                sorted_erase: keys,
+                kind,
+                history_drop: Some(Arc::clone(&drop)),
+            });
+        }
+    }
+
+    let upload_buffer = config.incremental_leaf_upload_concurrency.max(1);
+    let upload_budget = Arc::new(Semaphore::new(upload_buffer));
+    let tracker = fluree_db_core::tracking::Tracker::disabled();
+    let mut root_builder = IncrementalRootBuilder::from_old_root(base_root.clone(), ledger_id);
+    root_builder.set_index_t(base_root.index_t);
+    let mut rewritten = 0;
+    for task in tasks {
+        let output = execute_phase2_task(
+            task,
+            config,
+            Arc::clone(&content_store),
+            tracker.clone(),
+            Arc::clone(&upload_budget),
+            upload_buffer,
+        )
+        .await?;
+        rewritten += output.new_leaf_count;
+        match output.update {
+            Phase2TaskUpdate::Default { leaf_entries } => {
+                root_builder.set_default_graph_order(output.order, leaf_entries);
+            }
+            Phase2TaskUpdate::Branch { branch_cid } => {
+                root_builder.set_named_graph_branch(
+                    output.target.branch_g_id(),
+                    output.order,
+                    branch_cid,
+                );
+            }
+            Phase2TaskUpdate::Unchanged => {}
+        }
+        root_builder.add_replaced_cids(output.replaced_leaf_cids);
+        root_builder.add_replaced_cids(output.replaced_sidecar_cids);
+    }
+    root_builder.set_prev_index(Some(BinaryPrevIndexRef {
+        t: base_root.index_t,
+        id: base_root_id.clone(),
+    }));
+    let (mut root, mut replaced_cids) = root_builder.build();
+    replaced_cids.extend(
+        empty_erased_strings(
+            content_store.as_ref(),
+            &mut root,
+            events.iter().map(|e| &e.record),
+        )
+        .await?,
+    );
+    super::root_assembly::attach_garbage_manifest(
+        content_store.as_ref(),
+        &mut root,
+        ledger_id,
+        &replaced_cids,
+    )
+    .await?;
+    let root_bytes = root.encode();
+    let root_id = content_store
+        .put(ContentKind::IndexRoot, &root_bytes)
+        .await
+        .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+    cache_artifact_bytes(&*content_store, &root_id, &root_bytes, "index_root");
+    tracing::debug!(%root_id, events = events.len(), rewritten, "erased events from the index");
+    Ok(IndexResult {
+        root_id,
+        index_t: root.index_t,
+        ledger_id: fluree_db_core::IntoLedgerId::into_ledger_id(ledger_id),
+        stats: IndexStats {
+            flake_count: 0,
+            leaf_count: rewritten,
+            branch_count: by_graph.len(),
+            total_bytes: root_bytes.len(),
+        },
+        fuel: None,
+        basis: fluree_db_nameservice::WriteBasis::default(),
+        retention_input_from_t: None,
+        handoff: None,
+    })
+}
+
 /// Entry point for incremental indexing.
 ///
 /// Called from `build_index_for_ledger` when an index exists and
@@ -881,6 +1172,41 @@ pub async fn incremental_index(
     ledger_id: &str,
     record: &fluree_db_nameservice::NsRecord,
     config: IndexerConfig,
+) -> Result<IndexResult> {
+    incremental_index_with(content_store, tracker, ledger_id, record, config, None).await
+}
+
+/// [`incremental_index`], also erasing `erasure` from the base index: each
+/// current row goes as a retraction would take it, so the statistics count
+/// it, and neither it nor any erased event is left in history. Strings only
+/// they used are emptied from the dictionaries. The new root's `index_t` is
+/// the base's, or the newest commit's.
+pub async fn incremental_index_erasing(
+    content_store: Arc<dyn ContentStore>,
+    tracker: fluree_db_core::tracking::Tracker,
+    ledger_id: &str,
+    record: &fluree_db_nameservice::NsRecord,
+    config: IndexerConfig,
+    erasure: &IndexErasure,
+) -> Result<IndexResult> {
+    incremental_index_with(
+        content_store,
+        tracker,
+        ledger_id,
+        record,
+        config,
+        Some(erasure),
+    )
+    .await
+}
+
+async fn incremental_index_with(
+    content_store: Arc<dyn ContentStore>,
+    tracker: fluree_db_core::tracking::Tracker,
+    ledger_id: &str,
+    record: &fluree_db_nameservice::NsRecord,
+    config: IndexerConfig,
+    erasure: Option<&IndexErasure>,
 ) -> Result<IndexResult> {
     let base_root_id = record.index_head_id.clone().ok_or(IndexerError::NoIndex)?;
     let head_commit_id = record
@@ -897,9 +1223,6 @@ pub async fn incremental_index(
         "starting incremental index build"
     );
 
-    let cache_dir = config.artifact_cache_dir();
-    let _ = std::fs::create_dir_all(&cache_dir);
-
     // S3 budget for the reconcile leaf prefetch (Phase 1). `index_novelty`
     // caps the Phase 2 leaf prefetch and leaf/sidecar uploads with one of the
     // same size; the phases run one after the other, so total in-flight S3
@@ -913,11 +1236,11 @@ pub async fn incremental_index(
         base_root_id: base_root_id.clone(),
         head_commit_id,
         from_t,
-        artifact_cache_dir: Some(cache_dir.clone()),
         max_commit_bytes: config.incremental_max_commit_bytes,
         fulltext_configured_properties: config.fulltext_configured_properties.clone(),
         pending_commit_cids: config.pending_commit_cids.clone(),
         commit_fetch_concurrency: config.incremental_max_concurrency.max(1),
+        derived_facts: config.derived_facts.clone(),
     };
     let mut novelty = resolve_incremental_commits_v6(
         content_store.clone(),
@@ -933,7 +1256,50 @@ pub async fn incremental_index(
         e => IndexerError::StorageWrite(format!("V6 incremental resolve: {e}")),
     })?;
 
-    if novelty.records.is_empty() && novelty.purged_graphs.is_empty() {
+    // Each erased current row, retracted at the base's `t`: its assertion
+    // and that retraction both leave history.
+    let mut erased_events: std::collections::BTreeMap<
+        fluree_db_core::GraphId,
+        Vec<(RunRecordV2, bool)>,
+    > = std::collections::BTreeMap::new();
+    if let Some(erasure) = erasure {
+        let base_t = u32::try_from(novelty.base_root.index_t)
+            .map_err(|_| IndexerError::StorageWrite("base index t out of range".into()))?;
+        let resolved: std::collections::HashSet<FactIdentityKey> =
+            novelty.records.iter().map(fact_identity_key).collect();
+        for row in &erasure.current {
+            if resolved.contains(&fact_identity_key(row)) {
+                return Err(IndexerError::StorageWrite(
+                    "an erased current fact changes in unindexed commits".into(),
+                ));
+            }
+            let retraction = RunRecordV2 { t: base_t, ..*row };
+            novelty.records.push(retraction);
+            novelty.ops.push(0);
+            let events = erased_events.entry(row.g_id).or_default();
+            events.push((*row, true));
+            events.push((retraction, false));
+        }
+        for event in &erasure.events {
+            erased_events
+                .entry(event.record.g_id)
+                .or_default()
+                .push((event.record, event.assert));
+        }
+        let mut order: Vec<usize> = (0..novelty.records.len()).collect();
+        let cmp = cmp_v2_for_order(RunSortOrder::Spot);
+        order.sort_by(|&a, &b| {
+            novelty.records[a]
+                .g_id
+                .cmp(&novelty.records[b].g_id)
+                .then_with(|| cmp(&novelty.records[a], &novelty.records[b]))
+        });
+        novelty.records = order.iter().map(|&i| novelty.records[i]).collect();
+        novelty.ops = order.iter().map(|&i| novelty.ops[i]).collect();
+        novelty.max_t = novelty.max_t.max(novelty.base_root.index_t);
+    }
+
+    if novelty.records.is_empty() && erased_events.is_empty() && novelty.purged_graphs.is_empty() {
         tracing::debug!("no new records resolved; returning existing V6 root");
         // fuel is filled in by the outer entry point from the tracker tally.
         return Ok(IndexResult {
@@ -942,6 +1308,9 @@ pub async fn incremental_index(
             ledger_id: fluree_db_core::IntoLedgerId::into_ledger_id(ledger_id),
             stats: IndexStats::default(),
             fuel: None,
+            basis: fluree_db_nameservice::WriteBasis::default(),
+            retention_input_from_t: novelty.shared.retention_input_from_t,
+            handoff: None,
         });
     }
 
@@ -953,13 +1322,6 @@ pub async fn incremental_index(
         "V6 Phase 1 complete: incremental resolve"
     );
 
-    // A drop can take annotated edges, and the annotation arena is
-    // ledger-wide: drop it rather than seal one that may still hold them.
-    // Annotation reads fall back to scanning until a full reindex seals one.
-    let mut config = config;
-    if !novelty.purged_graphs.is_empty() {
-        config.attachment_events = None;
-    }
     let purged_cids = std::mem::take(&mut novelty.purged_cids);
     index_novelty(
         content_store,
@@ -969,6 +1331,7 @@ pub async fn incremental_index(
         novelty,
         config,
         purged_cids,
+        erased_events,
     )
     .await
 }
@@ -979,6 +1342,10 @@ pub async fn incremental_index(
 /// `replaced_cids` are artifacts of `base_root_id` that a caller already
 /// superseded before handing over a base root it built itself, so the new
 /// root's garbage manifest retires them too.
+///
+/// `erased_events` leave history, by graph: each `(record, assert)` is an
+/// event an erasure removes (see [`incremental_index_erasing`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn index_novelty(
     content_store: Arc<dyn ContentStore>,
     tracker: fluree_db_core::tracking::Tracker,
@@ -987,9 +1354,9 @@ pub(crate) async fn index_novelty(
     mut novelty: IncrementalNovelty,
     config: IndexerConfig,
     replaced_cids: Vec<ContentId>,
+    erased_events: std::collections::BTreeMap<fluree_db_core::GraphId, Vec<(RunRecordV2, bool)>>,
 ) -> Result<IndexResult> {
-    let cache_dir = config.artifact_cache_dir();
-    let _ = std::fs::create_dir_all(&cache_dir);
+    let retention_input_from_t = novelty.shared.retention_input_from_t;
     let upload_buffer = config.incremental_leaf_upload_concurrency.max(1);
     let upload_budget = Arc::new(Semaphore::new(upload_buffer));
 
@@ -1006,12 +1373,12 @@ pub(crate) async fn index_novelty(
     ];
 
     // Group records + ops by g_id.
-    let mut by_graph: std::collections::BTreeMap<u16, Vec<usize>> =
+    let mut by_graph: std::collections::BTreeMap<fluree_db_core::GraphId, Vec<usize>> =
         std::collections::BTreeMap::new();
     for (idx, rec) in novelty.records.iter().enumerate() {
         by_graph.entry(rec.g_id).or_default().push(idx);
     }
-    let mut superseded_by_graph: std::collections::BTreeMap<u16, Vec<usize>> =
+    let mut superseded_by_graph: std::collections::BTreeMap<fluree_db_core::GraphId, Vec<usize>> =
         std::collections::BTreeMap::new();
     for (idx, rec) in novelty.superseded.iter().enumerate() {
         superseded_by_graph.entry(rec.g_id).or_default().push(idx);
@@ -1028,13 +1395,108 @@ pub(crate) async fn index_novelty(
         novelty.delta_retracts,
     );
 
-    let concurrency = config.incremental_max_concurrency.max(1);
-    let mut graph_order: Vec<u16> = by_graph.keys().copied().collect();
-    graph_order.sort_unstable_by_key(|&g_id| (u8::from(g_id == 0), g_id));
+    // Placement. A pooled graph this window writes stays pooled while the
+    // policy keeps it there, judged on its recorded size grown by this
+    // window; otherwise it is promoted — its pooled rows and history plus
+    // this window's events become trees of its own, and the pool drops
+    // them. A graph new to the index joins the pool on the same terms. A
+    // graph with trees of its own keeps them; only a full rebuild repools.
+    // A pooled graph the config now pins dedicated leaves whether or not
+    // this window writes it.
+    let placement = PlacementPolicy::new(&config.graph_placement, |iri| {
+        novelty.shared.graphs.get(iri).map(|id| id + 1)
+    });
+    let base_pool = base_root.pool.as_ref();
+    let has_own_trees: std::collections::HashSet<fluree_db_core::GraphId> =
+        base_root.named_graphs.iter().map(|ng| ng.g_id).collect();
+    // Pooled graphs a drop in the window took (`novelty.purged_graphs`): they
+    // leave the pool with nothing of what they held, and one the window
+    // writes again is placed as a graph new to the index.
+    let pool_purge: Vec<fluree_db_core::GraphId> = base_pool.map_or_else(Vec::new, |pool| {
+        novelty
+            .purged_graphs
+            .iter()
+            .copied()
+            .filter(|g| pool.contains(*g))
+            .collect()
+    });
+    let purged = |g: fluree_db_core::GraphId| pool_purge.binary_search(&g).is_ok();
+    let mut pool_writes: Vec<fluree_db_core::GraphId> = Vec::new();
+    let mut promote: Vec<fluree_db_core::GraphId> = Vec::new();
+    for (&g_id, indices) in &by_graph {
+        if g_id < fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID
+            || has_own_trees.contains(&g_id)
+        {
+            continue;
+        }
+        let pooled = base_pool
+            .and_then(|p| p.member(g_id))
+            .filter(|_| !purged(g_id));
+        let size = window_size(
+            pooled.map_or(GraphSize::default(), |m| GraphSize {
+                rows: m.rows.into(),
+                history: m.history.into(),
+            }),
+            indices.iter().map(|&i| novelty.ops[i]),
+            superseded_by_graph.get(&g_id).map_or(0, Vec::len),
+        );
+        if placement.pools(g_id, size) {
+            pool_writes.push(g_id);
+        } else if pooled.is_some() {
+            promote.push(g_id);
+        }
+    }
+    if let Some(pool) = base_pool {
+        promote.extend(pool.graph_ids().filter(|g| {
+            !by_graph.contains_key(g) && placement.pinned_dedicated(*g) && !purged(*g)
+        }));
+    }
+    promote.sort_unstable();
+    let promoted = read_pooled_graph_logs(&content_store, base_root, &promote).await?;
+    let purged_logs = read_pooled_graph_logs(&content_store, base_root, &pool_purge).await?;
+    // Every graph whose pooled rows and history this build drops.
+    let mut leaving: Vec<fluree_db_core::GraphId> =
+        promote.iter().chain(&pool_purge).copied().collect();
+    leaving.sort_unstable();
+    leaving.dedup();
+    for &g_id in &pool_purge {
+        // One the pool takes again keeps its membership: the GSPO merge's
+        // tally takes it from its old size to what the window wrote.
+        if pool_writes.binary_search(&g_id).is_err() {
+            root_builder.remove_from_pool(g_id);
+        }
+    }
 
-    let mut phase2_tasks = Vec::with_capacity(by_graph.len().saturating_mul(all_orders.len()));
+    let concurrency = config.incremental_max_concurrency.max(1);
+    // Graphs holding erased events have a task each, novelty or not. Never
+    // a pooled graph's: erasing one goes to a full rebuild.
+    for g_id in erased_events.keys() {
+        by_graph.entry(*g_id).or_default();
+    }
+    // Graphs written to trees of their own: every graph with novelty outside
+    // the pool, and every promoted graph.
+    let mut graph_order: Vec<fluree_db_core::GraphId> = by_graph
+        .keys()
+        .copied()
+        .filter(|g| pool_writes.binary_search(g).is_err())
+        .chain(promote.iter().copied())
+        .collect();
+    graph_order.sort_unstable_by_key(|&g_id| (u8::from(g_id == 0), g_id));
+    graph_order.dedup();
+
+    let no_purge: Arc<Vec<fluree_db_core::GraphId>> = Arc::new(Vec::new());
+    // Pooled secondary orders taking this window as a delta run, and the
+    // window's pooled events.
+    let mut delta_orders: Vec<RunSortOrder> = Vec::new();
+    let mut delta_window: Vec<(RunRecordV2, u8)> = Vec::new();
+    let mut pool_drop = None;
+    let mut phase2_tasks = Vec::with_capacity(
+        graph_order.len().saturating_mul(all_orders.len())
+            + RunSortOrder::pool_build_orders().len(),
+    );
+    let mut promoted_matched: Vec<RunRecordV2> = Vec::new();
     for g_id in graph_order.iter().copied() {
-        let indices = &by_graph[&g_id];
+        let indices: &[usize] = by_graph.get(&g_id).map_or(&[], Vec::as_slice);
         let graph_records: Vec<RunRecordV2> = indices.iter().map(|&i| novelty.records[i]).collect();
         let graph_ops: Vec<u8> = indices.iter().map(|&i| novelty.ops[i]).collect();
         let superseded_indices = superseded_by_graph.get(&g_id);
@@ -1044,6 +1506,31 @@ pub(crate) async fn index_novelty(
         let graph_superseded_ops: Vec<u8> = superseded_indices
             .map(|idxs| idxs.iter().map(|&i| novelty.superseded_ops[i]).collect())
             .unwrap_or_default();
+        let window = || {
+            graph_records
+                .iter()
+                .copied()
+                .zip(graph_ops.iter().copied())
+                .chain(
+                    graph_superseded
+                        .iter()
+                        .copied()
+                        .zip(graph_superseded_ops.iter().copied()),
+                )
+        };
+        let promoted_facts = promoted.get(&g_id).map(|log| {
+            let (facts, matched) = fold_graph_log(log, window());
+            promoted_matched.extend(matched);
+            root_builder.remove_from_pool(g_id);
+            Arc::new(facts)
+        });
+        // An order the base root lacks is written from this window alone.
+        let mut window_facts: Option<Arc<Vec<FoldedFact>>> = None;
+        let mut fold_window = || {
+            Arc::clone(window_facts.get_or_insert_with(|| {
+                Arc::new(fold_graph_log(&PooledGraphLog::default(), window()).0)
+            }))
+        };
 
         for &order in &all_orders {
             let cmp = cmp_v2_for_order(order);
@@ -1064,7 +1551,11 @@ pub(crate) async fn index_novelty(
                 .map(|&i| graph_superseded_ops[i])
                 .collect();
 
-            let kind = if g_id == 0 {
+            let kind = if let Some(facts) = &promoted_facts {
+                Phase2TaskKind::Folded {
+                    facts: Arc::clone(facts),
+                }
+            } else if g_id == 0 {
                 match base_root
                     .default_graph_orders
                     .iter()
@@ -1072,7 +1563,9 @@ pub(crate) async fn index_novelty(
                     .map(|o| o.leaves.clone())
                 {
                     Some(leaves) => Phase2TaskKind::DefaultExisting { leaves },
-                    None => Phase2TaskKind::DefaultFresh,
+                    None => Phase2TaskKind::Folded {
+                        facts: fold_window(),
+                    },
                 }
             } else {
                 match base_root
@@ -1083,19 +1576,174 @@ pub(crate) async fn index_novelty(
                     .map(|(_, cid)| cid.clone())
                 {
                     Some(branch_cid) => Phase2TaskKind::NamedExisting { branch_cid },
-                    None => Phase2TaskKind::NamedFresh,
+                    None => Phase2TaskKind::Folded {
+                        facts: fold_window(),
+                    },
                 }
             };
 
+            let erased = erased_events.get(&g_id).map(Vec::as_slice).unwrap_or(&[]);
+            let mut sorted_erase: Vec<RunRecordV2> = erased.iter().map(|(r, _)| *r).collect();
+            sorted_erase.sort_unstable_by(cmp_v2_for_order(order));
+            let suppressed = novelty
+                .shared
+                .history_drop_for(&config.history_suppression, g_id);
+            let history_drop = match erased.is_empty() {
+                true => suppressed,
+                false => with_erased_events(suppressed, erased.iter().copied()),
+            };
             phase2_tasks.push(Phase2Task {
                 seq: phase2_tasks.len(),
-                g_id,
+                target: TreeTarget::Graph(g_id),
+                purge: Arc::clone(&no_purge),
                 order,
                 sorted_records,
                 sorted_ops,
                 sorted_superseded,
                 sorted_superseded_ops,
+                sorted_erase,
                 kind,
+                history_drop,
+            });
+        }
+    }
+
+    // The pool: one update per pooled order for every pooled graph this
+    // window writes, which also drops the graphs leaving it. Each of their
+    // identities rides along as an `OP_PURGE` marker so the update touches
+    // every leaflet that holds it.
+    if !pool_writes.is_empty() || !leaving.is_empty() {
+        pool_drop = novelty
+            .shared
+            .pool_history_drop(&config.history_suppression);
+        let pooled_write = |rec: &RunRecordV2| pool_writes.binary_search(&rec.g_id).is_ok();
+        let mut records: Vec<(RunRecordV2, u8)> = novelty
+            .records
+            .iter()
+            .zip(&novelty.ops)
+            .filter(|(rec, _)| pooled_write(rec))
+            .map(|(rec, &op)| (*rec, op))
+            .collect();
+        let superseded: Vec<(RunRecordV2, u8)> = novelty
+            .superseded
+            .iter()
+            .zip(&novelty.superseded_ops)
+            .filter(|(rec, _)| pooled_write(rec))
+            .map(|(rec, &op)| (*rec, op))
+            .collect();
+        for log in promoted.values().chain(purged_logs.values()) {
+            let mut seen: std::collections::HashSet<FactIdentityKey> =
+                std::collections::HashSet::new();
+            for rec in log
+                .rows
+                .iter()
+                .chain(log.history.iter().map(|(rec, _)| rec))
+            {
+                if seen.insert(fact_identity_key(rec)) {
+                    records.push((*rec, OP_PURGE));
+                }
+            }
+        }
+        let purge = Arc::new(leaving.clone());
+        // No pool yet: write one from this window's pooled graphs alone.
+        let fresh_pool = base_pool.is_none().then(|| {
+            Arc::new(
+                fold_graph_log(
+                    &PooledGraphLog::default(),
+                    records.iter().chain(&superseded).copied(),
+                )
+                .0,
+            )
+        });
+        let base_rows: u64 =
+            base_pool.map_or(0, |p| p.members.iter().map(|m| u64::from(m.rows)).sum());
+        delta_window = records.iter().chain(&superseded).copied().collect();
+        // A secondary order appends the window as a delta run, unless its runs
+        // have outgrown their bounds or a graph is leaving the pool: then the
+        // runs and the window merge into its base at once. The runs of every
+        // order that merges are read together.
+        let window_events = records.len() + superseded.len();
+        let mut folding = match base_pool {
+            Some(pool) => {
+                let folds: Vec<_> = RunSortOrder::pool_build_orders()
+                    .iter()
+                    .filter(|&&order| {
+                        order != RunSortOrder::Gspo
+                            && compact_delta(
+                                pool.delta(order),
+                                window_events,
+                                base_rows,
+                                !leaving.is_empty(),
+                            )
+                    })
+                    .map(|&order| (order, pool.delta(order)))
+                    .collect();
+                delta_run_events(content_store.as_ref(), &folds, &leaving).await?
+            }
+            None => Vec::new(),
+        };
+        for &order in RunSortOrder::pool_build_orders() {
+            let cmp = cmp_v2_for_order(order);
+            let (mut sorted, mut sorted_superseded) = (records.clone(), superseded.clone());
+            let kind = match (base_pool, &fresh_pool) {
+                (Some(pool), _) => {
+                    let branch_cid = pool
+                        .orders
+                        .iter()
+                        .find(|(o, _)| *o == order)
+                        .map(|(_, cid)| cid.clone())
+                        .ok_or_else(|| {
+                            IndexerError::IncrementalAbort(format!(
+                                "pooled tree has no {order:?} branch"
+                            ))
+                        })?;
+                    // GSPO merges every window.
+                    let fold = folding.iter_mut().find(|(o, _)| *o == order);
+                    if order == RunSortOrder::Gspo {
+                        Phase2TaskKind::NamedExisting { branch_cid }
+                    } else if let Some((_, runs_events)) = fold {
+                        let mut events = std::mem::take(runs_events);
+                        let purge_markers = records.iter().filter(|&&(_, op)| op == OP_PURGE);
+                        events.extend(with_replacements(
+                            records
+                                .iter()
+                                .chain(&superseded)
+                                .filter(|&&(_, op)| op != OP_PURGE)
+                                .copied()
+                                .collect(),
+                        ));
+                        let (winners, earlier) = split_lifecycles(events, order);
+                        sorted = winners;
+                        sorted.extend(purge_markers);
+                        sorted_superseded = earlier;
+                        root_builder.clear_pool_delta(order);
+                        Phase2TaskKind::NamedExisting { branch_cid }
+                    } else {
+                        // Written once the GSPO merge has resolved the window.
+                        delta_orders.push(order);
+                        continue;
+                    }
+                }
+                (None, Some(facts)) => Phase2TaskKind::Folded {
+                    facts: Arc::clone(facts),
+                },
+                (None, None) => unreachable!("a missing pool is folded"),
+            };
+            sorted.sort_unstable_by(|a, b| cmp(&a.0, &b.0));
+            sorted_superseded.sort_unstable_by(|a, b| cmp(&a.0, &b.0));
+            phase2_tasks.push(Phase2Task {
+                seq: phase2_tasks.len(),
+                target: TreeTarget::Pool,
+                purge: Arc::clone(&purge),
+                order,
+                sorted_records: sorted.iter().map(|&(rec, _)| rec).collect(),
+                sorted_ops: sorted.iter().map(|&(_, op)| op).collect(),
+                sorted_superseded: sorted_superseded.iter().map(|&(rec, _)| rec).collect(),
+                sorted_superseded_ops: sorted_superseded.iter().map(|&(_, op)| op).collect(),
+                // Erasing a pooled graph goes to a full rebuild.
+                sorted_erase: Vec::new(),
+                kind,
+                history_drop: pool_drop.clone(),
             });
         }
     }
@@ -1112,7 +1760,6 @@ pub(crate) async fn index_novelty(
     let phase2_results = stream::iter(phase2_tasks)
         .map(|task| {
             let content_store = content_store.clone();
-            let cache_dir = cache_dir.clone();
             let task_tracker = tracker.clone();
             let task_budget = Arc::clone(&upload_budget);
             async move {
@@ -1123,7 +1770,6 @@ pub(crate) async fn index_novelty(
                     task_tracker,
                     task_budget,
                     upload_buffer,
-                    cache_dir,
                 )
                 .await
             }
@@ -1144,7 +1790,10 @@ pub(crate) async fn index_novelty(
     let mut base_matched: std::collections::HashSet<FactIdentityKey> =
         std::collections::HashSet::new();
 
+    base_matched.extend(promoted_matched.iter().map(fact_identity_key));
+
     let mut phase2_fetch_totals = Phase2FetchStatsSnapshot::default();
+    let mut pool_deltas = GraphDeltas::new();
     for output in phase2_outputs {
         total_new_leaves += output.new_leaf_count;
         base_matched.extend(output.matched.iter().map(fact_identity_key));
@@ -1159,18 +1808,27 @@ pub(crate) async fn index_novelty(
         phase2_fetch_totals.sidecar_absent += output.fetch_stats.sidecar_absent;
         phase2_fetch_totals.sidecar_bytes += output.fetch_stats.sidecar_bytes;
         phase2_fetch_totals.sidecar_fetch_ms += output.fetch_stats.sidecar_fetch_ms;
-        match output.update {
-            Phase2TaskUpdate::Default { leaf_entries } => {
+        match (output.update, output.target) {
+            (Phase2TaskUpdate::Default { leaf_entries }, _) => {
                 root_builder.set_default_graph_order(output.order, leaf_entries);
             }
-            Phase2TaskUpdate::Named { branch_cid } => {
-                root_builder.set_named_graph_branch(output.g_id, output.order, branch_cid);
+            (Phase2TaskUpdate::Branch { branch_cid }, TreeTarget::Graph(g_id)) => {
+                root_builder.set_named_graph_branch(g_id, output.order, branch_cid);
             }
-            Phase2TaskUpdate::Unchanged => {}
+            (Phase2TaskUpdate::Branch { branch_cid }, TreeTarget::Pool) => {
+                root_builder.set_pool_branch(output.order, branch_cid);
+            }
+            (Phase2TaskUpdate::Unchanged, _) => {}
+        }
+        for (g_id, delta) in output.graph_deltas {
+            let total = pool_deltas.entry(g_id).or_default();
+            total.rows += delta.rows;
+            total.history += delta.history;
         }
         root_builder.add_replaced_cids(output.replaced_leaf_cids);
         root_builder.add_replaced_cids(output.replaced_sidecar_cids);
     }
+    root_builder.update_pool_members(&pool_writes, &pool_deltas);
 
     tracing::debug!(
         new_leaves = total_new_leaves,
@@ -1190,6 +1848,24 @@ pub(crate) async fn index_novelty(
         "V6 Phase 2 complete: branch updates"
     );
 
+    // The delta runs hold the window as the GSPO merge resolved it, from
+    // each fact's presence at the window's start, so the secondary orders
+    // read every `t` as GSPO does.
+    if !delta_orders.is_empty() {
+        let mut resolved = resolved_window_events(&delta_window, |rec| {
+            base_matched.contains(&fact_identity_key(rec))
+        });
+        // What GSPO leaves out of the window's history. A span the window
+        // does not close stays until a compaction folds it into the base.
+        if let Some(drop) = &pool_drop {
+            drop.retain_spans(&mut resolved, |&(rec, op)| hist_entry(rec, op));
+        }
+        for &order in delta_orders.iter().filter(|_| !resolved.is_empty()) {
+            let run = write_delta_run(content_store.as_ref(), order, &resolved).await?;
+            root_builder.append_pool_delta_run(order, run);
+        }
+    }
+
     // ---- Phase 3: Dict updates ----
     // Resolve the warm-on-write cache once (co-located only); seeds the
     // reverse-dict leaves we rewrite so a reader resolving a just-added
@@ -1198,17 +1874,124 @@ pub(crate) async fn index_novelty(
         .warm_cache_source
         .as_ref()
         .and_then(|s| s.warm_cache());
+    // One compaction budget per cycle, shared by every forward-pack stream.
+    // The term dictionary's streams are served last, so they get a reserved
+    // share (one of three dictionaries) plus whatever the others leave.
+    let mut compaction_budget = CompactionBudget::for_cycle();
+    let mut term_budget = if novelty.base_root.term_dict.is_some() || !novelty.new_terms.is_empty()
+    {
+        compaction_budget.split_off(3)
+    } else {
+        CompactionBudget::disabled()
+    };
+    let mut pack_sizes = PackSizeCache::new();
+
     let dict_update = apply_dict_novelty(
         content_store.as_ref(),
         &base_root.dict_refs,
         base_root.index_t,
         &novelty.new_subjects,
         &novelty.new_strings,
+        &novelty.new_string_hashes,
         warm_cache.as_deref(),
+        &mut compaction_budget,
     )
     .await?;
     root_builder.add_replaced_cids(dict_update.replaced_cids);
     root_builder.set_dict_refs(dict_update.dict_refs);
+
+    // Triple-term dictionary: append this window's new terms to each inner
+    // predicate's pack stream and compact, as for subjects; the reverse tree is
+    // updated copy-on-write like the subject tree. A cycle without new terms
+    // still compacts streams an earlier cycle left fragmented.
+    let base_terms = novelty.base_root.term_dict.clone();
+    if !novelty.new_terms.is_empty() || base_terms.is_some() {
+        term_budget.absorb(std::mem::replace(
+            &mut compaction_budget,
+            CompactionBudget::disabled(),
+        ));
+        let (forward_packs, consumed) = update_term_forward_packs(
+            content_store.as_ref(),
+            base_terms.as_ref(),
+            &novelty.new_terms,
+            base_root.index_t.unsigned_abs(),
+            &mut pack_sizes,
+            &mut term_budget,
+        )
+        .await?;
+
+        if novelty.new_terms.is_empty() {
+            // Maintenance only: the dictionary changed if a merge ran.
+            if let (Some(mut refs), false) = (base_terms, consumed.is_empty()) {
+                refs.forward_packs = forward_packs;
+                root_builder.set_term_dict(Some(refs), consumed);
+            }
+        } else {
+            let base_count = base_terms.as_ref().map_or(0, |b| b.term_count);
+            // Each reverse tree is updated copy-on-write over the base's, or
+            // written fresh when there is no base dictionary (the ledger's
+            // first terms meet an index that has none). A base dictionary
+            // that predates the object tree keeps none until a rebuild.
+            let update_tree = |base: Option<fluree_db_binary_index::DictTreeRefs>,
+                               object_first: bool| {
+                let content_store = content_store.as_ref();
+                let new_terms = &novelty.new_terms;
+                let warm_cache = warm_cache.as_deref();
+                async move {
+                    match base {
+                        Some(base) => {
+                            super::dicts::upload_incremental_reverse_tree_async_terms(
+                                content_store,
+                                &base,
+                                new_terms,
+                                object_first,
+                                warm_cache,
+                            )
+                            .await
+                        }
+                        None => Ok(super::types::UpdatedReverseTree {
+                            tree_refs:
+                                fluree_db_binary_index::dict::term_dict::upload_reverse_tree(
+                                    content_store,
+                                    super::dicts::term_reverse_entries(new_terms, object_first)?,
+                                )
+                                .await
+                                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?,
+                            replaced_cids: Vec::new(),
+                        }),
+                    }
+                }
+            };
+            let updated_tree =
+                update_tree(base_terms.as_ref().map(|b| b.reverse.clone()), false).await?;
+            let object_tree = match &base_terms {
+                Some(base) => match &base.object_reverse {
+                    Some(tree) => Some(update_tree(Some(tree.clone()), true).await?),
+                    None => None,
+                },
+                None => Some(update_tree(None, true).await?),
+            };
+            let mut replaced = updated_tree.replaced_cids;
+            let object_reverse = object_tree.map(|tree| {
+                replaced.extend(tree.replaced_cids);
+                tree.tree_refs
+            });
+            let refs = fluree_db_binary_index::TermDictRefs {
+                forward_packs,
+                reverse: updated_tree.tree_refs,
+                watermarks: novelty.term_watermarks.clone(),
+                term_count: base_count + novelty.new_terms.len() as u64,
+                object_reverse,
+            };
+            tracing::debug!(
+                new_terms = novelty.new_terms.len(),
+                term_count = refs.term_count,
+                "V6 Phase 3: triple-term dictionary updated"
+            );
+            replaced.extend(consumed);
+            root_builder.set_term_dict(Some(refs), replaced);
+        }
+    }
 
     // Update metadata from resolver state.
     let new_ns_codes: std::collections::BTreeMap<u16, String> = novelty
@@ -1219,7 +2002,11 @@ pub(crate) async fn index_novelty(
         .collect();
     root_builder.set_namespace_codes(new_ns_codes.clone());
 
-    let new_pred_sids = build_predicate_sids(&novelty.shared, &new_ns_codes);
+    let new_pred_sids = build_predicate_sids(
+        &novelty.shared,
+        &new_ns_codes,
+        novelty.base_root.ns_split_mode,
+    );
     root_builder.set_predicate_sids(new_pred_sids);
     root_builder.note_list_meta(novelty.shared.saw_list_meta);
 
@@ -1266,7 +2053,7 @@ pub(crate) async fn index_novelty(
         use fluree_db_binary_index::{FulltextArenaRef, GraphArenaRefs, VectorDictRef};
         use std::collections::BTreeMap;
 
-        let mut arenas_by_gid: BTreeMap<u16, GraphArenaRefs> = BTreeMap::new();
+        let mut arenas_by_gid: BTreeMap<fluree_db_core::GraphId, GraphArenaRefs> = BTreeMap::new();
         for ga in &base_root.graph_arenas {
             arenas_by_gid.insert(ga.g_id, ga.clone());
         }
@@ -1308,28 +2095,50 @@ pub(crate) async fn index_novelty(
                         continue;
                     }
 
-                    let bytes =
-                        fluree_db_binary_index::arena::numbig::write_numbig_arena_to_bytes(arena)
-                            .map_err(|e| {
-                            IndexerError::StorageWrite(format!("numbig arena serialize: {e}"))
-                        })?;
-                    let dict_kind = fluree_db_core::DictKind::NumBig { p_id };
-                    let cid = upload_dict_blob_cached(
-                        content_store.as_ref(),
-                        dict_kind,
-                        &bytes,
-                        "incremental V6 numbig arena uploaded",
-                        &cache_dir,
+                    // New values are appended: keep the base's closed chunks
+                    // and split the rest.
+                    let pos = ga.numbig.iter().position(|nb| nb.p_id == p_id);
+                    let base_chunks = pos.map(|i| ga.numbig[i].chunks.clone()).unwrap_or_default();
+                    let (closed, start) = pos
+                        .map(|i| ga.numbig[i].closed_chunks())
+                        .unwrap_or_default();
+                    let mut chunks = closed.to_vec();
+                    let tail = fluree_db_binary_index::arena::numbig::write_numbig_arena_chunks(
+                        arena,
+                        start,
+                        config.numbig_chunk_bytes,
                     )
-                    .await?;
+                    .map_err(|e| IndexerError::StorageWrite(format!("numbig chunks: {e}")))?;
+                    for chunk in tail {
+                        let cid = upload_dict_blob_cached(
+                            content_store.as_ref(),
+                            fluree_db_core::DictKind::NumBig { p_id },
+                            &chunk.bytes,
+                            "incremental V6 numbig arena chunk uploaded",
+                        )
+                        .await?;
+                        chunks.push(fluree_db_binary_index::NumBigChunkRef {
+                            cid,
+                            entries: chunk.entries,
+                        });
+                    }
+                    // A re-split chunk can come out byte-identical to the one
+                    // it replaces: only a CID the root no longer names is
+                    // garbage.
+                    let replaced: Vec<ContentId> = base_chunks
+                        .iter()
+                        .map(|c| c.cid.clone())
+                        .filter(|cid| !chunks.iter().any(|c| &c.cid == cid))
+                        .collect();
+                    root_builder.add_replaced_cids(replaced);
 
-                    if let Some(pos) = ga.numbig.iter().position(|(pid, _)| *pid == p_id) {
-                        let old_cid = ga.numbig[pos].1.clone();
-                        root_builder.add_replaced_cids(vec![old_cid]);
-                        ga.numbig[pos].1 = cid;
-                    } else {
-                        ga.numbig.push((p_id, cid));
-                        ga.numbig.sort_by_key(|(pid, _)| *pid);
+                    match pos {
+                        Some(i) => ga.numbig[i].chunks = chunks,
+                        None => {
+                            ga.numbig
+                                .push(fluree_db_binary_index::NumBigArenaRef { p_id, chunks });
+                            ga.numbig.sort_by_key(|nb| nb.p_id);
+                        }
                     }
                 }
             }
@@ -1373,7 +2182,6 @@ pub(crate) async fn index_novelty(
                         let old_manifest_bytes = fetch_cached_index_bytes(
                             content_store.as_ref(),
                             &existing.manifest,
-                            &cache_dir,
                             "read existing vector manifest",
                         )
                         .await?;
@@ -1450,7 +2258,6 @@ pub(crate) async fn index_novelty(
                                     let old_last_bytes = fetch_cached_index_bytes(
                                         content_store.as_ref(),
                                         &old_last_cid,
-                                        &cache_dir,
                                         "read vector last shard",
                                     )
                                     .await?;
@@ -1487,7 +2294,6 @@ pub(crate) async fn index_novelty(
                                         dict_kind,
                                         &shard_bytes,
                                         "incremental V6 vector last shard replaced",
-                                        &cache_dir,
                                     )
                                     .await?;
 
@@ -1518,7 +2324,6 @@ pub(crate) async fn index_novelty(
                                 dict_kind,
                                 &shard_bytes,
                                 "incremental V6 vector shard uploaded",
-                                &cache_dir,
                             )
                             .await?;
                             shard_info.cas = shard_cid.to_string();
@@ -1553,7 +2358,6 @@ pub(crate) async fn index_novelty(
                             dict_kind,
                             &manifest_json,
                             "incremental V6 vector manifest uploaded",
-                            &cache_dir,
                         )
                         .await?;
 
@@ -1583,7 +2387,6 @@ pub(crate) async fn index_novelty(
                                 dict_kind,
                                 &shard_bytes,
                                 "incremental V6 vector shard uploaded",
-                                &cache_dir,
                             )
                             .await?;
                             shard_info.cas = shard_cid.to_string();
@@ -1611,7 +2414,6 @@ pub(crate) async fn index_novelty(
                             dict_kind,
                             &manifest_json,
                             "incremental V6 vector manifest uploaded",
-                            &cache_dir,
                         )
                         .await?;
 
@@ -1647,7 +2449,7 @@ pub(crate) async fn index_novelty(
 
                 // Group entries by (g_id, p_id, bucket_lang_id).
                 let mut ft_grouped: BTreeMap<
-                    (u16, u32, u16),
+                    (fluree_db_core::GraphId, u32, u16),
                     Vec<&crate::fulltext_hook::FulltextEntry>,
                 > = BTreeMap::new();
                 for entry in fulltext_entries {
@@ -1698,7 +2500,6 @@ pub(crate) async fn index_novelty(
                         let blob = fetch_cached_index_bytes(
                             content_store.as_ref(),
                             &ft_ref.arena_cid,
-                            &cache_dir,
                             format!(
                                 "fulltext incremental: prior arena fetch for (g_id={g_id}, p_id={p_id}, lang_id={lang_id}) cid={}",
                                 ft_ref.arena_cid
@@ -1745,13 +2546,7 @@ pub(crate) async fn index_novelty(
                         .map_err(|e| {
                             IndexerError::StorageWrite(format!("fulltext CAS write: {e}"))
                         })?;
-                    cache_artifact_bytes(
-                        &*content_store,
-                        &cache_dir,
-                        &arena_cid,
-                        &blob,
-                        "fulltext_arena",
-                    );
+                    cache_artifact_bytes(&*content_store, &arena_cid, &blob, "fulltext_arena");
 
                     let new_ref = FulltextArenaRef {
                         p_id,
@@ -1804,7 +2599,7 @@ pub(crate) async fn index_novelty(
                     .as_ref()
                     .map(super::super::spatial_hook::SpatialHook::entries)
                     .unwrap_or(&[]);
-                let touched: std::collections::BTreeSet<(u16, u32)> =
+                let touched: std::collections::BTreeSet<(fluree_db_core::GraphId, u32)> =
                     novelty_entries.iter().map(|e| (e.g_id, e.p_id)).collect();
 
                 let mut entries = Vec::new();
@@ -1815,7 +2610,6 @@ pub(crate) async fn index_novelty(
                     if let Some(sp_ref) = prior {
                         load_prior_spatial_entries(
                             content_store.as_ref(),
-                            &cache_dir,
                             g_id,
                             sp_ref,
                             &mut entries,
@@ -1831,13 +2625,7 @@ pub(crate) async fn index_novelty(
                     ledger_id,
                     content_store.as_ref(),
                     |cid, bytes| {
-                        cache_artifact_bytes(
-                            content_store.as_ref(),
-                            &cache_dir,
-                            cid,
-                            bytes,
-                            "spatial",
-                        );
+                        cache_artifact_bytes(content_store.as_ref(), cid, bytes, "spatial");
                     },
                 )
                 .await?;
@@ -1891,118 +2679,88 @@ pub(crate) async fn index_novelty(
     root_builder.set_language_tags(new_language_tags);
 
     // ---- Phase 3b: Stats / HLL refresh ----
-    // Load prior sketches, feed novelty records, upload updated sketch.
-    {
+    // Read the touched entries from the stats store, feed novelty records,
+    // write the hot object. A base without statistics (an import that skipped
+    // them) has none for this window's to add to: they stay missing, and
+    // whatever relies on them declines, until a full rebuild.
+    if base_root.stats.is_some() {
         use crate::stats;
+        let ms = |since: Instant| since.elapsed().as_millis() as u64;
+        // A drop of every named graph purges them all: membership by set.
+        let purged: std::collections::HashSet<fluree_db_core::GraphId> =
+            novelty.purged_graphs.iter().copied().collect();
+        let phase3b_cost_started = Instant::now();
+        // The base's statistics store: the hot object and, for each key a
+        // record names that hot lacks, the segment owning it. A drop this
+        // build purges hides what its graph held before the drop.
+        let touched: std::collections::HashSet<stats::GraphPropertyKey> = novelty
+            .records
+            .iter()
+            .map(|r| stats::GraphPropertyKey {
+                g_id: r.g_id,
+                p_id: r.p_id,
+            })
+            .collect();
+        let purge_markers: Vec<_> = novelty
+            .purged_graphs
+            .iter()
+            .filter_map(|g| {
+                let (_, drop) = base_root.graph_drops.iter().find(|(id, _)| id == g)?;
+                Some(fluree_db_binary_index::format::stats_store::DropMarker {
+                    g_id: *g,
+                    floor: drop.floor,
+                })
+            })
+            .collect();
+        let load_started = Instant::now();
+        let loaded = stats::store_io::load(
+            content_store.as_ref(),
+            base_root.stats_store.as_ref(),
+            &touched,
+            &purge_markers,
+        )
+        .await?;
+        let store_load_ms = ms(load_started);
+        let prior_properties: std::collections::HashMap<_, _> = loaded
+            .prior
+            .iter()
+            .map(|(k, e)| (k.clone(), stats::store_io::to_hll(e)))
+            .collect();
+        let prior_entries = prior_properties.len();
+        let seed_started = Instant::now();
 
-        // Load prior sketches from the base root's sketch_ref (if present).
-        let prior_properties = if let Some(ref cid) = base_root.sketch_ref {
-            match fetch_cached_index_bytes(
-                content_store.as_ref(),
-                cid,
-                &cache_dir,
-                format!("sketch blob {cid}"),
-            )
-            .await
-            {
-                Ok(bytes) => match stats::HllSketchBlob::from_bytes(&bytes) {
-                    Ok(blob) => {
-                        let props = blob.into_properties();
-                        tracing::debug!(
-                            entries = props.len(),
-                            bytes = bytes.len(),
-                            "loaded prior HLL sketches for incremental refresh"
-                        );
-                        props
-                    }
-                    // A newer format means a downgraded indexer. Reseeding
-                    // would silently thin NDV on every build; fail instead.
-                    Err(e @ stats::SketchDecodeError::Unsupported(_)) => return Err(e.into()),
-                    Err(e) => {
-                        tracing::error!(error = %e, %cid, "failed to decode prior sketches, starting fresh");
-                        std::collections::HashMap::new()
-                    }
-                },
-                Err(e) => {
-                    tracing::error!(error = %e, %cid, "failed to load sketch blob, starting fresh");
-                    std::collections::HashMap::new()
-                }
-            }
-        } else {
-            std::collections::HashMap::new()
-        };
-
-        // Base carry-forward must not depend on the sketch blob alone. When
-        // it is absent or unreadable, the hook would start from zero and the
-        // new root would persist DELTA-ONLY per-graph property stats — base
-        // predicates vanish and net-zero churn shows count 0, compounding on
-        // every subsequent incremental (observed: 4 of 8 predicates left
-        // after one incremental over a sketchless bulk import). Seed
-        // counts/datatypes/last_modified_t from the base root's persisted
-        // per-graph property stats instead. HLL registers cannot be
-        // reconstructed from the persisted ndv ESTIMATES, so remember those
-        // estimates and clamp the finalized ndv below — HLL ndv is monotone
-        // (registers only grow), so the base estimate is a valid floor. The
-        // clamp applies on every incremental (not just the fallback) so ndv
-        // survives register loss in a previously fallback-seeded sketch.
+        // Every touched entry the store holds starts from its stored state,
+        // registers and all; an entry it lacks is new. A purged graph starts
+        // from nothing: what the store counted of it the drop took. The
+        // stored NDV floors the finalized estimate.
         let mut prior_properties = prior_properties;
-        // A purged graph starts from nothing: what the sketch counted of it
-        // the drop took.
-        prior_properties.retain(|key, _| !novelty.purged_graphs.contains(&key.g_id));
-        let mut base_ndv_floor: std::collections::HashMap<stats::GraphPropertyKey, (u64, u64)> =
-            std::collections::HashMap::new();
-        if let Some(graphs) = base_root.stats.as_ref().and_then(|s| s.graphs.as_ref()) {
-            for g in graphs {
-                for prop in &g.properties {
-                    let key = stats::GraphPropertyKey {
-                        g_id: g.g_id,
-                        p_id: prop.p_id,
-                    };
-                    base_ndv_floor.insert(key.clone(), (prop.ndv_values, prop.ndv_subjects));
-                    // Per-key fallback: a blob entry (with real HLL registers)
-                    // wins; a key the blob lacks is seeded from the base
-                    // root's persisted per-graph stats.
-                    let entry = prior_properties.entry(key).or_insert_with(|| {
-                        let datatypes = prop
-                            .datatypes
-                            .iter()
-                            .map(|&(tag, c)| (tag, c as i64))
-                            .collect();
-                        stats::IdPropertyHll::from_sketches(
-                            prop.count as i64,
-                            crate::hll::HllSketch256::new(),
-                            crate::hll::HllSketch256::new(),
-                            prop.last_modified_t,
-                            datatypes,
-                        )
-                    });
-                    // Historical accumulation (monotone across publishes): the
-                    // base's persisted historical set, plus the base's exact
-                    // current-state tags — the latter is what makes adoption
-                    // sound when the base predates the historical wire tail.
-                    entry.seed_historical_tags(
-                        prop.historical_datatypes
-                            .iter()
-                            .copied()
-                            .chain(prop.datatypes.iter().map(|&(tag, _)| tag)),
-                    );
-                }
-            }
-        }
+        prior_properties.retain(|key, _| !purged.contains(&key.g_id));
+        let integer_init_started = Instant::now();
+        let (integers_initialized, integers_deferred) = initialize_integer_summaries(
+            &content_store,
+            base_root,
+            &novelty,
+            &mut prior_properties,
+        )
+        .await;
+        let integer_init_ms = ms(integer_init_started);
+        let base_ndv: std::collections::HashMap<stats::GraphPropertyKey, (u64, u64)> = loaded
+            .prior
+            .iter()
+            .filter(|(key, _)| prior_properties.contains_key(*key))
+            .map(|(key, e)| (key.clone(), (e.summary.ndv_values, e.summary.ndv_subjects)))
+            .collect();
 
         // Historical accumulation boundary (`IndexStats::historical_since_t`).
-        // With per-graph base stats in hand, the seeding above covers state at
-        // the base publish exactly, and the novelty walk observes every tag in
-        // the window `(base_t, index_t]` — a tag visible at any `t` in that
-        // window was either visible at `base_t` (seeded) or asserted in the
-        // window (walked). So a base that carries a boundary passes it
-        // forward, and a base that predates the tail adopts at its own `t`.
-        // Without per-graph base stats there is nothing sound to seed from and
-        // no boundary is claimed.
+        // The store's entries carry each one's historical tags, so seeding
+        // covers state at the base publish exactly, and the novelty walk
+        // observes every tag in the window `(base_t, index_t]`: a base that
+        // carries a boundary passes it forward, and one without adopts at its
+        // own `t`.
         let historical_since_t: Option<i64> = base_root
             .stats
             .as_ref()
-            .filter(|s| s.graphs.is_some())
+            .filter(|_| base_root.stats_store.is_some())
             .map(|s| s.historical_since_t.unwrap_or(base_root.index_t));
 
         // Seed hook with prior properties.
@@ -2014,46 +2772,65 @@ pub(crate) async fn index_novelty(
         let mut stats_hook = stats::IdStatsHook::with_prior_properties(prior_properties);
         stats_hook.set_rdf_type_p_id(rdf_type_p_id);
         stats_hook.set_track_ref_targets(true);
+        // Every entry a record names, asserted or retracted: a superset of the
+        // entries whose registers the feed below can move.
+        let touched_entries = touched.len();
+        // The keys themselves, for replaying a workload's stats writes offline.
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let mut keys: Vec<_> = touched.iter().map(|k| (k.g_id, k.p_id)).collect();
+            keys.sort_unstable();
+            let keys: Vec<String> = keys.iter().map(|(g, p)| format!("{g}:{p}")).collect();
+            tracing::trace!(
+                index_t = novelty.max_t,
+                keys = keys.join(","),
+                "stats touched keys"
+            );
+        }
+        stats_hook.set_base_ndv(base_ndv);
 
-        // Seed per-graph flake totals from base root stats.
-        if let Some(ref base_stats) = base_root.stats {
-            if let Some(ref graphs) = base_stats.graphs {
-                for g in graphs {
-                    *stats_hook.graph_flakes_mut().entry(g.g_id).or_insert(0) += g.flakes as i64;
+        // Live link counts carry forward from the base. A base that predates
+        // them leaves them unknown: a count of only this window's links would
+        // read as the ledger's.
+        let reifies_p_id = novelty.shared.predicates.get(fluree_vocab::rdf::REIFIES);
+        let base_links = base_root.stats.as_ref().and_then(|s| s.links.as_ref());
+        if let (Some(reifies), Some(links)) = (reifies_p_id, base_links) {
+            for link in links {
+                let prefix = novelty
+                    .shared
+                    .ns_prefixes
+                    .get(&link.sid.0)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let iri = format!("{prefix}{}", link.sid.1);
+                if let Some(inner) = novelty.shared.predicates.get(&iri) {
+                    stats_hook.seed_term_rows(reifies, inner, link.count);
                 }
             }
         }
+        let links_known = base_links.is_some();
+
+        let seed_ms = ms(seed_started);
 
         // Feed all novelty records. Counts are base-seeded, so each record's
         // signed delta reflects its materialized state transition (derived
         // from the SPOT merge's base-row matches), not its raw op: a
         // re-assert of a base-present fact and a retract of a base-absent
         // fact change no rows and contribute 0.
+        let feed_started = Instant::now();
         for (i, rec) in novelty.records.iter().enumerate() {
             let op = novelty.ops[i];
             let sr = stats::stats_record_from_v2(rec, op);
             let base_present = base_matched.contains(&fact_identity_key(rec));
             stats_hook.on_record_with_base_presence(&sr, base_present);
         }
+        let feed_ms = ms(feed_started);
 
-        // Upload HLL sketches (before finalize consumes the hook).
-        let sketch_ref = match super::upload::upload_stats_sketch(
-            content_store.as_ref(),
-            novelty.max_t,
-            stats_hook.properties(),
-        )
-        .await?
-        {
-            Some((cid, bytes)) => {
-                cache_artifact_bytes(&*content_store, &cache_dir, &cid, &bytes, "stats_sketch");
-                Some(cid)
-            }
-            None => None,
-        };
+        let entries = stats_hook.properties().len();
 
         // Move per-subject maps out of the hook (avoids cloning).
+        let finalize_started = Instant::now();
         let (
-            id_stats_result,
+            mut id_stats_result,
             class_count_deltas,
             novelty_subject_class_deltas,
             novelty_subject_props,
@@ -2061,9 +2838,105 @@ pub(crate) async fn index_novelty(
             novelty_subject_prop_langs,
             subject_ref_history,
         ) = stats_hook.finalize_into_parts();
+        let finalize_ms = ms(finalize_started);
+        // The touched entries' registers, for the new hot object.
+        let registers = std::mem::take(&mut id_stats_result.registers);
 
         // Build IndexStats with per-graph and aggregate properties.
-        let trie = fluree_db_core::PrefixTrie::from_namespace_codes(&novelty.shared.ns_prefixes);
+        let stats_encoder = fluree_db_core::StatsIriEncoder::from_namespace_codes(
+            &novelty.shared.ns_prefixes,
+            novelty.base_root.ns_split_mode,
+        );
+        let rollup_started = Instant::now();
+        let mut class_attribution_ms = 0;
+
+        // The touched entries' finalized state goes to the hot object.
+        let mut new_hot_entries = Vec::with_capacity(entries);
+        for touched_graph in &id_stats_result.graphs {
+            for prop in &touched_graph.properties {
+                let key = stats::GraphPropertyKey {
+                    g_id: touched_graph.g_id,
+                    p_id: prop.p_id,
+                };
+                let regs = registers
+                    .get(&key)
+                    .expect("every finalized entry was in the hook");
+                new_hot_entries.push(stats::store_io::to_entry(key, prop, regs));
+            }
+        }
+        let resolve_sid = |p_id: u32| {
+            stats_encoder.encode_parts(novelty.shared.predicates.resolve(p_id).unwrap_or(""))
+        };
+
+        // The ledger-wide aggregates and total, moved by each touched
+        // entry's change. Taken after finalize's NDV floor, which the
+        // planner's estimates rely on.
+        let base_stats = base_root.stats.as_ref();
+        let mut class_store: Option<fluree_db_binary_index::ClassStoreRefs> = None;
+        // Whether this build changed an inline class table from the base's.
+        let mut inline_class_tables_changed = false;
+        let mut properties = base_stats
+            .and_then(|s| s.properties.clone())
+            .unwrap_or_default();
+        let mut total_flakes = i128::from(base_stats.map_or(0, |s| s.flakes));
+        let changes: Vec<_> = new_hot_entries
+            .iter()
+            .map(|e| {
+                let before = loaded
+                    .prior
+                    .get(&e.summary.key)
+                    .filter(|_| !purged.contains(&e.summary.key.g_id))
+                    .map(|p| stats::AggregateInput::from(&p.summary));
+                let after = stats::AggregateInput::from(&e.summary);
+                total_flakes += i128::from(after.count);
+                total_flakes -= i128::from(before.as_ref().map_or(0, |b| b.count));
+                (e.summary.key.p_id, before, after)
+            })
+            .collect();
+        crate::stats::apply_aggregate_deltas(
+            &mut properties,
+            changes.iter().map(|(p_id, b, a)| (*p_id, b.as_ref(), a)),
+            resolve_sid,
+        );
+
+        // The new hot object: the base's visible entries with the touched
+        // ones replaced, and the merged drop markers.
+        let mut hot = loaded.hot;
+        for e in new_hot_entries {
+            hot.insert(e.summary.key.clone(), e);
+        }
+        let mut markers = loaded.markers;
+        let mut total_flakes = u64::try_from(total_flakes.max(0)).unwrap_or(u64::MAX);
+
+        // A drop removes entries, which no delta can take back out of a
+        // maximum or a tag union: recompute from every entry the store holds
+        // after this build.
+        let mut aggregate_rescan_objects = 0;
+        if !novelty.purged_graphs.is_empty() {
+            let graphs = stats::store_io::visible_graph_stats(
+                content_store.as_ref(),
+                base_root.stats_store.as_ref(),
+                &hot,
+                &markers,
+            )
+            .await?;
+            aggregate_rescan_objects = graphs.1;
+            let graphs = graphs.0;
+            properties = crate::stats::aggregate_property_entries_from_graphs(
+                &graphs,
+                &stats_encoder,
+                |p_id| {
+                    novelty
+                        .shared
+                        .predicates
+                        .resolve(p_id)
+                        .map(ToString::to_string)
+                },
+            );
+            total_flakes = graphs.iter().map(|g| g.flakes).sum();
+        }
+        let rollup_ms = ms(rollup_started);
+
         let db_stats = {
             use fluree_db_core::index_stats as is;
 
@@ -2076,42 +2949,52 @@ pub(crate) async fn index_novelty(
             // 4. Cross-reference subject→properties with subject→classes
             // 5. Build ClassStatEntry with datatypes, langs, ref-class edges
             // 6. Apply count deltas to base entries, add new entries
-            let mut final_graphs = id_stats_result.graphs;
-
-            // ndv floor from the base root (see the seeding block above).
-            if !base_ndv_floor.is_empty() {
-                for g in &mut final_graphs {
-                    for prop in &mut g.properties {
-                        if let Some(&(nv, ns)) = base_ndv_floor.get(&stats::GraphPropertyKey {
-                            g_id: g.g_id,
-                            p_id: prop.p_id,
-                        }) {
-                            prop.ndv_values = prop.ndv_values.max(nv);
-                            prop.ndv_subjects = prop.ndv_subjects.max(ns);
-                        }
-                    }
+            //
+            // Class tables stay in the root, per graph: the base's, less a
+            // purged graph's, unless attribution rebuilds them below.
+            //
+            // Tables the base keeps in the statistics store are read for the
+            // graphs this window touches and the ones it purges, and only
+            // those are attributed; every other graph's stays in the store.
+            let class_base = match (
+                base_root.class_store.as_ref(),
+                base_stats.map(|s| s.class_placement),
+            ) {
+                (Some(refs), Some(placement)) if placement.detail_in_store() => {
+                    let read_started = Instant::now();
+                    let g_ids: std::collections::BTreeSet<fluree_db_core::GraphId> = novelty
+                        .records
+                        .iter()
+                        .map(|r| r.g_id)
+                        .chain(novelty.purged_graphs.iter().copied())
+                        .collect();
+                    let base = stats::class_store_update::ClassBase::read(
+                        content_store.as_ref(),
+                        refs,
+                        placement,
+                        g_ids,
+                    )
+                    .await?;
+                    tracing::debug!(
+                        elapsed_ms = ms(read_started),
+                        "Phase 3b: read the touched graphs' class tables from the store"
+                    );
+                    Some(base)
                 }
-            }
-
-            // The planner reads this roll-up, not the per-graph entries, so it
-            // must be taken AFTER the floor: rolled up before it, a seeded
-            // property (empty registers) published ndv 0 and every
-            // bound-subject probe on it was estimated at the 10-row fallback —
-            // one write to a bulk-imported ledger made BSBM Q5 4x slower.
-            // The floor preserves the prior NDV estimate without restoring
-            // missing HLL registers. Follow-up: persist sketches during bulk
-            // import so incremental NDV merging includes the imported data.
-            let properties = crate::stats::aggregate_property_entries_from_graphs(
-                &final_graphs,
-                &trie,
-                |p_id| {
-                    novelty
-                        .shared
-                        .predicates
-                        .resolve(p_id)
-                        .map(ToString::to_string)
-                },
-            );
+                _ => None,
+            };
+            let mut graph_classes: Vec<(fluree_db_core::GraphId, Vec<is::ClassStatEntry>)> =
+                match &class_base {
+                    Some(base) => novelty_graphs_read(base, &purged),
+                    None => base_stats
+                        .map(|s| {
+                            s.per_graph_classes()
+                                .filter(|(g_id, _)| !purged.contains(g_id))
+                                .map(|(g_id, c)| (g_id, c.to_vec()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                };
 
             let has_class_changes =
                 !class_count_deltas.is_empty() || !novelty_subject_class_deltas.is_empty();
@@ -2127,7 +3010,7 @@ pub(crate) async fn index_novelty(
                 );
                 // subject_classes: (g_id, s_id) → HashSet<class_sid64>
                 let mut subject_classes: std::collections::HashMap<
-                    (u16, u64),
+                    (fluree_db_core::GraphId, u64),
                     std::collections::HashSet<u64>,
                 > = std::collections::HashMap::new();
 
@@ -2177,7 +3060,6 @@ pub(crate) async fn index_novelty(
                     match fluree_db_binary_index::read::binary_index_store::BinaryIndexStore::load_from_root_v6(
                         content_store.clone(),
                         base_root,
-                        &cache_dir,
                         None,
                     )
                     .await
@@ -2210,8 +3092,10 @@ pub(crate) async fn index_novelty(
                 // Also include ref-object s_ids so we can resolve ref-class edges.
                 if let Some(ref store) = store_opt {
                     let iri_ref_otype = fluree_db_core::o_type::OType::IRI_REF.as_u16();
-                    let mut subjects_by_graph: std::collections::HashMap<u16, Vec<u64>> =
-                        std::collections::HashMap::new();
+                    let mut subjects_by_graph: std::collections::HashMap<
+                        fluree_db_core::GraphId,
+                        Vec<u64>,
+                    > = std::collections::HashMap::new();
                     for &(g_id, s_id) in novelty_subject_class_deltas
                         .keys()
                         .chain(novelty_subject_props.keys())
@@ -2285,7 +3169,7 @@ pub(crate) async fn index_novelty(
                             o_key: u64::MAX,
                             p_id: rdf_type_p_id,
                             t: 0,
-                            o_i: u32::MAX,
+                            o_i: LIST_INDEX_NONE,
                             o_type: u16::MAX,
                             g_id: scan_g_id,
                         };
@@ -2393,7 +3277,7 @@ pub(crate) async fn index_novelty(
                 // below skips them and the base-index re-scan (Stage 2) handles them.
                 // A no-op rdf:type assertion (same type) leaves base == net and is not
                 // considered changed. See issue #1266.
-                let changed_membership: std::collections::HashSet<(u16, u64)> =
+                let changed_membership: std::collections::HashSet<(fluree_db_core::GraphId, u64)> =
                     novelty_subject_class_deltas
                         .keys()
                         .filter(|key| base_subject_classes.get(*key) != subject_classes.get(*key))
@@ -2418,41 +3302,49 @@ pub(crate) async fn index_novelty(
                     .iter()
                     .filter(|key| base_subject_classes.contains_key(*key))
                     .count();
-                // Subjects, as the workload counts them: per graph, the
-                // distinct subjects of rdf:type, or with no estimate for it the
-                // largest class (a lower bound, which only defers sooner).
-                // Summing class counts would count a subject once per type.
-                let base_typed_subjects: u64 = base_root
-                    .stats
-                    .as_ref()
-                    .and_then(|stats| stats.graphs.as_ref())
-                    .map(|graphs| {
-                        graphs
+                // The cap scales with the ledger's typed subjects, counted
+                // only once the workload passes the configured floor: per
+                // graph, the distinct subjects of rdf:type, or with no
+                // estimate for it the largest class (a lower bound, which only
+                // defers sooner). Summing class counts would count a subject
+                // once per type. Read from the store as of this build.
+                let retype_floor = config.incremental_retype_max_subjects;
+                let retype_threshold = if retype_workload > retype_floor {
+                    let (graphs, _) = stats::store_io::visible_graph_stats(
+                        content_store.as_ref(),
+                        base_root.stats_store.as_ref(),
+                        &hot,
+                        &markers,
+                    )
+                    .await?;
+                    let largest_class: std::collections::HashMap<fluree_db_core::GraphId, u64> =
+                        graph_classes
                             .iter()
-                            .map(|graph| {
-                                graph
-                                    .properties
-                                    .iter()
-                                    .find(|p| p.p_id == rdf_type_p_id)
-                                    .map(|p| p.ndv_subjects)
-                                    .filter(|&n| n > 0)
-                                    .unwrap_or_else(|| {
-                                        graph
-                                            .classes
-                                            .iter()
-                                            .flatten()
-                                            .map(|class| class.count)
-                                            .max()
-                                            .unwrap_or(0)
-                                    })
+                            .map(|(g_id, classes)| {
+                                (*g_id, classes.iter().map(|c| c.count).max().unwrap_or(0))
                             })
-                            .sum()
-                    })
-                    .unwrap_or(0);
-                let retype_threshold = config.incremental_retype_max_subjects.max(
-                    usize::try_from(base_typed_subjects / RETYPE_REBUILD_SHARE)
-                        .unwrap_or(usize::MAX),
-                );
+                            .collect();
+                    let base_typed_subjects: u64 = graphs
+                        .iter()
+                        .map(|graph| {
+                            graph
+                                .properties
+                                .iter()
+                                .find(|p| p.p_id == rdf_type_p_id)
+                                .map(|p| p.ndv_subjects)
+                                .filter(|&n| n > 0)
+                                .unwrap_or_else(|| {
+                                    largest_class.get(&graph.g_id).copied().unwrap_or(0)
+                                })
+                        })
+                        .sum();
+                    retype_floor.max(
+                        usize::try_from(base_typed_subjects / RETYPE_REBUILD_SHARE)
+                            .unwrap_or(usize::MAX),
+                    )
+                } else {
+                    retype_floor
+                };
                 if retype_workload > retype_threshold {
                     tracing::warn!(
                         retype_workload,
@@ -2470,19 +3362,19 @@ pub(crate) async fn index_novelty(
                 // Build class→properties, class→prop→dts, class→prop→langs, ref_edges.
                 let attribution_maps_started = Instant::now();
                 let mut class_properties: std::collections::HashMap<
-                    (u16, u64),
+                    (fluree_db_core::GraphId, u64),
                     std::collections::HashSet<u32>,
                 > = std::collections::HashMap::new();
                 let mut class_prop_dts: std::collections::HashMap<
-                    (u16, u64),
+                    (fluree_db_core::GraphId, u64),
                     std::collections::HashMap<u32, std::collections::HashMap<u8, i64>>,
                 > = std::collections::HashMap::new();
                 let mut class_prop_lang_deltas: std::collections::HashMap<
-                    (u16, u64),
+                    (fluree_db_core::GraphId, u64),
                     std::collections::HashMap<u32, std::collections::HashMap<u16, i64>>,
                 > = std::collections::HashMap::new();
                 let mut ref_edges: std::collections::HashMap<
-                    (u16, u64),
+                    (fluree_db_core::GraphId, u64),
                     std::collections::HashMap<u32, std::collections::HashMap<u64, i64>>,
                 > = std::collections::HashMap::new();
 
@@ -2625,9 +3517,12 @@ pub(crate) async fn index_novelty(
                         // re-attribution (Case A). Combined with re-typed objects' inbound
                         // edges (Case B, reverse OPST) below to move ref-class stats across
                         // the type change (issue #1266).
-                        let mut outgoing_ref_edges: Vec<(u16, u64, u32, u64)> = Vec::new();
-                        let mut changed_by_graph: std::collections::HashMap<u16, Vec<u64>> =
-                            std::collections::HashMap::new();
+                        let mut outgoing_ref_edges: Vec<(fluree_db_core::GraphId, u64, u32, u64)> =
+                            Vec::new();
+                        let mut changed_by_graph: std::collections::HashMap<
+                            fluree_db_core::GraphId,
+                            Vec<u64>,
+                        > = std::collections::HashMap::new();
                         for &(g_id, s_id) in &changed_membership {
                             changed_by_graph.entry(g_id).or_default().push(s_id);
                         }
@@ -3004,8 +3899,10 @@ pub(crate) async fn index_novelty(
                 let seed_entries_started = Instant::now();
                 let base_class_sid_lookups = AtomicUsize::new(0usize);
                 let base_class_sid_hits = AtomicUsize::new(0usize);
-                let mut entries_by_key: std::collections::HashMap<(u16, u64), is::ClassStatEntry> =
-                    std::collections::HashMap::new();
+                let mut entries_by_key: std::collections::HashMap<
+                    (fluree_db_core::GraphId, u64),
+                    is::ClassStatEntry,
+                > = std::collections::HashMap::new();
 
                 // Prewarm the subject reverse-tree leaves the serial seed loop
                 // below will read. The loop resolves each base class Sid via
@@ -3016,51 +3913,47 @@ pub(crate) async fn index_novelty(
                 // upload_budget; runs in Phase 3b (after Phase 1/2), so no
                 // Phase 1 contention.
                 if let Some(store) = store_opt.as_ref() {
-                    if let Some(ref base_stats) = base_root.stats {
-                        if let Some(ref graphs) = base_stats.graphs {
-                            let parts: Vec<(u16, String)> = graphs
-                                .iter()
-                                .filter_map(|g| g.classes.as_ref())
-                                .flatten()
-                                .map(|entry| {
-                                    (
-                                        entry.class_sid.namespace_code,
-                                        entry.class_sid.name.to_string(),
-                                    )
-                                })
-                                .collect();
-                            store
-                                .prefetch_subject_reverse_leaves(&parts, &upload_budget)
-                                .await;
-                        }
-                    }
+                    let parts: Vec<(u16, String)> = graph_classes
+                        .iter()
+                        .flat_map(|(_, classes)| classes)
+                        .map(|entry| {
+                            (
+                                entry.class_sid.namespace_code,
+                                entry.class_sid.name.to_string(),
+                            )
+                        })
+                        .collect();
+                    store
+                        .prefetch_subject_reverse_leaves(&parts, &upload_budget)
+                        .await;
                 }
 
-                // Seed from base root per-graph class entries.
-                if let Some(ref base_stats) = base_root.stats {
-                    if let Some(ref graphs) = base_stats.graphs {
-                        for g in graphs {
-                            if let Some(ref classes) = g.classes {
-                                for entry in classes {
-                                    // Try to resolve class Sid → sid64 via store.
-                                    base_class_sid_lookups.fetch_add(1, Ordering::Relaxed);
-                                    let sid64 = store_opt
-                                        .as_ref()
-                                        .and_then(|s| {
-                                            s.find_subject_id_by_parts(
-                                                entry.class_sid.namespace_code,
-                                                &entry.class_sid.name,
-                                            )
-                                            .ok()
-                                            .flatten()
-                                        })
-                                        .unwrap_or(0);
-                                    if sid64 != 0 {
-                                        base_class_sid_hits.fetch_add(1, Ordering::Relaxed);
-                                        entries_by_key.insert((g.g_id, sid64), entry.clone());
-                                    }
-                                }
-                            }
+                // Seed from base root per-graph class entries, resolving every
+                // class Sid → sid64 in one batched reverse-tree pass (a lookup
+                // per class rereads a whole leaf).
+                if let Some(store) = store_opt.as_ref() {
+                    let entries: Vec<(fluree_db_core::GraphId, &is::ClassStatEntry)> =
+                        graph_classes
+                            .iter()
+                            .flat_map(|(g_id, classes)| classes.iter().map(move |e| (*g_id, e)))
+                            .collect();
+                    let parts: Vec<(u16, &str)> = entries
+                        .iter()
+                        .map(|(_, e)| (e.class_sid.namespace_code, e.class_sid.name.as_ref()))
+                        .collect();
+                    base_class_sid_lookups.fetch_add(parts.len(), Ordering::Relaxed);
+                    // A failed read would drop the class from the published
+                    // stats; recompute them in a full rebuild instead.
+                    let sid64s = store.find_subject_ids_by_parts(&parts).map_err(|e| {
+                        IndexerError::IncrementalAbort(format!(
+                            "Phase 3b base class Sid lookup failed: {e} (deferring \
+                             class-stat recompute to full rebuild)"
+                        ))
+                    })?;
+                    for ((g_id, entry), sid64) in entries.into_iter().zip(sid64s) {
+                        if let Some(sid64) = sid64.filter(|&s| s != 0) {
+                            base_class_sid_hits.fetch_add(1, Ordering::Relaxed);
+                            entries_by_key.insert((g_id, sid64), entry.clone());
                         }
                     }
                 }
@@ -3123,8 +4016,10 @@ pub(crate) async fn index_novelty(
                 // from the base stats (issue #1266: a class that only lost a property
                 // via retraction, or gained one via re-typing, must be revisited so its
                 // decrement/move is applied rather than dropped).
-                let mut delta_class_keys: std::collections::HashSet<(u16, u64)> =
-                    std::collections::HashSet::new();
+                let mut delta_class_keys: std::collections::HashSet<(
+                    fluree_db_core::GraphId,
+                    u64,
+                )> = std::collections::HashSet::new();
                 delta_class_keys.extend(class_properties.keys().copied());
                 delta_class_keys.extend(class_prop_dts.keys().copied());
                 delta_class_keys.extend(class_prop_lang_deltas.keys().copied());
@@ -3243,10 +4138,7 @@ pub(crate) async fn index_novelty(
                         let mut last_class_property_log = Instant::now();
                         for &cp_id in &prop_set {
                             let iri = novelty.shared.predicates.resolve(cp_id).unwrap_or("");
-                            let p_sid = match trie.longest_match(iri) {
-                                Some((code, plen)) => fluree_db_core::Sid::new(code, &iri[plen..]),
-                                None => fluree_db_core::Sid::new(0, iri),
-                            };
+                            let p_sid = stats_encoder.encode(iri);
                             let base_pu = base_prop_by_pid.get(&cp_id).copied();
 
                             // Merge base + novelty datatypes.
@@ -3466,44 +4358,179 @@ pub(crate) async fn index_novelty(
                 entries_by_key.retain(|_, e| e.count > 0);
 
                 // Group into per-graph class lists.
-                let mut by_graph: std::collections::HashMap<u16, Vec<is::ClassStatEntry>> =
-                    std::collections::HashMap::new();
+                let mut by_graph: std::collections::HashMap<
+                    fluree_db_core::GraphId,
+                    Vec<is::ClassStatEntry>,
+                > = std::collections::HashMap::new();
                 for ((g_id, _), entry) in entries_by_key {
                     by_graph.entry(g_id).or_default().push(entry);
                 }
 
-                for g in &mut final_graphs {
-                    if let Some(classes) = by_graph.remove(&g.g_id) {
-                        g.classes = Some(classes);
-                    }
-                }
+                graph_classes = by_graph.into_iter().collect();
+                graph_classes.sort_by_key(|(g_id, _)| *g_id);
+                class_attribution_ms = ms(phase3b_started);
                 tracing::debug!(
-                    final_graphs = final_graphs.len(),
-                    phase_elapsed_ms = phase3b_started.elapsed().as_millis() as u64,
+                    graphs_with_classes = graph_classes.len(),
+                    phase_elapsed_ms = class_attribution_ms,
                     "Phase 3b: class-property attribution complete"
                 );
             }
 
-            let root_classes = fluree_db_core::index_stats::union_per_graph_classes(&final_graphs);
+            if class_base.is_none() {
+                for (_, classes) in &mut graph_classes {
+                    fluree_db_core::index_stats::sort_classes(classes);
+                }
+                let mut base = base_stats
+                    .map(|s| s.per_graph_classes().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                base.sort_by_key(|(g_id, _)| *g_id);
+                inline_class_tables_changed = base.len() != graph_classes.len()
+                    || base
+                        .iter()
+                        .zip(&graph_classes)
+                        .any(|((g, b), (h, c))| g != h || *b != c.as_slice());
+            }
+
+            // Tables in the store: write back what changed, and move the
+            // union by difference. Inline: the union of every graph's.
+            let (graph_classes, root_classes, placement) = match class_base {
+                Some(base) => {
+                    let update = stats::class_store_update::update_class_store(
+                        content_store.as_ref(),
+                        base,
+                        base_stats.and_then(|s| s.classes.clone()),
+                        graph_classes.into_iter().collect(),
+                        &config.stats_compaction,
+                    )
+                    .await?;
+                    tracing::debug!(
+                        records_changed = update.records_changed,
+                        objects_read = update.objects_read,
+                        bytes_written = update.bytes_written,
+                        compacted_segments = update.compacted_segments,
+                        placement = ?update.placement,
+                        "Phase 3b: class store updated"
+                    );
+                    class_store = Some(update.refs);
+                    let union = match update.placement {
+                        is::ClassPlacement::AllInStore => None,
+                        _ => update.union,
+                    };
+                    (Vec::new(), union, update.placement)
+                }
+                None => {
+                    let union = crate::stats::union_graph_class_tables(&graph_classes);
+                    (graph_classes, union, is::ClassPlacement::Inline)
+                }
+            };
+            let links = links_known.then(|| {
+                crate::stats::link_stat_entries(&id_stats_result.term_rows, reifies_p_id, |p_id| {
+                    let iri = novelty.shared.predicates.resolve(p_id).unwrap_or("");
+                    stats_encoder.encode_parts(iri)
+                })
+            });
 
             is::IndexStats {
-                flakes: id_stats_result.total_flakes,
+                graph_classes: Some(
+                    graph_classes
+                        .into_iter()
+                        .map(|(g_id, classes)| (g_id, classes.into()))
+                        .collect(),
+                ),
+                flakes: total_flakes,
                 size: 0,
                 properties: Some(properties),
                 classes: root_classes,
-                graphs: Some(final_graphs),
+                graphs: None,
                 historical_since_t,
+                links,
+                class_placement: placement,
             }
         };
+        // Inline tables past their budget move to the store: the first
+        // spill, which stays until a full rebuild decides again. Tables
+        // inline in the base were within the budget, so only a build that
+        // changed one measures them.
+        let mut db_stats = db_stats;
+        if class_store.is_none() && inline_class_tables_changed {
+            class_store = stats::place_class_tables(
+                content_store.as_ref(),
+                &mut db_stats,
+                &config.stats_compaction,
+            )
+            .await?
+            .map(|(refs, _)| refs);
+        }
+
+        // Past the policy's threshold, fold hot entries into base segments.
+        let write_started = Instant::now();
+        let mut segments = base_root
+            .stats_store
+            .as_ref()
+            .map(|r| r.segments.clone())
+            .unwrap_or_default();
+        let compaction = stats::store_io::compact(
+            content_store.as_ref(),
+            &config.stats_compaction,
+            &mut segments,
+            &mut hot,
+            &mut markers,
+        )
+        .await?;
+        if stats::inline_graph_stats(&segments) {
+            db_stats.fill_graphs(stats::served_graph_stats(
+                hot.values().map(|e| e.summary.clone()).collect(),
+                &markers,
+            ));
+        }
+        let hot_entries = hot.len();
+        let (hot_cid, hot_bytes) =
+            match stats::store_io::write_hot(content_store.as_ref(), hot, markers).await? {
+                Some((cid, bytes)) => {
+                    cache_artifact_bytes(&*content_store, &cid, &bytes, "stats_hot");
+                    (Some(cid), bytes.len())
+                }
+                None => (None, 0),
+            };
+        let store_write_ms = ms(write_started);
 
         tracing::debug!(
             total_flakes = db_stats.flakes,
             property_count = db_stats.properties.as_ref().map_or(0, std::vec::Vec::len),
+            store_load_ms,
+            store_objects_read = loaded.objects_read,
+            store_bytes_read = loaded.bytes_read,
+            prior_entries,
+            integers_initialized,
+            integers_deferred,
+            integer_init_ms,
+            seed_ms,
+            records = novelty.records.len(),
+            feed_ms,
+            entries,
+            hot_entries,
+            hot_bytes,
+            compaction_steps = compaction.steps,
+            compaction_segments_read = compaction.segments_read,
+            compaction_segments_written = compaction.segments_written,
+            compaction_bytes_written = compaction.bytes_written,
+            store_write_ms,
+            finalize_ms,
+            touched_entries,
+            purged_graphs = novelty.purged_graphs.len(),
+            rollup_ms,
+            aggregate_rescan_objects,
+            class_attribution_ms,
+            elapsed_ms = ms(phase3b_cost_started),
             "incremental V6: stats refreshed"
         );
 
         root_builder.set_stats(Some(db_stats));
-        root_builder.set_sketch_ref(sketch_ref);
+        root_builder.set_class_store(class_store);
+        root_builder.set_stats_store(Some(fluree_db_binary_index::StatsStoreRefs {
+            hot: hot_cid,
+            segments,
+        }));
     }
 
     // ---- Phase 3c: Schema refresh (rdfs:subClassOf / rdfs:subPropertyOf) ----
@@ -3535,7 +4562,6 @@ pub(crate) async fn index_novelty(
             match fluree_db_binary_index::read::binary_index_store::BinaryIndexStore::load_from_root_v6(
                 content_store.clone(),
                 base_root,
-                &cache_dir,
                 None,
             )
             .await
@@ -3624,156 +4650,12 @@ pub(crate) async fn index_novelty(
         }
     }
 
-    // ---- Phase 3d: Annotation arena seal ----
-    //
-    // Coverage envelope from the caller:
-    //
-    //   Authoritative(events) → events are the complete history;
-    //                            rebuild from scratch. Previous arena
-    //                            participates only for GC.
-    //   Augment(events)       → partial coverage; merge with the
-    //                            previous arena's events, dedupe by
-    //                            (edge, ann, t, op), rebuild. Stays
-    //                            correct under reload/eviction
-    //                            scenarios where the running
-    //                            AttachmentNovelty doesn't cover
-    //                            pre-index history.
-    //   Unknown / None        → defensive drop when base has arena;
-    //                            no-op when base has none.
-    //
-    // Events are clipped to the new root's `index_t` so a concurrent
-    // commit's events can't leak into it. Keeps
-    // `AnnotationIndexRoot.max_t <= IndexRoot.index_t`.
-    let job_t = novelty.max_t;
-    use crate::config::AttachmentEventCoverage;
-    let coverage = config.attachment_events.clone();
-    let prev_arena = base_root.annotation_index.as_ref();
-
-    match coverage {
-        Some(AttachmentEventCoverage::Authoritative(mut events)) => {
-            events.retain(|(_, _, t, _)| *t <= job_t);
-            let result = crate::build::annotation_arena::build_and_persist_annotation_arena(
-                content_store.as_ref(),
-                prev_arena,
-                events,
-            )
-            .await?;
-            if let Some(ref ann) = result.new_index {
-                debug_assert!(
-                    ann.max_t <= job_t,
-                    "AnnotationIndexRoot.max_t ({}) must not exceed IndexRoot.index_t ({})",
-                    ann.max_t,
-                    job_t
-                );
-            }
-            root_builder.set_annotation_index(
-                result.new_index,
-                result.replaced_leaf_cids,
-                result.new_leaf_cids,
-            );
-        }
-        Some(AttachmentEventCoverage::Augment(mut events)) => {
-            events.retain(|(_, _, t, _)| *t <= job_t);
-            // Pull the previous arena's events (if any) and merge
-            // with the caller's. Dedupe by full tuple so overlap is
-            // safe — e.g. a continuously-running ledger whose
-            // overlay still holds pre-index events that match the
-            // base arena.
-            //
-            // Coverage gate: `Augment` is only safe to seal when we
-            // can recover historical events from somewhere. With a
-            // base arena, that's the merge source. Without one, the
-            // base might still carry indexed `f:reifies*` facts (the
-            // sticky bit) — sealing from the partial events alone
-            // would publish an incomplete arena and hide history.
-            // Stay in scan-fallback in that case until either:
-            //   - a future pass supplies `Authoritative(events)`, or
-            //   - resolver-side event collection lets the indexer
-            //     produce its own complete history.
-            if prev_arena.is_none() && base_root.has_annotations {
-                tracing::warn!(
-                    ledger_id = %ledger_id,
-                    "incremental indexer received Augment coverage but base \
-                     root has indexed f:reifies* facts without an arena \
-                     (has_annotations=true, annotation_index=None). Augment \
-                     events alone can't recover historical attachments; \
-                     leaving annotation_index=None so hydration uses scan. \
-                     A later pass with Authoritative coverage (or slice \
-                     3h's resolver-side collection) will seal an \
-                     authoritative arena."
-                );
-                root_builder.set_annotation_index(None, Vec::new(), Vec::new());
-            } else {
-                let prev_events: Vec<_> = if let Some(prev) = prev_arena {
-                    let reader =
-                        fluree_db_binary_index::annotation_arena::AnnotationArenaReader::new(
-                            prev,
-                            content_store.as_ref(),
-                        );
-                    reader
-                        .collect_all_forward_events()
-                        .await
-                        .map_err(crate::error::IndexerError::Core)?
-                } else {
-                    Vec::new()
-                };
-                let mut combined: Vec<(fluree_db_core::EdgeKey, fluree_db_core::Sid, i64, bool)> =
-                    Vec::with_capacity(prev_events.len() + events.len());
-                combined.extend(prev_events);
-                combined.extend(events);
-                // Sort + dedup — `(edge, ann, t, op)` tuples already
-                // implement Ord. After this `combined` carries every
-                // distinct event observed across both sources.
-                combined.sort();
-                combined.dedup();
-
-                let result = crate::build::annotation_arena::build_and_persist_annotation_arena(
-                    content_store.as_ref(),
-                    prev_arena,
-                    combined,
-                )
-                .await?;
-                if let Some(ref ann) = result.new_index {
-                    debug_assert!(
-                        ann.max_t <= job_t,
-                        "AnnotationIndexRoot.max_t ({}) must not exceed IndexRoot.index_t ({})",
-                        ann.max_t,
-                        job_t
-                    );
-                }
-                root_builder.set_annotation_index(
-                    result.new_index,
-                    result.replaced_leaf_cids,
-                    result.new_leaf_cids,
-                );
-            }
-        }
-        Some(AttachmentEventCoverage::Unknown) | None => {
-            if let Some(prev) = prev_arena {
-                // Delta unknown but base has an arena — defensively
-                // drop it. Collect the previous leaf CIDs so GC can
-                // reclaim them.
-                let reader = fluree_db_binary_index::annotation_arena::AnnotationArenaReader::new(
-                    prev,
-                    content_store.as_ref(),
-                );
-                let prev_leaf_cids = reader
-                    .all_leaf_cids()
-                    .await
-                    .map_err(crate::error::IndexerError::Core)?;
-                tracing::warn!(
-                    ledger_id = %ledger_id,
-                    "incremental indexer received Unknown / None coverage but \
-                     base root carries an arena; dropping arena on new root \
-                     to avoid publishing stale-but-authoritative attachment \
-                     state. Hydration falls back to scan path until the next \
-                     reindex pass supplies events."
-                );
-                root_builder.set_annotation_index(None, prev_leaf_cids, Vec::new());
-            }
-            // Else: non-annotation ledger fast path, or already in
-            // scan-fallback state. Nothing to do.
-        }
+    // ---- Phase 3d: release a legacy annotation arena ----
+    if let Some(ref arena) = base_root.legacy_annotation_arena {
+        root_builder.release_legacy_annotation_arena(
+            fluree_db_binary_index::legacy_annotation_arena_cids(content_store.as_ref(), arena)
+                .await?,
+        );
     }
 
     // ---- Phase 4: Root assembly ----
@@ -3789,7 +4671,7 @@ pub(crate) async fn index_novelty(
         id: base_root_id.clone(),
     }));
 
-    let (new_root, replaced_cids) = root_builder.build();
+    let (new_root, mut replaced_cids) = root_builder.build();
     tracing::debug!(
         replaced_cids = replaced_cids.len(),
         elapsed_ms = phase4_started.elapsed().as_millis() as u64,
@@ -3797,6 +4679,16 @@ pub(crate) async fn index_novelty(
     );
 
     let mut final_root = new_root;
+    if !erased_events.is_empty() {
+        replaced_cids.extend(
+            empty_erased_strings(
+                content_store.as_ref(),
+                &mut final_root,
+                erased_events.values().flatten().map(|(r, _)| r),
+            )
+            .await?,
+        );
+    }
     super::root_assembly::attach_garbage_manifest(
         content_store.as_ref(),
         &mut final_root,
@@ -3819,12 +4711,13 @@ pub(crate) async fn index_novelty(
     super::root_assembly::ensure_pack_counts_encodable(&final_root)?;
 
     let root_encode_started = Instant::now();
-    let root_bytes = final_root.encode();
+    let root_bytes = final_root.encode_canonical();
     tracing::debug!(
         bytes = root_bytes.len(),
         elapsed_ms = root_encode_started.elapsed().as_millis() as u64,
         "Phase 4: encoded incremental index root"
     );
+    super::root_assembly::log_root_stats_share(&mut final_root, root_bytes.len());
     let root_write_started = Instant::now();
     tracing::debug!(
         bytes = root_bytes.len(),
@@ -3835,13 +4728,7 @@ pub(crate) async fn index_novelty(
         .put(ContentKind::IndexRoot, &root_bytes)
         .await
         .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-    cache_artifact_bytes(
-        &*content_store,
-        &cache_dir,
-        &root_id,
-        &root_bytes,
-        "index_root",
-    );
+    cache_artifact_bytes(&*content_store, &root_id, &root_bytes, "index_root");
 
     tracing::debug!(
         %root_id,
@@ -3865,7 +4752,208 @@ pub(crate) async fn index_novelty(
         },
         // Outer entry point fills fuel from the tracker tally.
         fuel: None,
+        basis: fluree_db_nameservice::WriteBasis::default(),
+        retention_input_from_t,
+        handoff: Some(Arc::new(crate::IndexHandoff::new(final_root, &root_bytes))),
     })
+}
+
+/// Fold every pooled secondary order's delta runs into its base without new
+/// commits, for a ledger whose delta would otherwise wait for its next
+/// write. The root keeps its `t`, GSPO, dictionaries and stats; the runs and
+/// the leaves they replace become garbage. `None` when the root holds no
+/// delta.
+pub async fn compact_pool_deltas(
+    content_store: Arc<dyn ContentStore>,
+    tracker: fluree_db_core::tracking::Tracker,
+    ledger_id: &str,
+    record: &fluree_db_nameservice::NsRecord,
+    config: IndexerConfig,
+) -> Result<Option<IndexResult>> {
+    let base_root_id = record.index_head_id.clone().ok_or(IndexerError::NoIndex)?;
+    let root_bytes = content_store
+        .get(&base_root_id)
+        .await
+        .map_err(|e| IndexerError::StorageRead(format!("index root: {e}")))?;
+    // A root of an earlier format is rebuilt in full by the ledger's next
+    // build; compacting under it would write this format's leaves there.
+    if !fluree_db_binary_index::format::index_root::is_current_format(&root_bytes) {
+        return Ok(None);
+    }
+    let base_root = fluree_db_binary_index::format::index_root::IndexRoot::decode(&root_bytes)
+        .map_err(|e| IndexerError::StorageRead(format!("index root: {e}")))?;
+    let Some(pool) = base_root.pool.as_ref() else {
+        return Ok(None);
+    };
+    let deltas: Vec<_> = pool
+        .deltas
+        .iter()
+        .filter(|(_, runs)| !runs.is_empty())
+        .map(|(order, runs)| (*order, runs.as_slice()))
+        .collect();
+    let history_drop = match config.history_suppression.is_empty() || deltas.is_empty() {
+        true => None,
+        false => crate::run_index::resolve::resolver::SharedResolverState::from_index_root(
+            &base_root, ledger_id,
+        )
+        .map_err(|e| IndexerError::StorageRead(format!("pool compaction: {e}")))?
+        .pool_history_drop(&config.history_suppression),
+    };
+    let mut tasks = Vec::new();
+    for (order, events) in delta_run_events(content_store.as_ref(), &deltas, &[]).await? {
+        let branch_cid = pool
+            .orders
+            .iter()
+            .find(|(o, _)| *o == order)
+            .map(|(_, cid)| cid.clone())
+            .ok_or_else(|| {
+                IndexerError::IncrementalAbort(format!("pooled tree has no {order:?} branch"))
+            })?;
+        let (mut sorted, mut superseded) = split_lifecycles(events, order);
+        let cmp = cmp_v2_for_order(order);
+        sorted.sort_unstable_by(|a, b| cmp(&a.0, &b.0));
+        superseded.sort_unstable_by(|a, b| cmp(&a.0, &b.0));
+        tasks.push(Phase2Task {
+            seq: tasks.len(),
+            target: TreeTarget::Pool,
+            purge: Arc::new(Vec::new()),
+            order,
+            sorted_records: sorted.iter().map(|&(rec, _)| rec).collect(),
+            sorted_ops: sorted.iter().map(|&(_, op)| op).collect(),
+            sorted_superseded: superseded.iter().map(|&(rec, _)| rec).collect(),
+            sorted_superseded_ops: superseded.iter().map(|&(_, op)| op).collect(),
+            sorted_erase: Vec::new(),
+            kind: Phase2TaskKind::NamedExisting { branch_cid },
+            history_drop: history_drop.clone(),
+        });
+    }
+    if tasks.is_empty() {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let orders = tasks.len();
+    let upload_buffer = config.incremental_leaf_upload_concurrency.max(1);
+    let upload_budget = Arc::new(Semaphore::new(upload_buffer));
+    let config_ref = &config;
+    let outputs: Vec<Phase2TaskOutput> = stream::iter(tasks)
+        .map(|task| {
+            let content_store = content_store.clone();
+            let tracker = tracker.clone();
+            let upload_budget = Arc::clone(&upload_budget);
+            async move {
+                execute_phase2_task(
+                    task,
+                    config_ref,
+                    content_store,
+                    tracker,
+                    upload_budget,
+                    upload_buffer,
+                )
+                .await
+            }
+        })
+        .buffer_unordered(config.incremental_max_concurrency.max(1))
+        .try_collect()
+        .await?;
+
+    let mut root_builder = IncrementalRootBuilder::from_old_root(base_root.clone(), ledger_id);
+    let mut new_leaves = 0usize;
+    for output in outputs {
+        let Phase2TaskUpdate::Branch { branch_cid } = output.update else {
+            return Err(IndexerError::IncrementalAbort(
+                "pooled compaction produced no branch".into(),
+            ));
+        };
+        new_leaves += output.new_leaf_count;
+        root_builder.set_pool_branch(output.order, branch_cid);
+        root_builder.clear_pool_delta(output.order);
+        root_builder.add_replaced_cids(output.replaced_leaf_cids);
+        root_builder.add_replaced_cids(output.replaced_sidecar_cids);
+    }
+    root_builder.set_prev_index(Some(BinaryPrevIndexRef {
+        t: base_root.index_t,
+        id: base_root_id,
+    }));
+    let (mut root, replaced_cids) = root_builder.build();
+    super::root_assembly::attach_garbage_manifest(
+        content_store.as_ref(),
+        &mut root,
+        ledger_id,
+        &replaced_cids,
+    )
+    .await?;
+    let root_bytes = root.encode();
+    let root_id = content_store
+        .put(ContentKind::IndexRoot, &root_bytes)
+        .await
+        .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+    cache_artifact_bytes(&*content_store, &root_id, &root_bytes, "index_root");
+    tracing::info!(
+        ledger_id,
+        %root_id,
+        index_t = root.index_t,
+        orders,
+        new_leaves,
+        replaced = replaced_cids.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "pooled delta compacted"
+    );
+    Ok(Some(IndexResult {
+        root_id,
+        index_t: root.index_t,
+        ledger_id: fluree_db_core::IntoLedgerId::into_ledger_id(ledger_id),
+        stats: IndexStats {
+            flake_count: 0,
+            leaf_count: new_leaves,
+            branch_count: orders,
+            total_bytes: root_bytes.len(),
+        },
+        fuel: None,
+        retention_input_from_t: None,
+        basis: fluree_db_nameservice::WriteBasis::default(),
+        handoff: None,
+    }))
+}
+
+/// Pooled secondary orders' delta runs read back as the windows they
+/// recorded, ready to fold into one merge (see [`with_replacements`]),
+/// without the events of the graphs in `leaving` (sorted). Every order's runs
+/// are read at once, and each order's events stay in run order.
+async fn delta_run_events(
+    content_store: &dyn ContentStore,
+    orders: &[(RunSortOrder, &[fluree_db_binary_index::PoolDeltaRun])],
+    leaving: &[fluree_db_core::GraphId],
+) -> Result<Vec<(RunSortOrder, Events)>> {
+    let mut out: Vec<(RunSortOrder, Events)> = orders
+        .iter()
+        .map(|&(order, _)| (order, Events::new()))
+        .collect();
+    let fetches: Vec<(usize, ContentId)> = orders
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (_, runs))| runs.iter().map(move |run| (i, run.cid.clone())))
+        .collect();
+    let mut runs = stream::iter(fetches)
+        .map(|(i, cid)| async move {
+            let bytes = content_store
+                .get(&cid)
+                .await
+                .map_err(|e| IndexerError::StorageRead(format!("pool delta run: {e}")))?;
+            let (_, events) = fluree_db_binary_index::format::pool_delta::decode_delta_run(&bytes)
+                .map_err(|e| IndexerError::StorageRead(format!("pool delta run: {e}")))?;
+            Ok::<_, IndexerError>((i, events))
+        })
+        .buffered(fluree_db_binary_index::format::pool_delta::RUN_FETCH_WIDTH);
+    while let Some((i, events)) = runs.try_next().await? {
+        out[i].1.extend(with_replacements(
+            events
+                .into_iter()
+                .filter(|e| leaving.binary_search(&e.g_id).is_err())
+                .map(delta_record)
+                .collect(),
+        ));
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -3888,13 +4976,16 @@ pub struct DictNoveltyUpdate {
 /// by id, each id above the base watermark, as an
 /// [`IncrementalNovelty`] holds them. `base_index_t` rotates which untouched
 /// streams this cycle's leftover compaction budget sweeps.
-pub async fn apply_dict_novelty(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_dict_novelty(
     content_store: &dyn ContentStore,
     base_dict_refs: &fluree_db_binary_index::DictRefs,
     base_index_t: i64,
     new_subjects: &[(u16, u64, Vec<u8>)],
     new_strings: &[(u32, Vec<u8>)],
+    new_string_hashes: &super::dicts::StringHashes,
     warm_cache: Option<&LeafletCache>,
+    compaction_budget: &mut CompactionBudget,
 ) -> Result<DictNoveltyUpdate> {
     let mut replaced_cids: Vec<ContentId> = Vec::new();
     // Incremental dict tree updates.
@@ -3930,6 +5021,7 @@ pub async fn apply_dict_novelty(
             fluree_db_core::DictKind::StringReverse,
             &base_dict_refs.string_reverse,
             new_strings.to_vec(),
+            new_string_hashes,
             warm_cache,
         )
         .await?;
@@ -4065,6 +5157,7 @@ pub async fn apply_dict_novelty(
                 &base_dict_refs.forward_packs,
                 base_index_t,
                 appends,
+                compaction_budget,
             )
             .await?,
         );
@@ -4113,25 +5206,21 @@ pub(super) fn subject_ns_packs_mut(
 }
 
 /// Compact the forward-pack streams a cycle appended to, then sweep the
-/// rest with whatever budget survives. Returns the packs created and
-/// consumed within the cycle, which no root references.
+/// rest with whatever `compaction_budget` survives. Returns the packs created
+/// and consumed within the cycle, which no root references.
 pub(super) async fn compact_forward_streams(
     content_store: &dyn ContentStore,
     dict_refs: &mut fluree_db_binary_index::DictRefs,
     base: &fluree_db_binary_index::DictPackRefs,
     base_index_t: i64,
     appends: ForwardPackAppends,
+    compaction_budget: &mut CompactionBudget,
 ) -> Result<Vec<ContentId>> {
     let ForwardPackAppends {
         mut uploaded,
         sizes: mut pack_sizes,
         streams,
     } = appends;
-    let mut compaction_budget = if compaction_enabled() {
-        CompactionBudget::new()
-    } else {
-        CompactionBudget::disabled()
-    };
 
     fn stream_refs(
         dict_refs: &mut fluree_db_binary_index::DictRefs,
@@ -4180,7 +5269,7 @@ pub(super) async fn compact_forward_streams(
                 kind,
                 refs,
                 &mut pack_sizes,
-                &mut compaction_budget,
+                compaction_budget,
                 CompactionSpans::default(),
                 &stream_label(key),
             )
@@ -4226,7 +5315,7 @@ pub(super) async fn compact_forward_streams(
                 kind,
                 refs,
                 &mut pack_sizes,
-                &mut compaction_budget,
+                compaction_budget,
                 CompactionSpans::default(),
                 &format!("{} (maintenance)", stream_label(key)),
             )
@@ -4304,7 +5393,7 @@ impl Default for CompactionSpans {
 ///
 /// Compaction rewrites and re-uploads dictionary data during an index build, so
 /// a deployment needs a way to stop it without a rollback — the same reason
-/// `FLUREE_DICT_PACK_MMAP_MIN_BYTES` exists. Off means packs are appended and
+/// `FLUREE_MMAP_MIN_BYTES` exists. Off means packs are appended and
 /// never merged, which is the pre-compaction behaviour exactly.
 ///
 /// Defaults to on; only `0`, `false`, `off`, or `no` disable it. Read once per
@@ -4321,12 +5410,21 @@ fn compaction_enabled() -> bool {
 }
 
 /// Cycle-wide compaction allowance, shared by every forward-dictionary stream.
-struct CompactionBudget {
+pub(super) struct CompactionBudget {
     bytes: u64,
     requests: usize,
 }
 
 impl CompactionBudget {
+    /// One cycle's budget: the full allowance, or none when compaction is off.
+    pub(super) fn for_cycle() -> Self {
+        if compaction_enabled() {
+            Self::new()
+        } else {
+            Self::disabled()
+        }
+    }
+
     fn new() -> Self {
         Self {
             bytes: COMPACTION_BUDGET_BYTES,
@@ -4353,6 +5451,22 @@ impl CompactionBudget {
         let granted = n.min(self.requests);
         self.requests -= granted;
         granted
+    }
+
+    /// Split off `1 / divisor` of what remains, for streams that must not be
+    /// starved by the ones served before them.
+    fn split_off(&mut self, divisor: u64) -> Self {
+        let bytes = self.bytes / divisor;
+        let requests = self.requests / divisor as usize;
+        self.bytes -= bytes;
+        self.requests -= requests;
+        Self { bytes, requests }
+    }
+
+    /// Take over what another budget left unspent.
+    fn absorb(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        self.requests += other.requests;
     }
 
     /// Reserve exactly `n` operations, or nothing at all.
@@ -4397,18 +5511,16 @@ async fn pack_encoded_sizes(
 
     let mut sizes = Vec::with_capacity(cids.len());
 
-    // Serve memo hits and local metadata without spending budget, and collect
+    // Serve memo hits and local packs without spending budget, and collect
     // whatever still needs a remote probe.
     let mut pending: Vec<(usize, &ContentId)> = Vec::new();
     for (i, cid) in cids.iter().enumerate() {
         if let Some(&size) = cache.get(cid) {
             sizes.push(Some(size));
-        } else if let Some(meta) = content_store
-            .resolve_local_path(cid)
-            .and_then(|path| std::fs::metadata(path).ok())
-        {
-            cache.insert(cid.clone(), meta.len());
-            sizes.push(Some(meta.len()));
+        } else if let Ok(Some(bytes)) = content_store.get_local(cid) {
+            let size = bytes.len() as u64;
+            cache.insert(cid.clone(), size);
+            sizes.push(Some(size));
         } else {
             sizes.push(None);
             pending.push((i, cid));
@@ -4441,6 +5553,137 @@ async fn pack_encoded_sizes(
 
     // Truncate at the first unknown: the planner needs a contiguous prefix.
     sizes.into_iter().map_while(|s| s).collect()
+}
+
+/// Append new terms to their inner predicates' pack streams and compact:
+/// the streams that grew first, then the others in rotation (by `rotation`,
+/// so no cursor is persisted), until `budget` runs out. Returns the routing
+/// table and the packs a merge consumed (base packs no longer routed, and this
+/// cycle's uploads a later merge absorbed), which are garbage.
+async fn update_term_forward_packs(
+    content_store: &dyn ContentStore,
+    base: Option<&fluree_db_binary_index::TermDictRefs>,
+    new_terms: &[(u32, u32, Vec<u8>)],
+    rotation: u64,
+    pack_sizes: &mut PackSizeCache,
+    budget: &mut CompactionBudget,
+) -> Result<(
+    Vec<(u32, Vec<fluree_db_binary_index::PackBranchEntry>)>,
+    Vec<ContentId>,
+)> {
+    use fluree_db_binary_index::dict::forward_pack::KIND_TERM_FWD;
+    use fluree_db_binary_index::dict::incremental::build_incremental_packs_for_stream;
+    use fluree_db_binary_index::dict::term_dict::pack_ns_code;
+    use fluree_db_binary_index::PackBranchEntry;
+
+    let kind = |p_id: u32| ContentKind::DictBlob {
+        dict: fluree_db_core::DictKind::TermForward { p_id },
+    };
+    let mut forward_packs: Vec<(u32, Vec<PackBranchEntry>)> =
+        base.map(|b| b.forward_packs.clone()).unwrap_or_default();
+    let mut by_pred: std::collections::BTreeMap<u32, Vec<(u64, &[u8])>> =
+        std::collections::BTreeMap::new();
+    for (p_id, seq, key) in new_terms {
+        by_pred
+            .entry(*p_id)
+            .or_default()
+            .push((u64::from(*seq), key.as_slice()));
+    }
+
+    let mut uploaded: Vec<ContentId> = Vec::new();
+    for (p_id, entries) in &by_pred {
+        let existing: Vec<PackBranchEntry> = forward_packs
+            .iter()
+            .find(|(p, _)| p == p_id)
+            .map(|(_, refs)| refs.clone())
+            .unwrap_or_default();
+        let pack_result = build_incremental_packs_for_stream(
+            KIND_TERM_FWD,
+            pack_ns_code(*p_id),
+            &existing,
+            entries,
+        )
+        .map_err(|e| IndexerError::StorageWrite(format!("term fwd pack build p_id={p_id}: {e}")))?;
+        let mut updated = existing;
+        for pack in &pack_result.new_packs {
+            let pack_cid = content_store
+                .put(kind(*p_id), &pack.bytes)
+                .await
+                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+            pack_sizes.insert(pack_cid.clone(), pack.bytes.len() as u64);
+            uploaded.push(pack_cid.clone());
+            updated.push(PackBranchEntry {
+                first_id: pack.first_id,
+                last_id: pack.last_id,
+                pack_cid,
+            });
+        }
+        uploaded.extend(
+            compact_forward_packs(
+                content_store,
+                kind(*p_id),
+                &mut updated,
+                pack_sizes,
+                budget,
+                CompactionSpans::default(),
+                &format!("term p_id={p_id}"),
+            )
+            .await?,
+        );
+        if let Some(entry) = forward_packs.iter_mut().find(|(p, _)| p == p_id) {
+            entry.1 = updated;
+        } else {
+            forward_packs.push((*p_id, updated));
+        }
+    }
+
+    // Maintenance: a stream that went quiet keeps whatever fragmentation an
+    // earlier cycle could not afford to merge.
+    let mut quiet: Vec<u32> = forward_packs
+        .iter()
+        .filter(|(p, refs)| refs.len() > 1 && !by_pred.contains_key(p))
+        .map(|(p, _)| *p)
+        .collect();
+    if !quiet.is_empty() {
+        let offset = (rotation as usize) % quiet.len();
+        quiet.rotate_left(offset);
+    }
+    for p_id in quiet {
+        if budget.exhausted() {
+            break;
+        }
+        let Some(entry) = forward_packs.iter_mut().find(|(p, _)| *p == p_id) else {
+            continue;
+        };
+        uploaded.extend(
+            compact_forward_packs(
+                content_store,
+                kind(p_id),
+                &mut entry.1,
+                pack_sizes,
+                budget,
+                CompactionSpans::default(),
+                &format!("term p_id={p_id} (maintenance)"),
+            )
+            .await?,
+        );
+    }
+    forward_packs.sort_by_key(|(p, _)| *p);
+
+    let live: std::collections::HashSet<&ContentId> = forward_packs
+        .iter()
+        .flat_map(|(_, refs)| refs.iter().map(|r| &r.pack_cid))
+        .collect();
+    let mut consumed: Vec<ContentId> = base
+        .iter()
+        .flat_map(|b| b.forward_packs.iter())
+        .flat_map(|(_, refs)| refs.iter().map(|r| r.pack_cid.clone()))
+        .chain(uploaded)
+        .filter(|cid| !live.contains(cid))
+        .collect();
+    consumed.sort();
+    consumed.dedup();
+    Ok((forward_packs, consumed))
 }
 
 /// Merge qualifying runs within one forward-dictionary stream, in place.
@@ -4577,7 +5820,7 @@ async fn compact_window(
         .iter()
         .map(|cid| content_store.get(cid))
         .collect();
-    let fetched: std::result::Result<Vec<Vec<u8>>, fluree_db_core::error::Error> =
+    let fetched: std::result::Result<Vec<ContentBytes>, fluree_db_core::error::Error> =
         stream::iter(fetches)
             .buffered(COMPACTION_CONCURRENCY)
             .try_collect()
@@ -4595,7 +5838,7 @@ async fn compact_window(
         }
     };
 
-    let borrowed: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let borrowed: Vec<&[u8]> = bytes.iter().map(|b| &b[..]).collect();
     let merged = concat_forward_packs(&borrowed).map_err(|e| {
         IndexerError::StorageWrite(format!("forward pack compaction ({stream_label}): {e}"))
     })?;
@@ -4680,7 +5923,6 @@ async fn upload_one_leaf_blob(
     content_store: &dyn ContentStore,
     tracker: &fluree_db_core::tracking::Tracker,
     upload_budget: &Semaphore,
-    cache_dir: &std::path::Path,
     blob: NewLeafBlob,
     warm_cache: Option<&Arc<LeafletCache>>,
 ) -> Result<LeafUploadCounts> {
@@ -4702,13 +5944,7 @@ async fn upload_one_leaf_blob(
         .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
     crate::fuel::charge_extra_leaflets(tracker, info.re_encoded_leaflet_count)?;
     debug_assert!(leaf_cid == info.leaf_cid);
-    cache_artifact_bytes(
-        content_store,
-        cache_dir,
-        &leaf_cid,
-        &info.leaf_bytes,
-        "index_leaf",
-    );
+    cache_artifact_bytes(content_store, &leaf_cid, &info.leaf_bytes, "index_leaf");
     counts.leaf_bytes = info.leaf_bytes.len() as u64;
 
     // Warm-on-write (co-located only): carry what readers had cached for the
@@ -4732,13 +5968,7 @@ async fn upload_one_leaf_blob(
         if let Some(expected) = &info.sidecar_cid {
             debug_assert!(&sidecar_cid == expected);
         }
-        cache_artifact_bytes(
-            content_store,
-            cache_dir,
-            &sidecar_cid,
-            sc_bytes,
-            "history_sidecar",
-        );
+        cache_artifact_bytes(content_store, &sidecar_cid, sc_bytes, "history_sidecar");
         counts.sidecar_bytes = sc_bytes.len() as u64;
         counts.sidecar_count = 1;
     }
@@ -4898,7 +6128,6 @@ async fn upload_leaf_blobs(
     upload_budget: &Semaphore,
     upload_buffer: usize,
     blobs: Vec<NewLeafBlob>,
-    cache_dir: &std::path::Path,
 ) -> Result<()> {
     let leaf_total = blobs.len();
     // The global semaphore is the real concurrency cap; bound the in-flight
@@ -4906,9 +6135,7 @@ async fn upload_leaf_blobs(
     // large fresh build.
     let buffer = upload_buffer.max(1);
     let totals = stream::iter(blobs)
-        .map(|blob| {
-            upload_one_leaf_blob(content_store, tracker, upload_budget, cache_dir, blob, None)
-        })
+        .map(|blob| upload_one_leaf_blob(content_store, tracker, upload_budget, blob, None))
         .buffer_unordered(buffer)
         .try_fold(LeafUploadCounts::default(), |mut acc, c| async move {
             acc.leaf_bytes += c.leaf_bytes;
@@ -4922,10 +6149,502 @@ async fn upload_leaf_blobs(
         leaf_bytes = totals.leaf_bytes,
         sidecars = totals.sidecar_count,
         sidecar_bytes = totals.sidecar_bytes,
-        cache_dir = %cache_dir.display(),
-        "V6 Phase 2 upload complete; seeded artifact cache"
+        "V6 Phase 2 upload complete; offered artifacts to the local tier"
     );
     Ok(())
+}
+
+/// A pooled graph's persisted state: its rows (each the assert that made the
+/// fact present) and its history transitions, together its whole log.
+#[derive(Default)]
+struct PooledGraphLog {
+    rows: Vec<RunRecordV2>,
+    history: Vec<(RunRecordV2, u8)>,
+}
+
+/// The persisted log of each of `graphs` in the pool, by graph. Empty (and
+/// no store load) when `graphs` is.
+async fn read_pooled_graph_logs(
+    content_store: &Arc<dyn ContentStore>,
+    base_root: &fluree_db_binary_index::IndexRoot,
+    graphs: &[fluree_db_core::GraphId],
+) -> Result<std::collections::HashMap<fluree_db_core::GraphId, PooledGraphLog>> {
+    use fluree_db_binary_index::format::history_sidecar::{decode_sidecar_entries, HistEntryV2};
+    use fluree_db_binary_index::format::run_record_v2::RunRecordV2 as Rec;
+    use fluree_db_binary_index::read::binary_index_store::BinaryIndexStore;
+    use fluree_db_binary_index::{BinaryCursor, BinaryFilter, ColumnProjection};
+
+    let mut out = std::collections::HashMap::new();
+    if graphs.is_empty() || base_root.pool.is_none() {
+        return Ok(out);
+    }
+    let store = Arc::new(
+        BinaryIndexStore::load_from_root_v6(content_store.clone(), base_root, None)
+            .await
+            .map_err(|e| {
+                IndexerError::IncrementalAbort(format!("pooled graph promotion: store load: {e}"))
+            })?,
+    );
+    // Sidecars hold every graph of their leaf; decode each once.
+    let mut sidecars: std::collections::HashMap<ContentId, Vec<HistEntryV2>> =
+        std::collections::HashMap::new();
+    for &g_id in graphs {
+        let Some(tree) = store.graph_tree(g_id, RunSortOrder::Spot) else {
+            continue;
+        };
+        let bound = |low: bool| Rec {
+            s_id: fluree_db_core::subject_id::SubjectId(if low { 0 } else { u64::MAX }),
+            o_key: if low { 0 } else { u64::MAX },
+            p_id: if low { 0 } else { u32::MAX },
+            t: if low { 0 } else { u32::MAX },
+            o_i: if low { 0 } else { u64::MAX },
+            o_type: if low { 0 } else { u16::MAX },
+            g_id,
+        };
+        let mut cursor = BinaryCursor::new(
+            Arc::clone(&store),
+            tree.order,
+            Arc::clone(&tree.branch),
+            &bound(true),
+            &bound(false),
+            BinaryFilter {
+                g_id: tree.g_filter,
+                ..Default::default()
+            },
+            ColumnProjection::all(),
+        );
+        let mut log = PooledGraphLog::default();
+        while let Some(batch) = cursor
+            .next_batch()
+            .map_err(|e| IndexerError::StorageRead(format!("pooled graph promotion: {e}")))?
+        {
+            for i in 0..batch.row_count {
+                log.rows.push(Rec {
+                    s_id: fluree_db_core::subject_id::SubjectId(batch.s_id.get(i)),
+                    o_key: batch.o_key.get(i),
+                    p_id: batch.p_id.get_or(i, 0),
+                    t: batch.t.get_or(i, 0),
+                    o_i: batch.o_i.get_or(i, LIST_INDEX_NONE),
+                    o_type: batch.o_type.get_or(i, 0),
+                    g_id,
+                });
+            }
+        }
+        let leaves = tree.branch.find_leaves_in_range(
+            &bound(true),
+            &bound(false),
+            cmp_v2_for_order(tree.order),
+        );
+        for leaf in &tree.branch.leaves[leaves] {
+            let Some(cid) = &leaf.sidecar_cid else {
+                continue;
+            };
+            if !sidecars.contains_key(cid) {
+                let bytes = content_store.get(cid).await.map_err(|e| {
+                    IndexerError::StorageRead(format!("pooled graph promotion: sidecar: {e}"))
+                })?;
+                let entries = decode_sidecar_entries(&bytes).map_err(|e| {
+                    IndexerError::StorageRead(format!("pooled graph promotion: sidecar: {e}"))
+                })?;
+                sidecars.insert(cid.clone(), entries);
+            }
+            log.history
+                .extend(sidecars[cid].iter().filter(|e| e.g_id == g_id).map(|e| {
+                    (
+                        Rec {
+                            s_id: e.s_id,
+                            o_key: e.o_key,
+                            p_id: e.p_id,
+                            t: e.t,
+                            o_i: e.o_i,
+                            o_type: e.o_type,
+                            g_id,
+                        },
+                        e.op,
+                    )
+                }));
+        }
+        out.insert(g_id, log);
+    }
+    Ok(out)
+}
+
+/// Rows per leaf for a tree in `order`: the pool's own size for pooled orders.
+fn leaf_rows_for(order: RunSortOrder, config: &IndexerConfig) -> usize {
+    if order.is_pooled() {
+        crate::run_index::build::graph_scope::pooled_leaf_rows(config.leaflet_rows)
+    } else {
+        config.leaf_rows
+    }
+}
+
+/// Most delta runs a pooled secondary order keeps before compacting them:
+/// loading a store fetches every run, and those fetches share the storage
+/// client's request slots with every other ledger's reads.
+const DELTA_MAX_RUNS: usize = 32;
+
+/// Delta events a pooled secondary order may hold however small its base.
+const DELTA_MIN_EVENTS: u64 = 16_000;
+
+/// A delta may hold up to its base's live rows divided by this. A scan
+/// merges every delta event in its range row by row, so the delta stays
+/// small beside the rows it reads.
+const DELTA_BASE_SHARE: u64 = 16;
+
+/// Delta events a pooled secondary order holds at most, however large its
+/// base: what a broad scan merges, and what readers keep in memory.
+const DELTA_MAX_EVENTS: u64 = 64_000;
+
+/// Whether a pooled secondary order should fold its delta runs, and this
+/// window's events, into its base rather than append the window as a run:
+/// at its run or size bound, or when a graph is leaving the pool, which only
+/// the base can purge.
+fn compact_delta(
+    runs: &[fluree_db_binary_index::PoolDeltaRun],
+    window_events: usize,
+    base_rows: u64,
+    promoting: bool,
+) -> bool {
+    let events: u64 = runs.iter().map(|r| u64::from(r.events)).sum::<u64>() + window_events as u64;
+    let limit = (base_rows / DELTA_BASE_SHARE).clamp(DELTA_MIN_EVENTS, DELTA_MAX_EVENTS);
+    promoting || runs.len() + 1 > DELTA_MAX_RUNS || events > limit
+}
+
+/// A window event as a history entry.
+fn hist_entry(
+    rec: RunRecordV2,
+    op: u8,
+) -> fluree_db_binary_index::format::history_sidecar::HistEntryV2 {
+    fluree_db_binary_index::format::history_sidecar::HistEntryV2 {
+        s_id: rec.s_id,
+        p_id: rec.p_id,
+        o_type: rec.o_type,
+        o_key: rec.o_key,
+        o_i: rec.o_i,
+        t: rec.t,
+        op,
+        g_id: rec.g_id,
+    }
+}
+
+/// A window event as a delta run event.
+fn delta_event(rec: RunRecordV2, op: u8) -> fluree_db_binary_index::OverlayOp {
+    fluree_db_binary_index::OverlayOp {
+        s_id: rec.s_id.as_u64(),
+        p_id: rec.p_id,
+        o_type: rec.o_type,
+        o_key: rec.o_key,
+        o_i: rec.o_i,
+        t: i64::from(rec.t),
+        op: op == 1,
+        g_id: rec.g_id,
+    }
+}
+
+/// A delta run event as a window event.
+fn delta_record(e: fluree_db_binary_index::OverlayOp) -> (RunRecordV2, u8) {
+    (
+        RunRecordV2 {
+            s_id: fluree_db_core::subject_id::SubjectId(e.s_id),
+            o_key: e.o_key,
+            p_id: e.p_id,
+            t: u32::try_from(e.t).unwrap_or(u32::MAX),
+            o_i: e.o_i,
+            o_type: e.o_type,
+            g_id: e.g_id,
+        },
+        u8::from(e.op),
+    )
+}
+
+/// Window events: a record and its op.
+type Events = Vec<(RunRecordV2, u8)>;
+
+/// One window's pooled events grouped by fact, each group in time order.
+fn by_fact(events: &[(RunRecordV2, u8)]) -> Vec<Events> {
+    let mut sorted = events.to_vec();
+    sorted.sort_unstable_by(|a, b| {
+        fact_identity_key(&a.0)
+            .cmp(&fact_identity_key(&b.0))
+            .then(a.0.t.cmp(&b.0.t))
+            .then(a.1.cmp(&b.1))
+    });
+    sorted
+        .chunk_by(|a, b| fact_identity_key(&a.0) == fact_identity_key(&b.0))
+        .map(<[_]>::to_vec)
+        .collect()
+}
+
+/// A window's pooled events as a merge applies them from each fact's
+/// presence at the window's start (`present`): the fact's transitions, plus
+/// a reassertion of a present fact alone in the window, which the merge
+/// records as replacing the row at its `t`. Events that change nothing are
+/// dropped.
+fn resolved_window_events(
+    window: &[(RunRecordV2, u8)],
+    present: impl Fn(&RunRecordV2) -> bool,
+) -> Events {
+    let mut out = Vec::with_capacity(window.len());
+    for mut fact in by_fact(window) {
+        let was_present = present(&fact[0].0);
+        if was_present && matches!(fact.as_slice(), [(_, 1)]) {
+            out.push(fact[0]);
+            continue;
+        }
+        let row = fluree_db_binary_index::format::transitions::resolve_transitions(
+            &mut fact,
+            was_present,
+        );
+        out.extend(fact);
+        out.extend(row.map(|rec| (rec, 1)));
+    }
+    out
+}
+
+/// One window's events ready to fold with other windows' into a single
+/// merge: a fact's lone assert gains a retract at its `t`, so that over a
+/// fact already present it replaces the row there, as the merge does when
+/// it applies that window alone, and over an absent fact changes nothing.
+fn with_replacements(window: Events) -> Events {
+    let mut out = Vec::with_capacity(window.len());
+    for fact in by_fact(&window) {
+        if let [(rec, 1)] = fact.as_slice() {
+            out.push((*rec, 0));
+        }
+        out.extend(fact);
+    }
+    out
+}
+
+/// Upload one pooled secondary order's delta run of `events`.
+async fn write_delta_run(
+    content_store: &dyn ContentStore,
+    order: RunSortOrder,
+    events: &[(RunRecordV2, u8)],
+) -> Result<fluree_db_binary_index::PoolDeltaRun> {
+    let mut ops: Vec<fluree_db_binary_index::OverlayOp> = events
+        .iter()
+        .map(|&(rec, op)| delta_event(rec, op))
+        .collect();
+    fluree_db_binary_index::read::types::sort_overlay_ops_stable(&mut ops, order);
+    let bytes = fluree_db_binary_index::format::pool_delta::encode_delta_run(order, &ops)
+        .map_err(|e| IndexerError::StorageWrite(format!("pool delta run: {e}")))?;
+    // A run lives with the pool's leaves; it is reachable only from the
+    // root, never from a branch.
+    let cid = content_store
+        .put(ContentKind::IndexLeaf, &bytes)
+        .await
+        .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+    tracing::debug!(
+        ?order,
+        events = ops.len(),
+        bytes = bytes.len(),
+        "pool delta run written"
+    );
+    Ok(fluree_db_binary_index::PoolDeltaRun {
+        cid,
+        events: ops.len() as u32,
+    })
+}
+
+/// Split events into each fact's winner — its latest event — and the
+/// earlier events it superseded, the shape the leaf merge consumes. A
+/// same-`t` pair is a replacement (see [`with_replacements`]): its retract
+/// comes first, and the assertion holds (`fluree_db_core::same_t`).
+fn split_lifecycles(mut events: Events, order: RunSortOrder) -> (Events, Events) {
+    use fluree_db_core::same_t::op_order;
+    let cmp = cmp_v2_for_order(order);
+    let same = fluree_db_binary_index::format::run_record_v2::identity_v2_for_order(order);
+    events.sort_by(|a, b| {
+        cmp(&a.0, &b.0).then_with(|| op_order(a.0.t, a.1 == 1).cmp(&op_order(b.0.t, b.1 == 1)))
+    });
+    let (mut winners, mut earlier) = (Vec::new(), Vec::new());
+    for (i, &event) in events.iter().enumerate() {
+        match events.get(i + 1) {
+            Some(next) if same(&event.0, &next.0) => earlier.push(event),
+            _ => winners.push(event),
+        }
+    }
+    (winners, earlier)
+}
+
+/// `base` grown by a window's winning ops and superseded events, estimated
+/// before the merge resolves them: an assert adds a row, a retract removes
+/// one and leaves two history entries (the row's assert and the retract),
+/// and a superseded event leaves one.
+fn window_size(base: GraphSize, ops: impl Iterator<Item = u8>, superseded: usize) -> GraphSize {
+    let (mut asserts, mut retracts) = (0u64, 0u64);
+    for op in ops {
+        if op == 1 {
+            asserts += 1;
+        } else {
+            retracts += 1;
+        }
+    }
+    GraphSize {
+        rows: (base.rows + asserts).saturating_sub(retracts),
+        history: base.history + 2 * retracts + superseded as u64,
+    }
+}
+
+/// One fact of a graph after this window: its row (absent when the fact's
+/// final state is retracted) and the transitions its sidecar keeps.
+struct FoldedFact {
+    row: Option<RunRecordV2>,
+    transitions: Vec<(RunRecordV2, u8)>,
+}
+
+impl FoldedFact {
+    fn key(&self) -> &RunRecordV2 {
+        self.row.as_ref().unwrap_or_else(|| &self.transitions[0].0)
+    }
+}
+
+/// A graph's facts after this window: its persisted log (empty for a graph
+/// with no tree yet) and the window's events, folded per fact from absent the
+/// way a full rebuild folds the whole log. Also returns the persisted rows the
+/// window touched — the base presence Phase 3b's stats deltas read.
+fn fold_graph_log(
+    base: &PooledGraphLog,
+    window: impl IntoIterator<Item = (RunRecordV2, u8)>,
+) -> (Vec<FoldedFact>, Vec<RunRecordV2>) {
+    use fluree_db_binary_index::format::transitions::resolve_transitions;
+
+    let mut events: std::collections::HashMap<FactIdentityKey, Vec<(RunRecordV2, u8)>> =
+        std::collections::HashMap::new();
+    let mut touched: std::collections::HashSet<FactIdentityKey> = std::collections::HashSet::new();
+    for (rec, op) in window {
+        let key = fact_identity_key(&rec);
+        touched.insert(key);
+        events.entry(key).or_default().push((rec, op));
+    }
+    let matched = base
+        .rows
+        .iter()
+        .filter(|r| touched.contains(&fact_identity_key(r)))
+        .copied()
+        .collect();
+    for row in &base.rows {
+        events
+            .entry(fact_identity_key(row))
+            .or_default()
+            .push((*row, 1));
+    }
+    for &(rec, op) in &base.history {
+        events
+            .entry(fact_identity_key(&rec))
+            .or_default()
+            .push((rec, op));
+    }
+    let facts = events
+        .into_values()
+        .filter_map(|mut evs| {
+            let row = resolve_transitions(&mut evs, false);
+            (row.is_some() || !evs.is_empty()).then_some(FoldedFact {
+                row,
+                transitions: evs,
+            })
+        })
+        .collect();
+    (facts, matched)
+}
+
+/// A tree for `order` holding folded facts, rows and history.
+fn build_folded_tree(
+    facts: &[FoldedFact],
+    order: RunSortOrder,
+    g_id: fluree_db_core::GraphId,
+    config: &IndexerConfig,
+    history_drop: Option<Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
+) -> Result<BranchUpdateResult> {
+    use fluree_db_binary_index::format::leaf::LeafWriter;
+
+    let cmp = cmp_v2_for_order(order);
+    let mut by_key: Vec<&FoldedFact> = facts.iter().collect();
+    by_key.sort_unstable_by(|a, b| cmp(a.key(), b.key()));
+    let mut writer = LeafWriter::new(
+        order,
+        config.leaflet_rows.max(1),
+        leaf_rows_for(order, config),
+        1,
+    );
+    writer.set_history_drop(history_drop);
+    for fact in by_key {
+        writer.push_transitions(&fact.transitions);
+        if let Some(row) = fact.row {
+            writer
+                .push_record(row)
+                .map_err(|e| IndexerError::StorageWrite(format!("folded tree writer: {e}")))?;
+        }
+    }
+    finish_fresh_branch(writer, order, g_id)
+}
+
+/// Finish a fresh branch's leaf writer into its leaves and branch manifest.
+fn finish_fresh_branch(
+    mut writer: fluree_db_binary_index::format::leaf::LeafWriter,
+    order: RunSortOrder,
+    g_id: fluree_db_core::GraphId,
+) -> Result<BranchUpdateResult> {
+    use crate::run_index::build::incremental_leaf::NewLeafBlob;
+    use fluree_db_binary_index::format::branch::{build_branch_bytes, LeafEntry};
+    use fluree_db_binary_index::format::run_record_v2::read_ordered_key_v2;
+
+    let graph_deltas = writer
+        .take_pool_members()
+        .into_iter()
+        .map(|m| {
+            (
+                m.g_id,
+                GraphDelta {
+                    rows: i64::from(m.rows),
+                    history: i64::from(m.history),
+                },
+            )
+        })
+        .collect();
+    let leaf_infos = writer
+        .finish()
+        .map_err(|e| IndexerError::StorageWrite(format!("V3 fresh branch finish: {e}")))?;
+
+    let mut leaf_entries = Vec::with_capacity(leaf_infos.len());
+    let mut new_blobs = Vec::with_capacity(leaf_infos.len());
+
+    for info in leaf_infos {
+        let header = fluree_db_binary_index::format::leaf::decode_leaf_header_v3(&info.leaf_bytes)
+            .map_err(|e| IndexerError::StorageWrite(format!("decode fresh leaf header: {e}")))?;
+        let first_key = read_ordered_key_v2(order, &header.first_key);
+        let last_key = read_ordered_key_v2(order, &header.last_key);
+
+        leaf_entries.push(LeafEntry {
+            first_key,
+            last_key,
+            row_count: info.total_rows,
+            leaf_cid: info.leaf_cid.clone(),
+            sidecar_cid: info.sidecar_cid.clone(),
+        });
+
+        new_blobs.push(NewLeafBlob::fresh(info));
+    }
+
+    let branch_bytes = build_branch_bytes(order, g_id, &leaf_entries);
+    let branch_hash = fluree_db_core::sha256_hex(&branch_bytes);
+    let branch_cid = ContentId::from_address_digest(
+        fluree_db_core::content_kind::CODEC_FLUREE_INDEX_BRANCH,
+        &branch_hash,
+    )
+    .ok_or_else(|| IndexerError::StorageWrite(format!("invalid V3 branch hash: {branch_hash}")))?;
+
+    Ok(BranchUpdateResult {
+        leaf_entries,
+        new_leaf_blobs: new_blobs,
+        replaced_leaf_cids: Vec::new(),
+        replaced_sidecar_cids: Vec::new(),
+        branch_bytes,
+        branch_cid,
+        matched: Vec::new(),
+        graph_deltas,
+    })
 }
 
 /// Refuse a base root in which a graph has base facts in some of the four
@@ -5001,8 +6720,8 @@ fn check_order_sets(
 }
 
 /// Refuse a window in which a graph's four tasks disagree on whether the base
-/// holds facts for it: some merged into a branch with leaves while others were
-/// built fresh.
+/// holds facts for it: some merged into a branch with leaves while others
+/// wrote a folded tree. The pool is not checked here.
 ///
 /// This is [`check_order_sets`] for a named graph with all four orders, which
 /// it leaves alone: whether each branch has leaves is known here, once Phase 2
@@ -5013,152 +6732,127 @@ fn check_order_sets(
 /// tasks, so an abort here leaves this build's uploads unreferenced, as an
 /// abort in Phase 3 does.
 fn check_base_facts_agree(outputs: &[Phase2TaskOutput]) -> Result<()> {
-    let mut base_facts: std::collections::BTreeMap<u16, bool> = std::collections::BTreeMap::new();
+    let mut base_facts: std::collections::BTreeMap<fluree_db_core::GraphId, bool> =
+        std::collections::BTreeMap::new();
     for output in outputs {
-        if *base_facts.entry(output.g_id).or_insert(output.base_facts) != output.base_facts {
+        // The pool's secondary orders take writes as delta runs, not tasks.
+        let TreeTarget::Graph(g_id) = output.target else {
+            continue;
+        };
+        if *base_facts.entry(g_id).or_insert(output.base_facts) != output.base_facts {
             return Err(IndexerError::IncrementalAbort(format!(
-                "base root has facts in some but not all sort orders for graph {}",
-                output.g_id
+                "base root has facts in some but not all sort orders for graph {g_id}"
             )));
         }
     }
     Ok(())
 }
 
-/// Build a fresh V3 branch from pure novelty, for a graph (default or
-/// named) or order that has no branch in the base root.
-///
-/// Nothing precedes the window in this branch, so each fact's in-window
-/// events — its net op plus the events lifecycle dedup superseded — resolve
-/// from absent, exactly as a full rebuild resolves its complete log: the
-/// transitions go to the history sidecar and only a final assert becomes a
-/// row. A fact whose net op is a retraction leaves history and no row.
-fn build_fresh_branch_v3(
-    sorted_records: &[RunRecordV2],
-    sorted_ops: &[u8],
-    sorted_superseded: &[RunRecordV2],
-    sorted_superseded_ops: &[u8],
-    order: RunSortOrder,
-    g_id: u16,
-    config: &IndexerConfig,
-) -> Result<BranchUpdateResult> {
-    use crate::run_index::build::incremental_leaf::NewLeafBlob;
-    use crate::run_index::build::novelty_merge::gather_identity_events;
-    use fluree_db_binary_index::format::branch::{build_branch_bytes, LeafEntry};
-    use fluree_db_binary_index::format::leaf::LeafWriter;
-    use fluree_db_binary_index::format::run_record_v2::read_ordered_key_v2;
-
-    let leaflet_target = config.leaflet_rows.max(1);
-    let leaf_target = leaflet_target.saturating_mul(config.leaflets_per_leaf.max(1));
-
-    let mut writer = LeafWriter::new(order, leaflet_target, leaf_target, 1);
-    let mut events = Vec::new();
-    let mut si = 0;
-    for (rec, &op) in sorted_records.iter().zip(sorted_ops) {
-        gather_identity_events(
-            sorted_superseded,
-            sorted_superseded_ops,
-            &mut si,
-            rec,
-            op,
-            &mut events,
-        );
-        writer
-            .push_lifecycle(&mut events)
-            .map_err(|e| IndexerError::StorageWrite(format!("V3 fresh branch writer: {e}")))?;
-    }
-    // Every superseded event's identity has a winner in this graph's
-    // novelty, so the cursor must have consumed them all; a stranded event
-    // would mean lost history.
-    if sorted_records.len() != sorted_ops.len() || si != sorted_superseded.len() {
-        return Err(IndexerError::StorageWrite(format!(
-            "V3 fresh branch g_id={g_id} {order:?}: {} records with {} ops, \
-             {si} of {} superseded events matched a record",
-            sorted_records.len(),
-            sorted_ops.len(),
-            sorted_superseded.len(),
-        )));
-    }
-
-    let leaf_infos = writer
-        .finish()
-        .map_err(|e| IndexerError::StorageWrite(format!("V3 fresh branch finish: {e}")))?;
-
-    let mut leaf_entries = Vec::with_capacity(leaf_infos.len());
-    let mut new_blobs = Vec::with_capacity(leaf_infos.len());
-
-    for info in leaf_infos {
-        let header = fluree_db_binary_index::format::leaf::decode_leaf_header_v3(&info.leaf_bytes)
-            .map_err(|e| IndexerError::StorageWrite(format!("decode fresh leaf header: {e}")))?;
-        let first_key = read_ordered_key_v2(order, &header.first_key);
-        let last_key = read_ordered_key_v2(order, &header.last_key);
-
-        leaf_entries.push(LeafEntry {
-            first_key,
-            last_key,
-            row_count: info.total_rows,
-            leaf_cid: info.leaf_cid.clone(),
-            sidecar_cid: info.sidecar_cid.clone(),
-        });
-
-        new_blobs.push(NewLeafBlob::fresh(info));
-    }
-
-    let branch_bytes = build_branch_bytes(order, g_id, &leaf_entries);
-    let branch_hash = fluree_db_core::sha256_hex(&branch_bytes);
-    let branch_cid = ContentId::from_hex_digest(
-        fluree_db_core::content_kind::CODEC_FLUREE_INDEX_BRANCH,
-        &branch_hash,
-    )
-    .ok_or_else(|| IndexerError::StorageWrite(format!("invalid V3 branch hash: {branch_hash}")))?;
-
-    Ok(BranchUpdateResult {
-        leaf_entries,
-        new_leaf_blobs: new_blobs,
-        replaced_leaf_cids: Vec::new(),
-        replaced_sidecar_cids: Vec::new(),
-        branch_bytes,
-        branch_cid,
-        matched: Vec::new(),
-    })
-}
-
 /// Build predicate SIDs from resolver state for the index root.
 fn build_predicate_sids(
     shared: &crate::run_index::resolve::resolver::SharedResolverState,
     namespace_codes: &std::collections::BTreeMap<u16, String>,
+    split_mode: fluree_db_core::NsSplitMode,
 ) -> Vec<(u16, String)> {
     predicate_sids(
         (0..shared.predicates.len()).map(|p_id| shared.predicates.resolve(p_id).unwrap_or("")),
         namespace_codes,
+        split_mode,
     )
 }
 
-/// An index root's `predicate_sids`: each predicate IRI, in p_id order,
-/// split at its longest namespace prefix (whole, under code 0, when none
-/// matches).
+/// An index root's `predicate_sids`: each predicate IRI, in p_id order, as
+/// the ledger encodes it under `split_mode` (whole, under code 0, when its
+/// prefix has no code).
 pub fn predicate_sids<'a>(
     iris: impl IntoIterator<Item = &'a str>,
     namespace_codes: &std::collections::BTreeMap<u16, String>,
+    split_mode: fluree_db_core::NsSplitMode,
 ) -> Vec<(u16, String)> {
-    use fluree_db_core::PrefixTrie;
-
-    let ns_map: std::collections::HashMap<u16, String> = namespace_codes
-        .iter()
-        .map(|(&k, v)| (k, v.clone()))
-        .collect();
-    let trie = PrefixTrie::from_namespace_codes(&ns_map);
-
+    let encoder =
+        fluree_db_core::StatsIriEncoder::from_namespace_codes(namespace_codes, split_mode);
     iris.into_iter()
-        .map(|iri| {
-            if let Some((ns_code, prefix_len)) = trie.longest_match(iri) {
-                let suffix = &iri[prefix_len..];
-                (ns_code, suffix.to_string())
-            } else {
-                (0, iri.to_string())
-            }
+        .map(|iri| encoder.encode_parts(iri))
+        .collect()
+}
+
+/// The base class tables an incremental build read from the store, less the
+/// purged graphs': what it attributes its window onto.
+fn novelty_graphs_read(
+    base: &crate::stats::class_store_update::ClassBase,
+    purged: &std::collections::HashSet<fluree_db_core::GraphId>,
+) -> Vec<(
+    fluree_db_core::GraphId,
+    Vec<fluree_db_core::index_stats::ClassStatEntry>,
+)> {
+    base.graphs()
+        .filter(|g_id| !purged.contains(g_id))
+        .filter_map(|g_id| {
+            let table = base.table(g_id)?;
+            (!table.is_empty()).then_some((g_id, table))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn a_delta_compacts_at_its_run_size_or_promotion_bound() {
+        let run = |events| fluree_db_binary_index::PoolDeltaRun {
+            cid: ContentId::new(ContentKind::IndexLeaf, b"run"),
+            events,
+        };
+        let runs = vec![run(10); DELTA_MAX_RUNS - 1];
+        assert!(!compact_delta(&runs, 10, 0, false));
+        assert!(compact_delta(&runs, 10, 0, true), "a graph leaving");
+        assert!(
+            compact_delta(&[runs.clone(), vec![run(10)]].concat(), 10, 0, false),
+            "runs"
+        );
+
+        let below = (DELTA_MIN_EVENTS - 10) as usize;
+        assert!(!compact_delta(&[run(10)], below, 0, false));
+        assert!(compact_delta(&[run(11)], below, 0, false), "small base");
+        let base = DELTA_BASE_SHARE * (DELTA_MIN_EVENTS + 100);
+        assert!(
+            !compact_delta(&[run(110)], below, base, false),
+            "base share"
+        );
+        assert!(compact_delta(&[run(111)], below, base, false));
+        let huge = u64::MAX / 2;
+        assert!(!compact_delta(&[], DELTA_MAX_EVENTS as usize, huge, false));
+        assert!(
+            compact_delta(&[run(1)], DELTA_MAX_EVENTS as usize, huge, false),
+            "absolute"
+        );
+    }
+
+    #[test]
+    fn a_window_grows_a_graph_by_its_net_rows_and_its_transitions() {
+        let base = GraphSize {
+            rows: 10,
+            history: 4,
+        };
+        // Two asserts, one retract (its row's assert and the retract become
+        // history), one superseded event.
+        assert_eq!(
+            window_size(base, [1, 1, 0].into_iter(), 1),
+            GraphSize {
+                rows: 11,
+                history: 7
+            }
+        );
+        assert_eq!(
+            window_size(GraphSize::default(), [0, 0].into_iter(), 0),
+            GraphSize {
+                rows: 0,
+                history: 4
+            },
+            "rows never go negative"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5215,6 +6909,86 @@ mod compaction_tests {
         refs
     }
 
+    /// Upload one small term pack of predicate `p_id` covering
+    /// `[first_seq, first_seq + count)`.
+    async fn put_term_pack(
+        store: &dyn ContentStore,
+        p_id: u32,
+        first_seq: u64,
+        count: usize,
+    ) -> PackBranchEntry {
+        use fluree_db_binary_index::dict::forward_pack::KIND_TERM_FWD;
+        use fluree_db_binary_index::dict::term_dict::pack_ns_code;
+        let owned: Vec<(u64, Vec<u8>)> = (0..count)
+            .map(|i| (first_seq + i as u64, vec![i as u8; 22]))
+            .collect();
+        let refs: Vec<(u64, &[u8])> = owned.iter().map(|(id, v)| (*id, v.as_slice())).collect();
+        let bytes = encode_forward_pack(&refs, KIND_TERM_FWD, pack_ns_code(p_id), 512).unwrap();
+        let kind = ContentKind::DictBlob {
+            dict: fluree_db_core::DictKind::TermForward { p_id },
+        };
+        PackBranchEntry {
+            first_id: first_seq,
+            last_id: first_seq + count as u64 - 1,
+            pack_cid: store.put(kind, &bytes).await.unwrap(),
+        }
+    }
+
+    /// A term stream fragmented by earlier cycles is compacted in a cycle
+    /// that brings it no terms, from the term dictionary's reserved share
+    /// even when the other dictionaries spent the rest of the budget.
+    #[tokio::test]
+    async fn quiet_term_streams_are_compacted_from_their_share() {
+        let storage = MemoryStorage::new();
+        let store = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap(),
+        );
+        let mut fragmented = Vec::new();
+        for i in 0..9u64 {
+            fragmented.push(put_term_pack(&store, 7, i * 3, 3).await);
+        }
+        let single = vec![put_term_pack(&store, 9, 0, 3).await];
+        let base = fluree_db_binary_index::TermDictRefs {
+            forward_packs: vec![(7, fragmented.clone()), (9, single.clone())],
+            reverse: fluree_db_binary_index::DictTreeRefs {
+                branch: fragmented[0].pack_cid.clone(),
+                leaves: Vec::new(),
+            },
+            watermarks: vec![(7, 26), (9, 2)],
+            term_count: 30,
+            object_reverse: None,
+        };
+
+        let mut cycle = CompactionBudget::new();
+        let mut terms = cycle.split_off(3);
+        cycle.requests = 0;
+        terms.absorb(cycle);
+
+        let (packs, consumed) = update_term_forward_packs(
+            &store,
+            Some(&base),
+            &[],
+            42,
+            &mut PackSizeCache::new(),
+            &mut terms,
+        )
+        .await
+        .expect("maintenance");
+        let stream = |p: u32| &packs.iter().find(|(q, _)| *q == p).unwrap().1;
+        assert!(stream(7).len() < fragmented.len(), "{:?}", stream(7));
+        assert_eq!(stream(7).first().unwrap().first_id, 0);
+        assert_eq!(stream(7).last().unwrap().last_id, 26);
+        assert_eq!(stream(9), &single, "a single-pack stream is left alone");
+        assert!(!consumed.is_empty());
+        assert!(
+            consumed
+                .iter()
+                .all(|cid| fragmented.iter().any(|e| &e.pack_cid == cid)),
+            "only merged-away packs are garbage: {consumed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn tail_is_compacted_even_when_the_scan_budget_cannot_reach_it() {
         // New packs always land at the tail, so a design that sweeps from the
@@ -5222,7 +6996,10 @@ mod compaction_tests {
         // would grow without limit. Budget here is far too small to walk the
         // prefix, so the tail is only reachable if it is examined first.
         let storage = MemoryStorage::new();
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap(),
+        );
         let mut refs = table_with_unmergeable_prefix(&store, 40, 10).await;
         let before = refs.len();
 
@@ -5263,7 +7040,10 @@ mod compaction_tests {
     #[tokio::test]
     async fn every_id_survives_a_driver_merge() {
         let storage = MemoryStorage::new();
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap(),
+        );
         let mut refs = table_with_unmergeable_prefix(&store, 2, 12).await;
 
         let mut cache = PackSizeCache::new();
@@ -5301,7 +7081,10 @@ mod compaction_tests {
         // The off-switch has to be a true no-op: packs are appended and never
         // merged, exactly as before compaction existed.
         let storage = MemoryStorage::new();
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap(),
+        );
         let mut refs = table_with_unmergeable_prefix(&store, 0, 20).await;
         let before = refs.clone();
 
@@ -5331,7 +7114,10 @@ mod compaction_tests {
         // is cycle-wide, and every probe and fetch that reaches storage is
         // charged against it.
         let storage = MemoryStorage::new();
-        let store = content_store_for(storage.clone(), LEDGER);
+        let store = content_store_for(
+            storage.clone(),
+            &fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap(),
+        );
         let mut refs = table_with_unmergeable_prefix(&store, 4, 20).await;
 
         let mut cache = PackSizeCache::new();
@@ -5378,78 +7164,62 @@ mod warm_tests {
             o_key: ObjKey::encode_i64(0).as_u64(),
             p_id: 1,
             t,
-            o_i: u32::MAX,
+            o_i: LIST_INDEX_NONE,
             o_type: OType::XSD_INTEGER.as_u16(),
             g_id: 0,
         }
     }
 
-    /// A fresh branch materializes only facts whose window ends asserted;
+    /// A folded tree materializes only facts whose window ends asserted;
     /// a fact asserted then retracted leaves its two transitions in the
     /// sidecar and no row.
     #[test]
-    fn fresh_branch_writes_no_row_for_a_retracted_fact() {
-        let config = IndexerConfig::small();
-        // Net ops: s=2 asserted at t=2; s=4 retracted at t=3, after its
-        // superseded assert at t=2.
-        let records = [record(2, 2), record(4, 3)];
-        let superseded = [record(4, 2)];
-        let fresh = build_fresh_branch_v3(
-            &records,
-            &[1, 0],
-            &superseded,
-            &[1],
-            RunSortOrder::Spot,
-            0,
-            &config,
-        )
-        .expect("fresh branch");
-        let rows: u64 = fresh.leaf_entries.iter().map(|e| e.row_count).sum();
+    fn folded_tree_writes_no_row_for_a_retracted_fact() {
+        // s=2 asserted at t=2; s=4 asserted at t=2, then retracted at t=3.
+        let window = [(record(2, 2), 1), (record(4, 3), 0), (record(4, 2), 1)];
+        let (facts, _) = fold_graph_log(&PooledGraphLog::default(), window);
+        let tree = build_folded_tree(&facts, RunSortOrder::Spot, 0, &IndexerConfig::small(), None)
+            .expect("folded tree");
+        let rows: u64 = tree.leaf_entries.iter().map(|e| e.row_count).sum();
         assert_eq!(rows, 1, "only the asserted fact is a row");
-        let sidecars = fresh
+        let sidecars = tree
             .new_leaf_blobs
             .iter()
             .filter(|b| b.info.sidecar_bytes.is_some())
             .count();
         assert_eq!(sidecars, 1, "the retracted fact's history is kept");
-
-        // A superseded event with no winner is lost history: refuse.
-        let stranded = build_fresh_branch_v3(
-            &records[..1],
-            &[1],
-            &superseded,
-            &[1],
-            RunSortOrder::Spot,
-            0,
-            &config,
-        );
-        assert!(stranded.is_err(), "a stranded superseded event must fail");
     }
 
-    /// A fresh task whose facts net to no row and no history publishes no
-    /// branch: a branch with no leaves would route no later novelty.
+    /// A graph's task whose facts net to no row and no history publishes no
+    /// tree: a branch with no leaves would route no later novelty.
     #[tokio::test]
     async fn fresh_task_with_nothing_to_hold_publishes_no_branch() {
-        let cache_dir = tempfile::tempdir().expect("cache dir");
         let store: Arc<dyn fluree_db_core::storage::ContentStore> =
             Arc::new(fluree_db_core::storage::content_store_for(
                 fluree_db_core::MemoryStorage::new(),
-                "test/fresh-empty:main",
+                &fluree_db_core::StorageNamespace::parse_legacy("test/fresh-empty:main").unwrap(),
             ));
+        // A retraction of a fact that was never asserted: no transition.
+        let folded = || Phase2TaskKind::Folded {
+            facts: Arc::new(fold_graph_log(&PooledGraphLog::default(), [(record(2, 2), 0)]).0),
+        };
         for (g_id, kind) in [
-            (0, Phase2TaskKind::DefaultFresh),
-            (3, Phase2TaskKind::NamedFresh),
+            (0, folded()),
+            (3, folded()),
+            (0, Phase2TaskKind::DefaultExisting { leaves: Vec::new() }),
         ] {
-            // A retraction of a fact that was never asserted: no transition.
             let task = Phase2Task {
                 seq: 0,
-                g_id,
+                target: TreeTarget::Graph(g_id),
+                purge: Arc::new(Vec::new()),
                 order: RunSortOrder::Spot,
                 sorted_records: vec![record(2, 2)],
                 sorted_ops: vec![0],
                 sorted_superseded: Vec::new(),
                 sorted_superseded_ops: Vec::new(),
+                sorted_erase: Vec::new(),
                 kind,
+                history_drop: None,
             };
             let output = execute_phase2_task(
                 task,
@@ -5458,13 +7228,12 @@ mod warm_tests {
                 fluree_db_core::tracking::Tracker::disabled(),
                 Arc::new(Semaphore::new(4)),
                 4,
-                cache_dir.path().to_path_buf(),
             )
             .await
             .expect("phase 2 task");
             assert!(
                 matches!(output.update, Phase2TaskUpdate::Unchanged),
-                "g_id={g_id}: an empty fresh branch must not be published"
+                "g_id={g_id}: an empty tree must not be published"
             );
         }
     }
@@ -5474,11 +7243,10 @@ mod warm_tests {
     #[tokio::test]
     async fn leafless_branch_is_built_fresh() {
         use fluree_db_binary_index::format::branch::{build_branch_bytes, read_branch_from_bytes};
-        let cache_dir = tempfile::tempdir().expect("cache dir");
         let store: Arc<dyn fluree_db_core::storage::ContentStore> =
             Arc::new(fluree_db_core::storage::content_store_for(
                 fluree_db_core::MemoryStorage::new(),
-                "test/leafless:main",
+                &fluree_db_core::StorageNamespace::parse_legacy("test/leafless:main").unwrap(),
             ));
         let leafless = build_branch_bytes(RunSortOrder::Spot, 3, &[]);
         let leafless_cid = store
@@ -5497,13 +7265,16 @@ mod warm_tests {
         for (g_id, kind) in kinds {
             let task = Phase2Task {
                 seq: 0,
-                g_id,
+                target: TreeTarget::Graph(g_id),
+                purge: Arc::new(Vec::new()),
                 order: RunSortOrder::Spot,
                 sorted_records: vec![record(2, 2)],
                 sorted_ops: vec![1],
                 sorted_superseded: Vec::new(),
                 sorted_superseded_ops: Vec::new(),
+                sorted_erase: Vec::new(),
                 kind,
+                history_drop: None,
             };
             let output = execute_phase2_task(
                 task,
@@ -5512,7 +7283,6 @@ mod warm_tests {
                 fluree_db_core::tracking::Tracker::disabled(),
                 Arc::new(Semaphore::new(4)),
                 4,
-                cache_dir.path().to_path_buf(),
             )
             .await
             .unwrap_or_else(|e| panic!("g_id={g_id}: {e}"));
@@ -5524,7 +7294,7 @@ mod warm_tests {
                 Phase2TaskUpdate::Default { leaf_entries } => {
                     leaf_entries.iter().map(|e| e.row_count).sum()
                 }
-                Phase2TaskUpdate::Named { branch_cid } => {
+                Phase2TaskUpdate::Branch { branch_cid } => {
                     let bytes = store.get(&branch_cid).await.expect("new branch");
                     read_branch_from_bytes(&bytes)
                         .expect("decode branch")
@@ -5644,9 +7414,9 @@ mod warm_tests {
     /// abort; agreement either way is fine.
     #[test]
     fn tasks_that_disagree_on_base_facts_are_refused() {
-        let output = |g_id: u16, base_facts: bool| Phase2TaskOutput {
+        let output = |target: TreeTarget, base_facts: bool| Phase2TaskOutput {
             seq: 0,
-            g_id,
+            target,
             order: RunSortOrder::Spot,
             base_facts,
             update: Phase2TaskUpdate::Unchanged,
@@ -5655,16 +7425,21 @@ mod warm_tests {
             new_leaf_count: 0,
             fetch_stats: Phase2FetchStatsSnapshot::default(),
             matched: Vec::new(),
+            graph_deltas: GraphDeltas::new(),
         };
+        let graph = |g_id, base_facts| output(TreeTarget::Graph(g_id), base_facts);
         assert!(check_base_facts_agree(&[
-            output(0, true),
-            output(0, true),
-            output(3, false),
-            output(3, false),
+            graph(0, true),
+            graph(0, true),
+            graph(3, false),
+            graph(3, false),
+            // The pool's orders are not one task each, and are not checked.
+            output(TreeTarget::Pool, true),
+            output(TreeTarget::Pool, false),
         ])
         .is_ok());
         assert!(matches!(
-            check_base_facts_agree(&[output(0, true), output(3, false), output(3, true)]),
+            check_base_facts_agree(&[graph(0, true), graph(3, false), graph(3, true)]),
             Err(IndexerError::IncrementalAbort(_))
         ));
     }
@@ -5716,6 +7491,7 @@ mod warm_tests {
         let old = writer.finish().unwrap().remove(0);
         let novelty = [record(301, 5)];
         let output = update_leaf(&LeafUpdateInput {
+            pool: Default::default(),
             leaf_bytes: &old.leaf_bytes,
             novelty: &novelty,
             novelty_ops: &[1],
@@ -5727,6 +7503,8 @@ mod warm_tests {
             leaflet_target_rows: 100,
             leaf_target_rows: 10_000,
             sidecar_bytes: None,
+            history_drop: None,
+            rewrite_history: false,
         })
         .unwrap();
         let blob = output.leaves.into_iter().next().unwrap();
@@ -5850,7 +7628,7 @@ mod par_batched_lookup_tests {
 #[cfg(test)]
 mod prefetched_tests {
     use super::Prefetched;
-    use fluree_db_core::{ContentId, ContentKind};
+    use fluree_db_core::{ContentBytes, ContentId, ContentKind};
 
     #[test]
     fn each_expected_read_gets_the_blob_and_an_extra_read_fails() {
@@ -5858,8 +7636,8 @@ mod prefetched_tests {
         let once = ContentId::new(ContentKind::IndexLeaf, b"leaf");
         let prefetched = Prefetched::new(
             [
-                (shared.clone(), b"empty leaf".to_vec()),
-                (once.clone(), b"leaf".to_vec()),
+                (shared.clone(), ContentBytes::from(b"empty leaf".to_vec())),
+                (once.clone(), ContentBytes::from(b"leaf".to_vec())),
             ],
             [&shared, &once, &shared],
         );
@@ -5880,6 +7658,91 @@ mod prefetched_tests {
             "a read past the expected ones must not read as an absent blob"
         );
         let never = ContentId::new(ContentKind::HistorySidecar, b"absent");
-        assert_eq!(prefetched.take(&never).unwrap(), None);
+        assert!(prefetched.take(&never).unwrap().is_none());
     }
+}
+
+/// Initialize the integer summary and value frequencies of each entry the
+/// store holds without them that this window can bring to the keeping
+/// threshold, from the base index (see [`crate::stats::integer_init`]),
+/// smallest first within the build's budget. An entry whose distinct-value
+/// estimate is already past twice the cap has its frequencies declined
+/// without a read. Returns how many entries were initialized and how many
+/// did not fit. A read that fails leaves its entry unknown; it costs the
+/// build nothing else.
+async fn initialize_integer_summaries(
+    content_store: &Arc<dyn ContentStore>,
+    base_root: &fluree_db_binary_index::format::index_root::IndexRoot,
+    novelty: &IncrementalNovelty,
+    prior: &mut std::collections::HashMap<
+        crate::stats::GraphPropertyKey,
+        crate::stats::id_hook::IdPropertyHll,
+    >,
+) -> (usize, usize) {
+    use crate::stats::integer_init::{BaseIntegerScan, IntegerInitBudget};
+    use fluree_db_core::value_counts::ValueState;
+    let min_values = crate::stats::integer_summary_min_values();
+    let hopeless = 2 * crate::stats::value_counts_cap() as u64;
+    let mut scan = BaseIntegerScan::new(
+        content_store.as_ref(),
+        base_root,
+        IntegerInitBudget::default(),
+    );
+    let mut asserts: std::collections::HashMap<crate::stats::GraphPropertyKey, u64> =
+        std::collections::HashMap::new();
+    for (rec, &op) in novelty.records.iter().zip(&novelty.ops) {
+        if op != 0 {
+            *asserts
+                .entry(crate::stats::GraphPropertyKey {
+                    g_id: rec.g_id,
+                    p_id: rec.p_id,
+                })
+                .or_insert(0) += 1;
+        }
+    }
+    // A pooled graph's entries are left out before any read: there is no
+    // tree of their own to read them from.
+    let mut candidates: Vec<(u64, crate::stats::GraphPropertyKey)> = Vec::new();
+    for (key, hll) in prior.iter_mut() {
+        if !scan.readable(key.g_id) {
+            continue;
+        }
+        let reach = (hll.count.max(0) as u64).saturating_add(*asserts.get(key).unwrap_or(&0));
+        if reach < min_values {
+            continue;
+        }
+        if hll.values_unknown() && hll.values_hll.estimate() > hopeless {
+            hll.initialize_values(ValueState::Declined);
+        }
+        if hll.integers_unknown() || hll.values_unknown() {
+            candidates.push((hll.count.max(0) as u64, key.clone()));
+        }
+    }
+    if candidates.is_empty() {
+        return (0, 0);
+    }
+    candidates.sort_unstable();
+    let mut initialized = 0;
+    for (_, key) in &candidates {
+        match scan.scan(key).await {
+            Ok(Some(base)) => {
+                if let Some(hll) = prior.get_mut(key) {
+                    if hll.integers_unknown() {
+                        if let Some(summary) = base.integers {
+                            hll.initialize_integers(summary);
+                        }
+                    }
+                    if hll.values_unknown() {
+                        hll.initialize_values(base.values);
+                    }
+                    initialized += 1;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(?key, error = %e, "base summary initialization read failed");
+            }
+        }
+    }
+    (initialized, candidates.len() - initialized)
 }

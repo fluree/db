@@ -14,6 +14,7 @@ pub mod doc_reader;
 pub mod doc_sources;
 pub mod docs;
 pub mod drop;
+pub mod dropped;
 pub mod encryption;
 pub mod export;
 pub mod graph;
@@ -40,8 +41,10 @@ pub mod model;
 pub mod multi_query;
 pub mod ontology;
 pub mod prefix;
+pub mod prover;
 pub mod query;
 pub mod query_stream;
+pub mod reasoning_indexes;
 pub mod remote;
 #[cfg(feature = "server")]
 pub mod server;

@@ -15,7 +15,9 @@ use crate::run_index::runs::streaming_reader::StreamingRunReader;
 use fluree_db_binary_index::format::branch::{build_branch_bytes, LeafEntry};
 use fluree_db_binary_index::format::leaf::{LeafInfo, LeafWriter};
 use fluree_db_binary_index::format::run_record::RunSortOrder;
-use fluree_db_binary_index::format::run_record_v2::{cmp_v2_for_order, RunRecordV2};
+use fluree_db_binary_index::format::run_record_v2::{
+    cmp_v2_for_order, identity_v2_for_order, RunRecordV2,
+};
 use fluree_db_core::ContentId;
 use fluree_db_core::GraphId;
 use std::io;
@@ -89,7 +91,7 @@ pub struct IndexBuildConfig {
     /// Graph ID for all records. Required because V2 run files (FRN2) do
     /// not carry g_id on the wire — the pipeline must be graph-scoped by
     /// construction (per-graph run directories + per-graph build calls).
-    pub g_id: u16,
+    pub g_id: fluree_db_core::GraphId,
     /// Shared progress counter.
     pub progress: Option<Arc<AtomicU64>>,
     /// Max run files the k-way merge may hold open simultaneously. Run counts
@@ -97,6 +99,9 @@ pub struct IndexBuildConfig {
     /// `cascade_runs_to_fan_in`). `usize::MAX` disables cascading (legacy
     /// unbudgeted behavior).
     pub fan_in_cap: usize,
+    /// History entries retention leaves out of this graph.
+    pub history_drop:
+        Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
 }
 
 // ============================================================================
@@ -133,6 +138,8 @@ pub struct GraphIndexResult {
     /// Per-leaf branch entries for root assembly.
     pub leaf_entries: Vec<LeafEntry>,
     pub graph_dir: PathBuf,
+    /// The pool's GSPO build only: each pooled graph's rows and history.
+    pub pool_members: Vec<fluree_db_binary_index::PoolMember>,
 }
 
 /// Result of the full V2 index build.
@@ -142,6 +149,9 @@ pub struct IndexBuildResult {
     pub total_rows: u64,
     pub index_dir: PathBuf,
     pub elapsed: Duration,
+    /// An import's dedicated POST build only: each property's value
+    /// frequencies over the graph's live rows, by `p_id`.
+    pub value_counts: Vec<(u32, fluree_db_core::value_counts::ValueState)>,
 }
 
 // ============================================================================
@@ -185,6 +195,7 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
             total_rows: 0,
             index_dir: config.index_dir.clone(),
             elapsed: t0.elapsed(),
+            value_counts: Vec::new(),
         });
     }
 
@@ -195,7 +206,8 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
         .collect::<io::Result<Vec<_>>>()?;
 
     let cmp = cmp_v2_for_order(config.sort_order);
-    let mut merge = KWayMerge::new(streams, cmp)?;
+    let mut merge =
+        KWayMerge::new(streams, cmp)?.with_identity(identity_v2_for_order(config.sort_order));
 
     let order = config.sort_order;
 
@@ -215,10 +227,16 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
         config.zstd_level,
     )?;
     writer.set_skip_history(config.skip_history);
+    writer.set_history_drop(config.history_drop.clone());
 
     let mut total_rows: u64 = 0;
     let mut progress_batch: u64 = 0;
     let mut import_duplicates_dropped: u64 = 0;
+
+    // An import's live rows are final here, in POST order: count each
+    // property's values as they pass.
+    let mut value_counter = (config.import_unique_asserts && order == RunSortOrder::Post)
+        .then(|| crate::stats::PostValueCounter::new(crate::stats::value_counts_cap()));
 
     // Scratch: one identity's full event log, reused across identities.
     let mut events: Vec<(RunRecordV2, u8)> = Vec::new();
@@ -237,6 +255,9 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
             progress_batch += import_duplicates_dropped - dropped_before;
             if op == 0 {
                 continue;
+            }
+            if let Some(counter) = value_counter.as_mut() {
+                counter.record(record.p_id, record.o_type, record.o_key);
             }
             writer.push_record(record)?;
             total_rows += 1;
@@ -303,6 +324,9 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
         total_rows,
         index_dir: config.index_dir.clone(),
         elapsed: t0.elapsed(),
+        value_counts: value_counter
+            .map(crate::stats::PostValueCounter::finish)
+            .unwrap_or_default(),
     })
 }
 
@@ -310,7 +334,11 @@ pub fn build_index(config: &IndexBuildConfig) -> Result<IndexBuildResult, IndexB
 // Helpers
 // ============================================================================
 
-fn create_graph_dir(index_dir: &Path, g_id: u16, order_name: &str) -> io::Result<PathBuf> {
+fn create_graph_dir(
+    index_dir: &Path,
+    g_id: fluree_db_core::GraphId,
+    order_name: &str,
+) -> io::Result<PathBuf> {
     let graph_dir = index_dir.join(format!("graph_{g_id}/{order_name}"));
     std::fs::create_dir_all(&graph_dir)?;
     Ok(graph_dir)
@@ -370,6 +398,7 @@ fn build_graph_index_result(
     order: RunSortOrder,
     graph_dir: PathBuf,
     persisted_leaf_infos: Vec<PersistedLeafInfo>,
+    pool_members: Vec<fluree_db_binary_index::PoolMember>,
 ) -> io::Result<GraphIndexResult> {
     let total_rows: u64 = persisted_leaf_infos.iter().map(|l| l.total_rows).sum();
 
@@ -387,7 +416,7 @@ fn build_graph_index_result(
     // Write branch manifest (FBR3).
     let branch_bytes = build_branch_bytes(order, g_id, &leaf_entries);
     let branch_hex = fluree_db_core::sha256_hex(&branch_bytes);
-    let branch_cid = ContentId::from_hex_digest(
+    let branch_cid = ContentId::from_address_digest(
         fluree_db_core::content_kind::CODEC_FLUREE_INDEX_BRANCH,
         &branch_hex,
     )
@@ -404,6 +433,7 @@ fn build_graph_index_result(
         leaf_infos: persisted_leaf_infos,
         leaf_entries,
         graph_dir,
+        pool_members,
     })
 }
 
@@ -453,6 +483,13 @@ impl PersistingLeafWriter {
         self.inner.set_skip_history(skip);
     }
 
+    pub(crate) fn set_history_drop(
+        &mut self,
+        drop: Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
+    ) {
+        self.inner.set_history_drop(drop);
+    }
+
     pub(crate) fn push_record(&mut self, record: RunRecordV2) -> io::Result<()> {
         self.inner.push_record(record)?;
         // A single push completes at most one leaf; drain + persist it now so
@@ -481,6 +518,7 @@ impl PersistingLeafWriter {
     pub(crate) fn finish(mut self) -> io::Result<Option<GraphIndexResult>> {
         // `finish()` flushes the trailing leaf into the completed-leaves buffer;
         // persist that final batch (everything prior was drained per-push).
+        let pool_members = self.inner.take_pool_members();
         let final_batch = self.inner.finish()?;
         for info in final_batch {
             self.persisted.push(persist_leaf(&self.graph_dir, info)?);
@@ -488,7 +526,14 @@ impl PersistingLeafWriter {
         if self.persisted.is_empty() {
             return Ok(None);
         }
-        build_graph_index_result(self.g_id, self.order, self.graph_dir, self.persisted).map(Some)
+        build_graph_index_result(
+            self.g_id,
+            self.order,
+            self.graph_dir,
+            self.persisted,
+            pool_members,
+        )
+        .map(Some)
     }
 }
 
@@ -645,7 +690,7 @@ pub struct BuildAllConfig {
     pub import_unique_asserts: bool,
     pub skip_history: bool,
     /// Graph ID — builds are graph-scoped (run files don't carry g_id).
-    pub g_id: u16,
+    pub g_id: fluree_db_core::GraphId,
     pub progress: Option<Arc<AtomicU64>>,
     /// Max number of orders to build concurrently. Each order is an independent
     /// single-threaded k-way merge + leaf-encode pipeline over disjoint input
@@ -657,6 +702,9 @@ pub struct BuildAllConfig {
     /// size this from the FD budget divided by the order concurrency (see
     /// `fd_plan::plan_fd_usage`); `usize::MAX` disables cascading.
     pub fan_in_cap: usize,
+    /// History entries retention leaves out of this graph.
+    pub history_drop:
+        Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
 }
 
 /// Build V2 indexes for all four orders from a base run directory.
@@ -676,6 +724,7 @@ pub fn build_all_indexes(
     // Collect the orders that actually have run files to build.
     let buildable: Vec<RunSortOrder> = RunSortOrder::all_build_orders()
         .iter()
+        .chain(RunSortOrder::pool_build_orders())
         .copied()
         .filter(|order| config.base_run_dir.join(order.dir_name()).exists())
         .collect();
@@ -723,6 +772,7 @@ pub fn build_all_indexes(
             // representative order, so attach the shared counter to each.
             progress: config.progress.clone(),
             fan_in_cap: config.fan_in_cap,
+            history_drop: config.history_drop.clone(),
         };
 
         let result = build_index(&order_config)?;
@@ -837,7 +887,14 @@ mod tests {
     use fluree_db_core::o_type::OType;
     use fluree_db_core::subject_id::SubjectId;
 
-    fn make_rec(g_id: u16, s_id: u64, p_id: u32, o_type: u16, o_key: u64, t: u32) -> RunRecordV2 {
+    fn make_rec(
+        g_id: fluree_db_core::GraphId,
+        s_id: u64,
+        p_id: u32,
+        o_type: u16,
+        o_key: u64,
+        t: u32,
+    ) -> RunRecordV2 {
         RunRecordV2 {
             s_id: SubjectId(s_id),
             o_key,
@@ -892,6 +949,7 @@ mod tests {
             g_id: 0,
             progress: None,
             fan_in_cap: usize::MAX,
+            history_drop: None,
         };
 
         let result = build_index(&config).unwrap();
@@ -987,6 +1045,7 @@ mod tests {
                 g_id: 0,
                 progress: None,
                 fan_in_cap,
+                history_drop: None,
             };
             build_index(&config).unwrap()
         };
@@ -1056,6 +1115,7 @@ mod tests {
                 g_id: 0,
                 progress: None,
                 fan_in_cap,
+                history_drop: None,
             };
             build_index(&config).unwrap()
         };
@@ -1076,7 +1136,7 @@ mod tests {
             .sidecar_path
             .as_ref()
             .map(|p| std::fs::read(p).unwrap());
-        let handle = FullBlobLeafHandle::new(leaf_bytes, sidecar_bytes, 0).unwrap();
+        let handle = FullBlobLeafHandle::new(leaf_bytes, sidecar_bytes.map(Into::into), 0).unwrap();
         (0..handle.dir().entries.len())
             .flat_map(|i| handle.load_sidecar_segment(i).unwrap())
             .collect()
@@ -1129,6 +1189,7 @@ mod tests {
             g_id: 0,
             progress: None,
             fan_in_cap: usize::MAX,
+            history_drop: None,
         };
 
         let result = build_index(&config).unwrap();
@@ -1185,6 +1246,7 @@ mod tests {
             g_id: 0,
             progress: None,
             fan_in_cap: usize::MAX,
+            history_drop: None,
         };
         let result = build_index(&config).unwrap();
         assert_eq!(result.total_rows, 0);
@@ -1236,6 +1298,7 @@ mod tests {
             g_id: 0,
             progress: None,
             fan_in_cap: usize::MAX,
+            history_drop: None,
         };
 
         let result = build_index(&config).unwrap();
@@ -1289,6 +1352,7 @@ mod tests {
             g_id: 0,
             progress: None,
             fan_in_cap: usize::MAX,
+            history_drop: None,
         };
 
         let result = build_index(&config).unwrap();
@@ -1349,6 +1413,7 @@ mod tests {
             g_id: 0,
             progress: None,
             fan_in_cap: usize::MAX,
+            history_drop: None,
         };
 
         let result = build_index(&config).unwrap();

@@ -60,6 +60,11 @@ impl Operator for CountRowsOperator {
         }
         v
     }
+    fn children_mut(&mut self) -> Vec<&mut crate::operator::BoxedOperator> {
+        let mut v = vec![&mut self.fast_child];
+        v.extend(self.fallback.iter_mut());
+        v
+    }
     fn schema(&self) -> &[VarId] {
         std::slice::from_ref(&self.out_var)
     }

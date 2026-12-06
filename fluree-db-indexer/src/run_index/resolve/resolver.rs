@@ -14,7 +14,7 @@ use bigdecimal::BigDecimal;
 use chrono;
 use fluree_db_binary_index::format::run_record::{RunRecord, LIST_INDEX_NONE};
 use fluree_db_core::commit::codec::envelope::CodecEnvelope;
-use fluree_db_core::commit::codec::raw_reader::{CommitOps, RawObject, RawOp};
+use fluree_db_core::commit::codec::raw_reader::{CommitOps, RawObject, RawOp, RawTripleTerm};
 use fluree_db_core::commit::codec::{load_commit_ops, CommitCodecError};
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::temporal::{
@@ -62,6 +62,15 @@ pub struct ResolvedCommit {
 }
 
 /// Resolves commit-local ops into globally-addressed RunRecords.
+///
+/// **Not on any production indexing path.** Live indexing resolves through
+/// [`SharedResolverState`] (full rebuild + incremental) or `ImportSink` (bulk
+/// import); `CommitResolver` is currently constructed only in tests. If it is
+/// ever wired into a production path, the caller MUST call
+/// [`set_decimal_encoding`](Self::set_decimal_encoding) with the target root's
+/// policy — it defaults to `ArenaOnly`, so without that call it would write
+/// arena decimals into a root that may be inline-decimal (v3), splitting
+/// `(o_type, o_key)` identity.
 pub struct CommitResolver {
     /// namespace_code -> prefix IRI.
     /// Seeded from `default_namespace_codes()`, updated by commit namespace_deltas.
@@ -87,6 +96,10 @@ pub struct CommitResolver {
     /// be collected. Empty by default so the `@fulltext`-datatype path keeps
     /// working without any config setup.
     fulltext_hook_config: crate::fulltext_hook::FulltextHookConfig,
+    /// Decimal-encoding policy for this run, derived from the root being
+    /// extended. `ArenaOnly` by default so behavior is unchanged until a caller
+    /// opts a run into inline decimals.
+    decimal_encoding: fluree_db_core::DecimalEncoding,
 }
 
 impl CommitResolver {
@@ -99,7 +112,13 @@ impl CommitResolver {
             spatial_hook: None,
             fulltext_hook: None,
             fulltext_hook_config: crate::fulltext_hook::FulltextHookConfig::default(),
+            decimal_encoding: fluree_db_core::DecimalEncoding::default(),
         }
+    }
+
+    /// Set the decimal-encoding policy for this run (sticky per root).
+    pub fn set_decimal_encoding(&mut self, enc: fluree_db_core::DecimalEncoding) {
+        self.decimal_encoding = enc;
     }
 
     /// Set the ID-based stats hook for per-op stats collection.
@@ -192,6 +211,8 @@ impl CommitResolver {
                     t: record.t as i64,
                     op: record.op != 0,
                     lang_id: record.lang_id,
+                    integer: None,
+                    o_type: None,
                 });
             }
 
@@ -287,7 +308,7 @@ impl CommitResolver {
     /// - **User metadata**: any `txn_meta` entries from the envelope.
     ///
     /// The `commit_hash_hex` parameter is the 64-char SHA-256 hex digest identifying
-    /// the commit (typically from `ContentId::digest_hex()`).
+    /// the commit (typically from `ContentId::address_digest()`).
     ///
     /// Returns the number of records emitted.
     #[allow(clippy::too_many_arguments)]
@@ -306,17 +327,16 @@ impl CommitResolver {
 
         // 2. g_id=1 (pre-reserved in GlobalDicts/SharedResolverState construction)
         //    The txn-meta IRI is always the first graph entry (dict_id=0, g_id=0+1=1).
-        let g_id: u16 = 1;
+        let g_id: fluree_db_core::GraphId = 1;
 
         let t = u32::try_from(envelope.t).map_err(|_| {
             ResolverError::Resolve(format!("commit t={} does not fit in u32", envelope.t))
         })?;
 
-        // 3. Resolve commit subject: "fluree:commit:sha256:<hex>"
-        let commit_iri = format!("{}{}", fluree::COMMIT, hex);
-        let commit_s_id = dicts
-            .subjects
-            .get_or_insert(&commit_iri, fluree_vocab::namespaces::FLUREE_COMMIT)?;
+        // 3. Resolve commit subject (see `fluree_db_core::commit_subject`).
+        let (commit_ns, commit_name) = commit_subject_parts(hex);
+        let commit_iri = format!("{}{commit_name}", commit_namespace_iri(commit_ns));
+        let commit_s_id = dicts.subjects.get_or_insert(&commit_iri, commit_ns)?;
 
         // 4. Resolve predicate p_ids
         let p_address = dicts
@@ -426,11 +446,10 @@ impl CommitResolver {
 
         // ledger:previous (ID) -- ref to parent commit(s)
         for parent in &envelope.parents {
-            // Use CID digest hex as the subject name in FLUREE_COMMIT namespace
-            let prev_digest = parent.digest_hex();
+            let prev = fluree_db_core::commit_subject::commit_sid(parent);
             let prev_s_id = dicts
                 .subjects
-                .get_or_insert(&prev_digest, fluree_vocab::namespaces::FLUREE_COMMIT)?;
+                .get_or_insert(&prev.name, prev.namespace_code)?;
             push(
                 commit_s_id,
                 p_previous,
@@ -479,7 +498,7 @@ impl CommitResolver {
     fn emit_txn_meta_entry<W: RecordSink>(
         &mut self,
         commit_s_id: u64,
-        g_id: u16,
+        g_id: fluree_db_core::GraphId,
         t: u32,
         entry: &fluree_db_novelty::TxnMetaEntry,
         dicts: &mut GlobalDicts,
@@ -652,17 +671,9 @@ impl CommitResolver {
         let dt_id = dicts.datatypes.get_or_insert_parts(prefix, op.dt_name);
         let dt_id = checked_dt_id(dt_id).map_err(CommitCodecError::InvalidOp)?;
 
-        // 5. List index (convert Option<i32> to u32 with sentinel) — needed
-        // by vector fact-identity lookup before object encode.
-        let i = match op.i {
-            Some(idx) if idx >= 0 => idx as u32,
-            Some(idx) => {
-                return Err(CommitCodecError::InvalidOp(format!(
-                    "negative list index {idx} is invalid"
-                )));
-            }
-            None => LIST_INDEX_NONE,
-        };
+        // 5. List place (packed, `LIST_INDEX_NONE` for none) — needed by
+        // vector fact-identity lookup before object encode.
+        let i = list_place(op.place)?;
 
         // 6. Encode object -> Option<(ObjKind, ObjKey)>.
         // Pass `op.op` + `(s_ns_code, s_name, i)` so vector retractions
@@ -713,19 +724,17 @@ impl CommitResolver {
         ns_code: u16,
         name: &str,
         dicts: &mut GlobalDicts,
-    ) -> io::Result<u16> {
+    ) -> io::Result<fluree_db_core::GraphId> {
         if ns_code == 0 && name.is_empty() {
             return Ok(0); // default graph
         }
         let prefix = self.lookup_prefix(ns_code);
         // +1 to reserve 0 for default graph
-        let raw = dicts.graphs.graph_dict_id_or_insert_parts(prefix, name) + 1;
-        if raw > u16::MAX as u32 {
-            return Err(io::Error::other(format!(
-                "graph count {raw} exceeds u16::MAX"
-            )));
-        }
-        Ok(raw as u16)
+        dicts
+            .graphs
+            .graph_dict_id_or_insert_parts(prefix, name)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("graph count exceeds u32::MAX"))
     }
 
     /// Resolve subject IRI -> global sid64 using streaming xxh3_128.
@@ -790,11 +799,14 @@ impl CommitResolver {
         s_ns_code: u16,
         s_name: &str,
         p_id: u32,
-        o_i: u32,
+        o_i: u64,
         _dt_id: u16,
         dicts: &mut GlobalDicts,
         is_assert: bool,
     ) -> Result<Option<(ObjKind, ObjKey)>, String> {
+        if let RawObject::TripleTerm(_) = obj {
+            return Err("triple-term objects are resolved by the chunked builds".into());
+        }
         // Vector handling is unique: assertions allocate + record fact identity;
         // retractions look up by fact identity (NOT by value, to avoid aliasing
         // between distinct subjects with the same vector value); unmatched
@@ -853,6 +865,7 @@ impl CommitResolver {
             };
         }
         let result = match obj {
+            RawObject::TripleTerm(_) => unreachable!("returned above"),
             RawObject::Long(v) => Ok((ObjKind::NUM_INT, ObjKey::encode_i64(*v))),
             RawObject::Double(v) => {
                 // NOTE: Do not optimize integral doubles to NUM_INT here.
@@ -942,17 +955,29 @@ impl CommitResolver {
                 }
             }
             RawObject::DecimalStr(s) => {
-                // All typed xsd:decimal values route to NumBig by default
                 match s.parse::<BigDecimal>() {
                     Ok(bd) => {
-                        let handle = dicts
-                            .numbigs
-                            .entry(g_id)
-                            .or_default()
-                            .entry(p_id)
-                            .or_default()
-                            .get_or_insert_bigdec(&bd);
-                        Ok((ObjKind::NUM_BIG, ObjKey::encode_u32_id(handle)))
+                        // Under InlineWhenFits, small/exact decimals encode inline;
+                        // large/high-precision values fall back to the arena. Under
+                        // ArenaOnly every decimal routes to the arena.
+                        let inline = self
+                            .decimal_encoding
+                            .inlines()
+                            .then(|| ObjKey::encode_decimal(&bd))
+                            .flatten();
+                        match inline {
+                            Some(key) => Ok((ObjKind::NUM_DEC, key)),
+                            None => {
+                                let handle = dicts
+                                    .numbigs
+                                    .entry(g_id)
+                                    .or_default()
+                                    .entry(p_id)
+                                    .or_default()
+                                    .get_or_insert_bigdec(&bd);
+                                Ok((ObjKind::NUM_BIG, ObjKey::encode_u32_id(handle)))
+                            }
+                        }
                     }
                     Err(_) => {
                         // Cannot parse as BigDecimal -- store as string
@@ -1070,6 +1095,9 @@ pub struct SharedResolverState {
     pub graphs: super::global_dict::PredicateDict,
     /// Global language tag dict (shared across all chunks — no per-chunk remap needed).
     pub languages: super::global_dict::LanguageTagDict,
+    /// RDF 1.2 link synthesis for `f:reifies*` bundles; off until a build
+    /// path that resolves term ordinals enables it.
+    pub link_synth: super::link_synth::LinkSynth,
     /// Per-graph, per-predicate overflow numeric arenas (BigInt/BigDecimal).
     /// Outer key = g_id, inner key = p_id.
     pub numbigs:
@@ -1086,7 +1114,7 @@ pub struct SharedResolverState {
     /// multi-valued vectors per s/p without list index).
     #[allow(clippy::type_complexity)]
     pub vector_fact_handles:
-        FxHashMap<GraphId, FxHashMap<(u16, std::sync::Arc<str>, u32, u32, Vec<u32>), u32>>,
+        FxHashMap<GraphId, FxHashMap<(u16, std::sync::Arc<str>, u32, u64, Vec<u32>), u32>>,
     /// Datatype dict ID → ValueTypeTag mapping, populated at insertion time.
     /// Indexed by dt_id (u32). Pre-seeded with reserved entries in `new()`.
     pub dt_tags: Vec<fluree_db_core::value_id::ValueTypeTag>,
@@ -1106,6 +1134,10 @@ pub struct SharedResolverState {
     /// for every `rdfs:subClassOf` / `rdfs:subPropertyOf` user-data op so rebuild
     /// can populate `IndexSchema` in the FIR6 root.
     pub schema_hook: Option<crate::stats::SchemaExtractor>,
+    /// Decimal-encoding policy for this rebuild, derived from the root being
+    /// extended. `ArenaOnly` by default so behavior is unchanged until a caller
+    /// opts the rebuild into inline decimals.
+    pub decimal_encoding: fluree_db_core::DecimalEncoding,
     /// Sticky: any resolved user-data op carried a list index (`@list`
     /// value). Feeds `IndexRoot.has_list_meta` at root assembly.
     pub saw_list_meta: bool,
@@ -1116,6 +1148,13 @@ pub struct SharedResolverState {
     graph_floors: HashMap<String, i64>,
     /// [`Self::graph_floors`] by this run's graph ids, filled as ops meet them.
     graph_floor_ids: HashMap<GraphId, Option<i64>>,
+    /// The earliest `t` among the resolved commits whose txn-meta carries
+    /// retention input ([`fluree_vocab::txn_meta::is_retention_input`]).
+    pub retention_input_from_t: Option<i64>,
+    /// Set for a full rebuild, which reads every commit in order: the terms
+    /// of each big integer stored at each slot, for what the retractions of
+    /// commits staged by value retract (see [`super::big_integers`]).
+    pub(crate) big_integers: Option<super::big_integers::BigIntegerTerms>,
 }
 
 impl SharedResolverState {
@@ -1162,9 +1201,13 @@ impl SharedResolverState {
             fulltext_hook: None,
             fulltext_hook_config: crate::fulltext_hook::FulltextHookConfig::default(),
             schema_hook: None,
+            decimal_encoding: fluree_db_core::DecimalEncoding::default(),
             saw_list_meta: false,
+            link_synth: super::link_synth::LinkSynth::new(),
             graph_floors: HashMap::new(),
             graph_floor_ids: HashMap::new(),
+            retention_input_from_t: None,
+            big_integers: None,
         }
     }
 
@@ -1312,9 +1355,15 @@ impl SharedResolverState {
             fulltext_hook: None,
             fulltext_hook_config: crate::fulltext_hook::FulltextHookConfig::default(),
             schema_hook: None,
+            // Sticky: an incremental rebuild inherits the base root's policy so
+            // it never mixes inline and arena encodings under one identity.
+            decimal_encoding: root.decimal_encoding(),
             saw_list_meta: false,
+            link_synth: super::link_synth::LinkSynth::new(),
             graph_floors: HashMap::new(),
             graph_floor_ids: HashMap::new(),
+            retention_input_from_t: None,
+            big_integers: None,
         })
     }
 
@@ -1363,6 +1412,79 @@ impl SharedResolverState {
     /// `self.fulltext_hook_config` and consulted by
     /// [`FulltextHook::on_op`](crate::fulltext_hook::FulltextHook::on_op)
     /// on every record.
+    /// The history `suppressed` leaves out of graph `g_id`'s index, by this
+    /// build's predicate ids. `None` when nothing applies to the graph.
+    pub fn history_drop_for(
+        &self,
+        suppressed: &[crate::config::SuppressedHistory],
+        g_id: fluree_db_core::GraphId,
+    ) -> Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>> {
+        if suppressed.is_empty() {
+            return None;
+        }
+        let graph_id = |iri: &str| -> Option<fluree_db_core::GraphId> {
+            if iri == fluree_db_core::graph_registry::DEFAULT_GRAPH_IRI {
+                return Some(0);
+            }
+            self.graphs
+                .graph_dict_id(iri)
+                .and_then(|raw| raw.checked_add(1))
+        };
+        let mut drop = fluree_db_binary_index::format::history_sidecar::HistoryDrop::default();
+        for rule in suppressed {
+            let applies = match &rule.graph_iri {
+                Some(iri) => graph_id(iri) == Some(g_id),
+                None => !rule
+                    .except_graph_iris
+                    .iter()
+                    .any(|iri| graph_id(iri) == Some(g_id)),
+            };
+            if !applies {
+                continue;
+            }
+            if let Some(p_id) = self.predicates.get(&rule.predicate_iri) {
+                drop.insert(p_id, rule.from_t, rule.until_t);
+            }
+        }
+        (!drop.is_empty()).then(|| std::sync::Arc::new(drop))
+    }
+
+    /// [`Self::history_drop_for`] the pooled tree, for whichever graphs it
+    /// holds.
+    pub fn pool_history_drop(
+        &self,
+        suppressed: &[crate::config::SuppressedHistory],
+    ) -> Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>> {
+        use fluree_db_binary_index::format::history_sidecar::{Graphs, HistoryDrop};
+        if suppressed.is_empty() {
+            return None;
+        }
+        let graph_id = |iri: &str| -> Option<fluree_db_core::GraphId> {
+            self.graphs
+                .graph_dict_id(iri)
+                .and_then(|raw| raw.checked_add(1))
+        };
+        let mut drop = HistoryDrop::pooled();
+        for rule in suppressed {
+            let graphs = match &rule.graph_iri {
+                Some(iri) => match graph_id(iri) {
+                    Some(g_id) => Graphs::One(g_id),
+                    None => continue,
+                },
+                None => Graphs::AllBut(
+                    rule.except_graph_iris
+                        .iter()
+                        .filter_map(|iri| graph_id(iri))
+                        .collect(),
+                ),
+            };
+            if let Some(p_id) = self.predicates.get(&rule.predicate_iri) {
+                drop.insert_in(graphs, p_id, rule.from_t, rule.until_t);
+            }
+        }
+        (!drop.is_empty()).then(|| std::sync::Arc::new(drop))
+    }
+
     pub fn configure_fulltext_properties(
         &mut self,
         properties: &[crate::config::ConfiguredFulltextProperty],
@@ -1389,20 +1511,23 @@ impl SharedResolverState {
                     config.add_per_graph(1, p_id);
                 }
                 ConfiguredFulltextScope::NamedGraph(iri) => {
-                    let raw = self.graphs.graph_dict_id_or_insert(iri) + 1;
-                    if raw > u16::MAX as u32 {
+                    let Some(g_id) = self.graphs.graph_dict_id_or_insert(iri).checked_add(1) else {
                         tracing::warn!(
                             graph_iri = %iri,
-                            raw,
-                            "configure_fulltext_properties: graph count exceeds u16::MAX — skipping"
+                            "configure_fulltext_properties: graph count exceeds u32::MAX — skipping"
                         );
                         continue;
-                    }
-                    config.add_per_graph(raw as u16, p_id);
+                    };
+                    config.add_per_graph(g_id, p_id);
                 }
             }
         }
         self.fulltext_hook_config = config;
+    }
+
+    fn note_retention_input(&mut self, t: i64) {
+        self.retention_input_from_t =
+            Some(self.retention_input_from_t.map_or(t, |from| from.min(t)));
     }
 
     /// Skip every op on a graph from before the graph's latest drop among the
@@ -1427,7 +1552,7 @@ impl SharedResolverState {
                 let iri = if g_id == 0 {
                     Some(fluree_db_core::DEFAULT_GRAPH_IRI)
                 } else {
-                    self.graphs.resolve(u32::from(g_id) - 1)
+                    self.graphs.resolve(g_id - 1)
                 };
                 let floor = iri.and_then(|iri| self.graph_floors.get(iri).copied());
                 self.graph_floor_ids.insert(g_id, floor);
@@ -1448,6 +1573,26 @@ impl SharedResolverState {
         commit_hash_hex: &str,
         chunk: &mut RebuildChunk,
     ) -> Result<ResolvedCommit, ResolverError> {
+        self.resolve_ops_into_chunk(bytes, Some(commit_hash_hex), chunk)
+    }
+
+    /// Resolve a reasoning index's derived facts, carried in commit-codec
+    /// form, into `chunk`. They are facts, not a commit: nothing is written
+    /// to the txn-meta graph for them.
+    pub fn resolve_derived_into_chunk(
+        &mut self,
+        bytes: &[u8],
+        chunk: &mut RebuildChunk,
+    ) -> Result<ResolvedCommit, ResolverError> {
+        self.resolve_ops_into_chunk(bytes, None, chunk)
+    }
+
+    fn resolve_ops_into_chunk(
+        &mut self,
+        bytes: &[u8],
+        commit_hash_hex: Option<&str>,
+        chunk: &mut RebuildChunk,
+    ) -> Result<ResolvedCommit, ResolverError> {
         let commit_size = bytes.len() as u64;
         let commit_ops = load_commit_ops(bytes)?;
 
@@ -1459,6 +1604,7 @@ impl SharedResolverState {
         })?;
         let mut asserts = 0u32;
         let mut retracts = 0u32;
+        let by_value = commit_ops.num_big_typing == fluree_db_core::NumBigTyping::ByValue;
 
         // A failure to resolve an op's content is a property of the commit.
         // `for_each_op` can only return a codec error, so the failure is noted
@@ -1505,6 +1651,19 @@ impl SharedResolverState {
                     return Err(e);
                 }
             };
+
+            if let Some(terms) = self.big_integers.as_mut() {
+                terms.note(&raw_op, by_value);
+            }
+
+            self.link_synth.observe(
+                &raw_op,
+                &record,
+                &mut self.predicates,
+                &mut self.datatypes,
+                &self.ns_prefixes,
+                chunk,
+            );
 
             // Feed raw op to spatial hook (needs raw WKT string + resolved IDs).
             // Note: record.s_id is chunk-local here; subject IDs in spatial entries
@@ -1554,24 +1713,59 @@ impl SharedResolverState {
             });
         }
 
+        // A retraction of a big integer staged by value retracts every other
+        // term of its value stored before the commit too. These are records
+        // of the index, not ops of the commit: the commit's counts, which its
+        // metadata reports, leave them out.
+        let added = self
+            .big_integers
+            .as_mut()
+            .map(super::big_integers::BigIntegerTerms::end_commit)
+            .unwrap_or_default();
+        let mut added_records = 0u32;
+        for (retraction, dt) in &added {
+            let raw_op = retraction.under(dt);
+            let Some(record) = self
+                .resolve_op_chunk(&raw_op, t, chunk)
+                .map_err(|e| ResolverError::Unindexable(e.to_string()))?
+            else {
+                continue;
+            };
+            // A retraction of an attachment slot changes its reifier's link.
+            self.link_synth.observe(
+                &raw_op,
+                &record,
+                &mut self.predicates,
+                &mut self.datatypes,
+                &self.ns_prefixes,
+                chunk,
+            );
+            chunk.records.push(record);
+            chunk.flake_count += 1;
+            added_records += 1;
+        }
+
         // Emit txn-meta records into the same chunk. Its failures are about
         // the envelope's content too.
-        let meta_count = self
-            .emit_txn_meta_chunk(
-                commit_hash_hex,
-                &commit_ops.envelope,
-                commit_size,
-                asserts,
-                retracts,
-                chunk,
-            )
-            .map_err(|e| match e {
-                ResolverError::Resolve(msg) => ResolverError::Unindexable(msg),
-                other => other,
-            })?;
+        let meta_count = match commit_hash_hex {
+            Some(commit_hash_hex) => self
+                .emit_txn_meta_chunk(
+                    commit_hash_hex,
+                    &commit_ops.envelope,
+                    commit_size,
+                    asserts,
+                    retracts,
+                    chunk,
+                )
+                .map_err(|e| match e {
+                    ResolverError::Resolve(msg) => ResolverError::Unindexable(msg),
+                    other => other,
+                })?,
+            None => 0,
+        };
 
         Ok(ResolvedCommit {
-            total_records: asserts + retracts + meta_count,
+            total_records: asserts + retracts + added_records + meta_count,
             t,
             size: commit_size,
             asserts,
@@ -1601,17 +1795,9 @@ impl SharedResolverState {
         let dt_id = self.resolve_datatype(op.dt_ns_code, op.dt_name);
         let dt_id = checked_dt_id(dt_id).map_err(CommitCodecError::InvalidOp)?;
 
-        // 5. List index — needed by vector fact-identity lookup before object encode.
-        self.saw_list_meta |= op.i.is_some();
-        let i = match op.i {
-            Some(idx) if idx >= 0 => idx as u32,
-            Some(idx) => {
-                return Err(CommitCodecError::InvalidOp(format!(
-                    "negative list index {idx} is invalid"
-                )));
-            }
-            None => LIST_INDEX_NONE,
-        };
+        // 5. List place — needed by vector fact-identity lookup before object encode.
+        self.saw_list_meta |= op.place.is_some();
+        let i = list_place(op.place)?;
 
         // 6. Encode object → Option<(ObjKind, ObjKey)>.
         // `None` = vector retraction with no matching assertion: skip emit.
@@ -1651,6 +1837,72 @@ impl SharedResolverState {
         }))
     }
 
+    /// A link's triple term, written straight into a commit: the term becomes
+    /// a pseudo-record in the chunk's term table, resolved as the base
+    /// triple's own record would be, and the link carries its ordinal — the
+    /// bulk-import sink's form, which the build remaps and interns.
+    fn resolve_term_chunk(
+        &mut self,
+        term: &RawTripleTerm<'_>,
+        g_id: GraphId,
+        chunk: &mut RebuildChunk,
+        is_assert: bool,
+    ) -> Result<(ObjKind, ObjKey), String> {
+        let p_id = self.resolve_predicate(term.p.0, term.p.1);
+        let dt = checked_dt_id(self.resolve_datatype(term.dt.0, term.dt.1))?;
+        // An arena handle names a value only within one graph and predicate;
+        // a term keys the object by its canonical form.
+        let lexical = match &term.o {
+            RawObject::BigIntStr(_) | RawObject::DecimalStr(_) | RawObject::Vector(_) => {
+                let value = fluree_db_core::FlakeValue::try_from(term.o.clone())
+                    .map_err(|e| e.to_string())?;
+                let dt_sid = fluree_db_core::Sid::new(term.dt.0, term.dt.1);
+                fluree_db_core::triple_term::lexical_term_object(&value, &dt_sid)
+            }
+            _ => None,
+        };
+        let (o_kind, o_key) = match lexical {
+            Some((o_type, form)) => {
+                let kind = if o_type == fluree_db_core::o_type::OType::VECTOR {
+                    ObjKind::VECTOR_ID
+                } else {
+                    ObjKind::NUM_BIG
+                };
+                let id = chunk.strings.get_or_insert(form.as_bytes());
+                (kind, ObjKey::encode_u32_id(id))
+            }
+            None => self
+                .resolve_object_chunk(
+                    &term.o,
+                    g_id,
+                    term.s.0,
+                    term.s.1,
+                    p_id,
+                    LIST_INDEX_NONE,
+                    dt,
+                    chunk,
+                    is_assert,
+                )?
+                .ok_or("a triple term's object resolved to nothing")?,
+        };
+        let s_id = self.resolve_subject_chunk(term.s.0, term.s.1, chunk);
+        let lang_id = self.languages.get_or_insert(term.lang);
+        let ordinal = chunk.terms.len() as u64;
+        chunk.terms.push(RunRecord {
+            g_id,
+            s_id: SubjectId::from_u64(s_id),
+            p_id,
+            dt,
+            o_kind: o_kind.as_u8(),
+            op: 1,
+            o_key: o_key.as_u64(),
+            t: 0,
+            lang_id,
+            i: LIST_INDEX_NONE,
+        });
+        Ok((ObjKind::TRIPLE_TERM, ObjKey::from_u64(ordinal)))
+    }
+
     /// Resolve subject to a chunk-local sequential u64 ID.
     fn resolve_subject_chunk(&mut self, ns_code: u16, name: &str, chunk: &mut RebuildChunk) -> u64 {
         chunk.subjects.get_or_insert(ns_code, name.as_bytes())
@@ -1658,7 +1910,7 @@ impl SharedResolverState {
 
     /// Resolve graph: default graph (ns=0, name="") -> g_id=0.
     /// Named graphs -> g_id = graphs.get_or_insert(full_iri) + 1.
-    fn resolve_graph(&mut self, ns_code: u16, name: &str) -> io::Result<u16> {
+    fn resolve_graph(&mut self, ns_code: u16, name: &str) -> io::Result<fluree_db_core::GraphId> {
         if ns_code == 0 && name.is_empty() {
             return Ok(0); // default graph
         }
@@ -1667,13 +1919,10 @@ impl SharedResolverState {
             .get(&ns_code)
             .map(std::string::String::as_str)
             .unwrap_or("");
-        let raw = self.graphs.graph_dict_id_or_insert_parts(prefix, name) + 1;
-        if raw > u16::MAX as u32 {
-            return Err(io::Error::other(format!(
-                "graph count {raw} exceeds u16::MAX"
-            )));
-        }
-        Ok(raw as u16)
+        self.graphs
+            .graph_dict_id_or_insert_parts(prefix, name)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("graph count exceeds u32::MAX"))
     }
 
     /// Resolve predicate IRI -> global p_id.
@@ -1697,11 +1946,16 @@ impl SharedResolverState {
         s_ns_code: u16,
         s_name: &str,
         p_id: u32,
-        o_i: u32,
+        o_i: u64,
         _dt_id: u16,
         chunk: &mut RebuildChunk,
         is_assert: bool,
     ) -> Result<Option<(ObjKind, ObjKey)>, String> {
+        if let RawObject::TripleTerm(term) = obj {
+            return self
+                .resolve_term_chunk(term, g_id, chunk, is_assert)
+                .map(Some);
+        }
         // Vector handling — see `CommitResolver::resolve_object` for details.
         // Fact-identity `(s_id, p_id, o_i, f32_bits)` → handle is required so:
         // (a) two distinct subjects with the same vector value don't alias,
@@ -1756,6 +2010,7 @@ impl SharedResolverState {
             };
         }
         let result = match obj {
+            RawObject::TripleTerm(_) => unreachable!("returned above"),
             RawObject::Long(v) => Ok((ObjKind::NUM_INT, ObjKey::encode_i64(*v))),
             RawObject::Double(v) => {
                 // NOTE: Do not optimize integral doubles to NUM_INT here.
@@ -1818,14 +2073,24 @@ impl SharedResolverState {
             }
             RawObject::DecimalStr(s) => match s.parse::<BigDecimal>() {
                 Ok(bd) => {
-                    let handle = self
-                        .numbigs
-                        .entry(g_id)
-                        .or_default()
-                        .entry(p_id)
-                        .or_default()
-                        .get_or_insert_bigdec(&bd);
-                    Ok((ObjKind::NUM_BIG, ObjKey::encode_u32_id(handle)))
+                    let inline = self
+                        .decimal_encoding
+                        .inlines()
+                        .then(|| ObjKey::encode_decimal(&bd))
+                        .flatten();
+                    match inline {
+                        Some(key) => Ok((ObjKind::NUM_DEC, key)),
+                        None => {
+                            let handle = self
+                                .numbigs
+                                .entry(g_id)
+                                .or_default()
+                                .entry(p_id)
+                                .or_default()
+                                .get_or_insert_bigdec(&bd);
+                            Ok((ObjKind::NUM_BIG, ObjKey::encode_u32_id(handle)))
+                        }
+                    }
                 }
                 Err(_) => {
                     let id = chunk.strings.get_or_insert(s.as_bytes());
@@ -1907,17 +2172,17 @@ impl SharedResolverState {
     ) -> Result<u32, ResolverError> {
         // g_id=1 (pre-reserved in SharedResolverState construction)
         // The txn-meta IRI is always the first graph entry (dict_id=0, g_id=0+1=1).
-        let g_id: u16 = 1;
+        let g_id: fluree_db_core::GraphId = 1;
 
         let t = u32::try_from(envelope.t).map_err(|_| {
             ResolverError::Resolve(format!("commit t={} does not fit in u32", envelope.t))
         })?;
 
         // Resolve commit subject using chunk-local subject dict.
-        let commit_ns_code = fluree_vocab::namespaces::FLUREE_COMMIT;
+        let (commit_ns_code, commit_name) = commit_subject_parts(commit_hash_hex);
         let commit_s_id = chunk
             .subjects
-            .get_or_insert(commit_ns_code, commit_hash_hex.as_bytes());
+            .get_or_insert(commit_ns_code, commit_name.as_bytes());
 
         // Resolve predicate p_ids (global)
         let p_address = self.predicates.get_or_insert_parts(fluree::DB, db::ADDRESS);
@@ -2013,11 +2278,10 @@ impl SharedResolverState {
 
         // ledger:previous (ID) -- ref to parent commit(s) (chunk-local subject)
         for parent in &envelope.parents {
-            let prev_digest = parent.digest_hex();
-            let prev_s_id = chunk.subjects.get_or_insert(
-                fluree_vocab::namespaces::FLUREE_COMMIT,
-                prev_digest.as_bytes(),
-            );
+            let prev = fluree_db_core::commit_subject::commit_sid(parent);
+            let prev_s_id = chunk
+                .subjects
+                .get_or_insert(prev.namespace_code, prev.name.as_bytes());
             push(
                 commit_s_id,
                 p_previous,
@@ -2056,6 +2320,10 @@ impl SharedResolverState {
 
         // User-provided txn_meta entries
         for entry in &envelope.txn_meta {
+            if fluree_vocab::txn_meta::is_retention_input(entry.predicate_ns, &entry.predicate_name)
+            {
+                self.note_retention_input(envelope.t);
+            }
             count += self.emit_txn_meta_entry_chunk(commit_s_id, g_id, t, entry, chunk)?;
         }
 
@@ -2066,7 +2334,7 @@ impl SharedResolverState {
     fn emit_txn_meta_entry_chunk(
         &mut self,
         commit_s_id: u64,
-        g_id: u16,
+        g_id: fluree_db_core::GraphId,
         t: u32,
         entry: &fluree_db_novelty::TxnMetaEntry,
         chunk: &mut RebuildChunk,
@@ -2194,6 +2462,12 @@ pub struct RebuildChunk {
     pub strings: super::chunk_dict::ChunkStringDict,
     /// Buffered RunRecords (with chunk-local subject/string IDs).
     pub records: Vec<RunRecord>,
+    /// Reified base edges as pseudo-records, addressed by ordinal from the
+    /// link records' `o_key` (the bulk-import sink's form; see `link_synth`).
+    pub terms: Vec<RunRecord>,
+    /// `f:reifies*` ops for the build to replay into link records once ids
+    /// are global (see `link_synth`).
+    pub attachments: Vec<super::link_synth::AttachmentOp>,
     /// Running count of flakes (records) in this chunk.
     pub flake_count: u64,
 }
@@ -2204,6 +2478,8 @@ impl RebuildChunk {
             subjects: super::chunk_dict::ChunkSubjectDict::new(),
             strings: super::chunk_dict::ChunkStringDict::new(),
             records: Vec::new(),
+            terms: Vec::new(),
+            attachments: Vec::new(),
             flake_count: 0,
         }
     }
@@ -2274,6 +2550,97 @@ impl std::error::Error for ResolverError {}
 ///
 /// Returns `None` if parsing fails (caller skips emission rather than
 /// poisoning the index with `0`).
+/// Remap a chunk term-table entry ([`SharedResolverState::resolve_term_chunk`])
+/// to global ids: its subject, and a ref or string-keyed object. A term keys
+/// a decimal, big-integer or vector object by the string id of its canonical
+/// form, so those kinds remap as strings here, though in an ordinary record
+/// they hold arena handles.
+pub fn remap_term_record(
+    term: &mut RunRecord,
+    subject_remap: &[u64],
+    string_remap: &[u32],
+) -> Result<(), String> {
+    let local_s = term.s_id.as_u64() as usize;
+    let global_s = *subject_remap
+        .get(local_s)
+        .ok_or_else(|| format!("term subject remap miss: local_s={local_s}"))?;
+    term.s_id = SubjectId::from_u64(global_s);
+    match ObjKind::from_u8(term.o_kind) {
+        ObjKind::REF_ID => {
+            let local_o = term.o_key as usize;
+            term.o_key = *subject_remap
+                .get(local_o)
+                .ok_or_else(|| format!("term object remap miss: local_o={local_o}"))?;
+        }
+        ObjKind::LEX_ID | ObjKind::JSON_ID | ObjKind::NUM_BIG | ObjKind::VECTOR_ID => {
+            let local_str = ObjKey::from_u64(term.o_key).decode_u32_id() as usize;
+            let global_str = *string_remap
+                .get(local_str)
+                .ok_or_else(|| format!("term string remap miss: local_str={local_str}"))?;
+            term.o_key = ObjKey::encode_u32_id(global_str).as_u64();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The handle of each entry of a chunk's term table, from `intern`, which
+/// maps a batch of keys to handles. An entry whose object is a triple term
+/// holds that term's ordinal, always a lower one; entries go one nesting level
+/// per batch, so an inner term's handle is in place for its outer term's key.
+pub fn intern_chunk_terms(
+    terms: &[RunRecord],
+    registry: &fluree_db_core::o_type_registry::OTypeRegistry,
+    intern: &mut dyn FnMut(&[fluree_db_core::triple_term::TermKey]) -> io::Result<Vec<u64>>,
+) -> io::Result<Vec<u64>> {
+    let triple_term = ObjKind::TRIPLE_TERM.as_u8();
+    let mut depth: Vec<usize> = Vec::with_capacity(terms.len());
+    for (i, term) in terms.iter().enumerate() {
+        let level = if term.o_kind == triple_term {
+            let inner = term.o_key as usize;
+            if inner >= i {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("term {i} names term {inner}, which does not precede it"),
+                ));
+            }
+            depth[inner] + 1
+        } else {
+            0
+        };
+        depth.push(level);
+    }
+    let mut handles = vec![0u64; terms.len()];
+    let levels = depth.iter().max().map_or(0, |max| max + 1);
+    for level in 0..levels {
+        let at: Vec<usize> = (0..terms.len()).filter(|&i| depth[i] == level).collect();
+        let keys: Vec<_> = at
+            .iter()
+            .map(|&i| {
+                let term = &terms[i];
+                fluree_db_core::triple_term::TermKey {
+                    s_id: term.s_id.as_u64(),
+                    p_id: term.p_id,
+                    o_type: registry.resolve(
+                        ObjKind::from_u8(term.o_kind),
+                        DatatypeDictId::from_u16(term.dt),
+                        term.lang_id,
+                    ),
+                    o_key: if term.o_kind == triple_term {
+                        handles[term.o_key as usize]
+                    } else {
+                        term.o_key
+                    },
+                }
+            })
+            .collect();
+        for (&i, handle) in at.iter().zip(intern(&keys)?) {
+            handles[i] = handle;
+        }
+    }
+    Ok(handles)
+}
+
 fn iso_to_epoch_ms(iso: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(iso)
         .ok()
@@ -2306,6 +2673,84 @@ fn split_iri_to_value_type_tag(
 // ============================================================================
 // Tests
 // ============================================================================
+
+/// A commit op's list place packed as a record's `i`
+/// ([`fluree_db_core::list_index`]), or `LIST_INDEX_NONE`.
+fn list_place(place: Option<(u32, i32)>) -> Result<u64, CommitCodecError> {
+    match place {
+        Some((list, idx)) if idx >= 0 => Ok(fluree_db_core::list_index::pack(list, idx)),
+        Some((_, idx)) => Err(CommitCodecError::InvalidOp(format!(
+            "negative list index {idx} is invalid"
+        ))),
+        None => Ok(LIST_INDEX_NONE),
+    }
+}
+
+#[cfg(test)]
+mod term_remap_tests {
+    use super::*;
+
+    fn term(o_kind: ObjKind, o_key: u64) -> RunRecord {
+        RunRecord {
+            g_id: 0,
+            s_id: SubjectId::from_u64(1),
+            p_id: 0,
+            dt: 0,
+            o_kind: o_kind.as_u8(),
+            op: 1,
+            o_key,
+            t: 0,
+            lang_id: 0,
+            i: LIST_INDEX_NONE,
+        }
+    }
+
+    #[test]
+    fn lexical_term_objects_remap_as_strings() {
+        let subjects = [10, 11, 12];
+        let strings = [20, 21];
+        let remapped = |kind: ObjKind, o_key: u64| {
+            let mut t = term(kind, o_key);
+            remap_term_record(&mut t, &subjects, &strings).unwrap();
+            (t.s_id.as_u64(), t.o_key)
+        };
+        let str1 = ObjKey::encode_u32_id(1).as_u64();
+        let global = ObjKey::encode_u32_id(21).as_u64();
+        for kind in [ObjKind::NUM_BIG, ObjKind::VECTOR_ID, ObjKind::LEX_ID] {
+            assert_eq!(remapped(kind, str1), (11, global), "{kind:?}");
+        }
+        assert_eq!(remapped(ObjKind::REF_ID, 2), (11, 12));
+        assert_eq!(remapped(ObjKind::NUM_INT, 7), (11, 7));
+    }
+}
+
+/// The namespace code and name of the commit subject for an address digest
+/// (see [`fluree_db_core::commit_subject`]); an undecodable digest keeps the
+/// SHA2-256 spelling.
+fn commit_subject_parts(address_digest: &str) -> (u16, String) {
+    match fluree_db_core::ContentId::from_address_digest(
+        fluree_db_core::CODEC_FLUREE_COMMIT,
+        address_digest,
+    ) {
+        Some(id) => {
+            let sid = fluree_db_core::commit_subject::commit_sid(&id);
+            (sid.namespace_code, sid.name.to_string())
+        }
+        None => (
+            fluree_vocab::namespaces::FLUREE_COMMIT,
+            address_digest.to_string(),
+        ),
+    }
+}
+
+/// The IRI prefix of a commit subject's namespace.
+fn commit_namespace_iri(ns_code: u16) -> &'static str {
+    if ns_code == fluree_vocab::namespaces::FLUREE_URN {
+        fluree::URN
+    } else {
+        fluree::COMMIT
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2484,6 +2929,58 @@ mod tests {
 
         // Verify records collected
         assert_eq!(collector.records.len(), 3);
+    }
+
+    #[test]
+    fn resolve_decimal_inline_vs_arena() {
+        use fluree_db_core::value_id::{ObjKey, ObjKind};
+        use fluree_db_core::DecimalEncoding;
+
+        // Resolve a single decimal-valued flake under the given policy and return
+        // the emitted record's (o_kind, o_key).
+        let resolve = |dec: &str, enc: DecimalEncoding| -> (u8, u64) {
+            let flake = Flake::new(
+                Sid::new(101, "Item"),
+                Sid::new(101, "price"),
+                FlakeValue::Decimal(Box::new(dec.parse().unwrap())),
+                Sid::new(2, "decimal"),
+                1,
+                true,
+                None,
+            );
+            let blob = build_test_blob(&[flake], 1);
+            let commit_ops = load_commit_ops(&blob).unwrap();
+            let mut dicts = GlobalDicts::new_memory("test:main");
+            let mut resolver = CommitResolver::new();
+            resolver
+                .ns_prefixes
+                .insert(101, "http://example.org/".to_string());
+            resolver.set_decimal_encoding(enc);
+            let mut collector = RecordCollector::new();
+            resolver
+                .resolve_commit_ops(&commit_ops, &mut dicts, &mut collector)
+                .unwrap();
+            assert_eq!(collector.records.len(), 1);
+            let r = &collector.records[0];
+            (r.o_kind, r.o_key)
+        };
+
+        // ArenaOnly: every decimal routes to the NumBig arena (handle in o_key).
+        let (kind, _) = resolve("19.99", DecimalEncoding::ArenaOnly);
+        assert_eq!(kind, ObjKind::NUM_BIG.as_u8());
+
+        // InlineWhenFits: a small decimal encodes inline and decodes back exactly.
+        let (kind, key) = resolve("19.99", DecimalEncoding::InlineWhenFits);
+        assert_eq!(kind, ObjKind::NUM_DEC.as_u8());
+        assert_eq!(
+            ObjKey::from_u64(key).decode_decimal(),
+            "19.99".parse::<bigdecimal::BigDecimal>().unwrap()
+        );
+
+        // InlineWhenFits: a value too large to fit (mantissa >= 2^57) falls back
+        // to the arena, exactly like overflow integers.
+        let (kind, _) = resolve("144115188075855872", DecimalEncoding::InlineWhenFits);
+        assert_eq!(kind, ObjKind::NUM_BIG.as_u8());
     }
 
     #[test]

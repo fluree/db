@@ -44,6 +44,10 @@ pub struct QueryPolicyExecutor<'a> {
     /// the very subjects the transaction is introducing. Falls back to
     /// `snapshot` when absent.
     pub post_snapshot: Option<&'a LedgerSnapshot>,
+    /// The terms of the write being judged, when it registers namespaces
+    /// `snapshot` has no code for. Conditions are lowered, and their
+    /// bound values named, through these.
+    pub staged_terms: Option<&'a crate::parse::StagedTerms<'a>>,
 }
 
 impl<'a> QueryPolicyExecutor<'a> {
@@ -57,6 +61,7 @@ impl<'a> QueryPolicyExecutor<'a> {
             post_overlay: None,
             post_to_t: snapshot.t,
             post_snapshot: None,
+            staged_terms: None,
         }
     }
 
@@ -74,6 +79,7 @@ impl<'a> QueryPolicyExecutor<'a> {
             post_overlay: None,
             post_to_t: to_t,
             post_snapshot: None,
+            staged_terms: None,
         }
     }
 
@@ -99,6 +105,29 @@ impl<'a> QueryPolicyExecutor<'a> {
     pub fn with_post_state_snapshot(mut self, snapshot: &'a LedgerSnapshot) -> Self {
         self.post_snapshot = Some(snapshot);
         self
+    }
+
+    /// Name conditions' terms as the write being judged encodes them.
+    pub fn with_staged_terms(mut self, terms: &'a crate::parse::StagedTerms<'a>) -> Self {
+        self.staged_terms = Some(terms);
+        self
+    }
+
+    /// The encoder conditions are lowered with.
+    fn terms(&self) -> &(dyn crate::parse::IriEncoder + Sync) {
+        match self.staged_terms {
+            Some(terms) => terms,
+            None => self.snapshot,
+        }
+    }
+
+    /// The IRI a bound term is passed to a condition as.
+    fn term_iri(&self, sid: &fluree_db_core::Sid) -> String {
+        match self.staged_terms {
+            Some(terms) => terms.decode_sid(sid),
+            None => self.snapshot.decode_sid(sid),
+        }
+        .unwrap_or_else(|| sid.name.to_string())
     }
 }
 
@@ -209,6 +238,82 @@ fn default_literal_datatype(value: &FlakeValue) -> Option<Sid> {
     Some(Sid::new(XSD, name))
 }
 
+/// A JSON-LD condition as the executor parses it: an object whose `ask`, the
+/// preferred spelling, is its `where`, selecting `?$this` with limit 1.
+fn jsonld_condition(source: &str) -> PolicyResult<serde_json::Value> {
+    let mut query_json: serde_json::Value = serde_json::from_str(source).map_err(|e| {
+        fluree_db_policy::PolicyError::QueryExecution {
+            message: format!("Invalid policy query JSON: {e}"),
+        }
+    })?;
+    let obj = query_json.as_object_mut().ok_or_else(|| {
+        fluree_db_policy::PolicyError::QueryExecution {
+            message: "Policy query must be a JSON object".to_string(),
+        }
+    })?;
+    // The `ask` value IS a where-pattern, so it normalizes onto the same
+    // existence check as the legacy `{"where": ...}` form. Both keys together
+    // is ambiguous and fails closed (deny).
+    if let Some(ask) = obj.remove("ask") {
+        if obj.contains_key("where") {
+            return Err(fluree_db_policy::PolicyError::QueryExecution {
+                message: "Policy query cannot carry both 'ask' and 'where'".to_string(),
+            });
+        }
+        obj.insert("where".to_string(), ask);
+    }
+    obj.insert(
+        "select".to_string(),
+        serde_json::Value::Array(vec![serde_json::Value::String("?$this".to_string())]),
+    );
+    obj.insert("limit".to_string(), serde_json::Value::from(1));
+    Ok(query_json)
+}
+
+/// Calls `visit` on each pattern `query` evaluates, as
+/// [`crate::ir::walk::for_each_pattern`] does, without the bindings an
+/// evaluation seeds: `?$this`, `?$identity` and the rest stay variables.
+/// Returns `false` when the patterns cannot be told: a Cypher condition, one
+/// that does not parse, or SPARQL in a process without SPARQL support.
+pub fn for_each_condition_pattern(
+    query: &PolicyQuery,
+    snapshot: &LedgerSnapshot,
+    visit: &mut dyn FnMut(&Pattern),
+) -> bool {
+    let mut vars = VarRegistry::new();
+    match query.language {
+        PolicyQueryLanguage::JsonLd => {
+            let Ok(json) = jsonld_condition(&query.source) else {
+                return false;
+            };
+            // A condition with no pattern reads nothing.
+            if json.get("where").is_none() {
+                return true;
+            }
+            match crate::parse::parse_query(&json, snapshot, &mut vars, None) {
+                Ok(parsed) => {
+                    crate::ir::walk::for_each_pattern(&parsed, visit);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        PolicyQueryLanguage::Sparql => {
+            let Some(support) = crate::lang_support::sparql_support() else {
+                return false;
+            };
+            match (support.lower_policy_query)(&query.source, snapshot, &mut vars) {
+                Ok(patterns) => {
+                    crate::ir::walk::for_each_pattern_in(&patterns, visit);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 impl QueryPolicyExecutor<'_> {
     /// Async implementation of policy query evaluation
     async fn evaluate_async(
@@ -268,10 +373,7 @@ impl QueryPolicyExecutor<'_> {
             } else {
                 match value {
                     FlakeValue::Ref(sid) => {
-                        let iri = self
-                            .snapshot
-                            .decode_sid(sid)
-                            .unwrap_or_else(|| sid.name.to_string());
+                        let iri = self.term_iri(sid);
                         serde_json::Value::String(iri)
                     }
                     FlakeValue::String(s) => serde_json::Value::String(s.clone()),
@@ -287,7 +389,7 @@ impl QueryPolicyExecutor<'_> {
         }
 
         let mut vars = VarRegistry::new();
-        let patterns = (support.lower_policy_query)(source, self.snapshot, &mut vars, &params)
+        let patterns = (support.lower_policy_query)(source, self.terms(), &mut vars, &params)
             .map_err(|e| fluree_db_policy::PolicyError::QueryExecution {
                 message: format!("Failed to lower Cypher policy query: {e}"),
             })?;
@@ -311,37 +413,10 @@ impl QueryPolicyExecutor<'_> {
         // - select forced to ["?$this"]
         // - limit forced to 1
         // - VALUES injected into WHERE for special variables (?$this, ?$identity, etc.)
-        let mut query_json: serde_json::Value = serde_json::from_str(source).map_err(|e| {
-            fluree_db_policy::PolicyError::QueryExecution {
-                message: format!("Invalid policy query JSON: {e}"),
-            }
-        })?;
-
-        let obj = query_json.as_object_mut().ok_or_else(|| {
-            fluree_db_policy::PolicyError::QueryExecution {
-                message: "Policy query must be a JSON object".to_string(),
-            }
-        })?;
-
-        // Accept the query language's `ask` form as the preferred spelling
-        // of a condition — its value IS a where-pattern, so it normalizes
-        // onto the same existence-check path as the legacy `{"where": ...}`
-        // form. Both keys together is ambiguous and fails closed (deny).
-        if let Some(ask) = obj.remove("ask") {
-            if obj.contains_key("where") {
-                return Err(fluree_db_policy::PolicyError::QueryExecution {
-                    message: "Policy query cannot carry both 'ask' and 'where'".to_string(),
-                });
-            }
-            obj.insert("where".to_string(), ask);
-        }
-
-        // Force select + limit for policy queries
-        obj.insert(
-            "select".to_string(),
-            serde_json::Value::Array(vec![serde_json::Value::String("?$this".to_string())]),
-        );
-        obj.insert("limit".to_string(), serde_json::Value::from(1));
+        let mut query_json = jsonld_condition(source)?;
+        let obj = query_json
+            .as_object_mut()
+            .expect("jsonld_condition returns an object");
 
         // Build VALUES clause JSON for the ref-valued special variables
         // (?$this, ?$identity, custom policy values). Inject VALUES into
@@ -377,10 +452,7 @@ impl QueryPolicyExecutor<'_> {
                 match value {
                     FlakeValue::Ref(sid) => {
                         // Decode SID to IRI for JSON representation
-                        let iri = self
-                            .snapshot
-                            .decode_sid(sid)
-                            .unwrap_or_else(|| sid.name.to_string());
+                        let iri = self.term_iri(sid);
                         serde_json::json!({"@id": iri})
                     }
                     FlakeValue::String(s) => serde_json::Value::String(s.clone()),
@@ -427,7 +499,7 @@ impl QueryPolicyExecutor<'_> {
             vars.get_or_insert(var_name);
         }
 
-        let parsed = crate::parse::parse_query(&query_json, self.snapshot, &mut vars, None)
+        let parsed = crate::parse::parse_query(&query_json, &self.terms(), &mut vars, None)
             .map_err(|e| fluree_db_policy::PolicyError::QueryExecution {
                 message: format!("Failed to parse policy query: {e}"),
             })?;
@@ -478,7 +550,7 @@ impl QueryPolicyExecutor<'_> {
 
         let mut vars = VarRegistry::new();
         let mut patterns =
-            (support.lower_policy_query)(source, self.snapshot, &mut vars).map_err(|e| {
+            (support.lower_policy_query)(source, self.terms(), &mut vars).map_err(|e| {
                 fluree_db_policy::PolicyError::QueryExecution {
                     message: format!("Failed to parse SPARQL policy query: {e}"),
                 }
@@ -647,5 +719,45 @@ mod tests {
         // A regular ref seeds itself.
         let real = FlakeValue::Ref(Sid::new(XSD, "someSubject"));
         assert!(matches!(binding_for_value(&real), Binding::Sid { .. }));
+    }
+
+    /// A condition's patterns are told for JSON-LD, `ask` included, and an
+    /// empty condition reads nothing; one that cannot be read says so.
+    #[test]
+    fn a_conditions_patterns_are_told_or_refused() {
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let walk = |source: &str, language| {
+            let query = PolicyQuery {
+                source: source.to_string(),
+                language,
+                state: ConditionState::Pre,
+            };
+            let mut triples = 0;
+            let told = for_each_condition_pattern(&query, &snapshot, &mut |p| {
+                triples += usize::from(matches!(p, Pattern::Triple(_)));
+            });
+            told.then_some(triples)
+        };
+        let ex = r#""http://example.org/p": "?o""#;
+        assert_eq!(
+            walk(
+                &format!(r#"{{"where": {{"@id": "?$this", {ex}}}}}"#),
+                PolicyQueryLanguage::JsonLd
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            walk(
+                &format!(r#"{{"ask": {{"@id": "?$this", {ex}}}}}"#),
+                PolicyQueryLanguage::JsonLd
+            ),
+            Some(1)
+        );
+        assert_eq!(walk("{}", PolicyQueryLanguage::JsonLd), Some(0));
+        assert_eq!(walk("not json", PolicyQueryLanguage::JsonLd), None);
+        assert_eq!(
+            walk("MATCH (n) RETURN n", PolicyQueryLanguage::Cypher),
+            None
+        );
     }
 }

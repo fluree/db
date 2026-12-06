@@ -44,7 +44,7 @@ async fn a_recreated_ledger_is_planned_with_its_own_index_stats() {
                 let handle = &handle;
                 let index_cfg = &index_cfg;
                 async move {
-                    let mut ledger = genesis_ledger_for_fluree(fluree, ledger_id);
+                    let mut ledger = genesis_ledger_for_fluree(fluree, ledger_id).await;
                     for tx in txs {
                         ledger = fluree
                             .insert_with_opts(

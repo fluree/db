@@ -24,7 +24,7 @@ async fn vector_create_index_indexes_docs_and_is_loadable() {
     // Seed a small ledger with embeddings (3-dimensional for simplicity)
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication of array elements
     let ledger_id = "vector/docs:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -82,7 +82,7 @@ async fn vector_search_returns_scored_results() {
     // doc3 is different (high third component)
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/search:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -160,7 +160,7 @@ async fn vector_sync_indexes_new_documents() {
     // Create initial ledger with one doc
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/sync:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx1 = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -248,7 +248,7 @@ async fn vector_sync_updates_head_snapshot() {
     // Create ledger with initial doc
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/headonly:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx1 = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -324,7 +324,7 @@ async fn vector_drop_index_marks_as_retracted() {
     // Create a minimal index
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/drop:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -376,7 +376,7 @@ async fn vector_skips_documents_without_embeddings() {
     // Create ledger with some docs having embeddings and some without
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/skip:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -427,7 +427,7 @@ async fn vector_supports_different_metrics() {
 
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/metrics:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -495,7 +495,7 @@ async fn vector_provider_integration() {
     // Create ledger with vectors
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/provider:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -557,7 +557,7 @@ async fn vector_collection_exists() {
     // Create a ledger and index
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/exists:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": {
             "ex":"http://example.org/",
@@ -618,7 +618,7 @@ async fn vector_search_after_drop_is_not_found() {
 
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "vector/dropped:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": { "ex":"http://example.org/" },
         "@graph": [
@@ -671,7 +671,7 @@ async fn vector_idx_query_syntax_e2e() {
     // Create ledger with vector embeddings
     // NOTE: Embeddings must use @type: @vector to avoid RDF deduplication
     let ledger_id = "vector/query-e2e:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": {
             "ex": "http://example.org/",
@@ -790,7 +790,7 @@ async fn vector_idx_query_syntax_e2e() {
 async fn vector_search_enforces_view_policy_on_embedding_flake() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "vector/policy:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": { "ex": "http://example.org/" },
         "@graph": [
@@ -895,7 +895,7 @@ async fn vector_sync_without_indexed_changes_advances_watermark_without_resync()
     let fluree = FlureeBuilder::memory().build_memory();
 
     let ledger_id = "vector/noop:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx1 = json!({
         "@context": { "ex":"http://example.org/" },
         "@graph": [ {
@@ -955,7 +955,7 @@ async fn vector_sync_with_wildcard_select_always_rebuilds() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let ledger_id = "vector/wildcard:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx1 = json!({
         "@context": { "ex":"http://example.org/" },
         "@graph": [ {
@@ -1010,7 +1010,7 @@ async fn vector_sync_with_nested_pattern_rebuilds_when_membership_changes() {
     let fluree = FlureeBuilder::memory().build_memory();
 
     let ledger_id = "vector/nested:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx1 = json!({
         "@context": { "ex":"http://example.org/" },
         "@graph": [ {
@@ -1070,30 +1070,135 @@ async fn vector_sync_with_nested_pattern_rebuilds_when_membership_changes() {
     );
 }
 
-/// A drop names graphs, not the facts it took, so the commit walk finds
-/// nothing to remove: the sync after a drop of the graph the index reads
-/// rebuilds it from what the ledger still holds, keeping what was written
-/// since.
+/// Twin of the BM25 test: a vector source over a ledger that was dropped and
+/// its name reused refuses to sync from the new ledger, and recreating it
+/// indexes the new ledger even though its `t` is below the old index's.
 #[tokio::test]
-async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
-    let fluree = FlureeBuilder::memory().build_memory();
+async fn vector_suspends_when_its_ledger_is_replaced() {
+    use fluree_db_api::{ApiError, DropMode};
 
-    let ledger_id = "vector/drop:main";
-    let doc = |id: &str, embedding: [f64; 3]| {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "vector/replaced:main";
+    let doc = |id: &str, v: [f64; 3]| {
         json!({
             "@context": { "ex":"http://example.org/" },
-            "@graph": [ {
+            "@graph": [{
                 "@id": id, "@type":"ex:Doc",
-                "ex:embedding": { "@value": embedding, "@type": "@vector" }
-            } ]
+                "ex:embedding": { "@value": v, "@type": "@vector" }
+            }]
         })
     };
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let query = json!({
+        "@context": { "ex":"http://example.org/" },
+        "where": [{ "@id":"?x", "@type":"ex:Doc" }],
+        "select": { "?x": ["@id", "ex:embedding"] }
+    });
+    let config =
+        || VectorCreateConfig::new("replaced", ledger_id, query.clone(), "ex:embedding", 3);
+
+    let mut ledger = support::genesis_ledger(&fluree, ledger_id).await;
+    for i in 0..3 {
+        let tx = doc(&format!("ex:doc{i}"), [0.1, 0.2, f64::from(i)]);
+        ledger = fluree.insert(ledger, &tx).await.unwrap().ledger;
+    }
+    let gs = fluree
+        .create_vector_index(config())
+        .await
+        .unwrap()
+        .graph_source_id;
+
     fluree
-        .insert(ledger0, &doc("ex:doc1", [0.5, 0.5, 0.0]))
+        .drop_ledger("vector/replaced", DropMode::Hard)
         .await
         .unwrap();
+    let ledger = support::genesis_ledger(&fluree, ledger_id).await;
+    fluree
+        .insert(ledger, &doc("ex:new", [0.9, 0.9, 0.9]))
+        .await
+        .unwrap();
+    for sync in [
+        fluree.sync_vector_index(&gs).await.map(|_| ()),
+        fluree.resync_vector_index(&gs).await.map(|_| ()),
+    ] {
+        let err = sync.expect_err("the replacement is not the ledger indexed");
+        assert!(matches!(err, ApiError::GraphSourceSuspended(_)), "{err}");
+    }
+    let check = fluree.check_vector_staleness(&gs).await.unwrap();
+    assert!(check.suspended);
+    assert!(!check.is_stale);
+    assert_eq!(check.lag, 0);
+    // Nor is it searched, by a query through the path `POST /query` takes,
+    // or loaded: its neighbours are the dropped ledger's.
+    let search = json!({
+        "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+        "from": ledger_id,
+        "where": [{
+            "f:graphSource": &gs,
+            "f:queryVector": [0.1, 0.2, 1.0],
+            "f:distanceMetric": "cosine",
+            "f:searchLimit": 10,
+            "f:searchResult": {"f:resultId": "?doc", "f:resultScore": "?score"}
+        }],
+        "select": ["?doc"]
+    });
+    let err = fluree
+        .query_connection(&search)
+        .await
+        .expect_err("a suspended index is not searched");
+    assert_eq!(err.status_code(), 409, "{err}");
+    let err = fluree
+        .load_vector_index(&gs)
+        .await
+        .expect_err("a suspended index is not loaded");
+    assert_eq!(err.status_code(), 409, "{err}");
 
+    fluree.drop_vector_index(&gs).await.unwrap();
+    fluree.create_vector_index(config()).await.unwrap();
+    assert!(!fluree.check_vector_staleness(&gs).await.unwrap().suspended);
+    assert_eq!(fluree.load_vector_index(&gs).await.unwrap().len(), 1);
+    fluree
+        .sync_vector_index(&gs)
+        .await
+        .expect("it syncs from the ledger it now indexes");
+}
+
+/// A vector index over a ledger an erasure purges is rebuilt from the
+/// ledger as it is, replacing its head at the same `t`, and its earlier
+/// snapshots are released: the erased embedding is gone from it.
+#[tokio::test]
+async fn a_purge_rebuilds_a_vector_index_over_a_holder() {
+    use fluree_db_api::retention::erasure::{ErasureConfig, ErasureRequest, Verifier};
+    use fluree_db_api::retention::FactSelector;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .with_erasure(ErasureConfig {
+            prover: Arc::new(fluree_db_erasure::testing::NativeProver::default()),
+            verifier: Arc::new(Verifier::accepting_dev_receipts()),
+            retry_ms: 10,
+        })
+        .build()
+        .unwrap();
+    fluree.create_ledger("vector/purged").await.unwrap();
+    let ledger_id = "vector/purged:main";
+    let doc = |id: &str, v: [f64; 3]| {
+        json!({
+            "@context": {"ex": "http://example.org/"},
+            "@id": id, "@type": "ex:Doc",
+            "ex:embedding": {"@value": v, "@type": "@vector"}
+        })
+    };
+    for (id, v) in [("ex:doc1", [1.0, 0.0, 0.0]), ("ex:doc2", [0.0, 1.0, 0.0])] {
+        fluree
+            .graph(ledger_id)
+            .transact()
+            .insert(&doc(id, v))
+            .commit()
+            .await
+            .unwrap();
+    }
     let query = json!({
         "@context": { "ex":"http://example.org/" },
         "where": [{ "@id":"?x", "@type":"ex:Doc" }],
@@ -1101,7 +1206,7 @@ async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
     });
     let created = fluree
         .create_vector_index(VectorCreateConfig::new(
-            "drop-test",
+            "purged-vectors",
             ledger_id,
             query,
             "ex:embedding",
@@ -1109,37 +1214,72 @@ async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
         ))
         .await
         .unwrap();
-    assert_eq!(created.vector_count, 1);
+    assert_eq!(created.vector_count, 2);
 
     fluree
-        .graph(ledger_id)
-        .transact()
-        .sparql_update("DROP DEFAULT")
-        .commit()
+        .erase_occurrences(
+            ledger_id,
+            ErasureRequest {
+                matching: vec![FactSelector {
+                    subject: "http://example.org/doc1".into(),
+                    predicate: "http://example.org/embedding".into(),
+                    graph: None,
+                    object: None,
+                }],
+                ..Default::default()
+            },
+            None,
+        )
         .await
-        .unwrap();
-    let written = doc("ex:doc2", [0.0, 0.5, 0.5]);
+        .expect("erase");
     fluree
-        .graph(ledger_id)
-        .transact()
-        .insert(&written)
-        .commit()
+        .reindex(ledger_id, fluree_db_api::ReindexOptions::default())
         .await
         .unwrap();
-
-    let synced = fluree
+    assert_eq!(
+        fluree.run_erasure_pass(ledger_id).await.unwrap().published,
+        1
+    );
+    fluree
         .sync_vector_index(&created.graph_source_id)
         .await
         .unwrap();
-    assert!(synced.was_full_resync, "a drop takes the full rebuild");
+    let roots = dir.path().join("purged-vectors/main/index/roots");
+    assert!(std::fs::read_dir(&roots).unwrap().count() >= 2);
+    let head = || async {
+        let record = fluree
+            .nameservice()
+            .lookup_graph_source(&created.graph_source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        (record.index_id, record.index_t)
+    };
+    let before = head().await;
 
-    let idx = fluree
+    let (mut sources, mut purged) = (0, 0);
+    for _ in 0..5 {
+        let report = fluree
+            .run_purge_pass(ledger_id, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(report.blocked.is_none(), "{report:?}");
+        sources += report.sources;
+        purged += report.purged;
+        if purged > 0 {
+            break;
+        }
+    }
+    assert_eq!((sources, purged), (1, 1));
+    assert_eq!(std::fs::read_dir(&roots).unwrap().count(), 1);
+    let after = head().await;
+    assert_eq!(after.1, before.1, "the same t");
+    assert_ne!(after.0, before.0, "a rebuilt head");
+    let index = fluree
         .load_vector_index(&created.graph_source_id)
         .await
         .unwrap();
-    assert_eq!(idx.len(), 1);
-    assert!(idx.contains(ledger_id, "http://example.org/doc2"));
-    assert!(!idx.contains(ledger_id, "http://example.org/doc1"));
+    assert_eq!(index.len(), 1);
 }
 
 /// A vector index has no triples: named as the dataset it is refused, naming
@@ -1148,7 +1288,7 @@ async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
 async fn a_vector_index_is_refused_as_a_dataset() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "vector/notagraph:main";
-    let ledger0 = support::genesis_ledger(&fluree, ledger_id);
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
     let tx = json!({
         "@context": { "ex":"http://example.org/" },
         "@graph": [{
@@ -1157,7 +1297,6 @@ async fn a_vector_index_is_refused_as_a_dataset() {
         }]
     });
     let _ledger = fluree.insert(ledger0, &tx).await.unwrap().ledger;
-
     let query = json!({
         "@context": { "ex":"http://example.org/" },
         "where": [{ "@id":"?x", "@type":"ex:Doc" }],
@@ -1209,4 +1348,76 @@ async fn a_vector_index_is_refused_as_a_dataset() {
             "{route}: {err}"
         );
     }
+}
+
+/// A drop names graphs, not the facts it took, so the commit walk finds
+/// nothing to remove: the sync after a drop of the graph the index reads
+/// rebuilds it from what the ledger still holds, keeping what was written
+/// since.
+#[tokio::test]
+async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
+    let fluree = FlureeBuilder::memory().build_memory();
+
+    let ledger_id = "vector/drop:main";
+    let doc = |id: &str, embedding: [f64; 3]| {
+        json!({
+            "@context": { "ex":"http://example.org/" },
+            "@graph": [ {
+                "@id": id, "@type":"ex:Doc",
+                "ex:embedding": { "@value": embedding, "@type": "@vector" }
+            } ]
+        })
+    };
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
+    fluree
+        .insert(ledger0, &doc("ex:doc1", [0.5, 0.5, 0.0]))
+        .await
+        .unwrap();
+
+    let query = json!({
+        "@context": { "ex":"http://example.org/" },
+        "where": [{ "@id":"?x", "@type":"ex:Doc" }],
+        "select": { "?x": ["@id", "ex:embedding"] }
+    });
+    let created = fluree
+        .create_vector_index(VectorCreateConfig::new(
+            "drop-test",
+            ledger_id,
+            query,
+            "ex:embedding",
+            3,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.vector_count, 1);
+
+    fluree
+        .graph(ledger_id)
+        .transact()
+        .sparql_update("DROP DEFAULT")
+        .commit()
+        .await
+        .unwrap();
+    let written = doc("ex:doc2", [0.0, 0.5, 0.5]);
+    fluree
+        .graph(ledger_id)
+        .transact()
+        .insert(&written)
+        .commit()
+        .await
+        .unwrap();
+
+    let synced = fluree
+        .sync_vector_index(&created.graph_source_id)
+        .await
+        .unwrap();
+    assert!(synced.was_full_resync, "a drop takes the full rebuild");
+
+    let idx = fluree
+        .load_vector_index(&created.graph_source_id)
+        .await
+        .unwrap();
+    assert_eq!(idx.len(), 1);
+    assert!(idx.contains(ledger_id, "http://example.org/doc2"));
+    assert!(!idx.contains(ledger_id, "http://example.org/doc1"));
 }

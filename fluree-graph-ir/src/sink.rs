@@ -11,8 +11,9 @@
 //! - Future: `FlureeIngestSink`: Converts events to transaction IR
 //! - Future: `StreamingSink`: Writes triples directly to output
 
-use crate::{Datatype, Graph, LiteralValue, Term, Triple};
-use std::collections::HashMap;
+use crate::{BlankId, Dataset, Datatype, Graph, LiteralValue, Term, Triple};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// Error returned by a [`GraphSink`] when it cannot accept an event.
 ///
@@ -330,13 +331,41 @@ pub trait GraphSink {
         false
     }
 
+    /// Whether this sink accepts triple-term values (`<<( s p o )>>` as an
+    /// object). Parsers MUST check this before calling
+    /// [`Self::term_triple`]; defaults to `false`.
+    fn supports_triple_terms(&self) -> bool {
+        false
+    }
+
+    /// The triple-term value `<<( subject predicate object )>>`, valid for
+    /// the current statement like a literal. Only called when
+    /// [`Self::supports_triple_terms`] returns `true`; the default refuses.
+    fn term_triple(
+        &mut self,
+        subject: TermId,
+        predicate: TermId,
+        object: TermId,
+    ) -> std::result::Result<TermId, SinkError> {
+        let _ = (subject, predicate, object);
+        debug_assert!(
+            self.supports_triple_terms(),
+            "term_triple called on a sink that does not support triple terms"
+        );
+        Err(SinkError::rejected(
+            "this sink cannot represent triple terms",
+        ))
+    }
+
     /// Emit an RDF 1.2 reified-triple event: `reifier` reifies the base
     /// triple `(subject, predicate, object)`.
     ///
     /// Contract:
-    /// - The parser has ALREADY emitted the base triple via
-    ///   [`Self::emit_triple`] (Fluree's edge-annotation model reifies an
-    ///   asserted edge). This event only records the reifier attachment.
+    /// - This event records only the reifier attachment. The base triple is
+    ///   asserted only by the annotation syntax (`s p o ~ r` / `{| … |}`),
+    ///   whose parser emits it via [`Self::emit_triple`] first; a reified
+    ///   triple (`<< s p o >>`, `r rdf:reifies <<( s p o )>>`) does not
+    ///   assert it.
     /// - The parser mints a FRESH blank-node reifier per anonymous
     ///   occurrence (`<< s p o >>` / `{| … |}` without `~ reifier`) and
     ///   never deduplicates reifiers by base-triple identity; sinks must
@@ -367,19 +396,56 @@ pub trait GraphSink {
             "this sink cannot represent reified triples",
         ))
     }
+
+    /// Emit a reified-triple event whose attachment belongs to the named
+    /// graph `graph`, as an annotation inside a TriG graph block does. The
+    /// triple term itself belongs to no graph; the `rdf:reifies` link does.
+    ///
+    /// Only called when both [`Self::supports_quads`] and
+    /// [`Self::supports_reified_triples`] return `true`; the default refuses.
+    fn emit_quad_reified_triple(
+        &mut self,
+        subject: TermId,
+        predicate: TermId,
+        object: TermId,
+        reifier: TermId,
+        graph: TermId,
+    ) -> SinkResult {
+        let _ = (subject, predicate, object, reifier, graph);
+        debug_assert!(
+            self.supports_quads() && self.supports_reified_triples(),
+            "emit_quad_reified_triple called on a sink that does not support it"
+        );
+        Err(SinkError::rejected(
+            "this sink cannot represent reified triples in named graphs",
+        ))
+    }
 }
 
 /// A sink that collects triples into a Graph
 ///
-/// This is the standard sink for building an in-memory graph from parser events.
+/// This is the standard sink for building an in-memory graph from parser
+/// events. It is triple-only unless built with
+/// [`GraphCollectorSink::with_named_graphs`], which also collects the named
+/// graphs of TriG and N-Quads into a [`Dataset`].
 #[derive(Debug)]
 pub struct GraphCollectorSink {
-    /// The graph being built
+    /// The graph being built (the default graph)
     graph: Graph,
+    /// Named graphs; `None` makes the sink triple-only.
+    named: Option<BTreeMap<Term, Graph>>,
+    /// The named graphs the current statement has written to, each with its
+    /// rewind point for [`GraphSink::abort_statement`]: its length and
+    /// reification count before the statement, or `None` when the statement
+    /// created it.
+    named_marks: Vec<(Term, Option<(usize, usize)>)>,
     /// Terms indexed by TermId
     terms: Vec<Term>,
     /// Counter for generating blank node IDs
     blank_counter: u32,
+    /// What an anonymous blank node's final label starts with (see
+    /// [`Self::with_blank_prefix`]).
+    blank_prefix: String,
     /// Cache for blank node labels to TermId mapping
     blank_labels: HashMap<String, TermId>,
     /// Slots in `terms` that hold literals, in mint order.
@@ -401,6 +467,34 @@ pub struct GraphCollectorSink {
     /// Reification count at the current statement's start — the rewind
     /// point for reifier attachments, kept alongside `statement_mark`.
     reification_mark: usize,
+    /// Where each statement went, in the order emitted, when recording
+    /// ([`Self::recording_order`]).
+    order: Option<Vec<StatementPosition>>,
+    /// `order`'s length at the current statement's start.
+    order_mark: usize,
+    /// The prefixes declared, in order, when recording.
+    declared_prefixes: Vec<(String, String)>,
+}
+
+/// Where one statement a [`GraphCollectorSink`] collected went: its graph
+/// and its index there, among the graph's triples or its reifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementPosition {
+    /// The named graph, or `None` for the default graph.
+    pub graph: Option<Term>,
+    /// The index among the graph's triples, or its reifications.
+    pub index: usize,
+    /// Whether the statement is a reification rather than a triple.
+    pub reification: bool,
+}
+
+/// A [`GraphCollectorSink`]'s product with the document's order: the
+/// statements as emitted, and the prefixes as declared.
+#[derive(Debug, Clone)]
+pub struct OrderedDataset {
+    pub dataset: Dataset,
+    pub order: Vec<StatementPosition>,
+    pub prefixes: Vec<(String, String)>,
 }
 
 impl GraphCollectorSink {
@@ -408,13 +502,19 @@ impl GraphCollectorSink {
     pub fn new() -> Self {
         Self {
             graph: Graph::new(),
+            named: None,
+            named_marks: Vec::new(),
             terms: Vec::new(),
             blank_counter: 0,
+            blank_prefix: "b".to_string(),
             blank_labels: HashMap::new(),
             literal_slots: Vec::new(),
             literal_cursor: 0,
             statement_mark: 0,
             reification_mark: 0,
+            order: None,
+            order_mark: 0,
+            declared_prefixes: Vec::new(),
         }
     }
 
@@ -422,22 +522,167 @@ impl GraphCollectorSink {
     pub fn with_base(base: impl Into<String>) -> Self {
         Self {
             graph: Graph::with_base(base),
+            named: None,
+            named_marks: Vec::new(),
             terms: Vec::new(),
             blank_counter: 0,
+            blank_prefix: "b".to_string(),
             blank_labels: HashMap::new(),
             literal_slots: Vec::new(),
             literal_cursor: 0,
             statement_mark: 0,
             reification_mark: 0,
+            order: None,
+            order_mark: 0,
+            declared_prefixes: Vec::new(),
         }
+    }
+
+    /// A sink that also collects named graphs, for TriG and N-Quads; read
+    /// its product with [`Self::into_dataset`].
+    pub fn with_named_graphs() -> Self {
+        Self {
+            named: Some(BTreeMap::new()),
+            ..Self::new()
+        }
+    }
+
+    /// Label anonymous blank nodes `{prefix}N` rather than `bN`. Two
+    /// documents read with different prefixes then share no minted label, so
+    /// their statements can be put together without two anonymous nodes
+    /// becoming one. `prefix` followed by a number must be a blank node
+    /// label; labels the document writes itself are kept as written.
+    pub fn with_blank_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.blank_prefix = prefix.into();
+        self
     }
 
     /// Consume the sink and return the collected graph.
     ///
     /// This is the sink's *product*, distinct from the protocol's
-    /// [`GraphSink::finish`] (flush/finalize) — see the trait docs.
+    /// [`GraphSink::finish`] (flush/finalize) — see the trait docs. A sink
+    /// built [`Self::with_named_graphs`] is read with [`Self::into_dataset`].
     pub fn into_graph(self) -> Graph {
+        debug_assert!(
+            self.named.as_ref().is_none_or(BTreeMap::is_empty),
+            "into_graph would drop this sink's named graphs; use into_dataset"
+        );
         self.graph
+    }
+
+    /// Consume the sink and return the default graph and every named graph.
+    ///
+    /// Anonymous blank nodes (`[]`, collections, annotations) are labeled
+    /// `bN` here, or `bN_k` when the document wrote `_:bN` itself, so the
+    /// dataset can be written back in any RDF syntax. While parsing they are
+    /// `-bN`, a label no document can write (see [`GraphSink::term_blank`]).
+    pub fn into_dataset(self) -> Dataset {
+        self.into_ordered_dataset().dataset
+    }
+
+    /// A sink that also records the order the producer emits statements and
+    /// declares prefixes in, read with [`Self::into_ordered_dataset`].
+    pub fn recording_order(mut self) -> Self {
+        self.order = Some(Vec::new());
+        self
+    }
+
+    /// [`Self::into_dataset`], with the statements in the order emitted and
+    /// the prefixes in the order declared when the sink was
+    /// [recording](Self::recording_order) them (empty otherwise).
+    pub fn into_ordered_dataset(self) -> OrderedDataset {
+        let mut order = self.order.unwrap_or_default();
+        let prefixes = self.declared_prefixes;
+        let mut dataset = Dataset {
+            default: self.graph,
+            named: self.named.unwrap_or_default(),
+        };
+        if self.blank_counter == 0 {
+            return OrderedDataset {
+                dataset,
+                order,
+                prefixes,
+            };
+        }
+        let names: Vec<BlankId> = (1..=self.blank_counter)
+            .map(|n| {
+                let prefix = &self.blank_prefix;
+                let mut name = format!("{prefix}{n}");
+                let mut k = 0;
+                while self.blank_labels.contains_key(&name) {
+                    k += 1;
+                    name = format!("{prefix}{n}_{k}");
+                }
+                BlankId::new(name)
+            })
+            .collect();
+        dataset.default.terms_mut().for_each(|t| relabel(t, &names));
+        dataset.named = std::mem::take(&mut dataset.named)
+            .into_iter()
+            .map(|(mut name, mut graph)| {
+                relabel(&mut name, &names);
+                graph.terms_mut().for_each(|t| relabel(t, &names));
+                (name, graph)
+            })
+            .collect();
+        order
+            .iter_mut()
+            .filter_map(|position| position.graph.as_mut())
+            .for_each(|name| relabel(name, &names));
+        OrderedDataset {
+            dataset,
+            order,
+            prefixes,
+        }
+    }
+
+    /// [`Self::record`] for a statement just added to the named graph
+    /// `graph`.
+    fn record_named(&mut self, graph: TermId, reification: bool) {
+        if self.order.is_some() {
+            let name = self.get_term(graph).clone();
+            self.record(Some(&name), reification);
+        }
+    }
+
+    /// Note where a statement just added went, when recording.
+    fn record(&mut self, graph: Option<&Term>, reification: bool) {
+        let Some(order) = self.order.as_mut() else {
+            return;
+        };
+        let target = match graph {
+            None => Some(&self.graph),
+            Some(name) => self.named.as_ref().and_then(|named| named.get(name)),
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let len = if reification {
+            target.reifications_len()
+        } else {
+            target.len()
+        };
+        order.push(StatementPosition {
+            graph: graph.cloned(),
+            index: len - 1,
+            reification,
+        });
+    }
+
+    /// The named graph `graph`, noting its rewind point the first time the
+    /// current statement writes to it.
+    fn named_graph(&mut self, graph: TermId) -> std::result::Result<&mut Graph, SinkError> {
+        let Some(named) = self.named.as_mut() else {
+            return Err(SinkError::rejected(
+                "this sink is triple-only and cannot represent named graphs",
+            ));
+        };
+        let name = &self.terms[graph.0 as usize];
+        if !self.named_marks.iter().any(|(n, _)| n == name) {
+            let mark = named.get(name).map(|g| (g.len(), g.reifications_len()));
+            self.named_marks.push((name.clone(), mark));
+        }
+        Ok(named.entry(name.clone()).or_default())
     }
 
     /// Get the current graph (non-consuming)
@@ -476,7 +721,10 @@ impl GraphCollectorSink {
         if cfg!(debug_assertions) {
             for &slot in &self.literal_slots[..self.literal_cursor] {
                 debug_assert!(
-                    matches!(self.terms[slot as usize], Term::Literal { .. }),
+                    matches!(
+                        self.terms[slot as usize],
+                        Term::Literal { .. } | Term::TripleTerm(_)
+                    ),
                     "retiring non-literal slot {slot}: {:?} — literal_slots is polluted, \
                      recycling it would clobber a producer-cached term id",
                     self.terms[slot as usize]
@@ -506,6 +754,34 @@ impl GraphCollectorSink {
     }
 }
 
+/// Give a minted `-bN` blank node in `term` its final label `names[N - 1]`.
+fn relabel(term: &mut Term, names: &[BlankId]) {
+    fn minted(term: &Term) -> bool {
+        match term {
+            Term::BlankNode(id) => id.as_str().starts_with('-'),
+            Term::TripleTerm(t) => t.iter().any(minted),
+            Term::Iri(_) | Term::Literal { .. } => false,
+        }
+    }
+    match term {
+        Term::BlankNode(id) => {
+            let n = id
+                .as_str()
+                .strip_prefix("-b")
+                .and_then(|n| n.parse::<usize>().ok());
+            if let Some(name) = n.and_then(|n| names.get(n.wrapping_sub(1))) {
+                *id = name.clone();
+            }
+        }
+        Term::TripleTerm(t) if t.iter().any(minted) => {
+            Arc::make_mut(t)
+                .iter_mut()
+                .for_each(|part| relabel(part, names));
+        }
+        Term::TripleTerm(_) | Term::Iri(_) | Term::Literal { .. } => {}
+    }
+}
+
 impl Default for GraphCollectorSink {
     fn default() -> Self {
         Self::new()
@@ -519,6 +795,10 @@ impl GraphSink for GraphCollectorSink {
 
     fn on_prefix(&mut self, prefix: &str, namespace_iri: &str) {
         self.graph.add_prefix(prefix, namespace_iri);
+        if self.order.is_some() {
+            self.declared_prefixes
+                .push((prefix.to_string(), namespace_iri.to_string()));
+        }
     }
 
     fn term_iri(&mut self, iri: &str) -> TermId {
@@ -566,6 +846,24 @@ impl GraphSink for GraphCollectorSink {
         self.add_literal_term(term)
     }
 
+    fn supports_triple_terms(&self) -> bool {
+        true
+    }
+
+    fn term_triple(
+        &mut self,
+        subject: TermId,
+        predicate: TermId,
+        object: TermId,
+    ) -> std::result::Result<TermId, SinkError> {
+        let term = Term::triple(
+            self.get_term(subject).clone(),
+            self.get_term(predicate).clone(),
+            self.get_term(object).clone(),
+        );
+        Ok(self.add_literal_term(term))
+    }
+
     /// Retire this statement's literal slots for reuse, and move the rewind
     /// point past the statement just committed. Recycling is sound because
     /// `emit_*` has already cloned every term it needed into the graph, and
@@ -575,6 +873,8 @@ impl GraphSink for GraphCollectorSink {
         self.literal_cursor = 0;
         self.statement_mark = self.graph.len();
         self.reification_mark = self.graph.reifications_len();
+        self.named_marks.clear();
+        self.order_mark = self.order.as_ref().map_or(0, Vec::len);
     }
 
     /// Roll the graph back to the statement's start, so a statement that
@@ -585,6 +885,24 @@ impl GraphSink for GraphCollectorSink {
         self.debug_assert_retiring_slots_are_literals();
         self.graph.truncate(self.statement_mark);
         self.graph.truncate_reifications(self.reification_mark);
+        if let Some(order) = self.order.as_mut() {
+            order.truncate(self.order_mark);
+        }
+        if let Some(named) = self.named.as_mut() {
+            for (name, mark) in self.named_marks.drain(..) {
+                match mark {
+                    Some((len, reifications)) => {
+                        if let Some(graph) = named.get_mut(&name) {
+                            graph.truncate(len);
+                            graph.truncate_reifications(reifications);
+                        }
+                    }
+                    None => {
+                        named.remove(&name);
+                    }
+                }
+            }
+        }
         self.literal_cursor = 0;
     }
 
@@ -593,6 +911,7 @@ impl GraphSink for GraphCollectorSink {
         let p = self.get_term(predicate).clone();
         let o = self.get_term(object).clone();
         self.graph.add(Triple::new(s, p, o));
+        self.record(None, false);
         Ok(())
     }
 
@@ -618,6 +937,7 @@ impl GraphSink for GraphCollectorSink {
         let o = self.get_term(object).clone();
         let r = self.get_term(reifier).clone();
         self.graph.add_reification(s, p, o, r);
+        self.record(None, true);
         Ok(())
     }
 
@@ -632,6 +952,61 @@ impl GraphSink for GraphCollectorSink {
         let p = self.get_term(predicate).clone();
         let o = self.get_term(object).clone();
         self.graph.add_list_item(s, p, o, index);
+        self.record(None, false);
+        Ok(())
+    }
+
+    fn supports_quads(&self) -> bool {
+        self.named.is_some()
+    }
+
+    fn emit_quad(
+        &mut self,
+        subject: TermId,
+        predicate: TermId,
+        object: TermId,
+        graph: TermId,
+    ) -> SinkResult {
+        let triple = Triple::new(
+            self.get_term(subject).clone(),
+            self.get_term(predicate).clone(),
+            self.get_term(object).clone(),
+        );
+        self.named_graph(graph)?.add(triple);
+        self.record_named(graph, false);
+        Ok(())
+    }
+
+    fn emit_quad_list_item(
+        &mut self,
+        subject: TermId,
+        predicate: TermId,
+        object: TermId,
+        graph: TermId,
+        index: i32,
+    ) -> SinkResult {
+        let s = self.get_term(subject).clone();
+        let p = self.get_term(predicate).clone();
+        let o = self.get_term(object).clone();
+        self.named_graph(graph)?.add_list_item(s, p, o, index);
+        self.record_named(graph, false);
+        Ok(())
+    }
+
+    fn emit_quad_reified_triple(
+        &mut self,
+        subject: TermId,
+        predicate: TermId,
+        object: TermId,
+        reifier: TermId,
+        graph: TermId,
+    ) -> SinkResult {
+        let s = self.get_term(subject).clone();
+        let p = self.get_term(predicate).clone();
+        let o = self.get_term(object).clone();
+        let r = self.get_term(reifier).clone();
+        self.named_graph(graph)?.add_reification(s, p, o, r);
+        self.record_named(graph, true);
         Ok(())
     }
 }
@@ -771,6 +1146,66 @@ mod tests {
         graph.sort();
         let indices: Vec<_> = graph.iter().map(|t| t.list_index().unwrap()).collect();
         assert_eq!(indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn a_named_graph_collector_keeps_each_graph() {
+        let mut sink = GraphCollectorSink::with_named_graphs();
+        assert!(sink.supports_quads());
+        let (s, p, o) = (
+            sink.term_iri("http://ex/s"),
+            sink.term_iri("http://ex/p"),
+            sink.term_iri("http://ex/o"),
+        );
+        let (g, r) = (sink.term_iri("http://ex/g"), sink.term_blank(Some("r")));
+        sink.emit_triple(s, p, o).unwrap();
+        sink.emit_quad(s, p, o, g).unwrap();
+        sink.emit_quad_list_item(s, p, o, g, 0).unwrap();
+        sink.emit_quad_reified_triple(s, p, o, r, g).unwrap();
+        sink.end_statement();
+
+        let dataset = sink.into_dataset();
+        assert_eq!(dataset.default.len(), 1);
+        let named = &dataset.named[&Term::iri("http://ex/g")];
+        assert_eq!(named.len(), 2);
+        assert_eq!(named.reifications().len(), 1);
+    }
+
+    #[test]
+    fn an_aborted_statement_leaves_named_graphs_as_they_were() {
+        let mut sink = GraphCollectorSink::with_named_graphs();
+        let (s, p, o) = (
+            sink.term_iri("http://ex/s"),
+            sink.term_iri("http://ex/p"),
+            sink.term_iri("http://ex/o"),
+        );
+        let (kept, fresh) = (
+            sink.term_iri("http://ex/kept"),
+            sink.term_iri("http://ex/new"),
+        );
+        sink.emit_quad(s, p, o, kept).unwrap();
+        sink.end_statement();
+
+        let r = sink.term_blank(None);
+        sink.emit_quad(s, p, s, kept).unwrap();
+        sink.emit_quad_reified_triple(s, p, o, r, kept).unwrap();
+        sink.emit_quad(s, p, o, fresh).unwrap();
+        sink.abort_statement();
+
+        let dataset = sink.into_dataset();
+        assert_eq!(dataset.named.len(), 1, "the statement's new graph is gone");
+        let kept = &dataset.named[&Term::iri("http://ex/kept")];
+        assert_eq!(kept.len(), 1);
+        assert!(kept.reifications().is_empty());
+    }
+
+    #[test]
+    fn a_triple_only_collector_refuses_quads() {
+        let mut sink = GraphCollectorSink::new();
+        assert!(!sink.supports_quads());
+        let s = sink.term_iri("http://ex/s");
+        // Past the trait default's debug_assert: the override itself refuses.
+        assert!(sink.named_graph(s).is_err());
     }
 
     // =====================================================================
@@ -1019,6 +1454,68 @@ mod tests {
         assert!(
             !minted_label.starts_with(|c: char| c.is_alphanumeric() || c == '_'),
             "a mint that can lex as BLANK_NODE_LABEL can collide: {minted_label}"
+        );
+    }
+
+    /// `into_dataset` relabels every mint, wherever it sits, to a label a
+    /// document can write, stepping past the labels the document used.
+    #[test]
+    fn a_dataset_labels_mints_apart_from_the_documents_labels() {
+        let mut sink = GraphCollectorSink::with_named_graphs();
+        let p = sink.term_iri("http://ex/p");
+        let (b1, b1_1) = (sink.term_blank(Some("b1")), sink.term_blank(Some("b1_1")));
+        let (m1, m2, m3) = (
+            sink.term_blank(None),
+            sink.term_blank(None),
+            sink.term_blank(None),
+        );
+        let nested = sink.term_triple(m2, p, b1).unwrap();
+        sink.emit_triple(m1, p, nested).unwrap();
+        sink.emit_reified_triple(b1, p, b1_1, m2).unwrap();
+        sink.emit_quad(m2, p, m1, m3).unwrap();
+        sink.end_statement();
+
+        let dataset = sink.into_dataset();
+        let blank = Term::blank;
+        let default: Vec<_> = dataset.default.iter().cloned().collect();
+        assert_eq!(
+            default,
+            [Triple::new(
+                blank("b1_2"),
+                Term::iri("http://ex/p"),
+                Term::triple(blank("b2"), Term::iri("http://ex/p"), blank("b1")),
+            )]
+        );
+        assert_eq!(dataset.default.reifications()[0].reifier, blank("b2"));
+        assert_eq!(dataset.default.reifications()[0].triple.o, blank("b1_1"));
+        let named = &dataset.named[&blank("b3")];
+        assert_eq!(named.iter().next().unwrap().s, blank("b2"));
+    }
+
+    /// A blank prefix names the mints, still apart from the document's own
+    /// labels, which stay as written.
+    #[test]
+    fn a_blank_prefix_names_the_mints() {
+        let mut sink = GraphCollectorSink::new().with_blank_prefix("doc");
+        let p = sink.term_iri("http://ex/p");
+        let (written, m1, m2) = (
+            sink.term_blank(Some("doc2")),
+            sink.term_blank(None),
+            sink.term_blank(None),
+        );
+        sink.emit_triple(m1, p, written).unwrap();
+        sink.emit_triple(m2, p, m1).unwrap();
+        sink.end_statement();
+
+        let graph = sink.into_dataset().default;
+        let labels: Vec<_> = graph.iter().map(|t| (t.s.clone(), t.o.clone())).collect();
+        let blank = Term::blank;
+        assert_eq!(
+            labels,
+            [
+                (blank("doc1"), blank("doc2")),
+                (blank("doc2_1"), blank("doc1"))
+            ]
         );
     }
 

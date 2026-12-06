@@ -5,8 +5,7 @@
 //! and verifies the restored ledger is queryable.
 
 use axum::body::Body;
-use fluree_db_api::{GraphDb, LedgerState, Novelty};
-use fluree_db_core::LedgerSnapshot;
+use fluree_db_api::GraphDb;
 use fluree_db_server::config::ServerConfig;
 use fluree_db_server::{routes::build_router, AppState, TelemetryConfig};
 use http::{Request, StatusCode};
@@ -104,8 +103,11 @@ async fn make_archive(state: &Arc<AppState>, src_ledger: &str) -> Vec<u8> {
             { "@id": "ex:bob", "@type": "ex:User", "schema:name": "Bob" }
         ]
     });
-    let db = LedgerSnapshot::genesis(src_ledger);
-    let ledger_state = LedgerState::new(db, Novelty::new(0));
+    let ledger_state = state
+        .fluree
+        .create_ledger(src_ledger)
+        .await
+        .expect("create ledger");
     state
         .fluree
         .insert(ledger_state, &insert)
@@ -156,8 +158,11 @@ async fn import_endpoint_restores_ledger_under_new_name() {
             { "@id": "ex:bob", "@type": "ex:User", "schema:name": "Bob" }
         ]
     });
-    let db = LedgerSnapshot::genesis(src_ledger);
-    let ledger_state = LedgerState::new(db, Novelty::new(0));
+    let ledger_state = state
+        .fluree
+        .create_ledger(src_ledger)
+        .await
+        .expect("create ledger");
     state
         .fluree
         .insert(ledger_state, &insert)
@@ -236,8 +241,11 @@ async fn import_endpoint_rejects_duplicate_name() {
         "@context": {"ex": "http://example.org/ns/"},
         "@id": "ex:x", "ex:v": "1"
     });
-    let db = LedgerSnapshot::genesis(src_ledger);
-    let ledger_state = LedgerState::new(db, Novelty::new(0));
+    let ledger_state = state
+        .fluree
+        .create_ledger(src_ledger)
+        .await
+        .expect("create ledger");
     state
         .fluree
         .insert(ledger_state, &insert)
@@ -917,13 +925,12 @@ async fn discovery_advertises_source_upload_when_presign_enabled() {
 }
 
 #[tokio::test]
-async fn source_upload_with_relationships_seals_annotation_arena() {
+async fn source_upload_with_relationships_imports_annotated_edges() {
     let (_tmp, state) = presign_test_state().await;
     let dst = "src-cypher-rel/data:main";
 
     // Relationship CREATEs reify edges (EdgePolicy::Annotated default), so the
-    // imported ledger carries f:reifies* facts; the post-import reindex must
-    // leave a sealed annotation arena, not scan-fallback.
+    // imported ledger carries annotations.
     let cypher = br#"CREATE (:Person {name: "Alice"});
 CREATE (:Person {name: "Bob"});
 MATCH (a:Person {name: "Alice"}), (b:Person {name: "Bob"}) CREATE (a)-[:KNOWS {since: 2020}]->(b);
@@ -945,15 +952,11 @@ MATCH (a:Person {name: "Alice"}), (b:Person {name: "Bob"}) CREATE (a)-[:KNOWS {s
     assert_eq!(
         final_status["result"]["root_id"].as_str(),
         expected_root.as_deref(),
-        "job result must return the post-seal nameservice root"
+        "job result must return the nameservice root"
     );
     assert!(
         handle.snapshot.has_annotations,
         "imported ledger carries annotations"
-    );
-    assert!(
-        handle.snapshot.annotation_index.is_some(),
-        "post-import reindex must seal the annotation arena"
     );
 
     // The relationship is queryable through the Cypher surface.

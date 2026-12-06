@@ -37,7 +37,7 @@ fn data() -> Value {
 /// from a published index.
 async fn load(ledger_id: &str, storage: Storage) -> (MemoryFluree, MemoryLedger) {
     let (writer, reader) = instances_sharing_storage();
-    let ledger = genesis_ledger(&writer, ledger_id);
+    let ledger = genesis_ledger(&writer, ledger_id).await;
     writer.insert(ledger, &data()).await.expect("seed");
     if let Storage::Indexed = storage {
         rebuild_and_publish_index(&writer, ledger_id).await;

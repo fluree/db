@@ -15,7 +15,7 @@ use serde_json::json;
 #[tokio::test]
 async fn sparql_rule_grandparent() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-grandparent");
+    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-grandparent").await;
 
     let rule_data = json!({
         "@context": { "f": "https://ns.flur.ee/db#" },
@@ -66,7 +66,7 @@ async fn sparql_rule_grandparent() {
 #[tokio::test]
 async fn sparql_rule_with_filter() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-filter");
+    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-filter").await;
 
     let rule_data = json!({
         "@context": { "f": "https://ns.flur.ee/db#" },
@@ -125,7 +125,7 @@ async fn sparql_rule_with_filter() {
 #[tokio::test]
 async fn sparql_rule_unsupported_construct_rejected_loudly() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-unsupported");
+    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-unsupported").await;
 
     let rule_data = json!({
         "@context": { "f": "https://ns.flur.ee/db#" },
@@ -184,7 +184,7 @@ async fn sparql_rule_unsupported_construct_rejected_loudly() {
 #[tokio::test]
 async fn sparql_rule_literal_bound_predicate_variable_does_not_abort_other_rules() {
     let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-literal-pred");
+    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-literal-pred").await;
 
     let rule_data = json!({
         "@context": { "f": "https://ns.flur.ee/db#" },
@@ -259,7 +259,7 @@ async fn sparql_rule_head_with_annotation_or_missing_graph_rejected() {
         ),
     ] {
         let fluree = FlureeBuilder::memory().build_memory();
-        let ledger0 = genesis_ledger(&fluree, &format!("datalog/sparql-head-{name}"));
+        let ledger0 = genesis_ledger(&fluree, &format!("datalog/sparql-head-{name}")).await;
         let rule_data = json!({
             "@context": { "f": "https://ns.flur.ee/db#" },
             "@id": format!("http://example.org/{name}"),
@@ -293,6 +293,41 @@ async fn sparql_rule_head_with_annotation_or_missing_graph_rejected() {
             "{name}: {message}"
         );
     }
+}
+
+#[tokio::test]
+async fn sparql_rule_head_with_triple_term_rejected() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "datalog/sparql-head-term").await;
+    let rule_data = json!({
+        "@context": { "f": "https://ns.flur.ee/db#" },
+        "@id": "http://example.org/termHead",
+        "f:rule": {
+            "@type": "https://ns.flur.ee/db#sparql",
+            "@value": "PREFIX ex: <http://example.org/> \
+                       CONSTRUCT { ?x ex:derived <<( ?x ex:a ?y )>> } WHERE { ?x ex:a ?y }"
+        }
+    });
+    let ledger = fluree.insert(ledger0, &rule_data).await.unwrap().ledger;
+    let data = json!({
+        "@context": { "ex": "http://example.org/" },
+        "@graph": [ {"@id": "ex:thing", "ex:a": 1} ]
+    });
+    let ledger = fluree.insert(ledger, &data).await.unwrap().ledger;
+    let q = json!({
+        "@context": { "ex": "http://example.org/" },
+        "select": "?x",
+        "where": {"@id": "?x", "ex:derived": "?y"},
+        "reasoning": "datalog"
+    });
+    let err = support::query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect_err("a rule head cannot write a triple term");
+    let message = err.to_string();
+    assert!(
+        message.contains("termHead") && message.contains("triple term"),
+        "{message}"
+    );
 }
 
 /// A write evaluates no reasoning. An update whose where names a fact only a
