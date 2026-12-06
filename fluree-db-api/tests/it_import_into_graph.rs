@@ -1570,3 +1570,96 @@ async fn an_index_publish_failure_leaves_the_import_published() {
     want.sort();
     assert_eq!(statements(&c.other()).await, want);
 }
+
+/// A graph imported over a fresh bulk import numbers its strings above the
+/// import's, out of order with them. `ORDER BY` orders the graph's strings,
+/// and the default graph's after a write reuses one of them, by their text:
+/// straight after the graph import, and after a write indexed incrementally
+/// over the root it spliced.
+#[tokio::test]
+async fn a_graph_import_over_a_bulk_import_orders_its_strings() {
+    const BASE: &str = r#"
+@prefix ex: <http://example.org/> .
+ex:b ex:name "b" . ex:d ex:name "d" . ex:f ex:name "f" .
+ex:h ex:name "h" . ex:m ex:name "m" .
+"#;
+    const NAMED: &str = r#"
+@prefix ex: <http://example.org/> .
+ex:ga ex:name "a" . ex:gm ex:name "m" . ex:gc ex:name "c" .
+ex:gz ex:name "z" . ex:ge ex:name "e" .
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_dir(&[("base.ttl", BASE)]);
+    let fluree = fluree_at(dir.path());
+    fluree
+        .create(LEDGER)
+        .import(source.path())
+        .threads(1)
+        .memory_budget_mb(256)
+        .execute()
+        .await
+        .expect("bulk import");
+    import_into_graph(&fluree, &[("g.ttl", NAMED)], GRAPH)
+        .await
+        .expect("graph import");
+
+    let names = |graph: Option<&'static str>, order: &'static str| {
+        let fluree = fluree_at(dir.path());
+        async move {
+            let pattern = match graph {
+                Some(g) => format!("GRAPH <{LEDGER}#{g}> {{ ?s ex:name ?n }}"),
+                None => "?s ex:name ?n".to_string(),
+            };
+            let query = format!(
+                "PREFIX ex: <{EX}> SELECT ?n FROM <{LEDGER}> FROM NAMED <{LEDGER}#{GRAPH}> \
+                 WHERE {{ {pattern} }} ORDER BY {order}"
+            );
+            let ledger = fluree.ledger(LEDGER).await.expect("load");
+            let json = fluree
+                .query_connection_sparql(&query)
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"))
+                .to_sparql_json(&ledger.snapshot)
+                .expect("sparql json");
+            json["results"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .iter()
+                .map(|row| row["n"]["value"].as_str().expect("name").to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let s = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+
+    assert_eq!(
+        names(Some(GRAPH), "?n").await,
+        s(&["a", "c", "e", "m", "z"])
+    );
+    assert_eq!(
+        names(Some(GRAPH), "DESC(?n) LIMIT 3").await,
+        s(&["z", "m", "e"])
+    );
+
+    let ledger = fluree.ledger(LEDGER).await.unwrap();
+    fluree
+        .insert(
+            ledger,
+            &json!({"@context": {"ex": EX}, "@graph": [
+                {"@id": "ex:aa", "ex:name": "aa"},
+                {"@id": "ex:c", "ex:name": "c"},
+                {"@id": "ex:n", "ex:name": "n"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    support::build_incrementally_and_publish_index(&fluree, LEDGER).await;
+
+    assert_eq!(
+        names(Some(GRAPH), "?n").await,
+        s(&["a", "c", "e", "m", "z"])
+    );
+    assert_eq!(
+        names(None, "?n").await,
+        s(&["aa", "b", "c", "d", "f", "h", "m", "n"])
+    );
+}

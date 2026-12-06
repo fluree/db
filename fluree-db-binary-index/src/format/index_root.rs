@@ -806,6 +806,16 @@ impl IndexRoot {
         }
     }
 
+    /// Before a write adds strings to the dictionary out of order (an
+    /// incremental build, an import into a named graph): the ids so far keep
+    /// their order, recorded in [`Self::import_ordered_string_ids`], and the
+    /// flag that every id is ordered clears. Called before
+    /// `string_watermark` moves.
+    pub fn freeze_ordered_string_ids(&mut self) {
+        self.import_ordered_string_ids = self.ordered_string_ids();
+        self.lex_sorted_string_ids = false;
+    }
+
     /// Whether the root carries [`Self::import_ordered_string_ids`].
     fn writes_ordered_string_ids(&self) -> bool {
         !self.lex_sorted_string_ids && self.import_ordered_string_ids != 0
