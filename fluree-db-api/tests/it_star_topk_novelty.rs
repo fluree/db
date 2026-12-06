@@ -37,7 +37,8 @@ ex:q ex:kind ex:Q ; ex:feature ex:f1 ; ex:n 80 ; ex:label "q" .
 
 /// Written after the index, in two commits. The second's `ex:feature` rows
 /// sort differently by subject and by object (`a` before `new`, `f1` before
-/// `f2`).
+/// `f2`). `seven`'s label is a number, which the fast path leaves to the
+/// general pipeline.
 const TAIL: [&str; 2] = [
     r#"PREFIX ex: <http://example.org/>
        DELETE { ex:a ex:feature ex:f1 . ex:b ex:n 30 . ex:c ex:label "c" . ex:d ex:kind ex:K }
@@ -48,6 +49,8 @@ const TAIL: [&str; 2] = [
          ex:new ex:kind ex:K ; ex:feature ex:f1 , ex:f9 ; ex:n 90 ; ex:label "0 new" .
          ex:e ex:label "e2"@en .
          ex:a ex:feature ex:f2 .
+         ex:seven ex:kind ex:K ; ex:feature ex:f3 ; ex:n 25 ; ex:label 7 .
+         ex:c ex:feature ex:f3 .
        }"#,
 ];
 
@@ -60,6 +63,9 @@ struct Case {
     bound: i64,
     limit: usize,
     expected: &'static [&'static str],
+    /// Whether the star top-k path answers, rather than declining to the
+    /// general pipeline.
+    fast_path: bool,
 }
 
 fn cases() -> Vec<Case> {
@@ -74,6 +80,7 @@ fn cases() -> Vec<Case> {
             bound: 10,
             limit: 10,
             expected: &["0 new", "e", "e2", "m", "n", "zc"],
+            fast_path: true,
         },
         Case {
             name: "the limit cuts the merged order",
@@ -82,6 +89,7 @@ fn cases() -> Vec<Case> {
             bound: 10,
             limit: 2,
             expected: &["0 new", "e"],
+            fast_path: true,
         },
         Case {
             name: "a bound between an indexed value and its novelty replacement",
@@ -90,6 +98,7 @@ fn cases() -> Vec<Case> {
             bound: 65,
             limit: 10,
             expected: &["0 new", "m"],
+            fast_path: true,
         },
         Case {
             name: "an object IRI only novelty holds",
@@ -98,6 +107,7 @@ fn cases() -> Vec<Case> {
             bound: 10,
             limit: 10,
             expected: &["0 new"],
+            fast_path: true,
         },
         Case {
             name: "two constraints, one untouched by novelty",
@@ -109,6 +119,16 @@ fn cases() -> Vec<Case> {
             bound: 10,
             limit: 10,
             expected: &["e", "e2"],
+            fast_path: true,
+        },
+        Case {
+            name: "a label that isn't a string",
+            constraints: "?s ex:feature ex:f3 .",
+            jsonld: json!([{"@id": "?s", "ex:feature": {"@id": "ex:f3"}}]),
+            bound: 10,
+            limit: 10,
+            expected: &["7", "zc"],
+            fast_path: false,
         },
     ]
 }
@@ -121,6 +141,7 @@ fn labels(rows: &Value) -> Vec<String> {
             let label = row.as_array().expect("row").last().expect("label");
             match label {
                 Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
                 other => other["@value"].as_str().expect("label text").to_string(),
             }
         })
@@ -253,7 +274,7 @@ async fn star_top_k_merges_novelty_and_matches_the_general_pipeline() {
                         ));
                     }
                 }
-                let expected_fired = if disabled { 0 } else { 2 };
+                let expected_fired = if disabled || !case.fast_path { 0 } else { 2 };
                 if fired != expected_fired {
                     failures.push(format!(
                         "{state}, fast paths off = {disabled}: {}: `{TOP_K}` served {fired} \
