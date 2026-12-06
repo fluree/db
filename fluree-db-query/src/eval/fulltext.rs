@@ -18,7 +18,6 @@
 //!   (e.g., novelty-only data not yet indexed, or Binding::Lit without p_id).
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use once_cell::sync::Lazy;
@@ -61,7 +60,7 @@ const ANALYZER_VERSION: u8 = 1;
 /// Novelty delta for a single (g_id, p_id) fulltext predicate.
 ///
 /// Built by scanning overlay flakes and analyzing @fulltext strings.
-/// Cached per (epoch, to_t, g_id, p_id, analyzer_version).
+/// Cached per read state, predicate, language and analyzer version.
 struct NoveltyFulltextDelta {
     /// Precomputed delta_df per term: net change in document frequency.
     /// Built once during delta construction; O(1) lookup at scoring time.
@@ -85,48 +84,15 @@ struct NoveltyDocEntry {
 // Novelty delta cache
 // =============================================================================
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct NoveltyCacheKey {
-    /// Hash of the ledger ID — discriminates across ledgers sharing the process.
-    ledger_id_hash: u64,
-    /// The binary store's process-unique id. A ledger dropped and created
-    /// again under its name restarts its epoch and `t`, but not its store.
-    store_id: u64,
-    epoch: u64,
-    to_t: i64,
-    g_id: fluree_db_core::GraphId,
+    /// The graph, index, overlay and `t` the delta is built from.
+    state: fluree_db_core::ReadState,
     p_id: u32,
     /// Arena bucket lang_id — deltas are built per (g_id, p_id, lang_id)
     /// because the analyzer and overlay filter both depend on language.
     lang_id: u16,
     analyzer_version: u8,
-}
-
-impl PartialEq for NoveltyCacheKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.ledger_id_hash == other.ledger_id_hash
-            && self.store_id == other.store_id
-            && self.epoch == other.epoch
-            && self.to_t == other.to_t
-            && self.g_id == other.g_id
-            && self.p_id == other.p_id
-            && self.lang_id == other.lang_id
-            && self.analyzer_version == other.analyzer_version
-    }
-}
-impl Eq for NoveltyCacheKey {}
-
-impl Hash for NoveltyCacheKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.ledger_id_hash.hash(state);
-        self.store_id.hash(state);
-        self.epoch.hash(state);
-        self.to_t.hash(state);
-        self.g_id.hash(state);
-        self.p_id.hash(state);
-        self.lang_id.hash(state);
-        self.analyzer_version.hash(state);
-    }
 }
 
 static NOVELTY_CACHE: Lazy<SyncCache<NoveltyCacheKey, Arc<NoveltyFulltextDelta>>> =
@@ -324,7 +290,6 @@ fn get_or_build_delta(
         return None;
     }
     let overlay = ctx.overlay?;
-    let epoch = overlay.epoch();
     let binary_store = ctx.binary_store.as_ref()?;
 
     // Resolve target predicate Sid for overlay filtering
@@ -342,39 +307,30 @@ fn get_or_build_delta(
             .unwrap_or_else(|| "en".to_string())
     };
 
-    // Hash the ledger_id to discriminate across ledgers sharing the process cache.
-    let ledger_id_hash = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        ctx.active_snapshot.ledger_id.hash(&mut h);
-        h.finish()
-    };
-
-    let key = NoveltyCacheKey {
-        ledger_id_hash,
-        store_id: binary_store.store_id(),
-        epoch,
-        to_t: ctx.to_t,
-        g_id,
-        p_id,
-        lang_id,
-        analyzer_version: ANALYZER_VERSION,
-    };
-
-    let dict_novelty = ctx.dict_novelty.clone();
-    let store = Arc::clone(binary_store);
     let to_t = ctx.to_t;
-
-    Some(NOVELTY_CACHE.get_with(key, || {
+    let build = || {
         Arc::new(build_novelty_delta(
             overlay,
-            &store,
-            dict_novelty.as_deref(),
+            binary_store,
+            ctx.dict_novelty.as_deref(),
             g_id,
             &target_p_sid,
             to_t,
             &bucket_lang_tag,
         ))
-    }))
+    };
+    // The binary store is the snapshot's, which the state names by its root.
+    let db = fluree_db_core::GraphDbRef::new(ctx.active_snapshot, g_id, overlay, to_t);
+    let Ok(state) = fluree_db_core::ReadState::of(db) else {
+        return Some(build());
+    };
+    let key = NoveltyCacheKey {
+        state,
+        p_id,
+        lang_id,
+        analyzer_version: ANALYZER_VERSION,
+    };
+    Some(NOVELTY_CACHE.get_with(key, build))
 }
 
 // =============================================================================
@@ -535,19 +491,12 @@ impl PreparedFulltextQuery {
     }
 }
 
-/// Cache key for prepared per-query scoring state.
-///
-/// `store_id` is the process-unique `BinaryIndexStore` instance id — it
-/// changes on every store reload/rebuild, so prepared term ids can never
-/// outlive the arena whose term dictionary they index into. `epoch`/`to_t`
-/// invalidate on novelty change (they parameterize the delta baked into the
-/// IDF weights).
+/// Cache key for prepared per-query scoring state: the read state names the
+/// arena whose term ids it holds and the novelty delta baked into its IDF
+/// weights.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PreparedKey {
-    store_id: u64,
-    epoch: u64,
-    to_t: i64,
-    g_id: fluree_db_core::GraphId,
+    state: fluree_db_core::ReadState,
     p_id: u32,
     lang_id: u16,
     analyzer_version: u8,
@@ -557,11 +506,25 @@ struct PreparedKey {
 static PREPARED_CACHE: Lazy<SyncCache<PreparedKey, Arc<PreparedFulltextQuery>>> =
     Lazy::new(|| SyncCache::builder().max_capacity(64).build());
 
+/// What the one-slot memo compares on every row. The store's process-unique
+/// id and the overlay's content version tell states apart as the read state
+/// does, with no digest to compute per row.
+#[derive(PartialEq, Eq)]
+struct RowProbe {
+    store_id: u64,
+    content_version: u64,
+    to_t: i64,
+    g_id: fluree_db_core::GraphId,
+    p_id: u32,
+    lang_id: u16,
+    query: Arc<str>,
+}
+
 thread_local! {
     /// One-slot memo in front of `PREPARED_CACHE`: rows arrive in long runs
     /// of the same `(bucket, query)`, so consecutive hits skip the moka
     /// probe (and its key hash of the query string) entirely.
-    static LAST_PREPARED: std::cell::RefCell<Option<(PreparedKey, Arc<PreparedFulltextQuery>)>> =
+    static LAST_PREPARED: std::cell::RefCell<Option<(RowProbe, Arc<PreparedFulltextQuery>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -575,30 +538,7 @@ fn get_or_prepare(
     lang_id: u16,
     query_str: &Arc<str>,
 ) -> Arc<PreparedFulltextQuery> {
-    let key = PreparedKey {
-        store_id: ctx.binary_store.as_ref().map(|s| s.store_id()).unwrap_or(0),
-        epoch: ctx
-            .overlay
-            .map(fluree_db_core::OverlayProvider::epoch)
-            .unwrap_or(0),
-        to_t: ctx.to_t,
-        g_id,
-        p_id,
-        lang_id,
-        analyzer_version: ANALYZER_VERSION,
-        query: Arc::clone(query_str),
-    };
-
-    if let Some(hit) = LAST_PREPARED.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, v)| Arc::clone(v))
-    }) {
-        return hit;
-    }
-
-    let prepared = PREPARED_CACHE.get_with(key.clone(), || {
+    let prepare = || {
         // Bucket's BCP-47 tag → analyzer; same choice that built the arena.
         let bucket_tag: String = ctx
             .binary_store
@@ -614,10 +554,47 @@ fn get_or_prepare(
             language,
             stems,
         ))
-    });
+    };
+    let overlay = ctx.overlay();
+    let Some(content_version) = overlay.content_version() else {
+        return prepare();
+    };
+    let probe = RowProbe {
+        store_id: ctx.binary_store.as_ref().map_or(0, |s| s.store_id()),
+        content_version,
+        to_t: ctx.to_t,
+        g_id,
+        p_id,
+        lang_id,
+        query: Arc::clone(query_str),
+    };
+    if let Some(hit) = LAST_PREPARED.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(last, _)| *last == probe)
+            .map(|(_, v)| Arc::clone(v))
+    }) {
+        return hit;
+    }
+
+    let db = fluree_db_core::GraphDbRef::new(ctx.active_snapshot, g_id, overlay, ctx.to_t);
+    let prepared = match fluree_db_core::ReadState::of(db) {
+        Ok(state) => {
+            let key = PreparedKey {
+                state,
+                p_id,
+                lang_id,
+                analyzer_version: ANALYZER_VERSION,
+                query: Arc::clone(query_str),
+            };
+            PREPARED_CACHE.get_with(key, prepare)
+        }
+        // Not kept across queries, but the probe is still exact across rows.
+        Err(_) => prepare(),
+    };
 
     LAST_PREPARED.with(|slot| {
-        *slot.borrow_mut() = Some((key, Arc::clone(&prepared)));
+        *slot.borrow_mut() = Some((probe, Arc::clone(&prepared)));
     });
     prepared
 }

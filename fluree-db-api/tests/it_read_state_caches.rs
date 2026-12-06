@@ -292,6 +292,76 @@ async fn a_rebased_branch_compiles_its_own_shapes() {
     assert!(after.contains("name: String!"), "{after}");
 }
 
+/// A staged view reports the overlay epoch its base reports once a commit
+/// lands at its `t`, whichever transaction that commit holds.
+#[tokio::test]
+async fn a_commit_at_a_staged_views_t_scores_with_its_own_novelty() {
+    fn doc(id: &str, text: &str) -> serde_json::Value {
+        json!({
+            "@context": {"ex": "http://example.org/"},
+            "@id": id,
+            "ex:content": {"@value": text, "@type": "@fulltext"}
+        })
+    }
+    async fn indexed(fluree: &MemoryFluree, id: &str) -> fluree_db_api::LedgerState {
+        let ledger = genesis_ledger(fluree, id).await;
+        fluree
+            .insert(ledger, &doc("ex:one", "bananas grow in warm places"))
+            .await
+            .expect("seed");
+        fluree
+            .reindex(id, ReindexOptions::default())
+            .await
+            .expect("reindex");
+        fluree.ledger(id).await.expect("reload")
+    }
+    async fn scores(fluree: &MemoryFluree, db: &GraphDb) -> serde_json::Value {
+        let query = json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": ["?doc", "?score"],
+            "where": [
+                {"@id": "?doc", "ex:content": "?content"},
+                ["bind", "?score", "(fulltext ?content \"banana\")"],
+                ["filter", "(> ?score 0)"]
+            ],
+            "orderBy": "?doc"
+        });
+        db.query(fluree)
+            .jsonld(&query)
+            .execute_formatted()
+            .await
+            .expect("query")
+    }
+    let fluree = FlureeBuilder::memory().build_memory();
+    let reference = indexed(&fluree, "state/fulltext-reference:main").await;
+    let reference = fluree
+        .insert(reference, &doc("ex:two", "banana"))
+        .await
+        .expect("commit")
+        .ledger;
+    let expected = scores(&fluree, &GraphDb::from_ledger_state(&reference)).await;
+
+    let base = indexed(&fluree, "state/fulltext:main").await;
+    let staged = fluree
+        .stage_owned(base.clone())
+        .insert(&doc("ex:two", "a banana and an apple and a pear"))
+        .stage()
+        .await
+        .expect("stage");
+    let preview = GraphDb::from_staged(&staged).expect("staged view");
+    scores(&fluree, &preview).await;
+    let committed = fluree
+        .insert(base, &doc("ex:two", "banana"))
+        .await
+        .expect("commit")
+        .ledger;
+
+    assert_eq!(
+        scores(&fluree, &GraphDb::from_ledger_state(&committed)).await,
+        expected
+    );
+}
+
 /// Two graphs of one ledger state differ in nothing but the graph.
 #[tokio::test]
 async fn each_graph_of_a_state_derives_its_own_facts() {
