@@ -70,10 +70,13 @@ Give `--root`, one or more `--table`, or both.
 | `--azure-client-id <ID>` | Service principal (application) client id |
 | `--azure-client-secret-env <VAR>` | Environment variable holding the client secret, read by the process that reads the tables. The secret is not stored |
 | `--azure-client-secret <SECRET>` | Literal client secret. Stored with the graph source; prefer the option above |
+| `--azure-client-certificate-env <VAR>` | Environment variable holding the PEM text of the certificate and its unencrypted RSA private key, for a principal that signs in with a certificate. Not stored |
+| `--azure-client-certificate-file <PATH>` | PEM file holding the same. Its text is stored with the graph source; prefer the option above. Refused with `--remote`: a server takes the certificate only from its own environment |
 
-Give the tenant, the client id and one of the two secret options together, or
-none of them to use ambient credentials. With `--remote`, the server must list
-the `--azure-client-secret-env` variable in
+Give the tenant, the client id and one of the secret or certificate options
+together, or none of them to use ambient credentials. With `--remote`, the
+server must list the `--azure-client-secret-env` or
+`--azure-client-certificate-env` variable in
 [`FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS`](../operations/configuration.md#iceberg--r2rml-graph-source-tuning). See
 [Credentials](../graph-sources/delta.md#credentials).
 

@@ -44,6 +44,10 @@ pub struct QueryPolicyExecutor<'a> {
     /// the very subjects the transaction is introducing. Falls back to
     /// `snapshot` when absent.
     pub post_snapshot: Option<&'a LedgerSnapshot>,
+    /// The terms of the write being judged, when it registers namespaces
+    /// `snapshot` has no code for. Conditions are lowered, and their
+    /// bound values named, through these.
+    pub staged_terms: Option<&'a crate::parse::StagedTerms<'a>>,
 }
 
 impl<'a> QueryPolicyExecutor<'a> {
@@ -57,6 +61,7 @@ impl<'a> QueryPolicyExecutor<'a> {
             post_overlay: None,
             post_to_t: snapshot.t,
             post_snapshot: None,
+            staged_terms: None,
         }
     }
 
@@ -74,6 +79,7 @@ impl<'a> QueryPolicyExecutor<'a> {
             post_overlay: None,
             post_to_t: to_t,
             post_snapshot: None,
+            staged_terms: None,
         }
     }
 
@@ -99,6 +105,29 @@ impl<'a> QueryPolicyExecutor<'a> {
     pub fn with_post_state_snapshot(mut self, snapshot: &'a LedgerSnapshot) -> Self {
         self.post_snapshot = Some(snapshot);
         self
+    }
+
+    /// Name conditions' terms as the write being judged encodes them.
+    pub fn with_staged_terms(mut self, terms: &'a crate::parse::StagedTerms<'a>) -> Self {
+        self.staged_terms = Some(terms);
+        self
+    }
+
+    /// The encoder conditions are lowered with.
+    fn terms(&self) -> &(dyn crate::parse::IriEncoder + Sync) {
+        match self.staged_terms {
+            Some(terms) => terms,
+            None => self.snapshot,
+        }
+    }
+
+    /// The IRI a bound term is passed to a condition as.
+    fn term_iri(&self, sid: &fluree_db_core::Sid) -> String {
+        match self.staged_terms {
+            Some(terms) => terms.decode_sid(sid),
+            None => self.snapshot.decode_sid(sid),
+        }
+        .unwrap_or_else(|| sid.name.to_string())
     }
 }
 
@@ -344,10 +373,7 @@ impl QueryPolicyExecutor<'_> {
             } else {
                 match value {
                     FlakeValue::Ref(sid) => {
-                        let iri = self
-                            .snapshot
-                            .decode_sid(sid)
-                            .unwrap_or_else(|| sid.name.to_string());
+                        let iri = self.term_iri(sid);
                         serde_json::Value::String(iri)
                     }
                     FlakeValue::String(s) => serde_json::Value::String(s.clone()),
@@ -363,7 +389,7 @@ impl QueryPolicyExecutor<'_> {
         }
 
         let mut vars = VarRegistry::new();
-        let patterns = (support.lower_policy_query)(source, self.snapshot, &mut vars, &params)
+        let patterns = (support.lower_policy_query)(source, self.terms(), &mut vars, &params)
             .map_err(|e| fluree_db_policy::PolicyError::QueryExecution {
                 message: format!("Failed to lower Cypher policy query: {e}"),
             })?;
@@ -426,10 +452,7 @@ impl QueryPolicyExecutor<'_> {
                 match value {
                     FlakeValue::Ref(sid) => {
                         // Decode SID to IRI for JSON representation
-                        let iri = self
-                            .snapshot
-                            .decode_sid(sid)
-                            .unwrap_or_else(|| sid.name.to_string());
+                        let iri = self.term_iri(sid);
                         serde_json::json!({"@id": iri})
                     }
                     FlakeValue::String(s) => serde_json::Value::String(s.clone()),
@@ -476,7 +499,7 @@ impl QueryPolicyExecutor<'_> {
             vars.get_or_insert(var_name);
         }
 
-        let parsed = crate::parse::parse_query(&query_json, self.snapshot, &mut vars, None)
+        let parsed = crate::parse::parse_query(&query_json, &self.terms(), &mut vars, None)
             .map_err(|e| fluree_db_policy::PolicyError::QueryExecution {
                 message: format!("Failed to parse policy query: {e}"),
             })?;
@@ -527,7 +550,7 @@ impl QueryPolicyExecutor<'_> {
 
         let mut vars = VarRegistry::new();
         let mut patterns =
-            (support.lower_policy_query)(source, self.snapshot, &mut vars).map_err(|e| {
+            (support.lower_policy_query)(source, self.terms(), &mut vars).map_err(|e| {
                 fluree_db_policy::PolicyError::QueryExecution {
                     message: format!("Failed to parse SPARQL policy query: {e}"),
                 }

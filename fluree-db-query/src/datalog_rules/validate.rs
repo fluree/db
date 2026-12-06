@@ -113,7 +113,26 @@ fn negation_safety(
                 negation_safety(inner, &HashSet::new(), vars, rule)?;
             }
             Pattern::Subquery(sub) => negation_safety(&sub.patterns, &HashSet::new(), vars, rule)?,
-            _ => {}
+            // `walk_patterns` refuses a body holding one of these, or an
+            // `EXISTS` in a BIND or UNWIND.
+            Pattern::Optional(_)
+            | Pattern::Minus(_)
+            | Pattern::Service(_)
+            | Pattern::Bind { .. }
+            | Pattern::Unwind { .. } => {}
+            // Not checked: a negation written in an annotation's body.
+            Pattern::EdgeAnnotation { .. } => {}
+            Pattern::Triple(_)
+            | Pattern::ListView(_)
+            | Pattern::Values { .. }
+            | Pattern::PropertyPath(_)
+            | Pattern::TermComponents(_)
+            | Pattern::ShortestPath(_)
+            | Pattern::IndexSearch(_)
+            | Pattern::VectorSearch(_)
+            | Pattern::R2rml(_)
+            | Pattern::GeoSearch(_)
+            | Pattern::S2Search(_) => {}
         }
         if negated.is_empty() {
             continue;

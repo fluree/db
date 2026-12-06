@@ -340,7 +340,6 @@ pub fn value_counts_for_root(
     snapshot: &fluree_db_core::LedgerSnapshot,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<fluree_db_core::stats_view::ValueCountsByPredicate>> {
-    static RECENT: RecentRoots = RecentRoots::new();
     let stats = snapshot.stats.as_deref()?;
     let graphs = stats.graphs.as_deref()?;
     if !graphs
@@ -356,8 +355,18 @@ pub fn value_counts_for_root(
         key.update(snapshot.ledger_id.as_str().as_bytes());
         key.update(&[0]);
         key.update(root.as_cid().hash().digest());
-        Some(RECENT.get_or_build(key.digest128(), || decode_value_counts(graphs, store)))
+        Some(
+            RECENT_VALUE_COUNTS
+                .get_or_build(key.digest128(), || decode_value_counts(graphs, store)),
+        )
     })
+}
+
+static RECENT_VALUE_COUNTS: RecentRoots = RecentRoots::new();
+
+/// Drop the decoded value tables kept for recent roots.
+pub(crate) fn clear_recent_value_counts() {
+    RECENT_VALUE_COUNTS.slots.lock().clear();
 }
 
 /// A few recent roots' decoded value tables, most recent last.

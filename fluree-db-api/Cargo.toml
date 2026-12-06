@@ -652,6 +652,12 @@ path = "tests/it_upsert_skip_fires.rs"
 name = "it_delete_witness_routing"
 path = "tests/it_delete_witness_routing.rs"
 
+# Own binary: asserts the absence of a COUNT lane's routing stamp through the
+# thread-local span capture.
+[[test]]
+name = "it_count_lane_routing"
+path = "tests/it_count_lane_routing.rs"
+
 # Standalone (NOT in grp_ledger): sets FLUREE_MAX_GRAPH_SCAN_FLAKES to exercise
 # the whole-graph-scan cap, then clears it. The limit is read from the process
 # env per scan and has no programmatic override, so a grouped binary — whose

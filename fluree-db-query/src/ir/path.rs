@@ -314,16 +314,18 @@ pub struct PathNodeFilter {
 }
 
 impl ShortestPathPattern {
-    /// Endpoint variables this pattern touches (bound-input or, for an
-    /// `Enumerate` end, produced). Used for join-variable counting.
+    /// Variables mentioned in this pattern: its endpoint variables and the
+    /// path it binds. The node filter's predicate reads only its own
+    /// iteration variable, which is no variable of the row.
     pub fn referenced_vars(&self) -> Vec<VarId> {
-        let mut vars = Vec::with_capacity(2);
+        let mut vars = Vec::with_capacity(3);
         if let Ref::Var(v) = &self.start {
             vars.push(*v);
         }
         if let Ref::Var(v) = &self.end {
             vars.push(*v);
         }
+        vars.push(self.path_var);
         vars
     }
 
