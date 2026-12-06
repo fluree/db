@@ -1058,7 +1058,8 @@ fn detect_sum_strlen_group_concat_subquery(query: &Query) -> Option<(Ref, Arc<st
     let Term::Var(o_var) = &tp.o else {
         return None;
     };
-    if tp.dtc.is_some() {
+    // `?s <p> ?s` keeps only self-loops; the fused fold reads the whole predicate.
+    if tp.dtc.is_some() || s_var == o_var {
         return None;
     }
     if *sq_group_by.first() != *s_var {

@@ -57,10 +57,10 @@ const DTC_DATA: &str = r#"
 <http://ex/i2> <http://ex/amount> "20"^^<http://www.w3.org/2001/XMLSchema#positiveInteger> .
 "#;
 
-/// Every fast-path site that answers from per-predicate or whole-permutation
-/// metadata, and therefore may serve only a triple whose subject and object are
-/// distinct free variables. Names are the `FastPathOperator` labels the engine
-/// stamps.
+/// Every fast-path site that answers without comparing a pattern's positions —
+/// from per-predicate or whole-permutation metadata, or a fused fold over one
+/// predicate — and therefore may serve only patterns whose variables are
+/// distinct. Names are the `FastPathOperator` labels the engine stamps.
 const GUARDED_SITES: &[&str] = &[
     "COUNT rows",
     "COUNT rows numeric compare",
@@ -74,6 +74,7 @@ const GUARDED_SITES: &[&str] = &[
     "SUM(ABS)",
     "COUNT by predicate (directory)",
     "COUNT class-property",
+    "SUM(STRLEN(GROUP_CONCAT))",
 ];
 
 /// What the engine's fast-path stamps must show for a case.
@@ -231,6 +232,14 @@ fn cases() -> Vec<Case> {
             expected: "n=2",
             routing: NoGuardedSite,
         },
+        Case {
+            name: "SUM(STRLEN(GROUP_CONCAT)) {?s label ?s}",
+            sparql: "SELECT (SUM(?len) AS ?n) WHERE { \
+                     { SELECT (GROUP_CONCAT(?s) AS ?cat) WHERE { ?s <http://ex/label> ?s } \
+                     GROUP BY ?s } BIND(STRLEN(?cat) AS ?len) }",
+            expected: "=generic",
+            routing: NoGuardedSite,
+        },
         // ---- shapes that were already correct via unrelated gates and must
         // stay correct (the fix must not perturb them).
         Case {
@@ -322,6 +331,14 @@ fn cases() -> Vec<Case> {
                      ?s <http://ex/rel> ?o }",
             expected: "n=5",
             routing: MustFire("COUNT class-property"),
+        },
+        Case {
+            name: "CTRL SUM(STRLEN(GROUP_CONCAT)) {?s label ?o}",
+            sparql: "SELECT (SUM(?len) AS ?n) WHERE { \
+                     { SELECT (GROUP_CONCAT(?o) AS ?cat) WHERE { ?s <http://ex/label> ?o } \
+                     GROUP BY ?s } BIND(STRLEN(?cat) AS ?len) }",
+            expected: "n=9",
+            routing: MustFire("SUM(STRLEN(GROUP_CONCAT))"),
         },
     ]
 }
