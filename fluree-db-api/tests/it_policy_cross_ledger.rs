@@ -1867,6 +1867,9 @@ async fn a_write_reads_its_constraints_at_its_policys_model_version() {
 enum WriteLane {
     JsonLd,
     Turtle,
+    /// The JSON-LD write as the second operation of a `Transaction` whose
+    /// first registers `http://hr.example/`.
+    SecondOperation,
 }
 
 /// One write to `data_id` under the policy `opts` and the ledger's config
@@ -1878,6 +1881,25 @@ async fn write_under_policy(
     lane: WriteLane,
     (jsonld, turtle): (&serde_json::Value, &str),
 ) -> fluree_db_api::Result<()> {
+    if let WriteLane::SecondOperation = lane {
+        use fluree_db_api::{CommitOpts, TransactionOptions, TxnOperation};
+        let mut txn = fluree
+            .begin_transaction(
+                data_id,
+                TransactionOptions {
+                    governance: opts.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        txn.stage(TxnOperation::Insert(json!({
+            "@id": "http://example.org/ns/seed2",
+            "http://hr.example/other": 1
+        })))
+        .await?;
+        txn.stage(TxnOperation::Insert(jsonld.clone())).await?;
+        return txn.commit(CommitOpts::default()).await.map(|_| ());
+    }
     let data = fluree.ledger(data_id).await.expect("D");
     let policy = fluree_db_api::build_transact_policy_context(
         fluree,
@@ -1896,6 +1918,7 @@ async fn write_under_policy(
     let write = match lane {
         WriteLane::JsonLd => write.insert(jsonld),
         WriteLane::Turtle => write.insert_turtle(turtle),
+        WriteLane::SecondOperation => unreachable!("staged as a Transaction above"),
     };
     write.policy(policy).commit().await.map(|_| ())
 }
@@ -1963,7 +1986,11 @@ async fn modify_rule_targets_in_a_new_namespace() {
     let mut failures = Vec::new();
     let mut n = 0;
     for (label, model_rule, opts, (jsonld, turtle)) in &cases {
-        for lane in [WriteLane::JsonLd, WriteLane::Turtle] {
+        for lane in [
+            WriteLane::JsonLd,
+            WriteLane::Turtle,
+            WriteLane::SecondOperation,
+        ] {
             for registered in [false, true] {
                 n += 1;
                 let fluree = FlureeBuilder::memory().build_memory();

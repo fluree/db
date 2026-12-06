@@ -2151,15 +2151,22 @@ pub async fn enforce_modify_policy(
 /// `policy` with its modify rules' terms as the staged flakes carry them, or
 /// `None` when they already are.
 ///
-/// A context is built on the ledger's snapshot, before the write is staged,
-/// so a rule term in a namespace the write registers is held whole, as
-/// `Sid(EMPTY, iri)`.
+/// A context is built on a ledger's snapshot before the write is staged, so
+/// a rule term in a namespace that snapshot lacks is held whole, as
+/// `Sid(EMPTY, iri)`. The write may register the namespace itself, or stage
+/// on a snapshot that already holds it: an operation after the first in a
+/// multi-operation request stages on a state holding the namespaces earlier
+/// operations registered, while its context was built before any of them.
 fn policy_in_staged_terms(
     policy: &PolicyContext,
     terms: &fluree_db_query::parse::StagedTerms<'_>,
+    snapshot_namespaces: usize,
 ) -> Option<PolicyContext> {
     use fluree_db_query::parse::IriEncoder;
-    if terms.is_snapshot() {
+    let table_grew = policy
+        .terms_table()
+        .is_some_and(|built| snapshot_namespaces > built);
+    if terms.is_snapshot() && !table_grew {
         return None;
     }
     policy.with_modify_terms(&|sid| {
@@ -2266,7 +2273,8 @@ async fn enforce_modify_policies(
     new_namespaces: &HashMap<u16, String>,
 ) -> Result<()> {
     let terms = fluree_db_query::parse::StagedTerms::new(&ledger.snapshot, new_namespaces);
-    let in_staged_terms = policy_in_staged_terms(policy, &terms);
+    let in_staged_terms =
+        policy_in_staged_terms(policy, &terms, ledger.snapshot.namespaces().len());
     let policy = in_staged_terms.as_ref().unwrap_or(policy);
     let owner_checks = list_owner_checks(ledger, staged, reverse_graph).await?;
     let flakes: std::borrow::Cow<'_, [Flake]> = if owner_checks.is_empty() {
