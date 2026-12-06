@@ -226,6 +226,18 @@ pub fn query_planner_stats_view(
     let binary_store = ExecutionContext::extract_binary_store(db.snapshot);
     stats_cache::cached_stats_view_for_db(db, binary_store.as_ref(), allow_semantic_elision)
 }
+
+/// Drop every value this process decoded from a ledger and keeps across
+/// queries outside a store: overlay translations, recent roots' value
+/// tables, full-text novelty deltas and reasoning results. Each is keyed by
+/// the state it was read from; when stored history is erased, none may
+/// outlive it here.
+pub fn clear_decoded_values() {
+    binary_scan::clear_translated_overlay_ops();
+    stats_cache::clear_recent_value_counts();
+    eval::clear_novelty_deltas();
+    reasoning::global_reasoning_cache().clear();
+}
 use fluree_db_core::GraphDbRef;
 use std::sync::Arc;
 
