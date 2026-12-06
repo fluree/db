@@ -132,6 +132,13 @@ impl Hash for NoveltyCacheKey {
 static NOVELTY_CACHE: Lazy<SyncCache<NoveltyCacheKey, Arc<NoveltyFulltextDelta>>> =
     Lazy::new(|| SyncCache::builder().max_capacity(64).build());
 
+/// Drop every novelty delta kept across queries: each holds the terms of
+/// the full-text values novelty asserted.
+pub(crate) fn clear_novelty_deltas() {
+    NOVELTY_CACHE.invalidate_all();
+    NOVELTY_CACHE.run_pending_tasks();
+}
+
 // =============================================================================
 // Delta build
 // =============================================================================
