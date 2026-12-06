@@ -539,7 +539,14 @@ answered from the row counts recorded in the transaction log without opening a
 data file — provided a key proves each row mints its own solution, every file
 records a count, and statistics show no null in the columns the count depends
 on. The rows a deletion vector removes are taken off by the count the log
-records for it, so the vector is not read either.
+records for it, so the vector is not read either. A `COUNT` of the rows of one
+partition is answered the same way, from that partition's files alone: every
+condition must be an equality on a partition column of strings, integers or
+dates — a constant object (`?s ex:region "west"`) or `FILTER(?r = "west")` —
+with a value of the column's own type, and the column mapped as a plain
+literal with no `rr:datatype` or the one its type implies (`xsd:string`, an
+integer type, `xsd:date`) and no `rr:language`. A null partition is counted
+for no value.
 Otherwise the table is scanned.
 
 **Footers.** A data file never changes, so its Parquet footer (with its page

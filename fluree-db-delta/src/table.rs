@@ -44,7 +44,7 @@ use crate::chunk_cache::{ChunkCache, DataBytesRead};
 use crate::config::{DeltaIoConfig, UnityConfig};
 use crate::datafile::{DataFile, RowGroup};
 use crate::error::{DeltaError, Result};
-use crate::filter::{ColumnFilter, RowFilter};
+use crate::filter::{ColumnFilter, FilterOp, FilterValue, RowFilter};
 use crate::listing::Listing;
 use crate::store::Credentials;
 use crate::top::{Contenders, Next, TopK, Unread};
@@ -1068,37 +1068,95 @@ impl DeltaSnapshot {
         .await
     }
 
-    /// The number of live rows, from the log alone — `None` unless it provably
-    /// equals what a scan would count: every file records its row count and
-    /// every deletion vector how many rows it removes, and statistics show no
-    /// null in any of `non_null_columns`.
-    pub async fn exact_row_count(&self, non_null_columns: &[String]) -> Result<Option<u64>> {
+    /// The number of live rows that meet every one of `equal`, from the log
+    /// alone — `None` unless it provably equals what a scan would count:
+    /// every file counted records its row count and every deletion vector
+    /// how many rows it removes, statistics show no null in any of
+    /// `non_null_columns`, and each of `equal` holds a partition column of
+    /// strings, integers or dates equal to a value of its own type, so that a
+    /// file's rows all meet it or none does.
+    pub async fn exact_row_count(
+        &self,
+        non_null_columns: &[String],
+        equal: &[ColumnFilter],
+    ) -> Result<Option<u64>> {
         let this = self.clone();
         let schema = self.snapshot.schema();
+        let Some(counted) = equal
+            .iter()
+            .map(|filter| self.partition_equal(&schema, filter))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
         let mut nullable = Vec::new();
         for column in non_null_columns {
             let Some(field) = resolve_field(&schema, column) else {
                 return Ok(None);
             };
-            if field.is_nullable() {
+            // A row counted for its partition's value holds that value.
+            let counted_by = counted.iter().any(|equal| &equal.field == field.name());
+            if field.is_nullable() && !counted_by {
                 nullable.push(Predicate::is_null(delta_kernel::Expression::column([
                     field.name().as_str(),
                 ])));
             }
         }
+        // Narrows the files listed; each is still checked for itself.
+        let within = crate::filter::to_predicate(&schema, equal);
         blocking(move || {
             if !nullable.is_empty() {
                 // Skipping keeps a file unless its statistics rule a null out,
                 // so an empty plan proves there is none.
-                let may_hold_null =
-                    this.build_scan(None, Some(Arc::new(Predicate::or_from(nullable))))?;
+                let null = Predicate::or_from(nullable);
+                let null_within = match &within {
+                    Some(within) => Predicate::and(within.as_ref().clone(), null),
+                    None => null,
+                };
+                let may_hold_null = this.build_scan(None, Some(Arc::new(null_within)))?;
                 if !this.files(&may_hold_null)?.is_empty() {
                     return Ok(None);
                 }
             }
-            Ok(this.logged()?.map(|logged| logged.live()))
+            Ok(this.logged(within, &counted)?.map(|logged| logged.live()))
         })
         .await
+    }
+
+    /// `filter` as the value a file's partition holds for all its rows or for
+    /// none: `None` for anything but an equality on a partition column of
+    /// strings, integers or dates with a value of the column's own type.
+    fn partition_equal(
+        &self,
+        schema: &StructType,
+        filter: &ColumnFilter,
+    ) -> Option<PartitionEqual> {
+        let (field, op, mut values) = crate::filter::resolve(schema, filter)?;
+        let value = values
+            .pop()
+            .filter(|_| op == FilterOp::Eq && values.is_empty())?;
+        let as_logged = field.data_type().as_primitive_opt()?.clone();
+        let table = self.snapshot.table_configuration();
+        let counted = table.logical_partition_columns().contains(field.name())
+            && matches!(
+                filter.value,
+                FilterValue::Str(_) | FilterValue::Int(_) | FilterValue::Date(_)
+            )
+            && matches!(
+                value,
+                Scalar::String(_)
+                    | Scalar::Long(_)
+                    | Scalar::Integer(_)
+                    | Scalar::Short(_)
+                    | Scalar::Byte(_)
+                    | Scalar::Date(_)
+            );
+        counted.then(|| PartitionEqual {
+            field: field.name().clone(),
+            column: field.physical_name(table.column_mapping_mode()).to_string(),
+            as_logged,
+            value,
+        })
     }
 
     /// The rows this version's log records, without reading a data file or a
@@ -1106,43 +1164,56 @@ impl DeltaSnapshot {
     /// vector no count of the rows it removes.
     pub async fn logged_rows(&self) -> Result<Option<LoggedRows>> {
         let this = self.clone();
-        blocking(move || this.logged()).await
+        blocking(move || this.logged(None, &[])).await
     }
 
-    fn logged(&self) -> Result<Option<LoggedRows>> {
+    /// The rows the log records for the files whose partitions hold every one
+    /// of `counted`. `within` may leave out files that hold none of them.
+    fn logged(
+        &self,
+        within: Option<PredicateRef>,
+        counted: &[PartitionEqual],
+    ) -> Result<Option<LoggedRows>> {
         fn push(files: &mut Vec<ScanFile>, file: ScanFile) {
             files.push(file);
         }
         let kernel = |e| self.table.kernel(e);
-        let scan = self.build_scan(None, None)?;
+        let scan = self.build_scan(None, within)?;
         let mut logged = LoggedRows {
             rows: 0,
             deleted: 0,
         };
         for metadata in self.planned(&scan)? {
             let metadata = metadata.map_err(kernel)?;
-            let vectors = logged_vectors(&metadata.scan_files);
+            let removed = logged_vectors(&metadata.scan_files);
             let files = metadata
                 .visit_scan_files(Vec::new(), push)
                 .map_err(kernel)?;
-            // Each file with a vector is one the log gave a count for.
-            let with_vector = files.iter().filter(|f| f.dv_info.has_vector()).count();
-            let Some(deleted) = vectors.filter(|vectors| vectors.files == with_vector) else {
-                return Ok(None);
-            };
             for file in files {
-                let Some(rows) = file
-                    .stats
-                    .and_then(|stats| logged.rows.checked_add(stats.num_records))
-                else {
+                let mut held = true;
+                for equal in counted {
+                    let Some(holds) = equal.holds_in(&file) else {
+                        return Ok(None);
+                    };
+                    held &= holds;
+                }
+                if !held {
+                    continue;
+                }
+                let deleted = match (&removed, file.dv_info.has_vector()) {
+                    (_, false) => Some(0),
+                    (Some(removed), true) => removed.get(&file.path).copied(),
+                    (None, true) => None,
+                };
+                let rows = file.stats.map(|stats| stats.num_records);
+                let (Some(rows), Some(deleted)) = (
+                    rows.and_then(|rows| logged.rows.checked_add(rows)),
+                    deleted.and_then(|deleted| logged.deleted.checked_add(deleted)),
+                ) else {
                     return Ok(None);
                 };
-                logged.rows = rows;
+                logged = LoggedRows { rows, deleted };
             }
-            let Some(deleted) = logged.deleted.checked_add(deleted.rows) else {
-                return Ok(None);
-            };
-            logged.deleted = deleted;
         }
         Ok(Some(logged))
     }
@@ -1376,42 +1447,60 @@ impl DeltaSnapshot {
     }
 }
 
-/// The deletion vectors a batch of scan-file rows carries.
-struct LoggedVectors {
-    /// How many of the batch's files carry one.
-    files: usize,
-    /// The rows they remove, by each vector's recorded count.
-    rows: u64,
-}
-
-/// `None` when the batch is in no form read here, or a vector records no
-/// count.
-fn logged_vectors(scan_files: &delta_kernel::FilteredEngineData) -> Option<LoggedVectors> {
+/// By path, the rows each deletion vector of a batch of scan files removes,
+/// by the count the log records for it. `None` when the batch is in no form
+/// read here, or a vector records no count.
+fn logged_vectors(
+    scan_files: &delta_kernel::FilteredEngineData,
+) -> Option<std::collections::HashMap<String, u64>> {
     let rows = scan_files
         .data()
         .any_ref()
         .downcast_ref::<ArrowEngineData>()
         .map(ArrowEngineData::record_batch)?;
+    let paths = rows.column_by_name("path")?.as_string_opt::<i32>()?;
     let vectors = rows.column_by_name("deletionVector")?.as_struct_opt()?;
     let counts = vectors
         .column_by_name("cardinality")?
         .as_primitive_opt::<delta_kernel::arrow::datatypes::Int64Type>()?;
     let selected = scan_files.selection_vector();
-    let mut logged = LoggedVectors { files: 0, rows: 0 };
+    let mut removed = std::collections::HashMap::new();
     for row in 0..rows.num_rows() {
         // A row past the end of the selection is selected.
         if !selected.get(row).copied().unwrap_or(true) || !vectors.is_valid(row) {
             continue;
         }
-        if !counts.is_valid(row) {
+        if !counts.is_valid(row) || !paths.is_valid(row) {
             return None;
         }
-        logged.files += 1;
-        logged.rows = logged
-            .rows
-            .checked_add(u64::try_from(counts.value(row)).ok()?)?;
+        removed.insert(
+            paths.value(row).to_string(),
+            u64::try_from(counts.value(row)).ok()?,
+        );
     }
-    Some(logged)
+    Some(removed)
+}
+
+/// A value a partition column is counted for.
+struct PartitionEqual {
+    /// The column's name in the table's schema.
+    field: String,
+    /// Its name in a file's partition values.
+    column: String,
+    as_logged: PrimitiveType,
+    value: Scalar,
+}
+
+impl PartitionEqual {
+    /// Whether every row of `file` holds the value; none does where the
+    /// partition's value is another or null. `None` for a value the log
+    /// records in no form of the column's type.
+    fn holds_in(&self, file: &ScanFile) -> Option<bool> {
+        match file.partition_values.get(&self.column) {
+            Some(logged) => Some(self.as_logged.parse_scalar(logged).ok()? == self.value),
+            None => Some(false),
+        }
+    }
 }
 
 /// The column a scan reads best first by, and the best rows it has found.
@@ -2810,5 +2899,42 @@ mod tests {
         let mut passed = rows(snapshot.scan(&columns, &over_85).unwrap()).await;
         passed.sort_unstable();
         assert_eq!(passed, [(1, 100), (2, 100), (3, 100), (6, 90)]);
+    }
+
+    #[test]
+    fn a_partition_holds_a_value_for_all_its_rows_or_for_none() {
+        let file = |logged: Option<&str>| ScanFile {
+            path: "part-0.parquet".to_string(),
+            size: 1000,
+            modification_time: 0,
+            stats: None,
+            dv_info: DvInfo::default(),
+            transform: None,
+            partition_values: logged
+                .map(|logged| ("col-7".to_string(), logged.to_string()))
+                .into_iter()
+                .collect(),
+        };
+        let equal = |as_logged: PrimitiveType, value: Scalar| PartitionEqual {
+            field: "year".to_string(),
+            column: "col-7".to_string(),
+            as_logged,
+            value,
+        };
+
+        let year = equal(PrimitiveType::Integer, Scalar::Integer(2024));
+        assert_eq!(year.holds_in(&file(Some("2024"))), Some(true));
+        assert_eq!(year.holds_in(&file(Some("2025"))), Some(false));
+        // A null, as an absent value and as an empty one.
+        assert_eq!(year.holds_in(&file(None)), Some(false));
+        assert_eq!(year.holds_in(&file(Some(""))), Some(false));
+        // Not a value of the column's type: what its rows hold is unknown.
+        assert_eq!(year.holds_in(&file(Some("MMXXIV"))), None);
+
+        let region = equal(PrimitiveType::String, Scalar::String(String::new()));
+        assert_eq!(region.holds_in(&file(Some(""))), Some(false));
+        let day = equal(PrimitiveType::Date, Scalar::Date(20_148));
+        assert_eq!(day.holds_in(&file(Some("2025-03-01"))), Some(true));
+        assert_eq!(day.holds_in(&file(Some("2025-03-02"))), Some(false));
     }
 }

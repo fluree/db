@@ -102,7 +102,7 @@ pub(crate) fn to_predicate(schema: &StructType, filters: &[ColumnFilter]) -> Opt
 /// scalars of the column's type. `None` when it cannot be
 /// stated exactly. A set resolves whole or not at all: a dropped member's rows
 /// could otherwise be skipped.
-fn resolve<'a>(
+pub(crate) fn resolve<'a>(
     schema: &'a StructType,
     filter: &ColumnFilter,
 ) -> Option<(&'a StructField, FilterOp, Vec<Scalar>)> {

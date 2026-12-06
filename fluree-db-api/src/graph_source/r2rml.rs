@@ -3758,6 +3758,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
         table_name: &str,
         non_null_cols: &[String],
+        equal: &[ScanFilter],
         _as_of_t: Option<i64>,
     ) -> QueryResult<Option<u64>> {
         // Time the manifest-only read as one span (the same `.instrument` split as
@@ -3772,7 +3773,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
             table_name,
             fired = tracing::field::Empty
         );
-        self.table_row_count_inner(graph_source_id, table_name, non_null_cols, _as_of_t)
+        self.table_row_count_inner(graph_source_id, table_name, non_null_cols, equal, _as_of_t)
             .instrument(span)
             .await
     }
@@ -4353,16 +4354,9 @@ impl FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
         table_name: &str,
         non_null_cols: &[String],
+        equal: &[ScanFilter],
         _as_of_t: Option<i64>,
     ) -> QueryResult<Option<u64>> {
-        #[cfg(feature = "sql")]
-        if let Some(sql) = self.sql_source(graph_source_id).await? {
-            self.refuse_pin_on_sql_source(graph_source_id)?;
-            let mapping = self.compiled_mapping(graph_source_id, None).await?;
-            return sql
-                .row_count(&self.session, &mapping, table_name, non_null_cols)
-                .await;
-        }
         #[cfg(feature = "delta")]
         if let Some(delta) = self.delta_source(graph_source_id).await? {
             return delta
@@ -4371,8 +4365,22 @@ impl FlureeR2rmlProvider<'_> {
                     &self.session,
                     table_name,
                     non_null_cols,
+                    equal,
                     self.source_time(graph_source_id),
                 )
+                .await;
+        }
+        // Only a Delta log is read for which rows meet a condition.
+        if !equal.is_empty() {
+            tracing::Span::current().record("fired", false);
+            return Ok(None);
+        }
+        #[cfg(feature = "sql")]
+        if let Some(sql) = self.sql_source(graph_source_id).await? {
+            self.refuse_pin_on_sql_source(graph_source_id)?;
+            let mapping = self.compiled_mapping(graph_source_id, None).await?;
+            return sql
+                .row_count(&self.session, &mapping, table_name, non_null_cols)
                 .await;
         }
         // A filtered map counts the rows its filter keeps, which no manifest
@@ -9174,7 +9182,7 @@ mod tests {
             let gs_id = gs_id.to_string();
             async move {
                 FlureeR2rmlProvider::new(fluree)
-                    .table_row_count_inner(&gs_id, "ns.t", &[], None)
+                    .table_row_count_inner(&gs_id, "ns.t", &[], &[], None)
                     .await
                     .map_err(|e| e.to_string())
             }

@@ -767,28 +767,56 @@ async fn a_filter_skips_files_and_a_bare_count_reads_none() {
         "{count}"
     );
 
-    // Without a key the log counts rows, not triples: the count reads them.
-    let err = fluree
-        .query_from()
-        .sparql(
-            "PREFIX ex: <http://example.org/> \
-             SELECT (COUNT(?s) AS ?n) FROM <holed-bag:main> WHERE { ?s a ex:Sale }",
+    // So is a count of the partition whose files are gone, with a column that
+    // must hold a value in each row counted.
+    assert_eq!(
+        folded(
+            "SELECT (COUNT(?s) AS ?n) $FROM WHERE { ?s ex:region \"north\" ; ex:saleId ?id }",
+            "n"
         )
-        .execute_formatted()
         .await
-        .expect_err("a keyless count reads every row");
+        .as_deref(),
+        Some("8")
+    );
+
+    // Without a key the log counts rows, not triples: the count reads them.
+    for body in [
+        "SELECT (COUNT(?s) AS ?n) FROM <holed-bag:main> WHERE { ?s a ex:Sale }",
+        "SELECT (COUNT(?s) AS ?n) FROM <holed-bag:main> WHERE { ?s ex:region \"north\" }",
+    ] {
+        let err = fluree
+            .query_from()
+            .sparql(&format!("PREFIX ex: <http://example.org/> {body}"))
+            .execute_formatted()
+            .await
+            .expect_err("a keyless count reads every row");
+        assert!(err.to_string().contains("can no longer be read"), "{err}");
+    }
+
+    // A count by a column that is no partition's reads the rows too.
+    let err = run("SELECT (COUNT(?s) AS ?n) $FROM WHERE { ?s ex:saleId 401 }")
+        .await
+        .expect_err("a count by a data column reads its files");
     assert!(err.to_string().contains("can no longer be read"), "{err}");
 }
 
-/// A bare count of a table whose files carry deletion vectors is the log's:
-/// each file's rows less the rows its vector is recorded as removing. With
-/// the data files and the vectors gone, only the log can answer.
+/// A count of a table whose files carry deletion vectors is the log's: each
+/// file's rows less the rows its vector is recorded as removing, for the
+/// whole table or for the files of one partition. With the data files and
+/// the vectors gone, only the log can answer.
 #[tokio::test]
-async fn a_bare_count_over_deletion_vectors_reads_no_file() {
+async fn a_count_over_deletion_vectors_reads_no_file() {
+    const COUNT_WHERE: &str = "fused_aggregate_count_where";
     let lake = tempfile::tempdir().unwrap();
     let lake_root = lake.path().canonicalize().unwrap();
     let table = lake_root.join("deletion_vectors");
     copy_dir_all(&fixtures().join("deletion_vectors"), &table);
+    let whole = tempfile::tempdir().unwrap();
+    let whole_root = whole.path().canonicalize().unwrap();
+    copy_dir_all(
+        &fixtures().join("deletion_vectors"),
+        &whole_root.join("deletion_vectors"),
+    );
     for entry in std::fs::read_dir(&table).unwrap() {
         let entry = entry.unwrap();
         if entry.file_name() == "_delta_log" {
@@ -811,12 +839,14 @@ async fn a_bare_count_over_deletion_vectors_reads_no_file() {
             rr:subjectMap [ rr:template "http://example.org/reading/{id}" ; rr:class ex:Reading ] ;
             rr:predicateObjectMap [ rr:predicate ex:region ; rr:objectMap [ rr:column "region" ] ] .
     "#;
-    let mut config = DeltaCreateConfig::new("vectored", lake_root.to_str().unwrap(), mapping);
-    config.mapping_media_type = Some("text/turtle".to_string());
-    fluree
-        .create_delta_graph_source(config)
-        .await
-        .expect("registration reads the log, not the data");
+    for (alias, root) in [("vectored", &lake_root), ("vectored-whole", &whole_root)] {
+        let mut config = DeltaCreateConfig::new(alias, root.to_str().unwrap(), mapping);
+        config.mapping_media_type = Some("text/turtle".to_string());
+        fluree
+            .create_delta_graph_source(config)
+            .await
+            .expect("registration reads the log, not the data");
+    }
 
     // 4096 rows written, 9 deleted in place.
     let count = fluree
@@ -845,17 +875,91 @@ async fn a_bare_count_over_deletion_vectors_reads_no_file() {
         .expect("count from the log, from JSON-LD");
     assert_eq!(count, json!([[4087]]));
 
-    // A count that reads rows does need the files.
-    let err = fluree
-        .query_from()
-        .sparql(
-            "PREFIX ex: <http://example.org/> \
-             SELECT (COUNT(?s) AS ?n) FROM <vectored:main> WHERE { ?s ex:region \"0\" }",
+    // One partition's rows, as a constant object and as a FILTER: what a scan
+    // of the table's files returns, counted here without them.
+    let (store, _tracing) = span_capture::init_test_tracing();
+    let counted_since = |from: usize| {
+        store.find_events("fast-path outcome")[from..]
+            .iter()
+            .filter(|e| e.fields.get("site").map(String::as_str) == Some(COUNT_WHERE))
+            .filter_map(|e| e.fields.get("outcome").cloned())
+            .collect::<Vec<_>>()
+    };
+    let sparql = |source: &str, body: &str| {
+        let fluree = fluree.clone();
+        let query = format!(
+            "PREFIX ex: <http://example.org/> {}",
+            body.replace("$FROM", &format!("FROM <{source}:main>"))
+        );
+        async move { fluree.query_from().sparql(&query).execute_formatted().await }
+    };
+    let mut of_the_table = 0;
+    for region in ["0", "1"] {
+        let listed = sparql(
+            "vectored-whole",
+            &format!("SELECT ?s $FROM WHERE {{ ?s ex:region \"{region}\" }}"),
         )
-        .execute_formatted()
         .await
-        .expect_err("a count of some rows reads them");
-    assert!(err.to_string().contains("can no longer be read"), "{err}");
+        .expect("the partition's rows, read");
+        let scanned = listed["results"]["bindings"].as_array().unwrap().len();
+        assert!(scanned > 0 && scanned < 2048, "{region}: {scanned}");
+        of_the_table += scanned;
+        for body in [
+            format!("SELECT (COUNT(?s) AS ?n) $FROM WHERE {{ ?s ex:region \"{region}\" }}"),
+            format!(
+                "SELECT (COUNT(?s) AS ?n) $FROM WHERE {{ ?s a ex:Reading ; ex:region \"{region}\" }}"
+            ),
+            format!(
+                "SELECT (COUNT(?s) AS ?n) $FROM WHERE {{ ?s ex:region ?r FILTER(?r = \"{region}\") }}"
+            ),
+        ] {
+            let stamps = store.find_events("fast-path outcome").len();
+            let count = sparql("vectored", &body)
+                .await
+                .unwrap_or_else(|e| panic!("{body} read a file: {e}"));
+            assert_eq!(
+                count["results"]["bindings"][0]["n"]["value"],
+                scanned.to_string(),
+                "{body}"
+            );
+            assert_eq!(counted_since(stamps), ["proceed"], "{body}");
+        }
+        let stamps = store.find_events("fast-path outcome").len();
+        let count = fluree
+            .query_from()
+            .jsonld(&json!({
+                "@context": {"ex": "http://example.org/"},
+                "from": "vectored:main",
+                "select": ["(count ?s)"],
+                "where": {"@id": "?s", "ex:region": region},
+            }))
+            .execute_formatted()
+            .await
+            .expect("a partition's count from the log, from JSON-LD");
+        assert_eq!(count, json!([[scanned]]));
+        assert_eq!(counted_since(stamps), ["proceed"]);
+    }
+    assert_eq!(of_the_table, 4087);
+
+    // No row holds a value no partition does.
+    let none = sparql(
+        "vectored",
+        "SELECT (COUNT(?s) AS ?n) $FROM WHERE { ?s ex:region \"2\" }",
+    )
+    .await
+    .expect("no partition, no file");
+    assert_eq!(none["results"]["bindings"][0]["n"]["value"], "0", "{none}");
+
+    // A count of rows the log does not tell apart does need the files.
+    for body in [
+        "SELECT (COUNT(?s) AS ?n) $FROM WHERE { ?s ex:region ?r FILTER(?r > \"0\") }",
+        "SELECT (COUNT(?s) AS ?n) $FROM WHERE { ?s ex:region ?r FILTER(?r = \"0\" || ?r = \"1\") }",
+    ] {
+        let err = sparql("vectored", body)
+            .await
+            .expect_err("a count of some rows reads them");
+        assert!(err.to_string().contains("can no longer be read"), "{err}");
+    }
 }
 
 /// An aggregate folded over a join pushes the filter on the table it

@@ -3418,7 +3418,7 @@ fn is_xsd_integer_datatype(iri: &str) -> bool {
 /// (`Int`/`Bool`/`Date`) pushes as-is; a string against any non-integer column
 /// pushes as-is too — the provider applies a string only to a string column, or
 /// by equality to a cell that renders as exactly that string.
-fn coerce_scalar_for_pushdown(
+pub(crate) fn coerce_scalar_for_pushdown(
     value: &crate::r2rml::ScanValue,
     om: &ObjectMap,
 ) -> Option<crate::r2rml::ScanValue> {

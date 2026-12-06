@@ -141,27 +141,56 @@ fn minmax_should_replace(is_max: bool, ord: std::cmp::Ordering) -> bool {
     }
 }
 
-/// Whether the bare-COUNT manifest shortcut is eligible for a resolved fused plan:
-/// exactly one `CountRows` fold, no GROUP BY, no FILTER, and no folded
-/// constant-object constraints. The Iceberg manifest `record_count` sum cannot see
-/// per-row FILTER/constraint matches or per-group partitions, so anything else must
-/// fall through to the scan-fold (which applies them). This is the D-c5 soundness
-/// line for item 9b in particular: a constraint-bearing COUNT (e.g. `isCurrent
-/// true`) MUST decline the delete-blind shortcut and count matching rows in the
-/// fold instead. Extracted as a pure predicate so the decline invariant is
-/// DIRECTLY unit-tested, not only verified by inspection (R-1522 verified it that
-/// way). `filter_present` is passed as a bool because a `FilterPlan` needs a live
-/// `LedgerSnapshot` to build — the shortcut only ever cares about its presence.
+/// Whether a resolved fused plan may take its answer from the provider's row
+/// count: exactly one `CountRows` fold, no GROUP BY, and every row condition
+/// (constant-object constraints and FILTER) restated as an equality on a cell
+/// (`counted_where`; empty for a bare COUNT). A record count sees neither
+/// per-group partitions nor a per-row match it was not given, so anything
+/// else falls through to the scan-fold, which applies them: a count that
+/// carries a condition the provider was not told is the over-count this
+/// predicate exists to rule out.
 fn count_shortcut_eligible(
-    filter_present: bool,
+    counted_where: Option<&[crate::r2rml::ScanFilter]>,
     group_cols: &[GroupCol],
-    fact_constraints: &[ResolvedConstraint],
     folds: &[Fold],
 ) -> bool {
-    !filter_present
-        && group_cols.is_empty()
-        && fact_constraints.is_empty()
-        && matches!(folds, [Fold::CountRows])
+    counted_where.is_some() && group_cols.is_empty() && matches!(folds, [Fold::CountRows])
+}
+
+/// What a term of `om` equal to `value` says of the cell it is read from, as
+/// the filter a provider counts by: the cell, where it is of the value's own
+/// kind, equals it. `None` for a map or a value an equality says anything
+/// else of. A plain string, an integer and a date are each rendered from a
+/// cell of their kind as the cell's own value, under no datatype or their
+/// own; a cell of another kind is the provider's to decline.
+fn equal_cell(om: &ObjectMap, value: &crate::r2rml::ScanValue) -> Option<crate::r2rml::ScanFilter> {
+    use crate::r2rml::ScanValue;
+    use fluree_vocab::xsd;
+    let ObjectMap::Column {
+        column,
+        datatype,
+        language: None,
+        term_type: TermType::Literal,
+    } = om
+    else {
+        return None;
+    };
+    let rendered_as_held = match (value, datatype.as_deref()) {
+        (ScanValue::Str(_) | ScanValue::Int(_) | ScanValue::Date(_), None) => true,
+        (ScanValue::Str(_), Some(datatype)) => datatype == xsd::STRING,
+        (ScanValue::Int(_), Some(datatype)) => matches!(
+            datatype,
+            xsd::INTEGER | xsd::LONG | xsd::INT | xsd::SHORT | xsd::BYTE
+        ),
+        (ScanValue::Date(_), Some(datatype)) => datatype == xsd::DATE,
+        _ => false,
+    };
+    rendered_as_held.then(|| crate::r2rml::ScanFilter {
+        column: column.clone(),
+        op: crate::r2rml::ScanCmpOp::Eq,
+        value: value.clone(),
+        datatype: None,
+    })
 }
 
 /// How to read a numeric column value as an exact decimal during native
@@ -1255,6 +1284,10 @@ struct Resolved {
     /// matter only. Dim and membership scans push none: a key's every row
     /// must be seen to tell whether it mints one subject.
     scan_filters: Vec<crate::r2rml::ScanFilter>,
+    /// The row conditions (`filter`, `fact_constraints`) as the equalities on
+    /// cells they are exactly, for a provider to count by; empty where there
+    /// is no condition, `None` where one is anything else.
+    counted_where: Option<Vec<crate::r2rml::ScanFilter>>,
     /// PR-6 + S2: FK→GKey resolvers for dim-sourced GROUP BY keys, indexed by
     /// `KeySource::Dim.resolver`. EMPTY for a single-table plain-column fold (keys read
     /// straight from the scanned fact batch via `group_cols`). ONE entry for a fact⋈dim
@@ -1621,6 +1654,10 @@ impl<'b> CellFilter<'b> {
 /// Routing stamp site: a fused aggregate evaluated its FILTER on cells.
 pub const FUSED_CELL_FILTER_SITE: &str = "fused_aggregate_cell_filter";
 
+/// Routing stamp site: a COUNT of the rows equal to given values was asked of
+/// the provider's row count.
+pub const FUSED_COUNT_WHERE_SITE: &str = "fused_aggregate_count_where";
+
 /// Fused R2RML aggregate operator. Folds COUNT/SUM/AVG aggregates straight from
 /// column batches; falls back to the normal pipeline when its soundness gates
 /// fail.
@@ -1980,6 +2017,48 @@ impl FusedR2rmlAggregateOperator {
         })
     }
 
+    /// A fold's row conditions as equalities on cells ([`equal_cell`]), where
+    /// they are nothing else: the rows they keep are then exactly the rows
+    /// whose cells equal the values. `None` where a condition is anything
+    /// more, or its predicate has more than the one column to match by.
+    fn counted_where(
+        pattern: &R2rmlPattern,
+        tm: &TriplesMap,
+        constraints: &[ResolvedConstraint],
+        filter: Option<&Expression>,
+    ) -> Option<Vec<crate::r2rml::ScanFilter>> {
+        let mut equal = Vec::new();
+        for constraint in constraints {
+            let predicate = constraint.pom.predicate_map.as_constant()?;
+            let mapped = tm
+                .predicate_object_maps
+                .iter()
+                .filter(|pom| pom.predicate_map.as_constant() == Some(predicate))
+                .count();
+            let ObjectConstant::Scalar(value) = &constraint.constant else {
+                return None;
+            };
+            let object_map = &constraint.pom.object_map;
+            let value = super::operator::coerce_scalar_for_pushdown(value, object_map)
+                .filter(|_| mapped == 1)?;
+            equal.push(equal_cell(object_map, &value)?);
+        }
+        if let Some(expr) = filter {
+            let mut compared = Vec::new();
+            if !super::rewrite::collect_pushdowns(expr, &mut compared) {
+                return None;
+            }
+            for (var, op, value) in compared {
+                if op != crate::r2rml::ScanCmpOp::Eq {
+                    return None;
+                }
+                let object_map = Self::object_map_for_var(pattern, tm, var)?;
+                equal.push(equal_cell(&object_map, &value)?);
+            }
+        }
+        Some(equal)
+    }
+
     /// The filters a scan of `pattern`'s table takes for a fold with `filter`
     /// on that table. A fold takes its FILTER from the query rather than from
     /// the rewrite, so the comparisons the rewrite would have attached to the
@@ -2219,21 +2298,30 @@ impl Operator for FusedR2rmlAggregateOperator {
         // (`Acc::Count(n).finalize()`).
         // The manifest counts rows, so it answers only where every row is a
         // distinct solution.
-        if resolved.dedupe.is_none()
-            && count_shortcut_eligible(
-                resolved.filter.is_some(),
-                &resolved.group_cols,
-                &resolved.fact_constraints,
-                &resolved.folds,
-            )
-        {
+        let counted_where = resolved
+            .counted_where
+            .as_deref()
+            .filter(|_| resolved.dedupe.is_none())
+            .filter(|equal| {
+                count_shortcut_eligible(Some(equal), &resolved.group_cols, &resolved.folds)
+            });
+        if let Some(equal) = counted_where {
             let gs = resolved.pattern.graph_source_id.clone();
             let table = resolved.table_name.clone();
             let non_null_cols = resolved.count_non_null_cols.clone();
-            if let Some(n) = table_provider
-                .table_row_count(&gs, &table, &non_null_cols, as_of_t)
-                .await?
-            {
+            let counted = table_provider
+                .table_row_count(&gs, &table, &non_null_cols, equal, as_of_t)
+                .await?;
+            if !equal.is_empty() {
+                stamp_fast_path(
+                    FUSED_COUNT_WHERE_SITE,
+                    match counted {
+                        Some(_) => FastPathOutcome::Proceed,
+                        None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                    },
+                );
+            }
+            if let Some(n) = counted {
                 self.done = true;
                 self.state = OperatorState::Exhausted;
                 let count = Acc::Count(n).finalize();
@@ -3195,6 +3283,8 @@ impl FusedR2rmlAggregateOperator {
         };
 
         let scan_filters = Self::fold_scan_filters(&pattern, tm, self.filter.as_ref());
+        let counted_where =
+            Self::counted_where(&pattern, tm, &fact_constraints, self.filter.as_ref());
 
         // The fold reads a solution's identifying columns to fold it once.
         if let Some(dedupe) = &fold_dedupe {
@@ -3310,6 +3400,7 @@ impl FusedR2rmlAggregateOperator {
             validity_cols,
             count_non_null_cols,
             scan_filters,
+            counted_where,
             group_resolvers,
             semi_joins: Vec::new(),
             group_key_plan,
@@ -4488,6 +4579,7 @@ impl FusedR2rmlAggregateOperator {
             fact_tm,
             self.filter.as_ref().filter(|_| fact_filter.is_some()),
         );
+        let counted_where = (fact_filter.is_none() && fact_checks.is_empty()).then(Vec::new);
         Ok(Some(Resolved {
             pattern: fact_p.clone(),
             table_name: fact_table,
@@ -4503,6 +4595,7 @@ impl FusedR2rmlAggregateOperator {
             // The COUNT(*) manifest shortcut is single-table only.
             count_non_null_cols: Vec::new(),
             scan_filters: fact_scan_filters,
+            counted_where,
             // The join path is a single terminal-dim resolver (resolver index 0),
             // matching the `KeySource::Dim { resolver: 0, .. }` plan above.
             group_resolvers: vec![GroupKeyResolver {
@@ -6461,20 +6554,119 @@ mod tests {
         assert!(!kept(2), "segment≠SMB but not current → constraint drops");
     }
 
-    /// Item 9b decline invariant (D-c5): the bare-COUNT manifest shortcut fires ONLY
-    /// for a plain COUNT — it DECLINES for a filtered, grouped, constant-object-
-    /// constrained, or non-`CountRows` plan, because the manifest `record_count` sum
-    /// cannot see per-row matches or per-group partitions. A false positive here is
-    /// exactly the over-count R-1522 named as the unacceptable outcome; this pins the
-    /// predicate directly (it was previously only inspection-verified).
+    /// Item 9b decline invariant (D-c5): the row-count shortcut fires ONLY for a
+    /// COUNT whose every row condition is an equality on a cell the provider is
+    /// handed — it DECLINES for a grouped or non-`CountRows` plan, and for a
+    /// condition that is anything else, because a record count cannot see
+    /// per-group partitions or a per-row match it was not given. A false positive
+    /// here is exactly the over-count R-1522 named as the unacceptable outcome;
+    /// this pins the predicate directly.
     #[test]
-    fn count_shortcut_declines_constraints_filter_group_and_non_count() {
-        use crate::r2rml::ScanValue;
-        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
-        // Eligible: a single CountRows fold, no filter / group / constraints.
-        assert!(count_shortcut_eligible(false, &[], &[], &[Fold::CountRows]));
-        // Declines: a FILTER is present.
-        assert!(!count_shortcut_eligible(true, &[], &[], &[Fold::CountRows]));
+    fn count_shortcut_declines_uncounted_conditions_group_and_non_count() {
+        use crate::r2rml::{ScanCmpOp, ScanFilter, ScanValue};
+        use fluree_db_r2rml::mapping::{PredicateMap, PredicateObjectMap};
+        const IS_CURRENT: &str = "http://ex/isCurrent";
+        const REGION: &str = "http://ex/region";
+        const YEAR: &str = "http://ex/year";
+        const LABEL: &str = "http://ex/label";
+        const NAME: &str = "http://ex/name";
+        let pom = |predicate: &str, object_map: ObjectMap| PredicateObjectMap {
+            predicate_map: PredicateMap::constant(predicate),
+            object_map,
+        };
+        let column =
+            |name: &str, datatype: Option<&str>, language: Option<&str>| ObjectMap::Column {
+                column: name.to_string(),
+                datatype: datatype.map(str::to_string),
+                language: language.map(str::to_string),
+                term_type: TermType::Literal,
+            };
+        let xsd_integer = fluree_vocab::xsd::INTEGER;
+        let tm = TriplesMap::new("#Reading", "READING")
+            .with_subject_template("http://ex/reading/{ID}")
+            .with_predicate_object(pom(IS_CURRENT, ObjectMap::column("IS_CURRENT")))
+            .with_predicate_object(pom(REGION, ObjectMap::column("REGION")))
+            .with_predicate_object(pom(YEAR, column("YEAR", Some(xsd_integer), None)))
+            .with_predicate_object(pom(LABEL, column("LABEL", None, Some("en"))))
+            // One predicate over two columns: a row may match by either.
+            .with_predicate_object(pom(NAME, ObjectMap::column("FIRST")))
+            .with_predicate_object(pom(NAME, ObjectMap::column("LAST")));
+        let pattern = R2rmlPattern::new("gs:main", VarId(0), None);
+        let constraint = |predicate: &str, value: ScanValue| {
+            let constant = ObjectConstant::Scalar(value);
+            ResolvedConstraint {
+                canon: decimal_canonical_of(&constant),
+                pom: tm
+                    .predicate_object_maps
+                    .iter()
+                    .find(|pom| pom.predicate_map.as_constant() == Some(predicate))
+                    .unwrap()
+                    .clone(),
+                constant,
+            }
+        };
+        let counted = |constraints: &[ResolvedConstraint]| {
+            FusedR2rmlAggregateOperator::counted_where(&pattern, &tm, constraints, None)
+        };
+        let equal = |column: &str, value: ScanValue| ScanFilter {
+            column: column.to_string(),
+            op: ScanCmpOp::Eq,
+            value,
+            datatype: None,
+        };
+        let text = |s: &str| ScanValue::Str(s.to_string());
+
+        // No condition: a bare COUNT.
+        assert_eq!(counted(&[]), Some(vec![]));
+        // A plain string and an integer are equalities on their cells; the
+        // integer's canonical text is the integer.
+        assert_eq!(
+            counted(&[
+                constraint(REGION, text("west")),
+                constraint(YEAR, text("2024")),
+            ]),
+            Some(vec![
+                equal("REGION", text("west")),
+                equal("YEAR", ScanValue::Int(2024)),
+            ])
+        );
+        assert_eq!(
+            counted(&[constraint(YEAR, ScanValue::Int(2024))]),
+            Some(vec![equal("YEAR", ScanValue::Int(2024))])
+        );
+        // Not the cell's own value: a boolean matched by its renderings (the
+        // q038/9b line), an integer written another way, a string under a
+        // datatype or a language, and a predicate over two columns.
+        assert_eq!(
+            counted(&[constraint(IS_CURRENT, ScanValue::Bool(true))]),
+            None
+        );
+        assert_eq!(counted(&[constraint(YEAR, text("02024"))]), None);
+        assert_eq!(counted(&[constraint(YEAR, ScanValue::Date(19_723))]), None);
+        assert_eq!(counted(&[constraint(LABEL, text("west"))]), None);
+        assert_eq!(counted(&[constraint(NAME, text("west"))]), None);
+        // One uncounted condition declines the rest with it.
+        assert_eq!(
+            counted(&[
+                constraint(REGION, text("west")),
+                constraint(IS_CURRENT, ScanValue::Bool(true)),
+            ]),
+            None
+        );
+
+        let by_region = [equal("REGION", text("west"))];
+        // Eligible: a single CountRows fold, no group, every condition counted.
+        assert!(count_shortcut_eligible(Some(&[]), &[], &[Fold::CountRows]));
+        assert!(count_shortcut_eligible(
+            Some(&by_region),
+            &[],
+            &[Fold::CountRows]
+        ));
+        // Declines: a condition the provider would not be told.
+        assert!(
+            !count_shortcut_eligible(None, &[], &[Fold::CountRows]),
+            "a COUNT with an uncounted condition must decline the shortcut"
+        );
         // Declines: a GROUP BY key is present.
         let gcol = GroupCol {
             column: "SEG".into(),
@@ -6482,39 +6674,22 @@ mod tests {
             dt_sid: Sid::new(2, "string"),
         };
         assert!(!count_shortcut_eligible(
-            false,
+            Some(&[]),
             &[gcol],
-            &[],
             &[Fold::CountRows]
         ));
-        // Declines: a folded constant-object constraint is present (the q038/9b line).
-        let constant = ObjectConstant::Scalar(ScanValue::Bool(true));
-        let constraint = ResolvedConstraint {
-            canon: decimal_canonical_of(&constant),
-            pom: PredicateObjectMap {
-                predicate_map: PredicateMap::constant("http://ex/isCurrent"),
-                object_map: ObjectMap::column("IS_CURRENT"),
-            },
-            constant,
-        };
-        assert!(
-            !count_shortcut_eligible(false, &[], &[constraint], &[Fold::CountRows]),
-            "a constraint-bearing COUNT must decline the delete-blind shortcut"
-        );
         // Declines: not a bare CountRows fold (COUNT(col) / SUM / MIN / two folds / none).
         assert!(!count_shortcut_eligible(
-            false,
-            &[],
+            Some(&[]),
             &[],
             &[Fold::CountColumn("C".into())]
         ));
         assert!(!count_shortcut_eligible(
-            false,
-            &[],
+            Some(&[]),
             &[],
             &[Fold::CountRows, Fold::CountRows]
         ));
-        assert!(!count_shortcut_eligible(false, &[], &[], &[]));
+        assert!(!count_shortcut_eligible(Some(&[]), &[], &[]));
     }
 
     /// F1 (F-AUD-8, the q038 ungrouped/direct-path filtered-COUNT class): the
@@ -6685,10 +6860,12 @@ mod tests {
         let checks = FusedR2rmlAggregateOperator::resolve_star_constraint_checks(&folded, tm)
             .expect("scalar column constraint resolves");
         assert_eq!(checks.len(), 1);
-        // ... and a non-empty constraint set keeps the manifest COUNT shortcut declined.
+        // ... and a boolean matched by its renderings is no equality on a cell,
+        // which keeps the row-count shortcut declined.
+        let counted = FusedR2rmlAggregateOperator::counted_where(&folded, tm, &checks, None);
         assert!(
-            !count_shortcut_eligible(false, &[], &checks, &[Fold::CountRows]),
-            "the constrained COUNT must not take the delete-blind manifest shortcut"
+            !count_shortcut_eligible(counted.as_deref(), &[], &[Fold::CountRows]),
+            "the constrained COUNT must not take the row-count shortcut"
         );
 
         // q022 (grouped, adds var-object ?seg) already fuses in the rewrite: ONE

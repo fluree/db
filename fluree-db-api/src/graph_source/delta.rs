@@ -717,19 +717,35 @@ impl DeltaSource {
         self.stream(&snapshot, table_name, &[], filters, ScanOrder::Any)
     }
 
-    /// The pinned version's row count from the log, when it provably equals a
-    /// scan's; see [`DeltaSnapshot::exact_row_count`].
+    /// The pinned version's count of the rows that meet `equal`, from the
+    /// log, when it provably equals a scan's; see
+    /// [`DeltaSnapshot::exact_row_count`].
     pub(crate) async fn row_count(
         &self,
         fluree: &crate::Fluree,
         session: &IcebergCatalogSession,
         table_name: &str,
         non_null_cols: &[String],
+        equal: &[ScanFilter],
         pin: Option<SourceTime>,
     ) -> QueryResult<Option<u64>> {
+        let Some(equal) = equal
+            .iter()
+            .map(|filter| {
+                let value = cell_value(&filter.value).filter(|_| filter.op == ScanCmpOp::Eq)?;
+                Some(ColumnFilter {
+                    column: filter.column.clone(),
+                    op: FilterOp::Eq,
+                    value,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
         let snapshot = self.snapshot(fluree, session, table_name, pin).await?;
         snapshot
-            .exact_row_count(non_null_cols)
+            .exact_row_count(non_null_cols, &equal)
             .await
             .map_err(|e| self.query_error(table_name, e))
     }
