@@ -252,53 +252,7 @@ pub(crate) fn materialize_encoded(
         }
         return Ok(binding.clone());
     };
-    let store = gv.store();
-
-    Ok(match binding {
-        Binding::EncodedLit {
-            o_kind,
-            o_key,
-            p_id,
-            dt_id,
-            lang_id,
-            i_val,
-            t,
-            arena_g_id,
-        } => {
-            // TermView handles novelty watermark routing internally.
-            match gv.decode_value_from_kind(*o_kind, *o_key, *p_id, *dt_id, *lang_id, *arena_g_id) {
-                Ok(fluree_db_core::FlakeValue::Ref(sid)) => Binding::sid(sid),
-                Ok(val) => {
-                    let dt_sid = store
-                        .resolve_dt_id_sid_for_value(*dt_id, &val)
-                        .unwrap_or_else(|| Sid::new(0, ""));
-                    let meta = store.decode_meta(*lang_id, *i_val);
-                    let dtc = meta
-                        .as_ref()
-                        .and_then(|m| m.lang.as_ref())
-                        .map(|s| DatatypeConstraint::LangTag(Arc::<str>::from(s.as_str())))
-                        .unwrap_or_else(|| DatatypeConstraint::Explicit(dt_sid));
-                    Binding::Lit {
-                        val,
-                        dtc,
-                        t: Some(*t),
-                        op: None,
-                        p_id: Some(*p_id),
-                    }
-                }
-                Err(e) => return Err(unreadable(binding, e)),
-            }
-        }
-        Binding::EncodedSid { s_id, .. } => match gv.resolve_subject_sid(*s_id) {
-            Ok(sid) => Binding::sid(sid),
-            Err(e) => return Err(unreadable(binding, e)),
-        },
-        Binding::EncodedPid { p_id } => match store.resolve_predicate_iri(*p_id) {
-            Some(iri) => Binding::sid(store.encode_iri(iri)),
-            None => return Err(undecodable(binding, "unknown predicate id")),
-        },
-        _ => binding.clone(),
-    })
+    crate::object_binding::decode_binding(binding, gv).map_err(|e| unreadable(binding, e))
 }
 
 impl AggState {

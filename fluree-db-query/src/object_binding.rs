@@ -1,5 +1,5 @@
 use crate::binding::Binding;
-use fluree_db_binary_index::BinaryIndexStore;
+use fluree_db_binary_index::{BinaryIndexStore, TermView};
 use fluree_db_core::dict_novelty::{DictNovelty, StringDictNovelty, SubjectDictNovelty};
 use fluree_db_core::ids::DatatypeDictId;
 use fluree_db_core::o_type::{DecodeKind, OType};
@@ -388,13 +388,13 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
 ///
 /// Every id a query binds comes from these two, and every lane resolves a
 /// term through them in one order, the persisted dictionary first, so a term
-/// has one id whichever lane met it. That includes the batched lanes, which
-/// bind a term minted since the last index by its novelty id while a plain
-/// scan, with novelty pending, decodes the same term: an equality surface
-/// that resolved decoded terms through the persisted dictionary alone would
-/// key the two apart. The batched lanes' key lookups and every equality
-/// surface resolve a decoded term through this; the scan's overlay
-/// translation keeps the same order on its own path.
+/// has one id whichever lane met it. A scan and the batched lanes bind a
+/// subject minted since the last index by its novelty id while the rows a
+/// scan cannot translate, VALUES and BIND carry the same term decoded: an
+/// equality surface that resolved decoded terms through the persisted
+/// dictionary alone would key the two apart. The batched lanes' key lookups,
+/// every equality surface and the scan's overlay translation
+/// (`resolve_subject_v3`) resolve a decoded term through this.
 #[derive(Clone, Copy)]
 pub(crate) struct TermDicts<'a> {
     store: &'a BinaryIndexStore,
@@ -477,6 +477,18 @@ impl<'a> TermDicts<'a> {
             novel_strings: novelty.filter(|_| strings).map(|dn| &dn.strings),
             novel_predicate_subjects: None,
         }
+    }
+
+    /// [`Self::new`] without asking the novelty layers whether they hold
+    /// anything: for a caller that resolves one term and builds this per
+    /// call, where that question costs as much as the lookup it would skip.
+    #[inline]
+    pub(crate) fn for_one_lookup(
+        store: &'a BinaryIndexStore,
+        novelty: Option<&'a DictNovelty>,
+    ) -> Self {
+        let novelty = novelty.filter(|dn| dn.is_initialized());
+        Self::from_layers(store, novelty, true, true)
     }
 
     /// The execution context's dictionaries, for the lanes that resolve terms
@@ -583,8 +595,8 @@ fn novelty_layers(novelty: Option<&DictNovelty>) -> (bool, bool) {
 ///
 /// The scan encodes one IRI as `EncodedPid` where a pattern reaches it as a
 /// predicate and as `EncodedSid` where it is a subject or object, and decoded
-/// producers (VALUES, BIND, scans with novelty pending) carry it as
-/// `Sid`/`Iri`. Every equality surface that keys IRIs by id goes through
+/// producers (VALUES, BIND, a scan's predicates with novelty pending) carry
+/// it as `Sid`/`Iri`. Every equality surface that keys IRIs by id goes through
 /// this, so the forms of one IRI key alike and no surface carries its own
 /// copy of the rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1040,6 +1052,70 @@ impl ScopeCrossing {
             _ => Ok(binding),
         }
     }
+}
+
+/// An encoded binding's term, read through `terms`: an encoded subject or
+/// predicate as its `Sid`, an encoded literal as its value with datatype or
+/// language. A decoded binding is returned as it is.
+///
+/// The one decoder of encoded bindings: every reader that needs the term a
+/// binding names — aggregates, ORDER BY, the result formatters — goes
+/// through it, so an id minted since the last index decodes the same way
+/// everywhere.
+pub fn decode_binding(binding: &Binding, terms: &TermView) -> std::io::Result<Binding> {
+    let store = terms.store();
+    Ok(match binding {
+        Binding::EncodedSid { s_id, .. } => Binding::sid(terms.resolve_subject_sid(*s_id)?),
+        Binding::EncodedPid { p_id } => match store.resolve_predicate_iri(*p_id) {
+            Some(iri) => Binding::sid(store.encode_iri(iri)),
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("unknown predicate id {p_id}"),
+                ))
+            }
+        },
+        Binding::EncodedLit {
+            o_kind,
+            o_key,
+            p_id,
+            dt_id,
+            lang_id,
+            i_val,
+            t,
+            arena_g_id,
+        } => match terms.decode_value_from_kind(
+            *o_kind,
+            *o_key,
+            *p_id,
+            *dt_id,
+            *lang_id,
+            *arena_g_id,
+        )? {
+            FlakeValue::Ref(sid) => Binding::sid(sid),
+            val => {
+                let dtc = match store
+                    .decode_meta(*lang_id, *i_val)
+                    .and_then(|m| m.lang.map(Arc::from))
+                {
+                    Some(lang) => DatatypeConstraint::LangTag(lang),
+                    None => DatatypeConstraint::Explicit(
+                        store
+                            .resolve_dt_id_sid_for_value(*dt_id, &val)
+                            .unwrap_or_else(|| Sid::new(0, "")),
+                    ),
+                };
+                Binding::Lit {
+                    val,
+                    dtc,
+                    t: Some(*t),
+                    op: None,
+                    p_id: Some(*p_id),
+                }
+            }
+        },
+        _ => binding.clone(),
+    })
 }
 
 /// Build a materialized object binding for the binary scan path.

@@ -19,6 +19,11 @@ pub enum ValueClass {
     /// literally, since the literal would be stored with the graph source.
     /// Read-outs mask it.
     ServiceAccountKey,
+    /// A private key its holder signs with, so that only a short-lived
+    /// signed assertion travels: an Entra principal's client certificate. A
+    /// caller may give it literally to its own process, never to a server,
+    /// where the key would leave its holder and be stored. Read-outs mask it.
+    PrivateKey,
     /// Identifies but never authenticates: an OAuth2 client id, a Workload
     /// Identity Federation credential configuration. Read-outs show it.
     Public,
@@ -28,7 +33,7 @@ impl ValueClass {
     /// Whether a read-out masks the value.
     pub fn is_secret(self) -> bool {
         match self {
-            ValueClass::Secret | ValueClass::ServiceAccountKey => true,
+            ValueClass::Secret | ValueClass::ServiceAccountKey | ValueClass::PrivateKey => true,
             ValueClass::Public => false,
         }
     }

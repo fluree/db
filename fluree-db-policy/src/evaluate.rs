@@ -14,7 +14,7 @@ use crate::types::{
     TargetMode, WriteFlakeInfo,
 };
 use crate::Result;
-use fluree_db_core::{ContentId, FlakeValue, GraphDbRef, GraphId, Sid, Tracker};
+use fluree_db_core::{FlakeValue, GraphDbRef, ReadState, Sid, Tracker};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
@@ -56,8 +56,7 @@ impl<'a> FlakeEvalParams<'a> {
     }
 }
 
-/// The state a class lookup read: an index's graph, at `t`, through an
-/// overlay.
+/// The state a class lookup read.
 ///
 /// One context can read several states at one `t`. A plain query and a
 /// reasoning query on the same view read the same graph through different
@@ -65,67 +64,35 @@ impl<'a> FlakeEvalParams<'a> {
 /// generation shares its base's `t` and an empty overlay but reads another
 /// index. Classes resolved in one state must not answer for another.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ClassState {
-    g_id: GraphId,
-    t: i64,
-    root: RootState,
-    overlay: OverlayState,
-}
+pub struct ClassState(Named);
 
-/// Which index a state reads: its root's content id. A snapshot that indexes
-/// nothing has nothing to tell apart. One that holds indexed facts without
-/// naming its root gets a state shared with nothing, like an overlay with no
-/// content version.
+/// A state with no name ([`ReadState::of`]) gets an identity of its own each
+/// time one is taken, shared with nothing. It answers only for the value it
+/// was taken as, so a caller populates and reads with the same `ClassState`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum RootState {
-    Unindexed,
-    Root(ContentId),
-    Unshared(u64),
-}
-
-/// What tells an overlay's content apart: its content version. An overlay
-/// that cannot vouch for one gets an identity of its own each time a state is
-/// taken, shared with nothing: its epoch is unique only within its own
-/// lineage. Such a state answers only for the value it was taken as, so a
-/// caller populates and reads with the same `ClassState`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum OverlayState {
-    Version(u64),
+enum Named {
+    Shared(ReadState),
     Unshared(u64),
 }
 
 static NEXT_UNSHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn unshared() -> u64 {
-    NEXT_UNSHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 impl ClassState {
     /// The state `db` reads.
     pub fn of(db: GraphDbRef<'_>) -> Self {
-        let root = match db.snapshot.index_root_id() {
-            Some(id) => RootState::Root(id.clone()),
-            None if db.snapshot.t == 0 => RootState::Unindexed,
-            None => RootState::Unshared(unshared()),
-        };
-        let overlay = match db.overlay.content_version() {
-            Some(version) => OverlayState::Version(version),
-            None => OverlayState::Unshared(unshared()),
-        };
-        Self {
-            g_id: db.g_id,
-            t: db.t,
-            root,
-            overlay,
-        }
+        Self(match ReadState::of(db) {
+            Ok(state) => Named::Shared(state),
+            Err(_) => {
+                Named::Unshared(NEXT_UNSHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            }
+        })
     }
 
     /// Whether another lookup can take this state: false when its index root
     /// or its overlay is shared with nothing, so the state matches only
     /// itself.
     pub fn is_shared(&self) -> bool {
-        matches!(self.overlay, OverlayState::Version(_))
-            && !matches!(self.root, RootState::Unshared(_))
+        matches!(self.0, Named::Shared(_))
     }
 }
 
@@ -185,6 +152,10 @@ pub struct PolicyContext {
     /// those models at these versions too. Empty for a policy read from no
     /// other ledger.
     model_heads: Arc<std::collections::HashMap<fluree_db_core::LedgerId, PolicyModelHead>>,
+    /// The size of the namespace table the rules' terms were encoded against,
+    /// when known. A term in a namespace that table lacks is held whole, as
+    /// `Sid(EMPTY, iri)`; a state whose table is larger may encode it.
+    terms_table: Option<usize>,
 }
 
 impl PolicyContext {
@@ -199,7 +170,21 @@ impl PolicyContext {
             reasoned: false,
             class_cache: Arc::new(RwLock::new(HashMap::new())),
             model_heads: Arc::default(),
+            terms_table: None,
         }
+    }
+
+    /// This context, recording the size of the namespace table its rules'
+    /// terms were encoded against.
+    pub fn with_terms_table(mut self, namespace_count: usize) -> Self {
+        self.terms_table = Some(namespace_count);
+        self
+    }
+
+    /// The size of the namespace table the rules' terms were encoded
+    /// against, when recorded.
+    pub fn terms_table(&self) -> Option<usize> {
+        self.terms_table
     }
 
     /// This context, recording the model ledger versions it was read from.
@@ -225,6 +210,16 @@ impl PolicyContext {
             reasoned: true,
             ..self.clone()
         }
+    }
+
+    /// This context with its modify rules' terms replaced as `term` gives
+    /// ([`PolicySet::with_terms`]), or `None` when none is. It shares the
+    /// class cache, which keys entries by the state they read.
+    pub fn with_modify_terms(&self, term: &dyn Fn(&Sid) -> Option<Sid>) -> Option<Self> {
+        Some(Self {
+            wrapper: self.wrapper.with_modify_terms(term)?,
+            ..self.clone()
+        })
     }
 
     /// The view policy set this context judges reads by.
@@ -1290,7 +1285,9 @@ pub fn filter_by_required(candidates: Vec<&PolicyRestriction>) -> Vec<&PolicyRes
 mod tests {
     use super::*;
     use crate::types::{PolicyAction, PolicySet, PropertyPolicyEntry, TargetMode};
-    use fluree_db_core::{ContentKind, LedgerSnapshot, NoOverlay, OverlayProvider};
+    use fluree_db_core::{
+        ContentId, ContentKind, GraphId, LedgerSnapshot, NoOverlay, OverlayProvider,
+    };
     use fluree_vocab::namespaces::RDFS;
 
     fn make_sid(ns: u16, name: &str) -> Sid {

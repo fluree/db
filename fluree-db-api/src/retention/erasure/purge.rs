@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fluree_db_core::commit::codec::{read_commit, read_commit_envelope};
 use fluree_db_core::{collect_first_parent_cids, ContentId, ContentKind, Flake, LedgerId};
-use fluree_db_nameservice::GraphSourceType;
 use serde::{Deserialize, Serialize};
 
+use self::sources::SourceCopy;
 use super::index::{Artifact, ErasedCommit};
 use super::ErasureJob;
 use crate::graph_source::helpers::indexed_properties;
@@ -209,9 +209,8 @@ impl Fluree {
         Ok(plan)
     }
 
-    /// The full-text, vector and geo indexes over one of `holders` (branch
-    /// ids), each with whether it may read one of `properties` (any, when
-    /// `None`).
+    /// The graph sources that keep a copy of one of `holders` (branch ids),
+    /// each with whether it may read one of `properties` (any, when `None`).
     pub(crate) async fn sources_over(
         &self,
         holders: &BTreeSet<&String>,
@@ -219,10 +218,7 @@ impl Fluree {
     ) -> Result<Vec<SourceOver>> {
         let mut over = Vec::new();
         for source in self.nameservice().all_graph_source_records().await? {
-            let over_holder = matches!(
-                source.source_type,
-                GraphSourceType::Bm25 | GraphSourceType::Vector | GraphSourceType::Geo
-            )
+            let over_holder = SourceCopy::of(&source.source_type) != SourceCopy::Nothing
                 // As the creator named it: a ledger alone is its main branch.
                 && source.dependencies.iter().any(|d| {
                     LedgerId::parse(d).is_ok_and(|id| holders.contains(&id.to_string()))
@@ -384,7 +380,7 @@ pub struct PurgeInspection {
     pub scan: PurgeScan,
 }
 
-/// A full-text, vector or geo index over a holder of erased commits.
+/// A graph source that keeps a copy of a holder of erased commits.
 pub(crate) struct SourceOver {
     pub(crate) id: String,
     pub(crate) dropped: bool,
@@ -428,6 +424,7 @@ pub(crate) mod release;
 mod run;
 mod scan;
 mod sources;
+pub(crate) mod structures;
 
 /// Where a test holds a purge pass, for one ledger name.
 #[cfg(any(test, feature = "testing"))]

@@ -1113,7 +1113,7 @@ impl CyclicBgpOperator {
         let mut raw_rows: Vec<RawEdgeRow> = Vec::new();
         for subject in ordered_subjects {
             let probe_window = probe
-                .as_ref()
+                .as_mut()
                 .map(|p| p.subject_window(subject))
                 .filter(|w| !w.is_empty());
             seek.rows_for_subject_identity(subject, |o_type, o_key, o_i| {
@@ -1320,7 +1320,7 @@ impl CyclicBgpOperator {
         let mut non_ref_object = false;
         for subject in ordered_subjects {
             let probe_window = probe
-                .as_ref()
+                .as_mut()
                 .map(|p| p.subject_window(subject))
                 .filter(|w| !w.is_empty());
             seek.rows_for_subject_identity(subject, |o_type, o_key, o_i| {
