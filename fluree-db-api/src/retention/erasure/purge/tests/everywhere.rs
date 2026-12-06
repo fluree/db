@@ -1,7 +1,8 @@
 //! One erased value for each structure that keeps a copy of a ledger's
 //! values, on a ledger where only that structure could keep it. The index is
 //! built in full and the removal indexed incrementally, as a running server
-//! does. After the purge every stored file is read for the value.
+//! does. After the purge every stored file is read for the value, inside its
+//! zstd frames too.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -250,7 +251,14 @@ impl Holder {
     }
 }
 
+/// The files under `root` holding any of `needles`, as stored or inside a
+/// zstd frame.
 fn files_holding(root: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
+    let holds = |bytes: &[u8]| {
+        needles
+            .iter()
+            .any(|n| bytes.windows(n.len()).any(|w| w == n.as_slice()))
+    };
     let mut found = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -261,16 +269,33 @@ fn files_holding(root: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
                 continue;
             }
             let bytes = std::fs::read(&path).unwrap();
-            if needles
-                .iter()
-                .any(|n| bytes.windows(n.len()).any(|w| w == n.as_slice()))
-            {
+            if holds(&bytes) || zstd_frames(&bytes).iter().any(|f| holds(f)) {
                 found.push(path);
             }
         }
     }
     found.sort();
     found
+}
+
+/// The content of each zstd frame in `bytes`, wherever it starts: a value
+/// in a frame is visible as stored only when compression kept it literal.
+fn zstd_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
+    use std::io::Read;
+    const MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    (0..bytes.len().saturating_sub(3))
+        .filter(|&at| bytes[at..at + 4] == MAGIC)
+        .filter_map(|at| {
+            let mut content = Vec::new();
+            zstd::stream::read::Decoder::with_buffer(&bytes[at..])
+                .ok()?
+                .single_frame()
+                .take(1 << 26)
+                .read_to_end(&mut content)
+                .ok()?;
+            Some(content)
+        })
+        .collect()
 }
 
 fn text(needle: &str) -> Vec<Vec<u8>> {
@@ -528,8 +553,7 @@ async fn a_geometry() {
     )
     .await;
     holder.assert_has(IndexStructure::Geometries).await;
-    // The only geometry here: the spatial arena keeps its kind as text.
-    let secret = vec![b"42.3601".to_vec(), b"LINESTRING".to_vec()];
+    let secret = text("42.3601");
     assert!(under(&holder.holding(&secret), "/index/spatial/"));
 
     assert_eq!(
