@@ -75,6 +75,7 @@ const GUARDED_SITES: &[&str] = &[
     "COUNT by predicate (directory)",
     "COUNT class-property",
     "SUM(STRLEN(GROUP_CONCAT))",
+    "transitive-path+ COUNT(*)",
 ];
 
 /// What the engine's fast-path stamps must show for a case.
@@ -240,6 +241,20 @@ fn cases() -> Vec<Case> {
             expected: "=generic",
             routing: NoGuardedSite,
         },
+        Case {
+            name: "COUNT(*) {?s rel ?x . ?x rel+ ?s} (path end is ?s)",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex/rel> ?x . \
+                     ?x <http://ex/rel>+ ?s }",
+            expected: "n=2",
+            routing: NoGuardedSite,
+        },
+        Case {
+            name: "COUNT(*) {?s rel ?x . ?x rel+ ?x} (path end is ?x)",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex/rel> ?x . \
+                     ?x <http://ex/rel>+ ?x }",
+            expected: "n=3",
+            routing: NoGuardedSite,
+        },
         // ---- shapes that were already correct via unrelated gates and must
         // stay correct (the fix must not perturb them).
         Case {
@@ -339,6 +354,13 @@ fn cases() -> Vec<Case> {
                      GROUP BY ?s } BIND(STRLEN(?cat) AS ?len) }",
             expected: "n=9",
             routing: MustFire("SUM(STRLEN(GROUP_CONCAT))"),
+        },
+        Case {
+            name: "CTRL COUNT(*) {?s rel ?x . ?x rel+ ?o}",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex/rel> ?x . \
+                     ?x <http://ex/rel>+ ?o }",
+            expected: "n=11",
+            routing: MustFire("transitive-path+ COUNT(*)"),
         },
     ]
 }

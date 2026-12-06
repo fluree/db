@@ -2097,7 +2097,7 @@ fn detect_transitive_path_plus_count_all(query: &Query) -> Option<(Ref, Ref, Var
     };
 
     // ?s <p1> ?x
-    let (_s, p1, x1) = validate_simple_triple(t1)?;
+    let (s, p1, x1) = validate_simple_triple(t1)?;
 
     // ?x <p2>+ ?o
     let Ref::Var(x2) = &pp.subject else {
@@ -2109,9 +2109,13 @@ fn detect_transitive_path_plus_count_all(query: &Query) -> Option<(Ref, Ref, Var
     if pp.modifier != PathModifier::OneOrMore {
         return None;
     }
-    let Ref::Var(_o) = &pp.object else {
+    let Ref::Var(o) = &pp.object else {
         return None;
     };
+    // The reachability count never compares the path's end to `?s` or `?x`.
+    if *o == s || *o == x1 {
+        return None;
+    }
 
     // Single-predicate only — an alternation path falls back to the operator.
     Some((p1, Ref::Sid(pp.single_predicate()?.clone()), out_var))
