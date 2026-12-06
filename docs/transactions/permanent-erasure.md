@@ -230,9 +230,9 @@ A pass that cannot go on records why in the job and tries again an hour later. T
 
 - a full-text or vector index over a dropped ledger that reads an erased property, which keeps its own
   copies (drop it first: the purge then deletes its files);
-- an index over a holding branch that this instance cannot rebuild: a vector index on a build without
-  vector search, or a graph source of a kind it does not know, which may keep a copy of anything it
-  read (drop it first);
+- an index over a holding branch that this instance cannot rebuild: a geo index, a vector index on a
+  build without vector search, or a graph source of a kind it does not know, which may keep a copy of
+  anything it read (drop it first);
 - an instance that does not hold its storage's lock;
 - another process's write-ahead log under the storage;
 - a scan that finds something it cannot account for.
@@ -360,8 +360,8 @@ writes nothing to the ledgers here, when:
   one this storage has already extended, is accepted);
 - a ledger here retracts an erased value in a commit of its own, which the archive does not erase
   (`409`; erase it there with a request);
-- a ledger here has a full-text or vector index that reads an erased property, or a graph source of
-  a kind this instance does not know, and this instance cannot rebuild it (`409`; drop it first);
+- a ledger here has a full-text, vector or geo index that reads an erased property, or a graph source
+  of a kind this instance does not know, and this instance cannot rebuild it (`409`; drop it first);
 - the instance cannot hold erased history: memory or S3 storage, or a cluster. Versions of Fluree
   without erased history in archives refuse such an archive as malformed.
 
