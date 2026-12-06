@@ -1724,6 +1724,10 @@ fn detect_stats_count_by_predicate(query: &Query) -> Option<(VarId, VarId, bool)
     let Term::Var(o_var) = &tp.o else {
         return None;
     };
+    // A repeated variable is an equality join the directory counts never apply.
+    if s_var == p_var || s_var == o_var || p_var == o_var {
+        return None;
+    }
 
     // GROUP BY must be exactly the predicate variable, with a single COUNT
     // aggregate, no HAVING.

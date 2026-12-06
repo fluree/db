@@ -72,6 +72,7 @@ const GUARDED_SITES: &[&str] = &[
     "MIN/MAX string",
     "SUM(?o)",
     "SUM(ABS)",
+    "COUNT by predicate (directory)",
 ];
 
 /// What the engine's fast-path stamps must show for a case.
@@ -212,6 +213,14 @@ fn cases() -> Vec<Case> {
             expected: "n=1",
             routing: NoGuardedSite,
         },
+        // ---- the per-predicate directory: a variable predicate grouped by
+        // itself, over a triple whose subject and object are one variable.
+        Case {
+            name: "GROUP BY ?p COUNT(?x) {?x ?p ?x} (per-predicate directory)",
+            sparql: "SELECT ?p (COUNT(?x) AS ?n) WHERE { ?x ?p ?x } GROUP BY ?p",
+            expected: "n=2",
+            routing: NoGuardedSite,
+        },
         // ---- shapes that were already correct via unrelated gates and must
         // stay correct (the fix must not perturb them).
         Case {
@@ -290,6 +299,12 @@ fn cases() -> Vec<Case> {
             sparql: "SELECT (SUM(ABS(?o)) AS ?n) WHERE { ?s <http://ex/score> ?o }",
             expected: "n=30",
             routing: MustFire("SUM(ABS)"),
+        },
+        Case {
+            name: "CTRL GROUP BY ?p COUNT(?s) {?s ?p ?o}",
+            sparql: "SELECT ?p (COUNT(?s) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p",
+            expected: "rows=4",
+            routing: MustFire("COUNT by predicate (directory)"),
         },
     ]
 }
