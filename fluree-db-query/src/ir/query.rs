@@ -292,8 +292,7 @@ impl ConstructTemplate {
 
 /// Whether `patterns` read the triple `t` into their solutions: as one of
 /// their triple patterns, or one of an OPTIONAL's, a UNION branch's, or a
-/// subquery's that selects its variables. A GRAPH's triple is read from a
-/// named graph, where the list a CONSTRUCT writes is the default graph's.
+/// subquery's that selects its variables.
 fn reads_triple(patterns: &[Pattern], t: &TriplePattern) -> bool {
     patterns.iter().any(|pattern| match pattern {
         Pattern::Triple(w) => w.s == t.s && w.p == t.p && w.o == t.o,
@@ -303,7 +302,29 @@ fn reads_triple(patterns: &[Pattern], t: &TriplePattern) -> bool {
             t.referenced_vars().iter().all(|v| sq.select.contains(v))
                 && reads_triple(&sq.patterns, t)
         }
-        _ => false,
+        // Read from a named graph or another endpoint, where the list a
+        // CONSTRUCT writes is the default graph's.
+        Pattern::Graph { .. } | Pattern::Service(_) => false,
+        // These test a row; their triples add nothing to it.
+        Pattern::Filter(_) | Pattern::Minus(_) | Pattern::Exists(_) | Pattern::NotExists(_) => {
+            false
+        }
+        // Planning introduces these, after the template is marked.
+        Pattern::ListView(_) | Pattern::DefaultGraphSource { .. } => false,
+        // An annotated triple is read through its reifier, and the rest bind
+        // without matching a triple pattern.
+        Pattern::EdgeAnnotation { .. }
+        | Pattern::TermComponents(_)
+        | Pattern::Bind { .. }
+        | Pattern::Unwind { .. }
+        | Pattern::Values { .. }
+        | Pattern::PropertyPath(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_) => false,
     })
 }
 

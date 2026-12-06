@@ -167,15 +167,18 @@ use fluree_db_query::var_registry::VarId;
 /// preceding `shortestPath` pattern so the search finds the shortest
 /// *qualifying* path, rather than post-filtering the unconstrained shortest
 /// path (which returns empty whenever that one path violates the predicate —
-/// wrong per openCypher). Recurses into subqueries and optionals.
+/// wrong per openCypher). Recurses into every nested pattern list, a UNION's
+/// branches among them.
 fn absorb_shortest_path_node_filters(patterns: &mut Vec<Pattern>) {
-    for p in patterns.iter_mut() {
-        match p {
-            Pattern::Subquery(sq) => absorb_shortest_path_node_filters(&mut sq.patterns),
-            Pattern::Optional(inner) => absorb_shortest_path_node_filters(inner),
-            _ => {}
-        }
-    }
+    *patterns = std::mem::take(patterns)
+        .into_iter()
+        .map(|p| {
+            p.map_subpatterns(&mut |mut nested| {
+                absorb_shortest_path_node_filters(&mut nested);
+                nested
+            })
+        })
+        .collect();
 
     let path_vars: Vec<VarId> = patterns
         .iter()
