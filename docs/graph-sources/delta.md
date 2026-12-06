@@ -461,10 +461,12 @@ value, since the query compares the mapped terms and the scan compares cells:
 | an integer | `xsd:float`, `xsd:double` | an integer below 2^24 (`xsd:float`) or 2^53 (`xsd:double`) |
 | an integer | anything else | an integer |
 
-A mapping that rounds what the column holds — a decimal as `xsd:double`, a
-`double` as `xsd:float`, a large integer as either — leaves the comparison to
-the query engine, because cells either side of the value can be one term. So
-does any other expression. An aggregate over the table (`COUNT`, `SUM`, `AVG`,
+A mapping that rounds what the column holds — a decimal as `xsd:double` or
+`xsd:float`, a `double` as `xsd:float` — pushes a bound slightly past the
+value, because cells either side of the value can be one term: files, row
+groups and rows well clear of it are skipped, and the query engine decides the
+rows next to it. A large integer mapped as `xsd:float` or `xsd:double` leaves
+the comparison to the query engine, and so does any other expression. An aggregate over the table (`COUNT`, `SUM`, `AVG`,
 `MIN`, `MAX`, grouped or not) folds the rows the scan passes on straight from
 their columns, and compares a number there on the column's own values
 wherever the mapping's `rr:datatype` holds them exactly, so no RDF term is

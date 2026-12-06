@@ -6240,6 +6240,17 @@ mod tests {
         datatype: Option<&str>,
         filter: &dyn Fn(Expression) -> Expression,
     ) -> Option<Vec<(bool, bool)>> {
+        let (by_cell, by_term) = verdicts(column, datatype, filter);
+        Some(by_cell?.into_iter().zip(by_term).collect())
+    }
+
+    /// Each row's verdict from its cell, where the FILTER is evaluated on
+    /// cells, and from its term.
+    fn verdicts(
+        column: Column,
+        datatype: Option<&str>,
+        filter: &dyn Fn(Expression) -> Expression,
+    ) -> (Option<Vec<bool>>, Vec<bool>) {
         use crate::context::ExecutionContext;
         use crate::var_registry::VarRegistry;
         use fluree_db_core::LedgerSnapshot;
@@ -6275,18 +6286,15 @@ mod tests {
             field_id: 1,
         }]));
         let batch = ColumnBatch::new(schema, vec![column]).unwrap();
-        let on_cells = CellFilter::of(&plan, &batch)?;
-        Some(
-            (0..rows)
-                .map(|row| {
-                    let by_term = FusedR2rmlAggregateOperator::row_passes_filter_plan(
-                        &plan, &batch, row, &ctx,
-                    )
-                    .unwrap();
-                    (on_cells.passes(row).unwrap(), by_term)
-                })
-                .collect(),
-        )
+        let by_cell = CellFilter::of(&plan, &batch)
+            .map(|on_cells| (0..rows).map(|row| on_cells.passes(row).unwrap()).collect());
+        let by_term = (0..rows)
+            .map(|row| {
+                FusedR2rmlAggregateOperator::row_passes_filter_plan(&plan, &batch, row, &ctx)
+                    .unwrap()
+            })
+            .collect();
+        (by_cell, by_term)
     }
 
     /// The SUM of each row of `column` alone, read under `datatype`: as the
@@ -6621,6 +6629,167 @@ mod tests {
                 "a {column_type} column as {datatype}"
             );
         }
+    }
+
+    /// Under a datatype that rounds a column's cells, the range a scan is
+    /// given keeps every row the FILTER keeps, and leaves others out.
+    #[test]
+    fn a_range_for_rounded_terms_keeps_every_row_the_filter_keeps() {
+        use crate::r2rml::cells::on_cells;
+        use crate::r2rml::{ScanCmpOp, ScanValue};
+        use fluree_db_tabular::FieldType;
+        use fluree_vocab::xsd;
+
+        let decimal = |text: &str, unscaled: i128, scale: i8| {
+            (
+                decimal_constant(text),
+                ScanValue::Decimal { unscaled, scale },
+            )
+        };
+        let long = |n: i64| (FlakeValue::Long(n), ScanValue::Int(n));
+        let double = |d: f64| (FlakeValue::Double(d), ScanValue::Double(d));
+        let constants = [
+            decimal("-0.05", -5, 2),
+            decimal("99.1", 991, 1),
+            decimal("0.450000017881393", 450_000_017_881_393, 15),
+            decimal("16777217.01", 1_677_721_701, 2),
+            decimal("9007199254740993.5", 90_071_992_547_409_935, 1),
+            long(0),
+            long(99),
+            long(-3),
+            long(16_777_217),
+            long((1 << 53) + 1),
+            double(0.1),
+            double(-0.05),
+            double(f64::from(99.1_f32)),
+            double(1e15),
+            double(3e38),
+            double(1e39),
+            double(-1e39),
+            double(1e-46),
+        ];
+        // Decimal cells of scale 2 around each constant, and doubles around
+        // the floats beside it and the points halfway between them.
+        let mut decimals: Vec<Option<i128>> = vec![None, Some(0), Some(1), Some(-1)];
+        let mut doubles: Vec<Option<f64>> = vec![
+            None,
+            Some(0.0),
+            Some(-0.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::MAX),
+            Some(1e300),
+        ];
+        for (constant, _) in &constants {
+            let value = match constant {
+                FlakeValue::Long(n) => *n as f64,
+                FlakeValue::Double(d) => *d,
+                other => other.to_string().parse().unwrap(),
+            };
+            let at_scale = value * 100.0;
+            if at_scale.abs() < 1e30 {
+                let step = ((at_scale.abs() * 2f64.powi(-24)) as i128).max(1);
+                for steps in -6..=6 {
+                    decimals.push(Some(at_scale as i128 + steps * step));
+                    decimals.push(Some(at_scale as i128 + steps));
+                }
+            }
+            let mut float = value as f32;
+            for _ in 0..5 {
+                float = float.next_down();
+            }
+            for _ in 0..11 {
+                let above = float.next_up();
+                let halfway = f64::midpoint(f64::from(float), f64::from(above));
+                for cell in [f64::from(float), halfway] {
+                    doubles.extend([cell.next_down(), cell, cell.next_up()].map(Some));
+                }
+                float = above;
+            }
+        }
+        let decimal_column = Column::Decimal {
+            values: decimals,
+            precision: 38,
+            scale: 2,
+        };
+        let double_column = Column::Float64(doubles);
+        let cases = [
+            (
+                decimal_column.clone(),
+                FieldType::Decimal {
+                    precision: 38,
+                    scale: 2,
+                },
+                xsd::FLOAT,
+            ),
+            (
+                decimal_column,
+                FieldType::Decimal {
+                    precision: 38,
+                    scale: 2,
+                },
+                xsd::DOUBLE,
+            ),
+            (double_column, FieldType::Float64, xsd::FLOAT),
+        ];
+        type Comparison = fn(Expression, Expression) -> Expression;
+        let comparisons: [(ScanCmpOp, Comparison); 5] = [
+            (ScanCmpOp::Eq, Expression::eq),
+            (ScanCmpOp::Lt, Expression::lt),
+            (ScanCmpOp::LtEq, Expression::le),
+            (ScanCmpOp::Gt, Expression::gt),
+            (ScanCmpOp::GtEq, Expression::ge),
+        ];
+        let (mut stated, mut kept_rows, mut left_out) = (0, 0, 0);
+        let mut check = |column: &Column,
+                         field_type: FieldType,
+                         datatype: &str,
+                         op: ScanCmpOp,
+                         value: &ScanValue,
+                         filter: &dyn Fn(Expression) -> Expression| {
+            let (by_cell, by_term) = verdicts(column.clone(), Some(datatype), filter);
+            assert!(by_cell.is_none(), "a rounded term is not its cell");
+            let Some(range) = on_cells(field_type, Some(datatype), op, value) else {
+                return;
+            };
+            assert!(!range.exact);
+            stated += 1;
+            for (row, by_term) in by_term.into_iter().enumerate() {
+                let in_range = range
+                    .tests
+                    .iter()
+                    .all(|test| test.passes(column, row).expect("the column's kind"));
+                assert!(
+                    in_range || !by_term,
+                    "row {row} passes {op:?} {value:?} as {datatype} and is outside {range:?}"
+                );
+                kept_rows += usize::from(by_term);
+                left_out += usize::from(!in_range);
+            }
+        };
+        for (column, field_type, datatype) in &cases {
+            for (constant, value) in &constants {
+                for (op, comparison) in comparisons {
+                    let filter =
+                        |cell: Expression| comparison(cell, Expression::Const(constant.clone()));
+                    check(column, *field_type, datatype, op, value, &filter);
+                }
+            }
+            // Whole numbers, which a rounded term can equal.
+            let members: Vec<(FlakeValue, ScanValue)> = constants[5..8].to_vec();
+            let among = |cell: Expression| Expression::Call {
+                func: Function::In,
+                args: std::iter::once(cell)
+                    .chain(members.iter().map(|(c, _)| Expression::Const(c.clone())))
+                    .collect(),
+            };
+            let set = ScanValue::Set(members.iter().map(|(_, v)| v.clone()).collect());
+            check(column, *field_type, datatype, ScanCmpOp::In, &set, &among);
+        }
+        assert!(stated > 200, "{stated} ranges were stated");
+        assert!(kept_rows > 5000, "{kept_rows} rows passed a filter");
+        assert!(left_out > 5000, "{left_out} rows were outside a range");
     }
 
     #[test]

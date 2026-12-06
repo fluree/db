@@ -123,17 +123,19 @@ async fn a_decimal_or_float_filter_is_applied_by_the_reader() {
         (10, 336, CELLS)
     );
 
-    // A datatype that rounds the cells leaves the filter to the engine: a
-    // decimal as a double, a double as a float, an integer past 2^24 as a
-    // float (16777217 is 16777216 there, and under the bound).
+    // Under a datatype that rounds the cells (a decimal as a double, a double
+    // as a float) the reader is given a bound a little past the value and
+    // the engine compares the terms of the rows it passes on.
     assert_eq!(
         run("ex:chargeAsDouble ?v FILTER(?v < 10)").await,
-        (28, 2000, TERMS)
+        (28, 166, TERMS)
     );
     assert_eq!(
         run("ex:ratioAsFloat ?v FILTER(?v < 1)").await,
-        (14, 2000, TERMS)
+        (14, 336, TERMS)
     );
+    // An integer past 2^24 as a float is left to the engine whole (16777217
+    // is 16777216 there, and under the bound).
     assert_eq!(
         run("ex:tallyAsFloat ?v FILTER(?v < 16777217)").await,
         (1995, 2000, TERMS)

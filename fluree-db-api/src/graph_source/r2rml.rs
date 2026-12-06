@@ -1091,8 +1091,9 @@ fn projected_field_ids(
 /// reader the cells. Under a datatype that does not hold a cell's value the
 /// two differ: a decimal `-0.05` read as `xsd:float` is below `-0.05`. So a
 /// comparison of a numeric column's terms is pushed as the cells whose terms
-/// pass it ([`on_cells`](fluree_db_query::r2rml::cells::on_cells)), and not at
-/// all where that is not stated.
+/// pass it ([`on_cells`](fluree_db_query::r2rml::cells::on_cells)) — under a
+/// datatype that rounds the cells, a range a little wider than those — and
+/// not at all where that is not stated.
 fn build_iceberg_filter(
     filters: &[ScanFilter],
     schema: &fluree_db_iceberg::metadata::Schema,
@@ -6731,18 +6732,33 @@ mod tests {
             scale: 2,
         };
 
-        for rounding in [xsd::FLOAT, xsd::DOUBLE, xsd::STRING] {
+        // Under a datatype that rounds the cells, a bound a little past the
+        // value: a decimal -0.05 is below -0.05 as a float, and stays under it.
+        for rounding in [xsd::FLOAT, xsd::DOUBLE] {
             assert!(
-                under("dec_key", rounding, ScanCmpOp::Lt, bound()).is_none(),
+                matches!(
+                    under("dec_key", rounding, ScanCmpOp::Lt, bound()),
+                    Some(Expression::Comparison {
+                        op: ComparisonOp::LtEq,
+                        value: LiteralValue::Decimal { unscaled, scale: 0 },
+                        ..
+                    }) if (0..=1).contains(&unscaled)
+                ),
                 "a decimal column as {rounding}"
             );
         }
-        for (col, datatype) in [("double_key", xsd::FLOAT), ("float_key", xsd::FLOAT)] {
-            assert!(
-                under(col, datatype, ScanCmpOp::Lt, bound()).is_none(),
-                "{col} as {datatype}"
-            );
-        }
+        assert!(matches!(
+            under("double_key", xsd::FLOAT, ScanCmpOp::Lt, bound()),
+            Some(Expression::Comparison {
+                op: ComparisonOp::LtEq,
+                value: LiteralValue::Float64(v),
+                ..
+            }) if v > -0.05 && v < -0.049_999
+        ));
+        // A term that is no number passes no comparison, and a `float`
+        // column's bounds the reader does not compare.
+        assert!(under("dec_key", xsd::STRING, ScanCmpOp::Lt, bound()).is_none());
+        assert!(under("float_key", xsd::FLOAT, ScanCmpOp::Lt, bound()).is_none());
         // 16777217 is 16777216 as a float, and passes a bound it is not under.
         assert!(under(
             "long_key",

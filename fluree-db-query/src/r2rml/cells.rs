@@ -8,6 +8,11 @@
 //! tests on the cells themselves. A scan leaves out the rows that fail them,
 //! and an aggregate folding a scan's rows applies them in place of building
 //! a term for every row.
+//!
+//! Where a datatype rounds the cells (a decimal read as `xsd:double`, a
+//! double as `xsd:float`) many cells make one term and the tests are not the
+//! comparison: they are a range a little wider than the cells that pass, which
+//! a scan can still leave rows and files out by.
 
 use fluree_db_core::FlakeValue;
 use fluree_db_tabular::{Column, FieldType};
@@ -62,6 +67,16 @@ pub fn on_cells(
         FieldType::Decimal { scale, .. } if datatype == Some(xsd::DECIMAL) => {
             exactly(decimal_bound(op, value, scale).into_iter().collect())
         }
+        FieldType::Decimal { scale, .. } => {
+            within(rounded_range(op, value, datatype?)?, |bound, side| {
+                decimal_beyond(bound, side, scale)
+            })
+        }
+        FieldType::Float64 if datatype == Some(xsd::FLOAT) => {
+            within(rounded_range(op, value, xsd::FLOAT)?, |bound, _| {
+                Some(CellValue::Double(bound))
+            })
+        }
         FieldType::Float32 => exactly(float_bounds::<f32>(op, value, datatype?)),
         FieldType::Float64 => exactly(float_bounds::<f64>(op, value, datatype?)),
         FieldType::Int32 | FieldType::Int64 => {
@@ -76,6 +91,109 @@ pub fn on_cells(
         }
         _ => None,
     }
+}
+
+/// Which end of a range a bound is.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    From,
+    UpTo,
+}
+
+/// A range every cell whose term passes lies in, as tests on the cells; each
+/// end is stated where `cell` gives a value of the column's kind no nearer
+/// than the bound.
+fn within(
+    (from, up_to): (Option<f64>, Option<f64>),
+    cell: impl Fn(f64, Side) -> Option<CellValue>,
+) -> Option<OnCells> {
+    let end = |bound: Option<f64>, side, op| {
+        Some(CellTest {
+            op,
+            value: cell(bound?, side)?,
+        })
+    };
+    let tests: Vec<CellTest> = end(from, Side::From, ScanCmpOp::GtEq)
+        .into_iter()
+        .chain(end(up_to, Side::UpTo, ScanCmpOp::LtEq))
+        .collect();
+    (!tests.is_empty()).then_some(OnCells {
+        tests,
+        exact: false,
+    })
+}
+
+/// How far past the float nearest a value a cell may be and still make a term
+/// that passes: a cell is rounded to the float nearest it, half a step off at
+/// most, and as `xsd:double` a float is read by its shortest decimal form,
+/// which is within the same half step.
+const STEPS_PAST_NEAREST: usize = 3;
+
+/// The values between which every cell lies whose term under a rounding
+/// `datatype` (`xsd:float`, `xsd:double`) passes `op value`, an end absent
+/// where the cells have none. `None` when no range is stated.
+///
+/// Rounding keeps order: a cell above another makes a term no lower. So the
+/// cells that pass end within a few floats of the value compared with.
+fn rounded_range(
+    op: ScanCmpOp,
+    value: &ScanValue,
+    datatype: &str,
+) -> Option<(Option<f64>, Option<f64>)> {
+    fn ends<F: FloatCell + Into<f64>>(value: &ScanValue) -> Option<(f64, f64)> {
+        let (_, numeral) = numeric_literal(value)?;
+        let near = F::nearest(&numeral)?;
+        let (mut below, mut above) = (near, near);
+        for _ in 0..STEPS_PAST_NEAREST {
+            below = below.next_below();
+            above = above.next_above();
+        }
+        Some((below.into(), above.into()))
+    }
+    let ends = |value: &ScanValue| match datatype {
+        xsd::FLOAT => ends::<f32>(value),
+        xsd::DOUBLE => ends::<f64>(value),
+        _ => None,
+    };
+    let finite = |bound: f64| bound.is_finite().then_some(bound);
+    let (from, up_to) = match (op, value) {
+        (ScanCmpOp::In, ScanValue::Set(members)) => {
+            let mut range: Option<(f64, f64)> = None;
+            for member in members {
+                let (below, above) = ends(member)?;
+                range = Some(match range {
+                    Some((from, up_to)) => (from.min(below), up_to.max(above)),
+                    None => (below, above),
+                });
+            }
+            let (from, up_to) = range?;
+            (finite(from), finite(up_to))
+        }
+        (ScanCmpOp::In | ScanCmpOp::NotEq, _) | (_, ScanValue::Set(_)) => return None,
+        (ScanCmpOp::Gt | ScanCmpOp::GtEq, value) => (finite(ends(value)?.0), None),
+        (ScanCmpOp::Lt | ScanCmpOp::LtEq, value) => (None, finite(ends(value)?.1)),
+        (ScanCmpOp::Eq, value) => {
+            let (below, above) = ends(value)?;
+            (finite(below), finite(above))
+        }
+    };
+    (from.is_some() || up_to.is_some()).then_some((from, up_to))
+}
+
+/// A decimal cell of `scale` at `bound` or beyond it on `side`'s far side:
+/// the bound's own digits are not all a decimal's, so the cell is taken a
+/// little further out. `None` past what a decimal column holds.
+fn decimal_beyond(bound: f64, side: Side, scale: i8) -> Option<CellValue> {
+    let unscaled = bound * 10f64.powi(i32::from(scale));
+    let slack = unscaled.abs() * 1e-12 + 1.0;
+    let unscaled = match side {
+        Side::From => (unscaled - slack).floor(),
+        Side::UpTo => (unscaled + slack).ceil(),
+    };
+    (unscaled.abs() < 1e37).then_some(CellValue::Decimal {
+        unscaled: unscaled as i128,
+        scale,
+    })
 }
 
 fn integer_value(value: &ScanValue) -> Option<CellValue> {
@@ -507,14 +625,95 @@ mod tests {
             vec![]
         );
 
-        // Not a double, whose value a decimal bound would round; not past
-        // what 128 bits hold; and not under a datatype that rounds the cells.
+        // Not a double, whose value a decimal bound would round, and not
+        // past what 128 bits hold.
         assert_eq!(one(ScanCmpOp::Gt, ScanValue::Double(1.5)), vec![]);
         assert_eq!(one(ScanCmpOp::Gt, decimal(i128::MAX, 0)), vec![]);
+    }
+
+    /// Under a datatype that rounds the cells, a range a little wider than
+    /// the cells whose terms pass, and never the comparison itself. That the
+    /// range keeps every row the engine keeps is tested against the engine
+    /// (`a_range_for_rounded_terms_keeps_every_row_the_filter_keeps`).
+    #[test]
+    fn a_rounding_datatype_is_a_range_a_little_wider_than_the_comparison() {
+        let decimals = FieldType::Decimal {
+            precision: 18,
+            scale: 2,
+        };
+        let range = |field_type, datatype, op, value| {
+            let on = on_cells(field_type, Some(datatype), op, &value)?;
+            assert!(!on.exact);
+            Some(on.tests)
+        };
+        let unscaled = |test: &CellTest| match test.value {
+            CellValue::Decimal { unscaled, scale: 2 } => unscaled,
+            _ => panic!("a decimal of the column's scale"),
+        };
+        for datatype in [xsd::DOUBLE, xsd::FLOAT] {
+            let over = range(decimals, datatype, ScanCmpOp::Gt, ScanValue::Int(1)).unwrap();
+            assert_eq!(over.len(), 1);
+            assert_eq!(over[0].op, ScanCmpOp::GtEq);
+            assert!((97..100).contains(&unscaled(&over[0])), "{over:?}");
+
+            let under = range(decimals, datatype, ScanCmpOp::LtEq, decimal(-5, 2)).unwrap();
+            assert_eq!(under.len(), 1);
+            assert_eq!(under[0].op, ScanCmpOp::LtEq);
+            assert!((-5..=-3).contains(&unscaled(&under[0])), "{under:?}");
+
+            let equal = range(decimals, datatype, ScanCmpOp::Eq, ScanValue::Int(1)).unwrap();
+            assert_eq!(
+                equal.iter().map(|test| test.op).collect::<Vec<_>>(),
+                [ScanCmpOp::GtEq, ScanCmpOp::LtEq]
+            );
+            assert!(unscaled(&equal[0]) < 100 && unscaled(&equal[1]) > 100);
+
+            let among = range(
+                decimals,
+                datatype,
+                ScanCmpOp::In,
+                ScanValue::Set(vec![ScanValue::Int(7), ScanValue::Int(1)]),
+            )
+            .unwrap();
+            assert!(unscaled(&among[0]) < 100 && unscaled(&among[1]) > 700);
+
+            assert_eq!(
+                range(decimals, datatype, ScanCmpOp::NotEq, ScanValue::Int(1)),
+                None
+            );
+        }
+        // A double as a float: the floats a few steps either side.
+        let floats = range(
+            FieldType::Float64,
+            xsd::FLOAT,
+            ScanCmpOp::Eq,
+            ScanValue::Int(1),
+        )
+        .unwrap();
+        let (CellValue::Double(from), CellValue::Double(up_to)) =
+            (&floats[0].value, &floats[1].value)
+        else {
+            panic!("doubles");
+        };
+        assert!(*from < 1.0 && *from > 0.999_999 && *up_to > 1.0 && *up_to < 1.000_001);
+
+        // Past what a float holds there is no cell to end at, and a term
+        // that is no number passes nothing.
         assert_eq!(
-            stated(column, xsd::DOUBLE, ScanCmpOp::Gt, ScanValue::Int(1)),
-            vec![]
+            range(
+                FieldType::Float64,
+                xsd::FLOAT,
+                ScanCmpOp::Lt,
+                ScanValue::Double(1e39)
+            ),
+            None
         );
+        for no_number in [xsd::STRING, xsd::INTEGER, xsd::DATE] {
+            assert_eq!(
+                range(decimals, no_number, ScanCmpOp::Gt, ScanValue::Int(1)),
+                None
+            );
+        }
     }
 
     /// The cells near a bound, both zeros, and what is no number.
@@ -622,12 +821,11 @@ mod tests {
         }
         assert!(stated > 500, "{stated} bounds were stated");
 
-        // A double read as a float is many cells to a term, a datatype that
-        // is no number is no order, and a NaN compares with nothing.
+        // A datatype that is no number is no order, and a NaN compares with
+        // nothing.
         let none = |field_type, datatype, value| {
             assert_eq!(on_cells(field_type, datatype, ScanCmpOp::Gt, &value), None);
         };
-        none(FieldType::Float64, Some(xsd::FLOAT), ScanValue::Int(1));
         none(FieldType::Float32, Some(xsd::STRING), ScanValue::Int(1));
         none(FieldType::Float32, None, ScanValue::Int(1));
         none(

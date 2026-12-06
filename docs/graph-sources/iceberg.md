@@ -1114,8 +1114,10 @@ A filter compares the values a mapping gives a column, and Iceberg the values
 the column holds. A comparison with a number is pushed where the two agree: a
 `decimal` column mapped as `xsd:decimal`, a `double` column as `xsd:double`,
 an integer column as an integer type. Under a datatype that rounds what the
-column holds (a `decimal` or `double` column mapped as `xsd:float`, say) the
-filter is applied by the query engine alone, as it is on a `float` column.
+column holds (a `decimal` column mapped as `xsd:double` or `xsd:float`, a
+`double` column as `xsd:float`) a bound slightly past the value is pushed, so
+files are still skipped and the query engine decides the rows next to the
+value. A filter on a `float` column is applied by the query engine alone.
 
 Files are skipped by the column bounds and null counts each manifest records
 per file. Partition values and manifest-list partition summaries are not used
