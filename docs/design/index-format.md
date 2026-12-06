@@ -110,9 +110,9 @@ Key properties:
   lexicographic UTF-8 byte order of strings (true for bulk imports). Every id up to `string_watermark` is then in
   that order, and `ORDER BY` compares such plain strings by id without reading them. A string written since has
   a higher id and is ordered by its text.
-  The first incremental build clears the flag, because it adds strings to the dictionary out of order, and
-  records how many ids the import ordered (`import_ordered_string_ids`, an optional last section of the root)
-  so the ids below that count keep comparing by id. A root with neither orders every string by its text.
+  The first write that adds strings to the dictionary out of order (an incremental build, or an import into a
+  named graph) clears the flag and records how many ids the import ordered (`import_ordered_string_ids`, an
+  optional last section of the root), so the ids below that count keep comparing by id. A root with neither orders every string by its text.
 - **Header flag bytes.** Byte 5 carries section/feature flags (`HAS_STATS`, `HAS_ANNOTATIONS`, …).
   Bit 7 is reserved: roots from earlier releases set it for an annotation-arena section (`u32` length +
   CBOR, before the term dictionary) that readers skip, keeping only its two branch CIDs so the next
