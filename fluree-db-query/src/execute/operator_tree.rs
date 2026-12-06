@@ -354,7 +354,7 @@ fn detect_star_const_numeric_label_order_limit(query: &Query) -> Option<StarCons
         }
     }
     let subject_var = subject_var?;
-    if !select_vars.contains(&subject_var) {
+    if label_var == subject_var || !select_vars.contains(&subject_var) {
         return None;
     }
 
@@ -5079,6 +5079,16 @@ mod tests {
         assert_eq!(spec.const_constraints.len(), 2);
         assert_eq!(spec.numeric_pred, p_num);
         assert_eq!(spec.label_pred, p_label);
+
+        // `?s <label> ?s` ordered by `?s`: the label var is the subject, so
+        // the fused scan would emit it twice and never compare the two.
+        let other = VarId(3);
+        let mut self_label = query;
+        self_label.output = QueryOutput::select_distinct(vec![s, other]);
+        self_label.ordering = vec![SortSpec::asc(s)];
+        self_label.patterns[0] =
+            Pattern::Triple(TriplePattern::new(Ref::Var(s), p_label, Term::Var(s)));
+        assert!(detect_star_const_numeric_label_order_limit(&self_label).is_none());
     }
 
     #[test]
