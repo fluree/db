@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import shutil
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -148,6 +149,42 @@ def generate(root):
              '', X''),
             (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)""")
         tables["types"] = {"key": "id", "versions": [{"version": 1, "rows": 3}]}
+
+        # Decimals in each form Parquet stores them (INT32, INT64, fixed-length
+        # bytes), a float and a double, in runs a footer can rule out; then a
+        # row for each value at the edge of what a float or a double holds.
+        # Two files, the second holding the edges.
+        def number_row(i):
+            return {"id": i, "cents": Decimal(i * 7 % 1000 - 500).scaleb(-2),
+                    "amount": Decimal(i * 37).scaleb(-2),
+                    "wide": Decimal((i - 1000) * 123456789).scaleb(-4),
+                    "weight": (i % 1000) / 10, "ratio": i / 8, "count": i}
+
+        edges = [(16777216.0, 0.1, 16777216), (16777218.0, 0.30000000000000004, 16777217),
+                 (0.0, 0.0, 16777218), (-0.0, -0.0, 9007199254740992),
+                 (float("nan"), float("nan"), 9007199254740993),
+                 (float("inf"), float("inf"), 9007199254740994),
+                 (float("-inf"), float("-inf"), -16777217),
+                 (7.038531e-26, 9007199254740992.0, -9007199254740993),
+                 (None, None, None), (0.1, 1e-300, 0)]
+        number_rows = [number_row(i) for i in range(1990)]
+        number_rows += [dict(number_row(1990 + n), weight=weight, ratio=ratio, count=count)
+                        for n, (weight, ratio, count) in enumerate(edges)]
+        numbers = root / "numbers"
+        number_schema = ("id long, cents decimal(9,2), amount decimal(18,2), wide decimal(20,4), "
+                         "weight float, ratio double, count long")
+        for part in (number_rows[:1000], number_rows[1000:]):
+            (spark.createDataFrame(part, number_schema).coalesce(1)
+             .write.format("delta").mode("append").save(str(numbers)))
+        tables["numbers"] = {"key": "id", "versions": [{"version": 1, "rows": len(number_rows)}]}
+        number_files = [pq.ParquetFile(numbers / unquote(a["add"]["path"]))
+                        for a in actions(numbers) if "add" in a]
+        assert len(number_files) == 2 and all(f.metadata.num_row_groups > 1 for f in number_files)
+        stored = {c.name: c.physical_type for c in number_files[0].schema}
+        assert (stored["cents"], stored["amount"], stored["wide"], stored["weight"]) == (
+            "INT32", "INT64", "FIXED_LEN_BYTE_ARRAY", "FLOAT"), stored
+        last = number_files[1].read().to_pylist()
+        assert str(last[993]["weight"]) == "-0.0" and last[994]["weight"] != last[994]["weight"], last[990:]
 
         # Six files whose id ranges and partition values are disjoint, so a
         # predicate on either provably excludes whole files.

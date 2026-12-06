@@ -12,6 +12,7 @@ import argparse
 import copy
 import hashlib
 import json
+import struct
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -88,6 +89,16 @@ def generate(root):
     flag_schema = pa.schema([pa.field("id", pa.int64()), pa.field("shipped", pa.bool_())])
     write_deltalake(str(root / "flags"), pa.Table.from_pylist(flags, schema=flag_schema))
     save("flags", "id", flags, flag_schema.names)
+
+    # Floats whose shortest decimal form is not their value: 100000000376832
+    # prints as 100000000000000, the text a constant object is matched by.
+    as_float = lambda number: struct.unpack("f", struct.pack("f", number))[0]
+    printed = [{"id": i + 1, "weight": as_float(weight)}
+               for i, weight in enumerate([1e14, 123456789.0, 2.5])]
+    assert [int(row["weight"]) for row in printed] == [100000000376832, 123456792, 2]
+    printed_schema = pa.schema([pa.field("id", pa.int64()), pa.field("weight", pa.float32())])
+    write_deltalake(str(root / "float_text"), pa.Table.from_pylist(printed, schema=printed_schema))
+    save("float_text", "id", printed, printed_schema.names)
 
     schema = pa.schema([
         ("order_id", pa.int64()), ("store_id", pa.int64()),

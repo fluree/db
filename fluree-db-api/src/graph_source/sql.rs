@@ -1140,6 +1140,7 @@ mod tests {
             column: "id".into(),
             op: fluree_db_query::r2rml::ScanCmpOp::In,
             value: ScanValue::Set(vec![ScanValue::Int(1), ScanValue::TemplateKey("2".into())]),
+            datatype: None,
         };
         let p = to_predicate(&f);
         assert_eq!(p.op, CmpOp::In);

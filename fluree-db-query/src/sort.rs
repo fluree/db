@@ -480,11 +480,20 @@ struct HeapKeyPart {
 #[derive(Clone)]
 struct HeapRow {
     key: Vec<HeapKeyPart>,
+    /// The row's place in the input. Orders rows whose keys tie, as a full
+    /// sort does, so which of them are kept does not turn on the rows that
+    /// passed through the heap beside them.
+    arrived: u64,
     row: Vec<Binding>,
 }
 
 impl HeapRow {
-    fn from_row(row: Vec<Binding>, sort_col_indices: &[usize], sort_specs: &[SortSpec]) -> Self {
+    fn from_row(
+        row: Vec<Binding>,
+        arrived: u64,
+        sort_col_indices: &[usize],
+        sort_specs: &[SortSpec],
+    ) -> Self {
         let mut key: Vec<HeapKeyPart> = Vec::with_capacity(sort_col_indices.len());
         for (i, &col_idx) in sort_col_indices.iter().enumerate() {
             if let Some(v) = row.get(col_idx) {
@@ -497,7 +506,7 @@ impl HeapRow {
                 });
             }
         }
-        Self { key, row }
+        Self { key, arrived, row }
     }
 
     #[inline]
@@ -517,7 +526,7 @@ impl HeapRow {
 
 impl PartialEq for HeapRow {
     fn eq(&self, other: &Self) -> bool {
-        self.cmp_key(other) == Ordering::Equal
+        self.cmp(other) == Ordering::Equal
     }
 }
 impl Eq for HeapRow {}
@@ -530,7 +539,7 @@ impl PartialOrd for HeapRow {
 
 impl Ord for HeapRow {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.cmp_key(other)
+        self.cmp_key(other).then(self.arrived.cmp(&other.arrived))
     }
 }
 
@@ -735,8 +744,12 @@ impl Operator for SortOperator {
                                     self.assume_lex_sorted_string_ids,
                                 );
                             }
-                            let candidate =
-                                HeapRow::from_row(row, &self.sort_col_indices, &self.sort_specs);
+                            let candidate = HeapRow::from_row(
+                                row,
+                                input_rows,
+                                &self.sort_col_indices,
+                                &self.sort_specs,
+                            );
                             let h = heap.as_mut().expect("heap initialized when topk set");
                             if h.len() < k {
                                 h.push(candidate);
@@ -797,14 +810,12 @@ impl Operator for SortOperator {
                 ctx.check_cancelled()?;
                 let sort_start = Instant::now();
                 let out_rows: Vec<Vec<Binding>> = if use_streaming_topk {
-                    let mut rows: Vec<Vec<Binding>> = heap
-                        .take()
+                    heap.take()
                         .unwrap_or_default()
+                        .into_sorted_vec()
                         .into_iter()
                         .map(|r| r.row)
-                        .collect();
-                    rows.sort_by(|a, b| self.compare_rows(a, b));
-                    rows
+                        .collect()
                 } else {
                     all_rows.sort_by(|a, b| self.compare_rows(a, b));
                     all_rows
@@ -1221,6 +1232,44 @@ mod tests {
 
         let values = extract_long_values(&batch, 0);
         assert_eq!(values, vec![5, 4, 3, 1, 1]);
+    }
+
+    /// Rows whose keys tie come out in the order they came in, as a full
+    /// sort gives them, whatever else passed through the heap: the rows a
+    /// scan may or may not send beside them must not change a page.
+    #[tokio::test]
+    async fn test_topk_keeps_ties_in_input_order() {
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let schema: Arc<[VarId]> = Arc::from(vec![VarId(0), VarId(1)].into_boxed_slice());
+
+        // Twelve rows tie on the key; rows of a lesser key lie among them.
+        let ties: Vec<i64> = (0..12).collect();
+        let page = |others_between: usize| {
+            let (schema, ties) = (schema.clone(), ties.clone());
+            let ctx = &ctx;
+            async move {
+                let (mut keys, mut ids) = (Vec::new(), Vec::new());
+                for id in ties {
+                    keys.push(7);
+                    ids.push(id);
+                    for other in 0..others_between {
+                        keys.push(1);
+                        ids.push(100 + other as i64);
+                    }
+                }
+                let mock = MockOperator::new(vec![make_batch_2col(schema, keys, ids)]);
+                let mut sort_op =
+                    SortOperator::new_topk(Box::new(mock), vec![SortSpec::desc(VarId(0))], 8);
+                sort_op.open(ctx).await.unwrap();
+                let batch = sort_op.next_batch(ctx).await.unwrap().unwrap();
+                extract_long_values(&batch, 1)
+            }
+        };
+        for others_between in [0, 1, 3] {
+            assert_eq!(page(others_between).await, [0, 1, 2, 3, 4, 5, 6, 7]);
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,100 @@
+# The tables scripts/delta-perf/generate.py writes, under a root that holds
+# them in a `perf` folder. Every table declares its key: without one a map's
+# queries remove repeated solutions as they read.
+
+@base <http://example.org/perf/mapping> .
+@prefix rr: <http://www.w3.org/ns/r2rml#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix f: <https://ns.flur.ee/db#> .
+@prefix ex: <http://example.org/perf/> .
+
+<#Orders> a rr:TriplesMap ;
+  rr:logicalTable [ rr:tableName "perf.orders" ; f:key ( "order_id" ) ] ;
+  rr:subjectMap [ rr:template "http://example.org/perf/order/{order_id}" ; rr:class ex:Order ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderId ; rr:objectMap [ rr:column "order_id" ; rr:datatype xsd:long ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderTs ; rr:objectMap [ rr:column "order_ts" ; rr:datatype xsd:dateTime ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderDate ; rr:objectMap [ rr:column "order_date" ; rr:datatype xsd:date ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:status ; rr:objectMap [ rr:column "status" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:region ; rr:objectMap [ rr:column "region" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:quantity ; rr:objectMap [ rr:column "quantity" ; rr:datatype xsd:integer ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:unitPrice ; rr:objectMap [ rr:column "unit_price" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:amount ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:runningTotal ; rr:objectMap [ rr:column "running_total" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:discount ; rr:objectMap [ rr:column "discount" ; rr:datatype xsd:double ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:weight ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:note ; rr:objectMap [ rr:column "note" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:customer ; rr:objectMap [
+      rr:parentTriplesMap <#Customers> ;
+      rr:joinCondition [ rr:child "customer_id" ; rr:parent "customer_id" ] ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:store ; rr:objectMap [
+      rr:parentTriplesMap <#Stores> ;
+      rr:joinCondition [ rr:child "store_id" ; rr:parent "store_id" ] ] ] .
+
+<#StreamOrders> a rr:TriplesMap ;
+  rr:logicalTable [ rr:tableName "perf.orders_small_files" ; f:key ( "order_id" ) ] ;
+  rr:subjectMap [ rr:template "http://example.org/perf/stream-order/{order_id}" ; rr:class ex:StreamOrder ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderId ; rr:objectMap [ rr:column "order_id" ; rr:datatype xsd:long ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderTs ; rr:objectMap [ rr:column "order_ts" ; rr:datatype xsd:dateTime ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderDate ; rr:objectMap [ rr:column "order_date" ; rr:datatype xsd:date ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:status ; rr:objectMap [ rr:column "status" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:region ; rr:objectMap [ rr:column "region" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:quantity ; rr:objectMap [ rr:column "quantity" ; rr:datatype xsd:integer ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:unitPrice ; rr:objectMap [ rr:column "unit_price" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:amount ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:runningTotal ; rr:objectMap [ rr:column "running_total" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:discount ; rr:objectMap [ rr:column "discount" ; rr:datatype xsd:double ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:weight ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:note ; rr:objectMap [ rr:column "note" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:customer ; rr:objectMap [
+      rr:parentTriplesMap <#Customers> ;
+      rr:joinCondition [ rr:child "customer_id" ; rr:parent "customer_id" ] ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:store ; rr:objectMap [
+      rr:parentTriplesMap <#Stores> ;
+      rr:joinCondition [ rr:child "store_id" ; rr:parent "store_id" ] ] ] .
+
+<#DvOrders> a rr:TriplesMap ;
+  rr:logicalTable [ rr:tableName "perf.orders_dv" ; f:key ( "order_id" ) ] ;
+  rr:subjectMap [ rr:template "http://example.org/perf/dv-order/{order_id}" ; rr:class ex:DvOrder ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderId ; rr:objectMap [ rr:column "order_id" ; rr:datatype xsd:long ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderTs ; rr:objectMap [ rr:column "order_ts" ; rr:datatype xsd:dateTime ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:orderDate ; rr:objectMap [ rr:column "order_date" ; rr:datatype xsd:date ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:status ; rr:objectMap [ rr:column "status" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:region ; rr:objectMap [ rr:column "region" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:quantity ; rr:objectMap [ rr:column "quantity" ; rr:datatype xsd:integer ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:unitPrice ; rr:objectMap [ rr:column "unit_price" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:amount ; rr:objectMap [ rr:column "amount" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:runningTotal ; rr:objectMap [ rr:column "running_total" ; rr:datatype xsd:decimal ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:discount ; rr:objectMap [ rr:column "discount" ; rr:datatype xsd:double ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:weight ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:note ; rr:objectMap [ rr:column "note" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:customer ; rr:objectMap [
+      rr:parentTriplesMap <#Customers> ;
+      rr:joinCondition [ rr:child "customer_id" ; rr:parent "customer_id" ] ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:store ; rr:objectMap [
+      rr:parentTriplesMap <#Stores> ;
+      rr:joinCondition [ rr:child "store_id" ; rr:parent "store_id" ] ] ] .
+
+<#WideOrders> a rr:TriplesMap ;
+  rr:logicalTable [ rr:tableName "perf.orders_wide" ; f:key ( "order_id" ) ] ;
+  rr:subjectMap [ rr:template "http://example.org/perf/wide-order/{order_id}" ; rr:class ex:WideOrder ] ;
+  rr:predicateObjectMap [ rr:predicate ex:m00 ; rr:objectMap [ rr:column "m00" ; rr:datatype xsd:double ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:m01 ; rr:objectMap [ rr:column "m01" ; rr:datatype xsd:long ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:m02 ; rr:objectMap [ rr:column "m02" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:m30 ; rr:objectMap [ rr:column "m30" ; rr:datatype xsd:double ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:m58 ; rr:objectMap [ rr:column "m58" ; rr:datatype xsd:long ] ] .
+
+<#Customers> a rr:TriplesMap ;
+  rr:logicalTable [ rr:tableName "perf.customers" ; f:key ( "customer_id" ) ] ;
+  rr:subjectMap [ rr:template "http://example.org/perf/customer/{customer_id}" ; rr:class ex:Customer ] ;
+  rr:predicateObjectMap [ rr:predicate ex:name ; rr:objectMap [ rr:column "name" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:segment ; rr:objectMap [ rr:column "segment" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:country ; rr:objectMap [ rr:column "country" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:signupDate ; rr:objectMap [ rr:column "signup_date" ; rr:datatype xsd:date ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:creditLimit ; rr:objectMap [ rr:column "credit_limit" ; rr:datatype xsd:decimal ] ] .
+
+<#Stores> a rr:TriplesMap ;
+  rr:logicalTable [ rr:tableName "perf.stores" ; f:key ( "store_id" ) ] ;
+  rr:subjectMap [ rr:template "http://example.org/perf/store/{store_id}" ; rr:class ex:Store ] ;
+  rr:predicateObjectMap [ rr:predicate ex:storeName ; rr:objectMap [ rr:column "store_name" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:storeRegion ; rr:objectMap [ rr:column "region" ] ] ;
+  rr:predicateObjectMap [ rr:predicate ex:opened ; rr:objectMap [ rr:column "opened" ; rr:datatype xsd:date ] ] .

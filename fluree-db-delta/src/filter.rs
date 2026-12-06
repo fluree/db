@@ -1,25 +1,35 @@
 //! Column predicates pushed into a scan.
 //!
-//! They act twice. Kernel skips a file whose partition values or min/max
-//! statistics prove no row can match (`to_predicate`), and the rows of the
-//! files that are read are filtered before they leave the reader
-//! (`RowFilter`). Both only ever remove rows the predicate rejects, under one
-//! rule: a filter is used only when its value has the column's own physical
-//! type, so the comparison made here is the one the caller would make.
+//! They act three times. Kernel skips a file whose partition values or
+//! min/max statistics prove no row can match (`to_predicate`), the footer of a
+//! file that is read rules out row groups and pages the same way
+//! (`file_terms`), and the rows that are decoded are filtered before they
+//! leave the reader: on the filter's own column as the file holds it, ahead
+//! of the columns a row is returned with (`cell_mask`), and on the rows as the
+//! table presents them (`RowFilter`). All only ever remove rows the predicate
+//! rejects, under one rule: a filter is used only when its value has the
+//! column's own physical type, so the comparison made here is the one the
+//! caller would make.
+//!
+//! Floating-point values compare by value at all three: -0.0 equals 0.0, and
+//! a NaN passes no comparison but `!=`.
 
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
-    ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    Int8Array, LargeStringArray, RecordBatch, Scalar as ArrowScalar, StringArray, StringViewArray,
+    ArrayRef, ArrowPrimitiveType, AsArray as _, BooleanArray, Date32Array, Decimal128Array,
+    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray,
+    PrimitiveArray, RecordBatch, Scalar as ArrowScalar, StringArray, StringViewArray,
     TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::compute::kernels::cmp;
 use delta_kernel::arrow::compute::{filter_record_batch, or};
-use delta_kernel::arrow::datatypes::{DataType as ArrowType, Schema as ArrowSchema, TimeUnit};
+use delta_kernel::arrow::datatypes::{
+    DataType as ArrowType, Float32Type, Float64Type, Schema as ArrowSchema, TimeUnit,
+};
 use delta_kernel::arrow::error::ArrowError;
-use delta_kernel::expressions::{Expression, Predicate, PredicateRef, Scalar};
-use delta_kernel::schema::{DataType, PrimitiveType, StructField, StructType};
+use delta_kernel::expressions::{DecimalData, Expression, Predicate, PredicateRef, Scalar};
+use delta_kernel::schema::{DataType, MetadataValue, PrimitiveType, StructField, StructType};
 use delta_kernel::table_features::ColumnMappingMode;
 
 use crate::error::{DeltaError, Result};
@@ -43,7 +53,11 @@ pub enum FilterOp {
 pub enum FilterValue {
     Bool(bool),
     Int(i64),
+    /// A `float` column's value.
+    Float(f32),
     Double(f64),
+    /// A `decimal` column's value, unscaled, at the column's own scale.
+    Decimal(i128),
     Str(String),
     /// Days since 1970-01-01.
     Date(i32),
@@ -68,6 +82,13 @@ pub struct ColumnFilter {
 /// The conjunction of every filter that can be stated exactly against
 /// `schema`. A filter on an unknown column, or whose value does not fit the
 /// column's type, is left out rather than approximated.
+///
+/// So is one on a `float` or a `decimal` column: the log gives their bounds as
+/// JSON numbers, which are the column's values only if the table's writer
+/// printed every digit. So is one on a column whose type was widened, unless
+/// from one integer type to another: a file written before logged its bounds
+/// at the type the column had, and a `float`'s `0.1` is below the `double`
+/// its rows widen to. The footers of the files hold the values themselves.
 pub(crate) fn to_predicate(schema: &StructType, filters: &[ColumnFilter]) -> Option<PredicateRef> {
     let parts: Vec<Predicate> = filters.iter().filter_map(|f| one(schema, f)).collect();
     match parts.len() {
@@ -81,7 +102,7 @@ pub(crate) fn to_predicate(schema: &StructType, filters: &[ColumnFilter]) -> Opt
 /// scalars of the column's type. `None` when it cannot be
 /// stated exactly. A set resolves whole or not at all: a dropped member's rows
 /// could otherwise be skipped.
-fn resolve<'a>(
+pub(crate) fn resolve<'a>(
     schema: &'a StructType,
     filter: &ColumnFilter,
 ) -> Option<(&'a StructField, FilterOp, Vec<Scalar>)> {
@@ -107,6 +128,15 @@ fn resolve<'a>(
 
 fn one(schema: &StructType, filter: &ColumnFilter) -> Option<Predicate> {
     let (field, op, values) = resolve(schema, filter)?;
+    if matches!(
+        field.data_type(),
+        DataType::Primitive(PrimitiveType::Float | PrimitiveType::Decimal(_))
+    ) {
+        return None;
+    }
+    if !logged_at_its_type(field) {
+        return None;
+    }
     let column = || Expression::column([field.name().as_str()]);
     let mut literals = values.into_iter().map(Expression::literal);
     Some(match op {
@@ -120,17 +150,41 @@ fn one(schema: &StructType, filter: &ColumnFilter) -> Option<Predicate> {
     })
 }
 
+/// Whether every file logged `field`'s bounds as values of the type it has
+/// now: it was never widened, or only between integer types.
+fn logged_at_its_type(field: &StructField) -> bool {
+    let integer = |change: &serde_json::Value, end: &str| {
+        matches!(
+            change.get(end).and_then(serde_json::Value::as_str),
+            Some("byte" | "short" | "integer" | "long")
+        )
+    };
+    match field.metadata.get("delta.typeChanges") {
+        None => true,
+        Some(MetadataValue::Other(serde_json::Value::Array(changes))) => changes
+            .iter()
+            .all(|change| integer(change, "fromType") && integer(change, "toType")),
+        Some(_) => false,
+    }
+}
+
 /// The filters against columns as data files name them, for pruning inside a
-/// file (see [`crate::prune`]).
+/// file (see [`crate::prune`]). None against a partition column: its value
+/// in a file is the log's, by which Kernel has already skipped files, and a
+/// column of its name inside a data file is not what a scan returns.
 pub(crate) fn file_terms(
     schema: &StructType,
     mapping: ColumnMappingMode,
+    partition_columns: &[String],
     filters: &[ColumnFilter],
 ) -> Vec<crate::prune::Term> {
     filters
         .iter()
         .filter_map(|filter| {
             let (field, op, values) = resolve(schema, filter)?;
+            if partition_columns.contains(field.name()) {
+                return None;
+            }
             Some(crate::prune::Term {
                 column: field.physical_name(mapping).to_string(),
                 op,
@@ -141,7 +195,8 @@ pub(crate) fn file_terms(
 }
 
 /// The filters as a row-level test over a scan's logical batches. A filter on
-/// a column the scan does not project is left to file skipping alone.
+/// a column the scan does not project is not among them: it is applied where
+/// the file's own column is decoded for it ([`cell_mask`]).
 pub(crate) struct RowFilter {
     terms: Vec<(usize, FilterOp, Vec<Scalar>)>,
 }
@@ -165,22 +220,37 @@ impl RowFilter {
             if batch.num_rows() == 0 {
                 break;
             }
-            let column = batch.column(*index);
-            // Typed against the decoded column, which may be a wider or view
-            // form of the declared type; an unexpected one is left unfiltered.
-            let Some(literals) = values
-                .iter()
-                .map(|v| literal(v, column.data_type()))
-                .collect::<Option<Vec<_>>>()
-            else {
+            let Some(mask) = cell_mask(batch.column(*index), *op, values) else {
                 continue;
             };
-            batch = term_mask(column, *op, &literals)
-                .and_then(|mask| filter_record_batch(&batch, &mask))
+            let mask = mask.map_err(|e| DeltaError::Internal(format!("row filter: {e}")))?;
+            // Most often every row passes: the file's decoder has applied the
+            // term already.
+            if mask.true_count() == batch.num_rows() {
+                continue;
+            }
+            batch = filter_record_batch(&batch, &mask)
                 .map_err(|e| DeltaError::Internal(format!("row filter: {e}")))?;
         }
         Ok(batch)
     }
+}
+
+/// The rows of `column` that pass `op` against `values`; a null passes none.
+/// The values are typed against the decoded column, which may be a wider or
+/// view form of the type they were resolved for, or the type a data file
+/// written before the column was widened holds: `None` for a column decoded
+/// as anything else, which is left unfiltered.
+pub(crate) fn cell_mask(
+    column: &ArrayRef,
+    op: FilterOp,
+    values: &[Scalar],
+) -> Option<std::result::Result<BooleanArray, ArrowError>> {
+    let literals = values
+        .iter()
+        .map(|v| literal(v, column.data_type()))
+        .collect::<Option<Vec<_>>>()?;
+    Some(term_mask(column, op, &literals))
 }
 
 fn term_mask(
@@ -189,6 +259,11 @@ fn term_mask(
     literals: &[ArrayRef],
 ) -> std::result::Result<BooleanArray, ArrowError> {
     let test = |literal: &ArrayRef| {
+        if let Some(mask) = float_mask::<Float32Type>(column, op, literal)
+            .or_else(|| float_mask::<Float64Type>(column, op, literal))
+        {
+            return Ok(mask);
+        }
         let literal = ArrowScalar::new(literal.clone());
         match op {
             FilterOp::Eq | FilterOp::In => cmp::eq(column, &literal),
@@ -206,6 +281,30 @@ fn term_mask(
     masks.try_fold(first, |any, next| or(&any, &next?))
 }
 
+/// A floating-point column against `literal` by value, as a footer's bounds
+/// are compared. Arrow's kernels order floats totally, -0.0 below 0.0 and a
+/// NaN above every number, so a row group its bounds ruled out would have held
+/// rows they pass.
+fn float_mask<T>(column: &ArrayRef, op: FilterOp, literal: &ArrayRef) -> Option<BooleanArray>
+where
+    T: ArrowPrimitiveType,
+    T::Native: PartialOrd,
+{
+    let column: &PrimitiveArray<T> = column.as_primitive_opt()?;
+    let literal = literal.as_primitive_opt::<T>()?.value(0);
+    let passes: fn(&T::Native, &T::Native) -> bool = match op {
+        FilterOp::Eq | FilterOp::In => |cell, literal| cell == literal,
+        FilterOp::NotEq => |cell, literal| cell != literal,
+        FilterOp::Lt => |cell, literal| cell < literal,
+        FilterOp::LtEq => |cell, literal| cell <= literal,
+        FilterOp::Gt => |cell, literal| cell > literal,
+        FilterOp::GtEq => |cell, literal| cell >= literal,
+    };
+    Some(BooleanArray::from_unary(column, |cell| {
+        passes(&cell, &literal)
+    }))
+}
+
 /// `value` as a one-element array of exactly `data_type`, or `None` where the
 /// decoded column is not the type the scalar was resolved for.
 fn literal(value: &Scalar, data_type: &ArrowType) -> Option<ArrayRef> {
@@ -214,7 +313,17 @@ fn literal(value: &Scalar, data_type: &ArrowType) -> Option<ArrayRef> {
         (Scalar::Integer(v), ArrowType::Int32) => Arc::new(Int32Array::from(vec![*v])),
         (Scalar::Short(v), ArrowType::Int16) => Arc::new(Int16Array::from(vec![*v])),
         (Scalar::Byte(v), ArrowType::Int8) => Arc::new(Int8Array::from(vec![*v])),
+        (Scalar::Float(v), ArrowType::Float32) => Arc::new(Float32Array::from(vec![*v])),
         (Scalar::Double(v), ArrowType::Float64) => Arc::new(Float64Array::from(vec![*v])),
+        (Scalar::Decimal(v), ArrowType::Decimal128(precision, scale))
+            if i8::try_from(v.scale()) == Ok(*scale) =>
+        {
+            Arc::new(
+                Decimal128Array::from(vec![v.bits()])
+                    .with_precision_and_scale(*precision, *scale)
+                    .ok()?,
+            )
+        }
         (Scalar::String(v), ArrowType::Utf8) => Arc::new(StringArray::from(vec![v.as_str()])),
         (Scalar::String(v), ArrowType::LargeUtf8) => {
             Arc::new(LargeStringArray::from(vec![v.as_str()]))
@@ -241,10 +350,12 @@ fn scalar(kind: &PrimitiveType, value: &FilterValue) -> Option<Scalar> {
         (P::Integer, FilterValue::Int(n)) => Scalar::Integer(i32::try_from(*n).ok()?),
         (P::Short, FilterValue::Int(n)) => Scalar::Short(i16::try_from(*n).ok()?),
         (P::Byte, FilterValue::Int(n)) => Scalar::Byte(i8::try_from(*n).ok()?),
-        // `float` statistics would need the literal narrowed, which can round
-        // it across a file's bound. Zero is left out because -0.0 equals 0.0
-        // numerically but sorts below it in Arrow's total order.
-        (P::Double, FilterValue::Double(d)) if !d.is_nan() && *d != 0.0 => Scalar::Double(*d),
+        (P::Float, FilterValue::Float(f)) if !f.is_nan() => Scalar::Float(*f),
+        (P::Double, FilterValue::Double(d)) if !d.is_nan() => Scalar::Double(*d),
+        // One past the column's precision equals no value of the column.
+        (P::Decimal(decimal), FilterValue::Decimal(unscaled)) => {
+            Scalar::Decimal(DecimalData::try_new(*unscaled, *decimal).ok()?)
+        }
         (P::String, FilterValue::Str(s)) => Scalar::String(s.clone()),
         (P::Boolean, FilterValue::Bool(b)) => Scalar::Boolean(*b),
         (P::Date, FilterValue::Date(days)) => Scalar::Date(*days),

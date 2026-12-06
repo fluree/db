@@ -9,6 +9,7 @@
 mod azure_cert;
 pub mod bridge;
 pub mod catalog;
+mod chunk_cache;
 pub mod config;
 mod datafile;
 pub mod error;
@@ -18,6 +19,9 @@ mod listing;
 mod prune;
 mod store;
 pub mod table;
+#[cfg(test)]
+mod test_store;
+mod top;
 mod unity;
 
 pub use azure_cert::check_client_certificate_pem;
@@ -25,6 +29,7 @@ pub use catalog::{
     browse_unity, describe_unity_table, describe_unity_tables, BrowseDepth, DeclaredForeignKey,
     DescribedColumn, ListedTable, TableDescription, UnityListing,
 };
+pub use chunk_cache::DataBytesRead;
 pub use config::{
     table_folders, table_name_of, AzureAuth, DeltaGsConfig, DeltaIoConfig, Placement, UnityConfig,
 };
@@ -36,3 +41,4 @@ pub use table::{
     DeltaBatchStream, DeltaChanges, DeltaSnapshot, DeltaTable, LoggedRows, VersionSelector,
     CHANGE_TYPE_COLUMN, COMMIT_VERSION_COLUMN,
 };
+pub use top::TopK;

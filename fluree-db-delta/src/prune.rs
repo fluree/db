@@ -16,6 +16,9 @@ use delta_kernel::parquet::file::page_index::column_index::ColumnIndexMetaData;
 use delta_kernel::parquet::file::statistics::Statistics;
 use delta_kernel::parquet::schema::types::ColumnDescriptor;
 
+use fluree_db_iceberg::TypedValue;
+use fluree_db_tabular::FieldType;
+
 use crate::filter::FilterOp;
 
 /// One pushed filter, against a column by the name it has inside data files.
@@ -32,6 +35,27 @@ enum Bound<'a> {
     Int(i64),
     Double(f64),
     Bytes(&'a [u8]),
+    /// A decimal's unscaled value, at the scale its column is stored at.
+    Decimal(i128),
+}
+
+/// A whole number from a column's statistics: an integer, or the unscaled
+/// value of a decimal stored as one.
+fn whole<'a>(descriptor: &ColumnDescriptor, value: i64) -> Bound<'a> {
+    match descriptor.logical_type_ref() {
+        Some(LogicalType::Decimal { .. }) => Bound::Decimal(value.into()),
+        _ => Bound::Int(value),
+    }
+}
+
+/// Bytes from a column's statistics: a string, or a decimal's unscaled value
+/// in two's complement.
+fn bytes<'a>(descriptor: &ColumnDescriptor, value: &'a [u8]) -> Option<Bound<'a>> {
+    match descriptor.logical_type_ref() {
+        Some(LogicalType::Decimal { .. }) => unscaled(value).map(Bound::Decimal),
+        _ if descriptor.physical_type() == PhysicalType::BYTE_ARRAY => Some(Bound::Bytes(value)),
+        _ => None,
+    }
 }
 
 /// The row groups to read and, when the page index rules pages out within
@@ -71,8 +95,102 @@ pub(crate) fn plan(file: &ParquetMetaData, terms: &[Term]) -> Option<Plan> {
     Some(Plan { row_groups, rows })
 }
 
+/// The least (`least`) or greatest value of `column` in one row group, from
+/// its footer statistics, as the value a batch of `as_type` holds for the
+/// column. `None` when the statistics record none or the column is stored in
+/// a form not read here; a value given is a bound, and may be looser than the
+/// true extreme (writers truncate long strings).
+pub(crate) fn extreme(
+    file: &ParquetMetaData,
+    row_group: usize,
+    column: &str,
+    as_type: FieldType,
+    least: bool,
+) -> Option<TypedValue> {
+    let chunk = file.row_group(row_group).column(leaf(file, column)?);
+    let stats = chunk.statistics().filter(|s| !s.is_min_max_deprecated())?;
+    let logical = chunk.column_descr().logical_type_ref();
+    macro_rules! pick {
+        ($stats:expr) => {
+            if least {
+                $stats.min_opt()?
+            } else {
+                $stats.max_opt()?
+            }
+        };
+    }
+    let whole_number = matches!(logical, None | Some(LogicalType::Integer { .. }));
+    let micros = matches!(
+        logical,
+        Some(LogicalType::Timestamp {
+            unit: TimeUnit::MICROS,
+            ..
+        })
+    );
+    let decimal_of = |unscaled: i128, scale: i8| {
+        matches!(logical, Some(LogicalType::Decimal { scale: stored, .. }) if *stored == i32::from(scale))
+            .then_some(TypedValue::Decimal { unscaled, scale })
+    };
+    match (as_type, stats) {
+        (FieldType::Int32, Statistics::Int32(s)) if whole_number => {
+            Some(TypedValue::Int32(*pick!(s)))
+        }
+        // A column widened from `int` keeps its older files as they were.
+        (FieldType::Int64, Statistics::Int32(s)) if whole_number => {
+            Some(TypedValue::Int64((*pick!(s)).into()))
+        }
+        (FieldType::Int64, Statistics::Int64(s)) if whole_number => {
+            Some(TypedValue::Int64(*pick!(s)))
+        }
+        (FieldType::Date, Statistics::Int32(s)) if matches!(logical, Some(LogicalType::Date)) => {
+            Some(TypedValue::Date(*pick!(s)))
+        }
+        (FieldType::Timestamp, Statistics::Int64(s)) if micros => {
+            Some(TypedValue::Timestamp(*pick!(s)))
+        }
+        (FieldType::TimestampTz, Statistics::Int64(s)) if micros => {
+            Some(TypedValue::TimestampTz(*pick!(s)))
+        }
+        (FieldType::Decimal { scale, .. }, Statistics::Int32(s)) => {
+            decimal_of((*pick!(s)).into(), scale)
+        }
+        (FieldType::Decimal { scale, .. }, Statistics::Int64(s)) => {
+            decimal_of((*pick!(s)).into(), scale)
+        }
+        (FieldType::Decimal { scale, .. }, Statistics::FixedLenByteArray(s)) => {
+            decimal_of(unscaled(pick!(s).data())?, scale)
+        }
+        (FieldType::Decimal { scale, .. }, Statistics::ByteArray(s)) => {
+            decimal_of(unscaled(pick!(s).data())?, scale)
+        }
+        (FieldType::String, Statistics::ByteArray(s))
+            if matches!(logical, Some(LogicalType::String)) =>
+        {
+            String::from_utf8(pick!(s).data().to_vec())
+                .ok()
+                .map(TypedValue::String)
+        }
+        _ => None,
+    }
+}
+
+/// A decimal's unscaled value from its big-endian two's-complement bytes.
+fn unscaled(bytes: &[u8]) -> Option<i128> {
+    let first = *bytes.first()?;
+    if bytes.len() > 16 {
+        return None;
+    }
+    let mut wide = if first & 0x80 == 0 {
+        [0u8; 16]
+    } else {
+        [0xff; 16]
+    };
+    wide[16 - bytes.len()..].copy_from_slice(bytes);
+    Some(i128::from_be_bytes(wide))
+}
+
 /// The top-level primitive column called `name`.
-fn leaf(file: &ParquetMetaData, name: &str) -> Option<usize> {
+pub(crate) fn leaf(file: &ParquetMetaData, name: &str) -> Option<usize> {
     file.file_metadata()
         .schema_descr()
         .columns()
@@ -90,22 +208,36 @@ fn group_may_match(group: &RowGroupMetaData, leaf: usize, term: &Term) -> bool {
     };
     let descriptor = chunk.column_descr();
     let bounds = match stats {
-        Statistics::Int32(s) => s
-            .min_opt()
-            .zip(s.max_opt())
-            .map(|(min, max)| (Bound::Int((*min).into()), Bound::Int((*max).into()))),
+        Statistics::Int32(s) => s.min_opt().zip(s.max_opt()).map(|(min, max)| {
+            (
+                whole(descriptor, (*min).into()),
+                whole(descriptor, (*max).into()),
+            )
+        }),
         Statistics::Int64(s) => s
             .min_opt()
             .zip(s.max_opt())
-            .map(|(min, max)| (Bound::Int(*min), Bound::Int(*max))),
+            .map(|(min, max)| (whole(descriptor, *min), whole(descriptor, *max))),
+        Statistics::Float(s) => s
+            .min_opt()
+            .zip(s.max_opt())
+            .map(|(min, max)| (Bound::Double((*min).into()), Bound::Double((*max).into()))),
         Statistics::Double(s) => s
             .min_opt()
             .zip(s.max_opt())
             .map(|(min, max)| (Bound::Double(*min), Bound::Double(*max))),
-        Statistics::ByteArray(s) => s
-            .min_opt()
-            .zip(s.max_opt())
-            .map(|(min, max)| (Bound::Bytes(min.data()), Bound::Bytes(max.data()))),
+        Statistics::ByteArray(s) => s.min_opt().zip(s.max_opt()).and_then(|(min, max)| {
+            Some((
+                bytes(descriptor, min.data())?,
+                bytes(descriptor, max.data())?,
+            ))
+        }),
+        Statistics::FixedLenByteArray(s) => s.min_opt().zip(s.max_opt()).and_then(|(min, max)| {
+            Some((
+                bytes(descriptor, min.data())?,
+                bytes(descriptor, max.data())?,
+            ))
+        }),
         _ => None,
     };
     bounds.is_none_or(|(min, max)| may_match(descriptor, term, min, max))
@@ -195,8 +327,8 @@ fn pages_may_match(
             i.num_pages(),
             |p| {
                 Some((
-                    Bound::Int((*i.min_value(p)?).into()),
-                    Bound::Int((*i.max_value(p)?).into()),
+                    whole(descriptor, (*i.min_value(p)?).into()),
+                    whole(descriptor, (*i.max_value(p)?).into()),
                 ))
             },
             |p| i.is_null_page(p),
@@ -205,7 +337,24 @@ fn pages_may_match(
         ),
         ColumnIndexMetaData::INT64(i) => each(
             i.num_pages(),
-            |p| Some((Bound::Int(*i.min_value(p)?), Bound::Int(*i.max_value(p)?))),
+            |p| {
+                Some((
+                    whole(descriptor, *i.min_value(p)?),
+                    whole(descriptor, *i.max_value(p)?),
+                ))
+            },
+            |p| i.is_null_page(p),
+            descriptor,
+            term,
+        ),
+        ColumnIndexMetaData::FLOAT(i) => each(
+            i.num_pages(),
+            |p| {
+                Some((
+                    Bound::Double((*i.min_value(p)?).into()),
+                    Bound::Double((*i.max_value(p)?).into()),
+                ))
+            },
             |p| i.is_null_page(p),
             descriptor,
             term,
@@ -224,7 +373,24 @@ fn pages_may_match(
         ),
         ColumnIndexMetaData::BYTE_ARRAY(i) => each(
             i.num_pages(),
-            |p| Some((Bound::Bytes(i.min_value(p)?), Bound::Bytes(i.max_value(p)?))),
+            |p| {
+                Some((
+                    bytes(descriptor, i.min_value(p)?)?,
+                    bytes(descriptor, i.max_value(p)?)?,
+                ))
+            },
+            |p| i.is_null_page(p),
+            descriptor,
+            term,
+        ),
+        ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(i) => each(
+            i.num_pages(),
+            |p| {
+                Some((
+                    bytes(descriptor, i.min_value(p)?)?,
+                    bytes(descriptor, i.max_value(p)?)?,
+                ))
+            },
             |p| i.is_null_page(p),
             descriptor,
             term,
@@ -269,13 +435,16 @@ fn order(bound: Bound<'_>, value: Bound<'_>) -> Option<Ordering> {
         (Bound::Double(a), Bound::Double(b)) => a.partial_cmp(&b),
         // Parquet orders strings by unsigned byte, which is UTF-8 order.
         (Bound::Bytes(a), Bound::Bytes(b)) => Some(a.cmp(b)),
+        (Bound::Decimal(a), Bound::Decimal(b)) => Some(a.cmp(&b)),
         _ => None,
     }
 }
 
 /// `value` in the form this column's statistics take, when the column stores
 /// it the plain way: a timestamp only as INT64 microseconds (INT96 and other
-/// units are left alone), a string only as a byte array.
+/// units are left alone), a string only as a byte array, a decimal only at
+/// the value's own scale (a file written before its column was widened to a
+/// decimal holds integers).
 fn comparable<'a>(descriptor: &ColumnDescriptor, value: &'a Scalar) -> Option<Bound<'a>> {
     let physical = descriptor.physical_type();
     let integer = matches!(physical, PhysicalType::INT32 | PhysicalType::INT64);
@@ -296,7 +465,16 @@ fn comparable<'a>(descriptor: &ColumnDescriptor, value: &'a Scalar) -> Option<Bo
         {
             Some(Bound::Int(*v))
         }
+        Scalar::Float(v) if physical == PhysicalType::FLOAT => Some(Bound::Double((*v).into())),
         Scalar::Double(v) if physical == PhysicalType::DOUBLE => Some(Bound::Double(*v)),
+        Scalar::Decimal(v)
+            if matches!(
+                descriptor.logical_type_ref(),
+                Some(LogicalType::Decimal { scale, .. }) if *scale == i32::from(v.scale())
+            ) =>
+        {
+            Some(Bound::Decimal(v.bits()))
+        }
         Scalar::String(v) if physical == PhysicalType::BYTE_ARRAY => {
             Some(Bound::Bytes(v.as_bytes()))
         }
@@ -410,6 +588,109 @@ mod tests {
             let file = file(statistics);
             let instant = term("at", FilterOp::Eq, Scalar::Timestamp(150_000));
             assert!(plan(&file, &[instant]).is_none());
+        }
+    }
+
+    /// Three row groups of 100 rows in pages of 10, row `n` holding `n` as a
+    /// float and as decimals of scale 2 stored as INT32, INT64 and bytes.
+    fn numbers(statistics: EnabledStatistics) -> ParquetMetaData {
+        use delta_kernel::arrow::array::{Decimal128Array, Float32Array};
+        let decimal = |precision| {
+            Arc::new(
+                Decimal128Array::from_iter_values((0..300).map(|n| n * 100))
+                    .with_precision_and_scale(precision, 2)
+                    .unwrap(),
+            ) as ArrayRef
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("narrow", decimal(9)),
+            ("medium", decimal(18)),
+            ("wide", decimal(38)),
+            (
+                "approx",
+                Arc::new(Float32Array::from_iter_values((0..300).map(|n| n as f32))) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100))
+            .set_data_page_row_count_limit(10)
+            .set_write_batch_size(10)
+            .set_statistics_enabled(statistics)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap()
+    }
+
+    fn decimal(unscaled: i128, precision: u8, scale: u8) -> Scalar {
+        use delta_kernel::expressions::DecimalData;
+        use delta_kernel::schema::DecimalType;
+        let decimal = DecimalType::try_new(precision, scale).unwrap();
+        Scalar::Decimal(DecimalData::try_new(unscaled, decimal).unwrap())
+    }
+
+    #[test]
+    fn a_decimal_or_a_float_is_pruned_by_row_group_and_by_page() {
+        use delta_kernel::parquet::basic::Type;
+        let stored = |file: &ParquetMetaData| -> Vec<Type> {
+            let schema = file.file_metadata().schema_descr();
+            schema.columns().iter().map(|c| c.physical_type()).collect()
+        };
+        let terms = [
+            ("narrow", decimal(15_000, 9, 2)),
+            ("medium", decimal(15_000, 18, 2)),
+            ("wide", decimal(15_000, 38, 2)),
+            ("approx", Scalar::Float(150.0)),
+        ];
+        let by_group = numbers(EnabledStatistics::Chunk);
+        assert_eq!(
+            stored(&by_group),
+            [
+                Type::INT32,
+                Type::INT64,
+                Type::FIXED_LEN_BYTE_ARRAY,
+                Type::FLOAT
+            ]
+        );
+        let by_page = numbers(EnabledStatistics::Page);
+        for (column, value) in terms {
+            let equal = [term(column, FilterOp::Eq, value.clone())];
+            let plan_of = |file| plan(file, &equal).unwrap_or_else(|| panic!("{column}: a plan"));
+            let groups = plan_of(&by_group);
+            assert_eq!(groups.row_groups, [1], "{column}");
+            assert!(groups.rows.is_none(), "{column}");
+            assert_eq!(
+                plan_of(&by_page).rows,
+                Some(RowSelection::from(vec![
+                    RowSelector::skip(50),
+                    RowSelector::select(10),
+                    RowSelector::skip(40),
+                ])),
+                "{column}"
+            );
+            let above = [term(column, FilterOp::Gt, value)];
+            assert_eq!(plan(&by_group, &above).expect("a plan").row_groups, [1, 2]);
+        }
+    }
+
+    /// A file written before its column became `decimal(_, 4)` holds values
+    /// at the scale it was written with: 150.00 there is the number 15000,
+    /// which a bound of 1.5000 at scale 4 also is.
+    #[test]
+    fn a_decimal_stored_at_another_scale_is_not_compared() {
+        for statistics in [EnabledStatistics::Chunk, EnabledStatistics::Page] {
+            let file = numbers(statistics);
+            for column in ["narrow", "medium", "wide"] {
+                let rescaled = term(column, FilterOp::Eq, decimal(15_000, 38, 4));
+                assert!(plan(&file, &[rescaled]).is_none(), "{column}");
+            }
         }
     }
 

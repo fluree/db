@@ -1012,7 +1012,9 @@ pub fn rewrite_patterns_for_r2rml(
     let mut pushdowns: Vec<(VarId, ScanCmpOp, ScanValue)> = Vec::new();
     for p in &result_patterns {
         match p {
-            Pattern::Filter(expr) => collect_pushdowns(expr, &mut pushdowns),
+            Pattern::Filter(expr) => {
+                collect_pushdowns(expr, &mut pushdowns);
+            }
             Pattern::Values { vars, rows } => collect_values_pushdown(vars, rows, &mut pushdowns),
             _ => {}
         }
@@ -1152,38 +1154,48 @@ fn collect_expr_vars(expr: &Expression, out: &mut HashSet<VarId>) -> bool {
 /// Collect conjunctive `?var <op> const` comparisons that prune safely against
 /// Iceberg column min/max bounds (date/int/bool only). `!=` and non-prunable
 /// literal types are skipped — they stay with the in-engine FILTER.
-pub(super) fn collect_pushdowns(expr: &Expression, out: &mut Vec<(VarId, ScanCmpOp, ScanValue)>) {
+///
+/// Returns whether `expr` is nothing but the comparisons collected: every
+/// row they all pass, it passes.
+pub(super) fn collect_pushdowns(
+    expr: &Expression,
+    out: &mut Vec<(VarId, ScanCmpOp, ScanValue)>,
+) -> bool {
     let Expression::Call { func, args } = expr else {
-        return;
+        return false;
     };
     if matches!(func, Function::And) {
+        let mut whole = true;
         for a in args {
-            collect_pushdowns(a, out);
+            whole &= collect_pushdowns(a, out);
         }
-        return;
+        return whole;
     }
     // Item 7 (F-AUD-5): a bounded `FILTER ?var IN (c1..cN)` lowers to a set
     // membership pushdown. (`NOT IN` lowers to `Function::NotIn`, which is not
     // collected — `Expression::NotIn` cannot prune via min/max bounds.)
     if matches!(func, Function::In) {
-        collect_in_pushdown(args, out);
-        return;
+        return collect_in_pushdown(args, out);
     }
     if args.len() != 2 {
-        return;
+        return false;
     }
     // Normalize to (var, op, const), reversing the operator if the constant is
     // on the left.
     let (var, value, reversed) = match (&args[0], &args[1]) {
         (Expression::Var(v), Expression::Const(c)) => (*v, c, false),
         (Expression::Const(c), Expression::Var(v)) => (*v, c, true),
-        _ => return,
+        _ => return false,
     };
     let Some(op) = cmp_op(func, reversed) else {
-        return;
+        return false;
     };
-    if let Some(sv) = to_scan_value(value) {
-        out.push((var, op, sv));
+    match to_scan_value(value) {
+        Some(sv) => {
+            out.push((var, op, sv));
+            true
+        }
+        None => false,
     }
 }
 
@@ -1197,28 +1209,29 @@ pub(super) fn collect_pushdowns(expr: &Expression, out: &mut Vec<(VarId, ScanCmp
 /// the residual FILTER. Sets larger than the cap decline (kept cheap). The value
 /// types are the same `to_scan_value` types the scalar pushdown emits, so the
 /// per-member soundness (loose value match, numeric gating) is identical.
-fn collect_in_pushdown(args: &[Expression], out: &mut Vec<(VarId, ScanCmpOp, ScanValue)>) {
+fn collect_in_pushdown(args: &[Expression], out: &mut Vec<(VarId, ScanCmpOp, ScanValue)>) -> bool {
     if !super::in_pushdown_enabled() {
-        return;
+        return false;
     }
     let Some(Expression::Var(var)) = args.first() else {
-        return;
+        return false;
     };
     let members = &args[1..];
     if members.is_empty() || members.len() > super::in_pushdown_max() {
-        return;
+        return false;
     }
     let mut values = Vec::with_capacity(members.len());
     for m in members {
         let Expression::Const(c) = m else {
-            return;
+            return false;
         };
         let Some(sv) = to_scan_value(c) else {
-            return;
+            return false;
         };
         values.push(sv);
     }
     out.push((*var, ScanCmpOp::In, ScanValue::Set(values)));
+    true
 }
 
 /// Item 7 (F-AUD-5): collect a single-var `VALUES ?v { c1 c2 … }` as a
