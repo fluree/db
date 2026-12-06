@@ -229,6 +229,43 @@ pub fn resolve_overlay_ops(ops: &mut Vec<OverlayOp>) {
     ops.truncate(write);
 }
 
+/// `kept` and `added` as one resolved run: each is sorted by `order`'s key
+/// with one op per fact ([`resolve_overlay_ops`]), and a fact in both keeps
+/// the op that rule keeps. Costs a search of `kept` per added op and one
+/// copy, where sorting the concatenation compares every kept op.
+pub fn merge_resolved_overlay_ops(
+    kept: &[OverlayOp],
+    added: &[OverlayOp],
+    order: RunSortOrder,
+) -> Vec<OverlayOp> {
+    let mut out = Vec::with_capacity(kept.len() + added.len());
+    let mut rest = kept;
+    for op in added {
+        // Gallop: added ops are few and near each other more often than not.
+        let mut hi = 1;
+        while hi < rest.len() && cmp_overlay_v3(&rest[hi], op, order) == Ordering::Less {
+            hi *= 2;
+        }
+        let hi = hi.min(rest.len());
+        let at = rest[..hi].partition_point(|k| cmp_overlay_v3(k, op, order) == Ordering::Less);
+        out.extend_from_slice(&rest[..at]);
+        rest = &rest[at..];
+        match rest.first() {
+            Some(k) if cmp_overlay_v3(k, op, order) == Ordering::Equal => {
+                out.push(if supersedes((op.t, op.op), (k.t, k.op)) {
+                    *op
+                } else {
+                    *k
+                });
+                rest = &rest[1..];
+            }
+            _ => out.push(*op),
+        }
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 /// Each fact's state at `to_t` among `events`, which are sorted by `order`'s
 /// key (a fact's events adjacent, in any `t` order): its latest event at or
 /// before `to_t`, the assertion holding at one `t` (`fluree_db_core::same_t`).
@@ -431,5 +468,56 @@ mod tests {
         sort_overlay_ops(&mut ops, RunSortOrder::Post);
         assert_eq!(ops[0].o_key, 5);
         assert_eq!(ops[1].o_key, 10);
+    }
+
+    /// A resolved run in `order` of ops drawn from a small key space, so two
+    /// draws share facts.
+    fn resolved_run(seed: &mut u64, len: usize, t: i64, order: RunSortOrder) -> Vec<OverlayOp> {
+        let mut next = || {
+            *seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *seed >> 33
+        };
+        let mut ops: Vec<OverlayOp> = (0..len)
+            .map(|_| OverlayOp {
+                s_id: next() % 12,
+                p_id: 1,
+                o_type: (next() % 2) as u16,
+                o_key: next() % 5,
+                o_i: LIST_INDEX_NONE,
+                t: t + (next() % 2) as i64,
+                op: next() % 2 == 0,
+                g_id: 0,
+            })
+            .collect();
+        sort_overlay_ops_stable(&mut ops, order);
+        resolve_overlay_ops(&mut ops);
+        ops
+    }
+
+    #[test]
+    fn merging_resolved_runs_is_sorting_and_resolving_them_together() {
+        let mut seed = 7;
+        for order in [RunSortOrder::Psot, RunSortOrder::Post] {
+            for (kept_len, added_len) in
+                [(0, 0), (0, 9), (9, 0), (1, 1), (40, 3), (3, 40), (60, 60)]
+            {
+                for round in 0..20 {
+                    // The added run's `t`s straddle the kept run's, so each
+                    // side wins some shared facts and some tie.
+                    let kept = resolved_run(&mut seed, kept_len, 10, order);
+                    let added = resolved_run(&mut seed, added_len, 9 + round % 3, order);
+                    let mut expected = [kept.clone(), added.clone()].concat();
+                    sort_overlay_ops_stable(&mut expected, order);
+                    resolve_overlay_ops(&mut expected);
+                    assert_eq!(
+                        merge_resolved_overlay_ops(&kept, &added, order),
+                        expected,
+                        "{order:?}, {kept_len} kept, {added_len} added, round {round}"
+                    );
+                }
+            }
+        }
     }
 }

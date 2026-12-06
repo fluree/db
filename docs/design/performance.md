@@ -235,7 +235,13 @@ overlay, injects overlay assertions, and applies `to_t` before the operator abov
 receives a row. Correctness under uncommitted writes and time travel is
 therefore a property of the scan layer for every operator that reads through the
 cursor. The batched join and cyclic-BGP probes read leaflets directly and
-reconcile novelty through `ProbeOps`, which mirrors the cursor's merge.
+reconcile novelty through `ProbeOps`, which mirrors the cursor's merge. Three
+other lanes read a predicate's novelty ops, sorted in the index order they
+read, beside its rows. The range semijoin's walk skips the POST rows novelty
+retracts and adds its asserts in the bound's key range. The star top-k fast
+path merges the ops into each predicate it reads, in POST or PSOT. A scan with
+a pushed numeric bound seeks the bound's key window when every novelty op on
+the predicate has the index's numeric type.
 
 Graph scoping is enforced at the same boundary. A graph with a tree of its own
 has its own branch manifests, so a scan reads only that graph's leaves. Small
@@ -592,7 +598,7 @@ planned and executed paths can be compared without a lock on the hot path.
 | [`fast_post_order_limit`](../../fluree-db-query/src/fast_post_order_limit.rs) | `ORDER BY DESC(?o) LIMIT k`, optionally with `?s a <Class>` | POST is ordered `(p_id, o_type, o_key, o_i, s_id)`, so for an order-preserving `o_type` the end of the predicate range holds the top-k. Leaves are read backward, only surviving rows are decoded, and reading stops at `OFFSET+LIMIT`. Separate base and overlay-merging variants |
 | [`fast_string_fold`](../../fluree-db-query/src/fast_string_fold.rs) | `COUNT(*)` with `REGEX`/`CONTAINS`; `SUM(STRLEN(?o))` and variants | POST places equal strings adjacently, so the function is evaluated once per distinct value (`O(distinct)` rather than `O(rows)`), reading the dictionary in ascending ID order |
 | [`fast_string_prefix_count_all`](../../fluree-db-query/src/fast_string_prefix_count_all.rs) | `COUNT(*)` with `REGEX(?o,"^pfx")` / `STRSTARTS` | Where string IDs are in lexical order (a bulk-imported index, until it is first reindexed), a prefix maps to contiguous dictionary ID ranges: POST leaflets wholly inside them are counted from their directories, and only boundary leaflets and leaflets novelty touches are decoded, novelty reconciled by full fact identity. Elsewhere it declines |
-| [`fast_star_const_order_topk`](../../fluree-db-query/src/fast_star_const_order_topk.rs) | Constant-object star + numeric filter + label `ORDER BY … LIMIT` | Intersects OPST subject lists for each constant constraint, applies the numeric filter to those subjects only, and fetches labels for the remaining rows |
+| [`fast_star_const_order_topk`](../../fluree-db-query/src/fast_star_const_order_topk.rs) | Constant-object star + numeric filter + label `ORDER BY … LIMIT` | Intersects the POST subject lists of each constant constraint, merging novelty into each read, applies the numeric filter to those subjects only, and fetches labels for the remaining rows |
 
 ### Fused aggregates
 
@@ -780,7 +786,8 @@ under a policy that provably does not cover their predicate. Most fast paths
 that read only the index directory need a current index, with no unindexed
 novelty; the string-prefix and numeric-range counts reconcile novelty on the
 predicate block by block, and the string folds run under novelty that does not
-touch their predicate. Cursor-based ones tolerate novelty, and the count planner and `+`-path counts
+touch their predicate. Cursor-based ones tolerate novelty, as do the range semijoin's walk and the
+star top-k path, which merge the predicate's novelty ops; the count planner and `+`-path counts
 also answer a `to_t` before the index point by replaying the history sidecar.
 Where a precondition fails, the generic pipeline returns the same results,
 without the fast-path speedup.
