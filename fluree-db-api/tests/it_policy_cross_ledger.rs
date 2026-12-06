@@ -2064,6 +2064,7 @@ async fn modify_rule_targets_in_a_new_namespace() {
 async fn post_state_condition_in_a_new_namespace() {
     let approved = "http://hr.example/approved";
     let locked = "http://hr.example/locked";
+    let cypher_approved = format!("MATCH (t {{`{approved}`: true}}) WHERE id(t) = $this RETURN t");
     // (label, the condition, the write, whether the condition holds for it)
     let cases = [
         (
@@ -2084,6 +2085,18 @@ async fn post_state_condition_in_a_new_namespace() {
                 "ASK {{ $this ?p ?o FILTER NOT EXISTS {{ $this <{locked}> true }} }}"
             )}),
             json!({"@id": "http://example.org/ns/doc1", locked: true}),
+            false,
+        ),
+        (
+            "cypher, holds",
+            json!({"@type": "f:cypher", "@value": cypher_approved}),
+            json!({"@id": "http://example.org/ns/doc1", approved: true}),
+            true,
+        ),
+        (
+            "cypher, does not hold",
+            json!({"@type": "f:cypher", "@value": cypher_approved}),
+            json!({"@id": "http://example.org/ns/doc1", approved: false}),
             false,
         ),
     ];
