@@ -489,9 +489,15 @@ fn compare_rows(
 /// The first `k` rows, in sort order, of the rows pushed. Holds up to `2k`
 /// and cuts back to `k` when full; a row not before the last cut's `k`th is
 /// turned away on that one comparison.
+///
+/// Rows whose keys tie keep the order they were pushed in, as a full sort
+/// does, so which of them are kept does not turn on the rows pushed beside
+/// them.
 struct TopRows {
     k: usize,
-    rows: Vec<Vec<Binding>>,
+    /// Each row with its place among the rows pushed.
+    rows: Vec<(u64, Vec<Binding>)>,
+    pushed: u64,
     /// `rows[k - 1]` is the `k`th row of a cut.
     cut: bool,
 }
@@ -501,6 +507,7 @@ impl TopRows {
         Self {
             k,
             rows: Vec::with_capacity(fluree_db_core::topk::initial_capacity(k)),
+            pushed: 0,
             cut: false,
         }
     }
@@ -510,10 +517,12 @@ impl TopRows {
         row: Vec<Binding>,
         cmp: &mut impl FnMut(&[Binding], &[Binding]) -> Ordering,
     ) {
-        if self.k == 0 || (self.cut && cmp(&row, &self.rows[self.k - 1]) != Ordering::Less) {
+        // A row that ties the `k`th came after it, so it is not before it.
+        if self.k == 0 || (self.cut && cmp(&row, &self.rows[self.k - 1].1) != Ordering::Less) {
             return;
         }
-        self.rows.push(row);
+        self.rows.push((self.pushed, row));
+        self.pushed += 1;
         if self.rows.len() >= self.k.saturating_mul(2) {
             self.cut_back(cmp);
         }
@@ -521,7 +530,7 @@ impl TopRows {
 
     fn cut_back(&mut self, cmp: &mut impl FnMut(&[Binding], &[Binding]) -> Ordering) {
         self.rows
-            .select_nth_unstable_by(self.k - 1, |a, b| cmp(a, b));
+            .select_nth_unstable_by(self.k - 1, |a, b| cmp(&a.1, &b.1).then(a.0.cmp(&b.0)));
         self.rows.truncate(self.k);
         self.cut = true;
     }
@@ -533,8 +542,9 @@ impl TopRows {
         if self.rows.len() > self.k {
             self.cut_back(cmp);
         }
-        self.rows.sort_by(|a, b| cmp(a, b));
         self.rows
+            .sort_unstable_by(|a, b| cmp(&a.1, &b.1).then(a.0.cmp(&b.0)));
+        self.rows.into_iter().map(|(_, row)| row).collect()
     }
 }
 
@@ -1366,6 +1376,50 @@ mod tests {
 
         let values = extract_long_values(&batch, 0);
         assert_eq!(values, vec![5, 4, 3, 1, 1]);
+    }
+
+    /// Rows whose keys tie come out in the order they came in, as a full
+    /// sort gives them, whatever else passed through the heap: the rows a
+    /// scan may or may not send beside them must not change a page.
+    #[tokio::test]
+    async fn test_topk_keeps_ties_in_input_order() {
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let schema: Arc<[VarId]> = Arc::from(vec![VarId(0), VarId(1)].into_boxed_slice());
+
+        // Two hundred rows tie on the key; rows of a lesser key lie among
+        // them. `k` is large enough that the top-k selects over more than a
+        // handful of rows at once.
+        let k = 50;
+        let ties: Vec<i64> = (0..200).collect();
+        let page = |others_between: usize| {
+            let (schema, ties) = (schema.clone(), ties.clone());
+            let ctx = &ctx;
+            async move {
+                let (mut keys, mut ids) = (Vec::new(), Vec::new());
+                for id in ties {
+                    keys.push(7);
+                    ids.push(id);
+                    for other in 0..others_between {
+                        keys.push(1);
+                        ids.push(100 + other as i64);
+                    }
+                }
+                let mock = MockOperator::new(vec![make_batch_2col(schema, keys, ids)]);
+                let mut sort_op =
+                    SortOperator::new_topk(Box::new(mock), vec![SortSpec::desc(VarId(0))], k);
+                sort_op.open(ctx).await.unwrap();
+                let batch = sort_op.next_batch(ctx).await.unwrap().unwrap();
+                extract_long_values(&batch, 1)
+            }
+        };
+        for others_between in [0, 1, 3] {
+            assert_eq!(
+                page(others_between).await,
+                (0..k as i64).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[tokio::test]

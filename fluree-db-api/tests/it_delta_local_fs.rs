@@ -825,6 +825,7 @@ async fn a_version_is_read_back_by_key() {
                 .map(|id| ScanValue::TemplateKey(id.to_string()))
                 .to_vec(),
         ),
+        datatype: None,
     };
     for (version, ids) in [(2, vec![1]), (5, vec![4, 6])] {
         let batches: Vec<_> = provider
@@ -1216,6 +1217,50 @@ async fn aggregates_apply_constraints_the_scan_does_not() {
     }
 }
 
+/// A query with no ORDER BY that takes a page returns the same page on every
+/// run, so pages neither repeat nor skip a row. `deletion_vectors` holds 4087
+/// live rows in two files of five row groups each, read several at a time.
+#[tokio::test]
+async fn an_unordered_page_is_the_same_on_every_run() {
+    let (fluree, alias) = source("delta-page").await;
+    let page = |slice: String| {
+        let fluree = fluree.clone();
+        let sparql = format!(
+            "SELECT ?v FROM <{alias}> WHERE {{ ?r <http://example.org/value> ?v }} {slice}"
+        );
+        async move {
+            let v = fluree
+                .query_from()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+            v["results"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .iter()
+                .map(|row| row["v"]["value"].as_str().unwrap().parse::<i64>().unwrap())
+                .collect::<Vec<i64>>()
+        }
+    };
+    let first = page("LIMIT 50 OFFSET 1000".to_string()).await;
+    assert_eq!(first.len(), 50);
+    for _ in 0..20 {
+        assert_eq!(page("LIMIT 50 OFFSET 1000".to_string()).await, first);
+    }
+    let mut paged = Vec::new();
+    for offset in (0..4087).step_by(500) {
+        paged.extend(page(format!("LIMIT 500 OFFSET {offset}")).await);
+    }
+    paged.sort_unstable();
+    let deleted = [0, 1, 1023, 1024, 2047, 2048, 3071, 4094, 4095];
+    let live: Vec<i64> = (0..4096)
+        .filter(|id| !deleted.contains(id))
+        .map(|id| id * 10)
+        .collect();
+    assert_eq!(paged, live);
+}
+
 /// A mapped boolean column compares equal to a boolean literal. The `flags`
 /// fixture (delta-rs) holds ids 1..6 with shipped = T, T, F, T, null, F.
 #[tokio::test]
@@ -1288,6 +1333,99 @@ async fn a_mapped_boolean_compares_equal_to_a_boolean_literal() {
         .await
         .expect("jsonld filter");
     assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
+}
+
+/// A constant object is matched by its term's text, and a float prints as the
+/// shortest numeral that reads back as it: 100000000376832 as
+/// 100000000000000. A scan told to keep the cells equal to the constant would
+/// drop the row the match accepts. A predicate mapped twice is never pushed
+/// to the scan, so it shows what the match alone answers.
+#[tokio::test]
+async fn a_constant_object_matches_a_float_as_the_engine_alone_would() {
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let root = fixtures().canonicalize().expect("fixtures dir");
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        <http://example.org/mapping#Weight>
+            a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "float_text" ] ;
+            rr:subjectMap [ rr:template "http://example.org/weight/{id}" ] ;
+            rr:predicateObjectMap [ rr:predicate ex:float ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:floatTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:floatTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:double ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:doubleTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:doubleTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("delta-weights", root.to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("create");
+
+    let ids = |predicate: &'static str, constant: i64| {
+        let fluree = fluree.clone();
+        async move {
+            let sparql = format!(
+                "SELECT DISTINCT ?s FROM <delta-weights:main> WHERE {{ \
+                 ?s <http://example.org/{predicate}> {constant} }}"
+            );
+            let v = fluree
+                .query_from()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+            let mut out: Vec<String> = v["results"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .iter()
+                .map(|b| {
+                    let iri = b["s"]["value"].as_str().expect("iri");
+                    iri.rsplit('/').next().unwrap().to_string()
+                })
+                .collect();
+            out.sort();
+            out
+        }
+    };
+    // The weights are 100000000376832, 123456792 and 2.5.
+    assert_eq!(ids("float", 100_000_000_000_000).await, ["1"]);
+    assert_eq!(ids("float", 123_456_790).await, ["2"]);
+    for constant in [
+        100_000_000_000_000,
+        100_000_000_376_832,
+        123_456_790,
+        123_456_792,
+        2,
+        3,
+    ] {
+        for (pushed, alone) in [("float", "floatTwice"), ("double", "doubleTwice")] {
+            assert_eq!(
+                ids(pushed, constant).await,
+                ids(alone, constant).await,
+                "ex:{pushed} {constant}"
+            );
+        }
+    }
+
+    let jsonld = json!({
+        "@context": {"ex": "http://example.org/"},
+        "from": "delta-weights:main",
+        "select": ["?s"],
+        "where": [{"@id": "?s", "ex:float": 100_000_000_000_000_i64}],
+    });
+    let rows = fluree
+        .query_from()
+        .jsonld(&jsonld)
+        .execute_formatted()
+        .await
+        .expect("jsonld constant object");
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
 }
 
 /// A table that needs a reader feature Kernel does not implement is flagged
@@ -1363,10 +1501,9 @@ async fn registration_warns_of_an_unsupported_reader_protocol() {
 }
 
 /// A Delta source's `info` has the shape a native ledger's has: classes and
-/// properties from the mapping, and each table's row count from its log, with
-/// a table whose deletion vectors make that count an over-count said to be
-/// one. Its tables version independently, so only a one-table source has a
-/// version.
+/// properties from the mapping, and each table's row count from its log, less
+/// the rows its deletion vectors remove. Its tables version independently, so
+/// only a one-table source has a version.
 #[tokio::test]
 async fn delta_source_info_describes_its_tables_and_classes() {
     let (fluree, gs) = source("delta-info").await;
@@ -1403,16 +1540,13 @@ async fn delta_source_info_describes_its_tables_and_classes() {
         source["table-row-counts"],
         serde_json::json!({
             "column_mapping": 2,
-            "deletion_vectors": 4096,
+            "deletion_vectors": 4087,
             "dim_store": 3,
             "fact_order": 6,
             "in_commit_time": 1
         })
     );
-    assert_eq!(
-        source["mor-approximate-tables"],
-        serde_json::json!(["deletion_vectors"])
-    );
+    assert!(source["mor-approximate-tables"].is_null(), "{info}");
     assert!(source["snapshot"].is_null(), "{info}");
     assert!(info["ledger"]["t"].is_null(), "{info}");
 
@@ -1430,7 +1564,7 @@ async fn delta_source_info_describes_its_tables_and_classes() {
     // No key proves a row is one subject, so a count is a bound, never a guess.
     let reading = &classes["http://example.org/Reading"];
     assert!(reading["count"].is_null(), "{reading}");
-    assert_eq!(reading["count-upper-bound"], 4096);
+    assert_eq!(reading["count-upper-bound"], 4087);
     assert_eq!(
         classes["http://example.org/Order"]["properties"]["http://example.org/store"]
             ["ref-classes-upper-bound"]["http://example.org/Store"],

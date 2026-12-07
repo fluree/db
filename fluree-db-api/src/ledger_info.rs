@@ -2869,13 +2869,10 @@ async fn build_delta_virtual_info(
             let Some(logged) = facts.rows else {
                 continue;
             };
-            let Ok(rows) = i64::try_from(logged.rows) else {
+            let Ok(rows) = i64::try_from(logged.live()) else {
                 continue;
             };
             counts.insert(table.clone(), rows);
-            if logged.deletion_vectors {
-                meta.mor_approximate_tables.push(table.clone());
-            }
         }
     }
 

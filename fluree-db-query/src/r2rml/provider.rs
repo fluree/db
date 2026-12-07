@@ -127,11 +127,24 @@ pub enum ObjectConstant {
 /// variable → predicate IRI → column). The provider turns this into an Iceberg
 /// `Expression` for conservative file-level min/max pruning; the in-engine
 /// FILTER still runs, so a missed push is only a perf loss, never wrong results.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScanFilter {
     pub column: String,
     pub op: ScanCmpOp,
     pub value: ScanValue,
+    /// The `rr:datatype` whose values the filter's consumer compares, for a
+    /// FILTER comparison under a mapping that names one. `None` otherwise: a
+    /// key read out of a subject template, and a constant object, which is
+    /// matched by its term's text (a float cell of 100000000376832 prints as
+    /// 100000000000000 and matches that constant).
+    ///
+    /// The engine compares terms and a provider cells, and the two differ
+    /// where the datatype does not hold a cell's value: 16777217 is 16777216
+    /// as `xsd:float`, so it is below a bound it equals as a cell. A provider
+    /// that leaves rows out by comparing cells must know the two agree, and
+    /// without a datatype may compare only cells whose text is their value:
+    /// integers, strings, booleans and dates.
+    pub datatype: Option<String>,
 }
 
 /// The data files a scan with some filters would read and skip, from its scan
@@ -172,6 +185,13 @@ pub struct ScanTopK {
     /// does, and an `xsd:integer` over a string column's `"9"` bound sits above
     /// its `"100"`.
     pub order: TermOrder,
+    /// The `rr:datatype` the mapping gives the column's terms, if it names
+    /// one. Two cells can be one term under it (integers past 2^24 as
+    /// `xsd:float`), and they then tie in the engine's sort where they do not
+    /// in the column: a provider that leaves out rows by comparing cells must
+    /// do so only where the datatype keeps the column's distinct values
+    /// distinct.
+    pub datatype: Option<String>,
     /// The columns a row must hold non-null to yield a solution (the
     /// subject's, and each same-subject star member's). A row with a NULL in
     /// one is dropped after the scan, so the bound counts only rows non-null
@@ -442,29 +462,34 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
         .await
     }
 
-    /// The table's exact live row count from Iceberg manifest metadata — **when,
-    /// and only when, it provably equals a full-scan count** of the rows a bare
-    /// `COUNT(*)` would produce. Lets the fused-aggregate COUNT shortcut answer
-    /// from the manifest `record_count` sum instead of decoding every data file.
+    /// The number of the table's live rows whose cells meet `equal`, from the
+    /// source's metadata — **when, and only when, it provably equals what a
+    /// scan would count**. Lets the fused-aggregate COUNT shortcut answer from
+    /// recorded row counts instead of decoding data files.
     ///
     /// `non_null_cols` are the columns that must be non-null for a row to be
     /// counted (the subject-template key columns + any projected object columns).
-    /// Returns `Some(n)` only if: (1) the snapshot carries **no delete
-    /// manifests** (a merge-on-read delete would make the record_count sum an
-    /// over-count), and (2) **every** `non_null_col` is provably zero-null from
-    /// the manifest stats — an absent/unknown null count is treated as unknown,
-    /// NOT zero. Otherwise returns `Ok(None)` and the caller falls back to the
-    /// scan (which is delete/null-correct). The default is `Ok(None)`, so a
-    /// provider without manifest metadata (or a non-Iceberg source) always falls
-    /// back to the scan.
+    /// Each of `equal` is an `Eq` of a string, an integer or a date, met by a
+    /// row whose cell of that column is of the value's own kind and equal to
+    /// it; a provider that cannot tell exactly which rows meet one — the
+    /// column is of another kind, or its metadata does not separate the rows
+    /// by it — returns `Ok(None)`.
+    ///
+    /// Returns `Some(n)` only if the metadata accounts for every deleted row
+    /// and shows **every** `non_null_col` free of nulls in the rows counted —
+    /// an absent/unknown null count is unknown, NOT zero. Otherwise returns
+    /// `Ok(None)` and the caller falls back to the scan (which is delete/null-
+    /// correct). The default is `Ok(None)`, so a provider without such
+    /// metadata always falls back to the scan.
     async fn table_row_count(
         &self,
         graph_source_id: &str,
         table_name: &str,
         non_null_cols: &[String],
+        equal: &[crate::r2rml::ScanFilter],
         as_of_t: Option<i64>,
     ) -> Result<Option<u64>> {
-        let _ = (graph_source_id, table_name, non_null_cols, as_of_t);
+        let _ = (graph_source_id, table_name, non_null_cols, equal, as_of_t);
         Ok(None)
     }
 
