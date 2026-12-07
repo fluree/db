@@ -1273,7 +1273,7 @@ impl Fluree {
             .resolved_config()
             .is_some_and(|config| config.policy.is_some())
         {
-            self.wrap_policy(view, &GovernanceOptions::default())
+            self.build_policy_wrapper(view, &GovernanceOptions::default())
                 .await?
         } else {
             view
@@ -1334,10 +1334,13 @@ impl Fluree {
         // Such a view must not bypass ledger override controls just because
         // config has not been attached yet (for example GraphQL read-back).
         let mut view = self.resolve_and_attach_config(view).await?;
-        let effective_opts = if let Some(ref resolved) = view.resolved_config {
-            config_resolver::merge_policy_opts(resolved, opts)?
-        } else {
-            opts.clone()
+        // Borrowed where no policy config applies, which `merge_policy_opts`
+        // would hand back unchanged: `wrap_policy` already keeps a copy.
+        let effective_opts = match view.resolved_config.as_ref() {
+            Some(resolved) if resolved.policy.is_some() => {
+                std::borrow::Cow::Owned(config_resolver::merge_policy_opts(resolved, opts)?)
+            }
+            _ => std::borrow::Cow::Borrowed(opts),
         };
 
         // Cross-ledger detection: if the resolved config's
