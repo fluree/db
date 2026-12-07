@@ -1567,9 +1567,10 @@ fn commit_head_ref(record: &fluree_db_nameservice::NsRecord) -> RefValue {
 /// - Object references (`FlakeValue::Ref`) — registered as novel subjects
 /// - String values (`FlakeValue::String`, `FlakeValue::Json`) — registered as novel strings
 ///
-/// Does NOT check the persisted tree — some entries may shadow persisted subjects.
-/// This is safe because `DictOverlay` checks the persisted tree first for reverse
-/// lookups (canonical ID wins).
+/// An entry `store`'s persisted dictionaries already hold is skipped, so a
+/// term keeps the index's id. That is what keeps lookups right: `DictOverlay`
+/// looks a term up in the novelty first, and a second, novelty id for an
+/// indexed term would hide the indexed rows.
 fn populate_dict_novelty(
     dict_novelty: &mut DictNovelty,
     store: Option<&BinaryIndexStore>,

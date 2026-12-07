@@ -209,6 +209,14 @@ impl DictNovelty {
         }
     }
 
+    /// How many subjects, strings and terms this dictionary holds. Commits
+    /// only add entries, so of two dictionaries of one ledger state's history
+    /// the one with no smaller count holds every entry of the other, under
+    /// the same ids. An index publish renumbers them, and brings a new store.
+    pub fn frontier(&self) -> [usize; 3] {
+        [self.subjects.len(), self.strings.len(), self.terms.len()]
+    }
+
     /// The dictionary this one is layered over, if any.
     pub fn parent(&self) -> Option<&Arc<DictNovelty>> {
         self.subjects.parent.as_ref()

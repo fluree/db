@@ -1608,10 +1608,19 @@ async fn prefetch_novelty_dict_probes(
     store: &fluree_db_binary_index::BinaryIndexStore,
     novelty: &fluree_db_novelty::Novelty,
 ) {
+    prefetch_dict_probes(store, novelty.iter_flakes(fluree_db_core::IndexType::Post)).await;
+}
+
+/// The reverse-dict leaves `populate_dict_novelty_safe` probes for `flakes`.
+#[cfg(any(target_arch = "wasm32", feature = "residency"))]
+async fn prefetch_dict_probes<'a>(
+    store: &fluree_db_binary_index::BinaryIndexStore,
+    flakes: impl IntoIterator<Item = &'a fluree_db_core::Flake>,
+) {
     use fluree_db_core::FlakeValue;
     let mut subjects: Vec<(u16, &str)> = Vec::new();
     let mut strings: Vec<&str> = Vec::new();
-    for f in novelty.iter_flakes(fluree_db_core::IndexType::Post) {
+    for f in flakes {
         subjects.push((f.s.namespace_code, &f.s.name));
         match &f.o {
             FlakeValue::Ref(sid) => subjects.push((sid.namespace_code, &sid.name)),
@@ -3681,6 +3690,24 @@ impl LedgerManager {
                     view.snapshot.read_class_tables(&dropped).await;
                 }
 
+                // Registering the commits' terms probes the index's
+                // dictionaries, sync and under the lock: fetch those leaves
+                // first, as a load does.
+                #[cfg(any(target_arch = "wasm32", feature = "residency"))]
+                {
+                    let view = handle.snapshot().await;
+                    let store = view
+                        .snapshot
+                        .range_provider
+                        .as_ref()
+                        .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
+                        .map(|brp| Arc::clone(brp.store()));
+                    if let Some(store) = store {
+                        prefetch_dict_probes(&store, commits.iter().flat_map(|c| c.flakes.iter()))
+                            .await;
+                    }
+                }
+
                 #[cfg(any(target_arch = "wasm32", feature = "residency"))]
                 let translation_prefetch: Option<(
                     Arc<fluree_db_binary_index::BinaryIndexStore>,
@@ -3770,14 +3797,25 @@ impl LedgerManager {
                     // mid-loop failure, or the live cached state is stranded with
                     // `range_provider == None` and silently loses overlay
                     // translation for this ledger until a reload.
+                    //
+                    // Each commit's terms are registered against the index's
+                    // dictionaries, as its commit registered them: a term the
+                    // index holds keeps its id.
                     let mut apply_err = None;
                     for commit in commits {
+                        use fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe;
+                        let store = provider_store.as_deref();
+                        let register =
+                            |dict: &mut fluree_db_core::DictNovelty,
+                             flakes: &[fluree_db_core::Flake]| {
+                                populate_dict_novelty_safe(dict, store, flakes)
+                            };
                         if let Err(e) = write_guard
                             .state_mut()
-                            .apply_single_commit(commit, &ledger_id_canonical)
+                            .apply_single_commit_registering(commit, &ledger_id_canonical, register)
                             .await
                         {
-                            apply_err = Some(ApiError::internal(format!("apply commit: {e}")));
+                            apply_err = Some(e);
                             break;
                         }
                     }
@@ -3820,8 +3858,18 @@ impl LedgerManager {
                             .await;
                     }
 
+                    // A failed apply can leave the cached state part-applied
+                    // (a registration read that failed after the commit's
+                    // flakes went in): replace it.
                     if let Some(e) = apply_err {
-                        return Err(e);
+                        tracing::warn!(
+                            alias = %input.ledger_id,
+                            error = %e,
+                            "incremental catch-up: apply failed, falling back to reload"
+                        );
+                        drop(write_guard);
+                        self.reload(&input.ledger_id).await?;
+                        return Ok(NotifyResult::Reloaded);
                     }
                 }
 
