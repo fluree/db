@@ -137,6 +137,15 @@ fn one(schema: &StructType, filter: &ColumnFilter) -> Option<Predicate> {
     if !logged_at_its_type(field) {
         return None;
     }
+    // Kernel compares the log's statistics in Arrow's total order, where -0.0
+    // sorts below 0.0, so a file whose logged max is -0.0 would fail `>= 0.0`.
+    // A zero is left to the footers and the row filter, which compare by value.
+    if values
+        .iter()
+        .any(|value| matches!(value, Scalar::Double(d) if *d == 0.0))
+    {
+        return None;
+    }
     let column = || Expression::column([field.name().as_str()]);
     let mut literals = values.into_iter().map(Expression::literal);
     Some(match op {

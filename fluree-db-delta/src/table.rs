@@ -2840,6 +2840,67 @@ mod tests {
         }
     }
 
+    /// A double compared with zero keeps a file whose log records `-0.0` as
+    /// its greatest value, as Spark logs it.
+    #[tokio::test]
+    async fn a_zero_keeps_a_file_whose_logged_max_is_negative_zero() {
+        use delta_kernel::arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
+        use delta_kernel::parquet::file::properties::WriterProperties;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(1..=3)) as ArrayRef,
+            ),
+            (
+                "value",
+                Arc::new(Float64Array::from(vec![-1.5, -0.0, -0.0])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let fields = serde_json::json!([
+            {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "value", "type": "double", "nullable": true, "metadata": {}},
+        ]);
+        let stats = serde_json::json!({
+            "numRecords": 3,
+            "minValues": {"id": 1, "value": -1.5},
+            "maxValues": {"id": 3, "value": -0.0},
+            "nullCount": {"id": 0, "value": 0},
+        });
+        let dir = table_with(
+            &[("zeros.parquet", batch, WriterProperties::builder().build())],
+            &[vec![
+                serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+                metadata(fields),
+                added("zeros.parquet", Some(stats)),
+            ]],
+        );
+        let snapshot = local(&dir).snapshot(VersionSelector::Latest).await.unwrap();
+        let columns = ["id".to_string(), "value".to_string()];
+        for zero in [0.0_f64, -0.0] {
+            let one = FilterValue::Double(zero);
+            let set = FilterValue::Set(vec![FilterValue::Double(zero), FilterValue::Double(2.0)]);
+            for (op, value, kept) in [
+                (FilterOp::GtEq, &one, vec![2, 3]),
+                (FilterOp::Eq, &one, vec![2, 3]),
+                (FilterOp::In, &set, vec![2, 3]),
+                (FilterOp::LtEq, &one, vec![1, 2, 3]),
+            ] {
+                let filter = [ColumnFilter {
+                    column: "value".to_string(),
+                    op,
+                    value: value.clone(),
+                }];
+                assert_eq!(
+                    ids(snapshot.scan(&columns, &filter).unwrap()).await,
+                    kept,
+                    "{op:?} {zero:?}"
+                );
+            }
+        }
+    }
+
     /// A file whose footer the scan had no room to keep is opened again to
     /// read a row group, and stays open for the row groups read next of it.
     #[tokio::test]
