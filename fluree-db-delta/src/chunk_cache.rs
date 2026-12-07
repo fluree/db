@@ -33,6 +33,12 @@ use url::Url;
 /// A read keeps a chunk when it asks for at least this share of it.
 const KEPT_SHARE_PERCENT: u64 = 50;
 
+/// One scan keeps at most this fraction (1/n) of the disk budget, so a scan
+/// of more than the cache holds does not push out everything else in it,
+/// its own first chunks included. Each scan keeps the next share, so a
+/// table larger than that warms over several scans.
+const KEPT_PER_SCAN_DIVISOR: u64 = 4;
+
 /// Requests whose chunks may be waiting to be written at once. A disk that
 /// falls further behind holds the next request back, so it never holds more
 /// than this many requests' chunks in memory.
@@ -57,6 +63,8 @@ pub(crate) struct ChunkCache {
     writes: Arc<Semaphore>,
     from_disk: AtomicU64,
     from_source: AtomicU64,
+    /// The bytes one scan may keep.
+    scan_room: u64,
 }
 
 impl ChunkCache {
@@ -76,12 +84,28 @@ impl ChunkCache {
             named.update((part.len() as u64).to_le_bytes());
             named.update(part.as_bytes());
         }
+        let scan_room = disk.budget_bytes() / KEPT_PER_SCAN_DIVISOR;
         Self {
             disk,
             named,
             writes: Arc::new(Semaphore::new(WRITES_WAITING as usize)),
             from_disk: AtomicU64::new(0),
             from_source: AtomicU64::new(0),
+            scan_room,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_scan_room(mut self, bytes: u64) -> Self {
+        self.scan_room = bytes;
+        self
+    }
+
+    /// The cache as one scan uses it: what it keeps counts against its room.
+    pub(crate) fn scan(self: &Arc<Self>) -> ScanChunks {
+        ScanChunks {
+            cache: self.clone(),
+            room: Arc::new(AtomicU64::new(self.scan_room)),
         }
     }
 
@@ -97,15 +121,19 @@ impl ChunkCache {
             from_source: self.from_source.load(Ordering::Relaxed),
         }
     }
+}
 
+/// One scan's use of the cache: the bytes it may still keep.
+#[derive(Clone)]
+pub(crate) struct ScanChunks {
+    cache: Arc<ChunkCache>,
+    room: Arc<AtomicU64>,
+}
+
+impl ScanChunks {
     /// The column chunks of the `size`-byte data file at `path` (its path
     /// within the table's store), as `metadata` lays them out.
-    pub(crate) fn file(
-        self: &Arc<Self>,
-        path: &str,
-        size: u64,
-        metadata: &ParquetMetaData,
-    ) -> FileChunks {
+    pub(crate) fn file(&self, path: &str, size: u64, metadata: &ParquetMetaData) -> FileChunks {
         let chunks = metadata
             .row_groups()
             .iter()
@@ -118,12 +146,12 @@ impl ChunkCache {
         self.file_of(path, size, chunks)
     }
 
-    fn file_of(self: &Arc<Self>, path: &str, size: u64, mut chunks: Vec<Range<u64>>) -> FileChunks {
+    fn file_of(&self, path: &str, size: u64, mut chunks: Vec<Range<u64>>) -> FileChunks {
         chunks.retain(|chunk| !chunk.is_empty());
         chunks.sort_unstable_by_key(|chunk| chunk.start);
         // The identity and store are length-prefixed and the size is a
         // fixed-width tail, so no two (identity, store, path, size) hash alike.
-        let mut named = self.named.clone();
+        let mut named = self.cache.named.clone();
         named.update(path.as_bytes());
         named.update(size.to_le_bytes());
         let digest: String = named.finalize()[..16]
@@ -131,7 +159,8 @@ impl ChunkCache {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         FileChunks {
-            cache: self.clone(),
+            cache: self.cache.clone(),
+            room: self.room.clone(),
             prefix: format!("delta-{digest}"),
             chunks,
         }
@@ -141,12 +170,23 @@ impl ChunkCache {
 /// One data file's column chunks and where their entries live.
 pub(crate) struct FileChunks {
     cache: Arc<ChunkCache>,
+    /// The scan's room to keep entries, shared by its files.
+    room: Arc<AtomicU64>,
     prefix: String,
     /// Sorted by start.
     chunks: Vec<Range<u64>>,
 }
 
 impl FileChunks {
+    /// Take `len` bytes of the scan's room to keep an entry, if it has them.
+    fn take_room(&self, len: u64) -> bool {
+        self.room
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |room| {
+                room.checked_sub(len)
+            })
+            .is_ok()
+    }
+
     /// The chunk `range` lies wholly inside, by its index.
     fn enclosing(&self, range: &Range<u64>) -> Option<usize> {
         let after = self
@@ -224,13 +264,14 @@ struct Fetch {
 
 /// Decide the fetch for the ranges of a request no entry served (`missing`,
 /// indexes into `ranges`). `homes` is each range's enclosing chunk, and
-/// `largest` the most bytes one entry may hold.
+/// `admit` says, for the length of a chunk the read asks enough of, whether
+/// it may be kept.
 fn plan_fetch(
     chunks: &[Range<u64>],
     ranges: &[Range<u64>],
     homes: &[Option<usize>],
     missing: &[usize],
-    largest: u64,
+    mut admit: impl FnMut(u64) -> bool,
 ) -> Fetch {
     let mut asked = std::collections::BTreeMap::<usize, u64>::new();
     for &index in missing {
@@ -242,7 +283,7 @@ fn plan_fetch(
         .into_iter()
         .filter(|(chunk, asked)| {
             let len = chunks[*chunk].end - chunks[*chunk].start;
-            len <= largest && asked.saturating_mul(100) >= len.saturating_mul(KEPT_SHARE_PERCENT)
+            asked.saturating_mul(100) >= len.saturating_mul(KEPT_SHARE_PERCENT) && admit(len)
         })
         .map(|(chunk, _)| chunk)
         .collect();
@@ -287,13 +328,10 @@ impl DataFileReader {
         if missing.is_empty() {
             return Ok(read.into_iter().flatten().collect());
         }
-        let plan = plan_fetch(
-            &file.chunks,
-            &ranges,
-            &homes,
-            &missing,
-            file.cache.disk.budget_bytes(),
-        );
+        let largest = file.cache.disk.budget_bytes();
+        let plan = plan_fetch(&file.chunks, &ranges, &homes, &missing, |len| {
+            len <= largest && file.take_room(len)
+        });
         let wanted: Vec<Range<u64>> = plan
             .kept
             .iter()
@@ -334,7 +372,7 @@ impl DataFileReader {
             .direct
             .iter()
             .zip(direct)
-            .filter(|(&index, _)| homes[index].is_some())
+            .filter(|(&index, bytes)| homes[index].is_some() && file.take_room(bytes.len() as u64))
             .map(|(&index, bytes)| (file.part(&ranges[index]), bytes.clone()));
         let entries: Vec<(PathBuf, Bytes)> = plan
             .kept
@@ -406,7 +444,7 @@ mod tests {
         let ranges = [0..100, 100..180, 300..310, 2000..2010];
         let homes = [Some(0), Some(1), Some(2), None];
         assert_eq!(
-            plan_fetch(&chunks, &ranges, &homes, &[0, 1, 2, 3], u64::MAX),
+            plan_fetch(&chunks, &ranges, &homes, &[0, 1, 2, 3], |_| true),
             Fetch {
                 kept: vec![0],
                 direct: vec![1, 2, 3],
@@ -414,7 +452,7 @@ mod tests {
         );
         // A chunk larger than an entry may be is fetched as asked.
         assert_eq!(
-            plan_fetch(&chunks, &ranges, &homes, &[0, 1, 2, 3], 99),
+            plan_fetch(&chunks, &ranges, &homes, &[0, 1, 2, 3], |len| len <= 99),
             Fetch {
                 kept: vec![],
                 direct: vec![0, 1, 2, 3],
@@ -423,7 +461,8 @@ mod tests {
         // Several pages of one chunk count together.
         let ranges = [100..150, 200..260];
         assert_eq!(
-            plan_fetch(&chunks, &ranges, &[Some(1), Some(1)], &[0, 1], 200),
+            plan_fetch(&chunks, &ranges, &[Some(1), Some(1)], &[0, 1], |len| len
+                <= 200),
             Fetch {
                 kept: vec![1],
                 direct: vec![],
@@ -469,7 +508,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = source.clone();
         DataFileReader {
             source: ParquetObjectReader::new(store, Path::from(FILE)).with_file_size(1000),
-            chunks: Some(Arc::new(cache.file_of(FILE, 1000, CHUNKS.to_vec()))),
+            chunks: Some(Arc::new(cache.scan().file_of(FILE, 1000, CHUNKS.to_vec()))),
         }
     }
 
@@ -531,6 +570,36 @@ mod tests {
         read(&mut reader, &[0..100, 100..300, 300..310, 310..320]).await;
         assert!(reader.get_byte_ranges(one(300..320)).await.is_err());
         assert!(reader.get_byte_ranges(one(320..330)).await.is_err());
+    }
+
+    /// One scan keeps no more than its room, pages included; the next scan
+    /// keeps the next share.
+    #[tokio::test]
+    async fn a_scan_keeps_no_more_than_its_share_of_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source_with_file().await;
+        let cache = Arc::new(
+            ChunkCache::new(disk(&dir), "reader-a", &table_url("lake"), "").with_scan_room(250),
+        );
+
+        let mut first = reader(&source, &cache);
+        read(&mut first, &[0..100, 100..300]).await;
+        // The first chunk fits; the second would take the scan past its room.
+        assert_eq!(entries(&dir).len(), 1);
+        // A page larger than the room left is read and not kept.
+        read(&mut first, &one(300..460)).await;
+        assert_eq!(entries(&dir).len(), 1);
+
+        let mut second = reader(&source, &cache);
+        read(&mut second, &[0..100, 100..300]).await;
+        assert_eq!(entries(&dir).len(), 2);
+        assert_eq!(
+            cache.bytes_read(),
+            DataBytesRead {
+                from_disk: 100,
+                from_source: 300 + 160 + 200,
+            }
+        );
     }
 
     #[tokio::test]

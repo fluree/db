@@ -40,7 +40,7 @@ use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use url::Url;
 
 use crate::bridge::BatchBridge;
-use crate::chunk_cache::{ChunkCache, DataBytesRead};
+use crate::chunk_cache::{ChunkCache, DataBytesRead, ScanChunks};
 use crate::config::{DeltaIoConfig, UnityConfig};
 use crate::datafile::{DataFile, RowGroup};
 use crate::error::{DeltaError, Result};
@@ -764,6 +764,7 @@ impl DeltaSnapshot {
                 ..Read::default()
             };
             let job = Arc::new(ScanJob {
+                chunks: this.table.chunks.as_ref().map(ChunkCache::scan),
                 snapshot: this,
                 scan,
                 bridge,
@@ -1386,10 +1387,11 @@ impl DeltaSnapshot {
     fn open_file(
         &self,
         scan: &Scan,
+        chunks: Option<&ScanChunks>,
         file: ScanFile,
         terms: &[crate::prune::Term],
     ) -> Result<Opened> {
-        let opening = self.opening(scan, file, terms)?;
+        let opening = self.opening(scan, chunks, file, terms)?;
         self.table.executor.block_on(opening)
     }
 
@@ -1398,13 +1400,14 @@ impl DeltaSnapshot {
     fn open_files(
         &self,
         scan: &Scan,
+        chunks: Option<&ScanChunks>,
         files: Vec<ScanFile>,
         terms: &[crate::prune::Term],
     ) -> Result<impl std::future::Future<Output = Result<Vec<Opened>>> + Send> {
         let at_once = self.table.scan_workers.max(1);
         let opening = files
             .into_iter()
-            .map(|file| self.opening(scan, file, terms))
+            .map(|file| self.opening(scan, chunks, file, terms))
             .collect::<Result<Vec<_>>>()?;
         Ok(futures::stream::iter(opening)
             .buffered(at_once)
@@ -1414,6 +1417,7 @@ impl DeltaSnapshot {
     fn opening(
         &self,
         scan: &Scan,
+        chunks: Option<&ScanChunks>,
         file: ScanFile,
         terms: &[crate::prune::Term],
     ) -> Result<impl std::future::Future<Output = Result<Opened>> + Send + 'static> {
@@ -1428,7 +1432,7 @@ impl DeltaSnapshot {
         };
         let terms = terms.to_vec();
         let (store, schema) = (self.table.store.clone(), scan.physical_schema().clone());
-        let (chunks, table) = (self.table.chunks.clone(), self.table.clone());
+        let (chunks, table) = (chunks.cloned(), self.table.clone());
         #[cfg(test)]
         table.files_opened.fetch_add(1, Relaxed);
         Ok(async move {
@@ -1775,6 +1779,8 @@ struct Backlog {
 struct ScanJob {
     snapshot: DeltaSnapshot,
     scan: Scan,
+    /// The disk cache as this scan uses it.
+    chunks: Option<ScanChunks>,
     bridge: BatchBridge,
     rows: RowFilter,
     terms: Vec<crate::prune::Term>,
@@ -1864,7 +1870,9 @@ impl ScanJob {
     /// Read one data file into `tx`: its first row group here, the others by
     /// whichever workers are free. `false` once the consumer has gone.
     fn read_file(self: &Arc<Self>, file: ScanFile) -> Result<bool> {
-        let (file, groups) = self.snapshot.open_file(&self.scan, file, &self.terms)?;
+        let (file, groups) =
+            self.snapshot
+                .open_file(&self.scan, self.chunks.as_ref(), file, &self.terms)?;
         let file = Arc::new(file);
         let mut groups = groups.into_iter();
         let Some(mine) = groups.next() else {
@@ -2058,7 +2066,7 @@ impl ScanJob {
                 let together = files.drain(..room.clamp(1, files.len())).collect();
                 let opened = self
                     .snapshot
-                    .open_files(&self.scan, together, &self.terms)?
+                    .open_files(&self.scan, self.chunks.as_ref(), together, &self.terms)?
                     .await?;
                 for (file, groups) in opened {
                     let file = Arc::new(file);
@@ -2081,7 +2089,7 @@ impl ScanJob {
                             let listed = vec![ScanFile::clone(&file)];
                             let opened = self
                                 .snapshot
-                                .open_files(&self.scan, listed, &self.terms)?
+                                .open_files(&self.scan, self.chunks.as_ref(), listed, &self.terms)?
                                 .await?;
                             *again = opened.into_iter().next().map(|(open, groups)| OpenAgain {
                                 listed: file.clone(),
@@ -2108,7 +2116,7 @@ impl ScanJob {
                 }
                 let opened = self
                     .snapshot
-                    .open_files(&self.scan, listed, &self.terms)?
+                    .open_files(&self.scan, self.chunks.as_ref(), listed, &self.terms)?
                     .await?;
                 for ((file, groups), (place, bound, listed)) in opened.into_iter().zip(placed) {
                     let footer = file.data.footer_bytes();

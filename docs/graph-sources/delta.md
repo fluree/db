@@ -583,7 +583,10 @@ of them, so the same pages are not fetched again. Entries
 share the server's on-disk cache and its one size limit
 ([`--disk-cache-max-mb`](../operations/configuration.md), `0` turns it off)
 with index data and Iceberg data files, and are evicted oldest first when it
-fills. An entry is read only by the graph source that fetched it, under the
+fills. One query keeps at most a quarter of that limit, so a scan of a table
+larger than the cache does not push out everything else in it; the rest of
+its data is fetched without being kept, and the next query keeps the next
+share. An entry is read only by the graph source that fetched it, under the
 credentials it was fetched with. Tables on the local filesystem are read in
 place.
 

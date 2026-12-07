@@ -34,7 +34,7 @@ use futures::stream::BoxStream;
 use futures::StreamExt;
 use lru::LruCache;
 
-use crate::chunk_cache::{ChunkCache, DataFileReader, FileChunks};
+use crate::chunk_cache::{DataFileReader, FileChunks, ScanChunks};
 use crate::filter::FilterOp;
 use crate::prune::{Plan, Term};
 
@@ -186,7 +186,7 @@ impl RowGroup {
 /// chunks are read from and kept on local disk.
 pub(crate) async fn open(
     store: Arc<DynObjectStore>,
-    cache: Option<Arc<ChunkCache>>,
+    cache: Option<ScanChunks>,
     file: FileMeta,
     physical_schema: SchemaRef,
     terms: &[Term],
