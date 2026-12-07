@@ -13,6 +13,7 @@
 #![cfg(feature = "native")]
 
 use crate::support::{genesis_ledger, normalize_rows, normalize_sparql_bindings};
+use fluree_db_api::reasoning_index::RefreshOutcome;
 use fluree_db_api::{
     CommitReceipt, Fluree, FlureeBuilder, QueryExecutionOptions, ReasoningTally, RulesSourceTally,
     TrackedErrorResponse, VerifiedIdentity,
@@ -567,6 +568,101 @@ async fn rules_from_and_the_configured_rules_do_not_share_an_answer() {
         rule_sets[0], rule_sets[1],
         "a warm cache answers as a cold one"
     );
+}
+
+/// Register D's `{"reasoning": "datalog"}` program and publish its first
+/// generation: D's own rule and the rules its config reads from M.
+async fn index_the_configured_rules(
+    fluree: &Fluree,
+    data_id: &str,
+) -> fluree_db_core::reasoning_index::ReasoningIndexId {
+    let index = fluree
+        .register_reasoning_index(data_id, &json!({"reasoning": "datalog"}))
+        .await
+        .expect("register");
+    let outcome = fluree
+        .refresh_reasoning_index(data_id, &index)
+        .await
+        .expect("refresh");
+    assert!(
+        matches!(outcome, RefreshOutcome::Published { .. }),
+        "{outcome:?}"
+    );
+    index
+}
+
+/// An index built with D's own and configured rules answers D's datalog
+/// queries, and not a `rulesFrom` query, which runs other rules.
+#[tokio::test]
+async fn a_reasoning_index_does_not_answer_rules_from() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/index-rules:main",
+        "test/rules-from/index-model:main",
+        "test/rules-from/index-data:main",
+    );
+    ledgers(&fluree, rules_id, model_id, data_id).await;
+    index_the_configured_rules(&fluree, data_id).await;
+
+    let (rows, tally) = classes(&fluree, data_id, json!({"reasoning": "datalog"}))
+        .await
+        .expect("configured rules");
+    assert!(tally.index.is_some(), "the index answers its own rules");
+    assert!(has(&rows, "ex:alice", "ex:ConfiguredDerived"), "{rows:?}");
+
+    let (rows, tally) = classes(
+        &fluree,
+        data_id,
+        json!({"rulesFrom": format!("{rules_id}#{RULES_GRAPH}")}),
+    )
+    .await
+    .expect("rulesFrom");
+    assert!(tally.index.is_none(), "{:?}", tally.index);
+    assert_ran_pinned_rules(&rows, "rulesFrom at R's head");
+}
+
+/// The rules D's config reads from M are part of what its index was built
+/// with: when M's rules change, the index stops answering, and a refresh
+/// rebuilds it with them although D has not moved.
+#[tokio::test]
+async fn a_reasoning_index_follows_the_configured_rules_ledger() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/follow-rules:main",
+        "test/rules-from/follow-model:main",
+        "test/rules-from/follow-data:main",
+    );
+    ledgers(&fluree, rules_id, model_id, data_id).await;
+    let index = index_the_configured_rules(&fluree, data_id).await;
+    store_rules(
+        &fluree,
+        model_id,
+        CONFIGURED_GRAPH,
+        vec![account_rule("ex:configuredLater", "ex:ConfiguredLater")],
+        false,
+    )
+    .await;
+
+    let datalog = json!({"reasoning": "datalog"});
+    let (rows, tally) = classes(&fluree, data_id, datalog.clone())
+        .await
+        .expect("M's changed rules");
+    assert!(tally.index.is_none(), "{:?}", tally.index);
+    assert!(has(&rows, "ex:alice", "ex:ConfiguredLater"), "{rows:?}");
+
+    let outcome = fluree
+        .refresh_reasoning_index(data_id, &index)
+        .await
+        .expect("refresh");
+    assert!(
+        matches!(outcome, RefreshOutcome::Published { .. }),
+        "{outcome:?}"
+    );
+    let (rows, tally) = classes(&fluree, data_id, datalog)
+        .await
+        .expect("the rebuilt index");
+    assert!(tally.index.is_some(), "the rebuilt index answers");
+    assert!(has(&rows, "ex:alice", "ex:ConfiguredLater"), "{rows:?}");
 }
 
 /// A local `f:rulesSource` graph is replaced too: its rules do not run.
