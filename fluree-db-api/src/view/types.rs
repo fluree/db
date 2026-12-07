@@ -197,6 +197,10 @@ pub struct GraphDb {
     /// state at its head, `None` for a staged, historical or assembled
     /// view. A reasoning index answers only a view it names.
     pub(crate) commit_id: Option<fluree_db_core::ContentId>,
+    /// The `t` of `commit_id`'s commit. [`Self::as_of`] and [`Self::over`]
+    /// move `t` and keep `commit_id`, so a reader that wants the commit at
+    /// this view's `t` checks that the two agree.
+    pub(crate) commit_t: i64,
     /// The fence of the branch record the view was loaded from: which
     /// incarnation of the branch it reads.
     pub(crate) fence: Option<fluree_db_nameservice::Fence>,
@@ -318,13 +322,6 @@ pub struct GraphDb {
     /// Cross-ledger rules surface separately on `rules_source_iri`.
     pub(crate) rules_source_g_id: Option<fluree_db_core::GraphId>,
 
-    /// The ledger's head commit and the `t` it produced, when this view was
-    /// built from a loaded ledger state at its head. A tracked reasoning run
-    /// names the data it read by commit
-    /// ([`ReasoningTally::data`](fluree_db_core::ReasoningTally::data)); at
-    /// the head this is that commit, with no lookup.
-    pub(crate) head_commit: Option<(i64, fluree_db_core::ContentId)>,
-
     /// Per-request governance-context capture carried across
     /// cross-ledger entry points within the same logical request.
     ///
@@ -436,6 +433,7 @@ impl GraphDb {
             ledger_id: ledger_id.into(),
             instance_bits: 0,
             commit_id: None,
+            commit_t: 0,
             fence: None,
             erasure_generation: 0,
             graph_id: 0,
@@ -457,7 +455,6 @@ impl GraphDb {
             query_time_rules_allowed: true,
             datalog_override_allowed: true,
             rules_source_g_id: None,
-            head_commit: None,
             cross_ledger_resolved_heads: Arc::new(std::collections::HashMap::new()),
             policy_schema_heads: None,
             governance: None,
@@ -491,15 +488,12 @@ impl GraphDb {
         );
         gdb.instance_bits = ledger.instance_bits();
         gdb.commit_id = ledger.head_commit_id.clone();
+        gdb.commit_t = ledger.t();
         let basis = own_basis(ledger);
         gdb.fence = basis.fence;
         gdb.erasure_generation = basis.erasure_generation;
         gdb.dict_novelty = Some(ledger.dict_novelty.clone());
         gdb.runtime_small_dicts = Some(ledger.runtime_small_dicts.clone());
-        gdb.head_commit = ledger
-            .head_commit_id
-            .clone()
-            .map(|commit_id| (ledger.t(), commit_id));
         // Extract binary_store from LedgerState's TypeErasedStore
         gdb.binary_store = ledger
             .binary_store
@@ -755,10 +749,8 @@ impl GraphDb {
     /// fails, rather than a guess. Costs a read off the head, so only a
     /// tracked request whose query materialized calls it.
     pub(crate) async fn commit_id_at_t(&self) -> Option<fluree_db_core::ContentId> {
-        if let Some((head_t, commit_id)) = &self.head_commit {
-            if *head_t == self.t {
-                return Some(commit_id.clone());
-            }
+        if let Some(commit_id) = self.commit_id.as_ref().filter(|_| self.commit_t == self.t) {
+            return Some(commit_id.clone());
         }
         if self.over_graph_source || self.graph_source_id.is_some() {
             return None;
@@ -1456,6 +1448,8 @@ impl GraphDb {
             over_graph_source,
             instance_bits,
             commit_id,
+            // `commit_id`'s own `t`: the commit names it.
+            commit_t: _,
             fence,
             erasure_generation,
             historical,
@@ -1477,8 +1471,6 @@ impl GraphDb {
             query_time_rules_allowed: _,
             datalog_override_allowed: _,
             rules_source_g_id: _,
-            // Named by the ledger id, `t` and index root hashed below.
-            head_commit: _,
             // The hierarchy read at these heads is in the hashed policy, whose
             // restrictions name the classes and properties it expanded them
             // to. Otherwise only reasoning reads a model at them.

@@ -473,16 +473,15 @@ async fn grandparent_tally_from(
         .unwrap_or_else(|| panic!("a reasoning query from {from} reports its reasoning"))
 }
 
-/// A tracked response names the data the rules ran over by the commit that
-/// produced the queried `t`: the head's own commit for a query at the head,
-/// and the earlier commit for one pinned by `t` or by commit, on the single
-/// view and the dataset path alike.
-#[tokio::test]
-async fn the_tally_names_the_data_commit_the_rules_ran_over() {
-    let fluree = FlureeBuilder::memory().build_memory();
+/// A ledger with the grandparent rule in a named graph, family data
+/// committed at the first receipt returned, and a later commit at the head
+/// (the second).
+async fn family_then_a_later_commit(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+) -> (fluree_db_api::CommitReceipt, fluree_db_api::CommitReceipt) {
     let rules_iri = "http://example.org/governance/rules";
-    let ledger_id = "rules-src/data-commit:main";
-    let ledger = seed_rules_in_named_graph(&fluree, ledger_id, rules_iri).await;
+    let ledger = seed_rules_in_named_graph(fluree, ledger_id, rules_iri).await;
     let family = fluree
         .insert(
             ledger,
@@ -506,6 +505,18 @@ async fn the_tally_names_the_data_commit_the_rules_ran_over() {
         .expect("a later commit")
         .receipt;
     assert!(head.t > pinned.t, "{} > {}", head.t, pinned.t);
+    (pinned, head)
+}
+
+/// A tracked response names the data the rules ran over by the commit that
+/// produced the queried `t`: the head's own commit for a query at the head,
+/// and the earlier commit for one pinned by `t` or by commit, on the single
+/// view and the dataset path alike.
+#[tokio::test]
+async fn the_tally_names_the_data_commit_the_rules_ran_over() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "rules-src/data-commit:main";
+    let (pinned, head) = family_then_a_later_commit(&fluree, ledger_id).await;
     let other_id = "rules-src/data-commit-other:main";
     fluree
         .insert(
@@ -540,4 +551,42 @@ async fn the_tally_names_the_data_commit_the_rules_ran_over() {
         let tally = grandparent_tally_from(&fluree, from).await;
         assert_eq!(tally.data, Some(expected), "{what}");
     }
+}
+
+/// A view loaded at the head and moved back with `as_of` still holds the
+/// head's commit id; its tally names the commit that produced the `t` it
+/// reads, not the head's.
+#[tokio::test]
+async fn the_tally_of_a_view_moved_back_names_the_earlier_commit() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "rules-src/data-commit-as-of:main";
+    let (pinned, _head) = family_then_a_later_commit(&fluree, ledger_id).await;
+    let query = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": "?grandparent",
+        "where":  {"@id": "ex:alice", "ex:grandparent": "?grandparent"},
+        "reasoning": "datalog"
+    });
+    let view = fluree
+        .db(ledger_id)
+        .await
+        .expect("head view")
+        .as_of(pinned.t);
+    let tally = view
+        .query(&fluree)
+        .jsonld(&query)
+        .track_all()
+        .execute_tracked()
+        .await
+        .expect("tracked query")
+        .reasoning
+        .expect("a reasoning query reports its reasoning");
+    assert_eq!(
+        tally.data,
+        Some(fluree_db_api::ReasoningDataTally {
+            ledger: ledger_id.to_string(),
+            t: pinned.t,
+            commit_id: Some(pinned.commit_id.to_string()),
+        })
+    );
 }
