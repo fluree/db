@@ -77,45 +77,56 @@ pub fn format(
 /// require. `SELECT *` has no such order (its columns come out in whatever
 /// order the plan produced), so it is sorted by name to stay stable.
 pub fn compute_head(result: &QueryResult) -> (Vec<String>, Vec<fluree_db_query::VarId>) {
-    let wildcard = result.output.is_wildcard();
-    // For wildcard, use the operator schema (all variables); fall back to the
-    // VarRegistry when batches are empty (W3C: exists-02 etc.).
-    let head_vars: Vec<fluree_db_query::VarId> = if wildcard {
-        result
-            .batches
-            .first()
-            .map(|b| {
-                b.schema()
-                    .iter()
-                    .copied()
-                    // Skip internal variables from wildcard output: planner/aggregate
-                    // synthetics (?__pp0, ?__s0, ...) and annotation reifier synthetics (?#...).
-                    .filter(|&vid| !is_internal_var_name(result.vars.name(vid)))
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                result
-                    .vars
-                    .iter()
-                    .filter(|(name, _)| !is_internal_var_name(name))
-                    .map(|(_, id)| id)
-                    .collect()
-            })
-    } else {
-        result.output.projected_vars_or_empty()
-    };
-
-    let mut head_pairs: Vec<(String, fluree_db_query::VarId)> = head_vars
-        .iter()
-        .map(|&var_id| (strip_question_mark(result.vars.name(var_id)), var_id))
-        .collect();
-    if wildcard {
-        head_pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    if let Some(head) = named_head_pairs(&result.output, &result.vars) {
+        return head.into_iter().unzip();
     }
+    // `SELECT *`: the operator schema's variables (or, with no batches, the
+    // registry's; W3C exists-02 etc.), less internal ones: planner and
+    // aggregate synthetics (?__pp0, ?__s0, ...), annotation reifier
+    // synthetics (?#...) and blank nodes. Sorted by name, as the plan's column
+    // order is no order.
+    let visible = |vid: &fluree_db_query::VarId| !is_internal_var_name(result.vars.name(*vid));
+    let head_vars: Vec<fluree_db_query::VarId> = match result.batches.first() {
+        Some(batch) => batch.schema().iter().copied().filter(visible).collect(),
+        None => result
+            .vars
+            .iter()
+            .map(|(_, id)| id)
+            .filter(visible)
+            .collect(),
+    };
+    let mut head: Vec<(String, fluree_db_query::VarId)> = head_vars
+        .into_iter()
+        .map(|var_id| (strip_question_mark(result.vars.name(var_id)), var_id))
+        .collect();
+    head.sort_by(|(a, _), (b, _)| a.cmp(b));
+    head.into_iter().unzip()
+}
 
-    let vars: Vec<String> = head_pairs.iter().map(|(name, _)| name.clone()).collect();
-    let head_vars: Vec<fluree_db_query::VarId> = head_pairs.into_iter().map(|(_, id)| id).collect();
-    (vars, head_vars)
+/// The head of a query that names its columns, as [`compute_head`] gives it,
+/// known from the query alone; `None` for `SELECT *`, whose head comes from
+/// the columns its plan produces.
+pub fn named_head(
+    output: &fluree_db_query::ir::QueryOutput,
+    vars: &VarRegistry,
+) -> Option<Vec<String>> {
+    named_head_pairs(output, vars).map(|head| head.into_iter().map(|(name, _)| name).collect())
+}
+
+fn named_head_pairs(
+    output: &fluree_db_query::ir::QueryOutput,
+    vars: &VarRegistry,
+) -> Option<Vec<(String, fluree_db_query::VarId)>> {
+    if output.is_wildcard() {
+        return None;
+    }
+    Some(
+        output
+            .projected_vars_or_empty()
+            .into_iter()
+            .map(|var_id| (strip_question_mark(vars.name(var_id)), var_id))
+            .collect(),
+    )
 }
 
 /// Stream SPARQL 1.1 JSON results directly into a `String`, byte-identical to

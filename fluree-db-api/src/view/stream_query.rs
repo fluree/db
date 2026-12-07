@@ -77,6 +77,14 @@ pub struct StreamDatasetPlan {
     served: Option<DataSetDb>,
 }
 
+impl StreamDatasetPlan {
+    /// The head record's variable names, before the run, for a query that
+    /// names its columns; `None` for `SELECT *`, whose head the run gives.
+    pub fn named_head(&self) -> Option<Vec<String>> {
+        sparql::named_head(&self.parsed.output, &self.vars)
+    }
+}
+
 impl Fluree {
     /// Parse, validate, and plan a streaming SELECT query.
     ///
