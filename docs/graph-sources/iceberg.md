@@ -668,7 +668,10 @@ an Iceberg graph source:
   `LIMIT` applies, such as a grouped one: over a table with uneven files, a
   grouped query with a `LIMIT` measured about 13% slower than reading in
   completion order. Any `LIMIT` or `OFFSET` takes the fixed order, with or
-  without an `ORDER BY`.
+  without an `ORDER BY`, except over an aggregate with no `GROUP BY` that is
+  the same in any row order (a `COUNT`, or a `SUM` or `AVG` of an integer or
+  decimal column): it answers with one row, which no `LIMIT` changes, so its
+  table is read in completion order.
 - Pages hold together only while the table does: an append or compaction between
   two page requests changes the snapshot, and with it the order. For paging that
   must survive table changes, order by a unique key (`ORDER BY ?id`).
@@ -1106,6 +1109,15 @@ Iceberg optimizations:
   - Row-group skipping and row filtering inside the files read
   - Column pruning (only read order_id, order_date)
 ```
+
+A filter compares the values a mapping gives a column, and Iceberg the values
+the column holds. A comparison with a number is pushed where the two agree: a
+`decimal` column mapped as `xsd:decimal`, a `double` column as `xsd:double`,
+an integer column as an integer type. Under a datatype that rounds what the
+column holds (a `decimal` column mapped as `xsd:double` or `xsd:float`, a
+`double` column as `xsd:float`) a bound slightly past the value is pushed, so
+files are still skipped and the query engine decides the rows next to the
+value. A filter on a `float` column is applied by the query engine alone.
 
 Files are skipped by the column bounds and null counts each manifest records
 per file. Partition values and manifest-list partition summaries are not used

@@ -204,16 +204,7 @@ pub fn float_as_stored_double(f: f32) -> f64 {
     if f.nonfinite_xsd().is_some() {
         return f64::from(f);
     }
-    // Keep the standard library's `{:e}` for the shortest digits. A faster
-    // shortest-digits formatter is not a drop-in: `ryu` breaks midpoint ties
-    // the other way (`7.0195312` where this gives `7.0195313`, about 1 float
-    // in 500), which would change the double a float is stored as.
-    let mut sci = StackBuf::new();
-    write!(sci, "{f:e}").expect("`{:e}` of a float fits in 32 bytes");
-    let nearest: f64 = std::str::from_utf8(sci.as_bytes())
-        .expect("`{:e}` output is ASCII")
-        .parse()
-        .expect("`{:e}` output parses as a double");
+    let nearest = double_from_float_text(f);
     if nearest as f32 == f {
         nearest
     } else if nearest > f64::from(f) {
@@ -221,6 +212,26 @@ pub fn float_as_stored_double(f: f32) -> f64 {
     } else {
         nearest.next_up()
     }
+}
+
+/// The double nearest a float's shortest decimal form: what an `xsd:double`
+/// reads from the text the float prints as, `0.1` where the float itself is
+/// `0.100000001490116`.
+#[must_use]
+pub fn double_from_float_text(f: f32) -> f64 {
+    if f.nonfinite_xsd().is_some() {
+        return f64::from(f);
+    }
+    // Keep the standard library's `{:e}` for the shortest digits. A faster
+    // shortest-digits formatter is not a drop-in: `ryu` breaks midpoint ties
+    // the other way (`7.0195312` where this gives `7.0195313`, about 1 float
+    // in 500), which would change the double a float is stored as.
+    let mut sci = StackBuf::new();
+    write!(sci, "{f:e}").expect("`{:e}` of a float fits in 32 bytes");
+    std::str::from_utf8(sci.as_bytes())
+        .expect("`{:e}` output is ASCII")
+        .parse()
+        .expect("`{:e}` output parses as a double")
 }
 
 /// The `xsd:float` a double that was read for one stands for: the float

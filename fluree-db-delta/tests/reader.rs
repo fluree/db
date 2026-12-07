@@ -41,6 +41,15 @@ fn open(table: &str) -> DeltaTable {
     .expect("open table")
 }
 
+/// A local table's files are already on local disk.
+#[test]
+fn a_local_table_keeps_nothing_in_the_disk_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = fluree_db_core::disk_cache::DiskArtifactCache::for_dir(dir.path());
+    let table = open("types").with_disk_cache(cache, "the host");
+    assert!(table.data_bytes_read().is_none());
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Cell {
     Null,
@@ -530,8 +539,11 @@ async fn a_handle_kept_while_a_table_grows_reads_every_new_version() {
             .map(|i| vec![int(i)])
             .collect::<Vec<_>>()
     );
-    // Rows a deletion vector hides make the log's count unusable.
-    assert_eq!(latest.exact_row_count(&[]).await.unwrap(), None);
+    // The grown listing still carries how many rows each vector removes.
+    assert_eq!(
+        latest.exact_row_count(&[], &[]).await.unwrap(),
+        Some(4096 - removed.len() as u64)
+    );
 
     let sales = Growing::new("partitioned", 0);
     for version in 0..6_u64 {
@@ -549,7 +561,7 @@ async fn a_handle_kept_while_a_table_grows_reads_every_new_version() {
         let newest = filter("id", FilterOp::GtEq, FilterValue::Int(version as i64 * 100));
         assert_eq!(latest.file_count(&[newest]).await.unwrap(), 1);
         assert_eq!(
-            latest.exact_row_count(&[]).await.unwrap(),
+            latest.exact_row_count(&[], &[]).await.unwrap(),
             Some((version + 1) * 4)
         );
     }
@@ -971,7 +983,7 @@ async fn rows_a_filter_rejects_do_not_leave_the_reader() {
         .len(),
         8
     );
-    // The filtered column is not projected: files are skipped, rows are not.
+    // The filtered column is not projected, and is read for the filter.
     assert_eq!(
         ids(
             &sales,
@@ -979,7 +991,7 @@ async fn rows_a_filter_rejects_do_not_leave_the_reader() {
             vec![filter("amount", FilterOp::Eq, FilterValue::Int(2030))]
         )
         .await,
-        [200, 201, 202, 203]
+        [203]
     );
     // A value of another type than the column filters nothing.
     assert_eq!(
@@ -1039,14 +1051,45 @@ async fn rows_a_filter_rejects_do_not_leave_the_reader() {
         [2]
     );
 
-    // Left to the caller: a frame mismatch, a narrowed float, a zero double
-    // (Arrow orders -0.0 below 0.0), a decimal, a key not in canonical form.
+    // A float and a decimal compare with a value of their own kind, the
+    // decimal at its column's scale.
+    assert_eq!(
+        pick(filter("approx", FilterOp::Lt, FilterValue::Float(2.5))).await,
+        [2]
+    );
+    assert_eq!(
+        pick(filter("price", FilterOp::GtEq, FilterValue::Decimal(1999))).await,
+        [1]
+    );
+    assert_eq!(
+        pick(filter(
+            "big",
+            FilterOp::Eq,
+            FilterValue::Decimal(-10_000_000_001)
+        ))
+        .await,
+        [2]
+    );
+    // Zero is two values in the reader's order, -0.0 the lesser.
+    assert_eq!(
+        pick(filter("ratio", FilterOp::Gt, FilterValue::Double(0.0))).await,
+        [1]
+    );
+    assert_eq!(
+        pick(filter("ratio", FilterOp::GtEq, FilterValue::Double(-0.25))).await,
+        [1, 2]
+    );
+
+    // Left to the caller: a frame mismatch, a double against a float, an
+    // integer against a decimal, a decimal past its column's precision, a
+    // NaN, a key not in canonical form.
     for unusable in [
         filter("at", FilterOp::Gt, wall(0)),
         filter("wall", FilterOp::Gt, zoned(0)),
         filter("approx", FilterOp::Gt, FilterValue::Double(0.5)),
-        filter("ratio", FilterOp::Gt, FilterValue::Double(0.0)),
+        filter("approx", FilterOp::Gt, FilterValue::Float(f32::NAN)),
         filter("price", FilterOp::Gt, FilterValue::Int(1)),
+        filter("price", FilterOp::Gt, FilterValue::Decimal(100_000_000_000)),
         filter("id", FilterOp::Eq, FilterValue::Raw("02".into())),
     ] {
         let kept = pick(unusable.clone()).await;
@@ -1076,6 +1119,55 @@ fn rewrite_stats(table: &Path, edit: impl Fn(&mut serde_json::Value)) {
     }
 }
 
+/// The log gives a float's or a decimal's bounds as JSON numbers, which are
+/// the column's values only if the writer printed every digit. With bounds
+/// that are off, a row is still found: the files' own footers are what rule
+/// row groups out.
+#[tokio::test]
+async fn a_float_or_a_decimal_is_not_skipped_by_the_logs_bounds() {
+    allow_roots();
+    let lake = tempfile::tempdir().unwrap();
+    let copy = lake.path().canonicalize().unwrap().join("numbers");
+    copy_dir_all(&fixtures().join("numbers"), &copy);
+    rewrite_stats(&copy, |add| {
+        let mut stats: serde_json::Value =
+            serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+        for bound in ["minValues", "maxValues"] {
+            for column in ["amount", "wide", "weight"] {
+                stats[bound][column] = serde_json::json!(0);
+            }
+        }
+        add["stats"] = stats.to_string().into();
+    });
+    let snapshot = DeltaTable::open(
+        "numbers",
+        copy.to_str().unwrap(),
+        &DeltaIoConfig::default(),
+        &IdentityContext::default(),
+    )
+    .unwrap()
+    .snapshot(VersionSelector::Latest)
+    .await
+    .unwrap();
+    for (column, value, expected) in [
+        ("amount", FilterValue::Decimal(73_900), vec![1998, 1999]),
+        (
+            "wide",
+            FilterValue::Decimal(123_000_000_000),
+            vec![1997, 1998, 1999],
+        ),
+        ("weight", FilterValue::Float(1e7), vec![1990, 1991, 1995]),
+    ] {
+        let found = ids(
+            &snapshot,
+            &["id", column],
+            vec![filter(column, FilterOp::Gt, value)],
+        )
+        .await;
+        assert_eq!(found, expected, "{column}");
+    }
+}
+
 #[tokio::test]
 async fn the_log_answers_a_row_count_only_when_it_provably_matches_a_scan() {
     let latest = |name: &str| {
@@ -1085,50 +1177,59 @@ async fn the_log_answers_a_row_count_only_when_it_provably_matches_a_scan() {
     let cols = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
 
     let partitioned = latest("partitioned").await;
-    assert_eq!(partitioned.exact_row_count(&[]).await.unwrap(), Some(24));
+    assert_eq!(
+        partitioned.exact_row_count(&[], &[]).await.unwrap(),
+        Some(24)
+    );
     assert_eq!(
         partitioned
-            .exact_row_count(&cols(&["id", "region"]))
+            .exact_row_count(&cols(&["id", "region"]), &[])
             .await
             .unwrap(),
         Some(24)
     );
     assert_eq!(
-        partitioned.exact_row_count(&cols(&["nope"])).await.unwrap(),
+        partitioned
+            .exact_row_count(&cols(&["nope"]), &[])
+            .await
+            .unwrap(),
         None
     );
 
     // A null in a counted column: the row would not be counted by a scan.
     let types = latest("types").await;
     assert_eq!(
-        types.exact_row_count(&cols(&["id"])).await.unwrap(),
+        types.exact_row_count(&cols(&["id"]), &[]).await.unwrap(),
         Some(3)
     );
     assert_eq!(
         types
-            .exact_row_count(&cols(&["id", "label"]))
+            .exact_row_count(&cols(&["id", "label"]), &[])
             .await
             .unwrap(),
         None
     );
 
-    // Deletion vectors make the recorded counts an over-count, which the log
-    // still answers with, saying so.
+    // The log records how many rows each deletion vector removes, so it
+    // still counts what a scan returns.
     let vectors = latest("deletion_vectors").await;
-    assert_eq!(vectors.exact_row_count(&[]).await.unwrap(), None);
     assert_eq!(rows(&vectors, &["id"]).await.len(), 4096 - 9);
+    assert_eq!(
+        vectors.exact_row_count(&[], &[]).await.unwrap(),
+        Some(4096 - 9)
+    );
     assert_eq!(
         vectors.logged_rows().await.unwrap(),
         Some(LoggedRows {
             rows: 4096,
-            deletion_vectors: true
+            deleted: 9
         })
     );
     assert_eq!(
         partitioned.logged_rows().await.unwrap(),
         Some(LoggedRows {
             rows: 24,
-            deletion_vectors: false
+            deleted: 0
         })
     );
 
@@ -1157,11 +1258,14 @@ async fn the_log_answers_a_row_count_only_when_it_provably_matches_a_scan() {
         .await
         .unwrap();
     assert_eq!(
-        snapshot.exact_row_count(&cols(&["id"])).await.unwrap(),
+        snapshot.exact_row_count(&cols(&["id"]), &[]).await.unwrap(),
         Some(24)
     );
     assert_eq!(
-        snapshot.exact_row_count(&cols(&["amount"])).await.unwrap(),
+        snapshot
+            .exact_row_count(&cols(&["amount"]), &[])
+            .await
+            .unwrap(),
         None
     );
 
@@ -1174,9 +1278,191 @@ async fn the_log_answers_a_row_count_only_when_it_provably_matches_a_scan() {
         .snapshot(VersionSelector::Latest)
         .await
         .unwrap();
-    assert_eq!(snapshot.exact_row_count(&[]).await.unwrap(), None);
+    assert_eq!(snapshot.exact_row_count(&[], &[]).await.unwrap(), None);
     assert_eq!(snapshot.logged_rows().await.unwrap(), None);
     assert_eq!(rows(&snapshot, &["id"]).await.len(), 24);
+}
+
+/// A count of the rows that hold given values is the log's where the log
+/// tells those rows apart: each value is a partition column's, so a file's
+/// rows all hold it or none does. The table here is a log alone: no count
+/// below can have read a data file.
+#[tokio::test]
+async fn the_log_counts_the_rows_of_the_partitions_asked_for() {
+    allow_roots();
+    let table = tempfile::tempdir().unwrap();
+    let log = table.path().join("_delta_log");
+    std::fs::create_dir(&log).unwrap();
+    let schema = serde_json::json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "year", "type": "integer", "nullable": true, "metadata": {}},
+        {"name": "day", "type": "date", "nullable": true, "metadata": {}},
+        {"name": "region", "type": "string", "nullable": true, "metadata": {}},
+    ]});
+    let mut actions = vec![
+        serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+        serde_json::json!({"metaData": {
+            "id": "5f0e7d0a-7c0b-4c59-9a43-0d6f3b8f2a11",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(),
+            "partitionColumns": ["year", "day", "region"],
+            "configuration": {},
+            "createdTime": 1_789_842_342_337_i64,
+        }}),
+    ];
+    // (year, day, region, rows, rows with no id)
+    let files = [
+        ("2024", "2024-01-15", Some("west"), 10, 0),
+        ("2024", "2024-01-16", Some("west"), 7, 0),
+        ("2025", "2025-03-01", Some("east"), 5, 1),
+        ("2025", "2025-03-01", None, 3, 0),
+        // How a null is written by some.
+        ("2025", "2025-03-02", Some(""), 2, 0),
+    ];
+    for (n, (year, day, region, rows, no_id)) in files.into_iter().enumerate() {
+        let stats = serde_json::json!({"numRecords": rows, "nullCount": {"id": no_id}});
+        actions.push(serde_json::json!({"add": {
+            "path": format!("part-{n}.parquet"),
+            "partitionValues": {"year": year, "day": day, "region": region},
+            "size": 1000,
+            "modificationTime": 1_789_842_342_000_i64,
+            "dataChange": true,
+            "stats": stats.to_string(),
+        }}));
+    }
+    let commit: Vec<String> = actions.iter().map(ToString::to_string).collect();
+    std::fs::write(log.join("00000000000000000000.json"), commit.join("\n")).unwrap();
+
+    let snapshot = DeltaTable::open(
+        "log-only",
+        table.path().to_str().unwrap(),
+        &DeltaIoConfig::default(),
+        &IdentityContext::default(),
+    )
+    .unwrap()
+    .snapshot(VersionSelector::Latest)
+    .await
+    .unwrap();
+    let cols = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let equal = |column: &str, value: FilterValue| filter(column, FilterOp::Eq, value);
+    let text = |s: &str| FilterValue::Str(s.to_string());
+    let count = |non_null: &[&str], filters: Vec<ColumnFilter>| {
+        let (snapshot, non_null) = (snapshot.clone(), cols(non_null));
+        async move { snapshot.exact_row_count(&non_null, &filters).await.unwrap() }
+    };
+
+    assert_eq!(count(&[], vec![]).await, Some(27));
+    // A string, an integer and a date, each against a column of its type.
+    assert_eq!(
+        count(&[], vec![equal("region", text("west"))]).await,
+        Some(17)
+    );
+    assert_eq!(
+        count(&[], vec![equal("region", text("east"))]).await,
+        Some(5)
+    );
+    assert_eq!(
+        count(&[], vec![equal("year", FilterValue::Int(2024))]).await,
+        Some(17)
+    );
+    assert_eq!(
+        count(&[], vec![equal("year", FilterValue::Int(2025))]).await,
+        Some(10)
+    );
+    // 2025-03-01.
+    assert_eq!(
+        count(&[], vec![equal("day", FilterValue::Date(20_148))]).await,
+        Some(8)
+    );
+    assert_eq!(
+        count(
+            &[],
+            vec![
+                equal("year", FilterValue::Int(2025)),
+                equal("region", text("east"))
+            ]
+        )
+        .await,
+        Some(5)
+    );
+    // No partition holds the value, or the two together.
+    assert_eq!(
+        count(&[], vec![equal("region", text("south"))]).await,
+        Some(0)
+    );
+    assert_eq!(
+        count(
+            &[],
+            vec![
+                equal("year", FilterValue::Int(2024)),
+                equal("region", text("east"))
+            ]
+        )
+        .await,
+        Some(0)
+    );
+    // A null holds no value, however the log writes it.
+    assert_eq!(count(&[], vec![equal("region", text(""))]).await, Some(0));
+
+    // A column that must hold a value is checked in the files counted: the
+    // east's hold a row without an id, the west's none. The column counted by
+    // holds its value in every row counted.
+    assert_eq!(count(&["id"], vec![]).await, None);
+    assert_eq!(
+        count(&["id"], vec![equal("region", text("east"))]).await,
+        None
+    );
+    assert_eq!(
+        count(&["id"], vec![equal("region", text("west"))]).await,
+        Some(17)
+    );
+    assert_eq!(count(&["region"], vec![]).await, None);
+    assert_eq!(
+        count(&["region"], vec![equal("region", text("west"))]).await,
+        Some(17)
+    );
+
+    // Not a value of the column's type, not a partition column, not an
+    // equality: the log does not tell the rows apart.
+    assert_eq!(count(&[], vec![equal("year", text("2024"))]).await, None);
+    assert_eq!(
+        count(&[], vec![equal("region", FilterValue::Int(0))]).await,
+        None
+    );
+    assert_eq!(
+        count(&[], vec![equal("year", FilterValue::Raw("2024".into()))]).await,
+        None
+    );
+    assert_eq!(
+        count(&[], vec![equal("id", FilterValue::Int(5))]).await,
+        None
+    );
+    assert_eq!(count(&[], vec![equal("nope", text("west"))]).await, None);
+    assert_eq!(
+        count(
+            &[],
+            vec![filter("year", FilterOp::GtEq, FilterValue::Int(2025))]
+        )
+        .await,
+        None
+    );
+    let either = FilterValue::Set(vec![text("west"), text("east")]);
+    assert_eq!(
+        count(&[], vec![filter("region", FilterOp::In, either)]).await,
+        None
+    );
+    // One uncounted condition declines the rest with it.
+    assert_eq!(
+        count(
+            &[],
+            vec![
+                equal("region", text("west")),
+                equal("id", FilterValue::Int(5))
+            ]
+        )
+        .await,
+        None
+    );
 }
 
 #[tokio::test]

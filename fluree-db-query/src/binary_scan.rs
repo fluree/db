@@ -3,9 +3,10 @@
 //! - Uses `BinaryCursor` (leaflet-at-a-time columnar batches)
 //! - Uses `o_type` for value dispatch
 //! - Emits encoded bindings (`EncodedSid`/`EncodedPid`/`EncodedLit`) when the
-//!   persisted index is authoritative; decodes eagerly under a novelty overlay,
-//!   for `eager_materialization` contexts, and when one variable fills two
-//!   positions (`?x ?x ?o`, `?s ?x ?x`).
+//!   persisted index is authoritative. Under a novelty overlay subjects and
+//!   IRI objects stay encoded (`EncodedSid`) and predicates and literals
+//!   decode. Decodes everything for `eager_materialization` contexts, and
+//!   when one variable fills two positions (`?x ?x ?o`, `?s ?x ?x`).
 
 use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::collections::{HashMap, VecDeque};
@@ -19,7 +20,7 @@ use fluree_db_binary_index::{
     BinaryGraphView, BinaryIndexStore, CachedOverlaySegment, ColumnBatch, ColumnProjection,
     LeafletCache, OverlayOp,
 };
-use fluree_db_core::o_type::OType;
+use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::range::range_with_overlay_tracked;
 use fluree_db_core::range::resolve_current_flakes;
 use fluree_db_core::subject_id::SubjectId;
@@ -485,29 +486,42 @@ fn predicate_otype_uniform(
             }
         }
     }
-    if crate::fast_path_common::overlay_has_novelty(ctx) {
-        let Some(pred_sid) = store.predicate_sid(p_id) else {
-            return Ok(false);
-        };
-        // Requires an Arc'd store for the shared ops cache.
-        let Some(store_arc) = ctx.binary_store.as_ref() else {
-            return Ok(false);
-        };
-        let Some(ops) = crate::fast_path_common::cached_overlay_ops(
-            ctx,
-            store_arc,
-            g_id,
-            fluree_db_binary_index::format::run_record::RunSortOrder::Post,
-            &pred_sid,
-        )?
-        else {
-            return Ok(false);
-        };
-        if ops.iter().any(|op| op.o_type != ot16) {
-            return Ok(false);
-        }
+    predicate_novelty_all_of_type(ctx, store, g_id, p_id, ot16)
+}
+
+/// Whether every novelty op of `p_id` in `g_id` carries `ot16`: true with
+/// none, false when they can't be read.
+fn predicate_novelty_all_of_type(
+    ctx: &ExecutionContext<'_>,
+    store: &BinaryIndexStore,
+    g_id: GraphId,
+    p_id: u32,
+    ot16: u16,
+) -> Result<bool> {
+    if !crate::fast_path_common::graph_has_novelty(ctx, g_id) {
+        return Ok(true);
     }
-    Ok(true)
+    // The shared ops cache keys on the context's own store.
+    let (Some(pred_sid), Some(store_arc)) = (store.predicate_sid(p_id), ctx.binary_store.as_ref())
+    else {
+        return Ok(false);
+    };
+    let Some(ops) = crate::fast_path_common::cached_overlay_ops(
+        ctx,
+        store_arc,
+        g_id,
+        fluree_db_binary_index::format::run_record::RunSortOrder::Post,
+        &pred_sid,
+    )?
+    else {
+        return Ok(false);
+    };
+    // One predicate's ops in POST order lead with the type.
+    let uniform = [ops.first(), ops.last()]
+        .into_iter()
+        .flatten()
+        .all(|op| op.o_type == ot16);
+    Ok(uniform)
 }
 
 pub(crate) fn compile_encoded_pre_filters_and_prune_inline_ops(
@@ -1672,24 +1686,30 @@ impl BinaryScanOperator {
         // handles watermark routing internally. DictOverlay is still used for
         // overlay translation (translate_overlay_flakes) in BinaryScanOperator::open.
 
-        // Late materialization is safe only when the BinaryIndexStore is authoritative
-        // for decoding (no novelty overlay with ephemeral IDs) — for the graphs this
-        // scan reads: its own, or a quad scan's, which hold no novelty.
+        // Subjects and IRI objects stay encoded unless the caller is owed
+        // decoded bindings (`eager_materialization`, via `GraphDbRef::eager()`:
+        // config and policy reads, rule heads). With novelty pending too: an
+        // overlay row carries the ids the store's dictionaries and this
+        // context's dictionary novelty give its terms, which is what every
+        // reader of an encoded binding decodes through.
+        //
+        // If a repeated variable forces two components into the same output
+        // slot, both must take one form: `?x ?x ?o` would otherwise compare
+        // `EncodedSid` with `EncodedPid`.
+        let encode_iris = ctx.is_some_and(|c| !c.eager_materialization)
+            && !self.check_s_eq_p
+            && !self.check_p_eq_o;
+        // Predicates and literals stay encoded only where the store alone
+        // decodes them: a novelty-only predicate has an id of this scan's own,
+        // and a literal's form under novelty is the decoded one its readers
+        // already take. A quad scan's graphs hold no novelty.
         //
         // An indexed cached ledger retains a nonzero overlay epoch even after
         // all novelty is drained. Test for live overlay rows, not past writes.
-        // When `eager_materialization` is set (via `GraphDbRef::eager()`), always resolve
-        // bindings eagerly — infrastructure queries (config, policy) need concrete
-        // `Binding::Sid`/`Lit`, not `EncodedSid`/`EncodedLit`.
-        let late_materialize = ctx.is_some_and(|c| {
-            (self.quad.is_some() || !crate::fast_path_common::graph_has_novelty(c, self.g_id))
-                && !c.eager_materialization
-        })
-            // If a repeated variable forces two components into the same output slot,
-            // late-materialization must produce comparable binding representations.
-            // In particular, `?x ?x ?o` would otherwise compare EncodedSid vs EncodedPid.
-            && !self.check_s_eq_p
-            && !self.check_p_eq_o;
+        let late_materialize = encode_iris
+            && ctx.is_some_and(|c| {
+                self.quad.is_some() || !crate::fast_path_common::graph_has_novelty(c, self.g_id)
+            });
         // Whether a union's dedup armed fact recording, read once per batch:
         // a scan that is not a union member pays nothing per row.
         let record_facts = self.row_facts.is_some();
@@ -1813,9 +1833,12 @@ impl BinaryScanOperator {
                     || (b.term_predicate.is_some() && self.term_o_key_range.is_none())
                     || (b.has_term_component_bounds() && self.term_key_filter.is_none())
             });
+            // An IRI object binds by its id wherever subjects do.
+            let encode_o = late_materialize
+                || (encode_iris && OType::from_u16(o_type).decode_kind() == DecodeKind::IriRef);
             let needs_o_decode = (self.bound_o.is_some() && self.bound_o_encoded.is_none())
                 || bounds_need_value
-                || (!late_materialize && self.o_var_pos.is_some());
+                || (!encode_o && self.o_var_pos.is_some());
             // BinaryGraphView::decode_value is novelty-aware: dict-backed types
             // (IriRef, StringDict, JsonArena) automatically route through
             // watermark checks when dict_novelty is present.
@@ -1861,7 +1884,7 @@ impl BinaryScanOperator {
 
             // Subject binding.
             if let Some(pos) = self.s_var_pos {
-                let binding = if late_materialize {
+                let binding = if encode_iris {
                     Binding::encoded_sid(s_id)
                 } else {
                     // BinaryGraphView::resolve_subject_sid is novelty-aware:
@@ -1897,7 +1920,7 @@ impl BinaryScanOperator {
             // metadata channel uniform for ref- and literal-valued
             // objects without changing behaviour for current-state scans.
             if let Some(pos) = self.o_var_pos {
-                let binding = if needs_o_decode || !late_materialize {
+                let binding = if needs_o_decode {
                     let val = decoded_o.expect("decoded object required");
                     materialized_object_binding(self.store(), o_type, p_id, val, t_opt, None)
                 } else if let Some(encoded) = late_materialized_object_binding(
@@ -3058,36 +3081,57 @@ impl Operator for BinaryScanOperator {
                 // Numeric range narrowing is unsafe in general (cross-type:
                 // `?o > 10` matches integer 11 AND decimal 11.5, stored under
                 // different o_types). It's safe only when the predicate is
-                // *uniformly* one order-preserving numeric type AND there is no
-                // overlay:
+                // *uniformly* one order-preserving numeric type, in the index
+                // and in novelty:
                 //
                 // - **Uniform base** (manifest extent min_o_type == max_o_type,
                 //   o_key-ordered — any inline integer subtype, double/float, or
                 //   inline decimal) means no other-typed *base* rows to miss.
-                // - **Overlay-free** is required because novelty can add a
+                // - **Uniform novelty** is required because novelty can add a
                 //   matching value of a *different* type (e.g. integer 100 to a
                 //   decimal predicate). Its translated overlay op sorts outside
                 //   the narrowed o_type/o_key window and would be dropped before
                 //   the post-filter could rescue it. (Temporal narrowing doesn't
                 //   need this: cross-type values can't satisfy a temporal filter,
-                //   so dropping them is harmless.) With overlay present we fall
-                //   back to the full base scan + overlay merge + post-filter.
+                //   so dropping them is harmless.) With such an op pending we
+                //   fall back to the full base scan + overlay merge + post-filter.
                 //
                 // The post-filter below stays as the correctness backstop.
                 // A history read emits every event, including types no live
                 // row holds, so only a snapshot read is narrowed.
                 let numeric_uniform_ot = if (has_numeric_bound(&bounds.lower)
                     || has_numeric_bound(&bounds.upper))
-                    && ctx.overlay_free_single_graph()
+                    && ctx.reads_exactly_one_graph()
                     && !ctx.is_history_range()
                     && !self.mode.is_history()
                 {
                     let replay_to = (ctx.to_t < store_ref.max_t()).then_some(ctx.to_t);
-                    crate::fast_count::predicate_uniform_o_type(
+                    let uniform = crate::fast_count::predicate_uniform_o_type(
                         store_ref, self.g_id, p_id, replay_to,
                     )
                     .map(OType::from_u16)
-                    .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot))
+                    .filter(|ot| crate::fast_count::otype_okey_order_comparable(*ot));
+                    match uniform {
+                        Some(ot) if ctx.overlay_free_single_graph() => Some(ot),
+                        // The context's own overlay is this scan's graph's.
+                        Some(ot)
+                            if self.g_id == ctx.binary_g_id
+                                && matches!(
+                                    ctx.active_graphs(),
+                                    crate::dataset::ActiveGraphs::Single
+                                )
+                                && predicate_novelty_all_of_type(
+                                    ctx,
+                                    store_ref,
+                                    self.g_id,
+                                    p_id,
+                                    ot.as_u16(),
+                                )? =>
+                        {
+                            Some(ot)
+                        }
+                        _ => None,
+                    }
                 } else {
                     None
                 };
@@ -3102,6 +3146,7 @@ impl Operator for BinaryScanOperator {
                         range_max_okey = enc(v);
                     }
                     if range_min_okey.is_some() || range_max_okey.is_some() {
+                        stamp_numeric_range_seek();
                         range_o_type = Some(pred_ot.as_u16());
                         filter.o_type = Some(pred_ot.as_u16());
                     }
@@ -4054,6 +4099,7 @@ impl TranslationCache {
 pub fn clear_translated_overlay_ops() {
     global_translation_cache().clear();
     crate::fast_path_common::shared_ops_clear();
+    crate::binary_range::clear_range_translations();
 }
 
 /// Overlay translations kept across executions for `ledger_id`.
@@ -4324,6 +4370,8 @@ fn translate_segment_cached(
         ops: ops.into(),
         untranslated: untranslated.into(),
         ephemeral_preds: Arc::new(ephemeral_preds),
+        dictionary: dict_novelty.map_or([0; 3], |dn| dn.frontier()),
+        segments: Arc::from([]),
     });
     if let Some(c) = cache {
         c.insert_segment_ops(cache_key, Arc::clone(&entry));
@@ -4544,31 +4592,24 @@ pub(crate) fn translate_one_flake_v3_pub(
     })
 }
 
-/// Resolve a subject Sid to s_id using persisted dict then DictNovelty.
+/// The id of subject `sid`, which a flake or a bound term names and so must
+/// have one: [`TermDicts::subject_id`], with a miss as an error.
 pub(crate) fn resolve_subject_v3(
     sid: &Sid,
     store: &BinaryIndexStore,
     dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
 ) -> std::io::Result<u64> {
-    // 1. Persisted (canonical encoding guarantees exact-parts match)
-    if let Some(id) = store.find_subject_id_by_parts(sid.namespace_code, &sid.name)? {
-        return Ok(id);
-    }
-    // 2. DictNovelty
-    if let Some(dn) = dict_novelty {
-        if dn.is_initialized() {
-            if let Some(id) = dn.subjects.find_subject(sid.namespace_code, &sid.name) {
-                return Ok(id);
-            }
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!(
-            "subject not found in persisted or novelty dict: ns={} name={}",
-            sid.namespace_code, sid.name
-        ),
-    ))
+    crate::object_binding::TermDicts::for_one_lookup(store, dict_novelty.map(|dn| &**dn))
+        .subject_id(sid.namespace_code, &sid.name)?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "subject not found in persisted or novelty dict: ns={} name={}",
+                    sid.namespace_code, sid.name
+                ),
+            )
+        })
 }
 
 /// Look up `value`'s string-dict id across the novelty and persisted dicts.
@@ -5154,6 +5195,15 @@ pub(crate) fn resolve_bound_datatype(
         |iri| Some(ctx.active_snapshot.encode_datatype(iri)),
         |dt| store.and_then(|store| string_keyed_otype(otype_from_dt_sid(dt, store), dt, store)),
     );
+}
+
+/// Routing stamp: a scan seeks the key window of a numeric range bound (a
+/// pushed `FILTER(?o > 10)`) rather than reading every value of the predicate.
+const NUMERIC_RANGE_SEEK_SITE: &str = "numeric_range_seek";
+
+fn stamp_numeric_range_seek() {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathOutcome};
+    stamp_fast_path(NUMERIC_RANGE_SEEK_SITE, FastPathOutcome::Proceed);
 }
 
 fn stamp_string_bound_seek() {

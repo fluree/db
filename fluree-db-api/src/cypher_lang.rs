@@ -19,7 +19,6 @@
 //! written in backticks. Ledgers configured with `@vocab` should use
 //! backtick-quoted full IRIs in conditions.
 
-use fluree_db_core::LedgerSnapshot;
 use fluree_db_cypher::ast::Statement;
 use fluree_db_cypher::{
     lower_cypher, parse_cypher, substitute_params, validate, Capabilities, CypherAst, Severity,
@@ -94,7 +93,7 @@ pub(crate) fn validate_cypher_policy_source(source: &str) -> Result<(), String> 
 /// (hook for [`fluree_db_query::lang_support`]).
 fn lower_policy_query(
     source: &str,
-    snapshot: &LedgerSnapshot,
+    terms: &dyn fluree_db_query::parse::IriEncoder,
     vars: &mut VarRegistry,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Vec<Pattern>, String> {
@@ -106,7 +105,7 @@ fn lower_policy_query(
     // (fails closed to deny).
     substitute_params(&mut ast, params).map_err(|e| e.to_string())?;
 
-    let query = lower_cypher(&ast, snapshot, vars).map_err(|e| e.to_string())?;
+    let query = lower_cypher(&ast, &terms, vars).map_err(|e| e.to_string())?;
 
     // Policy evaluation is an existence check over solutions; grouping
     // (aggregates) would change which solutions exist, so reject it rather

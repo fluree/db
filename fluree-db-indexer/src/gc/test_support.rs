@@ -65,6 +65,7 @@ pub(crate) fn fir6_with_named_graph_for(
         subject_watermarks: Vec::new(),
         string_watermark: 0,
         lex_sorted_string_ids: false,
+        import_ordered_string_ids: 0,
         total_commit_size: 0,
         total_asserts: 0,
         total_retracts: 0,

@@ -588,7 +588,7 @@ async fn build_policy_context_from_opts_inner(
     );
 
     // Create context with identity
-    Ok(PolicyContext::new(wrapper, identity_sid))
+    Ok(PolicyContext::new(wrapper, identity_sid).with_terms_table(snapshot.namespaces().len()))
 }
 
 /// Returns `true` iff `identity_iri` exists as a subject in the default policy

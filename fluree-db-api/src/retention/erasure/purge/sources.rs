@@ -1,7 +1,7 @@
-//! The full-text and vector indexes over a purge's holders, which keep
-//! their own copies of what they index: those that may read an erased
-//! property rebuilt from the holders as they are, then every file of each
-//! but its head's released, and every file of one dropped since.
+//! The graph sources over a purge's holders, and what each kind keeps of a
+//! ledger: those that may read an erased property rebuilt from the holders
+//! as they are, then every file of each but its head's released, and every
+//! file of one dropped since.
 
 use std::collections::BTreeSet;
 
@@ -10,6 +10,55 @@ use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 
 use super::PurgePlan;
 use crate::{ApiError, Fluree, Result};
+
+macro_rules! source_copies {
+    ($($(#[$doc:meta])* $name:ident,)*) => {
+        /// What a graph source keeps of the ledgers it is over.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum SourceCopy {
+            $($(#[$doc])* $name,)*
+        }
+
+        impl SourceCopy {
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$name,)*];
+        }
+    };
+}
+
+source_copies! {
+    /// The terms and document ids of what its indexing query reads.
+    FullText,
+    /// The embeddings and ids of what its indexing query reads.
+    Vectors,
+    /// Whatever it read: an index this build can neither read nor rebuild.
+    Unreadable,
+    /// Nothing: it maps tables that are outside every ledger.
+    Nothing,
+}
+
+impl SourceCopy {
+    pub(crate) fn of(source_type: &GraphSourceType) -> Self {
+        match source_type {
+            GraphSourceType::Bm25 => Self::FullText,
+            GraphSourceType::Vector => Self::Vectors,
+            GraphSourceType::Geo | GraphSourceType::Unknown(_) => Self::Unreadable,
+            GraphSourceType::R2rml
+            | GraphSourceType::Iceberg
+            | GraphSourceType::Sql
+            | GraphSourceType::Delta => Self::Nothing,
+        }
+    }
+
+    /// Whether this build can write one afresh from its ledger.
+    fn rebuildable(self) -> bool {
+        match self {
+            Self::FullText | Self::Nothing => true,
+            Self::Vectors => cfg!(feature = "vector"),
+            Self::Unreadable => false,
+        }
+    }
+}
 
 impl Fluree {
     /// Of `sources`, those whose ledger cannot be loaded to rebuild them
@@ -28,8 +77,7 @@ impl Fluree {
                     .is_some_and(|r| !r.retracted),
                 None => false,
             };
-            let rebuildable = record.source_type == GraphSourceType::Bm25
-                || (record.source_type == GraphSourceType::Vector && cfg!(feature = "vector"));
+            let rebuildable = SourceCopy::of(&record.source_type).rebuildable();
             if !live || !rebuildable {
                 stuck.push(id.clone());
             }
@@ -44,19 +92,27 @@ impl Fluree {
             let Some(record) = self.nameservice().lookup_graph_source(id).await? else {
                 continue;
             };
-            match record.source_type {
-                GraphSourceType::Bm25 => {
+            match SourceCopy::of(&record.source_type) {
+                SourceCopy::FullText => {
                     self.rebuild_full_text_index(id).await?;
                 }
                 #[cfg(feature = "vector")]
-                GraphSourceType::Vector => {
+                SourceCopy::Vectors => {
                     self.resync_vector_index_with(id, true).await?;
                 }
-                other => {
+                #[cfg(not(feature = "vector"))]
+                SourceCopy::Vectors => {
                     return Err(ApiError::internal(format!(
-                        "{id}: no rebuild for a {other:?} index"
+                        "{id}: this build cannot rebuild a vector index"
                     )))
                 }
+                SourceCopy::Unreadable => {
+                    return Err(ApiError::internal(format!(
+                        "{id}: no rebuild for a {:?} index",
+                        record.source_type
+                    )))
+                }
+                SourceCopy::Nothing => {}
             }
         }
         Ok(sources.len())
@@ -131,24 +187,29 @@ impl Fluree {
             content_address(method, kind, namespace, &id.address_digest())
         };
         keep.insert(address(ContentKind::IndexRoot, head));
-        if record.source_type == GraphSourceType::Bm25 {
-            let id = record.graph_source_id.to_string();
-            let store = self.graph_source_store(&id)?;
-            let manifest = self.bm25_manifest_of(&id, Some(record)).await?;
-            for entry in &manifest.snapshots {
-                let bytes = store.get(&entry.snapshot_id).await?;
-                // A chunked snapshot's leaflets are files of the same kind,
-                // which this cannot tell apart from an earlier one's.
-                if fluree_db_query::bm25::serialize::is_chunked_format(&bytes) {
-                    return Err(ApiError::internal(format!(
-                        "{id}: a chunked full-text snapshot's files cannot be released"
-                    )));
+        match SourceCopy::of(&record.source_type) {
+            SourceCopy::FullText => {
+                let id = record.graph_source_id.to_string();
+                let store = self.graph_source_store(&id)?;
+                let manifest = self.bm25_manifest_of(&id, Some(record)).await?;
+                for entry in &manifest.snapshots {
+                    let bytes = store.get(&entry.snapshot_id).await?;
+                    // A chunked snapshot's leaflets are files of the same
+                    // kind, which this cannot tell apart from an earlier
+                    // one's.
+                    if fluree_db_query::bm25::serialize::is_chunked_format(&bytes) {
+                        return Err(ApiError::internal(format!(
+                            "{id}: a chunked full-text snapshot's files cannot be released"
+                        )));
+                    }
+                    keep.insert(address(
+                        ContentKind::GraphSourceSnapshot,
+                        &entry.snapshot_id,
+                    ));
                 }
-                keep.insert(address(
-                    ContentKind::GraphSourceSnapshot,
-                    &entry.snapshot_id,
-                ));
             }
+            // Its head is its only file.
+            SourceCopy::Vectors | SourceCopy::Unreadable | SourceCopy::Nothing => {}
         }
         Ok(keep)
     }

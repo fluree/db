@@ -272,6 +272,44 @@ async fn cleanup_drops_the_overlay_translations_kept_across_queries() {
     assert_eq!(held(), 0);
 }
 
+/// A query's answer kept in the result cache is dropped by a purge's
+/// cleanup. The cleanup changes nothing an answer is keyed by, but nothing
+/// reads one after it either: the pool itself must be empty.
+#[tokio::test]
+async fn cleanup_drops_the_answers_kept_across_queries() {
+    use crate::{ResultCacheOutcome, ResultCacheStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/answers").await.unwrap();
+    let id = "t/answers:main";
+    insert(
+        &fluree,
+        id,
+        json!({"@id": "http://example.org/alice", "http://example.org/email": "a@secret"}),
+    )
+    .await;
+    let run = || async {
+        let outcome = ResultCacheOutcome::new();
+        let answer = fluree
+            .db(id)
+            .await
+            .unwrap()
+            .query(&fluree)
+            .sparql("SELECT ?o WHERE { ?s <http://example.org/email> ?o }")
+            .result_cache(&outcome)
+            .execute_formatted_string()
+            .await
+            .unwrap();
+        assert!(answer.contains("a@secret"), "{answer}");
+        outcome.status().unwrap()
+    };
+    assert_eq!(run().await, ResultCacheStatus::Miss);
+    assert_eq!(run().await, ResultCacheStatus::Hit);
+    assert_eq!(fluree.result_cache.held(), 1);
+    fluree.clean_after_purge(&[id.to_string()]).await.unwrap();
+    assert_eq!(fluree.result_cache.held(), 0);
+}
+
 /// On a cluster a purge plans only the jobs every member has installed: a
 /// member that has not still reads the originals, and may write them back.
 #[tokio::test]
@@ -821,9 +859,9 @@ async fn erasing_leaf_by_leaf_reads_as_a_rebuild() {
     assert_eq!(leafwise, rebuilt);
 }
 
-/// What the statistics store of `id`'s index says about `ex:age`'s value
-/// 977: whether a table holds it, and whether an integer sum includes it
-/// over `live_sum`, the sum without it.
+/// What the statistics of `id`'s index say about `ex:age`'s value 977, in
+/// the store or in the root's own copy: whether a table holds it, and
+/// whether an integer sum includes it over `live_sum`, the sum without it.
 async fn statistics_count_977(fluree: &Fluree, id: &str, live_sum: i128) -> (bool, bool) {
     use fluree_db_binary_index::format::stats_store::StoreObject;
     use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
@@ -862,10 +900,25 @@ async fn statistics_count_977(fluree: &Fluree, id: &str, live_sum: i128) -> (boo
             .unwrap(),
     )
     .unwrap();
-    let Some(refs) = root.stats_store else {
-        return (false, false);
-    };
     let (mut tabled, mut summed) = (false, false);
+    let inline = root
+        .stats
+        .iter()
+        .flat_map(|s| s.graphs.iter().flatten())
+        .flat_map(|g| g.properties.iter())
+        .filter(|p| p.p_id == p_id);
+    for property in inline {
+        if let Some(table) = &property.values {
+            tabled |= table.counts.count_of(o_type.as_u16(), o_key) > 0;
+        }
+        summed |= property
+            .integers
+            .as_ref()
+            .is_some_and(|i| i.sum == live_sum + 977);
+    }
+    let Some(refs) = root.stats_store else {
+        return (tabled, summed);
+    };
     for cid in refs.hot.iter().chain(refs.segments.iter().map(|s| &s.cid)) {
         let object = StoreObject::decode(&content.get(cid).await.unwrap()).unwrap();
         for entry in object.entries.iter().filter(|e| e.summary.key.p_id == p_id) {
@@ -975,6 +1028,177 @@ async fn a_purge_leaves_no_store_segment_counting_an_erased_value() {
         statistics_count_977(&fluree, id, live_sum).await,
         (false, false),
         "no store object counts the erased value"
+    );
+}
+
+/// A rebuild writes the statistics store's segments from the replacements.
+/// A write to the erased property while the pass waits puts that property's
+/// entry in a hot object, shadowing the rebuilt segment's copy, which does
+/// not count the erased value: the purge finishes.
+#[tokio::test]
+async fn a_write_after_a_rebuild_does_not_block_the_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/stats-rebuilt").await.unwrap();
+    let id = "t/stats-rebuilt:main";
+    let ex = |s: &str| format!("http://example.org/{s}");
+    // 1,201 ages (enough rows for an exact table and summary), 977 alice's
+    // alone; more entries than the default hot threshold, so the purge's
+    // rebuild writes segments.
+    let mut people: Vec<JsonValue> = (0..1200)
+        .map(|i| json!({"@id": ex(&format!("p{i}")), ex("age"): 20 + i % 60, ex("n"): i}))
+        .collect();
+    people.push(json!({"@id": ex("alice"), ex("age"): 977, ex("n"): 1200}));
+    let mut filler = serde_json::Map::new();
+    filler.insert("@id".into(), json!(ex("filler")));
+    for k in 0..5_100 {
+        filler.insert(ex(&format!("f{k}")), json!(k));
+    }
+    people.push(JsonValue::Object(filler));
+    insert(&fluree, id, json!({"@graph": people})).await;
+    fluree.reindex(id, ReindexOptions::default()).await.unwrap();
+
+    let build = || async {
+        let built = fluree_db_indexer::build_index_for_ledger(
+            fluree.branched_content_store(id).await.unwrap(),
+            fluree.nameservice(),
+            id,
+            fluree_db_indexer::IndexerConfig::default(),
+        )
+        .await
+        .unwrap();
+        let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+        fluree
+            .publisher()
+            .unwrap()
+            .publish_index_allow_equal_fenced(
+                id,
+                record.write_basis(),
+                built.index_t,
+                &built.root_id,
+            )
+            .await
+            .unwrap();
+    };
+    fluree
+        .erase_occurrences(
+            id,
+            ErasureRequest {
+                matching: vec![FactSelector {
+                    subject: ex("alice"),
+                    predicate: ex("age"),
+                    graph: None,
+                    object: None,
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    build().await;
+    assert_eq!(fluree.run_erasure_pass(id).await.unwrap().published, 1);
+
+    let first = fluree
+        .run_purge_pass(id, std::time::Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!((first.rebuilt, first.waiting), (1, true), "{first:?}");
+
+    insert(&fluree, id, json!({"@id": ex("bob"), ex("age"): 41})).await;
+    build().await;
+    let live_sum: i128 = (0..1200).map(|i| 20 + i128::from(i % 60)).sum::<i128>() + 41;
+    assert_eq!(
+        statistics_count_977(&fluree, id, live_sum).await,
+        (false, false),
+        "nothing counts the erased value"
+    );
+    purge(&fluree, id).await;
+}
+
+/// A root whose statistics store has no base segments carries its own copy
+/// of the hot object's value tables, which the value-statistics check reads
+/// as well as the store.
+#[tokio::test]
+async fn the_statistics_check_reads_a_roots_own_value_tables() {
+    use super::structures::{IndexStructure, Reading, Residue};
+    use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
+    use fluree_db_core::{
+        range, ContentStore as _, IndexType, RangeMatch, RangeOptions, RangeTest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = erasing(&dir);
+    fluree.create_ledger("t/stats-inline").await.unwrap();
+    let id = "t/stats-inline:main";
+    let ex = |s: &str| format!("http://example.org/{s}");
+    // 1,201 ages, enough rows for an exact table, 977 alice's alone.
+    let mut people: Vec<JsonValue> = (0..1200)
+        .map(|i| json!({"@id": ex(&format!("p{i}")), ex("age"): 20 + i % 60}))
+        .collect();
+    people.push(json!({"@id": ex("alice"), ex("age"): 977}));
+    insert(&fluree, id, json!({"@graph": people})).await;
+    fluree.reindex(id, ReindexOptions::default()).await.unwrap();
+
+    let state = fluree.ledger(id).await.unwrap();
+    let index = state
+        .binary_store
+        .as_ref()
+        .and_then(|te| te.0.downcast_ref::<BinaryIndexStore>())
+        .expect("a binary index");
+    let record = fluree.nameservice().lookup(id).await.unwrap().unwrap();
+    let content = fluree
+        .content_store_for_record_or_id(Some(&record), &record.storage_namespace())
+        .await
+        .unwrap();
+    let mut root = IndexRoot::decode(
+        &content
+            .get(record.index_head_id.as_ref().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    // The root's own copy alone.
+    assert!(root.stats_store.is_some_and(|s| s.segments.is_empty()));
+    root.stats_store = None;
+    assert!(IndexStructure::present_in(&root).contains(&IndexStructure::ValueStatistics));
+
+    let sid = |name: &str| state.snapshot.encode_iri(&ex(name)).unwrap();
+    let flakes = range(
+        &state.snapshot,
+        0,
+        IndexType::Spot,
+        RangeTest::Eq,
+        RangeMatch::subject_predicate(sid("alice"), sid("age")),
+        RangeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let erased: Vec<super::Captured> = flakes
+        .into_iter()
+        .map(|flake| super::Captured {
+            flake,
+            commit: record.commit_head_id.clone().unwrap(),
+            current_until: None,
+        })
+        .collect();
+    assert_eq!(erased.len(), 1);
+    let reading = Reading {
+        snapshot: &state.snapshot,
+        index: Some(index),
+        content: content.as_ref(),
+        root: &root,
+        current_format: true,
+        erased: &erased,
+        in_use: &Default::default(),
+        unused_strings: &[],
+    };
+    assert_eq!(
+        IndexStructure::ValueStatistics
+            .residue(&reading)
+            .await
+            .unwrap(),
+        Residue::Found
     );
 }
 
@@ -1516,3 +1740,5 @@ async fn a_branch_of_a_holder_waits_for_a_purge_pass() {
         Vec::<std::path::PathBuf>::new()
     );
 }
+
+mod everywhere;

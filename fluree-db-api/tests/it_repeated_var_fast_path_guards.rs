@@ -57,10 +57,10 @@ const DTC_DATA: &str = r#"
 <http://ex/i2> <http://ex/amount> "20"^^<http://www.w3.org/2001/XMLSchema#positiveInteger> .
 "#;
 
-/// Every fast-path site that answers from per-predicate or whole-permutation
-/// metadata, and therefore may serve only a triple whose subject and object are
-/// distinct free variables. Names are the `FastPathOperator` labels the engine
-/// stamps.
+/// Every fast-path site that answers without comparing a pattern's positions —
+/// from per-predicate or whole-permutation metadata, or a fused fold over one
+/// predicate — and therefore may serve only patterns whose variables are
+/// distinct. Names are the `FastPathOperator` labels the engine stamps.
 const GUARDED_SITES: &[&str] = &[
     "COUNT rows",
     "COUNT rows numeric compare",
@@ -72,6 +72,11 @@ const GUARDED_SITES: &[&str] = &[
     "MIN/MAX string",
     "SUM(?o)",
     "SUM(ABS)",
+    "COUNT by predicate (directory)",
+    "COUNT class-property",
+    "SUM(STRLEN(GROUP_CONCAT))",
+    "transitive-path+ COUNT(*)",
+    "label-regex-type",
 ];
 
 /// What the engine's fast-path stamps must show for a case.
@@ -212,6 +217,52 @@ fn cases() -> Vec<Case> {
             expected: "n=1",
             routing: NoGuardedSite,
         },
+        // ---- the per-predicate directory: a variable predicate grouped by
+        // itself, over a triple whose subject and object are one variable.
+        Case {
+            name: "GROUP BY ?p COUNT(?x) {?x ?p ?x} (per-predicate directory)",
+            sparql: "SELECT ?p (COUNT(?x) AS ?n) WHERE { ?x ?p ?x } GROUP BY ?p",
+            expected: "n=2",
+            routing: NoGuardedSite,
+        },
+        // ---- fused multi-pattern lanes: the repeated variable sits in one
+        // leg of a join, a subquery, or a path end, not a lone triple.
+        Case {
+            name: "COUNT(*) {?s a C . ?s rel ?s} (class-property)",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s a <http://ex/C> . \
+                     ?s <http://ex/rel> ?s }",
+            expected: "n=2",
+            routing: NoGuardedSite,
+        },
+        Case {
+            name: "SUM(STRLEN(GROUP_CONCAT)) {?s label ?s}",
+            sparql: "SELECT (SUM(?len) AS ?n) WHERE { \
+                     { SELECT (GROUP_CONCAT(?s) AS ?cat) WHERE { ?s <http://ex/label> ?s } \
+                     GROUP BY ?s } BIND(STRLEN(?cat) AS ?len) }",
+            expected: "=generic",
+            routing: NoGuardedSite,
+        },
+        Case {
+            name: "COUNT(*) {?s rel ?x . ?x rel+ ?s} (path end is ?s)",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex/rel> ?x . \
+                     ?x <http://ex/rel>+ ?s }",
+            expected: "n=2",
+            routing: NoGuardedSite,
+        },
+        Case {
+            name: "COUNT(*) {?s rel ?x . ?x rel+ ?x} (path end is ?x)",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex/rel> ?x . \
+                     ?x <http://ex/rel>+ ?x }",
+            expected: "n=3",
+            routing: NoGuardedSite,
+        },
+        Case {
+            name: "label-regex-type {?s a C . ?s label ?s} (label var is subject)",
+            sparql: "SELECT ?s ?o WHERE { ?s a <http://ex/C> . ?s <http://ex/label> ?s \
+                     FILTER(regex(?s, \"a\")) }",
+            expected: "rows=0",
+            routing: NoGuardedSite,
+        },
         // ---- shapes that were already correct via unrelated gates and must
         // stay correct (the fix must not perturb them).
         Case {
@@ -290,6 +341,41 @@ fn cases() -> Vec<Case> {
             sparql: "SELECT (SUM(ABS(?o)) AS ?n) WHERE { ?s <http://ex/score> ?o }",
             expected: "n=30",
             routing: MustFire("SUM(ABS)"),
+        },
+        Case {
+            name: "CTRL GROUP BY ?p COUNT(?s) {?s ?p ?o}",
+            sparql: "SELECT ?p (COUNT(?s) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p",
+            expected: "rows=4",
+            routing: MustFire("COUNT by predicate (directory)"),
+        },
+        Case {
+            name: "CTRL COUNT(*) {?s a C . ?s rel ?o}",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s a <http://ex/C> . \
+                     ?s <http://ex/rel> ?o }",
+            expected: "n=5",
+            routing: MustFire("COUNT class-property"),
+        },
+        Case {
+            name: "CTRL SUM(STRLEN(GROUP_CONCAT)) {?s label ?o}",
+            sparql: "SELECT (SUM(?len) AS ?n) WHERE { \
+                     { SELECT (GROUP_CONCAT(?o) AS ?cat) WHERE { ?s <http://ex/label> ?o } \
+                     GROUP BY ?s } BIND(STRLEN(?cat) AS ?len) }",
+            expected: "n=9",
+            routing: MustFire("SUM(STRLEN(GROUP_CONCAT))"),
+        },
+        Case {
+            name: "CTRL COUNT(*) {?s rel ?x . ?x rel+ ?o}",
+            sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex/rel> ?x . \
+                     ?x <http://ex/rel>+ ?o }",
+            expected: "n=11",
+            routing: MustFire("transitive-path+ COUNT(*)"),
+        },
+        Case {
+            name: "CTRL label-regex-type {?s a C . ?s label ?l}",
+            sparql: "SELECT ?s ?l WHERE { ?s a <http://ex/C> . ?s <http://ex/label> ?l \
+                     FILTER(regex(?l, \"a\")) }",
+            expected: "rows=2",
+            routing: MustFire("label-regex-type"),
         },
     ]
 }

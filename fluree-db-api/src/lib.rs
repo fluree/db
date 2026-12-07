@@ -183,9 +183,11 @@ pub use commit_transfer::{
 };
 pub use config_vocab::{list_storage_txn, list_storage_unrecorded};
 pub use dataset::{
-    parsed_sparql_dataset_ledgers, sparql_dataset_ledger_ids, sparql_dataset_ledgers,
-    sparql_has_dataset_clause, DatasetParseError, DatasetSpec, GovernanceOptions, GraphSource,
-    TimeSpec, ACCEPTED_TIME_SPEC_SPELLINGS,
+    jsonld_ledgers_beyond_dataset, jsonld_read_ledgers, parsed_sparql_dataset_ledgers,
+    parsed_sparql_ledgers_beyond_dataset, parsed_sparql_read_ledgers, sparql_dataset_ledger_ids,
+    sparql_dataset_ledgers, sparql_has_dataset_clause, sparql_ledgers_beyond_dataset,
+    sparql_read_ledgers, DatasetParseError, DatasetSpec, GovernanceOptions, GraphSource, TimeSpec,
+    ACCEPTED_TIME_SPEC_SPELLINGS,
 };
 pub use error::{ApiError, BuilderError, BuilderErrors, Result, TargetTally};
 pub use fluree_db_core::ledger_config::ListStorage;
@@ -194,7 +196,8 @@ pub use fluree_db_core::RemoteObject;
 pub use fluree_db_core::VerifiedIdentity;
 pub use fluree_db_core::{
     commit_to_summary, find_common_ancestor, walk_commit_summaries, CommitSummary, CommonAncestor,
-    ConflictKey, QueryCancellation, QueryCancellationReason,
+    ConflictKey, QueryCancellation, QueryCancellationReason, ReasoningDataTally, ReasoningTally,
+    RuleTally, RulesSourceTally,
 };
 pub use fluree_db_core::{
     CommitId, ContentId, LedgerId, LedgerIdParseError, LedgerName, LedgerRef,

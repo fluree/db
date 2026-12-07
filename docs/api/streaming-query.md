@@ -194,7 +194,8 @@ rather than run them unenforced — use the ledger-scoped route or `/query`. Thi
 > affecting `/query` too.)
 
 - **Bearer scope** — a token must be authorized for the path ledger and every
-  ledger referenced via `from`/`fromNamed` / SPARQL `FROM`; out-of-scope
+  ledger referenced via `from`/`fromNamed` / SPARQL `FROM`, or named by a
+  `rulesFrom` / `# PRAGMA rules-from:`; out-of-scope
   requests return `404` (no existence leak), same as `/query`.
 - **`fluree-min-t`** freshness barriers and the stored default-context
   injection are applied before planning, matching `/query`.

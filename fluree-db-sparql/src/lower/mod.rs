@@ -495,7 +495,7 @@ impl<'a, E: IriEncoder> LoweringContext<'a, E> {
     }
 
     /// Build the query's `ReasoningConfig` from the `# PRAGMA reasoning: ...`
-    /// directive, if present.
+    /// directive and its companions (`reasoning-*`, `rules-from`), if present.
     ///
     /// Mirrors the JSON-LD `"reasoning"` option: no pragma means
     /// `ReasoningConfig::default()` (ledger/config defaults apply); an
@@ -561,6 +561,12 @@ impl<'a, E: IriEncoder> LoweringContext<'a, E> {
                     )
                 })?,
             );
+        }
+
+        // Like JSON-LD `rulesFrom`, a rules source turns datalog on.
+        if let Some(rules_from) = pragma_rules_from(self.ast)? {
+            modes.rules_from = Some(rules_from);
+            modes.datalog = true;
         }
 
         if let Some(raw) = self.ast.pragmas.reasoning_freshness.as_deref() {
@@ -776,6 +782,23 @@ impl<'a, E: IriEncoder> LoweringContext<'a, E> {
 
         JsonValue::Object(obj)
     }
+}
+
+/// The rules source a query's `# PRAGMA rules-from:` names (JSON-LD
+/// `rulesFrom`), parsed as lowering parses it; `None` without the pragma.
+///
+/// Lowering reads it from here, and so does a host that authorizes the
+/// ledgers a request reads before running it: the ledger named here is read
+/// besides the query's dataset.
+pub fn pragma_rules_from(ast: &SparqlAst) -> Result<Option<fluree_db_query::ir::RulesFrom>> {
+    ast.pragmas
+        .rules_from
+        .as_deref()
+        .map(|raw| {
+            fluree_db_query::ir::RulesFrom::parse(raw.trim())
+                .map_err(|e| LowerError::invalid_pragma("rules-from", e, ast.span))
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -1887,6 +1910,49 @@ mod tests {
                 sq.select
             );
         }
+    }
+
+    /// A nested `{ }` group lowers to a sub-select of what the group binds,
+    /// whichever pattern binds it. A `MINUS` binds nothing.
+    #[test]
+    fn a_nested_group_selects_every_variable_it_binds() {
+        let selected = |sparql: &str| -> Vec<String> {
+            let (query, vars) = lower_query_with_vars(sparql).expect("lowers");
+            let sub = query
+                .patterns
+                .iter()
+                .find_map(|p| match p {
+                    Pattern::Subquery(sq) => Some(sq),
+                    _ => None,
+                })
+                .expect("the nested group is a sub-select");
+            let mut names: Vec<String> = sub
+                .select
+                .iter()
+                .map(|v| vars.name(*v).to_string())
+                .filter(|name| !fluree_db_query::var_registry::is_internal_var_name(name))
+                .collect();
+            names.sort();
+            names
+        };
+        let nested = |group: &str| {
+            selected(&format!(
+                "PREFIX ex: <http://example.org/> SELECT * WHERE {{ ?s ex:p ?o . {{ {group} }} }}"
+            ))
+        };
+
+        assert_eq!(
+            [
+                nested("GRAPH ?g { ?s ex:q ?x } FILTER(?x > 1)"),
+                nested("?s ex:knows ?f ~ ?r {| ex:since ?y |} . FILTER(?y > 1)"),
+                nested("?s ex:q ?x MINUS { ?s ex:r ?hidden } FILTER(?x > 1)"),
+            ],
+            [
+                vec!["?g", "?s", "?x"],
+                vec!["?f", "?r", "?s", "?y"],
+                vec!["?s", "?x"],
+            ]
+        );
     }
 
     #[test]
@@ -5313,6 +5379,41 @@ mod pragma_tests {
         )
         .unwrap_err();
         assert!(matches!(err, LowerError::InvalidPragma { .. }), "{err}");
+    }
+
+    /// `# PRAGMA rules-from:` is JSON-LD `rulesFrom`: the parsed address,
+    /// and datalog on.
+    #[test]
+    fn pragma_rules_from_names_the_rules_and_turns_on_datalog() {
+        let query = lower_query(
+            "# PRAGMA rules-from: rules:main@t:3#http://example.org/rules
+             SELECT * WHERE { ?s ?p ?o }",
+        )
+        .unwrap();
+        let modes = &query.reasoning.modes;
+        assert!(modes.datalog);
+        let rules_from = modes.rules_from.as_ref().expect("rules-from carried");
+        assert_eq!(rules_from.ledger().as_str(), "rules:main");
+        assert_eq!(
+            rules_from.at(),
+            Some(&fluree_db_core::dataset_ref::TimeSpec::AtT(3))
+        );
+        assert_eq!(rules_from.graph_iri(), "http://example.org/rules");
+    }
+
+    #[test]
+    fn pragma_rules_from_that_does_not_parse_errors() {
+        for value in ["", "rules:main@nope:1", "rules:main#config"] {
+            let err = lower_query(&format!(
+                "# PRAGMA rules-from: {value}
+                 SELECT * WHERE {{ ?s ?p ?o }}"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(err, LowerError::InvalidPragma { .. }),
+                "{value}: {err}"
+            );
+        }
     }
 }
 
