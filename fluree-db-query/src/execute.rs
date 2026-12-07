@@ -58,7 +58,7 @@ pub use operator_tree::{
 };
 pub use reasoning_prep::{
     compute_derived_facts, compute_derived_facts_incremental, compute_derived_facts_uncached,
-    explain_derived_facts, DerivedFactsOutcome,
+    explain_derived_facts, rules_source_tally, DerivedFactsOutcome,
 };
 pub use runner::{run_operator, run_operator_streaming};
 

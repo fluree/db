@@ -15,8 +15,8 @@
 use crate::support::{genesis_ledger, normalize_rows, normalize_sparql_bindings};
 use fluree_db_api::reasoning_index::RefreshOutcome;
 use fluree_db_api::{
-    CommitReceipt, Fluree, FlureeBuilder, QueryExecutionOptions, ReasoningTally, RulesSourceTally,
-    TrackedErrorResponse, VerifiedIdentity,
+    CommitReceipt, Fluree, FlureeBuilder, QueryExecutionOptions, ReasoningDataTally,
+    ReasoningTally, RulesSourceTally, TrackedErrorResponse, VerifiedIdentity,
 };
 use serde_json::{json, Value};
 
@@ -619,6 +619,71 @@ async fn a_reasoning_index_does_not_answer_rules_from() {
     .expect("rulesFrom");
     assert!(tally.index.is_none(), "{:?}", tally.index);
     assert_ran_pinned_rules(&rows, "rulesFrom at R's head");
+}
+
+/// A tracked answer from an index names the data its generation was computed
+/// from and where D's configured rules come from, as a query-time run does;
+/// a caller under a view policy is not shown where the rules come from.
+#[tokio::test]
+async fn an_index_answer_names_its_data_and_rules_source() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/served-rules:main",
+        "test/rules-from/served-model:main",
+        "test/rules-from/served-data:main",
+    );
+    ledgers(&fluree, rules_id, model_id, data_id).await;
+    index_the_configured_rules(&fluree, data_id).await;
+
+    let (_, tally) = classes(&fluree, data_id, json!({"reasoning": "datalog"}))
+        .await
+        .expect("served");
+    let index = tally.index.as_deref().expect("the index answers");
+    assert_eq!(
+        tally.data,
+        Some(ReasoningDataTally {
+            ledger: data_id.to_string(),
+            t: index.basis_t,
+            commit_id: Some(index.basis_commit.clone()),
+        })
+    );
+    assert_eq!(
+        tally
+            .rules_source
+            .as_ref()
+            .map(|s| (s.ledger.as_str(), s.graph.as_str())),
+        Some((model_id, CONFIGURED_GRAPH))
+    );
+
+    // Through the ledger's handle, which applies the query's own policy.
+    let restricted = json!({
+        "@context": {"ex": EX, "f": "https://ns.flur.ee/db#"},
+        "select": ["?a", "?c"],
+        "where": {"@id": "?a", "@type": "?c"},
+        "reasoning": "datalog",
+        "opts": {"meta": true, "default-allow": true, "policy": [{
+            "@id": "ex:denyNothing",
+            "f:required": true,
+            "f:onClass": [{"@id": "http://example.org/Nothing"}],
+            "f:action": "f:view",
+            "f:allow": false
+        }]}
+    });
+    let tally = fluree
+        .graph(data_id)
+        .query()
+        .jsonld(&restricted)
+        .execute_tracked()
+        .await
+        .expect("served under a view policy")
+        .reasoning
+        .expect("a reasoning query reports its reasoning");
+    assert!(
+        tally.index.is_some(),
+        "the index answers a restricted caller"
+    );
+    assert!(tally.data.is_some());
+    assert_eq!(tally.rules_source, None);
 }
 
 /// The rules D's config reads from M are part of what its index was built

@@ -1827,13 +1827,10 @@ impl Fluree {
             }
             return Ok(None);
         }
+        // A root primary says nothing about the other members.
+        let restricted = dataset.any_non_root_policy();
         let Some(served) = self
-            .reasoning_index_for(
-                primary,
-                &executable.reasoning,
-                // A root primary says nothing about the other members.
-                dataset.any_non_root_policy(),
-            )
+            .reasoning_index_for(primary, &executable.reasoning, restricted)
             .await?
         else {
             return Ok(None);
@@ -1843,9 +1840,10 @@ impl Fluree {
         for view in swapped.default.iter_mut().chain(swapped.named.values_mut()) {
             *view = crate::reasoning_index::serve::generation_view(view, state);
         }
-        executable.reasoning =
+        let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
-        record_served(tracker, served.tally);
+        let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
+        record_served(tracker, &served.view, &settled, restricted, served.tally);
         Ok(Some(swapped))
     }
 
@@ -1864,15 +1862,17 @@ impl Fluree {
                 return Ok(None);
             }
         }
+        let restricted = !db.is_root();
         let Some(served) = self
-            .reasoning_index_for(db, &executable.reasoning, !db.is_root())
+            .reasoning_index_for(db, &executable.reasoning, restricted)
             .await?
         else {
             return Ok(None);
         };
-        executable.reasoning =
+        let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
-        record_served(tracker, served.tally);
+        let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
+        record_served(tracker, &served.view, &settled, restricted, served.tally);
         Ok(Some(served.view))
     }
 
@@ -3720,24 +3720,45 @@ fn rules_answered_by_an_index(shape: DefaultGraphShape) -> bool {
     shape.rules_read_it_whole()
 }
 
-/// Report in the tracker's reasoning slot that a reasoning index answered.
-fn record_served(tracker: Option<&Tracker>, tally: fluree_db_core::ReasoningIndexTally) {
-    if let Some(tracker) = tracker {
-        tracker.record_reasoning(fluree_db_core::ReasoningTally {
-            capped: false,
-            capped_reason: None,
-            derived_facts: Some(0),
-            iterations: Some(0),
-            duration_ms: 0,
-            capped_rules: Vec::new(),
-            pending_rules: Vec::new(),
-            evaluation_time: None,
-            rules_fired: Default::default(),
-            rule_set: None,
-            rules: Vec::new(),
-            rules_source: None,
-            data: None,
-            index: Some(Box::new(tally)),
-        });
-    }
+/// Report in the tracker's reasoning slot that a reasoning index answered:
+/// the index, the data its generation was computed from (`view`, the
+/// generation's view), and where the `settled` reasoning's stored rules come
+/// from when not the graph it reads. Not the rule set or its rules: naming
+/// them means loading the rules, which an index answers without. A caller
+/// under a view policy (`restricted`) is shown what a query-time run shows it.
+fn record_served(
+    tracker: Option<&Tracker>,
+    view: &GraphDb,
+    settled: &fluree_db_query::ir::ReasoningConfig,
+    restricted: bool,
+    tally: fluree_db_core::ReasoningIndexTally,
+) {
+    let Some(tracker) = tracker.filter(|tracker| tracker.is_enabled()) else {
+        return;
+    };
+    let reasoning = fluree_db_core::ReasoningTally {
+        capped: false,
+        capped_reason: None,
+        derived_facts: Some(0),
+        iterations: Some(0),
+        duration_ms: 0,
+        capped_rules: Vec::new(),
+        pending_rules: Vec::new(),
+        evaluation_time: None,
+        rules_fired: Default::default(),
+        rule_set: None,
+        rules: Vec::new(),
+        rules_source: fluree_db_query::execute::rules_source_tally(settled, view.as_graph_db_ref()),
+        data: Some(fluree_db_core::ReasoningDataTally {
+            ledger: view.snapshot.ledger_id.to_string(),
+            t: tally.basis_t,
+            commit_id: Some(tally.basis_commit.clone()),
+        }),
+        index: Some(Box::new(tally)),
+    };
+    tracker.record_reasoning(if restricted {
+        reasoning.for_restricted_view()
+    } else {
+        reasoning
+    });
 }
