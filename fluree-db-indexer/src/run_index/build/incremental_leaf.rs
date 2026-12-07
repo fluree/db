@@ -10,7 +10,9 @@
 //! 3. Untouched leaflets: passthrough (raw `EncodedLeaflet` + payload bytes).
 //! 4. Touched leaflets: decode columns → `merge_novelty` → re-encode via
 //!    `encode_leaflet` (one encode per segmentation-safe chunk).
-//! 5. Assemble all leaflets into new leaf blob(s) via `build_leaf_blob`.
+//! 5. Small leaflets are folded into a neighbour of their segment
+//!    ([`fold_small_leaflets`]).
+//! 6. Assemble all leaflets into new leaf blob(s) via `build_leaf_blob`.
 //!
 //! Empty-after-retract leaflets with remaining history are valid in V3 (unlike V5).
 //! Their `row_count=0` but `history_offset/len/min_t/max_t` are preserved so
@@ -29,12 +31,12 @@ use fluree_db_binary_index::format::leaf::{
 use fluree_db_binary_index::format::leaflet::encode_leaflet;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::format::run_record_v2::{
-    write_ordered_key_v2, RunRecordV2, ORDERED_KEY_V2_SIZE,
+    cmp_v2_for_order, write_ordered_key_v2, RunRecordV2, ORDERED_KEY_V2_SIZE,
 };
 use fluree_db_binary_index::read::column_loader::load_leaflet_columns;
 use fluree_db_binary_index::read::column_types::{ColumnBatch, ColumnProjection};
 
-use super::novelty_merge::{merge_novelty, MergeInput, MergeOutput};
+use super::novelty_merge::{column_batch_to_records, merge_novelty, MergeInput, MergeOutput};
 
 // ============================================================================
 // Configuration and output types
@@ -198,6 +200,54 @@ enum EncodedLeafletInfo {
     Encoded(fluree_db_binary_index::format::leaflet::EncodedLeaflet),
 }
 
+/// A leaflet of the updated leaf before it is encoded.
+enum PendingLeaflet {
+    /// No novelty reached it: its bytes are copied.
+    Copied { source_idx: u32 },
+    /// Rows of one segment, at most the leaflet target, to encode.
+    Rows {
+        records: Vec<RunRecordV2>,
+        history: Vec<HistEntryV2>,
+        source_idx: u32,
+    },
+    /// Every row retracted: history kept under the source leaflet's keys.
+    Emptied {
+        history: Vec<HistEntryV2>,
+        source_idx: u32,
+    },
+}
+
+impl PendingLeaflet {
+    fn row_count(&self, dir: &DecodedLeafDirV3) -> usize {
+        match self {
+            Self::Copied { source_idx } => dir.entries[*source_idx as usize].row_count as usize,
+            Self::Rows { records, .. } => records.len(),
+            Self::Emptied { .. } => 0,
+        }
+    }
+
+    /// What the order segments leaflets by: the predicate (PSOT, POST) or the
+    /// object type (OPST). `None` when a copied leaflet does not record it.
+    fn segment(&self, dir: &DecodedLeafDirV3, order: RunSortOrder) -> Option<u32> {
+        match (self, order.base()) {
+            (Self::Emptied { .. }, _) => None,
+            (Self::Copied { source_idx }, RunSortOrder::Psot | RunSortOrder::Post) => {
+                dir.entries[*source_idx as usize].p_const
+            }
+            (Self::Copied { source_idx }, RunSortOrder::Opst) => dir.entries[*source_idx as usize]
+                .o_type_const
+                .map(u32::from),
+            (Self::Rows { records, .. }, RunSortOrder::Psot | RunSortOrder::Post) => {
+                records.first().map(|r| r.p_id)
+            }
+            (Self::Rows { records, .. }, RunSortOrder::Opst) => {
+                records.first().map(|r| u32::from(r.o_type))
+            }
+            _ => Some(0),
+        }
+    }
+}
+
 // ============================================================================
 // Main entry point
 // ============================================================================
@@ -229,39 +279,71 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
 
     let leaflet_slices = slice_streams_to_leaflets(input, &dir);
 
-    // Process each leaflet.
-    let mut processed: Vec<ProcessedLeafletV3> = Vec::with_capacity(
-        header.leaflet_count as usize + input.novelty.len() / input.leaflet_target_rows,
+    // Merge novelty into each leaflet it reaches.
+    let mut pending: Vec<PendingLeaflet> = Vec::with_capacity(
+        header.leaflet_count as usize + input.novelty.len() / input.leaflet_target_rows.max(1),
     );
     let mut matched: Vec<RunRecordV2> = Vec::new();
     let mut graph_deltas = GraphDeltas::new();
 
     for (i, slices) in leaflet_slices.iter().enumerate() {
-        let entry = &dir.entries[i];
-
         if slices.novelty.is_empty() {
-            // No novelty overlaps this leaflet — passthrough.
-            processed.push(passthrough_leaflet(
-                input.leaf_bytes,
-                entry,
-                i as u32,
-                dir.payload_base,
-                input.sidecar_bytes,
-            )?);
+            pending.push(PendingLeaflet::Copied {
+                source_idx: i as u32,
+            });
         } else {
-            // Decode, merge, re-encode.
-            let mut merged = merge_and_encode_leaflet(
+            merge_leaflet(
                 input,
-                entry,
+                &dir.entries[i],
                 i as u32,
                 dir.payload_base,
                 (slices.novelty, slices.novelty_ops),
                 (slices.superseded, slices.superseded_ops),
                 &mut matched,
                 &mut graph_deltas,
+                &mut pending,
             )?;
-            processed.append(&mut merged);
         }
+    }
+
+    let pending = fold_small_leaflets(pending, input, &dir)?;
+
+    let mut processed: Vec<ProcessedLeafletV3> = Vec::with_capacity(pending.len());
+    for leaflet in pending {
+        processed.push(match leaflet {
+            PendingLeaflet::Copied { source_idx } => passthrough_leaflet(
+                input.leaf_bytes,
+                &dir.entries[source_idx as usize],
+                source_idx,
+                dir.payload_base,
+                input.sidecar_bytes,
+            )?,
+            PendingLeaflet::Rows {
+                records,
+                history,
+                source_idx,
+            } => {
+                let mut encoded = encode_leaflet(&records, input.order, input.zstd_level)?;
+                widen_leaflet_keys_over_history(&mut encoded, &history, input.order);
+                ProcessedLeafletV3 {
+                    encoded: EncodedLeafletInfo::Encoded(encoded),
+                    source_idx,
+                    history,
+                }
+            }
+            // Valid in V3: the source leaflet's key range and constants keep
+            // branch routing correct and let replay find the segment.
+            PendingLeaflet::Emptied {
+                history,
+                source_idx,
+            } => ProcessedLeafletV3 {
+                encoded: EncodedLeafletInfo::Encoded(empty_encoded_leaflet_with_keys(
+                    &dir.entries[source_idx as usize],
+                )),
+                source_idx,
+                history,
+            },
+        });
     }
 
     // Assemble processed leaflets into leaf blob(s).
@@ -467,12 +549,13 @@ fn passthrough_leaflet(
 // Merge and re-encode
 // ============================================================================
 
-/// Decode a leaflet's columns, merge novelty, and re-encode.
+/// Decode a leaflet's columns and merge novelty into them.
 ///
-/// May produce multiple `ProcessedLeafletV3` if the merged result exceeds
-/// `leaflet_target_rows` or requires segmentation splits.
+/// Pushes more than one leaflet when the merged rows exceed
+/// `leaflet_target_rows` or span segments, and none when a purge leaves
+/// neither rows nor history.
 #[allow(clippy::too_many_arguments)]
-fn merge_and_encode_leaflet(
+fn merge_leaflet(
     input: &LeafUpdateInput<'_>,
     entry: &LeafletDirEntryV3,
     source_idx: u32,
@@ -481,7 +564,8 @@ fn merge_and_encode_leaflet(
     (superseded, superseded_ops): (&[RunRecordV2], &[u8]),
     matched: &mut Vec<RunRecordV2>,
     graph_deltas: &mut GraphDeltas,
-) -> io::Result<Vec<ProcessedLeafletV3>> {
+    pending: &mut Vec<PendingLeaflet>,
+) -> io::Result<()> {
     // 1. Load existing leaflet columns. A leaflet emptied by a prior
     //    retract-all (`empty_encoded_leaflet_with_keys`) carries no column
     //    blocks at all — treat it as zero rows instead of demanding blocks
@@ -503,7 +587,6 @@ fn merge_and_encode_leaflet(
     let existing_history = load_existing_history(entry, input.sidecar_bytes)?;
 
     let order = input.order;
-    let zstd_level = input.zstd_level;
     let leaflet_target_rows = input.leaflet_target_rows;
 
     // 3. Merge.
@@ -544,48 +627,140 @@ fn merge_and_encode_leaflet(
     // A leaflet left with neither rows nor history (only a purge empties
     // one: a retraction always leaves history) has nothing to keep.
     if merged.is_empty() && history.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    // 4. Handle empty-after-retract: valid in V3 (history preserved in sidecar).
-    //    Preserve the original leaflet's key range and constants so branch
-    //    routing remains correct and time-travel replay can find this segment.
+    // 4. Empty-after-retract keeps its history.
     if merged.is_empty() {
-        return Ok(vec![ProcessedLeafletV3 {
-            encoded: EncodedLeafletInfo::Encoded(empty_encoded_leaflet_with_keys(entry)),
-            source_idx,
+        pending.push(PendingLeaflet::Emptied {
             history,
-        }]);
+            source_idx,
+        });
+        return Ok(());
     }
 
-    // 5. Split by segmentation + row count, then encode each chunk.
-    let chunks = split_by_segmentation_and_size(&merged, order, leaflet_target_rows);
-    let mut result = Vec::with_capacity(chunks.len());
+    // 5. Split by segmentation + row count. Rows that all sort after the
+    //    leaflet's own are an append: the next ones will follow them, so the
+    //    leaflets before the last are left full.
+    let appended = match batch.row_count.checked_sub(1) {
+        None => true,
+        Some(last) => merged
+            .get(last)
+            .is_some_and(|row| cmp_v2_for_order(order)(row, &novelty[0]).is_lt()),
+    };
+    let chunks = split_by_segmentation_and_size(&merged, order, leaflet_target_rows, appended);
 
     if chunks.len() == 1 {
         // Common case: no split, all history stays with the single chunk.
-        let mut encoded = encode_leaflet(chunks[0], order, zstd_level)?;
-        widen_leaflet_keys_over_history(&mut encoded, &history, order);
-        result.push(ProcessedLeafletV3 {
-            encoded: EncodedLeafletInfo::Encoded(encoded),
-            source_idx,
+        pending.push(PendingLeaflet::Rows {
+            records: merged,
             history,
+            source_idx,
         });
     } else {
         // Multiple chunks: partition history entries by chunk key boundaries.
         let partitioned = partition_history_to_chunks(&chunks, &history, order);
         for (chunk, chunk_history) in chunks.iter().zip(partitioned) {
-            let mut encoded = encode_leaflet(chunk, order, zstd_level)?;
-            widen_leaflet_keys_over_history(&mut encoded, &chunk_history, order);
-            result.push(ProcessedLeafletV3 {
-                encoded: EncodedLeafletInfo::Encoded(encoded),
-                source_idx,
+            pending.push(PendingLeaflet::Rows {
+                records: chunk.to_vec(),
                 history: chunk_history,
+                source_idx,
             });
         }
     }
 
-    Ok(result)
+    Ok(())
+}
+
+// ============================================================================
+// Folding small leaflets
+// ============================================================================
+
+/// A leaflet under `target / SMALL_LEAFLET_DIVISOR` rows is folded into a
+/// neighbour. Half of a split leaflet is well above it, so a fold never undoes
+/// a split.
+const SMALL_LEAFLET_DIVISOR: usize = 4;
+
+/// Most rows a folded leaflet holds: under the target, so the next write into
+/// it does not split it.
+fn folded_leaflet_rows(leaflet_target_rows: usize) -> usize {
+    leaflet_target_rows / 5 * 4
+}
+
+/// Fold each small leaflet into the neighbour before it when both belong to
+/// one segment and fit together, so a leaf that is rewritten anyway sheds the
+/// small leaflets earlier splits and segment boundaries left in it.
+///
+/// A leaflet with no rows is left alone: its keys cover history only.
+fn fold_small_leaflets(
+    pending: Vec<PendingLeaflet>,
+    input: &LeafUpdateInput<'_>,
+    dir: &DecodedLeafDirV3,
+) -> io::Result<Vec<PendingLeaflet>> {
+    let small = input.leaflet_target_rows / SMALL_LEAFLET_DIVISOR;
+    let most = folded_leaflet_rows(input.leaflet_target_rows);
+    let mut folded: Vec<PendingLeaflet> = Vec::with_capacity(pending.len());
+    for next in pending {
+        let fits = folded.last().is_some_and(|prev| {
+            let (a, b) = (prev.row_count(dir), next.row_count(dir));
+            a > 0
+                && b > 0
+                && a.min(b) < small
+                && a + b <= most
+                && prev.segment(dir, input.order).is_some()
+                && prev.segment(dir, input.order) == next.segment(dir, input.order)
+        });
+        if !fits {
+            folded.push(next);
+            continue;
+        }
+        let prev = folded.pop().expect("checked above");
+        let (mut records, mut history, source_idx) = pending_rows(prev, input, dir)?;
+        let (next_records, next_history, _) = pending_rows(next, input, dir)?;
+        records.extend(next_records);
+        // The sidecar writer orders a segment's entries, so they need no order here.
+        history.extend(next_history);
+        folded.push(PendingLeaflet::Rows {
+            records,
+            history,
+            source_idx,
+        });
+    }
+    Ok(folded)
+}
+
+/// A pending leaflet's rows and history, decoding a copied one.
+fn pending_rows(
+    leaflet: PendingLeaflet,
+    input: &LeafUpdateInput<'_>,
+    dir: &DecodedLeafDirV3,
+) -> io::Result<(Vec<RunRecordV2>, Vec<HistEntryV2>, u32)> {
+    match leaflet {
+        PendingLeaflet::Copied { source_idx } => {
+            let entry = &dir.entries[source_idx as usize];
+            let batch = load_leaflet_columns(
+                input.leaf_bytes,
+                entry,
+                dir.payload_base,
+                &ColumnProjection::all(),
+                input.order,
+            )?;
+            Ok((
+                column_batch_to_records(&batch),
+                load_existing_history(entry, input.sidecar_bytes)?,
+                source_idx,
+            ))
+        }
+        PendingLeaflet::Rows {
+            records,
+            history,
+            source_idx,
+        } => Ok((records, history, source_idx)),
+        PendingLeaflet::Emptied {
+            history,
+            source_idx,
+        } => Ok((Vec::new(), history, source_idx)),
+    }
 }
 
 /// Grow a re-encoded leaflet's routing keys to span the history kept with it.
@@ -634,27 +809,35 @@ fn widen_leaflet_keys_over_history(
 /// For OPST: split on `o_type` transitions.
 /// For SPOT: split by row count only.
 ///
-/// Within each homogeneous segment, further split if rows > target.
+/// A segment over `target_rows` is cut into the fewest pieces that fit, of
+/// equal size, so each has room for the writes that follow. When `appended`,
+/// the pieces before the last are full instead: later rows go after them.
 fn split_by_segmentation_and_size(
     records: &[RunRecordV2],
     order: RunSortOrder,
     target_rows: usize,
+    appended: bool,
 ) -> Vec<&[RunRecordV2]> {
-    if records.is_empty() {
-        return vec![];
-    }
-
+    let target_rows = target_rows.max(1);
     let mut chunks = Vec::new();
     let mut start = 0;
 
     while start < records.len() {
         // Find the end of the current homogeneous segment.
         let seg_end = find_segment_end(records, start, order);
-
-        // Split the segment into target_rows-sized chunks.
         let segment = &records[start..seg_end];
-        for sub_chunk in segment.chunks(target_rows) {
-            chunks.push(sub_chunk);
+
+        if appended {
+            chunks.extend(segment.chunks(target_rows));
+        } else {
+            let pieces = segment.len().div_ceil(target_rows);
+            let (rows, longer) = (segment.len() / pieces, segment.len() % pieces);
+            let mut rest = segment;
+            for piece in 0..pieces {
+                let (chunk, tail) = rest.split_at(rows + usize::from(piece < longer));
+                chunks.push(chunk);
+                rest = tail;
+            }
         }
 
         start = seg_end;
@@ -697,8 +880,6 @@ fn partition_history_to_chunks(
     history: &[HistEntryV2],
     order: RunSortOrder,
 ) -> Vec<Vec<HistEntryV2>> {
-    use fluree_db_binary_index::format::run_record_v2::cmp_v2_for_order;
-
     let n = chunks.len();
     let mut partitioned: Vec<Vec<HistEntryV2>> = (0..n).map(|_| Vec::new()).collect();
 
@@ -1899,5 +2080,174 @@ mod tests {
             "expected 4 history entries total, got {total_history}"
         );
         Ok(())
+    }
+
+    /// A one-leaf SPOT leaf of `rows` subjects (`s_id` = 10, 20, ...), written
+    /// with leaflets of `leaflet_rows`.
+    fn leaf_of(rows: u64, leaflet_rows: usize) -> (Vec<u8>, Option<Vec<u8>>) {
+        let mut writer = LeafWriter::new(RunSortOrder::Spot, leaflet_rows, 100_000, 1);
+        writer.set_skip_history(true);
+        for s in 1..=rows {
+            writer.push_record(rec2(s * 10, 1, 0, 1)).unwrap();
+        }
+        let mut leaves = writer.finish().unwrap();
+        assert_eq!(leaves.len(), 1);
+        let leaf = leaves.remove(0);
+        (leaf.leaf_bytes, leaf.sidecar_bytes)
+    }
+
+    /// Apply `novelty` to a one-leaf leaf and return the leaf that replaces it.
+    fn updated(
+        leaf: &(Vec<u8>, Option<Vec<u8>>),
+        order: RunSortOrder,
+        novelty: &[RunRecordV2],
+        ops: &[u8],
+        leaflet_target_rows: usize,
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
+        let mut output = update_leaf(&LeafUpdateInput {
+            pool: Default::default(),
+            leaf_bytes: &leaf.0,
+            novelty,
+            novelty_ops: ops,
+            superseded: &[],
+            superseded_ops: &[],
+            order,
+            g_id: 0,
+            zstd_level: 1,
+            leaflet_target_rows,
+            leaf_target_rows: 100_000,
+            sidecar_bytes: leaf.1.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
+        })
+        .unwrap();
+        assert_eq!(output.leaves.len(), 1);
+        let info = output.leaves.remove(0).info;
+        (info.leaf_bytes, info.sidecar_bytes)
+    }
+
+    fn leaflet_rows(leaf_bytes: &[u8]) -> Vec<u32> {
+        let header = decode_leaf_header_v3(leaf_bytes).unwrap();
+        let dir = decode_leaf_dir_v3_with_base(leaf_bytes, &header).unwrap();
+        dir.entries.iter().map(|e| e.row_count).collect()
+    }
+
+    fn subjects(leaf_bytes: &[u8]) -> Vec<u64> {
+        live_rows(leaf_bytes).into_iter().map(|row| row.0).collect()
+    }
+
+    /// A row written into a full leaflet halves it, and the halves take the
+    /// rows that follow without another leaflet appearing.
+    #[test]
+    fn a_write_into_a_full_leaflet_halves_it() {
+        let spot = RunSortOrder::Spot;
+        let leaf = leaf_of(300, 100);
+        assert_eq!(leaflet_rows(&leaf.0), [100, 100, 100]);
+
+        let leaf = updated(&leaf, spot, &[rec2(1505, 1, 0, 5)], &[1], 100);
+        assert_eq!(leaflet_rows(&leaf.0), [100, 51, 50, 100]);
+
+        let leaf = updated(&leaf, spot, &[rec2(1205, 1, 0, 6)], &[1], 100);
+        let leaf = updated(&leaf, spot, &[rec2(1805, 1, 0, 7)], &[1], 100);
+        assert_eq!(leaflet_rows(&leaf.0), [100, 52, 51, 100]);
+
+        let mut expected: Vec<u64> = (1..=300).map(|s| s * 10).collect();
+        expected.extend([1205, 1505, 1805]);
+        expected.sort_unstable();
+        assert_eq!(subjects(&leaf.0), expected);
+    }
+
+    /// Rows that sort after everything in a full leaflet leave it full: the
+    /// rows after them go to the leaflet they start.
+    #[test]
+    fn rows_appended_to_a_full_leaflet_leave_it_full() {
+        let spot = RunSortOrder::Spot;
+        let leaf = leaf_of(300, 100);
+
+        let first: Vec<RunRecordV2> = (3001..=3005).map(|s| rec2(s, 1, 0, 5)).collect();
+        let leaf = updated(&leaf, spot, &first, &[1; 5], 100);
+        assert_eq!(leaflet_rows(&leaf.0), [100, 100, 100, 5]);
+
+        let second: Vec<RunRecordV2> = (3006..=3008).map(|s| rec2(s, 1, 0, 6)).collect();
+        let leaf = updated(&leaf, spot, &second, &[1; 3], 100);
+        assert_eq!(leaflet_rows(&leaf.0), [100, 100, 100, 8]);
+    }
+
+    /// A rewritten leaf folds its small leaflets together, up to four fifths
+    /// of the target, and keeps every row.
+    #[test]
+    fn a_rewritten_leaf_folds_its_small_leaflets() {
+        let spot = RunSortOrder::Spot;
+        let leaf = leaf_of(300, 10);
+        assert_eq!(leaflet_rows(&leaf.0), [10; 30]);
+
+        let leaf = updated(&leaf, spot, &[rec2(1505, 1, 0, 5)], &[1], 100);
+        // The leaflet the row went to holds 11, so the second group stops at 71.
+        assert_eq!(leaflet_rows(&leaf.0), [80, 71, 80, 70]);
+
+        let mut expected: Vec<u64> = (1..=300).map(|s| s * 10).collect();
+        expected.push(1505);
+        expected.sort_unstable();
+        assert_eq!(subjects(&leaf.0), expected);
+    }
+
+    /// Folded leaflets keep the history of each: the leaf answers at every
+    /// earlier `t` as it did before the fold.
+    #[test]
+    fn folded_leaflets_replay_their_history() {
+        let spot = RunSortOrder::Spot;
+        let leaf = leaf_of(30, 10);
+        // The older retraction lands in the first leaflet, the newer in the last.
+        let leaf = updated(&leaf, spot, &[rec2(50, 1, 0, 5)], &[0], 10);
+        let leaf = updated(&leaf, spot, &[rec2(250, 1, 0, 6)], &[0], 10);
+        assert_eq!(leaflet_rows(&leaf.0), [9, 10, 9]);
+
+        let leaf = updated(&leaf, spot, &[rec2(310, 1, 0, 7)], &[1], 100);
+        assert_eq!(leaflet_rows(&leaf.0), [29]);
+
+        let at = |t: i64| -> Vec<u64> {
+            let mut rows: Vec<u64> = replayed_rows(&leaf.0, leaf.1.as_deref(), t)
+                .into_iter()
+                .map(|row| row.0)
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        let all: Vec<u64> = (1..=30).map(|s| s * 10).collect();
+        let without = |gone: &[u64]| -> Vec<u64> {
+            all.iter().copied().filter(|s| !gone.contains(s)).collect()
+        };
+        assert_eq!(at(4), all);
+        assert_eq!(at(5), without(&[50]));
+        assert_eq!(at(6), without(&[50, 250]));
+        let mut latest = without(&[50, 250]);
+        latest.push(310);
+        assert_eq!(at(7), latest);
+    }
+
+    /// Small leaflets of different predicates stay apart: a leaflet holds one
+    /// predicate in PSOT.
+    #[test]
+    fn small_leaflets_of_two_predicates_are_not_folded() {
+        let psot = RunSortOrder::Psot;
+        let mut writer = LeafWriter::new(psot, 10, 100_000, 1);
+        writer.set_skip_history(true);
+        for p in [1, 2] {
+            for s in 1..=20 {
+                writer.push_record(rec2(s * 10, p, 0, 1)).unwrap();
+            }
+        }
+        let mut leaves = writer.finish().unwrap();
+        assert_eq!(leaves.len(), 1);
+        let leaf = leaves.remove(0);
+        let leaf = (leaf.leaf_bytes, leaf.sidecar_bytes);
+        assert_eq!(leaflet_rows(&leaf.0), [10, 10, 10, 10]);
+
+        let leaf = updated(&leaf, psot, &[rec2(55, 1, 0, 5)], &[1], 100);
+        assert_eq!(leaflet_rows(&leaf.0), [21, 20]);
+        let header = decode_leaf_header_v3(&leaf.0).unwrap();
+        let dir = decode_leaf_dir_v3_with_base(&leaf.0, &header).unwrap();
+        let predicates: Vec<Option<u32>> = dir.entries.iter().map(|e| e.p_const).collect();
+        assert_eq!(predicates, [Some(1), Some(2)]);
     }
 }

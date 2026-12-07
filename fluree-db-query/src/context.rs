@@ -1738,6 +1738,21 @@ impl<'a> ExecutionContext<'a> {
         Some(terms)
     }
 
+    /// [`Self::term_view`], or where the scope has none, the store's terms
+    /// through this context's dictionary novelty: for a reader that holds a
+    /// subject id of this context's store whatever graphs are active (a path
+    /// endpoint). `None` with no store.
+    pub(crate) fn store_term_view(&self) -> Option<TermView> {
+        self.term_view().or_else(|| {
+            let store = self.binary_store.as_ref()?;
+            Some(
+                TermView::new(Arc::clone(store), self.dict_novelty.clone())
+                    .with_namespace_codes_fallback(self.namespace_codes_fallback.clone())
+                    .with_tracker(self.tracker.clone()),
+            )
+        })
+    }
+
     /// `f` over this scope's decoder ([`Self::term_view`]), built once per
     /// context: for a caller that decodes one value at a time, where building
     /// it per value would cost more than the decode under a union. `None`
@@ -2112,6 +2127,25 @@ impl<'a> ExecutionContext<'a> {
     /// Used by SERVICE operator to execute patterns against a specific ledger.
     /// The new context uses the graph's db, overlay, and to_t settings.
     pub fn with_graph_ref(&self, graph: &crate::dataset::GraphRef<'a>) -> Self {
+        let binary_store = Self::extract_binary_store(graph.snapshot);
+        let dict_novelty = Self::extract_dict_novelty(graph.snapshot);
+        let binary_store_namespaces = binary_store
+            .as_ref()
+            .map(|_| graph.snapshot.shared_namespaces());
+        // An id names a term in one store and one dictionary novelty. A graph
+        // read through others than this context's (the ledger at another
+        // time) binds ids this context's readers cannot decode, so its scans
+        // decode.
+        fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        let foreign_terms = binary_store.is_some()
+            && !(same(binary_store.as_ref(), self.binary_store.as_ref())
+                && same(dict_novelty.as_ref(), self.dict_novelty.as_ref()));
         // A per-graph context represents a single specific graph — NOT a
         // dataset. Clear the dataset and multi_ledger flag so inner operators
         // (BinaryScanOperator, etc.) take the single-graph path. Provenance
@@ -2152,10 +2186,10 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: self.trust_fk_refs,
             deterministic_scans: self.deterministic_scans,
             path_pair_limit: self.path_pair_limit,
-            binary_store: Self::extract_binary_store(graph.snapshot),
+            binary_store,
             binary_g_id: graph.g_id,
-            dict_novelty: Self::extract_dict_novelty(graph.snapshot),
-            namespace_codes_fallback: None,
+            dict_novelty,
+            namespace_codes_fallback: binary_store_namespaces,
             runtime_small_dicts: Self::extract_runtime_small_dicts(graph.snapshot),
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
@@ -2164,7 +2198,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_graph_ids: self.r2rml_graph_ids.clone(),
             primary_kind: self.primary_kind,
             multi_ledger: false,
-            eager_materialization: self.eager_materialization,
+            eager_materialization: self.eager_materialization || foreign_terms,
             reasoning_active: self.reasoning_active,
             reasoning_ops: self.reasoning_ops.clone(),
             original_snapshot: self.original_snapshot,
@@ -2247,6 +2281,9 @@ impl<'a> ExecutionContext<'a> {
     /// the `range_with_overlay` fallback for reading from binary columnar indexes.
     pub fn with_binary_store(mut self, store: Arc<BinaryIndexStore>, g_id: GraphId) -> Self {
         self.binary_store = Some(store);
+        // A namespace registered since the store was built is spelled from the
+        // snapshot's table: the term view decodes ids the scan hands out.
+        self.namespace_codes_fallback = Some(self.active_snapshot.shared_namespaces());
         self.term_view_once = TermViewMemo::default();
         self.binary_g_id = g_id;
         // Store identity is part of the overlay-ops cache binding.

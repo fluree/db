@@ -420,3 +420,71 @@ async fn generic_duration_retraction_cancels_indexed_row() {
         "retracted duration must not survive the base/overlay merge, got {took}"
     );
 }
+
+/// A generic duration written after the index on an indexed subject, read
+/// through the batched join: its text is held only by the novelty dictionary.
+///
+/// The same text written as a plain string puts it in the novelty string
+/// dictionary, which is what lets the duration's novelty row translate and
+/// the join take its batched lane.
+#[tokio::test]
+async fn generic_duration_written_after_reindex_reads_through_a_join() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "duration-index:join-novelty";
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
+    let task = |id: &str, took: &str| {
+        json!({
+            "@id": format!("ex:{id}"),
+            "ex:name": id,
+            "ex:took": {"@value": took, "@type": "xsd:duration"}
+        })
+    };
+    fluree
+        .insert(
+            ledger0,
+            &json!({"@context": ctx(), "@graph": [
+                task("t1", "P1Y2M3DT4H5M6S"),
+                task("t2", "P2Y1DT1H"),
+                {"@id": "ex:plan", "ex:step": [{"@id": "ex:t1"}, {"@id": "ex:t2"}]}
+            ]}),
+        )
+        .await
+        .expect("insert");
+    let indexed = reindex_and_load(&fluree, ledger_id).await;
+    fluree
+        .insert(
+            indexed,
+            &json!({"@context": ctx(), "@graph": [{
+                "@id": "ex:t1",
+                "ex:took": {"@value": "P3Y4M5DT6H", "@type": "xsd:duration"},
+                "ex:note": "P3Y4M5DT6H"
+            }]}),
+        )
+        .await
+        .expect("insert after reindex");
+
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?t", "?d"],
+        "where": [
+            {"@id": "?plan", "ex:step": "?t"},
+            {"@id": "?t", "ex:took": "?d"}
+        ]
+    });
+    let view = fluree.db(ledger_id).await.expect("db");
+    let rows = fluree
+        .query(&view, &q)
+        .await
+        .expect("query should succeed")
+        .to_jsonld(&view.snapshot)
+        .expect("to_jsonld");
+    let duration = |v: &str| json!({"@value": v, "@type": "xsd:duration"});
+    assert_eq!(
+        normalize_rows(&rows),
+        normalize_rows(&json!([
+            ["ex:t1", duration("P1Y2M3DT4H5M6S")],
+            ["ex:t1", duration("P3Y4M5DT6H")],
+            ["ex:t2", duration("P2Y1DT1H")]
+        ]))
+    );
+}

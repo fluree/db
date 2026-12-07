@@ -304,15 +304,16 @@ fn short(value: &Value) -> String {
     v.strip_prefix(EX).unwrap_or(v).to_string()
 }
 
-/// SPARQL JSON results as sorted `var=value,…` rows, variables in `vars`
-/// order.
+/// SPARQL JSON results as sorted `var=value,…` rows, variables in name
+/// order: the rows compare values, not the head's column order.
 fn sparql_rows(results: &Value) -> Vec<String> {
-    let vars: Vec<String> = results["head"]["vars"]
+    let mut vars: Vec<String> = results["head"]["vars"]
         .as_array()
         .expect("head.vars")
         .iter()
         .map(|v| v.as_str().expect("var").to_string())
         .collect();
+    vars.sort();
     let mut rows: Vec<String> = results["results"]["bindings"]
         .as_array()
         .expect("bindings")

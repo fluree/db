@@ -148,6 +148,7 @@ mod xml_escape;
 pub use config::{AgentJsonContext, FormatterConfig, OutputFormat, QueryOutput};
 pub use iri::{IriCompactor, NodeRef};
 pub use service_description::sparql_service_description;
+pub use sparql::compute_head as sparql_head;
 
 use crate::QueryResult;
 use fluree_db_core::LedgerSnapshot;

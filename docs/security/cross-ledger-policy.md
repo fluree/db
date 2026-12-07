@@ -468,12 +468,12 @@ Specifics:
   ns_registry sees the IRIs the transaction is introducing
   (e.g., `ex:Person` declared by the same tx the shape is
   validating), which the pre-stage snapshot doesn't.
-- An IRI whose namespace D has never registered stays in the
-  shape, encoded as a term that matches no stored data. A
-  constraint naming it is enforced: `sh:path` finds no values,
-  `sh:hasValue` and `sh:in` members match nothing in D, and
-  `sh:class` still checks membership in M. No namespace code is
-  allocated in D.
+- An IRI in a namespace D holds no data under — M's own
+  namespace for its shapes, say — is encoded without adding to
+  D's namespace table. It matches no data in D until D writes
+  something under that namespace: a class with no instances, a
+  path with no values, a value no node carries, a literal in a
+  datatype D has never written.
 - Inline `opts.shapes` layers **additively** on top of the
   cross-ledger source: both shape sets enforce. See
   [Cookbook: SHACL validation — Inline shapes per

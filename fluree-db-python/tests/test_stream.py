@@ -40,6 +40,19 @@ def test_stream_jsonld(ledger):
     assert rows[0].keys() == ["s", "n"]
 
 
+def test_stream_columns_follow_the_select_clause_before_any_read(ledger):
+    """Columns come from the engine's head, in SELECT order and known before
+    the first row, for shapes the query text alone does not spell out."""
+    sparql = ledger.stream(NUMS)
+    assert sparql.columns == ["n", "s"]
+    distinct = {"@context": {"ex": EX}, "selectDistinct": ["?s", "?n"], "where": {"@id": "?s", "ex:n": "?n"}}
+    stream = ledger.stream(distinct)
+    assert stream.columns == ["s", "n"]
+    assert next(stream).keys() == ["s", "n"]
+    sparql.close()
+    stream.close()
+
+
 def test_stream_select_star(ledger):
     rows = list(ledger.snapshot().stream(f"PREFIX ex: <{EX}> SELECT * WHERE {{ ?s ex:n ?n }}"))
     assert len(rows) == 2500 and set(rows[0].keys()) == {"s", "n"}

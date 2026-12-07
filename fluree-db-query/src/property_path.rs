@@ -1704,25 +1704,11 @@ impl PropertyPathOperator {
                     // graphs are active. An id that cannot be resolved is an error, not
                     // an unbound endpoint.
                     Some(b @ Binding::EncodedSid { s_id, .. }) => {
-                        let view = ctx
-                            .term_view()
-                            .or_else(|| {
-                                binary_store.map(|store| {
-                                    fluree_db_binary_index::TermView::new(
-                                        Arc::clone(store),
-                                        ctx.dict_novelty.clone(),
-                                    )
-                                    .with_namespace_codes_fallback(
-                                        ctx.namespace_codes_fallback.clone(),
-                                    )
-                                    .with_tracker(ctx.tracker.clone())
-                                })
-                            })
-                            .ok_or_else(|| {
-                                QueryError::Internal(format!(
-                                    "property path endpoint {b:?} has no store to decode it"
-                                ))
-                            })?;
+                        let view = ctx.store_term_view().ok_or_else(|| {
+                            QueryError::Internal(format!(
+                                "property path endpoint {b:?} has no store to decode it"
+                            ))
+                        })?;
                         let iri = view
                             .resolve_subject_iri(*s_id)
                             .map_err(|e| QueryError::from_io("property path endpoint", e))?;

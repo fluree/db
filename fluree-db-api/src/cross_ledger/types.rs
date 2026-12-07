@@ -154,7 +154,8 @@ pub enum GovernanceArtifact {
     /// [`ShapesArtifactWire::translate_to_schema_bundle_flakes`]
     /// against the *staged* `NamespaceRegistry` (not D's base
     /// snapshot) so IRIs the in-flight transaction introduced are
-    /// encodable.
+    /// encodable. An IRI in a namespace D holds nothing under
+    /// encodes to a term that matches no data in D.
     Shapes(ShapesArtifactWire),
     /// Datalog rule definitions in JSON-LD form. Each entry is
     /// the raw `f:rule` body the model ledger stored as
@@ -174,11 +175,7 @@ pub enum GovernanceArtifact {
 /// against the data ledger's snapshot to produce the Sid set
 /// that the existing `enforce_unique_constraints` flow consumes.
 ///
-/// IRIs that fail to resolve against D's snapshot are silently
-/// dropped — D has no data of those properties, so the constraint
-/// cannot be violated either way. The same semantics apply
-/// same-ledger via `encode_iri` returning `None` for unseen
-/// namespaces.
+/// Each IRI becomes its term on D ([`data_term`]).
 #[derive(Debug, Clone)]
 pub struct ConstraintsArtifactWire {
     /// Provenance for diagnostics and cache key derivation.
@@ -189,17 +186,35 @@ pub struct ConstraintsArtifactWire {
 }
 
 impl ConstraintsArtifactWire {
-    /// Translate the IRI list into property Sids against the
-    /// data ledger's snapshot. Unresolvable IRIs are dropped.
+    /// Translate the IRI list into property Sids on the data ledger.
+    /// `terms` is the staged namespace registry when a transaction is
+    /// being checked.
     pub fn translate_to_sids(
         &self,
-        snapshot: &fluree_db_core::LedgerSnapshot,
+        terms: &(impl fluree_db_query::parse::IriEncoder + ?Sized),
     ) -> Vec<fluree_db_core::Sid> {
         self.property_iris
             .iter()
-            .filter_map(|iri| snapshot.encode_iri_strict(iri))
+            .map(|iri| data_term(terms, iri))
             .collect()
     }
+}
+
+/// The data ledger's term for an IRI a model ledger's artifact names.
+///
+/// The one rule every artifact shares: `terms` is the data ledger's
+/// namespace table as the reader sees it — the staged registry while a
+/// transaction is checked, so a namespace the transaction registers encodes
+/// as its flakes do, and the snapshot otherwise — and an IRI in a namespace
+/// that table has no code for is `Sid(EMPTY, iri)`, a term that names the IRI
+/// and matches no data. No code is allocated and no IRI is left out.
+fn data_term(
+    terms: &(impl fluree_db_query::parse::IriEncoder + ?Sized),
+    iri: &str,
+) -> fluree_db_core::Sid {
+    terms
+        .encode_iri(iri)
+        .unwrap_or_else(|| fluree_db_core::Sid::new(fluree_vocab::namespaces::EMPTY, iri))
 }
 
 /// Term-neutral wire form for a schema/ontology artifact.
@@ -277,12 +292,13 @@ impl WireObject {
 }
 
 impl SchemaArtifactWire {
-    /// Translate to a Sid-form `SchemaBundleFlakes` against the
-    /// data ledger's snapshot.
+    /// Translate to a Sid-form `SchemaBundleFlakes` on the data
+    /// ledger. `terms` is the staged namespace registry when a
+    /// transaction is being checked, the snapshot for a query.
     ///
-    /// Each triple's IRIs are encoded via `snapshot.encode_iri`, which
-    /// falls back to the EMPTY namespace for an IRI D has never
-    /// registered. On a native D such a Sid matches no instance data,
+    /// Each triple's IRIs are encoded by [`data_term`], which falls
+    /// back to the EMPTY namespace for an IRI D has no code for.
+    /// On a native D such a Sid matches no instance data,
     /// so the axiom is inert; on a virtual (graph-source) D — a genesis
     /// snapshot whose data lives outside its namespace table — it is
     /// exactly the encoding the policy targets and the R2RML policy
@@ -293,7 +309,7 @@ impl SchemaArtifactWire {
     /// non-whitelist triples they'll drop there.
     pub fn translate_to_schema_bundle_flakes(
         &self,
-        snapshot: &fluree_db_core::LedgerSnapshot,
+        terms: &(impl fluree_db_query::parse::IriEncoder + ?Sized),
     ) -> fluree_db_query::error::Result<
         std::sync::Arc<fluree_db_query::schema_bundle::SchemaBundleFlakes>,
     > {
@@ -310,18 +326,11 @@ impl SchemaArtifactWire {
             let WireObject::Ref(o_iri) = &t.o else {
                 continue;
             };
-            let (Some(s_sid), Some(p_sid), Some(o_sid)) = (
-                snapshot.encode_iri(&t.s),
-                snapshot.encode_iri(&t.p),
-                snapshot.encode_iri(o_iri),
-            ) else {
-                continue;
-            };
             collected.push(Flake {
                 g: None,
-                s: s_sid,
-                p: p_sid,
-                o: FlakeValue::Ref(o_sid),
+                s: data_term(terms, &t.s),
+                p: data_term(terms, &t.p),
+                o: FlakeValue::Ref(data_term(terms, o_iri)),
                 // @id is the canonical datatype for Ref-valued
                 // objects. JSON_LD is a well-known namespace code
                 // pre-registered at genesis on every ledger, so this
@@ -351,12 +360,14 @@ impl SchemaArtifactWire {
 /// snapshot. The staging registry contains IRIs that the in-flight
 /// transaction is introducing (e.g., `ex:User` declared by the
 /// tx being validated); the pre-stage snapshot does not.
-/// Translating against the wrong context makes the shape match none
-/// of the transaction's new terms.
+/// Translating against the wrong context drops everything and the
+/// shape silently doesn't apply.
 ///
-/// An IRI whose namespace D has never registered keeps its triple:
-/// it encodes to a Sid that matches no stored data, so `sh:class`,
-/// `sh:path` and `sh:hasValue` naming it constrain rather than vanish.
+/// An IRI whose namespace the staged registry has no code for is
+/// encoded without allocating one, as `Sid(EMPTY, iri)` (or
+/// `Sid(OVERFLOW, iri)` once D's table is full): a term that names
+/// the IRI and matches no data in D. M's own namespace for its
+/// shapes is the usual case.
 #[derive(Debug, Clone)]
 pub struct ShapesArtifactWire {
     /// Provenance for diagnostics and cache key derivation.
@@ -380,16 +391,16 @@ impl ShapesArtifactWire {
     ///
     /// `staged_ns` is the `NamespaceRegistry` that the staging
     /// pipeline carries — it has D's snapshot namespaces *plus*
-    /// any IRIs the in-flight transaction has registered. Encoding
-    /// is lookup-only (`NamespaceRegistry::encode_iri_with_fallback`):
-    /// an IRI under a namespace D has no code for encodes the way D
-    /// would store it once its table is full, else to the EMPTY
-    /// namespace, which matches no stored data. No code is allocated.
+    /// any IRIs the in-flight transaction has registered. Each IRI
+    /// becomes its term on D ([`data_term`]). The result holds for
+    /// that registry only: a namespace D registers later changes how
+    /// its IRIs encode.
     ///
     /// Literal object values reconstruct via the same datatype
     /// dispatch the schema translator uses — xsd:integer → Long,
-    /// xsd:boolean → Boolean, etc.; unknown datatypes fall back
-    /// to `FlakeValue::String`.
+    /// xsd:boolean → Boolean, etc. The datatype IRI encodes like any
+    /// other term, so a literal in a datatype D has never written
+    /// matches nothing on D.
     pub fn translate_to_schema_bundle_flakes(
         &self,
         staged_ns: &fluree_db_transact::namespace::NamespaceRegistry,
@@ -401,17 +412,14 @@ impl ShapesArtifactWire {
 
         let mut collected: Vec<Flake> = Vec::with_capacity(self.triples.len());
         for t in &self.triples {
-            let s_sid = staged_ns.encode_iri_with_fallback(&t.s);
-            let p_sid = staged_ns.encode_iri_with_fallback(&t.p);
+            let s_sid = data_term(staged_ns, &t.s);
+            let p_sid = data_term(staged_ns, &t.p);
             let (o_value, dt_sid, meta) = match &t.o {
-                WireObject::Ref(o_iri) => {
-                    let o_sid = staged_ns.encode_iri_with_fallback(o_iri);
-                    (
-                        fluree_db_core::FlakeValue::Ref(o_sid),
-                        Sid::new(fluree_vocab::namespaces::JSON_LD, "id"),
-                        None,
-                    )
-                }
+                WireObject::Ref(o_iri) => (
+                    fluree_db_core::FlakeValue::Ref(data_term(staged_ns, o_iri)),
+                    Sid::new(fluree_vocab::namespaces::JSON_LD, "id"),
+                    None,
+                ),
                 WireObject::Literal {
                     value,
                     datatype,
@@ -432,22 +440,12 @@ impl ShapesArtifactWire {
                             Some(fluree_db_core::flake::FlakeMeta::with_lang(tag.as_str())),
                         )
                     } else {
-                        // Fail-closed on unknown datatype IRI. The
-                        // legacy fallback (re-type to xsd:string)
-                        // silently changed the shape's
-                        // `sh:datatype` semantics on D; the
-                        // legacy literal-parse fallback did the
-                        // same when "100"^^xsd:integer failed to
-                        // parse. Either is a real fidelity loss
-                        // — surface as TranslationFailed instead.
-                        let Some(dt_sid) = staged_ns.lookup_sid_for_iri(datatype) else {
-                            return Err(fluree_db_query::error::QueryError::Internal(format!(
-                                "cross-ledger shape literal datatype {datatype} \
-                                     is not registered on the data ledger; \
-                                     register the datatype IRI on D before \
-                                     referencing it from M's shapes"
-                            )));
-                        };
+                        // A datatype in a namespace D has no code for
+                        // encodes like any other term: the literal matches
+                        // nothing on D until D registers the namespace. It
+                        // is never re-typed (to xsd:string, say), which
+                        // would change the shape's meaning on D.
+                        let dt_sid = data_term(staged_ns, datatype);
                         let parsed = literal_to_flake_value(value, datatype)
                             .map_err(fluree_db_query::error::QueryError::Internal)?;
                         (parsed, dt_sid, None)

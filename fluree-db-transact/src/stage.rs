@@ -295,6 +295,16 @@ pub struct StageOptions<'a> {
     /// `rdf:first`/`rdf:rest` cells it denotes, a chain written out is stored
     /// as written, and a `DELETE WHERE` collection matches stored cells.
     pub list_storage: ListStorage,
+
+    /// Namespaces pre-built flakes use that the ledger's snapshot has no
+    /// code for yet (code → prefix): the registry delta they were encoded
+    /// with, or the deltas of the commits being replayed.
+    ///
+    /// **Required** by `stage_flakes` whenever there are any; the policy
+    /// context names its terms by the snapshot's table
+    /// ([`policy_in_staged_terms`]). The normal `stage()` path reads its own
+    /// registry.
+    pub new_namespaces: Option<&'a HashMap<u16, String>>,
 }
 
 impl<'a> StageOptions<'a> {
@@ -324,6 +334,12 @@ impl<'a> StageOptions<'a> {
     /// Set the graph routing map for named-graph flakes
     pub fn with_graph_ids(mut self, graph_ids: &'a HashMap<Sid, GraphId>) -> Self {
         self.graph_ids = Some(graph_ids);
+        self
+    }
+
+    /// Set the namespaces pre-built flakes use beyond the ledger's snapshot
+    pub fn with_new_namespaces(mut self, new_namespaces: &'a HashMap<u16, String>) -> Self {
+        self.new_namespaces = Some(new_namespaces);
         self
     }
 
@@ -912,8 +928,15 @@ pub async fn stage_with_graph_delta(
                     };
                 let policy_span = tracing::debug_span!("policy_enforce");
                 async {
-                    enforce_modify_policies(&all, policy, &ledger, options.tracker, &reverse_graph)
-                        .await
+                    enforce_modify_policies(
+                        &all,
+                        policy,
+                        &ledger,
+                        options.tracker,
+                        &reverse_graph,
+                        ns_registry.delta(),
+                    )
+                    .await
                 }
                 .instrument(policy_span)
                 .await?;
@@ -1849,8 +1872,15 @@ async fn stage_graph_mgmt(
                     all.extend(hidden);
                     std::borrow::Cow::Owned(all)
                 };
-                enforce_modify_policies(&all, policy, &ledger, options.tracker, &reverse_graph)
-                    .await?;
+                enforce_modify_policies(
+                    &all,
+                    policy,
+                    &ledger,
+                    options.tracker,
+                    &reverse_graph,
+                    ns_registry.delta(),
+                )
+                .await?;
             }
         }
 
@@ -1994,8 +2024,16 @@ pub async fn stage_flakes(
         if let Some(policy) = options.policy_ctx {
             if !policy.wrapper().is_root() {
                 tracing::debug!("enforcing modify policies on pre-built flakes");
-                enforce_modify_policies(&flakes, policy, &ledger, options.tracker, &reverse_graph)
-                    .await?;
+                let no_namespaces = HashMap::new();
+                enforce_modify_policies(
+                    &flakes,
+                    policy,
+                    &ledger,
+                    options.tracker,
+                    &reverse_graph,
+                    options.new_namespaces.unwrap_or(&no_namespaces),
+                )
+                .await?;
             }
         }
 
@@ -2098,7 +2136,44 @@ pub async fn enforce_modify_policy(
         return Ok(());
     }
     let reverse_graph = ledger.snapshot.build_reverse_graph()?;
-    enforce_modify_policies(flakes, policy, ledger, tracker, &reverse_graph).await
+    // `flakes` are the ledger's own: they use no namespace it lacks.
+    enforce_modify_policies(
+        flakes,
+        policy,
+        ledger,
+        tracker,
+        &reverse_graph,
+        &HashMap::new(),
+    )
+    .await
+}
+
+/// `policy` with its modify rules' terms as the staged flakes carry them, or
+/// `None` when they already are.
+///
+/// A context is built on a ledger's snapshot before the write is staged, so
+/// a rule term in a namespace that snapshot lacks is held whole, as
+/// `Sid(EMPTY, iri)`. The write may register the namespace itself, or stage
+/// on a snapshot that already holds it: an operation after the first in a
+/// multi-operation request stages on a state holding the namespaces earlier
+/// operations registered, while its context was built before any of them.
+fn policy_in_staged_terms(
+    policy: &PolicyContext,
+    terms: &fluree_db_query::parse::StagedTerms<'_>,
+    snapshot_namespaces: usize,
+) -> Option<PolicyContext> {
+    use fluree_db_query::parse::IriEncoder;
+    let table_grew = policy
+        .terms_table()
+        .is_some_and(|built| snapshot_namespaces > built);
+    if terms.is_snapshot() && !table_grew {
+        return None;
+    }
+    policy.with_modify_terms(&|sid| {
+        (sid.namespace_code == fluree_vocab::namespaces::EMPTY)
+            .then(|| terms.encode_iri_strict(&sid.name))
+            .flatten()
+    })
 }
 
 /// A list's cells hold its owner's members, so a change to a stored cell's
@@ -2187,13 +2262,20 @@ async fn list_owner_checks(
 /// Judge `staged`, everything the write stages and the post-state a
 /// condition reads, under `policy`. A change to a stored list cell is judged
 /// also as a change to the list's owner ([`list_owner_checks`]).
+/// `new_namespaces` are those `staged` uses beyond the ledger's snapshot
+/// ([`policy_in_staged_terms`]).
 async fn enforce_modify_policies(
     staged: &[Flake],
     policy: &PolicyContext,
     ledger: &LedgerState,
     tracker: Option<&Tracker>,
     reverse_graph: &HashMap<Sid, GraphId>,
+    new_namespaces: &HashMap<u16, String>,
 ) -> Result<()> {
+    let terms = fluree_db_query::parse::StagedTerms::new(&ledger.snapshot, new_namespaces);
+    let in_staged_terms =
+        policy_in_staged_terms(policy, &terms, ledger.snapshot.namespaces().len());
+    let policy = in_staged_terms.as_ref().unwrap_or(policy);
     let owner_checks = list_owner_checks(ledger, staged, reverse_graph).await?;
     let flakes: std::borrow::Cow<'_, [Flake]> = if owner_checks.is_empty() {
         std::borrow::Cow::Borrowed(staged)
@@ -2296,6 +2378,7 @@ async fn enforce_modify_policies(
         reverse_graph,
         &states,
         staged_view.as_ref(),
+        &terms,
     )
     .await
 }
@@ -2392,6 +2475,7 @@ async fn enforce_modify_policy_per_flake(
     reverse_graph: &HashMap<Sid, GraphId>,
     states: &HashMap<(GraphId, Sid), SubjectWriteState>,
     staged_view: Option<&StagedLedger>,
+    terms: &fluree_db_query::parse::StagedTerms<'_>,
 ) -> Result<()> {
     // Build per-graph QueryPolicyExecutors so f:query policies execute against
     // the correct graph. Cache executors to avoid rebuilding for every flake.
@@ -2420,6 +2504,9 @@ async fn enforce_modify_policy_per_flake(
                 ex = ex
                     .with_post_state(staged, staged.staged_t())
                     .with_post_state_snapshot(staged.db());
+            }
+            if !terms.is_snapshot() {
+                ex = ex.with_staged_terms(terms);
             }
             ex
         });
@@ -3221,7 +3308,14 @@ fn materialize_encoded_bindings_for_txn(
         return Ok(batch);
     };
 
-    let gv = fluree_db_binary_index::BinaryGraphView::new(Arc::clone(&store), g_id);
+    // The view the WHERE's scans bind ids from: a subject or string minted
+    // since the last index is named by the dictionary novelty alone.
+    let gv = fluree_db_binary_index::BinaryGraphView::with_novelty(
+        Arc::clone(&store),
+        g_id,
+        Some(Arc::clone(&ledger.dict_novelty)),
+    )
+    .with_namespace_codes_fallback(Some(ledger.snapshot.shared_namespaces()));
 
     let (schema, mut columns, len) = batch.into_parts();
 

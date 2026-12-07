@@ -512,12 +512,14 @@ impl Fluree {
         Ok(())
     }
 
-    /// Drop what this process decoded from indexes a purge released.
+    /// Drop what this process decoded from indexes a purge released, and
+    /// the answers it kept.
     pub(crate) fn clear_decoded_caches(&self) {
         self.leaflet_cache().clear();
         crate::ontology_imports::global_schema_bundle_cache().clear();
         crate::ontology_imports::global_schema_bundle_flakes_cache().clear();
-        fluree_db_query::binary_scan::clear_translated_overlay_ops();
+        fluree_db_query::clear_decoded_values();
+        self.result_cache.clear();
     }
 
     /// The published, unpurged jobs of `name`'s branches, with the branch
