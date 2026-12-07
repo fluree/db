@@ -50,6 +50,53 @@ impl ConfigReasoningBudget {
     }
 }
 
+/// How a request's policy was applied to a view ([`GraphDb`]'s
+/// `governance`), so it can be applied alike to another ledger the request
+/// reads on the caller's behalf.
+#[derive(Debug, Clone)]
+pub(crate) enum ViewGovernance {
+    /// The ledger's configured policy defaults, the request selecting no
+    /// policy of its own (`Fluree::wrap_policy_defaults`).
+    Defaults,
+    /// The request's governance inputs (`Fluree::wrap_policy`), as given:
+    /// each ledger merges them with its own config.
+    Request(Arc<crate::GovernanceOptions>),
+}
+
+impl ViewGovernance {
+    /// These inputs by content (SHA-256, over every field): two with one
+    /// digest select the same policy on the same state of a ledger. The key
+    /// of a decision about access, so no request may collide with another.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let inputs = match self {
+            Self::Defaults => serde_json::Value::Null,
+            Self::Request(opts) => {
+                let crate::GovernanceOptions {
+                    identity,
+                    policy_class,
+                    policy,
+                    policy_values,
+                    server_identity,
+                    default_allow,
+                } = &**opts;
+                let policy_values = policy_values
+                    .as_ref()
+                    .map(|values| values.iter().collect::<std::collections::BTreeMap<_, _>>());
+                serde_json::json!([
+                    identity,
+                    policy_class,
+                    policy,
+                    policy_values,
+                    server_identity,
+                    default_allow
+                ])
+            }
+        };
+        Sha256::digest(inputs.to_string().as_bytes()).into()
+    }
+}
+
 /// How wrapper-provided reasoning interacts with query-specified reasoning.
 ///
 /// Controls the precedence when both the view wrapper and the query itself
@@ -61,13 +108,37 @@ pub enum ReasoningModePrecedence {
     /// This is the default:
     /// the wrapper provides convenient defaults, but power users can
     /// override via query JSON.
+    ///
+    /// A query that brings an inline `ontology` replaces the wrapper's own:
+    /// the two are not merged, whether the query names modes or runs the
+    /// wrapper's. An application whose axioms must hold whatever a query
+    /// brings configures them as the ledger's `f:schemaSource`, which a
+    /// query's ontology layers on, or uses `Force`, which refuses one.
     #[default]
     DefaultUnlessQueryOverrides,
 
-    /// Always use wrapper modes, ignoring query-specified reasoning.
+    /// Always use wrapper modes, ignoring the reasoning modes the query names
+    /// (`"reasoning"`, `# PRAGMA reasoning:`, `"none"` included).
     ///
     /// Use this for server-policy enforcement where reasoning modes
     /// should not be overridable by clients.
+    ///
+    /// What a query brings besides modes (query-time `rules`, a `rulesFrom`,
+    /// an inline `ontology`) is refused with a 400 rather than ignored:
+    /// dropped, a query reading what they derive would come back as if they
+    /// had derived nothing. Rules the wrapper's own modes carry run, and are
+    /// not judged as the caller's (a view policy or `f:allowQueryTimeRules
+    /// false` refuses only rules the query brings).
+    ///
+    /// A query's `reasoningTime` (`# PRAGMA reasoning-time:`) is refused
+    /// too: it sets what `NOW()` and `TODAY()` return in the rules the
+    /// wrapper runs, and so what they derive, which a caller that may not
+    /// change the wrapper's reasoning may not change either. Under the
+    /// default precedence it is carried to the wrapper's modes.
+    ///
+    /// When the ledger's config sets this (its `f:reasoningDefaults` under an
+    /// `f:overrideControl` that does not allow the request), a query that
+    /// names other modes is refused too, instead of ignored.
     Force,
 }
 
@@ -126,6 +197,10 @@ pub struct GraphDb {
     /// state at its head, `None` for a staged, historical or assembled
     /// view. A reasoning index answers only a view it names.
     pub(crate) commit_id: Option<fluree_db_core::ContentId>,
+    /// The `t` of `commit_id`'s commit. [`Self::as_of`] and [`Self::over`]
+    /// move `t` and keep `commit_id`, so a reader that wants the commit at
+    /// this view's `t` checks that the two agree.
+    pub(crate) commit_t: i64,
     /// The fence of the branch record the view was loaded from: which
     /// incarnation of the branch it reads.
     pub(crate) fence: Option<fluree_db_nameservice::Fence>,
@@ -173,6 +248,15 @@ pub struct GraphDb {
 
     /// Precedence for reasoning mode resolution.
     reasoning_precedence: ReasoningModePrecedence,
+
+    /// Whether `reasoning` came from the ledger's config
+    /// (`f:reasoningDefaults`) rather than from the caller that built the
+    /// view. With `Force` precedence it means the config decides this
+    /// request's reasoning, so a query that asks for other reasoning is
+    /// refused rather than overridden (see
+    /// [`Self::config_forces_reasoning`]). A caller's own `Force` wrapper
+    /// keeps its documented behavior: the query's modes are ignored.
+    reasoning_from_config: bool,
 
     /// OWL2-RL materialization budget from ledger config
     /// (`f:reasoningMaxFacts` / `f:reasoningMaxSeconds`).
@@ -260,6 +344,13 @@ pub struct GraphDb {
     /// [`Self::hash_for_result_cache`]. `None` for every other view.
     pub(crate) policy_schema_heads: Option<Arc<crate::cross_ledger::ModelHeads>>,
 
+    /// How the request's policy was applied to this view, when it was: the
+    /// ledger's configured defaults (`Fluree::wrap_policy_defaults`) or the
+    /// request's governance inputs (`Fluree::wrap_policy`). A query that
+    /// reads another ledger on the caller's behalf (a `rulesFrom`) applies
+    /// the same to that ledger. `None` for a view no policy was applied to.
+    pub(crate) governance: Option<ViewGovernance>,
+
     // ========================================================================
     // Graph source context (optional — set when view is created from a graph source)
     // ========================================================================
@@ -342,6 +433,7 @@ impl GraphDb {
             ledger_id: ledger_id.into(),
             instance_bits: 0,
             commit_id: None,
+            commit_t: 0,
             fence: None,
             erasure_generation: 0,
             graph_id: 0,
@@ -349,6 +441,7 @@ impl GraphDb {
             policy_enforcer: None,
             reasoning: None,
             reasoning_precedence: ReasoningModePrecedence::default(),
+            reasoning_from_config: false,
             config_reasoning_budget: None,
             binary_store: None,
             dict_novelty: None,
@@ -364,6 +457,7 @@ impl GraphDb {
             rules_source_g_id: None,
             cross_ledger_resolved_heads: Arc::new(std::collections::HashMap::new()),
             policy_schema_heads: None,
+            governance: None,
             graph_source_id: None,
             graph_source_time: None,
             over_graph_source: false,
@@ -394,6 +488,7 @@ impl GraphDb {
         );
         gdb.instance_bits = ledger.instance_bits();
         gdb.commit_id = ledger.head_commit_id.clone();
+        gdb.commit_t = ledger.t();
         let basis = own_basis(ledger);
         gdb.fence = basis.fence;
         gdb.erasure_generation = basis.erasure_generation;
@@ -644,6 +739,38 @@ impl GraphDb {
 // ============================================================================
 
 impl GraphDb {
+    /// The commit that produced this view's `t`, which a tracked reasoning
+    /// run reports as the data it read
+    /// ([`ReasoningTally::data`](fluree_db_core::ReasoningTally::data)).
+    ///
+    /// At the ledger's head the loaded state already knows it. Otherwise one
+    /// POST-index lookup on the txn-meta graph resolves it; `None` when that
+    /// is ambiguous (a rebased ledger can hold two commits at one `t`) or
+    /// fails, rather than a guess. Costs a read off the head, so only a
+    /// tracked request whose query materialized calls it.
+    pub(crate) async fn commit_id_at_t(&self) -> Option<fluree_db_core::ContentId> {
+        if let Some(commit_id) = self.commit_id.as_ref().filter(|_| self.commit_t == self.t) {
+            return Some(commit_id.clone());
+        }
+        if self.over_graph_source || self.graph_source_id.is_some() {
+            return None;
+        }
+        match crate::ledger_view::resolve_t_to_commit_id(
+            &self.snapshot,
+            &*self.overlay,
+            self.t,
+            self.t,
+        )
+        .await
+        {
+            Ok(commit_id) => Some(commit_id),
+            Err(e) => {
+                tracing::debug!(t = self.t, error = %e, "no commit named for the reasoning tally");
+                None
+            }
+        }
+    }
+
     /// Create a `GraphDbRef` bundling snapshot, graph id, overlay, and time.
     pub fn as_graph_db_ref(&self) -> GraphDbRef<'_> {
         let db = GraphDbRef::new(&self.snapshot, self.graph_id, &*self.overlay, self.t);
@@ -1027,6 +1154,11 @@ impl GraphDb {
         self.policy.is_some()
     }
 
+    /// How the request's policy was applied to this view, if it was.
+    pub(crate) fn governance(&self) -> Option<&ViewGovernance> {
+        self.governance.as_ref()
+    }
+
     /// Get the policy context (if any).
     pub fn policy(&self) -> Option<&PolicyContext> {
         self.policy.as_deref()
@@ -1105,6 +1237,7 @@ impl GraphDb {
     pub fn with_reasoning(mut self, modes: ReasoningModes) -> Self {
         self.reasoning = Some(modes);
         self.reasoning_precedence = ReasoningModePrecedence::DefaultUnlessQueryOverrides;
+        self.reasoning_from_config = false;
         self
     }
 
@@ -1114,6 +1247,8 @@ impl GraphDb {
     ///
     /// * `modes` - The reasoning modes to apply
     /// * `precedence` - How to resolve conflicts with query-specified reasoning
+    ///   ([`ReasoningModePrecedence::Force`] overrides the query's modes and
+    ///   refuses its own rules, `rulesFrom` and ontology)
     ///
     /// # Example
     ///
@@ -1131,7 +1266,31 @@ impl GraphDb {
     ) -> Self {
         self.reasoning = Some(modes);
         self.reasoning_precedence = precedence;
+        self.reasoning_from_config = false;
         self
+    }
+
+    /// Apply the reasoning the ledger's config (`f:reasoningDefaults`) sets
+    /// for this request: [`Self::with_reasoning_precedence`], marked as the
+    /// config's. With `Force` precedence a query that asks for other
+    /// reasoning is then refused instead of silently overridden.
+    pub(crate) fn with_config_reasoning(
+        mut self,
+        modes: ReasoningModes,
+        precedence: ReasoningModePrecedence,
+    ) -> Self {
+        self = self.with_reasoning_precedence(modes, precedence);
+        self.reasoning_from_config = true;
+        self
+    }
+
+    /// Whether the ledger's config decides this request's reasoning: its
+    /// `f:reasoningDefaults` modes apply with `Force` precedence because the
+    /// group's `f:overrideControl` does not allow the request to change them.
+    pub(crate) fn config_forces_reasoning(&self) -> bool {
+        self.reasoning_from_config
+            && self.reasoning.is_some()
+            && self.reasoning_precedence == ReasoningModePrecedence::Force
     }
 
     /// Remove reasoning defaults from the view.
@@ -1139,6 +1298,7 @@ impl GraphDb {
     /// Queries will use their own reasoning modes (default: none).
     pub fn without_reasoning(mut self) -> Self {
         self.reasoning = None;
+        self.reasoning_from_config = false;
         self
     }
 
@@ -1288,6 +1448,8 @@ impl GraphDb {
             over_graph_source,
             instance_bits,
             commit_id,
+            // `commit_id`'s own `t`: the commit names it.
+            commit_t: _,
             fence,
             erasure_generation,
             historical,
@@ -1303,6 +1465,7 @@ impl GraphDb {
             // bypasses once the plan shows them.
             reasoning: _,
             reasoning_precedence: _,
+            reasoning_from_config: _,
             config_reasoning_budget: _,
             datalog_enabled: _,
             query_time_rules_allowed: _,
@@ -1314,6 +1477,8 @@ impl GraphDb {
             policy_schema_heads: _,
             // Serves `f:query` restrictions, which the policy hash refuses.
             policy_enforcer: _,
+            // Read only when a `rulesFrom` runs, which reasons.
+            governance: _,
         } = self;
         if graph_source_id.is_some() || graph_source_time.is_some() || *over_graph_source {
             return Err("graph source");

@@ -258,8 +258,9 @@ pub use storage::{
 pub use subject_id::{SubjectId, SubjectIdColumn, SubjectIdEncoding};
 pub use temporal::{Date, DateTime, Time};
 pub use tracking::{
-    FuelExceededError, PolicyEnforcement, PolicyStats, PushedStatement, ReasoningIndexTally,
-    ReasoningTally, Tracker, TrackingOptions, TrackingTally,
+    FuelExceededError, PolicyEnforcement, PolicyStats, PushedStatement, ReasoningDataTally,
+    ReasoningIndexTally, ReasoningTally, RuleTally, RulesSourceTally, Tracker, TrackingOptions,
+    TrackingTally,
 };
 pub use value::{
     parse_decimal, parse_decimal_string, parse_double, parse_integer, parse_integer_string,

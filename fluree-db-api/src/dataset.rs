@@ -1327,6 +1327,111 @@ pub fn parsed_sparql_dataset_ledgers(
     Ok(DatasetSpec::from_sparql_ast(ast)?.ledgers())
 }
 
+// =============================================================================
+// Every ledger a request reads
+// =============================================================================
+//
+// A host that authorizes the ledgers a request reads before running it (a
+// server's token scope, say) asks these, never a dataset helper alone: a
+// request reads its dataset's ledgers and, besides them, the ledger its
+// `rulesFrom` names, whose stored rules it reasons with. A key that makes a
+// request read another ledger is added to the `*_beyond_dataset` readers, and
+// so reaches every check that uses these.
+//
+// These are the ledgers the request itself names. They do not include a graph
+// source a query pattern names (a search index, a `GRAPH` over one), nor what
+// a ledger's own config reads (a cross-ledger `f:rulesSource`, policy or
+// schema source). `SERVICE <fluree:ledger:...>` reaches only the dataset.
+
+/// Every ledger a JSON-LD query reads, each once: its dataset's
+/// ([`DatasetSpec::ledgers`], the engine's own parse of `from` / `fromNamed`
+/// with its `opts` precedence) and those it reads beyond it
+/// ([`jsonld_ledgers_beyond_dataset`]). A body that does not parse is refused
+/// rather than read as naming fewer ledgers.
+pub fn jsonld_read_ledgers(query: &JsonValue) -> Result<Vec<LedgerId>, DatasetParseError> {
+    let (spec, _) = DatasetSpec::from_query_json(query)?;
+    Ok(with_beyond(
+        spec.ledgers(),
+        jsonld_ledgers_beyond_dataset(query)?,
+    ))
+}
+
+/// The ledgers a JSON-LD query reads besides its dataset: the ledger its
+/// `rulesFrom` names (read at the top level or in `opts`, as the query
+/// parser reads it). A route that resolves the dataset inside its own ledger
+/// authorizes these on top of that ledger.
+pub fn jsonld_ledgers_beyond_dataset(
+    query: &JsonValue,
+) -> Result<Vec<LedgerId>, DatasetParseError> {
+    let Some(obj) = query.as_object() else {
+        return Ok(Vec::new());
+    };
+    let rules_from = fluree_db_query::parse::options::parse_rules_from(obj).map_err(|e| {
+        DatasetParseError::InvalidOptions(match e {
+            fluree_db_query::parse::ParseError::InvalidOption(msg) => msg,
+            other => other.to_string(),
+        })
+    })?;
+    Ok(rules_from.map(|r| r.ledger().clone()).into_iter().collect())
+}
+
+/// Every ledger a SPARQL query reads, each once: its dataset clause's
+/// ([`sparql_dataset_ledgers`]) and those it reads beyond it
+/// ([`sparql_ledgers_beyond_dataset`]).
+pub fn sparql_read_ledgers(sparql: &str) -> Result<Vec<LedgerId>, DatasetParseError> {
+    let ast = parse_sparql_for_dataset(sparql)?;
+    sparql_ast_read_ledgers(&ast)
+}
+
+/// [`sparql_read_ledgers`], read from a request's own parse of its text.
+pub fn parsed_sparql_read_ledgers(
+    parsed: &crate::SparqlParse,
+) -> Result<Vec<LedgerId>, DatasetParseError> {
+    let ast = parsed
+        .ast()
+        .ok_or_else(|| unparsed_dataset_error(parsed.diagnostics()))?;
+    sparql_ast_read_ledgers(ast)
+}
+
+fn sparql_ast_read_ledgers(
+    ast: &fluree_db_sparql::SparqlAst,
+) -> Result<Vec<LedgerId>, DatasetParseError> {
+    let dataset = DatasetSpec::from_sparql_ast(ast)?.ledgers();
+    Ok(with_beyond(dataset, sparql_ledgers_beyond_dataset(ast)?))
+}
+
+/// The ledgers a SPARQL query reads besides its dataset clause: the ledger
+/// its `# PRAGMA rules-from:` names, parsed as lowering parses it. A route
+/// that resolves the dataset inside its own ledger authorizes these on top
+/// of that ledger.
+pub fn sparql_ledgers_beyond_dataset(
+    ast: &fluree_db_sparql::SparqlAst,
+) -> Result<Vec<LedgerId>, DatasetParseError> {
+    let rules_from = fluree_db_sparql::pragma_rules_from(ast)
+        .map_err(|e| DatasetParseError::InvalidOptions(e.to_string()))?;
+    Ok(rules_from.map(|r| r.ledger().clone()).into_iter().collect())
+}
+
+/// [`sparql_ledgers_beyond_dataset`], read from a request's own parse of its
+/// text; a text that does not parse is refused.
+pub fn parsed_sparql_ledgers_beyond_dataset(
+    parsed: &crate::SparqlParse,
+) -> Result<Vec<LedgerId>, DatasetParseError> {
+    let ast = parsed
+        .ast()
+        .ok_or_else(|| unparsed_dataset_error(parsed.diagnostics()))?;
+    sparql_ledgers_beyond_dataset(ast)
+}
+
+fn with_beyond(mut ledgers: Vec<LedgerId>, beyond: Vec<LedgerId>) -> Vec<LedgerId> {
+    for id in beyond {
+        if !ledgers.contains(&id) {
+            ledgers.push(id);
+        }
+    }
+    ledgers
+}
+
 fn parse_sparql_for_dataset(
     sparql: &str,
 ) -> Result<fluree_db_sparql::SparqlAst, DatasetParseError> {

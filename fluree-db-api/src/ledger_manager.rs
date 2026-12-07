@@ -4005,7 +4005,6 @@ impl LedgerManager {
     /// Bring the cached `ledger_id` up to `t` if it is behind, or wait for
     /// the catch-up already in flight on it ([`Self::catch_up`]). Nothing
     /// when it is not cached. Best effort: `false` when it is still behind.
-    #[cfg(feature = "iceberg")]
     pub(crate) async fn catch_up_to(&self, ledger_id: &LedgerId, t: i64) -> Result<bool> {
         match self.ready_handle(ledger_id).await {
             Some(handle) => self.catch_up(&handle, Some(t)).await,
@@ -4045,7 +4044,7 @@ impl LedgerManager {
 // Tests
 // ============================================================================
 
-#[cfg(all(test, feature = "iceberg"))]
+#[cfg(test)]
 #[path = "../tests/support/recording_ns.rs"]
 #[allow(dead_code)]
 mod recording_ns;
@@ -4060,7 +4059,6 @@ mod tests {
 
     /// An instance whose cached copy of `ledger` is three commits behind one
     /// sharing its storage, the nameservice it reads, and the current `t`.
-    #[cfg(feature = "iceberg")]
     async fn instance_behind(
         ledger: &str,
     ) -> (
@@ -4090,7 +4088,6 @@ mod tests {
     /// Requests that find one cached ledger behind together catch it up once:
     /// one reads the record and applies its commits, and the rest wait for it
     /// and find the ledger caught up, rather than reload it.
-    #[cfg(feature = "iceberg")]
     #[tokio::test]
     async fn concurrent_requests_catch_a_ledger_up_once() {
         use super::recording_ns::Asked;

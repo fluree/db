@@ -1723,14 +1723,6 @@ impl Fluree {
         Ok(())
     }
 
-    /// Build an ExecutableQuery with optional reasoning override.
-    ///
-    /// Also enforces config-graph datalog restrictions: if config disables
-    /// datalog and the query can't override, the datalog flag and/or
-    /// query-time rules are stripped. When reasoning config declares an
-    /// `f:schemaSource` (with optional `owl:imports` closure), the resolved
-    /// schema bundle is attached to `options.schema_bundle` so the runner
-    /// can layer it as a `SchemaBundleOverlay` at prep time.
     /// Plan and execute one round against a given fuel tracker, returning the
     /// batches, the plan/exec timings and the state the round read.
     ///
@@ -1835,13 +1827,10 @@ impl Fluree {
             }
             return Ok(None);
         }
+        // A root primary says nothing about the other members.
+        let restricted = dataset.any_non_root_policy();
         let Some(served) = self
-            .reasoning_index_for(
-                primary,
-                &executable.reasoning,
-                // A root primary says nothing about the other members.
-                dataset.any_non_root_policy(),
-            )
+            .reasoning_index_for(primary, &executable.reasoning, restricted)
             .await?
         else {
             return Ok(None);
@@ -1851,9 +1840,10 @@ impl Fluree {
         for view in swapped.default.iter_mut().chain(swapped.named.values_mut()) {
             *view = crate::reasoning_index::serve::generation_view(view, state);
         }
-        executable.reasoning =
+        let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
-        record_served(tracker, served.tally);
+        let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
+        record_served(tracker, &served.view, &settled, restricted, served.tally);
         Ok(Some(swapped))
     }
 
@@ -1872,15 +1862,17 @@ impl Fluree {
                 return Ok(None);
             }
         }
+        let restricted = !db.is_root();
         let Some(served) = self
-            .reasoning_index_for(db, &executable.reasoning, !db.is_root())
+            .reasoning_index_for(db, &executable.reasoning, restricted)
             .await?
         else {
             return Ok(None);
         };
-        executable.reasoning =
+        let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
-        record_served(tracker, served.tally);
+        let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
+        record_served(tracker, &served.view, &settled, restricted, served.tally);
         Ok(Some(served.view))
     }
 
@@ -1992,8 +1984,8 @@ impl Fluree {
     /// the ledger's config-graph defaults, mode precedence, the config
     /// materialization budget, config-graph datalog restrictions, the
     /// query-time rule policy gate, local and cross-ledger `f:rulesSource`,
-    /// and the `f:schemaSource` bundle (local, cross-ledger, and inline
-    /// `opts.ontology`).
+    /// the `f:schemaSource` bundle (local, cross-ledger, and inline
+    /// `opts.ontology`), and a query's `rulesFrom`.
     ///
     /// Config defaults are completed here rather than taken from the view as
     /// received: a view arrives fully prepared, config-attached but
@@ -2001,19 +1993,67 @@ impl Fluree {
     /// completed view is returned, so the caller reads any further config
     /// setting off it without resolving the config again.
     ///
-    /// `strip_query_rules` is true when a non-root view policy applies —
+    /// Reasoning the query asks for that the ledger's config won't run for
+    /// this request is refused with a 400 rather than replaced: a mode the
+    /// config's forced `f:reasoningModes` leave out, `"none"` where they turn
+    /// reasoning on, query-time rules, an inline ontology or a
+    /// `reasoningTime` under them, and datalog where `f:datalogEnabled
+    /// false` applies. A mode the config's own defaults supply is not the
+    /// query's doing and is not refused.
+    /// Under the caller's own `Force` wrapper the query's modes are overridden
+    /// without a word, but its rules, `rulesFrom`, ontology and
+    /// `reasoningTime` are refused as under the config's.
+    ///
+    /// `under_view_policy` is true when a non-root view policy applies —
     /// `!db.is_root()` for a single view, `dataset.any_non_root_policy()`
-    /// for a dataset. It strips *query-supplied* rules only; config-sourced
-    /// rules attach afterwards because they're admin-controlled.
+    /// for a dataset. A query that brings rules there, a `rulesFrom`, an
+    /// inline ontology, a `reasoningTime` or a budget is refused;
+    /// config-sourced rules attach afterwards because they're
+    /// admin-controlled, and so do rules a reasoning wrapper carries. The
+    /// gates judge what the query itself brought, read before a wrapper
+    /// replaces its modes.
+    ///
+    /// Which stored rules run is settled here, into the executable's
+    /// `ReasoningConfig` and nowhere else: the ledger's own (its query
+    /// graph's `f:rule` values, or `rules_source_g_id` for a local
+    /// `f:rulesSource`) plus `imported_rules` for a cross-ledger one; or,
+    /// when the query names a `rulesFrom`, only the rules it names, as
+    /// `imported_rules` with `ImportOrigin::RulesFrom`, with
+    /// `rules_source_g_id` cleared and the configured cross-ledger source
+    /// not read. Anything that keys on settled reasoning (the reasoning
+    /// cache, a materialized index) sees the difference there.
     pub(crate) async fn apply_reasoning_to_executable(
         &self,
         db: &GraphDb,
         executable: &mut ExecutableQuery,
-        strip_query_rules: bool,
+        under_view_policy: bool,
         server_identity: Option<&VerifiedIdentity>,
     ) -> Result<GraphDb> {
         let completed = self.complete_config_defaults(db, server_identity).await?;
         let db = &completed;
+
+        // What the query itself asked for, before the view's and the config's
+        // defaults have their say: a mode the config then won't run is
+        // refused below rather than dropped.
+        let mut asked = executable.reasoning.modes.mode_names();
+        let asked_none = executable.reasoning.modes.is_disabled();
+        // The rules the query itself brings, read before a wrapper replaces
+        // its modes: the gates below judge the caller's own rules, so a
+        // restricted caller's are refused rather than replaced away, and rules
+        // a wrapper carries (the embedding application's) are not taken for
+        // the caller's.
+        let caller_rules = CallerRules::of(&executable.reasoning.modes);
+        // Likewise the evaluation time and the budget the query itself sets.
+        let caller_time = executable.reasoning.modes.evaluation_time.is_some();
+        // And the inline ontology it brings.
+        let caller_ontology = executable.reasoning.modes.ontology.is_some();
+        let caller_budget = {
+            let modes = &executable.reasoning.modes;
+            modes.max_facts.is_some()
+                || modes.max_seconds.is_some()
+                || modes.max_memory_mb.is_some()
+        };
+        let mut config_forced = false;
 
         // Apply wrapper reasoning if applicable
         if db.reasoning().is_some() {
@@ -2022,27 +2062,112 @@ impl Fluree {
             let query_disabled = executable.reasoning.modes.is_disabled();
 
             // Apply precedence rules. Mode replacement keeps the query's
-            // budget: wrapper modes come from config mode strings and never
-            // carry one, and whether the query budget survives is decided
-            // below by `ConfigReasoningBudget::apply` (override control),
-            // not by mode precedence.
+            // budget and evaluation time: wrapper modes come from config mode
+            // strings and never carry either, and whether the query budget
+            // survives is decided below by `ConfigReasoningBudget::apply`
+            // (override control), not by mode precedence.
             if let Some(effective) = db.effective_reasoning(query_has_reasoning, query_disabled) {
-                // Every budget field the query set has to be carried across
-                // the mode replacement, not just the two that existed first:
-                // wrapper modes come from config mode strings and never carry
-                // a budget, so anything dropped here is silently lost and the
-                // query's own ceiling never applies.
-                let (max_facts, max_seconds, max_memory_mb, freshness) = (
+                if db.reasoning_precedence() == crate::view::ReasoningModePrecedence::Force {
+                    // The wrapper decides this request's reasoning: the
+                    // ledger's config, or the application serving the request.
+                    // Rules or axioms the query brings would be replaced with
+                    // it, so the query is refused rather than answered without
+                    // them. Its modes are refused only where the config forces
+                    // them (below); a caller's own wrapper overrides them
+                    // without a word, as it documents.
+                    let from_config = db.config_forces_reasoning();
+                    let refuse = |asked: &str| {
+                        if from_config {
+                            reasoning_set_by_config(effective, asked)
+                        } else {
+                            reasoning_set_by_caller(asked)
+                        }
+                    };
+                    if !executable.reasoning.modes.rules.is_empty() {
+                        return Err(refuse("add query-time rules"));
+                    }
+                    if executable.reasoning.modes.rules_from.is_some() {
+                        return Err(refuse("name its own rules with rulesFrom"));
+                    }
+                    if executable.reasoning.modes.ontology.is_some() {
+                        return Err(refuse("add an inline ontology"));
+                    }
+                    // The evaluation time decides what the forced rules
+                    // derive (`NOW()` / `TODAY()` in their bodies): setting
+                    // it is changing the forced reasoning.
+                    if executable.reasoning.modes.evaluation_time.is_some() {
+                        return Err(refuse("set the reasoning time (reasoningTime)"));
+                    }
+                    config_forced = from_config;
+                    if !from_config {
+                        // The query's modes do not count under the caller's
+                        // wrapper, so no later check holds them against it.
+                        asked.clear();
+                    }
+                }
+                // Every field the query set that is not a mode selection has
+                // to be carried across the mode replacement: wrapper modes
+                // never carry one, so anything dropped here is silently lost
+                // (the query's budget never applies; `NOW()` in a rule body
+                // reads the commit time instead of the query's
+                // `reasoningTime`; the axioms of an inline `ontology` never
+                // reach the reasoner, and a query reading what they entail
+                // comes back empty).
+                //
+                // An ontology turns on no mode, so a query that brings one
+                // without a `"reasoning"` key runs the default's modes, over
+                // its axioms. They replace an embedder's wrapper's own
+                // ontology, which holds when the query brings none. Under
+                // `Force` it was refused above, and so was an evaluation
+                // time: only a default the query may override takes either.
+                // Query-time `rules` and `rulesFrom` turn datalog on, so
+                // under a default the query's own modes run and they never
+                // reach this replacement.
+                let (max_facts, max_seconds, max_memory_mb, evaluation_time, ontology, freshness) = (
                     executable.reasoning.modes.max_facts,
                     executable.reasoning.modes.max_seconds,
                     executable.reasoning.modes.max_memory_mb,
+                    executable.reasoning.modes.evaluation_time.take(),
+                    executable.reasoning.modes.ontology.take(),
                     executable.reasoning.modes.freshness,
                 );
                 executable.reasoning.modes = effective.clone();
                 executable.reasoning.modes.max_facts = max_facts;
                 executable.reasoning.modes.max_seconds = max_seconds;
                 executable.reasoning.modes.max_memory_mb = max_memory_mb;
+                executable.reasoning.modes.evaluation_time = evaluation_time;
+                if ontology.is_some() {
+                    executable.reasoning.modes.ontology = ontology;
+                }
                 executable.reasoning.modes.freshness = freshness;
+            }
+        }
+
+        // A mode the query asked for that the config's forced modes leave
+        // out, or `"none"` where the config turns reasoning on, is refused:
+        // answering without it reads as "reasoning derived nothing" (or, for
+        // `none`, passes derived facts off as stored ones). A mode the
+        // config's own defaults supply is not the query's doing and stays
+        // silent.
+        if config_forced {
+            let effective = &executable.reasoning.modes;
+            let running = effective.mode_names();
+            let missing: Vec<&str> = asked
+                .iter()
+                .copied()
+                .filter(|mode| !running.contains(mode))
+                .collect();
+            if !missing.is_empty() {
+                return Err(reasoning_set_by_config(
+                    effective,
+                    &format!("turn on {}", quoted_list(&missing)),
+                ));
+            }
+            if asked_none && effective.has_any_enabled() {
+                return Err(reasoning_set_by_config(
+                    effective,
+                    "turn reasoning off (\"none\")",
+                ));
             }
         }
 
@@ -2058,10 +2183,18 @@ impl Fluree {
         if !db.datalog_override_allowed() {
             // Config override denied — force config settings
             if !db.datalog_enabled() {
+                // Datalog the query asked for (by name, or by supplying rules
+                // or a rulesFrom, which turn it on) is refused; datalog a
+                // reasoning default turned on is switched off without a word.
+                if asked.contains(&"datalog") && executable.reasoning.modes.datalog {
+                    return Err(datalog_not_allowed(caller_rules));
+                }
                 executable.reasoning.modes.datalog = false;
             }
             if !db.query_time_rules_allowed() {
-                executable.reasoning.modes.rules.clear();
+                if let Some(rules) = caller_rules {
+                    return Err(query_time_rules_not_allowed(rules));
+                }
             }
         }
 
@@ -2072,16 +2205,63 @@ impl Fluree {
         // not its provenance, and a caller-invented predicate can't be
         // pre-denied. DB-stored rules and OWL reasoning are admin-controlled and
         // unaffected. See docs/security/policy-in-queries.md (Reasoning).
-        if strip_query_rules && !executable.reasoning.modes.rules.is_empty() {
-            tracing::debug!("stripping query-time datalog rules under non-root view policy");
-            executable.reasoning.modes.rules.clear();
+        //
+        // Refused rather than dropped: dropped, a query reading a derived
+        // predicate came back empty, which reads as "the rules derived nothing".
+        //
+        // A `rulesFrom` is the same grant: the caller picks the rules, here
+        // by naming where they are stored. Rules a reasoning wrapper carries
+        // are the embedding application's, not the caller's.
+        //
+        // So is an evaluation time: the administrator's rules decide what is
+        // derived, and with it what a class or `f:query` policy grants, from
+        // `NOW()`. A caller who picks the time picks what they derive, and
+        // could read as of a time a grant had not yet expired.
+        if under_view_policy {
+            if let Some(rules) = caller_rules {
+                return Err(query_time_rules_under_policy(rules));
+            }
+            if caller_time {
+                return Err(reasoning_input_under_policy(
+                    "reasoningTime",
+                    "it sets what NOW() and TODAY() return in the ledger's rules, and so \
+                     what they derive and what a policy reading derived facts allows",
+                ));
+            }
+            // And a budget: one low enough stops the ledger's rules before
+            // they derive what the policy relies on (a class it denies).
+            if caller_budget {
+                return Err(reasoning_input_under_policy(
+                    "reasoningBudget",
+                    "a budget can stop the ledger's rules before they derive what a policy \
+                     reading derived facts relies on",
+                ));
+            }
+            // An inline ontology is caller-supplied axioms: under OWL2-RL a
+            // `rdfs:subPropertyOf` from a hidden property to a visible one
+            // re-expresses hidden values, as a caller-supplied rule does.
+            if caller_ontology {
+                return Err(reasoning_input_under_policy(
+                    "inline ontology",
+                    "a caller-supplied axiom could derive a visible fact from data the \
+                     policy hides",
+                ));
+            }
         }
+        // Execution reads it too: under a view policy, a closure the
+        // ledger's own budget caps fails the query instead of answering from
+        // incomplete reasoning.
+        executable.reasoning.under_view_policy = under_view_policy;
 
         // Carry the pre-resolved `f:rulesSource` graph id (if any)
         // into the executable so `compute_derived_facts` extracts
         // datalog rules from the configured graph instead of the
-        // query graph.
-        executable.reasoning.rules_source_g_id = db.rules_source_g_id();
+        // query graph. A query's `rulesFrom` replaces it.
+        let rules_from = executable.reasoning.modes.rules_from.clone();
+        executable.reasoning.rules_source_g_id = match rules_from {
+            Some(_) => None,
+            None => db.rules_source_g_id(),
+        };
 
         // Build a single per-request `ResolveCtx` so every
         // cross-ledger artifact (rules, schema, …) captured by this
@@ -2103,12 +2283,23 @@ impl Fluree {
 
         // Cross-ledger `f:rulesSource`: when M is referenced via
         // `f:ledger`, resolve M's rules graph through the
-        // cross-ledger resolver and merge the JSON rule bodies into
-        // `executable.reasoning.rules` so they pass through the
-        // existing query-time rule code path. Same-ledger references
-        // are handled above via `rules_source_g_id`.
-        self.attach_cross_ledger_rules(db, executable, &mut ctx)
-            .await?;
+        // cross-ledger resolver into `executable.reasoning.imported_rules`,
+        // which load as stored rules beside D's own. Same-ledger
+        // references are handled above via `rules_source_g_id`.
+        //
+        // A query's `rulesFrom` takes the same resolver to the rules it
+        // names, which replace the configured ones: the configured
+        // cross-ledger source is not read.
+        match rules_from {
+            Some(rules_from) => {
+                self.attach_rules_from(db, &rules_from, executable, &mut ctx)
+                    .await?;
+            }
+            None => {
+                self.attach_cross_ledger_rules(db, executable, &mut ctx)
+                    .await?;
+            }
+        }
 
         // Resolve `f:schemaSource` + `owl:imports` closure, if configured.
         self.attach_schema_bundle(db, executable, &mut ctx).await?;
@@ -2116,10 +2307,116 @@ impl Fluree {
         Ok(completed)
     }
 
+    /// Read the rules a query's `rulesFrom` names, at its pin (the rules
+    /// ledger's head without one), and settle them as the query's stored
+    /// rules: `executable.reasoning.imported_rules`, marked
+    /// [`ImportOrigin::RulesFrom`](crate::cross_ledger::ImportOrigin::RulesFrom),
+    /// so the ledger's own `f:rule` values are not read beside them. They
+    /// load as stored rules, named by their IRI, like a configured
+    /// cross-ledger source's, and the tally names the ledger, graph, `t` and
+    /// commit they were read at. Skipped when datalog does not run.
+    ///
+    /// What it names is the request's: a ledger that is not on this
+    /// instance, or a graph it does not hold at that `t`, is reported as the
+    /// same mistake in a query's own `from` is (404 `NotFound` /
+    /// `GraphNotFound`), and a pin raises the time-travel errors a query's
+    /// own pin does. A rule value of another datatype stays a cross-ledger
+    /// failure (`ApiError::CrossLedger`, 502), as for a configured source.
+    ///
+    /// The rules are read on the caller's behalf, so the caller's view
+    /// policy on the rules ledger applies as it does on the queried one: a
+    /// caller restricted there may not read its rules this way either
+    /// ([`Self::require_unrestricted_rules_ledger`]).
+    async fn attach_rules_from(
+        &self,
+        db: &GraphDb,
+        rules_from: &fluree_db_query::ir::RulesFrom,
+        executable: &mut ExecutableQuery,
+        ctx: &mut crate::cross_ledger::ResolveCtx<'_>,
+    ) -> Result<()> {
+        if !executable.reasoning.modes.datalog {
+            return Ok(());
+        }
+        let at = crate::cross_ledger::rules_from_head(rules_from, ctx).await?;
+        self.require_unrestricted_rules_ledger(db, &at).await?;
+        let resolved = crate::cross_ledger::read_rules_from(rules_from, at, ctx).await?;
+        let crate::cross_ledger::GovernanceArtifact::Rules(wire) = &resolved.artifact else {
+            return Err(crate::error::ApiError::CrossLedger(
+                crate::cross_ledger::CrossLedgerError::TranslationFailed {
+                    ledger_id: resolved.model_ledger_id.clone(),
+                    graph_iri: resolved.graph_iri.clone(),
+                    detail: "resolver returned a non-Rules artifact for a rulesFrom request; \
+                             resolver dispatch bug"
+                        .into(),
+                },
+            ));
+        };
+        let mut imported = wire.imported_rules()?;
+        imported.origin = crate::cross_ledger::ImportOrigin::RulesFrom;
+        executable.reasoning.imported_rules = Some(std::sync::Arc::new(imported));
+        Ok(())
+    }
+
+    /// Refuse a `rulesFrom` whose rules ledger the caller does not see
+    /// unrestricted. A `rulesFrom` is refused under a view policy on the
+    /// queried ledger; the rules ledger's own policy (its `f:policyDefaults`,
+    /// or what the request's identity or policy selects there) governs the
+    /// caller's reads of it too, and the rules would otherwise run, and show
+    /// their names in the tally, for a caller who could not read them. The
+    /// request's policy is applied to the rules ledger, at the head the rules
+    /// are read at, as it was applied to the queried ledger (`db`'s
+    /// governance), and anything short of an unrestricted view is refused,
+    /// as a view policy on the queried ledger is. Before the rules are read,
+    /// so a refusal says nothing about the graph the query names.
+    ///
+    /// The answer at a commit never changes, so it is kept: a pin before the
+    /// rules ledger's head opens the ledger there (index and commits) once,
+    /// not on every request. One that read another ledger, as a cross-ledger
+    /// `f:policySource` does, can change with that ledger, and is not kept.
+    ///
+    /// A view no policy was applied to (an embedder querying a plain view)
+    /// runs unrestricted everywhere, so no ledger is checked for it.
+    async fn require_unrestricted_rules_ledger(
+        &self,
+        db: &GraphDb,
+        at: &crate::cross_ledger::RulesFromHead,
+    ) -> Result<()> {
+        let Some(governance) = db.governance() else {
+            return Ok(());
+        };
+        let commit = at.head.commit_id.as_ref();
+        let key = commit.map(|c| (at.ledger_id.clone(), c.clone(), governance.digest()));
+        let known = key
+            .as_ref()
+            .and_then(|key| self.governance_cache().unrestricted_view(key));
+        let unrestricted = match known {
+            Some(unrestricted) => unrestricted,
+            None => {
+                let rules_ledger = self
+                    .load_graph_db_at_commit(at.ledger_id.as_str(), at.head.t, commit)
+                    .await?;
+                let governed = self.wrap_policy_as(rules_ledger, governance).await?;
+                let unrestricted = governed.is_root();
+                if let Some(key) = key.filter(|_| governed.model_heads().is_empty()) {
+                    self.governance_cache().record_view(key, unrestricted);
+                }
+                unrestricted
+            }
+        };
+        if unrestricted {
+            Ok(())
+        } else {
+            Err(query_time_rules_under_policy(CallerRules::RulesFrom))
+        }
+    }
+
     /// If the resolved datalog config carries a cross-ledger
     /// `f:rulesSource`, dispatch through the cross-ledger resolver
-    /// and append the parsed JSON rules to
-    /// `executable.reasoning.rules`. Short-circuits when:
+    /// and attach M's rules, with the ledger, graph and `t` they were
+    /// read at, as `executable.reasoning.imported_rules`. They are not
+    /// query-time rules: the policy gate that refuses caller-supplied
+    /// rules does not apply to them, and they parse as stored rules.
+    /// Short-circuits when:
     /// - the view has no resolved config,
     /// - no `f:rulesSource` is configured,
     /// - `f:rulesSource` is purely local (`f:ledger` unset — handled
@@ -2168,11 +2465,7 @@ impl Fluree {
                 },
             ));
         };
-        executable
-            .reasoning
-            .modes
-            .rules
-            .extend(wire.parsed_rules()?);
+        executable.reasoning.imported_rules = Some(std::sync::Arc::new(wire.imported_rules()?));
         Ok(())
     }
 
@@ -2498,9 +2791,11 @@ impl Fluree {
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
             .for_request(Some(tracker), options.cancellation.as_ref());
-        let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
+        let mut prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| e.name_variables(vars))?;
+        // A tracked lane: its tally reaches the caller.
+        name_reasoned_data_commit(db, &mut prepared, tracker).await;
 
         crate::graph_source::pin_graph_source_times([db], r2rml.table_provider)?;
 
@@ -2523,6 +2818,176 @@ impl Fluree {
         });
         let batches = execute_prepared(db_ref, vars, prepared, config).await?;
         Ok((batches, read))
+    }
+}
+
+/// Name the data a tracked reasoning run read by the commit that produced its
+/// `t`, for the tally's `data` block. Only when the request is tracked and its
+/// query materialized: off the head this is an index read, which an untracked
+/// query (whose tally nobody reads) never pays.
+pub(crate) async fn name_reasoned_data_commit(
+    db: &GraphDb,
+    prepared: &mut fluree_db_query::execute::PreparedExecution,
+    tracker: &Tracker,
+) {
+    if tracker.is_enabled() && prepared.reasoning_diagnostics.is_some() {
+        prepared.data_commit_id = db.commit_id_at_t().await.map(|id| id.to_string());
+    }
+}
+
+/// The rules a query brings itself: query-time `rules`, a `rulesFrom` rules
+/// source, or both. Either way the caller picks the rules a run reasons
+/// with, so both are admin-only, refused by the same gates, and turn datalog
+/// on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallerRules {
+    QueryTime,
+    RulesFrom,
+    Both,
+}
+
+impl CallerRules {
+    pub(crate) fn of(modes: &fluree_db_query::ir::ReasoningModes) -> Option<Self> {
+        match (!modes.rules.is_empty(), modes.rules_from.is_some()) {
+            (false, false) => None,
+            (true, false) => Some(Self::QueryTime),
+            (false, true) => Some(Self::RulesFrom),
+            (true, true) => Some(Self::Both),
+        }
+    }
+
+    /// The rules, as a refusal names them.
+    fn named(self) -> &'static str {
+        match self {
+            Self::QueryTime => "query-time datalog rules",
+            Self::RulesFrom => "rules named with rulesFrom",
+            Self::Both => "query-time datalog rules and rules named with rulesFrom",
+        }
+    }
+
+    /// What an administrator can do instead, as a refusal says it: make
+    /// the rules the ledger's own, which only an administrator may.
+    fn administrator_path(self) -> &'static str {
+        match self {
+            Self::QueryTime => "store them in the ledger (f:rule)",
+            Self::RulesFrom => "make them the ledger's configured rules (f:rulesSource)",
+            Self::Both => {
+                "store them in the ledger (f:rule) or make them its configured \
+                 rules (f:rulesSource)"
+            }
+        }
+    }
+
+    /// Why datalog runs, as a refusal says it.
+    fn turn_on_datalog(self) -> &'static str {
+        match self {
+            Self::QueryTime => "query-time rules turn it on",
+            Self::RulesFrom => "rulesFrom turns it on",
+            Self::Both => "query-time rules and rulesFrom turn it on",
+        }
+    }
+}
+
+/// The refusal for query-time `rules`, or a `rulesFrom`, under a view policy.
+/// Query-time rules were dropped without a word, and a query reading a
+/// derived predicate came back empty.
+///
+/// It does not send the caller to store the rules instead: stored rules
+/// are administrator-controlled and their bodies read all of the ledger's
+/// data, whatever a caller's policy hides, so they are no policy-safe path
+/// for a restricted caller, only one an administrator may choose.
+pub(crate) fn query_time_rules_under_policy(rules: CallerRules) -> ApiError {
+    ApiError::ReasoningRefused(format!(
+        "{} need an unrestricted view: under a view policy, a caller-supplied rule could \
+         derive a visible fact from data the policy hides. Query without a policy, or ask \
+         an administrator to {}",
+        rules.named(),
+        rules.administrator_path()
+    ))
+}
+
+/// The refusal for a reasoning input (`setting`, the query key) a query
+/// brings under a view policy, saying `why` it decides what a restricted
+/// caller sees: the same refusal family as query-time rules under policy.
+pub(crate) fn reasoning_input_under_policy(setting: &str, why: &str) -> ApiError {
+    ApiError::ReasoningRefused(format!(
+        "a query's {setting} needs an unrestricted view: under a view policy, {why}. Leave \
+         it out of the query, or query without a policy"
+    ))
+}
+
+/// The refusal for query-time `rules`, or a `rulesFrom`, the ledger's config
+/// does not allow for this request (`f:allowQueryTimeRules false` under an
+/// override control that denies it). Query-time rules were dropped without a
+/// word, too.
+pub(crate) fn query_time_rules_not_allowed(rules: CallerRules) -> ApiError {
+    ApiError::ReasoningRefused(format!(
+        "this ledger's config does not allow {} for this request \
+         (f:allowQueryTimeRules false). Ask with an identity its override control allows, \
+         or ask an administrator to {}",
+        rules.named(),
+        rules.administrator_path()
+    ))
+}
+
+/// The refusal for reasoning a query asks for that the ledger's config does
+/// not let it have: the config's `f:reasoningDefaults` apply to this request
+/// under an `f:overrideControl` that does not allow it to change them, and
+/// `asked` (e.g. "turn on 'datalog'") is what the query wanted. It used to be
+/// answered with the config's reasoning instead, without a word.
+fn reasoning_set_by_config(config: &fluree_db_query::ir::ReasoningModes, asked: &str) -> ApiError {
+    let modes = config.mode_names();
+    let modes = if modes.is_empty() {
+        "none".to_string()
+    } else {
+        modes.join(", ")
+    };
+    ApiError::ReasoningRefused(format!(
+        "this ledger's config sets the reasoning for this request (f:reasoningModes {modes}, \
+         under an f:overrideControl that does not allow this request to change it), so a \
+         query cannot {asked}. Leave it out of the query, or ask with an identity the \
+         override control allows"
+    ))
+}
+
+/// The refusal for what a query brings besides modes (query-time `rules`, a
+/// `rulesFrom`, an inline `ontology`, as `asked` says) under the caller's own
+/// `Force` reasoning wrapper
+/// ([`ReasoningModePrecedence::Force`](crate::view::ReasoningModePrecedence::Force)):
+/// the application serving the request fixed its reasoning. The query's
+/// modes are overridden without a word, as that wrapper documents; these
+/// went with them, and a query reading what they derive came back as if
+/// they had derived nothing.
+fn reasoning_set_by_caller(asked: &str) -> ApiError {
+    ApiError::ReasoningRefused(format!(
+        "the reasoning for this request is fixed by the application serving it (a Force \
+         reasoning wrapper on the view), so a query cannot {asked}. Leave it out of the query"
+    ))
+}
+
+/// The refusal for datalog a query asks for (by name, or with query-time
+/// `rules` or a `rulesFrom`, which turn it on) where the ledger's config turns
+/// datalog off for the request (`f:datalogEnabled false` under an override
+/// control that denies it). It used to be switched off without a word.
+fn datalog_not_allowed(by_rules: Option<CallerRules>) -> ApiError {
+    let how = by_rules.map_or(String::new(), |rules| {
+        format!(" ({})", rules.turn_on_datalog())
+    });
+    ApiError::ReasoningRefused(format!(
+        "this ledger's config does not allow a query to turn on reasoning mode 'datalog'{how} \
+         for this request (f:datalogEnabled false, under an f:overrideControl that does not \
+         allow this request to change it). Leave it out of the query, or ask with an \
+         identity the override control allows"
+    ))
+}
+
+/// `'a'`, `'a' and 'b'`, `'a', 'b' and 'c'`.
+fn quoted_list(items: &[&str]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("'{item}'")).collect();
+    match quoted.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -3255,19 +3720,45 @@ fn rules_answered_by_an_index(shape: DefaultGraphShape) -> bool {
     shape.rules_read_it_whole()
 }
 
-/// Report in the tracker's reasoning slot that a reasoning index answered.
-fn record_served(tracker: Option<&Tracker>, tally: fluree_db_core::ReasoningIndexTally) {
-    if let Some(tracker) = tracker {
-        tracker.record_reasoning(fluree_db_core::ReasoningTally {
-            capped: false,
-            capped_reason: None,
-            derived_facts: 0,
-            iterations: 0,
-            duration_ms: 0,
-            capped_rules: Vec::new(),
-            pending_rules: Vec::new(),
-            evaluation_time: None,
-            index: Some(Box::new(tally)),
-        });
-    }
+/// Report in the tracker's reasoning slot that a reasoning index answered:
+/// the index, the data its generation was computed from (`view`, the
+/// generation's view), and where the `settled` reasoning's stored rules come
+/// from when not the graph it reads. Not the rule set or its rules: naming
+/// them means loading the rules, which an index answers without. A caller
+/// under a view policy (`restricted`) is shown what a query-time run shows it.
+fn record_served(
+    tracker: Option<&Tracker>,
+    view: &GraphDb,
+    settled: &fluree_db_query::ir::ReasoningConfig,
+    restricted: bool,
+    tally: fluree_db_core::ReasoningIndexTally,
+) {
+    let Some(tracker) = tracker.filter(|tracker| tracker.is_enabled()) else {
+        return;
+    };
+    let reasoning = fluree_db_core::ReasoningTally {
+        capped: false,
+        capped_reason: None,
+        derived_facts: Some(0),
+        iterations: Some(0),
+        duration_ms: 0,
+        capped_rules: Vec::new(),
+        pending_rules: Vec::new(),
+        evaluation_time: None,
+        rules_fired: Default::default(),
+        rule_set: None,
+        rules: Vec::new(),
+        rules_source: fluree_db_query::execute::rules_source_tally(settled, view.as_graph_db_ref()),
+        data: Some(fluree_db_core::ReasoningDataTally {
+            ledger: view.snapshot.ledger_id.to_string(),
+            t: tally.basis_t,
+            commit_id: Some(tally.basis_commit.clone()),
+        }),
+        index: Some(Box::new(tally)),
+    };
+    tracker.record_reasoning(if restricted {
+        reasoning.for_restricted_view()
+    } else {
+        reasoning
+    });
 }
