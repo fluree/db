@@ -8747,6 +8747,11 @@ fn assert_refused<T: std::fmt::Debug>(
 ) {
     let err = result.expect_err(what);
     assert_eq!(err.status_code(), 400, "{what}: {err}");
+    assert_eq!(
+        err.error_type(),
+        "err:query/ReasoningRefused",
+        "{what}: {err}"
+    );
     assert!(err.to_string().contains(needle), "{what}: {err}");
 }
 
@@ -9240,6 +9245,11 @@ fn assert_caller_forced<T: std::fmt::Debug>(
 ) {
     let err = result.expect_err(what);
     assert_eq!(err.status_code(), 400, "{what}: {err}");
+    assert_eq!(
+        err.error_type(),
+        "err:query/ReasoningRefused",
+        "{what}: {err}"
+    );
     let msg = err.to_string();
     assert!(
         msg.contains(CALLER_FORCED) && msg.contains(asked),

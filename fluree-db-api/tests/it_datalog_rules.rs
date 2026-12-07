@@ -1160,6 +1160,7 @@ async fn datalog_query_time_rules_refused_under_non_root_policy() {
         .await
         .expect_err("query-time rules under a non-root view policy are refused");
     assert_eq!(err.status_code(), 400, "{err}");
+    assert_eq!(err.error_type(), "err:query/ReasoningRefused", "{err}");
     let msg = err.to_string();
     assert!(
         msg.contains("query-time datalog rules need an unrestricted view"),

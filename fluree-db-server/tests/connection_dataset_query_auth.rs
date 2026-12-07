@@ -446,8 +446,9 @@ async fn rules_from_ledger_policy_is_applied_on_every_surface() {
             continue;
         }
         let (status, body) = send(&app, &probe, &read).await;
-        // An alias's failure is reported in the envelope's body.
-        let expected = if probe.uri.ends_with("multi-query") {
+        // An alias's failure is reported in the envelope's body, untyped.
+        let alias = probe.uri.ends_with("multi-query");
+        let expected = if alias {
             status
         } else {
             StatusCode::BAD_REQUEST
@@ -455,6 +456,11 @@ async fn rules_from_ledger_policy_is_applied_on_every_surface() {
         assert_eq!(status, expected, "{}: {body}", probe.what);
         assert!(
             body.contains("rules named with rulesFrom need an unrestricted view"),
+            "{}: {status} {body}",
+            probe.what
+        );
+        assert!(
+            alias || body.contains("err:query/ReasoningRefused"),
             "{}: {status} {body}",
             probe.what
         );

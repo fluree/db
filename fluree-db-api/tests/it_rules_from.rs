@@ -1397,6 +1397,7 @@ async fn a_rules_ledgers_policy_is_read_again_where_another_ledger_holds_it() {
         .await
         .expect_err("the caller is restricted on R now");
     assert_eq!(err.status_code(), 400, "{err}");
+    assert_eq!(err.error_type(), "err:query/ReasoningRefused", "{err}");
     assert!(
         err.to_string()
             .contains("rules named with rulesFrom need an unrestricted view"),
@@ -1437,6 +1438,7 @@ async fn rules_from_is_refused_where_query_time_rules_are() {
         .await
         .expect_err("rulesFrom under a non-root view policy");
     assert_eq!(err.status_code(), 400, "{err}");
+    assert_eq!(err.error_type(), "err:query/ReasoningRefused", "{err}");
     assert!(
         err.to_string()
             .contains("rules named with rulesFrom need an unrestricted view"),
@@ -1485,6 +1487,11 @@ async fn rules_from_is_refused_where_query_time_rules_are() {
     for identity in [Some("did:key:other"), None] {
         let err = candidates_as(identity).await.expect_err("denied");
         assert_eq!(err.status_code(), 400, "{identity:?}: {err}");
+        assert_eq!(
+            err.error_type(),
+            "err:query/ReasoningRefused",
+            "{identity:?}: {err}"
+        );
         assert!(
             err.to_string()
                 .contains("does not allow rules named with rulesFrom for this request"),
@@ -1566,6 +1573,11 @@ async fn rules_from_is_refused_where_the_rules_ledger_restricts_the_caller() {
     for (err, surface) in refusals.into_iter().zip(["JSON-LD", "SPARQL"]) {
         let err = err.unwrap_or_else(|| panic!("{surface}: the closed ledger's rules ran"));
         assert_eq!(err.status_code(), 400, "{surface}: {err}");
+        assert_eq!(
+            err.error_type(),
+            "err:query/ReasoningRefused",
+            "{surface}: {err}"
+        );
         assert!(
             err.to_string()
                 .contains("rules named with rulesFrom need an unrestricted view"),

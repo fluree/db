@@ -355,6 +355,11 @@ async fn a_requested_time_is_refused_where_the_reasoning_is_forced() {
     ] {
         let err = result.unwrap_or_else(|| panic!("{what}: the requested time set the clock"));
         assert_eq!(err.status_code(), 400, "{what}: {err}");
+        assert_eq!(
+            err.error_type(),
+            "err:query/ReasoningRefused",
+            "{what}: {err}"
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("this ledger's config sets the reasoning for this request")
@@ -377,6 +382,7 @@ async fn a_requested_time_is_refused_where_the_reasoning_is_forced() {
         .await
         .expect_err("the requested time under the caller's Force wrapper");
     assert_eq!(err.status_code(), 400, "{err}");
+    assert_eq!(err.error_type(), "err:query/ReasoningRefused", "{err}");
     let msg = err.to_string();
     assert!(
         msg.contains("fixed by the application serving it")

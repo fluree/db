@@ -2897,7 +2897,7 @@ impl CallerRules {
 /// data, whatever a caller's policy hides, so they are no policy-safe path
 /// for a restricted caller, only one an administrator may choose.
 pub(crate) fn query_time_rules_under_policy(rules: CallerRules) -> ApiError {
-    ApiError::invalid_query(format!(
+    ApiError::ReasoningRefused(format!(
         "{} need an unrestricted view: under a view policy, a caller-supplied rule could \
          derive a visible fact from data the policy hides. Query without a policy, or ask \
          an administrator to {}",
@@ -2910,7 +2910,7 @@ pub(crate) fn query_time_rules_under_policy(rules: CallerRules) -> ApiError {
 /// brings under a view policy, saying `why` it decides what a restricted
 /// caller sees: the same refusal family as query-time rules under policy.
 pub(crate) fn reasoning_input_under_policy(setting: &str, why: &str) -> ApiError {
-    ApiError::invalid_query(format!(
+    ApiError::ReasoningRefused(format!(
         "a query's {setting} needs an unrestricted view: under a view policy, {why}. Leave \
          it out of the query, or query without a policy"
     ))
@@ -2921,7 +2921,7 @@ pub(crate) fn reasoning_input_under_policy(setting: &str, why: &str) -> ApiError
 /// override control that denies it). Query-time rules were dropped without a
 /// word, too.
 pub(crate) fn query_time_rules_not_allowed(rules: CallerRules) -> ApiError {
-    ApiError::invalid_query(format!(
+    ApiError::ReasoningRefused(format!(
         "this ledger's config does not allow {} for this request \
          (f:allowQueryTimeRules false). Ask with an identity its override control allows, \
          or ask an administrator to {}",
@@ -2942,7 +2942,7 @@ fn reasoning_set_by_config(config: &fluree_db_query::ir::ReasoningModes, asked: 
     } else {
         modes.join(", ")
     };
-    ApiError::invalid_query(format!(
+    ApiError::ReasoningRefused(format!(
         "this ledger's config sets the reasoning for this request (f:reasoningModes {modes}, \
          under an f:overrideControl that does not allow this request to change it), so a \
          query cannot {asked}. Leave it out of the query, or ask with an identity the \
@@ -2959,7 +2959,7 @@ fn reasoning_set_by_config(config: &fluree_db_query::ir::ReasoningModes, asked: 
 /// went with them, and a query reading what they derive came back as if
 /// they had derived nothing.
 fn reasoning_set_by_caller(asked: &str) -> ApiError {
-    ApiError::invalid_query(format!(
+    ApiError::ReasoningRefused(format!(
         "the reasoning for this request is fixed by the application serving it (a Force \
          reasoning wrapper on the view), so a query cannot {asked}. Leave it out of the query"
     ))
@@ -2973,7 +2973,7 @@ fn datalog_not_allowed(by_rules: Option<CallerRules>) -> ApiError {
     let how = by_rules.map_or(String::new(), |rules| {
         format!(" ({})", rules.turn_on_datalog())
     });
-    ApiError::invalid_query(format!(
+    ApiError::ReasoningRefused(format!(
         "this ledger's config does not allow a query to turn on reasoning mode 'datalog'{how} \
          for this request (f:datalogEnabled false, under an f:overrideControl that does not \
          allow this request to change it). Leave it out of the query, or ask with an \

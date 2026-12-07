@@ -244,6 +244,11 @@ async fn a_restricted_caller_may_not_set_the_reasoning_time() {
             Err(err) => err,
         };
         assert_eq!(err.status_code(), 400, "{surface}: {err}");
+        assert_eq!(
+            err.error_type(),
+            "err:query/ReasoningRefused",
+            "{surface}: {err}"
+        );
         assert!(
             err.to_string()
                 .contains("a query's reasoningTime needs an unrestricted view"),
@@ -395,6 +400,11 @@ async fn a_restricted_caller_may_not_set_the_reasoning_budget() {
             Err(err) => err,
         };
         assert_eq!(err.status_code(), 400, "{surface}: {err}");
+        assert_eq!(
+            err.error_type(),
+            "err:query/ReasoningRefused",
+            "{surface}: {err}"
+        );
         assert!(
             err.to_string()
                 .contains("a query's reasoningBudget needs an unrestricted view"),
@@ -549,6 +559,11 @@ async fn a_restricted_caller_may_not_bring_an_inline_ontology() {
             Err(err) => err,
         };
         assert_eq!(err.status_code(), 400, "{what}: {err}");
+        assert_eq!(
+            err.error_type(),
+            "err:query/ReasoningRefused",
+            "{what}: {err}"
+        );
         assert!(
             err.to_string()
                 .contains("a query's inline ontology needs an unrestricted view"),
