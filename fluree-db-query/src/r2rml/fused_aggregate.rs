@@ -33,6 +33,7 @@ use crate::binding::{Batch, Binding, BindingRow};
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::eval::PreparedBoolExpression;
+use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
 use crate::ir::grouping::{AggregateFn, Grouping, InputSemantics};
 use crate::ir::{Expression, Function, GraphName, Pattern, Query, R2rmlPattern};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
@@ -67,7 +68,19 @@ use std::sync::Arc;
 enum NumKind {
     Decimal,
     Integer,
+    /// `xsd:int`: an integer where the cell fits 32 bits. A cell past them is
+    /// no number as that term, and the fold leaves its row to the generic
+    /// pipeline.
+    Int,
     Double,
+    /// `xsd:float`: summed as doubles, each the double a float is held as.
+    Float,
+}
+
+impl NumKind {
+    fn is_floating(self) -> bool {
+        matches!(self, NumKind::Double | NumKind::Float)
+    }
 }
 
 /// Classify an object map's declared datatype IRI into a fold kind, or `None`
@@ -77,10 +90,14 @@ fn numeric_kind(datatype: Option<&str>) -> Option<NumKind> {
     let dt = datatype?;
     if dt == xsd::DECIMAL {
         Some(NumKind::Decimal)
-    } else if dt == xsd::INTEGER || dt == xsd::LONG || dt == xsd::INT {
+    } else if dt == xsd::INTEGER || dt == xsd::LONG {
         Some(NumKind::Integer)
-    } else if dt == xsd::DOUBLE || dt == xsd::FLOAT {
+    } else if dt == xsd::INT {
+        Some(NumKind::Int)
+    } else if dt == xsd::DOUBLE {
         Some(NumKind::Double)
+    } else if dt == xsd::FLOAT {
+        Some(NumKind::Float)
     } else {
         None
     }
@@ -130,27 +147,79 @@ fn minmax_should_replace(is_max: bool, ord: std::cmp::Ordering) -> bool {
     }
 }
 
-/// Whether the bare-COUNT manifest shortcut is eligible for a resolved fused plan:
-/// exactly one `CountRows` fold, no GROUP BY, no FILTER, and no folded
-/// constant-object constraints. The Iceberg manifest `record_count` sum cannot see
-/// per-row FILTER/constraint matches or per-group partitions, so anything else must
-/// fall through to the scan-fold (which applies them). This is the D-c5 soundness
-/// line for item 9b in particular: a constraint-bearing COUNT (e.g. `isCurrent
-/// true`) MUST decline the delete-blind shortcut and count matching rows in the
-/// fold instead. Extracted as a pure predicate so the decline invariant is
-/// DIRECTLY unit-tested, not only verified by inspection (R-1522 verified it that
-/// way). `filter_present` is passed as a bool because a `FilterPlan` needs a live
-/// `LedgerSnapshot` to build — the shortcut only ever cares about its presence.
+/// Whether a resolved fused plan may take its answer from the provider's row
+/// count: exactly one `CountRows` fold, no GROUP BY, and every row condition
+/// (constant-object constraints and FILTER) restated as an equality on a cell
+/// (`counted_where`; empty for a bare COUNT). A record count sees neither
+/// per-group partitions nor a per-row match it was not given, so anything
+/// else falls through to the scan-fold, which applies them: a count that
+/// carries a condition the provider was not told is the over-count this
+/// predicate exists to rule out.
 fn count_shortcut_eligible(
-    filter_present: bool,
+    counted_where: Option<&[crate::r2rml::ScanFilter]>,
     group_cols: &[GroupCol],
-    fact_constraints: &[ResolvedConstraint],
     folds: &[Fold],
 ) -> bool {
-    !filter_present
-        && group_cols.is_empty()
-        && fact_constraints.is_empty()
-        && matches!(folds, [Fold::CountRows])
+    counted_where.is_some() && group_cols.is_empty() && matches!(folds, [Fold::CountRows])
+}
+
+/// How a row condition compares a term with its value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Equality {
+    /// A FILTER's `=`: the term is a value of the literal's own type, and
+    /// equal to it.
+    OfValues,
+    /// A constant object: the term's text reads as the value, whatever its
+    /// type (`rdf_term_eq_object_constant_cached`).
+    OfText,
+}
+
+/// What a term of `om` equal to `value` says of the cell it is read from, as
+/// the filter a provider counts by: the cell, where it is of the value's own
+/// kind, equals it. `None` for a map or a value an equality says anything
+/// else of.
+///
+/// A cell's text is its value under any of these datatypes, so a constant
+/// object matches it by that text. A FILTER compares the term: with no
+/// `rr:datatype` that is a string whatever the cell is, which equals a string
+/// and no number or date; and an integer is a number only as a type wide
+/// enough to hold it. A cell of another kind is the provider's to decline.
+fn equal_cell(
+    om: &ObjectMap,
+    value: &crate::r2rml::ScanValue,
+    equality: Equality,
+) -> Option<crate::r2rml::ScanFilter> {
+    use crate::r2rml::ScanValue;
+    use fluree_vocab::xsd;
+    let ObjectMap::Column {
+        column,
+        datatype,
+        language: None,
+        term_type: TermType::Literal,
+    } = om
+    else {
+        return None;
+    };
+    let by_text = equality == Equality::OfText;
+    let equal_as_held = match (value, datatype.as_deref()) {
+        (ScanValue::Str(_), None | Some(xsd::STRING)) => true,
+        (ScanValue::Int(_) | ScanValue::Date(_), None) => by_text,
+        (ScanValue::Int(n), Some(datatype)) => match datatype {
+            xsd::INTEGER | xsd::LONG => true,
+            xsd::INT => by_text || i32::try_from(*n).is_ok(),
+            xsd::SHORT => by_text || i16::try_from(*n).is_ok(),
+            xsd::BYTE => by_text || i8::try_from(*n).is_ok(),
+            _ => false,
+        },
+        (ScanValue::Date(_), Some(xsd::DATE)) => true,
+        _ => false,
+    };
+    equal_as_held.then(|| crate::r2rml::ScanFilter {
+        column: column.clone(),
+        op: crate::r2rml::ScanCmpOp::Eq,
+        value: value.clone(),
+        datatype: None,
+    })
 }
 
 /// How to read a numeric column value as an exact decimal during native
@@ -159,6 +228,8 @@ fn count_shortcut_eligible(
 enum DecKind {
     Decimal,
     Integer,
+    /// `xsd:int`; see [`NumKind::Int`].
+    Int,
 }
 
 /// An exact fixed-point decimal `val * 10^-scale`, mirroring BigDecimal's
@@ -314,6 +385,15 @@ fn eval_dec(expr: &Expression, vars: &[(VarId, Option<Dec>)]) -> DecEval {
     }
 }
 
+/// Whether the cell is an integer past what `kind`'s datatype holds: no
+/// number as its term, so no operand the fold can read.
+fn past_width(col: Option<&Column>, kind: DecKind, row: usize) -> bool {
+    let (DecKind::Int, Some(Column::Int64(values))) = (kind, col) else {
+        return false;
+    };
+    matches!(values.get(row), Some(Some(v)) if i32::try_from(*v).is_err())
+}
+
 /// Read a numeric column's value at a row as an exact decimal.
 fn read_dec(col: Option<&Column>, kind: DecKind, row: usize) -> Option<Dec> {
     let col = col?;
@@ -455,25 +535,6 @@ pub fn detect_fused_r2rml_aggregate(query: &Query) -> Option<FusedAggregatePlan>
         }
     }
 
-    // Cost guard: an explicit SPARQL `FILTER` is only fused alongside a GROUP BY.
-    // There the fused path's win (skipping the subject + the many grouped/aggregated
-    // columns) dwarfs the per-row filter eval. For a filtered single aggregate the
-    // normal pipeline's file pruning + vectorized filter is faster, so decline.
-    //
-    // F1 NOTE (the q038 class): this guard is NOT what declines the ungrouped
-    // filtered COUNT `SELECT (COUNT(*)) WHERE { ?s a edw:Customer ; edw:isCurrent
-    // true }`. A constant-object triple stays a `Pattern::Triple` (SPARQL lowering
-    // never desugars `edw:isCurrent true` to `?v` + `FILTER(?v = true)`), so `filter`
-    // is `None` here and this guard does not fire — q038 is ADMITTED. Its decline is
-    // downstream, at the single-`[R2rml]` shape gate in `resolve_at_open`, because
-    // the rewrite splits its class + const-object members into separate scans;
-    // `combine_constrained_class_scan` recombines them. This guard remains for a
-    // genuine residual FILTER (`?s edw:score ?v . FILTER(?v > 100)`), where the
-    // cost argument above still holds.
-    if filter.is_some() && group_by.is_empty() {
-        return None;
-    }
-
     // Every aggregate must be a column fold this operator supports.
     let mut aggregates = Vec::with_capacity(aggregation.aggregates.len());
     for spec in aggregation.aggregates.iter() {
@@ -550,6 +611,20 @@ enum Fold {
     MinMax { index: usize },
 }
 
+impl Fold {
+    /// Whether the fold's result is the same whatever order its rows come
+    /// in: a count, or a sum or average kept exactly. A floating sum rounds
+    /// as it goes, and which of two terms that compare equal a MIN or MAX
+    /// keeps is the first it met.
+    fn ignores_row_order(&self) -> bool {
+        match self {
+            Fold::CountRows | Fold::CountColumn(_) | Fold::NumericExpr { .. } => true,
+            Fold::Numeric { kind, .. } => !kind.is_floating(),
+            Fold::MinMax { .. } => false,
+        }
+    }
+}
+
 /// Running accumulator for one [`Fold`], mutated per batch in `next_batch`.
 enum Acc {
     Count(u64),
@@ -599,7 +674,7 @@ impl Acc {
                 is_avg: *is_avg,
             },
             Fold::Numeric {
-                kind: NumKind::Double,
+                kind: NumKind::Double | NumKind::Float,
                 is_avg,
                 ..
             } => Acc::Double {
@@ -638,13 +713,13 @@ impl Acc {
                 Acc::Exact {
                     sum, scale, count, ..
                 },
-                Fold::Numeric { .. },
+                Fold::Numeric { kind, .. },
             ) => match col {
-                Some(c) => accumulate_exact_row(c, row, sum, scale, count),
+                Some(c) => accumulate_exact_row(c, *kind == NumKind::Int, row, sum, scale, count),
                 None => true,
             },
-            (Acc::Double { sum, count, .. }, Fold::Numeric { .. }) => match col {
-                Some(c) => accumulate_double_row(c, row, sum, count),
+            (Acc::Double { sum, count, .. }, Fold::Numeric { kind, .. }) => match col {
+                Some(c) => accumulate_double_row(c, *kind == NumKind::Float, row, sum, count),
                 None => true,
             },
             _ => true,
@@ -704,8 +779,13 @@ impl Acc {
 /// the cell does not parse as a decimal — and the caller falls back to the
 /// BigDecimal pipeline, which computes the row or poisons the group as the
 /// generic lane would. A null cell is a legitimate drop and returns `true`.
+///
+/// So is a row left to that pipeline whose cell is no number as its term: an
+/// integer past 32 bits where the datatype is `xsd:int` (`as_int`), and a cell
+/// of a kind that is not a number's at all.
 fn accumulate_exact_row(
     col: &Column,
+    as_int: bool,
     row: usize,
     sum: &mut i128,
     scale: &mut i64,
@@ -722,7 +802,7 @@ fn accumulate_exact_row(
     match col {
         Column::Decimal {
             values, scale: s, ..
-        } => {
+        } if !as_int => {
             *scale = *s as i64;
             match values.get(row) {
                 Some(Some(v)) => add(sum, count, *v),
@@ -730,13 +810,18 @@ fn accumulate_exact_row(
             }
         }
         Column::Int64(values) => match values.get(row) {
+            Some(Some(v)) if as_int && i32::try_from(*v).is_err() => false,
             Some(Some(v)) => add(sum, count, *v as i128),
             _ => true,
         },
-        Column::Int32(values) | Column::Date(values) => match values.get(row) {
+        Column::Int32(values) => match values.get(row) {
             Some(Some(v)) => add(sum, count, *v as i128),
             _ => true,
         },
+        _ if col.is_null(row) => true,
+        // A decimal, a float or text is a 32-bit integer only where its
+        // text is one; which it is, the generic pipeline decides.
+        _ if as_int => false,
         // The declared datatype is exact but the physical column is not: a
         // double (SQLite `NUMERIC` behind the bridge) or text (a CSV-shaped
         // table). The generic path converts each value, so the fold must too —
@@ -761,7 +846,8 @@ fn accumulate_exact_row(
             Some(Some(text)) => accumulate_lexical(text, sum, scale, count),
             _ => true,
         },
-        _ => true,
+        // A boolean, a date, a timestamp: no number.
+        _ => false,
     }
 }
 
@@ -828,43 +914,94 @@ fn add_exact(d: BigDecimal, sum: &mut i128, scale: &mut i64, count: &mut u64) ->
 /// Add one row's floating value to the accumulator. NaN and the infinities are
 /// summed and counted like any other double, as the standard aggregate pipeline
 /// does: SUM is `op:numeric-add` (SPARQL 1.1 §18.5.1.3), so a NaN member makes
-/// the sum NaN. A physical exact column under a double datatype converts, as
-/// the generic path does; a text cell is read as the generic path reads an
-/// `xsd:double` string, with the XSD lexical parser (and the `inf`/`-inf`
-/// text of earlier imports). Returns `false` for a text cell that is not such
-/// a form, and the caller re-runs on the generic pipeline, which decides it.
-fn accumulate_double_row(col: &Column, row: usize, sum: &mut f64, count: &mut u64) -> bool {
-    if let Column::String(values) = col {
-        let Some(text) = values.get(row).and_then(|o| o.as_deref()) else {
-            return true;
-        };
-        let Some(v) = fluree_graph_ir::parse_xsd_double(text)
-            .or_else(|| crate::eval::legacy_import_infinity(text))
-        else {
-            return false;
-        };
-        *sum += v;
-        *count += 1;
-        return true;
+/// the sum NaN. The value is that of the cell's term ([`floating_term`]).
+/// Returns `false` for a cell whose term is not worked out here, and the
+/// caller re-runs on the generic pipeline, which decides it.
+fn accumulate_double_row(
+    col: &Column,
+    as_float: bool,
+    row: usize,
+    sum: &mut f64,
+    count: &mut u64,
+) -> bool {
+    match floating_term(col, as_float, row) {
+        Some(Some(v)) => {
+            *sum += v;
+            *count += 1;
+            true
+        }
+        Some(None) => true,
+        None => false,
     }
-    let v: Option<f64> = match col {
-        Column::Float64(values) => values.get(row).copied().flatten(),
-        Column::Float32(values) => values.get(row).copied().flatten().map(f64::from),
-        Column::Int64(values) => values.get(row).copied().flatten().map(|i| i as f64),
-        Column::Int32(values) => values.get(row).copied().flatten().map(f64::from),
-        Column::Decimal { values, scale, .. } => values
+}
+
+/// The value of the term a floating datatype makes of a cell, `xsd:float`
+/// when `as_float` and `xsd:double` otherwise: `Some(None)` for a null, and
+/// `None` where the value is not worked out here.
+///
+/// The term is read from the cell's text. A double reads the double nearest
+/// it, which for a single-precision cell is not the cell widened: `0.1`, where
+/// the cell is `0.100000001490116`. A float reads the float nearest it, and is
+/// held as the double nearest that float's own text. A text cell is read with
+/// the XSD lexical parser (and, as a double, the `inf`/`-inf` text of earlier
+/// imports).
+fn floating_term(col: &Column, as_float: bool, row: usize) -> Option<Option<f64>> {
+    use fluree_graph_ir::{double_from_float_text, float_as_stored_double, float_from_double};
+    // A float reads its float from the text a double prints as.
+    let of_double = |v: f64| match as_float {
+        true => float_as_stored_double(float_from_double(v)),
+        false => v,
+    };
+    // An integer converts to the float, or the double, nearest it.
+    let of_integer = |i: i64| match as_float {
+        true => float_as_stored_double(i as f32),
+        false => i as f64,
+    };
+    let cell = match col {
+        Column::String(values) => {
+            let Some(text) = values.get(row).and_then(|o| o.as_deref()) else {
+                return Some(None);
+            };
+            return match as_float {
+                true => fluree_graph_ir::parse_xsd_float(text).map(float_as_stored_double),
+                false => fluree_graph_ir::parse_xsd_double(text)
+                    .or_else(|| crate::eval::legacy_import_infinity(text)),
+            }
+            .map(Some);
+        }
+        Column::Float64(values) => values.get(row).copied().flatten().map(of_double),
+        Column::Float32(values) => values.get(row).copied().flatten().map(|f| match as_float {
+            true => float_as_stored_double(f),
+            false => double_from_float_text(f),
+        }),
+        Column::Int64(values) => values.get(row).copied().flatten().map(of_integer),
+        Column::Int32(values) => values
             .get(row)
             .copied()
             .flatten()
-            .map(|u| u as f64 / 10f64.powi(i32::from(*scale))),
-        _ => None,
+            .map(|i| of_integer(i.into())),
+        Column::Decimal { values, scale, .. } => match values.get(row).copied().flatten() {
+            None => None,
+            // A quotient of two doubles that are exact is the double nearest
+            // the decimal, and prints as the decimal when that has no more
+            // digits than a double keeps.
+            Some(unscaled)
+                if unscaled.unsigned_abs() <= FIFTEEN_DIGITS && (0..=22).contains(scale) =>
+            {
+                Some(of_double(unscaled as f64 / 10f64.powi(i32::from(*scale))))
+            }
+            Some(_) => return None,
+        },
+        _ if col.is_null(row) => None,
+        // A boolean, a date, a timestamp: no number.
+        _ => return None,
     };
-    if let Some(v) = v {
-        *sum += v;
-        *count += 1;
-    }
-    true
+    Some(cell)
 }
+
+/// The largest unscaled value of fifteen digits: a double keeps that many of
+/// any decimal.
+const FIFTEEN_DIGITS: u128 = 999_999_999_999_999;
 
 /// A GROUP BY key column: which table column, how to read it, and the encoded
 /// datatype Sid for the output key binding.
@@ -1039,40 +1176,234 @@ enum KeySource {
     Dim { resolver: usize, slot: usize },
 }
 
-/// Insert a dim join-key → group-keys mapping for the fused-aggregate FK chain,
-/// declining (returns `false`) on a CONFLICTING duplicate — the same dim join-key
-/// mapping to *different* group-keys. There the generic pipeline (the reference
-/// semantics) gives the dim subject two attribute triples, so a joined fact row
-/// legitimately lands in two groups, while this single-value probe keeps one and
-/// silently under-counts; the caller must fall back (`Ok(None)`). Equal-value
-/// duplicates also decline — the fan-out under-counts even when the group-keys
-/// agree. Reachable via this stack's own #1450
-/// unverified subject-keys / name-based FK inference / hand-written mappings — SF01
-/// dims have unique PKs so the corpus can't catch it, hence a checked invariant
-/// rather than the old `last-wins` comment.
-fn insert_dim_gkeys(
-    map: &mut std::collections::HashMap<Vec<String>, Vec<GKey>>,
-    key: Vec<String>,
-    gkeys: Vec<GKey>,
-) -> bool {
-    // The FK→GKey map assumes the parent JOIN KEY is UNIQUE — true for a proper
-    // star schema (the RefObjectMap's parent columns are the dim's surrogate PK),
-    // but NOT guaranteed for a hand-written mapping whose parent columns are a
-    // non-key subset. A duplicate parent join key means the materialized inner
-    // join FANS OUT (one fact row matches multiple dim rows), which a single-entry
-    // per-key map cannot represent: conflicting group attrs would mis-attribute
-    // (last-wins), and even EQUAL group attrs would UNDER-COUNT the fan-out. So any
-    // duplicate parent key DECLINES the fused plan (caller returns `Ok(None)` →
-    // materialize), the conservative posture the whole operator takes when a shape
-    // is outside what it can fold soundly. Returns `false` on any duplicate (was
-    // previously `true` for an equal-value duplicate — that "harmless" case is a
-    // latent fan-out under-count, so it now declines too).
-    match map.get(&key) {
-        Some(_) => false,
-        None => {
-            map.insert(key, gkeys);
-            true
+/// A dimension's join key → the group-key tuple its row gives a fact row that
+/// refers to it.
+///
+/// A key is matched as the text of its columns' cells (`get_join_key_from_batch`),
+/// which is how the generic join matches it. Where the key is one integer
+/// column it is held as the integer instead — an integer's text is its own,
+/// so the two match the same rows — with each distinct tuple held once: a
+/// million customers in two countries are a million integers and two tuples,
+/// not a million strings and a million copies.
+enum DimLookup {
+    Int(IntLookup),
+    Text(std::collections::HashMap<Vec<String>, Vec<GKey>>),
+}
+
+#[derive(Default)]
+struct IntLookup {
+    /// Key → its tuple's place in `tuples`.
+    keys: std::collections::HashMap<i64, u32, std::hash::BuildHasherDefault<FxHasher>>,
+    tuples: Vec<Vec<GKey>>,
+    /// Each tuple's place, while they stay few: dropped past
+    /// [`INTERNED_TUPLES`], after which a tuple is held once per key.
+    places: Option<std::collections::HashMap<Vec<GKey>, u32>>,
+}
+
+/// Past this many distinct tuples a dimension's rows mostly differ, and
+/// telling a repeat costs more than it saves.
+const INTERNED_TUPLES: usize = 4096;
+
+/// A lookup key as one row gives it.
+enum DimKey {
+    Int(i64),
+    Text(Vec<String>),
+}
+
+/// The integer `text` is the text of, if it is one: `"07"` and `"+7"` are
+/// keys of their own, which no integer cell renders as.
+fn integer_of_text(text: &str) -> Option<i64> {
+    let n: i64 = text.parse().ok()?;
+    (n.to_string() == text).then_some(n)
+}
+
+/// The integer a cell of an integer column holds; `None` for a null, or a
+/// column of another type.
+fn integer_cell(col: &Column, row: usize) -> Option<i64> {
+    match col {
+        Column::Int64(values) => values.get(row).copied().flatten(),
+        Column::Int32(values) => values.get(row).copied().flatten().map(i64::from),
+        _ => None,
+    }
+}
+
+/// How one batch gives a lookup's key: the column itself where the key is one
+/// integer column, and the columns' text otherwise.
+struct KeyColumns<'b> {
+    names: &'b [String],
+    batch: &'b ColumnBatch,
+    integer: Option<&'b Column>,
+}
+
+impl<'b> KeyColumns<'b> {
+    fn of(names: &'b [String], batch: &'b ColumnBatch) -> Self {
+        let integer = match names {
+            [name] => batch
+                .column_by_name(name)
+                .filter(|col| matches!(col, Column::Int64(_) | Column::Int32(_))),
+            _ => None,
+        };
+        Self {
+            names,
+            batch,
+            integer,
         }
+    }
+
+    /// The row's key; `None` where a key column is null.
+    fn at(&self, row: usize) -> Option<DimKey> {
+        match self.integer {
+            Some(col) => integer_cell(col, row).map(DimKey::Int),
+            None => get_join_key_from_batch(self.names, self.batch, row).map(DimKey::Text),
+        }
+    }
+}
+
+impl DimLookup {
+    /// Empty, and by integer until a key that is not one arrives.
+    fn new() -> Self {
+        Self::Int(IntLookup {
+            places: Some(Default::default()),
+            ..Default::default()
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Int(by_integer) => by_integer.keys.len(),
+            Self::Text(by_text) => by_text.len(),
+        }
+    }
+
+    fn get(&self, key: &DimKey) -> Option<&[GKey]> {
+        match (self, key) {
+            (Self::Int(by_integer), DimKey::Int(n)) => by_integer.get(*n),
+            (Self::Int(by_integer), DimKey::Text(text)) => by_integer.get_text(text),
+            (Self::Text(by_text), DimKey::Text(text)) => by_text.get(text).map(Vec::as_slice),
+            (Self::Text(by_text), DimKey::Int(n)) => {
+                by_text.get(&[n.to_string()][..]).map(Vec::as_slice)
+            }
+        }
+    }
+
+    /// Hold `gkeys` for `key`, unless the key is held already: `false` then,
+    /// with nothing changed.
+    ///
+    /// The lookup assumes the parent JOIN KEY is UNIQUE — true for a proper
+    /// star schema (the RefObjectMap's parent columns are the dim's surrogate
+    /// PK), but NOT guaranteed for a hand-written mapping whose parent columns
+    /// are a non-key subset. A duplicate parent join key means the
+    /// materialized inner join FANS OUT (one fact row matches multiple dim
+    /// rows), which one entry per key cannot represent: conflicting group
+    /// attrs would mis-attribute, and even EQUAL group attrs would UNDER-COUNT
+    /// the fan-out. A caller folding attributes declines the fused plan on
+    /// `false` (→ the generic pipeline).
+    fn insert_new(&mut self, key: DimKey, gkeys: Vec<GKey>) -> bool {
+        if self.get(&key).is_some() {
+            return false;
+        }
+        match (&mut *self, key) {
+            (Self::Int(by_integer), DimKey::Int(n)) => {
+                let place = by_integer.place_of(gkeys);
+                by_integer.keys.insert(n, place);
+            }
+            (Self::Text(by_text), DimKey::Text(text)) => {
+                by_text.insert(text, gkeys);
+            }
+            (Self::Text(by_text), DimKey::Int(n)) => {
+                by_text.insert(vec![n.to_string()], gkeys);
+            }
+            (Self::Int(by_integer), DimKey::Text(text)) => {
+                let mut by_text: std::collections::HashMap<Vec<String>, Vec<GKey>> = by_integer
+                    .keys
+                    .iter()
+                    .map(|(n, place)| {
+                        (
+                            vec![n.to_string()],
+                            by_integer.tuples[*place as usize].clone(),
+                        )
+                    })
+                    .collect();
+                by_text.insert(text, gkeys);
+                *self = Self::Text(by_text);
+            }
+        }
+        true
+    }
+
+    /// As built: what only the build used is let go.
+    fn built(mut self) -> Arc<Self> {
+        if let Self::Int(by_integer) = &mut self {
+            by_integer.places = None;
+            by_integer.tuples.shrink_to_fit();
+        }
+        Arc::new(self)
+    }
+
+    /// The tuple for the key a fact row holds in `fk_cols`; `None` where a key
+    /// column is null or the dimension holds no such key. `integer` is the
+    /// batch's key column where [`Self::integer_fact_key`] found one;
+    /// `scratch` is reused for a key read as text.
+    fn probe(
+        &self,
+        integer: Option<&Column>,
+        fk_cols: &[String],
+        batch: &ColumnBatch,
+        row: usize,
+        scratch: &mut Vec<String>,
+    ) -> Option<&[GKey]> {
+        if let (Self::Int(by_integer), Some(col)) = (self, integer) {
+            return by_integer.get(integer_cell(col, row)?);
+        }
+        if !fill_join_key_from_batch(fk_cols, batch, row, scratch) {
+            return None;
+        }
+        match self {
+            Self::Int(by_integer) => by_integer.get_text(scratch),
+            Self::Text(by_text) => by_text.get(scratch.as_slice()).map(Vec::as_slice),
+        }
+    }
+
+    /// The fact batch's key column, where both it and this lookup's keys are
+    /// integers: a probe then reads the cell and builds no text.
+    fn integer_fact_key<'b>(
+        &self,
+        fk_cols: &'b [String],
+        batch: &'b ColumnBatch,
+    ) -> Option<&'b Column> {
+        match self {
+            Self::Int(_) => KeyColumns::of(fk_cols, batch).integer,
+            Self::Text(_) => None,
+        }
+    }
+}
+
+impl IntLookup {
+    fn get(&self, key: i64) -> Option<&[GKey]> {
+        let place = *self.keys.get(&key)?;
+        Some(self.tuples[place as usize].as_slice())
+    }
+
+    fn get_text(&self, key: &[String]) -> Option<&[GKey]> {
+        match key {
+            [text] => self.get(integer_of_text(text)?),
+            _ => None,
+        }
+    }
+
+    fn place_of(&mut self, gkeys: Vec<GKey>) -> u32 {
+        if let Some(place) = self.places.as_ref().and_then(|places| places.get(&gkeys)) {
+            return *place;
+        }
+        let place = self.tuples.len() as u32;
+        match &mut self.places {
+            Some(places) if places.len() < INTERNED_TUPLES => {
+                places.insert(gkeys.clone(), place);
+            }
+            places => *places = None,
+        }
+        self.tuples.push(gkeys);
+        place
     }
 }
 
@@ -1204,6 +1535,10 @@ struct Resolved {
     /// matter only. Dim and membership scans push none: a key's every row
     /// must be seen to tell whether it mints one subject.
     scan_filters: Vec<crate::r2rml::ScanFilter>,
+    /// The row conditions (`filter`, `fact_constraints`) as the equalities on
+    /// cells they are exactly, for a provider to count by; empty where there
+    /// is no condition, `None` where one is anything else.
+    counted_where: Option<Vec<crate::r2rml::ScanFilter>>,
     /// PR-6 + S2: FK→GKey resolvers for dim-sourced GROUP BY keys, indexed by
     /// `KeySource::Dim.resolver`. EMPTY for a single-table plain-column fold (keys read
     /// straight from the scanned fact batch via `group_cols`). ONE entry for a fact⋈dim
@@ -1248,6 +1583,15 @@ struct Resolved {
     /// columns identifying a solution, so the fold folds each solution once.
     /// `None` when every row is a distinct solution.
     dedupe: Option<FoldDedupe>,
+}
+
+impl Resolved {
+    /// Whether the one row an ungrouped fold answers with is the same
+    /// whatever order the table's rows are read in. No slice over it can
+    /// then tell the orders apart, so the scan need keep none.
+    fn answer_ignores_row_order(&self) -> bool {
+        self.group_cols.is_empty() && self.folds.iter().all(Fold::ignores_row_order)
+    }
 }
 
 /// The columns that identify one solution of a fused fold's pattern, read raw
@@ -1394,7 +1738,7 @@ fn put_raw_value(column: &Column, row: usize, out: &mut Vec<u8>) -> bool {
 /// per key, or the build declined).
 /// `Arc`d so ref group keys resolving to the SAME dim on the SAME parent join cols
 /// (e.g. shipTo/billTo → Customer) share one built map, not two (id=3717398042).
-type SharedDimMap = Arc<std::collections::HashMap<Vec<String>, Vec<GKey>>>;
+type SharedDimMap = Arc<DimLookup>;
 
 /// Cache of built [`SharedDimMap`]s keyed by (parent TM IRI, parent join cols), so
 /// the second ref group key to a dim reuses the first's scan + map.
@@ -1515,7 +1859,55 @@ struct FilterPlan {
     /// object maps.
     eval_vars: Arc<[VarId]>,
     encoder: LiteralEncoder,
+    /// The expression as comparisons of single columns with constants, when
+    /// it is nothing but those: where each is exactly a test on the column's
+    /// cells ([`CellFilter`]), no term is built to evaluate it.
+    comparisons: Option<Vec<crate::r2rml::ScanFilter>>,
 }
+
+/// A FILTER as tests on the cells of one batch, for the batches whose columns
+/// are of types the tests are the comparisons on.
+struct CellFilter<'b>(Vec<(&'b Column, crate::r2rml::cells::CellTest)>);
+
+impl<'b> CellFilter<'b> {
+    fn of(plan: &FilterPlan, batch: &'b ColumnBatch) -> Option<Self> {
+        let mut tests = Vec::new();
+        for comparison in plan.comparisons.as_ref()? {
+            let column = batch.column_by_name(&comparison.column)?;
+            let on_cells = crate::r2rml::cells::on_cells(
+                column.field_type(),
+                comparison.datatype.as_deref(),
+                comparison.op,
+                &comparison.value,
+            )
+            .filter(|on_cells| on_cells.exact)?;
+            tests.extend(on_cells.tests.into_iter().map(|test| (column, test)));
+        }
+        Some(Self(tests))
+    }
+
+    fn passes(&self, row: usize) -> Result<bool> {
+        for (column, test) in &self.0 {
+            match test.passes(column, row) {
+                Some(true) => {}
+                Some(false) => return Ok(false),
+                None => {
+                    return Err(QueryError::Internal(
+                        "a cell test met a column of another type".to_string(),
+                    ))
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Routing stamp site: a fused aggregate evaluated its FILTER on cells.
+pub const FUSED_CELL_FILTER_SITE: &str = "fused_aggregate_cell_filter";
+
+/// Routing stamp site: a COUNT of the rows equal to given values was asked of
+/// the provider's row count.
+pub const FUSED_COUNT_WHERE_SITE: &str = "fused_aggregate_count_where";
 
 /// Fused R2RML aggregate operator. Folds COUNT/SUM/AVG aggregates straight from
 /// column batches; falls back to the normal pipeline when its soundness gates
@@ -1855,12 +2247,89 @@ impl FusedR2rmlAggregateOperator {
             }
             eval_objmaps.push(om);
         }
+        let mut compared = Vec::new();
+        let comparisons = super::rewrite::collect_pushdowns(expr, &mut compared)
+            .then(|| {
+                compared
+                    .into_iter()
+                    .map(|(var, op, value)| {
+                        let pushdown = crate::ir::adapters::ScanPushdown { var, op, value };
+                        super::operator::comparison_scan_filter(pattern, tm, &pushdown)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
         Some(FilterPlan {
             prepared: PreparedBoolExpression::new(expr.clone()),
             eval_objmaps,
             eval_vars: Arc::from(eval_vars),
             encoder: LiteralEncoder::build(tm, ctx.active_snapshot),
+            comparisons,
         })
+    }
+
+    /// A fold's row conditions as equalities on cells ([`equal_cell`]), where
+    /// they are nothing else: the rows they keep are then exactly the rows
+    /// whose cells equal the values. `None` where a condition is anything
+    /// more, or its predicate has more than the one column to match by.
+    fn counted_where(
+        pattern: &R2rmlPattern,
+        tm: &TriplesMap,
+        constraints: &[ResolvedConstraint],
+        filter: Option<&Expression>,
+    ) -> Option<Vec<crate::r2rml::ScanFilter>> {
+        let mut equal = Vec::new();
+        for constraint in constraints {
+            let predicate = constraint.pom.predicate_map.as_constant()?;
+            let mapped = tm
+                .predicate_object_maps
+                .iter()
+                .filter(|pom| pom.predicate_map.as_constant() == Some(predicate))
+                .count();
+            let ObjectConstant::Scalar(value) = &constraint.constant else {
+                return None;
+            };
+            let object_map = &constraint.pom.object_map;
+            let value = super::operator::coerce_scalar_for_pushdown(value, object_map)
+                .filter(|_| mapped == 1)?;
+            equal.push(equal_cell(object_map, &value, Equality::OfText)?);
+        }
+        if let Some(expr) = filter {
+            let mut compared = Vec::new();
+            if !super::rewrite::collect_pushdowns(expr, &mut compared) {
+                return None;
+            }
+            for (var, op, value) in compared {
+                if op != crate::r2rml::ScanCmpOp::Eq {
+                    return None;
+                }
+                let object_map = Self::object_map_for_var(pattern, tm, var)?;
+                equal.push(equal_cell(&object_map, &value, Equality::OfValues)?);
+            }
+        }
+        Some(equal)
+    }
+
+    /// The filters a scan of `pattern`'s table takes for a fold with `filter`
+    /// on that table. A fold takes its FILTER from the query rather than from
+    /// the rewrite, so the comparisons the rewrite would have attached to the
+    /// pattern are collected here.
+    fn fold_scan_filters(
+        pattern: &R2rmlPattern,
+        tm: &TriplesMap,
+        filter: Option<&Expression>,
+    ) -> Vec<crate::r2rml::ScanFilter> {
+        let mut pushing = pattern.clone();
+        if let Some(expr) = filter {
+            let mut comparisons = Vec::new();
+            super::rewrite::collect_pushdowns(expr, &mut comparisons);
+            pushing.scan_filters.extend(
+                comparisons
+                    .into_iter()
+                    .map(|(var, op, value)| crate::ir::adapters::ScanPushdown { var, op, value }),
+            );
+        }
+        super::operator::pattern_scan_filters(&pushing, tm)
     }
 
     /// Resolve the single TriplesMap for the rewritten pattern, requiring exactly
@@ -2080,21 +2549,30 @@ impl Operator for FusedR2rmlAggregateOperator {
         // (`Acc::Count(n).finalize()`).
         // The manifest counts rows, so it answers only where every row is a
         // distinct solution.
-        if resolved.dedupe.is_none()
-            && count_shortcut_eligible(
-                resolved.filter.is_some(),
-                &resolved.group_cols,
-                &resolved.fact_constraints,
-                &resolved.folds,
-            )
-        {
+        let counted_where = resolved
+            .counted_where
+            .as_deref()
+            .filter(|_| resolved.dedupe.is_none())
+            .filter(|equal| {
+                count_shortcut_eligible(Some(equal), &resolved.group_cols, &resolved.folds)
+            });
+        if let Some(equal) = counted_where {
             let gs = resolved.pattern.graph_source_id.clone();
             let table = resolved.table_name.clone();
             let non_null_cols = resolved.count_non_null_cols.clone();
-            if let Some(n) = table_provider
-                .table_row_count(&gs, &table, &non_null_cols, as_of_t)
-                .await?
-            {
+            let counted = table_provider
+                .table_row_count(&gs, &table, &non_null_cols, equal, as_of_t)
+                .await?;
+            if !equal.is_empty() {
+                stamp_fast_path(
+                    FUSED_COUNT_WHERE_SITE,
+                    match counted {
+                        Some(_) => FastPathOutcome::Proceed,
+                        None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                    },
+                );
+            }
+            if let Some(n) = counted {
                 self.done = true;
                 self.state = OperatorState::Exhausted;
                 let count = Acc::Count(n).finalize();
@@ -2105,7 +2583,9 @@ impl Operator for FusedR2rmlAggregateOperator {
             }
         }
 
-        let scan_order = if ctx.deterministic_scans {
+        let scan_order = if resolved.answer_ignores_row_order() {
+            crate::r2rml::ScanOrder::Any
+        } else if ctx.deterministic_scans {
             crate::r2rml::ScanOrder::Deterministic
         } else {
             self.scan_order
@@ -2156,6 +2636,7 @@ impl Operator for FusedR2rmlAggregateOperator {
         let mut fold_seen = crate::r2rml::set_semantics::ArenaSet::new();
         let fold_hasher = rustc_hash::FxBuildHasher;
         let mut fold_scratch: Vec<u8> = Vec::new();
+        let mut stamped = false;
         'scan: while let Some(batch) = stream.next().await {
             // Checkpoint per fused-aggregate scan batch (deadline + memory budget): a
             // deadline/abort stops a large fused rollup mid-sweep, and a high-cardinality
@@ -2227,6 +2708,28 @@ impl Operator for FusedR2rmlAggregateOperator {
             // pay no owned-`Vec` allocation — the alloc is paid once per batch. (The
             // component `String`s still allocate per fill; interning them is deferred.)
             let mut fk_scratch: Vec<String> = Vec::new();
+            let resolver_keys: Vec<Option<&Column>> = resolved
+                .group_resolvers
+                .iter()
+                .map(|resolver| {
+                    resolver
+                        .map
+                        .integer_fact_key(&resolver.fact_fk_cols, &batch)
+                })
+                .collect();
+            let filter_on_cells = resolved
+                .filter
+                .as_ref()
+                .and_then(|fp| CellFilter::of(fp, &batch));
+            if resolved.filter.is_some() && !std::mem::replace(&mut stamped, true) {
+                stamp_fast_path(
+                    FUSED_CELL_FILTER_SITE,
+                    match filter_on_cells {
+                        Some(_) => FastPathOutcome::Proceed,
+                        None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                    },
+                );
+            }
             for row in 0..batch.num_rows {
                 // Row-validity (R2RML star row-drop): the subject and every
                 // predicate's object column must be non-null.
@@ -2260,7 +2763,11 @@ impl Operator for FusedR2rmlAggregateOperator {
                     // ObjectMap — all `build_filter_plan` produces — never returns Err, so
                     // this is behavior-identical to the prior inline block on every
                     // reachable input.)
-                    if !Self::row_passes_filter_plan(fp, &batch, row, ctx)? {
+                    let passes = match &filter_on_cells {
+                        Some(on_cells) => on_cells.passes(row)?,
+                        None => Self::row_passes_filter_plan(fp, &batch, row, ctx)?,
+                    };
+                    if !passes {
                         continue;
                     }
                 }
@@ -2315,20 +2822,18 @@ impl Operator for FusedR2rmlAggregateOperator {
                     // K independent inner-join existence tests.
                     dim_probes.clear();
                     let mut resolver_miss = false;
-                    for resolver in &resolved.group_resolvers {
-                        // id=3717398040: fill the reused scratch and probe the map by a
-                        // borrowed slice — no owned key `Vec` per fact row per resolver.
-                        if !fill_join_key_from_batch(
+                    for (resolver, integer) in resolved.group_resolvers.iter().zip(&resolver_keys) {
+                        // id=3717398040: an integer key is read from its cell; any
+                        // other fills the reused scratch and is probed as a borrowed
+                        // slice — no owned key `Vec` per fact row per resolver.
+                        match resolver.map.probe(
+                            *integer,
                             &resolver.fact_fk_cols,
                             &batch,
                             row,
                             &mut fk_scratch,
                         ) {
-                            resolver_miss = true;
-                            break;
-                        }
-                        match resolver.map.get(fk_scratch.as_slice()) {
-                            Some(gk) => dim_probes.push(gk.as_slice()),
+                            Some(gk) => dim_probes.push(gk),
                             None => {
                                 resolver_miss = true;
                                 break;
@@ -2416,6 +2921,10 @@ impl Operator for FusedR2rmlAggregateOperator {
                     let ok = match fold {
                         Fold::NumericExpr { index, .. } => {
                             let ef = &resolved.expr_folds[*index];
+                            let past_width =
+                                ef.var_cols.iter().enumerate().any(|(k, (_, _, kind))| {
+                                    past_width(expr_cols[*index][k], *kind, row)
+                                });
                             // Read each referenced variable's value, then evaluate
                             // the arithmetic natively (no allocation).
                             let vars: Vec<(VarId, Option<Dec>)> = ef
@@ -2427,6 +2936,9 @@ impl Operator for FusedR2rmlAggregateOperator {
                                 })
                                 .collect();
                             match (&mut accs[i], eval_dec(&ef.expr, &vars)) {
+                                // An operand that is no number as its term → the
+                                // generic pipeline.
+                                _ if past_width => false,
                                 (
                                     Acc::Expr {
                                         sum, scale, count, ..
@@ -3035,22 +3547,9 @@ impl FusedR2rmlAggregateOperator {
             None => None,
         };
 
-        // This fold takes its FILTER from the query rather than from the
-        // rewrite, so the comparisons the rewrite would have attached to the
-        // pattern are collected here.
-        let scan_filters = {
-            let mut pushing = pattern.clone();
-            if let Some(expr) = &self.filter {
-                let mut comparisons = Vec::new();
-                super::rewrite::collect_pushdowns(expr, &mut comparisons);
-                pushing.scan_filters.extend(
-                    comparisons.into_iter().map(|(var, op, value)| {
-                        crate::ir::adapters::ScanPushdown { var, op, value }
-                    }),
-                );
-            }
-            super::operator::pattern_scan_filters(&pushing, tm)
-        };
+        let scan_filters = Self::fold_scan_filters(&pattern, tm, self.filter.as_ref());
+        let counted_where =
+            Self::counted_where(&pattern, tm, &fact_constraints, self.filter.as_ref());
 
         // The fold reads a solution's identifying columns to fold it once.
         if let Some(dedupe) = &fold_dedupe {
@@ -3103,8 +3602,7 @@ impl FusedR2rmlAggregateOperator {
             parent_proj.sort();
             parent_proj.dedup();
             let gs = &pattern.graph_source_id;
-            let mut map: std::collections::HashMap<Vec<String>, Vec<GKey>> =
-                std::collections::HashMap::new();
+            let mut map = DimLookup::new();
             let mut s = scan_for_lookup(
                 ctx,
                 table_provider,
@@ -3119,8 +3617,9 @@ impl FusedR2rmlAggregateOperator {
                 ctx.checkpoint()?;
                 let batch = batch?;
                 let map_before = map.len();
+                let keys = KeyColumns::of(&parent_cols, &batch);
                 for row in 0..batch.num_rows {
-                    let Some(key) = get_join_key_from_batch(&parent_cols, &batch, row) else {
+                    let Some(key) = keys.at(row) else {
                         continue; // null join key → never matches
                     };
                     let iri =
@@ -3134,20 +3633,17 @@ impl FusedR2rmlAggregateOperator {
                     // subject (repeats of it, e.g. a history table's versions, are
                     // benign); a key minting a second subject declines to the
                     // generic path, which fans out.
-                    match map.entry(key) {
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(vec![GKey::Str(iri)]);
+                    match map.get(&key) {
+                        None => {
+                            map.insert_new(key, vec![GKey::Str(iri)]);
                         }
-                        std::collections::hash_map::Entry::Occupied(e) => {
-                            if !matches!(e.get().first(), Some(GKey::Str(cur)) if *cur == iri) {
-                                return Ok(None);
-                            }
-                        }
+                        Some([GKey::Str(cur)]) if *cur == iri => {}
+                        Some(_) => return Ok(None),
                     }
                 }
                 ctx.record_alloc((map.len() - map_before) * crate::context::GROUP_EST_BYTES);
             }
-            let map = Arc::new(map);
+            let map = map.built();
             dim_map_cache.insert(cache_key, Arc::clone(&map));
             group_resolvers.push(GroupKeyResolver {
                 fact_fk_cols: fk_child_cols,
@@ -3166,6 +3662,7 @@ impl FusedR2rmlAggregateOperator {
             validity_cols,
             count_non_null_cols,
             scan_filters,
+            counted_where,
             group_resolvers,
             semi_joins: Vec::new(),
             group_key_plan,
@@ -3219,6 +3716,7 @@ impl FusedR2rmlAggregateOperator {
                             let deck = match numeric_kind(datatype.as_deref()) {
                                 Some(NumKind::Decimal) => DecKind::Decimal,
                                 Some(NumKind::Integer) => DecKind::Integer,
+                                Some(NumKind::Int) => DecKind::Int,
                                 // floats aren't exact decimals → engine path.
                                 _ => return None,
                             };
@@ -4200,8 +4698,7 @@ impl FusedR2rmlAggregateOperator {
         }
         terminal_proj.sort();
         terminal_proj.dedup();
-        let mut map: std::collections::HashMap<Vec<String>, Vec<GKey>> =
-            std::collections::HashMap::new();
+        let mut map = DimLookup::new();
         {
             let mut s = scan_for_lookup(
                 ctx,
@@ -4228,9 +4725,12 @@ impl FusedR2rmlAggregateOperator {
                     .iter()
                     .map(|g| g.key_column(&batch))
                     .collect();
+                let filter_on_cells = terminal_dim_filter
+                    .as_ref()
+                    .and_then(|fp| CellFilter::of(fp, &batch));
+                let keys = KeyColumns::of(&terminal_parent_cols, &batch);
                 for row in 0..batch.num_rows {
-                    let Some(key) = get_join_key_from_batch(&terminal_parent_cols, &batch, row)
-                    else {
+                    let Some(key) = keys.at(row) else {
                         continue;
                     };
                     // E2: skip a terminal dim row that fails its folded constraint
@@ -4251,7 +4751,11 @@ impl FusedR2rmlAggregateOperator {
                     // member drops the row, BGP parity). No-op unless the filter is
                     // terminal-dim-owned.
                     if let Some(fp) = &terminal_dim_filter {
-                        if !Self::row_passes_filter_plan(fp, &batch, row, ctx)? {
+                        let passes = match &filter_on_cells {
+                            Some(on_cells) => on_cells.passes(row)?,
+                            None => Self::row_passes_filter_plan(fp, &batch, row, ctx)?,
+                        };
+                        if !passes {
                             continue;
                         }
                     }
@@ -4270,8 +4774,8 @@ impl FusedR2rmlAggregateOperator {
                     }
                     // Decline the fused plan on ANY duplicate dim join-key (B1: an
                     // equal-value duplicate also under-counts the materialized fan-out,
-                    // so it declines too — see `insert_dim_gkeys` for the argument).
-                    if !insert_dim_gkeys(&mut map, key, gkeys) {
+                    // so it declines too — see `DimLookup::insert_new` for the argument).
+                    if !map.insert_new(key, gkeys) {
                         return Ok(None);
                     }
                 }
@@ -4296,8 +4800,7 @@ impl FusedR2rmlAggregateOperator {
             }
             proj.sort();
             proj.dedup();
-            let mut next_map: std::collections::HashMap<Vec<String>, Vec<GKey>> =
-                std::collections::HashMap::new();
+            let mut next_map = DimLookup::new();
             let mut s =
                 scan_for_lookup(ctx, table_provider, gs, &inter_table, &proj, &[], as_of_t).await?;
             while let Some(batch) = s.next().await {
@@ -4308,11 +4811,15 @@ impl FusedR2rmlAggregateOperator {
                 ctx.checkpoint()?;
                 let batch = batch?;
                 let next_before = next_map.len();
+                let (keys, next_keys) = (
+                    KeyColumns::of(&key_cols, &batch),
+                    KeyColumns::of(&fk_next_cols, &batch),
+                );
                 for row in 0..batch.num_rows {
-                    let Some(pk) = get_join_key_from_batch(&key_cols, &batch, row) else {
+                    let Some(pk) = keys.at(row) else {
                         continue;
                     };
-                    let Some(fk_next) = get_join_key_from_batch(&fk_next_cols, &batch, row) else {
+                    let Some(fk_next) = next_keys.at(row) else {
                         continue;
                     };
                     // E2: skip an interior dim row that fails its folded constraint.
@@ -4321,7 +4828,7 @@ impl FusedR2rmlAggregateOperator {
                     }
                     if let Some(gkeys) = map.get(&fk_next) {
                         // Same any-duplicate soundness as the terminal scan (B1).
-                        if !insert_dim_gkeys(&mut next_map, pk, gkeys.clone()) {
+                        if !next_map.insert_new(pk, gkeys.to_vec()) {
                             return Ok(None);
                         }
                     }
@@ -4331,6 +4838,13 @@ impl FusedR2rmlAggregateOperator {
             map = next_map;
         }
 
+        // A FILTER the terminal dim owns names no column of the fact's.
+        let fact_scan_filters = Self::fold_scan_filters(
+            fact_p,
+            fact_tm,
+            self.filter.as_ref().filter(|_| fact_filter.is_some()),
+        );
+        let counted_where = (fact_filter.is_none() && fact_checks.is_empty()).then(Vec::new);
         Ok(Some(Resolved {
             pattern: fact_p.clone(),
             table_name: fact_table,
@@ -4345,12 +4859,13 @@ impl FusedR2rmlAggregateOperator {
             validity_cols,
             // The COUNT(*) manifest shortcut is single-table only.
             count_non_null_cols: Vec::new(),
-            scan_filters: Vec::new(),
+            scan_filters: fact_scan_filters,
+            counted_where,
             // The join path is a single terminal-dim resolver (resolver index 0),
             // matching the `KeySource::Dim { resolver: 0, .. }` plan above.
             group_resolvers: vec![GroupKeyResolver {
                 fact_fk_cols,
-                map: Arc::new(map),
+                map: map.built(),
             }],
             semi_joins,
             group_key_plan,
@@ -5722,6 +6237,664 @@ mod tests {
         );
     }
 
+    /// Each row's verdict from its cell and from its term, or `None` where
+    /// the FILTER is not evaluated on cells.
+    fn cell_and_term_verdicts(
+        column: Column,
+        datatype: Option<&str>,
+        filter: &dyn Fn(Expression) -> Expression,
+    ) -> Option<Vec<(bool, bool)>> {
+        let (by_cell, by_term) = verdicts(column, datatype, filter);
+        Some(by_cell?.into_iter().zip(by_term).collect())
+    }
+
+    /// Each row's verdict from its cell, where the FILTER is evaluated on
+    /// cells, and from its term.
+    fn verdicts(
+        column: Column,
+        datatype: Option<&str>,
+        filter: &dyn Fn(Expression) -> Expression,
+    ) -> (Option<Vec<bool>>, Vec<bool>) {
+        use crate::context::ExecutionContext;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::LedgerSnapshot;
+        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
+        use fluree_db_tabular::{BatchSchema, FieldInfo};
+
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let value = VarId(1);
+        let tm = TriplesMap::new("#T", "T").with_predicate_object(PredicateObjectMap {
+            predicate_map: PredicateMap::constant("http://ex/v"),
+            object_map: match datatype {
+                Some(datatype) => ObjectMap::column_typed("V", datatype),
+                None => ObjectMap::column("V"),
+            },
+        });
+        let mut pattern = R2rmlPattern::new("gs", VarId(0), None);
+        pattern.star_bindings = vec![("http://ex/v".to_string(), value)];
+        let plan = FusedR2rmlAggregateOperator::build_filter_plan(
+            &pattern,
+            &tm,
+            &filter(Expression::Var(value)),
+            &ctx,
+            &mut Vec::new(),
+        )
+        .expect("the fold takes the filter");
+        let rows = column.len();
+        let schema = Arc::new(BatchSchema::new(vec![FieldInfo {
+            name: "V".to_string(),
+            field_type: column.field_type(),
+            nullable: true,
+            field_id: 1,
+        }]));
+        let batch = ColumnBatch::new(schema, vec![column]).unwrap();
+        let by_cell = CellFilter::of(&plan, &batch)
+            .map(|on_cells| (0..rows).map(|row| on_cells.passes(row).unwrap()).collect());
+        let by_term = (0..rows)
+            .map(|row| {
+                FusedR2rmlAggregateOperator::row_passes_filter_plan(&plan, &batch, row, &ctx)
+                    .unwrap()
+            })
+            .collect();
+        (by_cell, by_term)
+    }
+
+    /// The SUM of each row of `column` alone, read under `datatype`: as the
+    /// fold accumulates the cell (`None` where it leaves the row to the
+    /// generic pipeline), and as the generic pipeline sums the cell's term.
+    fn cell_and_term_sums(column: Column, datatype: &str) -> Vec<(Option<Binding>, Binding)> {
+        use crate::aggregate::binding_to_numeric;
+        use crate::context::ExecutionContext;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::LedgerSnapshot;
+        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
+        use fluree_db_tabular::{BatchSchema, FieldInfo};
+
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let value = VarId(1);
+        let tm = TriplesMap::new("#T", "T").with_predicate_object(PredicateObjectMap {
+            predicate_map: PredicateMap::constant("http://ex/v"),
+            object_map: ObjectMap::column_typed("V", datatype),
+        });
+        let mut pattern = R2rmlPattern::new("gs", VarId(0), None);
+        pattern.star_bindings = vec![("http://ex/v".to_string(), value)];
+        let bound = Expression::Call {
+            func: Function::Bound,
+            args: vec![Expression::Var(value)],
+        };
+        let plan = FusedR2rmlAggregateOperator::build_filter_plan(
+            &pattern,
+            &tm,
+            &bound,
+            &ctx,
+            &mut Vec::new(),
+        )
+        .expect("the fold takes the filter");
+        let rows = column.len();
+        let schema = Arc::new(BatchSchema::new(vec![FieldInfo {
+            name: "V".to_string(),
+            field_type: column.field_type(),
+            nullable: true,
+            field_id: 1,
+        }]));
+        let batch = ColumnBatch::new(schema, vec![column]).unwrap();
+        (0..rows)
+            .map(|row| {
+                let term = materialize_object_from_batch(&plan.eval_objmaps[0], &batch, row)
+                    .unwrap()
+                    .expect("a cell");
+                let mut generic = NumericAcc::new();
+                generic.add(binding_to_numeric(&plan.encoder.encode(&term)).expect("a number"));
+                let (mut sum, mut count) = (0.0, 0);
+                let folded = accumulate_double_row(
+                    &batch.columns[0],
+                    datatype == fluree_vocab::xsd::FLOAT,
+                    row,
+                    &mut sum,
+                    &mut count,
+                )
+                .then(|| NumericAcc::from_double_total(sum, count).finalize_sum());
+                (folded, generic.finalize_sum())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_floating_sum_adds_the_values_its_terms_have() {
+        use fluree_db_tabular::FieldType;
+        use fluree_vocab::xsd;
+        let columns = || {
+            vec![
+                Column::Float32(
+                    [
+                        0.1,
+                        19.99,
+                        1e-7,
+                        16_777_216.0,
+                        -0.0,
+                        3.4e38,
+                        1.17e-38,
+                        7.038_531e-26,
+                    ]
+                    .map(Some)
+                    .to_vec(),
+                ),
+                Column::Float64(
+                    [
+                        0.1,
+                        19.99,
+                        1e300,
+                        0.1 + 0.2,
+                        -0.0,
+                        16_777_217.0,
+                        1e-320,
+                        0.3,
+                    ]
+                    .map(Some)
+                    .to_vec(),
+                ),
+                Column::Int64(
+                    [1, -7, 16_777_217, (1 << 53) + 1, i64::MAX]
+                        .map(Some)
+                        .to_vec(),
+                ),
+                Column::Int32([1, -7, 16_777_217, i32::MAX].map(Some).to_vec()),
+                Column::Decimal {
+                    values: [1, -5, 16_777_217, 999_999_999_999_999, BEYOND_A_DOUBLE]
+                        .map(Some)
+                        .to_vec(),
+                    precision: 38,
+                    scale: 2,
+                },
+                Column::String(
+                    [
+                        "0.1",
+                        "0.30000000000000004",
+                        "1e300",
+                        "-INF",
+                        "16777217",
+                        "NaN",
+                    ]
+                    .map(|text| Some(text.to_string()))
+                    .to_vec(),
+                ),
+            ]
+        };
+        // More digits than a double keeps: left to the generic pipeline.
+        const BEYOND_A_DOUBLE: i128 = 123_456_789_012_345_678_901_234_567_890;
+        let decimal = FieldType::Decimal {
+            precision: 38,
+            scale: 2,
+        };
+        for datatype in [xsd::DOUBLE, xsd::FLOAT] {
+            for column in columns() {
+                let kind = column.field_type();
+                for (row, (folded, generic)) in
+                    cell_and_term_sums(column, datatype).into_iter().enumerate()
+                {
+                    let case = format!("{kind:?} as {datatype}, row {row}");
+                    match folded {
+                        // As text, so that a NaN is itself.
+                        Some(folded) => {
+                            assert_eq!(format!("{folded:?}"), format!("{generic:?}"), "{case}");
+                        }
+                        None => assert_eq!((kind, row), (decimal, 4), "{case}"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn decimal_constant(numeral: &str) -> FlakeValue {
+        FlakeValue::Decimal(Box::new(numeral.parse().unwrap()))
+    }
+
+    #[test]
+    fn a_filter_on_cells_keeps_the_rows_its_terms_pass() {
+        use fluree_vocab::xsd;
+
+        let floats = [
+            0.1_f32,
+            0.45,
+            f32::from_bits(0.45_f32.to_bits() + 1),
+            f32::from_bits(0.45_f32.to_bits() - 1),
+            -0.0,
+            0.0,
+            5.0,
+            16_777_216.0,
+            1e14,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let doubles = [
+            0.1_f64,
+            f64::from(0.1_f32),
+            0.45,
+            f64::from(0.45_f32),
+            f64::from_bits(0.45_f64.to_bits() + 1),
+            -0.0,
+            0.0,
+            5.0,
+            16_777_217.0,
+            1e14,
+            100_000_000_376_832.0,
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let longs = [
+            0,
+            5,
+            -5,
+            16_777_215,
+            16_777_216,
+            16_777_217,
+            1 << 53,
+            (1 << 53) + 1,
+            i64::MAX,
+            i64::MIN,
+        ];
+        let float_column =
+            || Column::Float32(floats.iter().copied().map(Some).chain([None]).collect());
+        let double_column =
+            || Column::Float64(doubles.iter().copied().map(Some).chain([None]).collect());
+        let long_column = || Column::Int64(longs.iter().copied().map(Some).chain([None]).collect());
+        let int_column = || Column::Int32(vec![Some(0), Some(5), Some(-5), Some(i32::MAX), None]);
+        let decimal_column = || Column::Decimal {
+            values: vec![
+                Some(999),
+                Some(1000),
+                Some(1001),
+                Some(-1000),
+                Some(0),
+                Some(10_i128.pow(17)),
+                None,
+            ],
+            precision: 18,
+            scale: 2,
+        };
+        let fractions = || {
+            vec![
+                FlakeValue::Double(0.45),
+                FlakeValue::Double(f64::from(0.45_f32)),
+                FlakeValue::Double(0.1),
+                FlakeValue::Double(-0.0),
+                FlakeValue::Double(1e14),
+                FlakeValue::Double(f64::INFINITY),
+                FlakeValue::Long(0),
+                FlakeValue::Long(5),
+                FlakeValue::Long(16_777_217),
+                FlakeValue::Long(100_000_000_000_000),
+                FlakeValue::Long(100_000_000_376_832),
+                decimal_constant("0.1"),
+                decimal_constant("0.45"),
+                decimal_constant("0.450000017881393"),
+            ]
+        };
+        let wholes = || {
+            vec![
+                FlakeValue::Long(0),
+                FlakeValue::Long(5),
+                FlakeValue::Long(-5),
+                FlakeValue::Long(16_777_216),
+                FlakeValue::Long(16_777_217),
+                FlakeValue::Long(1 << 53),
+                FlakeValue::Long((1 << 53) + 1),
+                FlakeValue::Long(i64::MAX),
+            ]
+        };
+        let amounts = || {
+            vec![
+                FlakeValue::Long(10),
+                FlakeValue::Long(0),
+                FlakeValue::Long(-10),
+                decimal_constant("10.00"),
+                decimal_constant("10.005"),
+                decimal_constant("9.99"),
+                decimal_constant("1000000000000000"),
+            ]
+        };
+        let cases: Vec<(&str, Column, &str, Vec<FlakeValue>)> = vec![
+            ("float", float_column(), xsd::FLOAT, fractions()),
+            ("float", float_column(), xsd::DOUBLE, fractions()),
+            ("double", double_column(), xsd::DOUBLE, fractions()),
+            ("double", double_column(), xsd::FLOAT, fractions()),
+            ("long", long_column(), xsd::LONG, wholes()),
+            ("long", long_column(), xsd::INTEGER, wholes()),
+            ("long", long_column(), xsd::DECIMAL, wholes()),
+            ("long", long_column(), xsd::FLOAT, wholes()),
+            ("long", long_column(), xsd::DOUBLE, wholes()),
+            ("int", int_column(), xsd::INT, wholes()),
+            ("int", int_column(), xsd::LONG, wholes()),
+            ("decimal", decimal_column(), xsd::DECIMAL, amounts()),
+        ];
+        type Comparison = fn(Expression, Expression) -> Expression;
+        let comparisons: [(&str, Comparison); 6] = [
+            ("=", Expression::eq),
+            ("!=", Expression::ne),
+            ("<", Expression::lt),
+            ("<=", Expression::le),
+            (">", Expression::gt),
+            (">=", Expression::ge),
+        ];
+
+        let mut on_cells = 0;
+        for (column_type, column, datatype, constants) in &cases {
+            let before = on_cells;
+            for constant in constants {
+                for (symbol, comparison) in comparisons {
+                    let filter =
+                        |cell: Expression| comparison(cell, Expression::Const(constant.clone()));
+                    let Some(verdicts) =
+                        cell_and_term_verdicts(column.clone(), Some(datatype), &filter)
+                    else {
+                        continue;
+                    };
+                    on_cells += 1;
+                    for (row, (by_cell, by_term)) in verdicts.into_iter().enumerate() {
+                        assert_eq!(
+                            by_cell, by_term,
+                            "row {row} of a {column_type} column as {datatype}, {symbol} {constant:?}"
+                        );
+                    }
+                }
+            }
+            let members = constants
+                .iter()
+                .take(3)
+                .cloned()
+                .map(Expression::Const)
+                .collect::<Vec<_>>();
+            let among = |cell: Expression| Expression::Call {
+                func: Function::In,
+                args: std::iter::once(cell).chain(members.clone()).collect(),
+            };
+            if let Some(verdicts) = cell_and_term_verdicts(column.clone(), Some(datatype), &among) {
+                on_cells += 1;
+                for (row, (by_cell, by_term)) in verdicts.into_iter().enumerate() {
+                    assert_eq!(
+                        by_cell, by_term,
+                        "row {row} of a {column_type} column as {datatype}, IN {members:?}"
+                    );
+                }
+            }
+            // A double read as `xsd:float` is rounded, so it is never its cell.
+            let rounded = *column_type == "double" && *datatype == xsd::FLOAT;
+            assert_eq!(
+                on_cells - before > constants.len(),
+                !rounded,
+                "a {column_type} column as {datatype}"
+            );
+        }
+    }
+
+    /// Under a datatype that rounds a column's cells, the range a scan is
+    /// given keeps every row the FILTER keeps, and leaves others out.
+    #[test]
+    fn a_range_for_rounded_terms_keeps_every_row_the_filter_keeps() {
+        use crate::r2rml::cells::on_cells;
+        use crate::r2rml::{ScanCmpOp, ScanValue};
+        use fluree_db_tabular::FieldType;
+        use fluree_vocab::xsd;
+
+        let decimal = |text: &str, unscaled: i128, scale: i8| {
+            (
+                decimal_constant(text),
+                ScanValue::Decimal { unscaled, scale },
+            )
+        };
+        let long = |n: i64| (FlakeValue::Long(n), ScanValue::Int(n));
+        let double = |d: f64| (FlakeValue::Double(d), ScanValue::Double(d));
+        let constants = [
+            decimal("-0.05", -5, 2),
+            decimal("99.1", 991, 1),
+            decimal("0.450000017881393", 450_000_017_881_393, 15),
+            decimal("16777217.01", 1_677_721_701, 2),
+            decimal("9007199254740993.5", 90_071_992_547_409_935, 1),
+            long(0),
+            long(99),
+            long(-3),
+            long(16_777_217),
+            long((1 << 53) + 1),
+            double(0.1),
+            double(-0.05),
+            double(f64::from(99.1_f32)),
+            double(1e15),
+            double(3e38),
+            double(1e39),
+            double(-1e39),
+            double(1e-46),
+        ];
+        // Decimal cells of scale 2 around each constant, and doubles around
+        // the floats beside it and the points halfway between them.
+        let mut decimals: Vec<Option<i128>> = vec![None, Some(0), Some(1), Some(-1)];
+        let mut doubles: Vec<Option<f64>> = vec![
+            None,
+            Some(0.0),
+            Some(-0.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::MAX),
+            Some(1e300),
+        ];
+        for (constant, _) in &constants {
+            let value = match constant {
+                FlakeValue::Long(n) => *n as f64,
+                FlakeValue::Double(d) => *d,
+                other => other.to_string().parse().unwrap(),
+            };
+            let at_scale = value * 100.0;
+            if at_scale.abs() < 1e30 {
+                let step = ((at_scale.abs() * 2f64.powi(-24)) as i128).max(1);
+                for steps in -6..=6 {
+                    decimals.push(Some(at_scale as i128 + steps * step));
+                    decimals.push(Some(at_scale as i128 + steps));
+                }
+            }
+            let mut float = value as f32;
+            for _ in 0..5 {
+                float = float.next_down();
+            }
+            for _ in 0..11 {
+                let above = float.next_up();
+                let halfway = f64::midpoint(f64::from(float), f64::from(above));
+                for cell in [f64::from(float), halfway] {
+                    doubles.extend([cell.next_down(), cell, cell.next_up()].map(Some));
+                }
+                float = above;
+            }
+        }
+        let decimal_column = Column::Decimal {
+            values: decimals,
+            precision: 38,
+            scale: 2,
+        };
+        let double_column = Column::Float64(doubles);
+        let cases = [
+            (
+                decimal_column.clone(),
+                FieldType::Decimal {
+                    precision: 38,
+                    scale: 2,
+                },
+                xsd::FLOAT,
+            ),
+            (
+                decimal_column,
+                FieldType::Decimal {
+                    precision: 38,
+                    scale: 2,
+                },
+                xsd::DOUBLE,
+            ),
+            (double_column, FieldType::Float64, xsd::FLOAT),
+        ];
+        type Comparison = fn(Expression, Expression) -> Expression;
+        let comparisons: [(ScanCmpOp, Comparison); 5] = [
+            (ScanCmpOp::Eq, Expression::eq),
+            (ScanCmpOp::Lt, Expression::lt),
+            (ScanCmpOp::LtEq, Expression::le),
+            (ScanCmpOp::Gt, Expression::gt),
+            (ScanCmpOp::GtEq, Expression::ge),
+        ];
+        let (mut stated, mut kept_rows, mut left_out) = (0, 0, 0);
+        let mut check = |column: &Column,
+                         field_type: FieldType,
+                         datatype: &str,
+                         op: ScanCmpOp,
+                         value: &ScanValue,
+                         filter: &dyn Fn(Expression) -> Expression| {
+            let (by_cell, by_term) = verdicts(column.clone(), Some(datatype), filter);
+            assert!(by_cell.is_none(), "a rounded term is not its cell");
+            let Some(range) = on_cells(field_type, Some(datatype), op, value) else {
+                return;
+            };
+            assert!(!range.exact);
+            stated += 1;
+            for (row, by_term) in by_term.into_iter().enumerate() {
+                let in_range = range
+                    .tests
+                    .iter()
+                    .all(|test| test.passes(column, row).expect("the column's kind"));
+                assert!(
+                    in_range || !by_term,
+                    "row {row} passes {op:?} {value:?} as {datatype} and is outside {range:?}"
+                );
+                kept_rows += usize::from(by_term);
+                left_out += usize::from(!in_range);
+            }
+        };
+        for (column, field_type, datatype) in &cases {
+            for (constant, value) in &constants {
+                for (op, comparison) in comparisons {
+                    let filter =
+                        |cell: Expression| comparison(cell, Expression::Const(constant.clone()));
+                    check(column, *field_type, datatype, op, value, &filter);
+                }
+            }
+            // Whole numbers, which a rounded term can equal.
+            let members: Vec<(FlakeValue, ScanValue)> = constants[5..8].to_vec();
+            let among = |cell: Expression| Expression::Call {
+                func: Function::In,
+                args: std::iter::once(cell)
+                    .chain(members.iter().map(|(c, _)| Expression::Const(c.clone())))
+                    .collect(),
+            };
+            let set = ScanValue::Set(members.iter().map(|(_, v)| v.clone()).collect());
+            check(column, *field_type, datatype, ScanCmpOp::In, &set, &among);
+        }
+        assert!(stated > 200, "{stated} ranges were stated");
+        assert!(kept_rows > 5000, "{kept_rows} rows passed a filter");
+        assert!(left_out > 5000, "{left_out} rows were outside a range");
+    }
+
+    #[test]
+    fn a_filter_is_evaluated_on_cells_only_where_the_cells_are_its_terms() {
+        use fluree_vocab::xsd;
+
+        let longs = || Column::Int64(vec![Some(3), Some(5), Some(16_777_217), None]);
+        let five = || Expression::Const(FlakeValue::Long(5));
+        let under_five = |cell: Expression| Expression::lt(cell, five());
+        let on_cells =
+            |column: Column, datatype: Option<&str>, filter: &dyn Fn(Expression) -> Expression| {
+                cell_and_term_verdicts(column, datatype, filter).map(|verdicts| {
+                    verdicts
+                        .into_iter()
+                        .map(|(by_cell, _)| by_cell)
+                        .collect::<Vec<_>>()
+                })
+            };
+
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &under_five),
+            Some(vec![true, false, false, false])
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::and(vec![
+                Expression::gt(cell.clone(), Expression::Const(FlakeValue::Long(3))),
+                Expression::lt(cell, Expression::Const(FlakeValue::Long(16_777_217))),
+            ])),
+            Some(vec![false, true, false, false])
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::FLOAT), &under_five),
+            Some(vec![true, false, false, false])
+        );
+
+        // A term that is no number, or one many cells share.
+        assert_eq!(on_cells(longs(), None, &under_five), None);
+        assert_eq!(on_cells(longs(), Some(xsd::STRING), &under_five), None);
+        assert_eq!(on_cells(longs(), Some(xsd::BYTE), &under_five), None);
+        assert_eq!(
+            on_cells(longs(), Some(xsd::FLOAT), &|cell| Expression::eq(
+                cell,
+                Expression::Const(FlakeValue::Long(16_777_216))
+            )),
+            None
+        );
+        // More than comparisons of a column with a constant.
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::or(vec![
+                Expression::lt(cell.clone(), five()),
+                Expression::gt(cell, five()),
+            ])),
+            None
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::lt(
+                Expression::add(cell, Expression::Const(FlakeValue::Long(0))),
+                five()
+            )),
+            None
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::lt(
+                cell.clone(),
+                cell
+            )),
+            None
+        );
+        // A column or a constant that is no number, and a value no cell holds.
+        assert_eq!(
+            on_cells(
+                Column::String(vec![Some("5".to_string())]),
+                Some(xsd::STRING),
+                &|cell| Expression::eq(
+                    cell,
+                    Expression::Const(FlakeValue::String("5".to_string()))
+                )
+            ),
+            None
+        );
+        assert_eq!(
+            on_cells(longs(), Some(xsd::LONG), &|cell| Expression::lt(
+                cell,
+                Expression::Const(FlakeValue::Double(5.5))
+            )),
+            None
+        );
+        assert_eq!(
+            on_cells(
+                Column::Decimal {
+                    values: vec![Some(1000)],
+                    precision: 18,
+                    scale: 2
+                },
+                Some(xsd::DECIMAL),
+                &|cell| Expression::eq(cell, Expression::Const(decimal_constant("10.005")))
+            ),
+            None
+        );
+    }
+
     /// FAMILY-C multi-constraint + filter combined (the p3+filter shape): a
     /// terminal dim row must pass BOTH its folded constant-object constraint (a
     /// flag, `row_satisfies_constraints`) AND the routed dim-side FILTER
@@ -5815,20 +6988,148 @@ mod tests {
         assert!(!kept(2), "segment≠SMB but not current → constraint drops");
     }
 
-    /// Item 9b decline invariant (D-c5): the bare-COUNT manifest shortcut fires ONLY
-    /// for a plain COUNT — it DECLINES for a filtered, grouped, constant-object-
-    /// constrained, or non-`CountRows` plan, because the manifest `record_count` sum
-    /// cannot see per-row matches or per-group partitions. A false positive here is
-    /// exactly the over-count R-1522 named as the unacceptable outcome; this pins the
-    /// predicate directly (it was previously only inspection-verified).
+    /// Item 9b decline invariant (D-c5): the row-count shortcut fires ONLY for a
+    /// COUNT whose every row condition is an equality on a cell the provider is
+    /// handed — it DECLINES for a grouped or non-`CountRows` plan, and for a
+    /// condition that is anything else, because a record count cannot see
+    /// per-group partitions or a per-row match it was not given. A false positive
+    /// here is exactly the over-count R-1522 named as the unacceptable outcome;
+    /// this pins the predicate directly.
     #[test]
-    fn count_shortcut_declines_constraints_filter_group_and_non_count() {
-        use crate::r2rml::ScanValue;
-        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
-        // Eligible: a single CountRows fold, no filter / group / constraints.
-        assert!(count_shortcut_eligible(false, &[], &[], &[Fold::CountRows]));
-        // Declines: a FILTER is present.
-        assert!(!count_shortcut_eligible(true, &[], &[], &[Fold::CountRows]));
+    fn count_shortcut_declines_uncounted_conditions_group_and_non_count() {
+        use crate::r2rml::{ScanCmpOp, ScanFilter, ScanValue};
+        use fluree_db_r2rml::mapping::{PredicateMap, PredicateObjectMap};
+        const IS_CURRENT: &str = "http://ex/isCurrent";
+        const REGION: &str = "http://ex/region";
+        const YEAR: &str = "http://ex/year";
+        const LABEL: &str = "http://ex/label";
+        const NAME: &str = "http://ex/name";
+        let pom = |predicate: &str, object_map: ObjectMap| PredicateObjectMap {
+            predicate_map: PredicateMap::constant(predicate),
+            object_map,
+        };
+        let column =
+            |name: &str, datatype: Option<&str>, language: Option<&str>| ObjectMap::Column {
+                column: name.to_string(),
+                datatype: datatype.map(str::to_string),
+                language: language.map(str::to_string),
+                term_type: TermType::Literal,
+            };
+        let xsd_integer = fluree_vocab::xsd::INTEGER;
+        let tm = TriplesMap::new("#Reading", "READING")
+            .with_subject_template("http://ex/reading/{ID}")
+            .with_predicate_object(pom(IS_CURRENT, ObjectMap::column("IS_CURRENT")))
+            .with_predicate_object(pom(REGION, ObjectMap::column("REGION")))
+            .with_predicate_object(pom(YEAR, column("YEAR", Some(xsd_integer), None)))
+            .with_predicate_object(pom(LABEL, column("LABEL", None, Some("en"))))
+            // One predicate over two columns: a row may match by either.
+            .with_predicate_object(pom(NAME, ObjectMap::column("FIRST")))
+            .with_predicate_object(pom(NAME, ObjectMap::column("LAST")));
+        let pattern = R2rmlPattern::new("gs:main", VarId(0), None);
+        let constraint = |predicate: &str, value: ScanValue| {
+            let constant = ObjectConstant::Scalar(value);
+            ResolvedConstraint {
+                canon: decimal_canonical_of(&constant),
+                pom: tm
+                    .predicate_object_maps
+                    .iter()
+                    .find(|pom| pom.predicate_map.as_constant() == Some(predicate))
+                    .unwrap()
+                    .clone(),
+                constant,
+            }
+        };
+        let counted = |constraints: &[ResolvedConstraint]| {
+            FusedR2rmlAggregateOperator::counted_where(&pattern, &tm, constraints, None)
+        };
+        let equal = |column: &str, value: ScanValue| ScanFilter {
+            column: column.to_string(),
+            op: ScanCmpOp::Eq,
+            value,
+            datatype: None,
+        };
+        let text = |s: &str| ScanValue::Str(s.to_string());
+
+        // No condition: a bare COUNT.
+        assert_eq!(counted(&[]), Some(vec![]));
+        // A plain string and an integer are equalities on their cells; the
+        // integer's canonical text is the integer.
+        assert_eq!(
+            counted(&[
+                constraint(REGION, text("west")),
+                constraint(YEAR, text("2024")),
+            ]),
+            Some(vec![
+                equal("REGION", text("west")),
+                equal("YEAR", ScanValue::Int(2024)),
+            ])
+        );
+        assert_eq!(
+            counted(&[constraint(YEAR, ScanValue::Int(2024))]),
+            Some(vec![equal("YEAR", ScanValue::Int(2024))])
+        );
+        // Not the cell's own value: a boolean matched by its renderings (the
+        // q038/9b line), an integer written another way, a string under a
+        // datatype or a language, and a predicate over two columns.
+        assert_eq!(
+            counted(&[constraint(IS_CURRENT, ScanValue::Bool(true))]),
+            None
+        );
+        assert_eq!(counted(&[constraint(YEAR, text("02024"))]), None);
+        assert_eq!(counted(&[constraint(YEAR, ScanValue::Date(19_723))]), None);
+        assert_eq!(counted(&[constraint(LABEL, text("west"))]), None);
+        assert_eq!(counted(&[constraint(NAME, text("west"))]), None);
+        // One uncounted condition declines the rest with it.
+        assert_eq!(
+            counted(&[
+                constraint(REGION, text("west")),
+                constraint(IS_CURRENT, ScanValue::Bool(true)),
+            ]),
+            None
+        );
+
+        // A FILTER compares the term itself: an integer or a date mapped with
+        // no datatype is a string, and an integer past its declared width no
+        // number. A constant object matches each by its text.
+        let xsd_byte = fluree_vocab::xsd::BYTE;
+        let xsd_date = fluree_vocab::xsd::DATE;
+        let is_counted = |object_map: ObjectMap, value: ScanValue, equality| {
+            equal_cell(&object_map, &value, equality).is_some()
+        };
+        for (datatype, value, as_values, as_text) in [
+            (None, text("west"), true, true),
+            (None, ScanValue::Int(7), false, true),
+            (Some(xsd_integer), ScanValue::Int(7), true, true),
+            (Some(xsd_byte), ScanValue::Int(7), true, true),
+            (Some(xsd_byte), ScanValue::Int(300), false, true),
+            (None, ScanValue::Date(20_148), false, true),
+            (Some(xsd_date), ScanValue::Date(20_148), true, true),
+            (Some(xsd_date), ScanValue::Int(7), false, false),
+            (Some(xsd_integer), text("7"), false, false),
+        ] {
+            let counted =
+                |equality| is_counted(column("C", datatype, None), value.clone(), equality);
+            assert_eq!(
+                counted(Equality::OfValues),
+                as_values,
+                "{datatype:?} {value:?}"
+            );
+            assert_eq!(counted(Equality::OfText), as_text, "{datatype:?} {value:?}");
+        }
+
+        let by_region = [equal("REGION", text("west"))];
+        // Eligible: a single CountRows fold, no group, every condition counted.
+        assert!(count_shortcut_eligible(Some(&[]), &[], &[Fold::CountRows]));
+        assert!(count_shortcut_eligible(
+            Some(&by_region),
+            &[],
+            &[Fold::CountRows]
+        ));
+        // Declines: a condition the provider would not be told.
+        assert!(
+            !count_shortcut_eligible(None, &[], &[Fold::CountRows]),
+            "a COUNT with an uncounted condition must decline the shortcut"
+        );
         // Declines: a GROUP BY key is present.
         let gcol = GroupCol {
             column: "SEG".into(),
@@ -5836,39 +7137,22 @@ mod tests {
             dt_sid: Sid::new(2, "string"),
         };
         assert!(!count_shortcut_eligible(
-            false,
+            Some(&[]),
             &[gcol],
-            &[],
             &[Fold::CountRows]
         ));
-        // Declines: a folded constant-object constraint is present (the q038/9b line).
-        let constant = ObjectConstant::Scalar(ScanValue::Bool(true));
-        let constraint = ResolvedConstraint {
-            canon: decimal_canonical_of(&constant),
-            pom: PredicateObjectMap {
-                predicate_map: PredicateMap::constant("http://ex/isCurrent"),
-                object_map: ObjectMap::column("IS_CURRENT"),
-            },
-            constant,
-        };
-        assert!(
-            !count_shortcut_eligible(false, &[], &[constraint], &[Fold::CountRows]),
-            "a constraint-bearing COUNT must decline the delete-blind shortcut"
-        );
         // Declines: not a bare CountRows fold (COUNT(col) / SUM / MIN / two folds / none).
         assert!(!count_shortcut_eligible(
-            false,
-            &[],
+            Some(&[]),
             &[],
             &[Fold::CountColumn("C".into())]
         ));
         assert!(!count_shortcut_eligible(
-            false,
-            &[],
+            Some(&[]),
             &[],
             &[Fold::CountRows, Fold::CountRows]
         ));
-        assert!(!count_shortcut_eligible(false, &[], &[], &[]));
+        assert!(!count_shortcut_eligible(Some(&[]), &[], &[]));
     }
 
     /// F1 (F-AUD-8, the q038 ungrouped/direct-path filtered-COUNT class): the
@@ -6039,10 +7323,12 @@ mod tests {
         let checks = FusedR2rmlAggregateOperator::resolve_star_constraint_checks(&folded, tm)
             .expect("scalar column constraint resolves");
         assert_eq!(checks.len(), 1);
-        // ... and a non-empty constraint set keeps the manifest COUNT shortcut declined.
+        // ... and a boolean matched by its renderings is no equality on a cell,
+        // which keeps the row-count shortcut declined.
+        let counted = FusedR2rmlAggregateOperator::counted_where(&folded, tm, &checks, None);
         assert!(
-            !count_shortcut_eligible(false, &[], &checks, &[Fold::CountRows]),
-            "the constrained COUNT must not take the delete-blind manifest shortcut"
+            !count_shortcut_eligible(counted.as_deref(), &[], &[Fold::CountRows]),
+            "the constrained COUNT must not take the row-count shortcut"
         );
 
         // q022 (grouped, adds var-object ?seg) already fuses in the rewrite: ONE
@@ -6267,46 +7553,271 @@ mod tests {
 
     #[test]
     fn dim_dup_join_key_always_declines() {
-        // The dim-scan map's soundness gate (#1490 review, HARDENED by the R-1528
+        // The dim-scan lookup's soundness gate (#1490 review, HARDENED by the R-1528
         // duplicate-parent-key item): a duplicate parent join key means the
-        // materialized join FANS OUT, which the single-entry-per-key map cannot
-        // represent — so ANY duplicate (conflicting OR equal group-keys) declines
-        // the fused plan (caller returns Ok(None) → generic pipeline). The equal-value
-        // duplicate previously kept is a latent fan-out under-count, so it now declines
-        // too. Proper star schemas have unique parent keys, so this never fires there.
-        use std::collections::HashMap;
-        let mut m: HashMap<Vec<String>, Vec<GKey>> = HashMap::new();
-        let k = vec!["1".to_string()];
-        assert!(insert_dim_gkeys(
-            &mut m,
-            k.clone(),
-            vec![GKey::Str("A".into())]
+        // materialized join FANS OUT, which one entry per key cannot represent — so
+        // ANY duplicate (conflicting OR equal group-keys) declines the fused plan
+        // (caller returns Ok(None) → generic pipeline). Proper star schemas have
+        // unique parent keys, so this never fires there.
+        let integer = |n: i64| DimKey::Int(n);
+        let text = |t: &str| DimKey::Text(vec![t.to_string()]);
+        let pair = |a: &str, b: &str| DimKey::Text(vec![a.to_string(), b.to_string()]);
+        type Keys = [(fn() -> DimLookup, [DimKey; 3]); 3];
+        let by_text = || {
+            let mut lookup = DimLookup::new();
+            assert!(lookup.insert_new(DimKey::Text(vec!["x".to_string()]), vec![GKey::Null]));
+            lookup
+        };
+        let cases: Keys = [
+            (DimLookup::new, [integer(1), integer(1), integer(2)]),
+            (by_text, [text("1"), integer(1), text("2")]),
+            (
+                DimLookup::new,
+                [pair("1", "a"), pair("1", "a"), pair("1", "b")],
+            ),
+        ];
+        for (lookup, [first, again, other]) in cases {
+            let mut lookup = lookup();
+            let held = lookup.len();
+            assert!(lookup.insert_new(first, vec![GKey::Str("A".into())]));
+            assert_eq!(lookup.len(), held + 1);
+            // equal-value duplicate → declines: the fan-out would under-count.
+            assert!(!lookup.insert_new(
+                match &again {
+                    DimKey::Int(n) => DimKey::Int(*n),
+                    DimKey::Text(t) => DimKey::Text(t.clone()),
+                },
+                vec![GKey::Str("A".into())]
+            ));
+            // conflicting duplicate (different attrs) → declines (mis-attribution).
+            assert!(!lookup.insert_new(again, vec![GKey::Str("B".into())]));
+            assert_eq!(lookup.len(), held + 1, "a declined key changes nothing");
+            // a distinct key still inserts.
+            assert!(lookup.insert_new(other, vec![GKey::Int(9)]));
+        }
+    }
+
+    fn key_batch(columns: Vec<(&str, Column)>) -> ColumnBatch {
+        use fluree_db_tabular::{BatchSchema, FieldInfo, FieldType};
+        let fields = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (name, column))| FieldInfo {
+                name: name.to_string(),
+                field_type: match column {
+                    Column::Int64(_) => FieldType::Int64,
+                    Column::Int32(_) => FieldType::Int32,
+                    Column::Float64(_) => FieldType::Float64,
+                    Column::Boolean(_) => FieldType::Boolean,
+                    _ => FieldType::String,
+                },
+                nullable: true,
+                field_id: i as i32 + 1,
+            })
+            .collect();
+        ColumnBatch::new(
+            Arc::new(BatchSchema::new(fields)),
+            columns.into_iter().map(|(_, column)| column).collect(),
+        )
+        .unwrap()
+    }
+
+    /// A dimension's lookup as its build makes it, and the same keys as the
+    /// text they were matched by before a lookup held integers.
+    fn lookup_and_text_of(
+        key_cols: &[String],
+        dim: &ColumnBatch,
+    ) -> (DimLookup, std::collections::HashMap<Vec<String>, Vec<GKey>>) {
+        let mut lookup = DimLookup::new();
+        let mut by_text = std::collections::HashMap::new();
+        let keys = KeyColumns::of(key_cols, dim);
+        for row in 0..dim.num_rows {
+            let gkeys = vec![GKey::Int((row % 2) as i128)];
+            let Some(text) = get_join_key_from_batch(key_cols, dim, row) else {
+                assert!(keys.at(row).is_none(), "a null key is no key");
+                continue;
+            };
+            let new = !by_text.contains_key(&text);
+            assert_eq!(
+                lookup.insert_new(keys.at(row).unwrap(), gkeys.clone()),
+                new,
+                "row {row}: {text:?}"
+            );
+            by_text.entry(text).or_insert(gkeys);
+        }
+        (lookup, by_text)
+    }
+
+    #[test]
+    fn a_lookup_by_integer_joins_the_rows_the_text_of_the_keys_joins() {
+        let text = |values: &[Option<&str>]| {
+            Column::String(values.iter().map(|v| v.map(str::to_string)).collect())
+        };
+        let dims = [
+            (
+                Column::Int64(vec![
+                    Some(7),
+                    Some(-3),
+                    None,
+                    Some(0),
+                    Some(i64::MIN),
+                    Some(7),
+                ]),
+                true,
+            ),
+            (Column::Int32(vec![Some(7), Some(-3), None, Some(0)]), true),
+            (
+                text(&[Some("7"), Some("07"), Some("+7"), None, Some("x")]),
+                false,
+            ),
+            (Column::Float64(vec![Some(7.0), Some(0.5), None]), false),
+            (Column::Boolean(vec![Some(true), None]), false),
+        ];
+        let facts = [
+            Column::Int64(vec![
+                Some(7),
+                Some(-3),
+                Some(0),
+                Some(8),
+                None,
+                Some(i64::MIN),
+            ]),
+            Column::Int32(vec![Some(7), Some(-3), Some(0), Some(8), None]),
+            text(&[
+                Some("7"),
+                Some("07"),
+                Some("+7"),
+                Some("-3"),
+                Some("-0"),
+                Some("0"),
+                Some(" 7"),
+                Some("7.0"),
+                Some("0.5"),
+                Some("true"),
+                Some("x"),
+                Some("-9223372036854775808"),
+                Some("9223372036854775808"),
+                None,
+            ]),
+            Column::Float64(vec![Some(7.0), Some(0.5), Some(-3.0), None]),
+            Column::Boolean(vec![Some(true), Some(false), None]),
+        ];
+        let (key_cols, fk_cols) = (vec!["K".to_string()], vec!["FK".to_string()]);
+        for (dim_col, by_integer) in dims {
+            let dim = key_batch(vec![("K", dim_col)]);
+            let (lookup, by_text) = lookup_and_text_of(&key_cols, &dim);
+            assert_eq!(matches!(lookup, DimLookup::Int(_)), by_integer);
+            assert_eq!(lookup.len(), by_text.len());
+            let lookup = lookup.built();
+            for fact_col in &facts {
+                let fact = key_batch(vec![("FK", fact_col.clone())]);
+                let integer = lookup.integer_fact_key(&fk_cols, &fact);
+                assert_eq!(
+                    integer.is_some(),
+                    by_integer && matches!(fact_col, Column::Int64(_) | Column::Int32(_)),
+                    "an integer key against an integer lookup is read as its cell"
+                );
+                let mut scratch = Vec::new();
+                for row in 0..fact.num_rows {
+                    let joined = get_join_key_from_batch(&fk_cols, &fact, row)
+                        .and_then(|key| by_text.get(&key).map(Vec::as_slice));
+                    assert_eq!(
+                        lookup.probe(integer, &fk_cols, &fact, row, &mut scratch),
+                        joined,
+                        "fact row {row} of {fact_col:?} against {:?}",
+                        dim.columns[0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lookup_holds_each_distinct_tuple_once_while_they_are_few() {
+        let rows = 3 * INTERNED_TUPLES as i64;
+        let key_cols = vec!["K".to_string()];
+        let dim = key_batch(vec![("K", Column::Int64((0..rows).map(Some).collect()))]);
+        let (lookup, _) = lookup_and_text_of(&key_cols, &dim);
+        let DimLookup::Int(by_integer) = &lookup else {
+            panic!("one integer column is held as integers");
+        };
+        assert_eq!(by_integer.keys.len(), rows as usize);
+        assert_eq!(by_integer.tuples.len(), 2, "two tuples, however many keys");
+
+        // A tuple per key: correct past the point where repeats stop being told.
+        let mut lookup = DimLookup::new();
+        for n in 0..rows {
+            assert!(lookup.insert_new(DimKey::Int(n), vec![GKey::Int(i128::from(n))]));
+        }
+        for n in 0..rows {
+            assert_eq!(
+                lookup.get(&DimKey::Int(n)),
+                Some(&[GKey::Int(i128::from(n))][..])
+            );
+        }
+        let DimLookup::Int(by_integer) = &lookup else {
+            panic!("one integer column is held as integers");
+        };
+        assert!(by_integer.places.is_none());
+        assert_eq!(by_integer.tuples.len(), rows as usize);
+    }
+
+    #[test]
+    fn a_key_of_several_columns_or_a_late_text_key_is_matched_as_text() {
+        let (key_cols, fk_cols) = (
+            vec!["A".to_string(), "B".to_string()],
+            vec!["FA".to_string(), "FB".to_string()],
+        );
+        let dim = key_batch(vec![
+            ("A", Column::Int64(vec![Some(1), Some(1), Some(2), None])),
+            (
+                "B",
+                Column::Int32(vec![Some(10), Some(11), Some(10), Some(10)]),
+            ),
+        ]);
+        let (lookup, by_text) = lookup_and_text_of(&key_cols, &dim);
+        assert!(matches!(lookup, DimLookup::Text(_)));
+        let fact = key_batch(vec![
+            ("FA", Column::Int64(vec![Some(1), Some(2), Some(2), None])),
+            (
+                "FB",
+                Column::Int64(vec![Some(11), Some(10), Some(11), Some(10)]),
+            ),
+        ]);
+        assert!(lookup.integer_fact_key(&fk_cols, &fact).is_none());
+        let mut scratch = Vec::new();
+        for row in 0..fact.num_rows {
+            let joined = get_join_key_from_batch(&fk_cols, &fact, row)
+                .and_then(|key| by_text.get(&key).map(Vec::as_slice));
+            assert_eq!(
+                lookup.probe(None, &fk_cols, &fact, row, &mut scratch),
+                joined
+            );
+        }
+
+        // Integers first, then a key that is no integer: every key keeps its tuple.
+        let mut lookup = DimLookup::new();
+        assert!(lookup.insert_new(DimKey::Int(5), vec![GKey::Str("five".into())]));
+        assert!(lookup.insert_new(
+            DimKey::Text(vec!["05".into()]),
+            vec![GKey::Str("o-five".into())]
         ));
-        // equal-value duplicate → now DECLINES (was previously kept): the fan-out
-        // the map can't represent would under-count.
-        assert!(!insert_dim_gkeys(
-            &mut m,
-            k.clone(),
-            vec![GKey::Str("A".into())]
-        ));
-        // conflicting duplicate (different attrs) → declines (mis-attribution).
-        assert!(!insert_dim_gkeys(
-            &mut m,
-            k.clone(),
-            vec![GKey::Str("B".into())]
-        ));
-        // a distinct key still inserts.
-        assert!(insert_dim_gkeys(
-            &mut m,
-            vec!["2".to_string()],
-            vec![GKey::Int(9)]
-        ));
+        assert!(matches!(lookup, DimLookup::Text(_)));
+        assert!(!lookup.insert_new(DimKey::Int(5), vec![GKey::Null]));
+        assert_eq!(
+            lookup.get(&DimKey::Int(5)),
+            Some(&[GKey::Str("five".into())][..])
+        );
+        assert_eq!(
+            lookup.get(&DimKey::Text(vec!["05".into()])),
+            Some(&[GKey::Str("o-five".into())][..])
+        );
     }
 
     /// D2 (#1514 review): this PR WIDENS fused-aggregate admission into the JOIN fold
     /// (W4-2 mixed fact+dim GROUP BY keys, and dim-side E2), which reaches
-    /// `insert_dim_gkeys` via `resolve_join_at_open`'s terminal-dim scan. B1 made
-    /// `insert_dim_gkeys` decline ANY duplicate parent join key; `dim_dup_join_key_
+    /// `DimLookup::insert_new` via `resolve_join_at_open`'s terminal-dim scan. B1 made
+    /// it decline ANY duplicate parent join key; `dim_dup_join_key_
     /// always_declines` guards that primitive. THIS test guards the other half — that
     /// the CALLER (`resolve_join_at_open`, reached only by the widened join shapes)
     /// propagates the decline to `Ok(None)` when the dim has a NON-PK (repeating) join
@@ -6316,7 +7827,7 @@ mod tests {
     /// rather than pass vacuously. SF01's unique PKs mean the corpus can never raise
     /// this, which is exactly why 0 hash mismatches is not evidence here.
     ///
-    /// BOUNDARY: only the JOIN fold reaches `insert_dim_gkeys`. E1 (disjoint-colocated
+    /// BOUNDARY: only the JOIN fold reaches `DimLookup::insert_new`. E1 (disjoint-colocated
     /// shared-predicate class fusion), C5 (single-data-view fold), and a fact-only E2
     /// flag all take the SINGLE-scan fold (`resolve_at_open`, `scan_table` n=1) and
     /// never build a FK→GKey map — so the widened-shape concern does not extend to
@@ -6477,7 +7988,7 @@ mod tests {
         );
 
         // A non-PK (repeating) dim join key must DECLINE the fused join fold — the
-        // widened shape reaches insert_dim_gkeys, which now refuses the fan-out.
+        // widened shape reaches DimLookup::insert_new, which now refuses the fan-out.
         let dup = DimProvider { dup: true };
         let ctx_d =
             ExecutionContext::new(&snapshot, &vars).with_r2rml_providers(&map_provider, &dup);
@@ -8024,6 +9535,61 @@ mod tests {
         }
     }
 
+    /// A cell that is no number as its term is the generic pipeline's to
+    /// decide: an integer past the 32 bits of `xsd:int`, and a boolean or a
+    /// date under any numeric datatype. Only a null is dropped.
+    #[test]
+    fn a_cell_that_is_no_number_as_its_term_is_left_to_the_generic_pipeline() {
+        let exact = |col: &Column, as_int: bool, row: usize| {
+            let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
+            let folded = accumulate_exact_row(col, as_int, row, &mut sum, &mut scale, &mut count);
+            folded.then_some((sum, count))
+        };
+        let floating = |col: &Column, row: usize| {
+            let (mut sum, mut count) = (0.0f64, 0u64);
+            accumulate_double_row(col, false, row, &mut sum, &mut count).then_some((sum, count))
+        };
+
+        // 2^53 + 1 and the ends of 32 bits.
+        let wide = Column::Int64(vec![
+            Some(9_007_199_254_740_993),
+            Some(i64::from(i32::MAX)),
+            Some(i64::from(i32::MIN)),
+            Some(i64::from(i32::MAX) + 1),
+            None,
+        ]);
+        assert_eq!(exact(&wide, false, 0), Some((9_007_199_254_740_993, 1)));
+        assert_eq!(exact(&wide, true, 0), None);
+        assert_eq!(exact(&wide, true, 1), Some((i128::from(i32::MAX), 1)));
+        assert_eq!(exact(&wide, true, 2), Some((i128::from(i32::MIN), 1)));
+        assert_eq!(exact(&wide, true, 3), None);
+        assert_eq!(exact(&wide, true, 4), Some((0, 0)));
+        assert!(past_width(Some(&wide), DecKind::Int, 0));
+        assert!(!past_width(Some(&wide), DecKind::Int, 1));
+        assert!(!past_width(Some(&wide), DecKind::Int, 4));
+        assert!(!past_width(Some(&wide), DecKind::Integer, 0));
+        // A cell of 32 bits is an `xsd:int` whatever it holds; a decimal or
+        // text is one only by its text, which is not read here.
+        let narrow = Column::Int32(vec![Some(i32::MAX)]);
+        assert_eq!(exact(&narrow, true, 0), Some((i128::from(i32::MAX), 1)));
+        let text = Column::String(vec![Some("7".to_string()), None]);
+        assert_eq!(exact(&text, false, 0), Some((7, 1)));
+        assert_eq!(exact(&text, true, 0), None);
+        assert_eq!(exact(&text, true, 1), Some((0, 0)));
+
+        for col in [
+            Column::Boolean(vec![Some(true), None]),
+            Column::Date(vec![Some(20_148), None]),
+        ] {
+            for as_int in [false, true] {
+                assert_eq!(exact(&col, as_int, 0), None);
+                assert_eq!(exact(&col, as_int, 1), Some((0, 0)));
+            }
+            assert_eq!(floating(&col, 0), None);
+            assert_eq!(floating(&col, 1), Some((0.0, 0)));
+        }
+    }
+
     #[test]
     fn accumulate_double_row_sums_nan_and_infinities() {
         // SUM is op:numeric-add (SPARQL 1.1 §18.5.1.3): a NaN member makes the
@@ -8031,15 +9597,21 @@ mod tests {
         let col = Column::Float64(vec![Some(1.0), Some(f64::NAN), Some(3.0)]);
         let (mut sum, mut count) = (0.0f64, 0u64);
         for row in 0..3 {
-            assert!(accumulate_double_row(&col, row, &mut sum, &mut count));
+            assert!(accumulate_double_row(
+                &col, false, row, &mut sum, &mut count
+            ));
         }
         assert_eq!(count, 3, "the NaN row is counted");
         assert!(sum.is_nan(), "NaN propagates through the sum");
 
         let col32 = Column::Float32(vec![Some(2.0f32), Some(f32::NAN)]);
         let (mut sum, mut count) = (0.0f64, 0u64);
-        assert!(accumulate_double_row(&col32, 0, &mut sum, &mut count));
-        assert!(accumulate_double_row(&col32, 1, &mut sum, &mut count));
+        assert!(accumulate_double_row(
+            &col32, false, 0, &mut sum, &mut count
+        ));
+        assert!(accumulate_double_row(
+            &col32, false, 1, &mut sum, &mut count
+        ));
         assert_eq!(count, 2);
         assert!(sum.is_nan());
 
@@ -8050,10 +9622,10 @@ mod tests {
             Some(f64::NEG_INFINITY),
         ]);
         let (mut sum, mut count) = (0.0f64, 0u64);
-        assert!(accumulate_double_row(&inf, 0, &mut sum, &mut count));
-        assert!(accumulate_double_row(&inf, 1, &mut sum, &mut count));
+        assert!(accumulate_double_row(&inf, false, 0, &mut sum, &mut count));
+        assert!(accumulate_double_row(&inf, false, 1, &mut sum, &mut count));
         assert_eq!(sum, f64::INFINITY);
-        assert!(accumulate_double_row(&inf, 2, &mut sum, &mut count));
+        assert!(accumulate_double_row(&inf, false, 2, &mut sum, &mut count));
         assert!(sum.is_nan());
         assert_eq!(count, 3);
     }
@@ -8072,7 +9644,7 @@ mod tests {
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         for row in 0..4 {
             assert!(accumulate_exact_row(
-                &col, row, &mut sum, &mut scale, &mut count
+                &col, false, row, &mut sum, &mut scale, &mut count
             ));
         }
         assert_eq!(count, 3);
@@ -8088,7 +9660,7 @@ mod tests {
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         for row in 0..3 {
             assert!(accumulate_exact_row(
-                &dbl, row, &mut sum, &mut scale, &mut count
+                &dbl, false, row, &mut sum, &mut scale, &mut count
             ));
         }
         assert_eq!(count, 2);
@@ -8096,7 +9668,13 @@ mod tests {
 
         let (mut dsum, mut dcount) = (0.0f64, 0u64);
         for row in 0..4 {
-            assert!(accumulate_double_row(&col, row, &mut dsum, &mut dcount));
+            assert!(accumulate_double_row(
+                &col,
+                false,
+                row,
+                &mut dsum,
+                &mut dcount
+            ));
         }
         assert_eq!(dcount, 3);
         assert_eq!(dsum, 106.625);
@@ -8118,16 +9696,19 @@ mod tests {
             Some("abc".into()),
         ]);
         let (mut sum, mut count) = (0.0f64, 0u64);
-        assert!(accumulate_double_row(&col, 0, &mut sum, &mut count));
-        assert!(accumulate_double_row(&col, 1, &mut sum, &mut count));
+        assert!(accumulate_double_row(&col, false, 0, &mut sum, &mut count));
+        assert!(accumulate_double_row(&col, false, 1, &mut sum, &mut count));
         assert_eq!((sum, count), (f64::INFINITY, 2));
         // The text earlier imports stored for INF.
-        assert!(accumulate_double_row(&col, 2, &mut sum, &mut count));
-        assert!(accumulate_double_row(&col, 3, &mut sum, &mut count), "null");
+        assert!(accumulate_double_row(&col, false, 2, &mut sum, &mut count));
+        assert!(
+            accumulate_double_row(&col, false, 3, &mut sum, &mut count),
+            "null"
+        );
         assert_eq!((sum, count), (f64::INFINITY, 3));
         for row in 4..8 {
             assert!(
-                !accumulate_double_row(&col, row, &mut sum, &mut count),
+                !accumulate_double_row(&col, false, row, &mut sum, &mut count),
                 "row {row} escalates"
             );
         }
@@ -8145,7 +9726,7 @@ mod tests {
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         for row in 0..3 {
             assert!(
-                accumulate_exact_row(&dbl, row, &mut sum, &mut scale, &mut count),
+                accumulate_exact_row(&dbl, false, row, &mut sum, &mut scale, &mut count),
                 "a non-dyadic double must fold, not escalate"
             );
         }
@@ -8156,7 +9737,7 @@ mod tests {
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         for row in 0..2 {
             assert!(accumulate_exact_row(
-                &flt, row, &mut sum, &mut scale, &mut count
+                &flt, false, row, &mut sum, &mut scale, &mut count
             ));
         }
         assert_eq!(count, 2);
@@ -8181,7 +9762,7 @@ mod tests {
         ] {
             let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
             assert!(
-                !accumulate_exact_row(&col, 0, &mut sum, &mut scale, &mut count),
+                !accumulate_exact_row(&col, false, 0, &mut sum, &mut scale, &mut count),
                 "an unconvertible cell must escalate, not be omitted"
             );
         }
@@ -8190,7 +9771,7 @@ mod tests {
         let nulls = Column::String(vec![None]);
         let (mut sum, mut scale, mut count) = (0i128, 0i64, 0u64);
         assert!(accumulate_exact_row(
-            &nulls, 0, &mut sum, &mut scale, &mut count
+            &nulls, false, 0, &mut sum, &mut scale, &mut count
         ));
         assert_eq!(count, 0);
     }

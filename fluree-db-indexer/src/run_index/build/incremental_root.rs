@@ -34,11 +34,10 @@ impl IncrementalRootBuilder {
     /// builder publishes must name the ledger it indexes, or a cached
     /// `LedgerState` for that ledger rejects it (`LedgerIdMismatch`) on refresh.
     pub fn from_old_root(root: IndexRoot, ledger_id: &str) -> Self {
-        // This flag is only valid for roots produced by the bulk import pipeline.
-        // Incremental dictionary updates append new string IDs above the watermark,
-        // which breaks lex-order preservation. Clear on first post-import write.
+        // Incremental dictionary updates append string ids above the
+        // watermark, out of order.
         let mut root = root;
-        root.lex_sorted_string_ids = false;
+        root.freeze_ordered_string_ids();
         if root.ledger_id != ledger_id {
             root.ledger_id = ledger_id.to_string();
         }
@@ -440,6 +439,7 @@ mod tests {
             subject_watermarks: Vec::new(),
             string_watermark: 0,
             lex_sorted_string_ids: false,
+            import_ordered_string_ids: 0,
             total_commit_size: 0,
             total_asserts: 0,
             total_retracts: 0,

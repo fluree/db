@@ -473,9 +473,10 @@ Specifics:
 - An IRI in a namespace D holds no data under — M's own
   namespace for its shapes, say — is encoded without adding to
   D's namespace table. It matches no data in D until D writes
-  something under that namespace: a class with no instances, a
-  path with no values, a value no node carries, a literal in a
-  datatype D has never written.
+  something under that namespace: a path with no values, a value
+  no node carries, a literal in a datatype D has never written.
+  A constraint naming it is still enforced, and `sh:class` still
+  checks membership in M.
 - Inline `opts.shapes` layers **additively** on top of the
   cross-ledger source: both shape sets enforce. See
   [Cookbook: SHACL validation — Inline shapes per
@@ -503,8 +504,8 @@ Specifics:
 - **Steady-state cost is one nameservice lookup.** The wire is
   cached per `(model, graph, head)` and the *compiled*
   shapes (including parsed `sh:sparql` queries) are reused
-  across transactions while M's head and D's shape-affecting
-  epochs are unchanged. A commit on M invalidates both on the
+  across transactions while M's head, D's shape-affecting
+  epochs and D's namespace table are unchanged. A commit on M invalidates both on the
   next transaction — governance updates propagate immediately.
 
 ### Installing a shape is equivalent to root read

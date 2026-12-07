@@ -644,7 +644,7 @@ Semantics and limits:
 
 - **Membership graph = focus data graph ∪ the `f:shapesSource` graph.** A value is an instance of the class if it is typed so in either the record's own graph or the vocabulary graph. When shapes live in the default graph, this is just an ordinary local lookup. To read a value-set kept in a graph of its own, see [Validating against other graphs](#validating-against-other-graphs).
 - **Per-transaction caching.** Repeated references to the same value within one transaction are memoized — bulk-inserting many records that share a state pays the membership lookup once.
-- **Cross-ledger too.** When `f:shapesSource` is cross-ledger (`f:ledger`), the controlled vocabulary lives in the model ledger alongside the shapes, and membership is resolved by querying that model ledger live (pinned at its latest committed state at transaction time). So a shared governance model can hold shapes *and* the value-sets they reference, and many data ledgers can point at it.
+- **Cross-ledger too.** When `f:shapesSource` is cross-ledger (`f:ledger`), the controlled vocabulary lives in the model ledger alongside the shapes, and membership is resolved by querying that model ledger live (pinned at its latest committed state at transaction time). So a shared governance model can hold shapes *and* the value-sets they reference, and many data ledgers can point at it. Only `sh:class` membership reads the model ledger: every other constraint, including an `sh:node` check on the value itself (its `skos:inScheme`, say), reads the data ledger. To restrict values to a vocabulary kept in the model, use `sh:class`, or list its members with [`sh:in`](#enumerated-values).
 
 ## Validating against other graphs
 

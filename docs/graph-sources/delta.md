@@ -380,11 +380,33 @@ so a commit landing mid-query cannot split the result across two versions. Two
 tables of one source are each consistent, but are not a cross-table snapshot —
 Delta has no such thing.
 
-A query with no `ORDER BY` has no defined row order, and over a Delta source its
-rows arrive as the data files are read, so the order can differ from one run to
-the next even under a `LIMIT` or `OFFSET`. To page a Delta source, order by a
-unique key (`ORDER BY ?id`). (Iceberg sources keep a fixed order under a slice;
-see [Row order and paging](iceberg.md#row-order-and-paging).)
+### Row order and paging
+
+A query with no `ORDER BY` has no defined row order; SPARQL leaves it open. Over
+a Delta source:
+
+- A query with a `LIMIT` or `OFFSET` anywhere in it, sub-queries included, reads
+  the table in a fixed order: data files smallest first (by path among files of
+  one size), and each file's row groups and rows as the file holds them. Run
+  again over the same version, it returns the same rows in the same order, so
+  pages fetched with `LIMIT n OFFSET k×n` partition the answer: no row is
+  skipped or repeated. It starts with one row group and reads further ahead as
+  the rows are taken, so a small `LIMIT` is answered from the first row group
+  or two.
+- A query with no `LIMIT` or `OFFSET` streams rows as the reads finish, so its
+  row order can differ from one run to the next. The rows are the same.
+- The fixed order has a cost where the whole table is read before the `LIMIT`
+  applies, as in a grouped query: reads still run side by side, but a row
+  group read ahead of its turn is held until the rows before it have been
+  taken, and at most 256 MiB of decoded rows are held so. Past that, the reads
+  behind wait. An aggregate with no `GROUP BY` that is the same in any row
+  order (a `COUNT`, or a `SUM` or `AVG` of an integer or decimal column) is
+  the exception: it answers with one row, which no `LIMIT` changes, so its
+  table is read as the reads finish.
+- Pages hold together only while the version does: a commit between two page
+  requests changes the files, and with them the order. For paging that must
+  survive table changes, order by a unique key (`ORDER BY ?id`), or pin the
+  version ([Time travel](#time-travel)).
 
 ## Performance
 
@@ -400,8 +422,12 @@ their HTTP routes) name each such map with a `keylessMap` advisory. See
 [R2RML → A map with no key](r2rml.md#a-map-with-no-key-most-likely-after-an-upgrade).
 
 Only the columns a query's mapped predicates use are decoded, and a table's
-data files are read in parallel — by default one per core, at most 32; set
-`FLUREE_DELTA_SCAN_CONCURRENCY` to change it.
+data is read in parallel: by default one data file or row group per core, at
+most 32 (`FLUREE_DELTA_SCAN_CONCURRENCY` changes it). The row groups of one
+file are read side by side, so a table of a few large files uses the same
+cores as one of many small files. Each row group being read holds its
+projected column chunks in memory, so the same setting bounds a scan's peak
+memory; lower it on a host with many cores and a tight memory limit.
 
 **Filter pushdown.** A comparison the query places on a mapped column — a
 `FILTER` with `=`, `<`, `<=`, `>`, `>=` or `IN`, a `VALUES` block, a constant
@@ -410,32 +436,103 @@ the scan, where it acts at three grains. Each data file's partition values and
 min/max statistics are checked first, and a file that cannot hold a matching
 row is never opened. Inside a file that is opened, the Parquet footer's
 row-group statistics and page index are checked the same way, and only the row
-groups and pages that may hold a match are fetched and decoded. The rows that
-are decoded are then filtered before any RDF term is built for them. File skipping depends on
+groups and pages that may hold a match are fetched and decoded. Within those,
+the filtered columns are decoded first and the remaining columns only for the
+rows that pass, so a selective filter on a wide read decodes little more than
+its own column; no RDF term is built for a row the filter rejects. File skipping depends on
 how the table is laid out: a filter on a partition column, or on a column the
 writer clusters or sorts by, skips most of the table, while a filter on a
 column whose values are spread across every file skips nothing and is left to
-the row filter. Pruning inside a file compares integers, dates, doubles,
-strings and timestamps stored as 64-bit microseconds; a timestamp a writer
+the row filter. Pruning inside a file compares integers, decimals, floats,
+doubles, dates, strings and timestamps stored as 64-bit microseconds; a timestamp a writer
 stored in the legacy 96-bit form carries no usable bounds. A file with a
-deletion vector is decoded whole, because the vector addresses rows by their
-position in the file.
+deletion vector is pruned the same way, and the rows its vector removes are
+left out of what is decoded.
 
 A comparison is pushed only when its value has the column's own type — an
 integer against an integer column, a string against a string column, a zoned
 `xsd:dateTime` against `timestamp` and an unzoned one against `timestamp_ntz`.
-Decimal and `float` columns, comparisons against a zero `double`, and any
-other expression are evaluated by the query engine over the decoded rows.
+A number is pushed only where the mapping's `rr:datatype` holds every cell's
+value, since the query compares the mapped terms and the scan compares cells:
+
+| Column | Pushed when mapped as | Against |
+|---|---|---|
+| `decimal(p,s)` | `xsd:decimal` | an integer or a decimal |
+| `float` | `xsd:float` or `xsd:double` | any number |
+| `double` | `xsd:double` | any number |
+| an integer | `xsd:float`, `xsd:double` | an integer below 2^24 (`xsd:float`) or 2^53 (`xsd:double`) |
+| an integer | anything else | an integer |
+
+A mapping that rounds what the column holds — a decimal as `xsd:double` or
+`xsd:float`, a `double` as `xsd:float` — pushes a bound slightly past the
+value, because cells either side of the value can be one term: files, row
+groups and rows well clear of it are skipped, and the query engine decides the
+rows next to it. A large integer mapped as `xsd:float` or `xsd:double` leaves
+the comparison to the query engine, and so does any other expression. An aggregate over the table (`COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX`, grouped or not) folds the rows the scan passes on straight from
+their columns, and compares a number there on the column's own values
+wherever the mapping's `rr:datatype` holds them exactly, so no RDF term is
+built for a row at all. A constant object (`?s ex:weight 100`) is matched
+by the text of the value, so it is pushed for an integer, string, boolean or
+date column and left to the query engine on a decimal or a float one. A decimal or float comparison skips row groups and
+pages by each file's own footer and never a whole file by the log's
+statistics, so the first such query over a table opens every file's footer,
+which is then kept (see **Footers** below). The same holds for a column whose
+type was widened, other than from one integer type to another: a file written
+before the change logged its bounds at the type the column had.
+
 An aggregate over one table (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with or
-without `GROUP BY`) pushes its filter the same way. An aggregate that joins
-tables filters the table it aggregates over after reading it.
+without `GROUP BY`) pushes its filter the same way. So does an aggregate that
+joins tables, for a filter or a constant on the table it aggregates over; one
+on a table it joins to is applied after that table is read.
+
+**`ORDER BY … LIMIT`.** A query that orders one table's rows by a mapped
+column and keeps the first few does not read the whole table. The scan takes
+the data files in the order of the minimum and maximum each file's log entry
+records for the column, and the row groups of a file in the order of their
+footer statistics; it reads the most promising first and stops when nothing
+left unread can hold a row better than those it has. A partition column is
+ordered by the value the log gives each file, so the files of the first
+partitions are read and the rest are not opened. The engine still sorts
+what the scan returns, so a second sort key and ties are exact. Rows that tie
+on every sort key stay in the order the scan returns them. That order is fixed
+by the table version and the column and direction ordered by, and does not
+change with how many rows are asked for, so pages fetched with one `ORDER BY`
+and `LIMIT n OFFSET k×n` neither repeat a row nor skip one. How much is
+skipped depends on the layout: a table written in the column's order (events
+by time, say) is answered from a row group or two, and one whose values are
+spread across every file is read whole.
+
+It applies when the map has an `f:key`, the query places no filter or
+constant on the table and joins it to no other, and the first sort key is a
+column mapped with a datatype that keeps its values apart and in their order:
+a 64-bit integer column as `xsd:integer`, `xsd:long` or `xsd:decimal` (a
+32-bit one also as `xsd:int`), a decimal column as `xsd:decimal`, a date as
+`xsd:date`, a timestamp as `xsd:dateTime`, a string as a string. Anything else
+is sorted by the engine after a full read: a `float` or `double` column, an
+integer or decimal column mapped as `xsd:double` or `xsd:float` (two values
+can then round to one number, and the next sort key decides between them), an
+integer column mapped as a narrower or sign-restricted type such as
+`xsd:short` or `xsd:nonNegativeInteger` (a value outside the type's range is
+not a number to the engine), and an integer column mapped with no datatype
+(its values sort as text). Ascending order also needs the column to hold no
+null, since an unbound value sorts first: either the schema declares it `NOT
+NULL` or every file's logged null count for it is zero. Where the log records
+no statistics for the column (collection turned off, a column past the
+table's `delta.dataSkippingNumIndexedCols`, or a decimal), every file's
+footer is read to order its row groups. The footers a scan holds open while
+it orders row groups stay within `FLUREE_DELTA_FOOTER_CACHE_MB`, whatever the
+log records: past it a file's row groups are remembered by their bounds
+alone, and its footer is read again when the scan comes to them. A timestamp stored
+in the legacy
+96-bit form has no footer statistics, so the scan skips whole files by the
+log's but not row groups within one.
 
 **Info.** A Delta source's `info` has the shape an Iceberg source's has: its
 classes and properties come from the mapping, and `source.table-row-counts`
-from each table's latest log, without opening a data file. A table whose files
-carry deletion vectors has its count listed in `mor-approximate-tables`: the
-log records each file's rows, not how many a vector removes, so it is an upper
-bound. Tables are read concurrently within `FLUREE_ICEBERG_INFO_COUNT_BUDGET_MS`
+from each table's latest log, without opening a data file: each file's rows,
+less the rows the log records its deletion vector as removing. Tables are read
+concurrently within `FLUREE_ICEBERG_INFO_COUNT_BUDGET_MS`
 (default 10 s; `0` skips reading the tables: no counts and no `source.snapshot`);
 one that fails or overruns has no count, and the rest of `info` is unchanged.
 `source.snapshot` is the table's version when the source reads one table, and
@@ -444,14 +541,56 @@ one that fails or overruns has no count, and the rest of `info` is unchanged.
 **Counts.** `COUNT` of a whole mapped table, with no filter or grouping, is
 answered from the row counts recorded in the transaction log without opening a
 data file — provided a key proves each row mints its own solution, every file
-records a count, no file carries a deletion vector, and statistics show no
-null in the columns the count depends on.
+records a count, and statistics show no null in the columns the count depends
+on. The rows a deletion vector removes are taken off by the count the log
+records for it, so the vector is not read either. A `COUNT` of the rows of one
+partition is answered the same way, from that partition's files alone, where
+every condition is an equality on a partition column of strings, integers or
+dates with a value of the column's own type, and the column is mapped as a
+plain literal (no `rr:language`). The mapped term must pass the condition
+exactly when the partition's value does:
+
+- `FILTER(?r = "west")` compares the term, so a string needs no `rr:datatype`
+  or `xsd:string`; an integer needs an integer datatype wide enough to hold
+  the value (`xsd:integer`, `xsd:long`, or `xsd:int`, `xsd:short`, `xsd:byte`
+  for a value in range); a date needs `xsd:date`. An integer or date column
+  mapped with no datatype is a string term, which no number or date equals.
+- A constant object (`?s ex:region "west"`, `?s ex:year 2024`) is matched by
+  the term's text, so it is counted under those datatypes or none.
+
+A null partition is counted for no value.
 Otherwise the table is scanned.
 
 **Footers.** A data file never changes, so its Parquet footer (with its page
 index) is read once and kept — up to `FLUREE_DELTA_FOOTER_CACHE_MB` across all
 tables (default 128, `0` keeps none). A repeat query fetches only the pages it
 needs.
+
+**What a scan read.** Each scan of a table logs one line at `info` when it
+ends, `Delta table scan finished`, with the data files the log's statistics
+did not rule out (`files`), the row groups and rows it decoded (`row_groups`,
+`rows_decoded`), the rows left for the query engine after the scan's own
+filter (`rows_passed_on`), and the bytes it took from the store and from the
+on-disk cache (`bytes_from_source`, `bytes_from_disk`). The byte counts are the table's, so two scans of one table
+running together each report the other's reads too.
+
+**Data files.** A data file never changes either, so the column data a query
+reads from a table in object storage is kept on the server's local disk and
+read from there afterwards: a repeat query, or another query over the same
+columns, fetches no data. What is kept is the column chunk (one column of one
+row group), so a query over five columns of a wide table keeps those five and
+no more. A chunk is kept whole when a query reads at least half of it; a query
+whose filter narrows a chunk to a few pages fetches those pages and keeps each
+of them, so the same pages are not fetched again. Entries
+share the server's on-disk cache and its one size limit
+([`--disk-cache-max-mb`](../operations/configuration.md), `0` turns it off)
+with index data and Iceberg data files, and are evicted oldest first when it
+fills. One query keeps at most a quarter of that limit, so a scan of a table
+larger than the cache does not push out everything else in it; the rest of
+its data is fetched without being kept, and the next query keeps the next
+share. An entry is read only by the graph source that fetched it, under the
+credentials it was fetched with. Tables on the local filesystem are read in
+place.
 
 **The transaction log.** Every query that does not pin a version checks the
 table's log for new commits, so it always reads the table's current version.
@@ -519,7 +658,13 @@ read the old values, new versions do not resurrect them.
 - A version whose log still replays but whose **data files were removed** (by
   `VACUUM`) resolves, and then fails when the scan reaches the missing file.
   Log retention and data-file retention are separate settings on a Delta
-  table; history is readable only as far back as both reach.
+  table; history is readable only as far back as both reach. A scan reaches
+  storage only for what the server's on-disk cache does not hold, so for a
+  while after a `VACUUM` a query over columns read before it can still answer
+  for the removed version, correctly, while one over other columns of the
+  same files fails. The cache is not a retention guarantee in either
+  direction: entries are evicted by size, and a removed file's entries are
+  not purged when the table drops it.
 
 `@t:` and `@commit:` name Fluree ledger states and are rejected. Naming one
 source at two different states in one query is rejected, as for
@@ -595,7 +740,8 @@ back.
   not addressable: storage hosts are the public cloud's, and a service
   principal signs in, with a secret or a certificate, at the public cloud's
   Entra (`login.microsoftonline.com`).
-- **`ORDER BY … LIMIT`** is not pushed down; see [Performance](#performance).
+- **`ORDER BY … LIMIT`** on a `float` or `double` column reads the whole
+  table; see [Performance](#performance).
 - **`fluree materialize`**, the bulk twin builder, reads Iceberg sources only.
   Materialization into a native ledger is [available](#materialization).
 - **Nested types** cannot be mapped.

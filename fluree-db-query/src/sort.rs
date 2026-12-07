@@ -15,8 +15,8 @@ use fluree_db_binary_index::TermView;
 use fluree_db_core::clock::Instant;
 use fluree_db_core::value_id::ObjKind;
 use fluree_db_core::{DatatypeDictId, FlakeValue, Sid};
+use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -29,21 +29,18 @@ const SORT_DEBUG_MIN_MS: u64 = 25;
 ///
 /// This ensures ORDER BY uses correct term ordering (namespace/name for IRIs,
 /// value semantics for literals) rather than raw ID ordering.
+///
+/// A plain `xsd:string` whose id is below `ordered_string_ids` stays encoded:
+/// those ids are in the order of their strings, so two of them compare by id.
+/// A string written since has an id past them and is decoded; where the two
+/// meet, [`compare_sort_keys`] reads the kept one.
 fn materialize_encoded_for_sort(
     b: &Binding,
     gv: &TermView,
-    assume_lex_sorted_string_ids: bool,
+    ordered_string_ids: u64,
 ) -> Option<Binding> {
-    // Experiment: if string IDs are lex-order-preserving, keep EncodedLit for
-    // simple xsd:string values so ORDER BY can compare by raw o_key.
-    if assume_lex_sorted_string_ids
-        && matches!(
-            b,
-            Binding::EncodedLit { o_kind, dt_id, lang_id, .. }
-                if *o_kind == ObjKind::LEX_ID.as_u8()
-                    && *dt_id == DatatypeDictId::STRING.as_u16()
-                    && *lang_id == 0
-        )
+    if is_kept_plain_string(b)
+        && matches!(b, Binding::EncodedLit { o_key, .. } if *o_key < ordered_string_ids)
     {
         return None;
     }
@@ -61,13 +58,13 @@ fn materialize_sort_keys_in_rows(
     rows: &mut [Vec<Binding>],
     sort_col_indices: &[usize],
     gv: &TermView,
-    assume_lex_sorted_string_ids: bool,
+    ordered_string_ids: u64,
 ) {
     for row in rows.iter_mut() {
         for &col_idx in sort_col_indices {
             if let Some(existing) = row.get(col_idx) {
                 if let Some(materialized) =
-                    materialize_encoded_for_sort(existing, gv, assume_lex_sorted_string_ids)
+                    materialize_encoded_for_sort(existing, gv, ordered_string_ids)
                 {
                     row[col_idx] = materialized;
                 }
@@ -81,13 +78,13 @@ fn materialize_sort_keys_in_row(
     row: &mut Vec<Binding>,
     sort_col_indices: &[usize],
     gv: &TermView,
-    assume_lex_sorted_string_ids: bool,
+    ordered_string_ids: u64,
 ) {
     materialize_sort_keys_in_rows(
         std::slice::from_mut(row),
         sort_col_indices,
         gv,
-        assume_lex_sorted_string_ids,
+        ordered_string_ids,
     );
 }
 
@@ -344,7 +341,7 @@ pub fn compare_bindings(a: &Binding, b: &Binding) -> Ordering {
                 Ordering::Equal
             }
         }
-        // A plain string the sort keeps encoded (lex-sorted string ids) against
+        // A plain string the sort keeps encoded (its id orders it) against
         // a decoded literal of another type: their types decide, as they would
         // decoded. A triple term or JSON sorts after it, a number before.
         (Binding::Lit { val, .. }, kept)
@@ -363,8 +360,8 @@ pub fn compare_bindings(a: &Binding, b: &Binding) -> Ordering {
     }
 }
 
-/// The literal [`materialize_encoded_for_sort`] leaves encoded when string ids
-/// are lex-sorted: a plain `xsd:string`.
+/// The literal [`materialize_encoded_for_sort`] leaves encoded when its id is
+/// among those in the order of their strings: a plain `xsd:string`.
 fn is_kept_plain_string(b: &Binding) -> bool {
     matches!(
         b,
@@ -373,6 +370,182 @@ fn is_kept_plain_string(b: &Binding) -> bool {
                 && *dt_id == DatatypeDictId::STRING.as_u16()
                 && *lang_id == 0
     )
+}
+
+/// Where a decoded string falls among the strings a sort left encoded: after
+/// every id up to `after`, before every id from `before`. Their ids are in
+/// the order of their text, so each one read narrows the ids still to read.
+#[derive(Clone, Copy, Default)]
+struct Between {
+    after: Option<u64>,
+    before: Option<u64>,
+}
+
+/// What a sort has read to order decoded strings against the plain strings
+/// it left encoded.
+#[derive(Default)]
+struct KeptTexts {
+    /// A kept string's text by id, read once.
+    texts: FxHashMap<u64, Option<Arc<str>>>,
+    between: FxHashMap<Box<str>, Between>,
+}
+
+/// Orders a decoded string against a kept one, reading the kept one's text
+/// through `read` when the ids already read do not place it.
+struct KeptStrings<'a> {
+    read: &'a mut dyn FnMut(&Binding) -> Option<Arc<str>>,
+    known: &'a mut KeptTexts,
+}
+
+impl KeptStrings<'_> {
+    /// `text` against `kept`, or `None` when `kept` cannot be read.
+    fn order(&mut self, text: &str, kept: &Binding) -> Option<Ordering> {
+        let Binding::EncodedLit { o_key: id, .. } = kept else {
+            return None;
+        };
+        if let Some(between) = self.known.between.get(text) {
+            if between.after.is_some_and(|after| *id <= after) {
+                return Some(Ordering::Greater);
+            }
+            if between.before.is_some_and(|before| *id >= before) {
+                return Some(Ordering::Less);
+            }
+        }
+        let read = &mut self.read;
+        let kept_text = self
+            .known
+            .texts
+            .entry(*id)
+            .or_insert_with(|| read(kept))
+            .clone()?;
+        let ordering = text.cmp(&kept_text);
+        let between = self.known.between.entry(Box::from(text)).or_default();
+        match ordering {
+            Ordering::Greater => between.after = between.after.max(Some(*id)),
+            Ordering::Less => {
+                between.before = Some(between.before.map_or(*id, |before| before.min(*id)));
+            }
+            Ordering::Equal => {}
+        }
+        Some(ordering)
+    }
+}
+
+/// Reads a kept string's text through `gv`.
+fn read_kept_string(kept: &Binding, gv: Option<&TermView>) -> Option<Arc<str>> {
+    match crate::object_binding::decode_binding(kept, gv?).ok()? {
+        Binding::Lit {
+            val: FlakeValue::String(s),
+            ..
+        } => Some(Arc::from(s)),
+        _ => None,
+    }
+}
+
+/// [`compare_bindings`] for a sort's keys. Ids order the kept strings among
+/// themselves only, so a kept string that meets a decoded one is read.
+fn compare_sort_keys(a: &Binding, b: &Binding, kept: &mut KeptStrings<'_>) -> Ordering {
+    match (a, b) {
+        (
+            Binding::Lit {
+                val: FlakeValue::String(s),
+                ..
+            },
+            k,
+        ) if is_kept_plain_string(k) => kept.order(s, k).unwrap_or(Ordering::Less),
+        (
+            k,
+            Binding::Lit {
+                val: FlakeValue::String(s),
+                ..
+            },
+        ) if is_kept_plain_string(k) => kept
+            .order(s, k)
+            .map_or(Ordering::Greater, Ordering::reverse),
+        _ => compare_bindings(a, b),
+    }
+}
+
+/// Compare two rows by the sort's keys.
+fn compare_rows(
+    a: &[Binding],
+    b: &[Binding],
+    sort_col_indices: &[usize],
+    sort_specs: &[SortSpec],
+    kept: &mut KeptStrings<'_>,
+) -> Ordering {
+    for (i, &col_idx) in sort_col_indices.iter().enumerate() {
+        let ordering = compare_sort_keys(&a[col_idx], &b[col_idx], kept);
+        if ordering != Ordering::Equal {
+            return match sort_specs[i].direction {
+                SortDirection::Ascending => ordering,
+                SortDirection::Descending => ordering.reverse(),
+            };
+        }
+    }
+    Ordering::Equal
+}
+
+/// The first `k` rows, in sort order, of the rows pushed. Holds up to `2k`
+/// and cuts back to `k` when full; a row not before the last cut's `k`th is
+/// turned away on that one comparison.
+///
+/// Rows whose keys tie keep the order they were pushed in, as a full sort
+/// does, so which of them are kept does not turn on the rows pushed beside
+/// them.
+struct TopRows {
+    k: usize,
+    /// Each row with its place among the rows pushed.
+    rows: Vec<(u64, Vec<Binding>)>,
+    pushed: u64,
+    /// `rows[k - 1]` is the `k`th row of a cut.
+    cut: bool,
+}
+
+impl TopRows {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            rows: Vec::with_capacity(fluree_db_core::topk::initial_capacity(k)),
+            pushed: 0,
+            cut: false,
+        }
+    }
+
+    fn push(
+        &mut self,
+        row: Vec<Binding>,
+        cmp: &mut impl FnMut(&[Binding], &[Binding]) -> Ordering,
+    ) {
+        // A row that ties the `k`th came after it, so it is not before it.
+        if self.k == 0 || (self.cut && cmp(&row, &self.rows[self.k - 1].1) != Ordering::Less) {
+            return;
+        }
+        self.rows.push((self.pushed, row));
+        self.pushed += 1;
+        if self.rows.len() >= self.k.saturating_mul(2) {
+            self.cut_back(cmp);
+        }
+    }
+
+    fn cut_back(&mut self, cmp: &mut impl FnMut(&[Binding], &[Binding]) -> Ordering) {
+        self.rows
+            .select_nth_unstable_by(self.k - 1, |a, b| cmp(&a.1, &b.1).then(a.0.cmp(&b.0)));
+        self.rows.truncate(self.k);
+        self.cut = true;
+    }
+
+    fn finish(
+        mut self,
+        cmp: &mut impl FnMut(&[Binding], &[Binding]) -> Ordering,
+    ) -> Vec<Vec<Binding>> {
+        if self.rows.len() > self.k {
+            self.cut_back(cmp);
+        }
+        self.rows
+            .sort_unstable_by(|a, b| cmp(&a.1, &b.1).then(a.0.cmp(&b.0)));
+        self.rows.into_iter().map(|(_, row)| row).collect()
+    }
 }
 
 /// Compare two Sids for sorting
@@ -418,77 +591,15 @@ pub struct SortOperator {
     /// This reduces sort cost from O(n log n) to ~O(n + k log k), but still
     /// requires draining the full child stream (ORDER BY is blocking).
     topk: Option<usize>,
-    /// Experiment: assume string IDs are lex-order preserving for ORDER BY.
-    assume_lex_sorted_string_ids: bool,
+    /// String ids below this are in the order of their strings (see
+    /// `BinaryIndexStore::ordered_string_ids`).
+    ordered_string_ids: u64,
     /// Current emit position in sorted buffer
     emit_idx: usize,
     /// Column indices for sort keys (resolved from schema)
     sort_col_indices: Vec<usize>,
     /// Variables required by downstream operators; if set, emitted output is trimmed.
     out_schema: Option<Arc<[VarId]>>,
-}
-
-#[derive(Clone)]
-struct HeapKeyPart {
-    val: Binding,
-    direction: SortDirection,
-}
-
-#[derive(Clone)]
-struct HeapRow {
-    key: Vec<HeapKeyPart>,
-    row: Vec<Binding>,
-}
-
-impl HeapRow {
-    fn from_row(row: Vec<Binding>, sort_col_indices: &[usize], sort_specs: &[SortSpec]) -> Self {
-        let mut key: Vec<HeapKeyPart> = Vec::with_capacity(sort_col_indices.len());
-        for (i, &col_idx) in sort_col_indices.iter().enumerate() {
-            if let Some(v) = row.get(col_idx) {
-                key.push(HeapKeyPart {
-                    val: v.clone(),
-                    direction: sort_specs
-                        .get(i)
-                        .map(|s| s.direction)
-                        .unwrap_or(SortDirection::Ascending),
-                });
-            }
-        }
-        Self { key, row }
-    }
-
-    #[inline]
-    fn cmp_key(&self, other: &Self) -> Ordering {
-        for (a, b) in self.key.iter().zip(other.key.iter()) {
-            let ord = compare_bindings(&a.val, &b.val);
-            if ord != Ordering::Equal {
-                return match a.direction {
-                    SortDirection::Ascending => ord,
-                    SortDirection::Descending => ord.reverse(),
-                };
-            }
-        }
-        Ordering::Equal
-    }
-}
-
-impl PartialEq for HeapRow {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp_key(other) == Ordering::Equal
-    }
-}
-impl Eq for HeapRow {}
-
-impl PartialOrd for HeapRow {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapRow {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.cmp_key(other)
-    }
 }
 
 impl SortOperator {
@@ -522,7 +633,7 @@ impl SortOperator {
             sort_col_indices,
             out_schema: None,
             topk: None,
-            assume_lex_sorted_string_ids: false,
+            ordered_string_ids: 0,
         }
     }
 
@@ -545,21 +656,6 @@ impl SortOperator {
     /// Get the sort specifications
     pub fn sort_specs(&self) -> &[SortSpec] {
         &self.sort_specs
-    }
-
-    /// Compare two rows by sort specifications
-    fn compare_rows(&self, a: &[Binding], b: &[Binding]) -> Ordering {
-        for (i, &col_idx) in self.sort_col_indices.iter().enumerate() {
-            let ordering = compare_bindings(&a[col_idx], &b[col_idx]);
-
-            if ordering != Ordering::Equal {
-                return match self.sort_specs[i].direction {
-                    SortDirection::Ascending => ordering,
-                    SortDirection::Descending => ordering.reverse(),
-                };
-            }
-        }
-        Ordering::Equal
     }
 }
 
@@ -598,10 +694,9 @@ impl Operator for SortOperator {
         self.child.open(ctx).await?;
         self.buffer = None;
         self.emit_idx = 0;
-        self.assume_lex_sorted_string_ids = ctx
+        self.ordered_string_ids = ctx
             .term_view()
-            .map(|gv| gv.store().lex_sorted_string_ids())
-            .unwrap_or(false);
+            .map_or(0, |gv| u64::from(gv.store().ordered_string_ids()));
         self.state = OperatorState::Open;
         Ok(())
     }
@@ -635,14 +730,8 @@ impl Operator for SortOperator {
                 let span = tracing::Span::current();
                 let use_streaming_topk = self.topk.is_some();
                 let mut all_rows: Vec<Vec<Binding>> = Vec::new();
-                let mut heap: Option<BinaryHeap<HeapRow>> = self.topk.map(|k| {
-                    // ORDER BY ... LIMIT 0 => empty result.
-                    if k == 0 {
-                        BinaryHeap::new()
-                    } else {
-                        BinaryHeap::with_capacity(fluree_db_core::topk::initial_capacity(k))
-                    }
-                });
+                let mut top: Option<TopRows> = self.topk.map(TopRows::new);
+                let mut kept_texts = KeptTexts::default();
 
                 // Drain child operator
                 let drain_start = Instant::now();
@@ -650,7 +739,6 @@ impl Operator for SortOperator {
                 let mut input_rows: u64 = 0;
                 let mut child_next_ms: u64 = 0;
                 let mut build_rows_ms: u64 = 0;
-                let k = self.topk.unwrap_or(0);
 
                 // Build novelty-aware graph view once for the entire drain loop.
                 let cached_gv = ctx.term_view();
@@ -674,39 +762,32 @@ impl Operator for SortOperator {
                         tracing::trace_span!("sort_build_rows_batch", rows = batch.len());
                     let build_start = Instant::now();
                     let _bg = build_span.enter();
+                    let mut read = |kept: &Binding| read_kept_string(kept, cached_gv.as_ref());
+                    let mut kept = KeptStrings {
+                        read: &mut read,
+                        known: &mut kept_texts,
+                    };
+                    let mut cmp = |a: &[Binding], b: &[Binding]| {
+                        compare_rows(a, b, &self.sort_col_indices, &self.sort_specs, &mut kept)
+                    };
                     for row_idx in 0..batch.len() {
                         input_rows += 1;
-                        let row: Vec<Binding> = (0..self.in_schema.len())
+                        let mut row: Vec<Binding> = (0..self.in_schema.len())
                             .map(|col| batch.get_by_col(row_idx, col).clone())
                             .collect();
-                        if use_streaming_topk {
-                            if k == 0 {
-                                continue;
-                            }
-                            let mut row = row;
-                            if let Some(ref gv) = cached_gv {
-                                materialize_sort_keys_in_row(
-                                    &mut row,
-                                    &self.sort_col_indices,
-                                    gv,
-                                    self.assume_lex_sorted_string_ids,
-                                );
-                            }
-                            let candidate =
-                                HeapRow::from_row(row, &self.sort_col_indices, &self.sort_specs);
-                            let h = heap.as_mut().expect("heap initialized when topk set");
-                            if h.len() < k {
-                                h.push(candidate);
-                            } else if let Some(worst) = h.peek() {
-                                // BinaryHeap is a max-heap; peek() is the worst row (last by ordering).
-                                if candidate.cmp_key(worst) == Ordering::Less {
-                                    let _ = h.pop();
-                                    h.push(candidate);
-                                }
-                            }
-                        } else {
+                        let Some(top) = top.as_mut() else {
                             all_rows.push(row);
+                            continue;
+                        };
+                        if let Some(ref gv) = cached_gv {
+                            materialize_sort_keys_in_row(
+                                &mut row,
+                                &self.sort_col_indices,
+                                gv,
+                                self.ordered_string_ids,
+                            );
                         }
+                        top.push(row, &mut cmp);
                     }
                     build_rows_ms += (build_start.elapsed().as_secs_f64() * 1000.0) as u64;
                     ctx.check_cancelled()?;
@@ -719,52 +800,38 @@ impl Operator for SortOperator {
                 // materialize ONLY the ORDER BY key columns before sorting.
                 let sort_execute_span = tracing::debug_span!(
                     "sort_execute",
-                    total_rows = if use_streaming_topk {
-                        heap.as_ref()
-                            .map(std::collections::BinaryHeap::len)
-                            .unwrap_or(0)
-                    } else {
-                        all_rows.len()
-                    },
+                    total_rows = top.as_ref().map_or(all_rows.len(), |top| top.rows.len()),
                     sort_columns = self.sort_col_indices.len(),
                     materialize = ctx.term_view().is_some(),
                 );
                 let _sort_exec_guard = sort_execute_span.enter();
                 ctx.check_cancelled()?;
-                if !use_streaming_topk {
+                if top.is_none() {
                     if let Some(ref gv) = cached_gv {
                         materialize_sort_keys_in_rows(
                             &mut all_rows,
                             &self.sort_col_indices,
                             gv,
-                            self.assume_lex_sorted_string_ids,
+                            self.ordered_string_ids,
                         );
-                    }
-                    if let Some(k) = self.topk {
-                        if k == 0 {
-                            all_rows.clear();
-                        } else if all_rows.len() > k {
-                            // Keep only the first k rows by ordering.
-                            let nth = k - 1;
-                            all_rows.select_nth_unstable_by(nth, |a, b| self.compare_rows(a, b));
-                            all_rows.truncate(k);
-                        }
                     }
                 }
                 ctx.check_cancelled()?;
                 let sort_start = Instant::now();
-                let out_rows: Vec<Vec<Binding>> = if use_streaming_topk {
-                    let mut rows: Vec<Vec<Binding>> = heap
-                        .take()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|r| r.row)
-                        .collect();
-                    rows.sort_by(|a, b| self.compare_rows(a, b));
-                    rows
-                } else {
-                    all_rows.sort_by(|a, b| self.compare_rows(a, b));
-                    all_rows
+                let mut read = |kept: &Binding| read_kept_string(kept, cached_gv.as_ref());
+                let mut kept = KeptStrings {
+                    read: &mut read,
+                    known: &mut kept_texts,
+                };
+                let mut cmp = |a: &[Binding], b: &[Binding]| {
+                    compare_rows(a, b, &self.sort_col_indices, &self.sort_specs, &mut kept)
+                };
+                let out_rows: Vec<Vec<Binding>> = match top {
+                    Some(top) => top.finish(&mut cmp),
+                    None => {
+                        all_rows.sort_by(|a, b| cmp(a, b));
+                        all_rows
+                    }
                 };
                 let sort_ms = (sort_start.elapsed().as_secs_f64() * 1000.0) as u64;
                 drop(_sort_exec_guard);
@@ -859,21 +926,151 @@ mod kept_string_tests {
     use super::*;
     use fluree_db_core::DatatypeConstraint;
 
-    /// A plain string the sort leaves encoded (lex-sorted string ids) against
-    /// decoded literals of other types: SPARQL 1.2 orders literals by type
-    /// as `FlakeValue` does, a triple term after every other literal.
-    #[test]
-    fn a_kept_string_orders_by_type_against_decoded_literals() {
-        let kept = Binding::EncodedLit {
+    fn kept(id: u64) -> Binding {
+        Binding::EncodedLit {
             o_kind: ObjKind::LEX_ID.as_u8(),
-            o_key: 7,
+            o_key: id,
             p_id: 1,
             dt_id: DatatypeDictId::STRING.as_u16(),
             lang_id: 0,
             i_val: fluree_db_core::list_index::NONE,
             t: 1,
             arena_g_id: fluree_db_core::NO_ARENA_GRAPH,
+        }
+    }
+
+    fn decoded(text: &str) -> Binding {
+        Binding::Lit {
+            val: FlakeValue::String(text.to_string()),
+            dtc: DatatypeConstraint::Explicit(Sid::new(2, "string")),
+            t: None,
+            op: None,
+            p_id: None,
+        }
+    }
+
+    /// Kept id `n` names the zero-padded `2n`, so ids are in text order and
+    /// an odd number falls between two of them.
+    fn text_of(kept: &Binding) -> Option<Arc<str>> {
+        let Binding::EncodedLit { o_key, .. } = kept else {
+            return None;
         };
+        Some(Arc::from(format!("{:06}", o_key * 2)))
+    }
+
+    /// The first `k` of `rows` by one key, and how many kept strings were
+    /// read to order them.
+    fn first_k(rows: Vec<Binding>, k: usize, spec: SortSpec) -> (Vec<Binding>, usize) {
+        let mut reads = 0;
+        let mut read = |kept: &Binding| {
+            reads += 1;
+            text_of(kept)
+        };
+        let mut known = KeptTexts::default();
+        let mut strings = KeptStrings {
+            read: &mut read,
+            known: &mut known,
+        };
+        let specs = [spec];
+        let mut cmp = |a: &[Binding], b: &[Binding]| compare_rows(a, b, &[0], &specs, &mut strings);
+        let mut top = TopRows::new(k);
+        for row in rows {
+            top.push(vec![row], &mut cmp);
+        }
+        let first = top
+            .finish(&mut cmp)
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect();
+        (first, reads)
+    }
+
+    /// 1,000 kept strings in a scattered order.
+    fn scattered_kept() -> Vec<Binding> {
+        (0..1_000u64).map(|i| kept(i * 7_919 % 1_000)).collect()
+    }
+
+    #[test]
+    fn kept_strings_alone_are_ordered_without_a_read() {
+        let (first, reads) = first_k(scattered_kept(), 3, SortSpec::asc(VarId(0)));
+        assert_eq!(first, [kept(0), kept(1), kept(2)]);
+        assert_eq!(reads, 0);
+    }
+
+    /// A decoded string is placed among the kept ones by their text, and the
+    /// ids read for it place the rest. Where it is the row every later one
+    /// is measured against, from either end, few are read.
+    #[test]
+    fn a_decoded_string_among_the_first_reads_few_kept_strings() {
+        for (text, spec) in [
+            ("", SortSpec::asc(VarId(0))),
+            ("999999", SortSpec::desc(VarId(0))),
+        ] {
+            let mut rows = scattered_kept();
+            rows.insert(100, decoded(text));
+            let (first, reads) = first_k(rows, 1, spec);
+            assert_eq!(first, [decoded(text)]);
+            assert!(reads <= 24, "{reads} kept strings read against {text:?}");
+        }
+
+        let mut rows = scattered_kept();
+        rows.insert(100, decoded("000003"));
+        rows.insert(600, decoded("000901"));
+        rows.insert(50, decoded("001995"));
+        let (first, _) = first_k(rows.clone(), 3, SortSpec::asc(VarId(0)));
+        assert_eq!(first, [kept(0), kept(1), decoded("000003")]);
+        let (last, _) = first_k(rows.clone(), 3, SortSpec::desc(VarId(0)));
+        assert_eq!(last, [kept(999), kept(998), decoded("001995")]);
+
+        let mut all = rows;
+        let mut read = |kept: &Binding| text_of(kept);
+        let mut known = KeptTexts::default();
+        let mut strings = KeptStrings {
+            read: &mut read,
+            known: &mut known,
+        };
+        all.sort_by(|a, b| compare_sort_keys(a, b, &mut strings));
+        assert_eq!(all[2], decoded("000003"));
+        assert_eq!(all[452], decoded("000901"));
+        assert_eq!(all[1_000], decoded("001995"));
+        assert_eq!(all[1_002], kept(999));
+    }
+
+    /// Descending, the comparison is the same one reversed.
+    #[test]
+    fn a_decoded_string_orders_against_a_kept_ones_text() {
+        let mut read = |kept: &Binding| text_of(kept);
+        let mut known = KeptTexts::default();
+        let mut strings = KeptStrings {
+            read: &mut read,
+            known: &mut known,
+        };
+        for (text, id, want) in [
+            ("000003", 1, Ordering::Greater),
+            ("000003", 2, Ordering::Less),
+            ("000004", 2, Ordering::Equal),
+            ("000003", 0, Ordering::Greater),
+            ("000003", 900, Ordering::Less),
+        ] {
+            assert_eq!(
+                compare_sort_keys(&decoded(text), &kept(id), &mut strings),
+                want,
+                "{text} against id {id}"
+            );
+            assert_eq!(
+                compare_sort_keys(&kept(id), &decoded(text), &mut strings),
+                want.reverse(),
+                "id {id} against {text}"
+            );
+        }
+    }
+
+    /// A plain string the sort leaves encoded against decoded literals of
+    /// other types: SPARQL 1.2 orders literals by type
+    /// as `FlakeValue` does, a triple term after every other literal.
+    #[test]
+    fn a_kept_string_orders_by_type_against_decoded_literals() {
+        let kept = kept(7);
         let lit = |val: FlakeValue| Binding::Lit {
             val,
             dtc: DatatypeConstraint::Explicit(Sid::new(2, "x")),
@@ -1179,6 +1376,50 @@ mod tests {
 
         let values = extract_long_values(&batch, 0);
         assert_eq!(values, vec![5, 4, 3, 1, 1]);
+    }
+
+    /// Rows whose keys tie come out in the order they came in, as a full
+    /// sort gives them, whatever else passed through the heap: the rows a
+    /// scan may or may not send beside them must not change a page.
+    #[tokio::test]
+    async fn test_topk_keeps_ties_in_input_order() {
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let schema: Arc<[VarId]> = Arc::from(vec![VarId(0), VarId(1)].into_boxed_slice());
+
+        // Two hundred rows tie on the key; rows of a lesser key lie among
+        // them. `k` is large enough that the top-k selects over more than a
+        // handful of rows at once.
+        let k = 50;
+        let ties: Vec<i64> = (0..200).collect();
+        let page = |others_between: usize| {
+            let (schema, ties) = (schema.clone(), ties.clone());
+            let ctx = &ctx;
+            async move {
+                let (mut keys, mut ids) = (Vec::new(), Vec::new());
+                for id in ties {
+                    keys.push(7);
+                    ids.push(id);
+                    for other in 0..others_between {
+                        keys.push(1);
+                        ids.push(100 + other as i64);
+                    }
+                }
+                let mock = MockOperator::new(vec![make_batch_2col(schema, keys, ids)]);
+                let mut sort_op =
+                    SortOperator::new_topk(Box::new(mock), vec![SortSpec::desc(VarId(0))], k);
+                sort_op.open(ctx).await.unwrap();
+                let batch = sort_op.next_batch(ctx).await.unwrap().unwrap();
+                extract_long_values(&batch, 1)
+            }
+        };
+        for others_between in [0, 1, 3] {
+            assert_eq!(
+                page(others_between).await,
+                (0..k as i64).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[tokio::test]
