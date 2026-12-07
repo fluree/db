@@ -76,7 +76,7 @@ pub fn format(
 /// A named projection keeps its SELECT-clause order, as the results specs
 /// require. `SELECT *` has no such order (its columns come out in whatever
 /// order the plan produced), so it is sorted by name to stay stable.
-pub(crate) fn compute_head(result: &QueryResult) -> (Vec<String>, Vec<fluree_db_query::VarId>) {
+pub fn compute_head(result: &QueryResult) -> (Vec<String>, Vec<fluree_db_query::VarId>) {
     let wildcard = result.output.is_wildcard();
     // For wildcard, use the operator schema (all variables); fall back to the
     // VarRegistry when batches are empty (W3C: exists-02 etc.).
