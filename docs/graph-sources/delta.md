@@ -425,7 +425,9 @@ Only the columns a query's mapped predicates use are decoded, and a table's
 data is read in parallel: by default one data file or row group per core, at
 most 32 (`FLUREE_DELTA_SCAN_CONCURRENCY` changes it). The row groups of one
 file are read side by side, so a table of a few large files uses the same
-cores as one of many small files.
+cores as one of many small files. Each row group being read holds its
+projected column chunks in memory, so the same setting bounds a scan's peak
+memory; lower it on a host with many cores and a tight memory limit.
 
 **Filter pushdown.** A comparison the query places on a mapped column — a
 `FILTER` with `=`, `<`, `<=`, `>`, `>=` or `IN`, a `VALUES` block, a constant
