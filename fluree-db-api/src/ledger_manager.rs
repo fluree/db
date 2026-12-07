@@ -3692,7 +3692,8 @@ impl LedgerManager {
 
                 // Registering the commits' terms probes the index's
                 // dictionaries, sync and under the lock: fetch those leaves
-                // first, as a load does.
+                // first, as a load does. Each commit registers its metadata
+                // flakes too, whose commit ids and addresses are new strings.
                 #[cfg(any(target_arch = "wasm32", feature = "residency"))]
                 {
                     let view = handle.snapshot().await;
@@ -3703,8 +3704,18 @@ impl LedgerManager {
                         .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
                         .map(|brp| Arc::clone(brp.store()));
                     if let Some(store) = store {
-                        prefetch_dict_probes(&store, commits.iter().flat_map(|c| c.flakes.iter()))
-                            .await;
+                        let meta: Vec<fluree_db_core::Flake> = commits
+                            .iter()
+                            .flat_map(|c| {
+                                fluree_db_novelty::generate_commit_flakes(
+                                    c,
+                                    &ledger_id_canonical,
+                                    c.t,
+                                )
+                            })
+                            .collect();
+                        let flakes = commits.iter().flat_map(|c| c.flakes.iter());
+                        prefetch_dict_probes(&store, flakes.chain(meta.iter())).await;
                     }
                 }
 
