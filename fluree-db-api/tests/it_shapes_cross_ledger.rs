@@ -2217,19 +2217,14 @@ async fn shapes_compiled_before_a_namespace_is_registered_are_not_reused() {
     assert_shacl_violation(err, "after skos: is registered");
 }
 
-/// A compile made inside a transaction is not reused after a rollback to a
-/// savepoint lets a later operation register a different namespace under the
-/// same code.
-#[tokio::test]
-async fn shapes_compiled_before_a_savepoint_rollback_are_not_reused() {
-    use fluree_db_api::{TransactionOptions, TxnOperation};
-
-    let fluree = FlureeBuilder::memory().build_memory();
+/// Model ledger M requires `skos:prefLabel` on every `ex:Thing`; data ledger D
+/// has `ex:` registered but not `skos:`. Returns D's id.
+async fn seed_savepoint_ledgers(fluree: &fluree_db_api::Fluree) -> &'static str {
     let model_id = "test/cross-ledger-shapes/savepoint-model:main";
     let data_id = "test/cross-ledger-shapes/savepoint-data:main";
     let shapes_graph_iri = "http://example.org/governance/shapes";
     fluree
-        .stage_owned(genesis_ledger(&fluree, model_id).await)
+        .stage_owned(genesis_ledger(fluree, model_id).await)
         .upsert_turtle(&format!(
             r"
             @prefix sh:   <http://www.w3.org/ns/shacl#> .
@@ -2246,7 +2241,7 @@ async fn shapes_compiled_before_a_savepoint_rollback_are_not_reused() {
         .execute()
         .await
         .expect("seed M shapes");
-    let data = seed_shapes_source_config(&fluree, data_id, model_id, "").await;
+    let data = seed_shapes_source_config(fluree, data_id, model_id, "").await;
     fluree
         .insert(
             data,
@@ -2254,7 +2249,18 @@ async fn shapes_compiled_before_a_savepoint_rollback_are_not_reused() {
         )
         .await
         .expect("seed ex: namespace");
+    data_id
+}
 
+/// A compile made inside a transaction is not reused after a rollback to a
+/// savepoint lets a later operation register a different namespace under the
+/// same code.
+#[tokio::test]
+async fn shapes_compiled_before_a_savepoint_rollback_are_not_reused() {
+    use fluree_db_api::{TransactionOptions, TxnOperation};
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let data_id = seed_savepoint_ledgers(&fluree).await;
     let mut tx = fluree
         .begin_transaction(data_id, TransactionOptions::default())
         .await
@@ -2286,6 +2292,53 @@ async fn shapes_compiled_before_a_savepoint_rollback_are_not_reused() {
     })))
     .await
     .expect("a Thing with its required label conforms after the rollback");
+}
+
+/// The mirror of the test above: a compile that names `skos:prefLabel` by a
+/// code a rollback hands to another namespace would accept a Thing carrying
+/// only that namespace's `prefLabel`.
+#[tokio::test]
+async fn shapes_compiled_before_a_savepoint_rollback_do_not_accept_a_recoded_path() {
+    use fluree_db_api::{TransactionOptions, TxnOperation};
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let data_id = seed_savepoint_ledgers(&fluree).await;
+    let mut tx = fluree
+        .begin_transaction(data_id, TransactionOptions::default())
+        .await
+        .expect("begin");
+    let savepoint = tx.savepoint();
+    // Registers `skos:`, then compiles M's shapes with `skos:prefLabel` coded.
+    tx.stage(TxnOperation::Insert(json!({
+        "@id": "http://example.org/ns/first",
+        "http://www.w3.org/2004/02/skos/core#prefLabel": "first"
+    })))
+    .await
+    .expect("registers skos:");
+    tx.stage(TxnOperation::Insert(json!({
+        "@id": "http://example.org/ns/labelled",
+        "@type": "http://example.org/ns/Thing",
+        "http://www.w3.org/2004/02/skos/core#prefLabel": "L"
+    })))
+    .await
+    .expect("a labelled Thing conforms");
+    tx.rollback_to(savepoint).await.expect("rollback");
+    // Another namespace takes the code `skos:` had, with a `prefLabel` of its own.
+    tx.stage(TxnOperation::Insert(json!({
+        "@id": "http://example.org/ns/seedColor",
+        "https://colors.example/ns#prefLabel": "c"
+    })))
+    .await
+    .expect("registers colors:");
+    let err = tx
+        .stage(TxnOperation::Insert(json!({
+            "@id": "http://example.org/ns/unlabelled",
+            "@type": "http://example.org/ns/Thing",
+            "https://colors.example/ns#prefLabel": "not a skos label"
+        })))
+        .await
+        .expect_err("a Thing without skos:prefLabel is refused after the rollback");
+    assert_shacl_violation(err, "after the rollback");
 }
 
 /// The recommended way to restrict values to a vocabulary kept only in the
