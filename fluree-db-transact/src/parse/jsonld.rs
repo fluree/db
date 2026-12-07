@@ -23,7 +23,7 @@ use fluree_db_core::dataset_ref::GraphIri;
 use fluree_db_core::list_index;
 use fluree_db_core::DatatypeConstraint;
 use fluree_db_core::FlakeValue;
-use fluree_db_query::parse::options::REASONING_KEYS;
+use fluree_db_query::parse::options::is_reasoning_key;
 use fluree_db_query::parse::{
     parse_where_with_counters, JsonLdParseCtx, JsonLdParsePolicy, PathAliasMap, UnresolvedQuery,
 };
@@ -192,7 +192,8 @@ fn parse_rooted(
 ///
 /// - `opts.unionDefaultGraph` widens a query's default graph, and an update's
 ///   `where` reads the default graph alone.
-/// - The reasoning keys a query reads ([`REASONING_KEYS`]) choose what a
+/// - The reasoning keys a query reads
+///   ([`REASONING_KEYS`](fluree_db_query::parse::options::REASONING_KEYS)) choose what a
 ///   query derives, and a write evaluates no reasoning: an update's `where`
 ///   matches stored facts only. Ignored, such a key made an update whose
 ///   `where` names a derived fact match nothing and commit nothing, which
@@ -218,10 +219,7 @@ fn refuse_query_only_opts(json: &Value, txn_type: TxnType) -> Result<()> {
         let Some(keys) = keys else {
             continue;
         };
-        for &key in REASONING_KEYS {
-            if !keys.contains_key(key) {
-                continue;
-            }
+        if let Some(key) = keys.keys().find(|key| is_reasoning_key(key)) {
             return Err(TransactError::Parse(format!(
                 "`{prefix}{key}` applies to queries, not updates: a write does not \
                  evaluate reasoning, so an update's where clause matches stored facts only"
@@ -3030,6 +3028,7 @@ fn parse_single_list_item_with_ctx(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_query::parse::options::REASONING_KEYS;
     use serde_json::json;
 
     fn test_registry() -> NamespaceRegistry {

@@ -500,29 +500,37 @@ pub fn parse_reasoning(
     // deliberately open bag, and the server injects into it (`identity`,
     // `policy-values`, `policyClass`), so a whitelist would break forward
     // compatibility with its own writers.
-    let from_opts: Vec<(&str, &JsonValue)> = REASONING_KEYS
-        .iter()
-        .filter(|key| !obj.contains_key(**key))
-        .filter_map(|&key| Some((key, reasoning_key(obj, key)?)))
-        .collect();
-    if from_opts.is_empty() {
-        if REASONING_KEYS.iter().any(|key| obj.contains_key(*key)) {
+    //
+    // Every query passes through here, most with no reasoning key: the keys
+    // the request has are checked against the names, rather than each name
+    // looked up in it, so such a query pays for its own few keys.
+    let opts = obj.get("opts").and_then(JsonValue::as_object);
+    let mut from_opts = opts
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| is_reasoning_key(key) && !obj.contains_key(*key))
+        .peekable();
+    if from_opts.peek().is_none() {
+        if obj.keys().any(|key| is_reasoning_key(key)) {
             return reasoning_from(obj);
         }
         return Ok(None);
     }
     let mut merged = obj.clone();
-    for (key, value) in from_opts {
-        merged.insert(key.to_string(), value.clone());
-    }
+    merged.extend(from_opts.map(|(key, value)| (key.clone(), value.clone())));
     reasoning_from(&merged)
 }
 
+/// Whether `key` is one of [`REASONING_KEYS`].
+pub fn is_reasoning_key(key: &str) -> bool {
+    REASONING_KEYS.contains(&key)
+}
+
 /// The value a request gives the reasoning key `key`: the top level's when
-/// it carries the key, else `opts`'s. [`parse_reasoning`] reads every key
-/// this way, and so does anything that reads one key of a request on its
-/// own ([`parse_rules_from`]), so the two cannot disagree on which value a
-/// request carries.
+/// it carries the key, else `opts`'s, the value [`parse_reasoning`] runs
+/// with. Anything that reads one key of a request on its own
+/// ([`parse_rules_from`]) reads it here, so the two cannot disagree on which
+/// value a request carries.
 pub fn reasoning_key<'a>(
     obj: &'a serde_json::Map<String, JsonValue>,
     key: &str,
