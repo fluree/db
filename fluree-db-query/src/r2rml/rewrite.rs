@@ -295,7 +295,30 @@ fn for_each_own_expression(pattern: &Pattern, f: &mut dyn FnMut(&Expression)) {
             }
             sq.order_binds.iter().for_each(|(_, expr)| f(expr));
         }
-        _ => {}
+        // No expression of their own that can embed a pattern: a consumed
+        // R2RML filter holds calls, variables and constants, and a graph
+        // source refuses a shortest path.
+        Pattern::Triple(_)
+        | Pattern::ListView(_)
+        | Pattern::Values { .. }
+        | Pattern::PropertyPath(_)
+        | Pattern::TermComponents(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_)
+        // Their expressions belong to the patterns nested in them.
+        | Pattern::Optional(_)
+        | Pattern::Union(_)
+        | Pattern::Minus(_)
+        | Pattern::Exists(_)
+        | Pattern::NotExists(_)
+        | Pattern::Graph { .. }
+        | Pattern::Service(_)
+        | Pattern::DefaultGraphSource { .. }
+        | Pattern::EdgeAnnotation { .. } => {}
     }
 }
 
@@ -322,7 +345,30 @@ fn for_each_own_expression_mut(pattern: &mut Pattern, f: &mut dyn FnMut(&mut Exp
             }
             sq.order_binds.iter_mut().for_each(|(_, expr)| f(expr));
         }
-        _ => {}
+        // No expression of their own that can embed a pattern: a consumed
+        // R2RML filter holds calls, variables and constants, and a graph
+        // source refuses a shortest path.
+        Pattern::Triple(_)
+        | Pattern::ListView(_)
+        | Pattern::Values { .. }
+        | Pattern::PropertyPath(_)
+        | Pattern::TermComponents(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_)
+        // Their expressions belong to the patterns nested in them.
+        | Pattern::Optional(_)
+        | Pattern::Union(_)
+        | Pattern::Minus(_)
+        | Pattern::Exists(_)
+        | Pattern::NotExists(_)
+        | Pattern::Graph { .. }
+        | Pattern::Service(_)
+        | Pattern::DefaultGraphSource { .. }
+        | Pattern::EdgeAnnotation { .. } => {}
     }
 }
 

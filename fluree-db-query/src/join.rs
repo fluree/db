@@ -3435,7 +3435,7 @@ impl NestedLoopJoinOperator {
                     // subject); empty (the common case) keeps the row loop free
                     // of per-row overlay work.
                     let probe_window = probe_ops
-                        .as_ref()
+                        .as_mut()
                         .map(|p| p.subject_window(s_id))
                         .filter(|w| !w.is_empty());
                     for row in rows {
@@ -4816,6 +4816,18 @@ fn decode_overlay_object(
                 ov.resolve_string_value(o_key as u32)
                     .map_err(|e| decode_err("resolve_string_value", &e))?,
             ),
+            // A generic duration's key is the string id of its canonical
+            // lexical form, which novelty may hold; parsed as the store's
+            // decoder parses it.
+            (DecodeKind::Duration, Some(ov)) => {
+                let lexical = ov
+                    .resolve_string_value(o_key as u32)
+                    .map_err(|e| decode_err("resolve_string_value", &e))?;
+                match fluree_db_core::temporal::Duration::parse(&lexical) {
+                    Ok(d) => FlakeValue::Duration(Box::new(d)),
+                    Err(_) => FlakeValue::String(lexical),
+                }
+            }
             (DecodeKind::TripleTermDict, _)
                 if fluree_db_core::triple_term::novelty_term_index(o_key).is_some() =>
             {
@@ -5796,7 +5808,7 @@ fn batched_subject_probe_binary_uncharged(
                     continue;
                 }
                 let probe_window = probe_ops
-                    .as_ref()
+                    .as_mut()
                     .map(|p| p.subject_window(s_id))
                     .filter(|w| !w.is_empty());
 
@@ -6020,7 +6032,7 @@ fn batched_pair_probe_binary(
                     let next = i + pairs[i..hi].partition_point(|pair| pair.0 == s_id);
                     let rows = runs.next_run(s_id);
                     let window = probe_ops
-                        .as_ref()
+                        .as_mut()
                         .map(|p| p.subject_window(s_id))
                         .filter(|w| !w.is_empty());
                     // A subject's rows order by `(o_type, o_key, o_i)`.
@@ -6244,7 +6256,7 @@ fn batched_subject_star_spot_uncharged(
                     continue;
                 }
                 let probe_window = probe_ops
-                    .as_ref()
+                    .as_mut()
                     .map(|p| p.subject_window(s_id))
                     .filter(|w| !w.is_empty());
 

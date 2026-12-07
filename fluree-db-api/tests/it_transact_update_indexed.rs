@@ -303,6 +303,156 @@ async fn multi_op_graph_delta_mapping_survives_reload() {
     assert_routing(cold_zzz, cold_aaa, "cold reload");
 }
 
+/// A file-backed ledger whose index holds `ex:a` with a plain, a
+/// language-tagged and a second plain string, reloaded cold.
+async fn indexed_strings(tmp: &tempfile::TempDir, ledger_id: &str) -> fluree_db_api::Fluree {
+    let path = tmp.path().to_string_lossy().to_string();
+    {
+        let fluree = FlureeBuilder::file(path.clone()).build().expect("build");
+        fluree
+            .create_ledger(ledger_id)
+            .await
+            .expect("create ledger");
+        fluree
+            .graph(ledger_id)
+            .transact()
+            .sparql_update(
+                r#"PREFIX ex: <http://example.org/ns/>
+                   INSERT DATA {
+                     ex:a ex:label "x" ; ex:name "nom"@fr ; ex:code "k" .
+                     ex:other ex:label "y" ; ex:name "nom"@en ; ex:code "j" .
+                   }"#,
+            )
+            .commit()
+            .await
+            .expect("seed");
+        crate::support::rebuild_and_publish_index(&fluree, ledger_id).await;
+    }
+    FlureeBuilder::file(path)
+        .without_storage_lock()
+        .build()
+        .expect("cold reload")
+}
+
+/// The subjects each of the three markers ended up on.
+async fn marked_subjects(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+) -> Vec<(&'static str, Vec<String>)> {
+    let ledger = fluree.ledger(ledger_id).await.expect("ledger");
+    let mut marked = Vec::new();
+    for marker in ["plain", "tagged", "filtered"] {
+        let json = query_sparql(
+            fluree,
+            &ledger,
+            &format!(
+                "PREFIX ex: <http://example.org/ns/> \
+                 SELECT ?s WHERE {{ ?s ex:{marker} true }} ORDER BY ?s"
+            ),
+        )
+        .await
+        .expect("query")
+        .to_sparql_json(&ledger.snapshot)
+        .expect("sparql json");
+        let subjects: Vec<String> = json["results"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .iter()
+            .map(|row| row["s"]["value"].as_str().expect("subject").to_string())
+            .collect();
+        marked.push((marker, subjects));
+    }
+    marked
+}
+
+/// Every marker on the indexed subject and on the one the first operation
+/// wrote.
+fn marked_on_both() -> Vec<(&'static str, Vec<String>)> {
+    let both = || {
+        vec![
+            "http://example.org/ns/a".to_string(),
+            "http://example.org/ns/b".to_string(),
+        ]
+    };
+    vec![("plain", both()), ("tagged", both()), ("filtered", both())]
+}
+
+/// A later operation's `WHERE` names a string an earlier operation of the
+/// request wrote and the index already holds. The string has one id, the
+/// index's, so the `WHERE` finds the indexed rows as well as the earlier
+/// operation's: a plain literal, a language-tagged one, and one a `FILTER`
+/// compares.
+#[tokio::test]
+async fn multi_op_where_matches_an_indexed_string_an_earlier_op_wrote() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let ledger_id = "it/multiop-string:main";
+    let fluree = indexed_strings(&tmp, ledger_id).await;
+
+    fluree
+        .graph(ledger_id)
+        .transact()
+        .sparql_update(
+            r#"PREFIX ex: <http://example.org/ns/>
+               INSERT DATA { ex:b ex:label "x" ; ex:name "nom"@fr ; ex:code "k" } ;
+               INSERT { ?s ex:plain true } WHERE { ?s ex:label "x" } ;
+               INSERT { ?s ex:tagged true } WHERE { ?s ex:name "nom"@fr } ;
+               INSERT { ?s ex:filtered true } WHERE { ?s ex:code ?c FILTER(?c = "k") }"#,
+        )
+        .commit()
+        .await
+        .expect("update");
+
+    assert_eq!(marked_subjects(&fluree, ledger_id).await, marked_on_both());
+}
+
+/// The same over a transaction's JSON-LD operations, which stage one over
+/// the other as a request's do.
+#[tokio::test]
+async fn a_transaction_where_matches_an_indexed_string_an_earlier_op_wrote() {
+    use fluree_db_api::{CommitOpts, TransactionOptions, TxnOperation};
+    use serde_json::json;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let ledger_id = "it/txn-string:main";
+    let fluree = indexed_strings(&tmp, ledger_id).await;
+
+    let context = json!({ "ex": "http://example.org/ns/" });
+    let mark = |marker: &str, pattern: serde_json::Value| {
+        TxnOperation::Update(json!({
+            "@context": context,
+            "where": pattern,
+            "insert": { "@id": "?s", format!("ex:{marker}"): true }
+        }))
+    };
+    let mut txn = fluree
+        .begin_transaction(ledger_id, TransactionOptions::default())
+        .await
+        .expect("begin");
+    for operation in [
+        TxnOperation::Insert(json!({
+            "@context": context,
+            "@id": "ex:b",
+            "ex:label": "x",
+            "ex:name": { "@value": "nom", "@language": "fr" },
+            "ex:code": "k"
+        })),
+        mark("plain", json!({ "@id": "?s", "ex:label": "x" })),
+        mark(
+            "tagged",
+            json!({ "@id": "?s", "ex:name": { "@value": "nom", "@language": "fr" } }),
+        ),
+        mark(
+            "filtered",
+            json!([{ "@id": "?s", "ex:code": "?c" }, ["filter", "(= ?c \"k\")"]]),
+        ),
+    ] {
+        txn.stage(operation).await.expect("stage");
+    }
+    txn.commit(CommitOpts::default()).await.expect("commit");
+
+    assert_eq!(marked_subjects(&fluree, ledger_id).await, marked_on_both());
+}
+
 /// A reversal is netted against what the base holds, and in a named graph
 /// the base's values may live only in the index, whose rows carry no graph.
 /// Read cold, so nothing is in novelty: deleting and re-inserting a held
@@ -840,4 +990,104 @@ async fn a_multi_op_update_ends_where_its_last_op_leaves_a_datetime_held_in_nove
 #[tokio::test]
 async fn a_multi_op_update_ends_where_its_last_op_leaves_an_indexed_datetime() {
     multi_op_last_op_matrix(Base::Indexed, Kind::DateTime).await;
+}
+
+/// Moves every `dicts` directory under `root` aside to `dicts.away`, or
+/// back when `back` is set, and returns how many it moved.
+fn move_dict_dirs(root: &std::path::Path, back: bool) -> usize {
+    let (from, to) = if back {
+        ("dicts.away", "dicts")
+    } else {
+        ("dicts", "dicts.away")
+    };
+    let mut moved = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some(from) {
+                std::fs::rename(&path, path.with_file_name(to)).expect("move dicts");
+                moved += 1;
+            } else {
+                stack.push(path);
+            }
+        }
+    }
+    moved
+}
+
+/// An operation whose staging fails reading the index's dictionaries is not
+/// committed, and the transaction stages and reads on after it.
+#[tokio::test]
+async fn a_transaction_stage_that_fails_reading_the_index_leaves_it_whole() {
+    use fluree_db_api::{CommitOpts, TransactionOptions, TxnOperation};
+    use serde_json::json;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let ledger_id = "it/txn-torn:main";
+    let fluree = indexed_strings(&tmp, ledger_id).await;
+
+    let context = json!({ "ex": "http://example.org/ns/" });
+    let mut txn = fluree
+        .begin_transaction(ledger_id, TransactionOptions::default())
+        .await
+        .expect("begin");
+
+    assert!(
+        move_dict_dirs(tmp.path(), false) > 0,
+        "the index has dictionaries"
+    );
+    let failed = txn
+        .stage(TxnOperation::Insert(json!({
+            "@context": context,
+            "@id": "ex:b",
+            "ex:label": "x"
+        })))
+        .await;
+    move_dict_dirs(tmp.path(), true);
+    assert!(
+        failed.is_err(),
+        "the dictionaries were unreadable: {failed:?}"
+    );
+
+    txn.stage(TxnOperation::Insert(json!({
+        "@context": context,
+        "@id": "ex:c",
+        "ex:plain": true
+    })))
+    .await
+    .expect("a stage after the failed one");
+    txn.db().await.expect("the staged view");
+    txn.commit(CommitOpts::default()).await.expect("commit");
+
+    assert_eq!(
+        marked_subjects(&fluree, ledger_id).await,
+        vec![
+            ("plain", vec!["http://example.org/ns/c".to_string()]),
+            ("tagged", vec![]),
+            ("filtered", vec![]),
+        ],
+        "the failed operation's ex:b is not committed"
+    );
+    let ledger = fluree.ledger(ledger_id).await.expect("ledger");
+    let labelled = query_sparql(
+        &fluree,
+        &ledger,
+        "PREFIX ex: <http://example.org/ns/> SELECT ?s WHERE { ?s ex:label \"x\" }",
+    )
+    .await
+    .expect("query")
+    .to_sparql_json(&ledger.snapshot)
+    .expect("sparql json");
+    assert_eq!(
+        labelled["results"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .len(),
+        1,
+        "only the indexed ex:a holds the label"
+    );
 }

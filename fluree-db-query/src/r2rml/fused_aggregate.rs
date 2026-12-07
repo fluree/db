@@ -516,7 +516,11 @@ pub fn detect_fused_r2rml_aggregate(query: &Query) -> Option<FusedAggregatePlan>
     for p in graph_inner {
         match p {
             Pattern::Triple(_) => inner.push(p.clone()),
-            Pattern::Filter(e) if filter.is_none() => filter = Some(e.clone()),
+            // The fold evaluates its filter per row with nothing to resolve an
+            // embedded `EXISTS` against.
+            Pattern::Filter(e) if filter.is_none() && !crate::filter::contains_exists(e) => {
+                filter = Some(e.clone());
+            }
             _ => return None,
         }
     }
@@ -4519,7 +4523,7 @@ impl FusedR2rmlAggregateOperator {
         //   (e) EXISTS/NOT-EXISTS/subquery filters and any expression the
         //       single-table `PreparedBoolExpression` cannot evaluate never reach
         //       here soundly: `detect_fused_r2rml_aggregate` only captures a single
-        //       `Pattern::Filter(expr)` (a bare FILTER expression; a
+        //       `Pattern::Filter(expr)` that embeds no EXISTS (a standalone
         //       FILTER EXISTS lowers to a sub-pattern, not a `Pattern::Filter`, so
         //       the GRAPH body carries a non-Triple/Filter pattern and detection
         //       returns None), and language-/IRI-typed comparisons demote exactly

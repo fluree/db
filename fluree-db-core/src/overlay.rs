@@ -260,6 +260,28 @@ pub trait OverlayProvider: Send + Sync {
     ) {
         self.for_each_overlay_flake(g_id, index, None, None, true, i64::MAX, callback);
     }
+
+    /// [`Self::for_each_overlay_segment_flake`] over `(first, rhs]` of the
+    /// segment's `index` order. This walks the segment and keeps what falls
+    /// in the range; a provider that can seek there overrides it.
+    #[allow(clippy::too_many_arguments)]
+    fn for_each_overlay_segment_range_flake(
+        &self,
+        g_id: GraphId,
+        seg_id: u64,
+        seg_idx: usize,
+        index: IndexType,
+        first: &Flake,
+        rhs: &Flake,
+        callback: &mut dyn FnMut(&Flake),
+    ) {
+        use std::cmp::Ordering::Greater;
+        self.for_each_overlay_segment_flake(g_id, seg_id, seg_idx, index, &mut |flake| {
+            if index.compare(flake, first) == Greater && index.compare(flake, rhs) != Greater {
+                callback(flake);
+            }
+        });
+    }
 }
 
 /// Null overlay - no extra flakes
@@ -432,5 +454,83 @@ mod tests {
             &mut |f| collected.push(f.s.namespace_code),
         );
         assert_eq!(collected, vec![1, 2]);
+    }
+
+    /// Two segments, exposed through the segment API alone.
+    struct TwoSegments([Vec<Flake>; 2]);
+
+    impl OverlayProvider for TwoSegments {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn epoch(&self) -> u64 {
+            1
+        }
+
+        fn for_each_overlay_flake(
+            &self,
+            _g_id: GraphId,
+            _index: IndexType,
+            _first: Option<&Flake>,
+            _rhs: Option<&Flake>,
+            _leftmost: bool,
+            to_t: i64,
+            callback: &mut dyn FnMut(&Flake),
+        ) {
+            let mut all: Vec<&Flake> = self.0.iter().flatten().collect();
+            all.sort_by(|a, b| IndexType::Spot.compare(a, b));
+            all.into_iter().filter(|f| f.t <= to_t).for_each(callback);
+        }
+
+        fn overlay_segments(&self, _g_id: GraphId) -> Vec<OverlaySegmentMeta> {
+            (0..2)
+                .map(|i| OverlaySegmentMeta {
+                    seg_id: 10 + i,
+                    min_t: i as i64 + 1,
+                    max_t: i as i64 + 1,
+                })
+                .collect()
+        }
+
+        fn for_each_overlay_segment_flake(
+            &self,
+            _g_id: GraphId,
+            seg_id: u64,
+            seg_idx: usize,
+            _index: IndexType,
+            callback: &mut dyn FnMut(&Flake),
+        ) {
+            assert_eq!(seg_id, 10 + seg_idx as u64);
+            self.0[seg_idx].iter().for_each(callback);
+        }
+    }
+
+    /// A segment's range read holds that segment's flakes in the range, and
+    /// no other segment's.
+    #[test]
+    fn a_segment_range_read_stays_in_its_segment() {
+        let overlay = TwoSegments([
+            vec![make_flake(1, 1), make_flake(3, 1), make_flake(5, 1)],
+            vec![make_flake(2, 2), make_flake(3, 2), make_flake(4, 2)],
+        ]);
+        // `(s1, s4]` in SPOT order.
+        let bound = |s: u16, t: i64| make_flake(s, t);
+        let (first, rhs) = (bound(1, i64::MAX), bound(4, i64::MAX));
+        let read = |seg_idx: usize| {
+            let mut got = Vec::new();
+            overlay.for_each_overlay_segment_range_flake(
+                0,
+                10 + seg_idx as u64,
+                seg_idx,
+                IndexType::Spot,
+                &first,
+                &rhs,
+                &mut |f| got.push((f.s.namespace_code, f.t)),
+            );
+            got
+        };
+        assert_eq!(read(0), vec![(3, 1)]);
+        assert_eq!(read(1), vec![(2, 2), (3, 2), (4, 2)]);
     }
 }
