@@ -396,6 +396,19 @@ Current API version: v1. Every HTTP endpoint is under `/v1/fluree/`.
 
 Changes within v1 that a client may need to account for.
 
+#### The CLI applies its policy and tracking flags on every route (breaking)
+
+`fluree query` ran a query whose dataset names another ledger (SPARQL `FROM` / `FROM NAMED`, a JSON-LD `from` list, a history range), a query given `--connection`, and a query of a graph source with none of its policy flags: `--as`, `--policy-class`, `--policy` / `--policy-file`, `--policy-values` / `--policy-values-file`, `--default-allow` / `--no-default-allow`. There was no warning. In local mode such a query ran with no policy at all; through a server it ran with the token's own access. These queries now apply the flags as a single-ledger query does, so **a query that used to over-return now returns what the policy allows**: a preview with `--as` shows what that identity sees, and `--no-default-allow` reads nothing that no policy grants. The same routes now honor `--track`, `--track-fuel`, `--track-time`, `--track-policy` and `--max-fuel`, which they also dropped.
+
+Related changes, all toward applying what a request asks for:
+
+- **A query's or a write's own policy options apply locally.** A JSON-LD body's `opts` (`identity`, `policy-class`, `policy`, `policy-values`, `default-allow`) and SPARQL `# PRAGMA` policy lines were ignored by a local query of a single ledger and by local `fluree insert`, `upsert` and `update`, which ran without them; a server applied them. They now apply in local mode too.
+- **A flag that disagrees with the request is refused.** When a flag and the request's own `opts` or `# PRAGMA` lines name the same option with different values, the command now fails with an error naming both, on every route. This covers `fluree query`, `insert`, `upsert`, `update`, and every level of a `fluree multi-query` envelope. In local mode the request's value used to win and the flag was dropped; through a server the flag replaced the request's value. Values that agree, and options only one side names, combine.
+- **An unreadable policy flag fails the command.** A `--policy` or `--policy-values` that is not valid JSON, or a `--policy-file` or `--policy-values-file` that cannot be read, now fails every command before it runs. Through a server the request used to go out without it.
+- **`fluree query --cypher --explain` through a server** now sends the policy flags with the explain request.
+
+See [fluree query](../cli/query.md#policy-flags) and [Testing policies from the CLI](../security/policy-in-queries.md#testing-policies-from-the-cli).
+
 #### A list of lists is stored as one list (breaking)
 
 A list holding lists, a Turtle or SPARQL `((1 2) 3)` or a JSON-LD `{"@list": [{"@list": [1, 2]}, 3]}`, is stored as one list: every value in it is a value of the property that holds it, so `ex:s ex:p ?o` binds `1`, `2` and `3`, and the list keeps its shape. Since 4.2.5 a Turtle or SPARQL `((1 2) 3)` stored the inner list as its `rdf:first` / `rdf:rest` triples, its head a member of the outer list, so `ex:s ex:p ?o` bound that blank node and `3`; JSON-LD refused a nested `@list`, and an array inside the value of a term whose `@container` is `@list`, which JSON-LD 1.1 reads as an inner list and Fluree now does too. Bulk import now stores a list of lists as a transaction does.
