@@ -440,7 +440,7 @@ def test_a_path_gives_the_format_and_text_needs_one(tmp_path):
     with pytest.raises(InvalidRequestError, match="format="):
         fluree.parse(f"<{EX}a> <{EX}p> <{EX}b> .")
     with pytest.raises(InvalidRequestError, match="format of"):
-        fluree.parse(tmp_path / "data.rdf")
+        fluree.parse(tmp_path / "data.xml")
 
 
 def test_an_error_names_its_line_and_column():

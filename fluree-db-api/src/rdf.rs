@@ -1103,8 +1103,10 @@ mod tests {
         }
         assert_eq!("N-Quads".parse::<RdfFormat>().unwrap(), RdfFormat::NQuads);
         assert_eq!(RdfFormat::from_extension(".TTL"), Some(RdfFormat::Turtle));
-        assert_eq!(RdfFormat::from_extension("rdf"), None);
-        assert!("rdfxml".parse::<RdfFormat>().is_err());
+        assert_eq!(RdfFormat::from_extension("owl"), Some(RdfFormat::RdfXml));
+        assert_eq!("RDF/XML".parse::<RdfFormat>().unwrap(), RdfFormat::RdfXml);
+        assert_eq!(RdfFormat::from_extension("xml"), None);
+        assert!("xml".parse::<RdfFormat>().is_err());
     }
 
     /// Each statement of `text` as `graph? s p o` with the IRIs' local
