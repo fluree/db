@@ -13,8 +13,8 @@
 //!   prefixes are currently registered.
 //! - [`NamespaceCodes`]: Concrete two-way map (`prefix ↔ code`) with allocation,
 //!   merge, and conflict checking.
-//! - [`NsLookup`]: Read-only trait for encoding/decoding using registered
-//!   namespace codes.
+//! - [`NamespaceTable`]: the code ↔ prefix table itself, with the one rule
+//!   for encoding an IRI and decoding a `Sid` against it.
 //!
 //! ## Invariants
 //!
@@ -31,7 +31,7 @@ use crate::namespace_table::NamespaceTable;
 use crate::namespaces::default_namespace_codes;
 use crate::prefix_trie::PrefixTrie;
 use crate::sid::Sid;
-use fluree_vocab::namespaces::{is_full_iri, EMPTY, OVERFLOW, USER_START};
+use fluree_vocab::namespaces::{OVERFLOW, USER_START};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::LazyLock;
@@ -128,11 +128,6 @@ impl NsSplitMode {
 /// correct boundaries for built-in namespaces.
 static BUILTIN_TRIE: LazyLock<PrefixTrie> =
     LazyLock::new(|| PrefixTrie::from_namespace_codes(&default_namespace_codes()));
-
-/// Access the cached built-in prefix trie.
-pub fn builtin_prefix_trie() -> &'static PrefixTrie {
-    &BUILTIN_TRIE
-}
 
 // ============================================================================
 // canonical_split
@@ -240,32 +235,6 @@ pub fn canonical_split(iri: &str, mode: NsSplitMode) -> (&str, &str) {
 /// the write path stores an IRI whose prefix has no code whole, as
 /// `Sid(OVERFLOW, iri)`.
 pub const LAST_USER_CODE: u16 = OVERFLOW - 1;
-
-/// Whether a code → prefix table is full: it holds [`LAST_USER_CODE`], so
-/// the write path gives every new prefix `OVERFLOW`.
-#[inline]
-pub fn table_full(codes: &HashMap<u16, String>) -> bool {
-    codes.contains_key(&LAST_USER_CODE)
-}
-
-/// Encode `iri` by its canonical split without allocating, as the write path
-/// stores it: under the code `code_of` gives its prefix, else whole under
-/// `OVERFLOW` once `table_full`. While the table has room, a prefix without a
-/// code belongs to no stored IRI, and the result is `Sid(EMPTY, iri)`.
-#[inline]
-pub fn encode_registered(
-    iri: &str,
-    mode: NsSplitMode,
-    code_of: impl FnOnce(&str) -> Option<u16>,
-    table_full: impl FnOnce() -> bool,
-) -> Sid {
-    let (prefix, suffix) = canonical_split(iri, mode);
-    match code_of(prefix) {
-        Some(code) => Sid::new(code, suffix),
-        None if table_full() => Sid::new(OVERFLOW, iri),
-        None => Sid::new(EMPTY, iri),
-    }
-}
 
 /// Find the byte offset just past `://` if present, else `None`.
 #[inline]
@@ -570,8 +539,10 @@ impl NamespaceCodes {
     /// The built-in defaults are NOT automatically included — the caller is
     /// expected to have merged them already if desired.
     pub fn from_code_to_prefix(code_to_prefix: HashMap<u16, String>) -> Result<Self, NsAllocError> {
+        let mut table = NamespaceTable::empty(NsSplitMode::default());
+        table.extend(&code_to_prefix)?;
         Ok(Self {
-            table: NamespaceTable::from_code_map(&code_to_prefix, NsSplitMode::default())?,
+            table,
             delta: HashMap::new(),
         })
     }
@@ -741,8 +712,7 @@ impl NamespaceCodes {
         self.table.next_code()
     }
 
-    /// Whether every user code is taken, so a new prefix gets `OVERFLOW`:
-    /// the same test as [`table_full`].
+    /// Whether every user code is taken, so a new prefix gets `OVERFLOW`.
     pub fn is_full(&self) -> bool {
         self.table.is_full()
     }
@@ -760,64 +730,17 @@ impl Default for NamespaceCodes {
 }
 
 // ============================================================================
-// NsLookup trait
-// ============================================================================
-
-/// Read-only view of namespace code mappings.
-///
-/// Provides ergonomic encode/decode methods that use [`canonical_split`] for
-/// deterministic IRI encoding.
-pub trait NsLookup {
-    /// Look up the code for a prefix.
-    fn code_for_prefix(&self, prefix: &str) -> Option<u16>;
-
-    /// Look up the prefix for a code.
-    fn prefix_for_code(&self, code: u16) -> Option<&str>;
-
-    /// Encode an IRI to a SID using canonical splitting and exact-prefix lookup.
-    ///
-    /// Returns `None` if the canonical prefix is not registered (callers that
-    /// need to mint codes must go through [`NamespaceCodes::allocate_prefix`]).
-    fn encode_iri(&self, iri: &str, mode: NsSplitMode) -> Option<Sid> {
-        let (prefix, suffix) = canonical_split(iri, mode);
-        let code = self.code_for_prefix(prefix)?;
-        Some(Sid::new(code, suffix))
-    }
-
-    /// Decode a SID to a full IRI string.
-    ///
-    /// **Special codes:**
-    /// - `EMPTY (0)`: returns `Some(sid.name)` — name is the full IRI
-    /// - `OVERFLOW (0xFFFE)`: returns `Some(sid.name)` — full IRI stored as name
-    /// - Any other unregistered code: returns `None` (corruption/bug)
-    fn decode_sid_strict(&self, sid: &Sid) -> Option<String> {
-        if is_full_iri(sid.namespace_code) {
-            return Some(sid.name.to_string());
-        }
-        let prefix = self.prefix_for_code(sid.namespace_code)?;
-        Some(format!("{}{}", prefix, sid.name))
-    }
-}
-
-impl NsLookup for NamespaceCodes {
-    #[inline]
-    fn code_for_prefix(&self, prefix: &str) -> Option<u16> {
-        self.get_code(prefix)
-    }
-
-    #[inline]
-    fn prefix_for_code(&self, code: u16) -> Option<&str> {
-        self.get_prefix(code)
-    }
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn coded(codes: &mut NamespaceCodes, iri: &str, mode: NsSplitMode) -> Option<Sid> {
+        codes.set_split_mode(mode);
+        codes.table().encode_iri_coded(iri)
+    }
     use fluree_vocab::namespaces::EMPTY;
 
     // ---- NsSplitMode persistence ----
@@ -1408,50 +1331,12 @@ mod tests {
         assert_eq!(taken.get(&code).map(String::as_str), Some(prefix));
     }
 
-    // ---- NsLookup trait ----
-
-    #[test]
-    fn test_ns_lookup_encode_decode() {
-        let mut codes = NamespaceCodes::new();
-        codes.allocate_prefix("https://example.org/").unwrap();
-
-        let sid = codes
-            .encode_iri("https://example.org/Alice", NsSplitMode::MostGranular)
-            .unwrap();
-        assert_eq!(sid.name.as_ref(), "Alice");
-
-        let decoded = codes.decode_sid_strict(&sid).unwrap();
-        assert_eq!(decoded, "https://example.org/Alice");
-    }
-
-    #[test]
-    fn test_ns_lookup_decode_empty() {
-        let codes = NamespaceCodes::new();
-        let sid = Sid::new(EMPTY, "some-bare-string");
-        let decoded = codes.decode_sid_strict(&sid).unwrap();
-        assert_eq!(decoded, "some-bare-string");
-    }
-
-    #[test]
-    fn test_ns_lookup_decode_overflow() {
-        let codes = NamespaceCodes::new();
-        let sid = Sid::new(OVERFLOW, "https://full-iri.example.org/thing");
-        let decoded = codes.decode_sid_strict(&sid).unwrap();
-        assert_eq!(decoded, "https://full-iri.example.org/thing");
-    }
-
-    #[test]
-    fn test_ns_lookup_decode_unknown_code() {
-        let codes = NamespaceCodes::new();
-        let sid = Sid::new(9999, "suffix");
-        assert!(codes.decode_sid_strict(&sid).is_none());
-    }
-
     #[test]
     fn test_ns_lookup_encode_unregistered() {
-        let codes = NamespaceCodes::new();
+        let mut codes = NamespaceCodes::new();
         // This prefix is not registered
-        let result = codes.encode_iri(
+        let result = coded(
+            &mut codes,
             "https://unknown.example.org/thing",
             NsSplitMode::MostGranular,
         );
@@ -1481,10 +1366,9 @@ mod tests {
 
             // Allocate and encode
             codes.allocate_prefix(prefix).unwrap();
-            let sid = codes
-                .encode_iri(iri, NsSplitMode::MostGranular)
+            let sid = coded(&mut codes, iri, NsSplitMode::MostGranular)
                 .expect("encode must succeed after allocate");
-            let decoded = codes.decode_sid_strict(&sid).expect("decode must succeed");
+            let decoded = codes.table().decode_sid(&sid).expect("decode must succeed");
             assert_eq!(decoded, iri, "encode/decode round-trip failed for {iri:?}");
         }
     }
@@ -1509,10 +1393,9 @@ mod tests {
             );
 
             let _ = codes.allocate_prefix(prefix);
-            let sid = codes
-                .encode_iri(iri, NsSplitMode::HostPlusN(0))
+            let sid = coded(&mut codes, iri, NsSplitMode::HostPlusN(0))
                 .expect("encode must succeed after allocate");
-            let decoded = codes.decode_sid_strict(&sid).expect("decode must succeed");
+            let decoded = codes.table().decode_sid(&sid).expect("decode must succeed");
             assert_eq!(decoded, iri, "encode/decode round-trip failed for {iri:?}");
         }
     }
@@ -1540,10 +1423,9 @@ mod tests {
             );
 
             let _ = codes.allocate_prefix(prefix);
-            let sid = codes
-                .encode_iri(iri, NsSplitMode::HostPlusN(1))
+            let sid = coded(&mut codes, iri, NsSplitMode::HostPlusN(1))
                 .expect("encode must succeed after allocate");
-            let decoded = codes.decode_sid_strict(&sid).expect("decode must succeed");
+            let decoded = codes.table().decode_sid(&sid).expect("decode must succeed");
             assert_eq!(decoded, iri, "encode/decode round-trip failed for {iri:?}");
         }
     }
@@ -1557,7 +1439,7 @@ mod tests {
         let mut base: HashMap<u16, String> = default_namespace_codes();
         base.insert(USER_START, "http://a.example/".into());
         base.insert(USER_START + 7, "http://b.example/".into());
-        let table = NamespaceTable::from_code_map(&base, NsSplitMode::default()).unwrap();
+        let table = NamespaceTable::from_code_map(&base, NsSplitMode::default());
         let mut codes =
             NamespaceCodes::layered_over(&table).expect("defaults agree with the snapshot");
         assert_eq!(
@@ -1588,7 +1470,7 @@ mod tests {
         let (some_default, default_prefix) = default_namespace_codes().into_iter().next().unwrap();
         let mut short = base.clone();
         short.remove(&some_default);
-        let short = NamespaceTable::from_code_map(&short, NsSplitMode::default()).unwrap();
+        let short = NamespaceTable::from_code_map(&short, NsSplitMode::default());
         let codes = NamespaceCodes::layered_over(&short).unwrap();
         assert_eq!(
             codes.get_prefix(some_default),
@@ -1598,7 +1480,7 @@ mod tests {
         // A snapshot that contradicts a default is corrupt.
         let mut wrong = base.clone();
         wrong.insert(some_default, "http://not-the-default.example/".into());
-        let wrong = NamespaceTable::from_code_map(&wrong, NsSplitMode::default()).unwrap();
+        let wrong = NamespaceTable::from_code_map(&wrong, NsSplitMode::default());
         assert!(NamespaceCodes::layered_over(&wrong).is_err());
     }
 }

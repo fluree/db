@@ -105,23 +105,23 @@ async fn reload_detects_forward_namespace_conflict() {
         .expect("downcast");
 
     // Verify store contains the same namespace code as the snapshot.
-    let store_prefix = store_ref.namespace_codes().get(&ex_code);
+    let store_prefix = store_ref.namespaces().prefix(ex_code);
     assert_eq!(
-        store_prefix.map(std::string::String::as_str),
+        store_prefix,
         Some(ex_prefix),
         "store and snapshot should agree on ns code {ex_code}"
     );
 
     // Verify all snapshot namespaces are present in the store.
     for (code, prefix) in ledger_reloaded.snapshot.namespaces().iter() {
-        if let Some(store_p) = store_ref.namespace_codes().get(&code) {
+        if let Some(store_p) = store_ref.namespaces().prefix(code) {
             assert_eq!(
                 store_p, prefix,
                 "namespace code {code}: store has {store_p:?}, snapshot has {prefix:?}"
             );
         }
-        // Note: some snapshot codes (post-index novelty) may not be in the store yet —
-        // that's expected and is what augment_namespace_codes handles.
+        // Note: a snapshot code registered after the load is not in the store's table —
+        // a reader spells it from the snapshot's.
     }
 }
 
@@ -146,8 +146,8 @@ async fn reload_after_index_preserves_namespace_consistency() {
         .expect("downcast");
 
     // Every namespace in the store should match the snapshot.
-    for (code, store_prefix) in store_ref.namespace_codes() {
-        if let Some(snap_prefix) = ledger.snapshot.namespaces().prefix(*code) {
+    for (code, store_prefix) in store_ref.namespaces().iter() {
+        if let Some(snap_prefix) = ledger.snapshot.namespaces().prefix(code) {
             assert_eq!(
                 store_prefix, snap_prefix,
                 "code {code}: store={store_prefix:?} snapshot={snap_prefix:?}"

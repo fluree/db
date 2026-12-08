@@ -1021,7 +1021,7 @@ pub async fn build_commit(
                 store,
                 Arc::clone(&base.dict_novelty),
                 Arc::clone(&base.runtime_small_dicts),
-                Some(base.snapshot.shared_namespaces()),
+                base.snapshot.shared_namespaces(),
             )) as Arc<dyn fluree_db_core::range_provider::RangeProvider>;
             Arc::make_mut(&mut base.snapshot).range_provider = Some(provider);
         }
@@ -1435,12 +1435,11 @@ fn finalize_state_with_base(
     // genesis / no-index states keep `range_provider == None`.
     if had_binary_provider {
         if let Some(store) = store {
-            let ns_fallback = Some(snapshot.shared_namespaces());
             let provider = Arc::new(BinaryRangeProvider::new(
                 store,
                 Arc::clone(&dict_novelty),
                 Arc::clone(&runtime_small_dicts),
-                ns_fallback,
+                snapshot.shared_namespaces(),
             )) as Arc<dyn fluree_db_core::range_provider::RangeProvider>;
             Arc::make_mut(&mut snapshot).range_provider = Some(provider);
         }

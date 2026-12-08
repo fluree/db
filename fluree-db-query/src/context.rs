@@ -20,7 +20,7 @@ use fluree_db_core::{
     RuntimeSmallDicts, Sid, Tracker, FIRST_USER_GRAPH_ID,
 };
 
-use crate::binary_range::BinaryRangeProvider;
+use crate::term_source::{binary_range_provider, TermSource};
 use fluree_db_binary_index::wasm_compat::SpatialIndexProvider;
 use fluree_vocab::namespaces::{FLUREE_DB, JSON_LD, OGC_GEO, RDF, XSD};
 use fluree_vocab::{geo_names, xsd_names};
@@ -444,12 +444,11 @@ pub struct ExecutionContext<'a> {
     /// leaves only the per-traversal visited-node cap. Datalog sets it for a
     /// transitive-closure rule, which iterates instead when the path hits it.
     pub path_pair_limit: Option<usize>,
-    /// Optional binary columnar index store for fast local-file scans.
-    ///
-    /// When present, scan operators use the binary cursor path for queries
-    /// against the binary columnar indexes. When absent, scans fall back
-    /// to `range_with_overlay()`.
-    pub binary_store: Option<Arc<BinaryIndexStore>>,
+    /// What this context's ids and `Sid`s are read through: the active
+    /// snapshot's namespace table, and its index store and dictionary
+    /// novelty. With a store, scan operators read the binary columnar
+    /// indexes; without one they fall back to `range_with_overlay()`.
+    terms: TermSource,
     /// Graph ID for binary index scans (typically 0 for default graph).
     ///
     /// Under a default graph of several graphs this names one member only,
@@ -459,15 +458,6 @@ pub struct ExecutionContext<'a> {
     /// private, #2075).
     #[deprecated(note = "take the graph from `ExecutionContext::index_scope()` (#2075)")]
     pub binary_g_id: GraphId,
-    /// Dictionary novelty layer for subject/string lookups in binary scans.
-    ///
-    /// When present, `DictOverlay` delegates subject/string lookups to this
-    /// shared layer (populated during commit). When absent, an uninitialized
-    /// `DictNovelty` is used as fallback (routes everything to persisted tree).
-    pub dict_novelty: Option<Arc<DictNovelty>>,
-    /// Snapshot-derived namespace codes used when a novelty subject resolves to
-    /// a namespace introduced after the attached binary store was loaded.
-    pub namespace_codes_fallback: Option<Arc<fluree_db_core::NamespaceTable>>,
     /// Ledger-scoped runtime IDs for predicates and datatypes.
     pub runtime_small_dicts: Option<&'a RuntimeSmallDicts>,
     /// Optional spatial index providers for `Pattern::S2Search`.
@@ -757,10 +747,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store: None,
+            terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
-            dict_novelty: None,
-            namespace_codes_fallback: None,
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
@@ -789,11 +777,7 @@ impl<'a> ExecutionContext<'a> {
     /// If the snapshot carries a `RangeProvider`, the binary store is extracted
     /// via a single `TypeId` downcast so that `BinaryScanOperator` can use it.
     pub fn from_graph_db_ref(db: GraphDbRef<'a>, vars: &'a VarRegistry) -> Self {
-        let binary_store = Self::extract_binary_store(db.snapshot);
-        let dict_novelty = Self::extract_dict_novelty(db.snapshot);
-        let namespace_codes_fallback = binary_store
-            .as_ref()
-            .map(|_| db.snapshot.shared_namespaces());
+        let terms = TermSource::of(db.snapshot);
         let runtime_small_dicts = db
             .runtime_small_dicts
             .or_else(|| Self::extract_runtime_small_dicts(db.snapshot));
@@ -825,10 +809,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store,
+            terms,
             binary_g_id: db.g_id,
-            dict_novelty,
-            namespace_codes_fallback,
             runtime_small_dicts,
             spatial_providers: None,
             fulltext_providers: None,
@@ -861,11 +843,7 @@ impl<'a> ExecutionContext<'a> {
         vars: &'a VarRegistry,
         from_t: Option<i64>,
     ) -> Self {
-        let binary_store = Self::extract_binary_store(db.snapshot);
-        let dict_novelty = Self::extract_dict_novelty(db.snapshot);
-        let namespace_codes_fallback = binary_store
-            .as_ref()
-            .map(|_| db.snapshot.shared_namespaces());
+        let terms = TermSource::of(db.snapshot);
         let runtime_small_dicts = db
             .runtime_small_dicts
             .or_else(|| Self::extract_runtime_small_dicts(db.snapshot));
@@ -897,10 +875,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store,
+            terms,
             binary_g_id: db.g_id,
-            dict_novelty,
-            namespace_codes_fallback,
             runtime_small_dicts,
             spatial_providers: None,
             fulltext_providers: None,
@@ -958,10 +934,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store: None,
+            terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
-            dict_novelty: None,
-            namespace_codes_fallback: None,
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
@@ -1018,10 +992,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store: None,
+            terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
-            dict_novelty: None,
-            namespace_codes_fallback: None,
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
@@ -1080,10 +1052,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store: None,
+            terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
-            dict_novelty: None,
-            namespace_codes_fallback: None,
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
@@ -1360,6 +1330,29 @@ impl<'a> ExecutionContext<'a> {
         self
     }
 
+    /// What this context's ids and `Sid`s are read through.
+    #[inline]
+    pub fn terms(&self) -> &TermSource {
+        &self.terms
+    }
+
+    /// The index store this context's scans read, when one is attached.
+    #[inline]
+    pub fn binary_store(&self) -> Option<&Arc<BinaryIndexStore>> {
+        self.terms.store()
+    }
+
+    /// The dictionary novelty ids past the store's are read through.
+    #[inline]
+    pub fn dict_novelty(&self) -> Option<&Arc<DictNovelty>> {
+        self.terms.dict_novelty()
+    }
+
+    /// Read no index from here on: scans take `range_with_overlay()`.
+    pub fn drop_binary_store(&mut self) {
+        self.terms.drop_index();
+    }
+
     /// Encode an IRI to a SID using the database's namespace codes
     pub fn encode_iri(&self, iri: &str) -> Option<Sid> {
         self.active_snapshot.encode_iri(iri)
@@ -1612,7 +1605,7 @@ impl<'a> ExecutionContext<'a> {
     /// `to_t >= base_t`).
     pub fn has_binary_store(&self) -> bool {
         self.scope_kind().reads_one_graph_index(
-            self.binary_store.is_some(),
+            self.terms.store().is_some(),
             self.dataset.is_some_and(DataSet::spans_multiple_ledgers),
         )
     }
@@ -1643,7 +1636,7 @@ impl<'a> ExecutionContext<'a> {
     /// reads returned `Allow` (`cursor_fast_path_for_predicate`,
     /// `policy_lane_for_predicates`).
     pub fn index_scope_policy_cleared(&self) -> Option<IndexScope<'_>> {
-        let store = self.binary_store.as_ref()?;
+        let store = self.terms.store()?;
         if self.is_history_range() {
             return None;
         }
@@ -1665,13 +1658,13 @@ impl<'a> ExecutionContext<'a> {
             // The union lanes read each member's own tree, which a pooled
             // graph does not have: they would read one as empty.
             ScopeKind::Union => {
-                let dict_novelty = self.dict_novelty.as_ref()?;
+                let dict_novelty = self.terms.dict_novelty()?;
                 let members = self
                     .dataset?
                     .default_graphs()
                     .iter()
                     .map(|g| {
-                        let provider = Self::binary_range_provider(g.snapshot)?;
+                        let provider = binary_range_provider(g.snapshot)?;
                         (Arc::ptr_eq(provider.store(), store)
                             && Arc::ptr_eq(provider.dict_novelty(), dict_novelty)
                             && !store.is_pooled(g.g_id))
@@ -1697,10 +1690,9 @@ impl<'a> ExecutionContext<'a> {
         if !self.has_binary_store() {
             return None;
         }
-        let store = self.binary_store.as_ref()?;
-        let view = store
-            .graph_with_novelty(self.binary_g_id, self.dict_novelty.clone())
-            .with_namespace_codes_fallback(self.namespace_codes_fallback.clone())
+        let view = self
+            .terms
+            .graph_view(self.binary_g_id)?
             .with_tracker(self.tracker.clone())
             .with_key_read_errors(Arc::clone(&self.key_read_errors))
             .with_shard_pins(Arc::clone(&self.vector_shard_pins));
@@ -1726,12 +1718,12 @@ impl<'a> ExecutionContext<'a> {
         if !self.has_binary_store() && !union() {
             return None;
         }
-        let store = self.binary_store.as_ref()?;
         // Keys built through it record the reads they can't return in the
         // query's slot, which the operators that key rows check, and pin the
         // shards their comparisons read in the query's pins.
-        let terms = TermView::new(Arc::clone(store), self.dict_novelty.clone())
-            .with_namespace_codes_fallback(self.namespace_codes_fallback.clone())
+        let terms = self
+            .terms
+            .term_view()?
             .with_tracker(self.tracker.clone())
             .with_key_read_errors(Arc::clone(&self.key_read_errors))
             .with_shard_pins(Arc::clone(&self.vector_shard_pins));
@@ -1743,14 +1735,8 @@ impl<'a> ExecutionContext<'a> {
     /// subject id of this context's store whatever graphs are active (a path
     /// endpoint). `None` with no store.
     pub(crate) fn store_term_view(&self) -> Option<TermView> {
-        self.term_view().or_else(|| {
-            let store = self.binary_store.as_ref()?;
-            Some(
-                TermView::new(Arc::clone(store), self.dict_novelty.clone())
-                    .with_namespace_codes_fallback(self.namespace_codes_fallback.clone())
-                    .with_tracker(self.tracker.clone()),
-            )
-        })
+        self.term_view()
+            .or_else(|| Some(self.terms.term_view()?.with_tracker(self.tracker.clone())))
     }
 
     /// `f` over this scope's decoder ([`Self::term_view`]), built once per
@@ -1771,10 +1757,7 @@ impl<'a> ExecutionContext<'a> {
 
     /// The store and dictionary novelty [`Self::term_view`] reads, by address.
     fn term_view_key(&self) -> TermViewKey {
-        (
-            self.binary_store.as_ref().map(|s| Arc::as_ptr(s) as usize),
-            self.dict_novelty.as_ref().map(|d| Arc::as_ptr(d) as usize),
-        )
+        self.terms.id_key()
     }
 
     /// Decode an `EncodedLit` binding value using DictNovelty-aware routing.
@@ -1842,8 +1825,8 @@ impl<'a> ExecutionContext<'a> {
             return hit.clone();
         }
         let resolved: Option<Arc<str>> = self
-            .binary_store
-            .as_deref()
+            .terms
+            .store()
             .and_then(|s| s.decode_meta(lang_id, fluree_db_core::list_index::NONE))
             .and_then(|m| m.lang)
             .map(Arc::from);
@@ -1867,7 +1850,7 @@ impl<'a> ExecutionContext<'a> {
         s_id: u64,
         resolve: impl FnOnce() -> Option<Arc<str>>,
     ) -> Option<Arc<str>> {
-        let store_id = self.binary_store.as_deref()?.store_id();
+        let store_id = self.terms.store()?.store_id();
         memoize_subject_iri(&self.subject_iri_cache, (store_id, s_id), resolve)
     }
 
@@ -2024,10 +2007,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: self.trust_fk_refs,
             deterministic_scans: self.deterministic_scans,
             path_pair_limit: self.path_pair_limit,
-            binary_store: self.binary_store.clone(),
+            terms: self.terms.clone(),
             binary_g_id,
-            dict_novelty: self.dict_novelty.clone(),
-            namespace_codes_fallback: self.namespace_codes_fallback.clone(),
             runtime_small_dicts: self.runtime_small_dicts,
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
@@ -2095,10 +2076,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: self.trust_fk_refs,
             deterministic_scans: self.deterministic_scans,
             path_pair_limit: self.path_pair_limit,
-            binary_store: self.binary_store.clone(),
+            terms: self.terms.clone(),
             binary_g_id,
-            dict_novelty: self.dict_novelty.clone(),
-            namespace_codes_fallback: self.namespace_codes_fallback.clone(),
             runtime_small_dicts: self.runtime_small_dicts,
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
@@ -2127,25 +2106,12 @@ impl<'a> ExecutionContext<'a> {
     /// Used by SERVICE operator to execute patterns against a specific ledger.
     /// The new context uses the graph's db, overlay, and to_t settings.
     pub fn with_graph_ref(&self, graph: &crate::dataset::GraphRef<'a>) -> Self {
-        let binary_store = Self::extract_binary_store(graph.snapshot);
-        let dict_novelty = Self::extract_dict_novelty(graph.snapshot);
-        let binary_store_namespaces = binary_store
-            .as_ref()
-            .map(|_| graph.snapshot.shared_namespaces());
+        let terms = TermSource::of(graph.snapshot);
         // An id names a term in one store and one dictionary novelty. A graph
         // read through others than this context's (the ledger at another
         // time) binds ids this context's readers cannot decode, so its scans
         // decode.
-        fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
-            match (a, b) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-        }
-        let foreign_terms = binary_store.is_some()
-            && !(same(binary_store.as_ref(), self.binary_store.as_ref())
-                && same(dict_novelty.as_ref(), self.dict_novelty.as_ref()));
+        let foreign_terms = terms.store().is_some() && !terms.shares_ids_with(&self.terms);
         // A per-graph context represents a single specific graph — NOT a
         // dataset. Clear the dataset and multi_ledger flag so inner operators
         // (BinaryScanOperator, etc.) take the single-graph path. Provenance
@@ -2186,10 +2152,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: self.trust_fk_refs,
             deterministic_scans: self.deterministic_scans,
             path_pair_limit: self.path_pair_limit,
-            binary_store,
+            terms,
             binary_g_id: graph.g_id,
-            dict_novelty,
-            namespace_codes_fallback: binary_store_namespaces,
             runtime_small_dicts: Self::extract_runtime_small_dicts(graph.snapshot),
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
@@ -2234,45 +2198,21 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
-    /// Extract `BinaryIndexStore` from a snapshot's `RangeProvider` via downcast.
-    ///
-    /// Cost: one `TypeId` comparison. Returns `None` when no range provider is
-    /// attached (e.g. genesis / metadata-only snapshot).
+    /// The store of a snapshot's range provider, when it has one.
     pub(crate) fn extract_binary_store(snapshot: &LedgerSnapshot) -> Option<Arc<BinaryIndexStore>> {
-        Self::binary_range_provider(snapshot).map(|brp| Arc::clone(brp.store()))
+        binary_range_provider(snapshot).map(|brp| Arc::clone(brp.store()))
     }
 
-    /// The snapshot's `RangeProvider` as a [`BinaryRangeProvider`]: the store
-    /// and dictionary novelty a per-graph context reads it through.
-    fn binary_range_provider(snapshot: &LedgerSnapshot) -> Option<&BinaryRangeProvider> {
-        snapshot
-            .range_provider
-            .as_ref()
-            .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
-    }
-
-    /// Extract `DictNovelty` from a snapshot's `RangeProvider` via downcast.
-    ///
-    /// This is critical for decoding novelty-only subject/string IDs when executing via
-    /// `BinaryScanOperator`. Without it, decoding falls back to persisted forward packs and
-    /// fails for novelty IDs (e.g. "string id N not found in forward packs").
+    /// The dictionary novelty of a snapshot's range provider, when it has one.
     pub(crate) fn extract_dict_novelty(snapshot: &LedgerSnapshot) -> Option<Arc<DictNovelty>> {
-        snapshot
-            .range_provider
-            .as_ref()
-            .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
-            .map(|brp| Arc::clone(brp.dict_novelty()))
+        binary_range_provider(snapshot).map(|brp| Arc::clone(brp.dict_novelty()))
     }
 
     /// Extract `RuntimeSmallDicts` from a snapshot's `RangeProvider` via downcast.
     pub(crate) fn extract_runtime_small_dicts(
         snapshot: &'a LedgerSnapshot,
     ) -> Option<&'a RuntimeSmallDicts> {
-        snapshot
-            .range_provider
-            .as_ref()
-            .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
-            .map(|brp| brp.runtime_small_dicts().as_ref())
+        binary_range_provider(snapshot).map(|brp| brp.runtime_small_dicts().as_ref())
     }
 
     /// Attach a binary columnar index store for fast local-file scans.
@@ -2280,10 +2220,7 @@ impl<'a> ExecutionContext<'a> {
     /// When set, `BinaryScanOperator` uses the binary cursor path instead of
     /// the `range_with_overlay` fallback for reading from binary columnar indexes.
     pub fn with_binary_store(mut self, store: Arc<BinaryIndexStore>, g_id: GraphId) -> Self {
-        self.binary_store = Some(store);
-        // A namespace registered since the store was built is spelled from the
-        // snapshot's table: the term view decodes ids the scan hands out.
-        self.namespace_codes_fallback = Some(self.active_snapshot.shared_namespaces());
+        self.terms = self.terms.with_store(store);
         self.term_view_once = TermViewMemo::default();
         self.binary_g_id = g_id;
         // Store identity is part of the overlay-ops cache binding.
@@ -2294,7 +2231,7 @@ impl<'a> ExecutionContext<'a> {
 
     /// Attach a dictionary novelty layer for binary scan subject/string lookups.
     pub fn with_dict_novelty(mut self, dict_novelty: Arc<DictNovelty>) -> Self {
-        self.dict_novelty = Some(dict_novelty);
+        self.terms = self.terms.with_dict_novelty(dict_novelty);
         self.term_view_once = TermViewMemo::default();
         // Dict-novelty identity is part of the overlay-ops cache binding.
         self.overlay_ops_cache = SharedOverlayOpsCache::default();
@@ -2744,14 +2681,17 @@ mod term_view_once_tests {
         );
 
         // A dictionary novelty set after the decoder was built.
-        ctx.dict_novelty = Some(Arc::new(DictNovelty::new_uninitialized()));
+        ctx.terms = ctx
+            .terms
+            .clone()
+            .with_dict_novelty(Arc::new(DictNovelty::new_uninitialized()));
         let key = ctx.term_view_key();
         assert_ne!(ctx.term_view_once.0.get().map(|(k, _)| *k), Some(key));
         assert!(
             ctx.with_term_view(|terms| {
                 terms
                     .dict_novelty()
-                    .zip(ctx.dict_novelty.as_ref())
+                    .zip(ctx.dict_novelty())
                     .is_some_and(|(read, set)| Arc::ptr_eq(read, set))
             })
             .expect("a decoder"),
@@ -2759,7 +2699,7 @@ mod term_view_once_tests {
         );
 
         // A store dropped after it was built (the range fallback does).
-        ctx.binary_store = None;
+        ctx.drop_binary_store();
         assert!(built(&ctx).is_none(), "no store, no decoder");
     }
 }

@@ -872,8 +872,7 @@ impl Operator for DatasetOperator {
                     // that cannot be decoded to an IRI without the store,
                     // which is not available at stamp_provenance time.
                     if multi_ledger {
-                        per_graph_ctx.binary_store = None;
-                        per_graph_ctx.dict_novelty = None;
+                        per_graph_ctx.drop_binary_store();
                         per_graph_ctx.runtime_small_dicts = None;
                     }
 

@@ -53,13 +53,13 @@ impl StagedDicts {
     /// A range provider over these dictionaries.
     pub fn provider(
         &self,
-        namespace_codes_fallback: Arc<fluree_db_core::NamespaceTable>,
+        namespaces: Arc<fluree_db_core::NamespaceTable>,
     ) -> Arc<BinaryRangeProvider> {
         Arc::new(BinaryRangeProvider::new(
             Arc::clone(&self.store),
             Arc::clone(&self.dict_novelty),
             Arc::clone(&self.runtime_small_dicts),
-            Some(namespace_codes_fallback),
+            namespaces,
         ))
     }
 }
@@ -134,7 +134,7 @@ pub fn attach_binary_provider(state: &mut LedgerState, store: Arc<BinaryIndexSto
         store,
         Arc::clone(&state.dict_novelty),
         Arc::clone(&state.runtime_small_dicts),
-        Some(state.snapshot.shared_namespaces()),
+        state.snapshot.shared_namespaces(),
     ));
     Arc::make_mut(&mut state.snapshot).range_provider = Some(provider);
 }
@@ -189,7 +189,7 @@ pub fn hide_dropped_graphs(state: &mut LedgerState) -> bool {
         Arc::clone(&masked),
         Arc::clone(brp.dict_novelty()),
         Arc::clone(brp.runtime_small_dicts()),
-        Some(state.snapshot.shared_namespaces()),
+        state.snapshot.shared_namespaces(),
     ));
     Arc::make_mut(&mut state.snapshot).range_provider = Some(provider);
     if state.binary_store.is_some() {

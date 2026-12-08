@@ -99,18 +99,39 @@ impl NamespaceTable {
     /// A table of the built-in namespaces alone.
     pub fn with_defaults(split_mode: NsSplitMode) -> Self {
         Self::from_code_map(&default_namespace_codes(), split_mode)
-            .expect("the built-in namespace codes are a bimap")
     }
 
     /// A table of `codes` (code → prefix), as an index root or a commit
-    /// chain holds them. `Err` if two codes share a prefix.
-    pub fn from_code_map(
-        codes: &HashMap<u16, String>,
+    /// chain holds them.
+    ///
+    /// A stored map can name one prefix under two codes, which no
+    /// registration here allows. Each such code still decodes, and the
+    /// prefix encodes under the lowest of them.
+    pub fn from_code_map<'a>(
+        codes: impl IntoIterator<Item = (&'a u16, &'a String)>,
         split_mode: NsSplitMode,
-    ) -> Result<Self, NsAllocError> {
-        let mut table = Self::empty(split_mode);
-        table.extend(codes)?;
-        Ok(table)
+    ) -> Self {
+        let mut entries = Entries::default();
+        let mut max_code = 0;
+        for (&code, prefix) in codes {
+            let prefix: Arc<str> = Arc::from(prefix.as_str());
+            entries
+                .by_prefix
+                .entry(Arc::clone(&prefix))
+                .and_modify(|held| *held = (*held).min(code))
+                .or_insert(code);
+            entries.by_code.insert(code, prefix);
+            if code < OVERFLOW && code > max_code {
+                max_code = code;
+            }
+        }
+        Self {
+            id: NamespaceTableId::fresh(),
+            split_mode,
+            base: Arc::new(entries),
+            tail: Entries::default(),
+            max_code,
+        }
     }
 
     /// Which state of which table this is.
@@ -417,11 +438,17 @@ mod tests {
             t.insert(USER_START + 1, A),
             Err(NsAllocError::PrefixConflict { .. })
         ));
-        let two_codes_one_prefix =
-            HashMap::from([(USER_START, A.to_string()), (USER_START + 1, A.to_string())]);
-        assert!(
-            NamespaceTable::from_code_map(&two_codes_one_prefix, NsSplitMode::default()).is_err()
-        );
+    }
+
+    #[test]
+    fn a_stored_map_with_one_prefix_under_two_codes_loads() {
+        let stored = HashMap::from([(USER_START + 1, A.to_string()), (USER_START, A.to_string())]);
+        let t = NamespaceTable::from_code_map(&stored, NsSplitMode::default());
+        assert_eq!(t.prefix(USER_START), Some(A));
+        assert_eq!(t.prefix(USER_START + 1), Some(A));
+        assert_eq!(t.code(A), Some(USER_START));
+        assert_eq!(t.admits(USER_START + 1, A), Ok(false));
+        assert_eq!(t.next_code(), USER_START + 2);
     }
 
     #[test]
@@ -478,7 +505,7 @@ mod tests {
         t.insert(USER_START, A).unwrap();
         let shared = t.clone();
         t.insert(USER_START + 1, B).unwrap();
-        let again = NamespaceTable::from_code_map(&t.to_code_map(), t.split_mode()).unwrap();
+        let again = NamespaceTable::from_code_map(&t.to_code_map(), t.split_mode());
         assert_eq!(again.len(), t.len());
         assert!(t
             .iter()

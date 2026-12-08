@@ -1067,6 +1067,14 @@ impl LedgerState {
         // Post-index commits may have introduced new ones that the remaining
         // novelty flakes still reference for encoding/decoding and graph routing.
         let mut merged_snapshot = new_snapshot;
+        // The table this state already reads holds the new root's, and with
+        // remaining novelty whatever its commits registered since. Keeping
+        // it keeps its identity: a publish that adds no namespace leaves
+        // every holder of the table on the one it had.
+        let held = self.snapshot.shared_namespaces();
+        let shares_namespaces = (has_remaining_novelty
+            || held.len() == merged_snapshot.namespaces().len())
+            && merged_snapshot.share_namespaces(&held);
         if has_remaining_novelty {
             // Collect old graph IRIs before moving self.snapshot
             let old_graph_iris: Vec<String> = self
@@ -1079,13 +1087,12 @@ impl LedgerState {
             // Merge namespace codes: old entries not in new → carried forward.
             // The new root's table is what the old one was at the index
             // point, and codes are only ever added, so the old table is a
-            // superset and the entries to carry are exactly the extras.
-            // Nothing to do when the sizes agree; otherwise only the old
-            // entries above the new table's highest code can be missing —
-            // which keeps this proportional to the post-index commits, not
-            // to a ledger's tens of thousands of namespaces.
-            let old_codes = self.snapshot.namespaces();
-            if old_codes.len() != merged_snapshot.namespaces().len() {
+            // superset and the entries to carry are exactly the extras:
+            // only the old entries above the new table's highest code can
+            // be missing — which keeps this proportional to the post-index
+            // commits, not to a ledger's tens of thousands of namespaces.
+            if !shares_namespaces {
+                let old_codes = self.snapshot.namespaces();
                 let new_max = merged_snapshot
                     .namespaces()
                     .iter()

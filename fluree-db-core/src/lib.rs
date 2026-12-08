@@ -182,8 +182,7 @@ pub use namespaces::{
 };
 pub use nonempty::NonEmpty;
 pub use ns_encoding::{
-    builtin_prefix_trie, canonical_split, NamespaceCodes, NsAllocError, NsLookup, NsSplitMode,
-    HOST_PLUS_N_MAX,
+    canonical_split, NamespaceCodes, NsAllocError, NsSplitMode, HOST_PLUS_N_MAX,
 };
 pub use o_type::{DecodeKind, OType};
 pub use o_type_registry::OTypeRegistry;

@@ -178,7 +178,7 @@ impl QuadBlockOperator {
     /// rules the quad path out.
     fn quad_graphs(&self, ctx: &ExecutionContext<'_>) -> Option<Arc<QuadGraphs>> {
         let shape = self.shape.as_ref()?;
-        let store = ctx.binary_store.as_ref()?;
+        let store = ctx.binary_store()?;
         if crate::execute::operator_tree::fast_paths_disabled()
             || store.pooled_graph_ids().is_empty()
             || ctx.explicit_dataset().is_some()

@@ -50,7 +50,7 @@ pub(crate) fn fast_eq_ne_for_iri_bindings<R: RowAccess>(
     let Some(ctx) = ctx else {
         return Ok(None);
     };
-    let Some(store) = ctx.binary_store.as_deref() else {
+    let Some(store) = ctx.binary_store().map(std::sync::Arc::as_ref) else {
         return Ok(None);
     };
 
@@ -93,7 +93,7 @@ pub(super) fn fast_in_membership_for_iri_bindings<R: RowAccess>(
     let Some(ctx) = ctx else {
         return Ok(None);
     };
-    let Some(store) = ctx.binary_store.as_deref() else {
+    let Some(store) = ctx.binary_store().map(std::sync::Arc::as_ref) else {
         return Ok(None);
     };
     fast_eq_iri_binding_directional(test, elem, row, ctx, store)
@@ -121,7 +121,7 @@ pub(super) fn iri_fast_path_can_decide<R: RowAccess>(
     let Some(ctx) = ctx else {
         return false;
     };
-    if ctx.binary_store.is_none() {
+    if ctx.binary_store().is_none() {
         return false;
     }
     let Expression::Var(v) = test else {

@@ -57,7 +57,7 @@ pub fn star_const_ordered_limit_operator(
             // The cursors read `binary_g_id`'s own trees at the latest `t`,
             // and the rows bind subjects by id, which an eager caller with an
             // overlay is not owed.
-            let Some(store) = ctx.binary_store.as_ref().filter(|store| {
+            let Some(store) = ctx.binary_store().filter(|store| {
                 allow_cursor_fast_path(ctx) && ctx.to_t >= store.max_t() && !eager_with_overlay(ctx)
             }) else {
                 return Ok(None);
@@ -77,7 +77,7 @@ pub fn star_const_ordered_limit_operator(
                 Planned::Decline => return Ok(None),
             };
 
-            let dicts = TermDicts::for_one_lookup(store, ctx.dict_novelty.as_deref());
+            let dicts = TermDicts::for_one_lookup(store, ctx.dict_novelty().map(Arc::as_ref));
             let mut constraint_subject_lists: Vec<Vec<u64>> =
                 Vec::with_capacity(const_ref_constraints.len());
             for (pred, obj) in &const_ref_constraints {
@@ -545,7 +545,7 @@ fn collect_label_pairs(
     subjects_sorted: &[u64],
 ) -> Result<Option<Vec<LabelRow>>> {
     let store = read.store;
-    let dict_novelty = ctx.dict_novelty.as_ref();
+    let dict_novelty = ctx.dict_novelty();
     let mut out: Vec<LabelRow> = Vec::new();
     let mut unknown_language = false;
     let mut not_a_string = false;

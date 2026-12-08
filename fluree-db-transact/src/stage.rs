@@ -3315,7 +3315,7 @@ fn materialize_encoded_bindings_for_txn(
         g_id,
         Some(Arc::clone(&ledger.dict_novelty)),
     )
-    .with_namespace_codes_fallback(Some(ledger.snapshot.shared_namespaces()));
+    .with_namespaces(ledger.snapshot.shared_namespaces());
 
     let (schema, mut columns, len) = batch.into_parts();
 

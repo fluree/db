@@ -55,7 +55,7 @@ pub(crate) fn binding_subject_sid(
             .with_term_view(|gv| gv.resolve_subject_sid(*s_id).ok())
             .flatten()),
         Binding::IriMatch { iri, .. } | Binding::Iri(iri) => {
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 if let Ok(Some(s_id)) = store.find_subject_id(iri) {
                     if let Some(sid) = ctx.with_term_view(|gv| gv.resolve_subject_sid(s_id).ok()) {
                         return Ok(sid);
@@ -114,11 +114,11 @@ fn cypher_name_from_sid(sid: &Sid, ctx: &ExecutionContext<'_>) -> Result<Option<
     if let Some(iri) = ctx
         .active_snapshot
         .decode_sid(sid)
-        .or_else(|| ctx.binary_store.as_ref().and_then(|s| s.sid_to_iri(sid)))
+        .or_else(|| ctx.binary_store().and_then(|s| s.sid_to_iri(sid)))
     {
         return Ok(Some(cypher_name_from_iri(&iri, vocab)));
     }
-    if let Some(store) = ctx.binary_store.as_ref() {
+    if let Some(store) = ctx.binary_store() {
         if let Ok(Some(s_id)) = store.find_subject_id_by_parts(sid.namespace_code, &sid.name) {
             if let Some(resolved) = ctx.resolve_subject_iri(s_id) {
                 let iri = resolved.map_err(|e| {
@@ -301,7 +301,7 @@ fn lookup_ref_objects(
     // The batched read takes one graph's refs (`binary_g_id`), so it runs
     // only where the scope reads exactly that graph through the index; a
     // default graph of several graphs reads through the range path below.
-    if let Some(store) = ctx.binary_store.as_ref().filter(|_| ctx.has_binary_store()) {
+    if let Some(store) = ctx.binary_store().filter(|_| ctx.has_binary_store()) {
         if let Some(subject_s_id) = binding_subject_s_id(
             &Binding::Sid {
                 sid: subject.clone(),
@@ -342,8 +342,7 @@ fn string_binding(s: String, dt: &Sid) -> Binding {
 }
 
 fn xsd_string_sid(ctx: &ExecutionContext<'_>) -> Sid {
-    ctx.binary_store
-        .as_ref()
+    ctx.binary_store()
         .map(|s| s.encode_iri(fluree_vocab::xsd::STRING))
         .or_else(|| ctx.active_snapshot.encode_iri(fluree_vocab::xsd::STRING))
         .unwrap_or_else(|| Sid::new(2, "string"))
@@ -668,8 +667,7 @@ fn node_property_subject(
         return Ok(None);
     };
     let pred_sid = ctx
-        .binary_store
-        .as_ref()
+        .binary_store()
         .map(|s| s.encode_iri(predicate_iri))
         .or_else(|| ctx.active_snapshot.encode_iri(predicate_iri));
     let Some(pred_sid) = pred_sid else {

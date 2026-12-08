@@ -289,9 +289,7 @@ impl LedgerSnapshot {
         let mut graph_registry = graph_registry;
         graph_registry.set_graph_drops(meta.graph_drops.iter().copied());
 
-        let namespaces =
-            NamespaceTable::from_code_map(&meta.namespace_codes, meta.ns_split_mode)
-                .map_err(|e| Error::invalid_index(format!("index root namespace codes: {e}")))?;
+        let namespaces = NamespaceTable::from_code_map(&meta.namespace_codes, meta.ns_split_mode);
         let mut snapshot = Self {
             ledger_id: meta.ledger_id,
             t: meta.t,
@@ -556,6 +554,26 @@ impl LedgerSnapshot {
         }
         Arc::make_mut(&mut self.namespaces).set_split_mode(mode);
         Ok(())
+    }
+
+    /// Read namespaces through `held`, a table of this ledger that holds
+    /// every entry of this snapshot's: the two then share one table, and the
+    /// identity its readers recorded carries over. `false`, changing
+    /// nothing, if `held` lacks an entry or names one otherwise.
+    pub fn share_namespaces(&mut self, held: &Arc<NamespaceTable>) -> bool {
+        if Arc::ptr_eq(&self.namespaces, held) {
+            return true;
+        }
+        let own = &self.namespaces;
+        let holds_own = held.split_mode() == own.split_mode()
+            && held.len() >= own.len()
+            && own
+                .iter()
+                .all(|(code, prefix)| held.prefix(code) == Some(prefix));
+        if holds_own {
+            self.namespaces = Arc::clone(held);
+        }
+        holds_own
     }
 
     /// Insert a namespace code if not already present.

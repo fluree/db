@@ -1106,7 +1106,7 @@ mod tests {
     use super::*;
 
     fn table(codes: &std::collections::HashMap<u16, String>) -> fluree_db_core::NamespaceTable {
-        fluree_db_core::NamespaceTable::from_code_map(codes, Default::default()).unwrap()
+        fluree_db_core::NamespaceTable::from_code_map(codes, Default::default())
     }
     use fluree_db_core::Sid;
 

@@ -149,7 +149,7 @@ fn lang_of_binding(
             .map(std::string::ToString::to_string)
             .unwrap_or_default(),
         Some(Binding::EncodedLit { lang_id, .. }) => {
-            if let Some(store) = ctx.and_then(|c| c.binary_store.as_deref()) {
+            if let Some(store) = ctx.and_then(|c| c.binary_store().map(Arc::as_ref)) {
                 store
                     .decode_meta(*lang_id, fluree_db_core::list_index::NONE)
                     .and_then(|m| m.lang)

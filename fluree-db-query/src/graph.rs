@@ -308,7 +308,7 @@ impl GraphOperator {
         &self,
         ctx: &ExecutionContext<'_>,
     ) -> Result<Option<rustc_hash::FxHashSet<GraphId>>> {
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return Ok(None);
         };
         if store.pooled_graph_ids().is_empty()
@@ -359,8 +359,7 @@ impl GraphOperator {
         let Some(Some(hits)) = &self.pooled_hits else {
             return false;
         };
-        let (Some(store), Some(g_id)) =
-            (ctx.binary_store.as_ref(), ctx.single_db_user_graph_id(iri))
+        let (Some(store), Some(g_id)) = (ctx.binary_store(), ctx.single_db_user_graph_id(iri))
         else {
             return false;
         };
@@ -400,8 +399,7 @@ impl GraphOperator {
             // A predicate IRI bound in predicate position (`ex:s1 ?g ?o .
             // GRAPH ?g { … }`).
             Binding::EncodedPid { p_id } => ctx
-                .binary_store
-                .as_ref()
+                .binary_store()
                 .and_then(|store| store.resolve_predicate_iri(*p_id))
                 .map(Arc::from),
             Binding::EncodedSid { .. } | Binding::EncodedLit { .. } => {

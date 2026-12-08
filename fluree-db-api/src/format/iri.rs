@@ -631,7 +631,7 @@ fn derive_prefix_name(ns_iri: &str) -> String {
 /// A shared namespace table of `codes`, for a test's compactor.
 #[cfg(test)]
 pub(crate) fn test_table(codes: HashMap<u16, String>) -> Arc<NamespaceTable> {
-    Arc::new(NamespaceTable::from_code_map(&codes, Default::default()).unwrap())
+    Arc::new(NamespaceTable::from_code_map(&codes, Default::default()))
 }
 
 #[cfg(test)]
@@ -641,7 +641,7 @@ mod tests {
     use serde_json::json;
 
     fn table(codes: HashMap<u16, String>) -> NamespaceTable {
-        NamespaceTable::from_code_map(&codes, Default::default()).unwrap()
+        NamespaceTable::from_code_map(&codes, Default::default())
     }
 
     fn make_test_namespaces() -> NamespaceTable {

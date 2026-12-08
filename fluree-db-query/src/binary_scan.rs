@@ -502,8 +502,7 @@ fn predicate_novelty_all_of_type(
         return Ok(true);
     }
     // The shared ops cache keys on the context's own store.
-    let (Some(pred_sid), Some(store_arc)) = (store.predicate_sid(p_id), ctx.binary_store.as_ref())
-    else {
+    let (Some(pred_sid), Some(store_arc)) = (store.predicate_sid(p_id), ctx.binary_store()) else {
         return Ok(false);
     };
     let Some(ops) = crate::fast_path_common::cached_overlay_ops(
@@ -1310,7 +1309,7 @@ impl BinaryScanOperator {
             }
             return Err(QueryError::OperatorAlreadyOpened);
         }
-        self.store = ctx.binary_store.clone();
+        self.store = ctx.binary_store().cloned();
         self.g_id = ctx.binary_g_id;
         // History-range queries unconditionally surface `f:reifies*`
         // events; mirrors the rule applied in `open()`. Without this,
@@ -1474,7 +1473,7 @@ impl BinaryScanOperator {
     }
 
     fn novelty_subject_id(ctx: &ExecutionContext<'_>, sid: &Sid) -> Option<u64> {
-        let dict_novelty = ctx.dict_novelty.as_ref()?;
+        let dict_novelty = ctx.dict_novelty()?;
         if !dict_novelty.is_initialized() {
             return None;
         }
@@ -1666,18 +1665,12 @@ impl BinaryScanOperator {
         let base_len = self.base_schema_len();
         let mut bindings = Vec::with_capacity(ncols.max(base_len));
         let store_arc: Arc<BinaryIndexStore> = Arc::clone(self.store());
-        let dict_novelty_arc = ctx.and_then(|c| c.dict_novelty.clone());
-        let make_view = |g_id: GraphId| {
-            let mut v = BinaryGraphView::with_novelty(
-                Arc::clone(&store_arc),
-                g_id,
-                dict_novelty_arc.clone(),
-            )
-            .with_namespace_codes_fallback(ctx.and_then(|c| c.namespace_codes_fallback.clone()));
-            if let Some(c) = ctx {
-                v = v.with_tracker(c.tracker.clone());
-            }
-            v
+        let make_view = |g_id: GraphId| match ctx {
+            Some(c) => c
+                .terms()
+                .graph_view_in(&store_arc, g_id)
+                .with_tracker(c.tracker.clone()),
+            None => BinaryGraphView::new(Arc::clone(&store_arc), g_id),
         };
         let scan_view = make_view(self.g_id);
         // A quad scan's rows decode through their own graphs.
@@ -1816,8 +1809,9 @@ impl BinaryScanOperator {
                 if o_type != OType::TRIPLE_TERM.as_u16() {
                     continue;
                 }
-                let Some(key) = term_key_for_handle(o_key, &store_arc, dict_novelty_arc.as_ref())
-                    .map_err(|e| QueryError::from_io("resolve_term_key", e))?
+                let Some(key) =
+                    term_key_for_handle(o_key, &store_arc, ctx.and_then(|c| c.dict_novelty()))
+                        .map_err(|e| QueryError::from_io("resolve_term_key", e))?
                 else {
                     continue;
                 };
@@ -2410,7 +2404,7 @@ fn build_match_val_for_snapshot(
     let mut match_val = RangeMatch::new();
 
     let reencode_iri_subject = |iri: &Arc<str>| -> Result<Option<Sid>> {
-        if let Some(store) = ctx.binary_store.as_deref() {
+        if let Some(store) = ctx.binary_store().map(Arc::as_ref) {
             if let Some(sid) = store
                 .find_subject_sid(iri.as_ref())
                 .map_err(|e| QueryError::Internal(format!("find_subject_sid: {e}")))?
@@ -2426,7 +2420,7 @@ fn build_match_val_for_snapshot(
         // re-encode into `snapshot` (a per-graph snapshot may code the same IRI
         // differently) via the shared `context::reencode_sid`. The binary
         // store's own persisted subject SID, when present, takes precedence.
-        if let Some(store) = ctx.binary_store.as_deref() {
+        if let Some(store) = ctx.binary_store().map(Arc::as_ref) {
             if let Some(iri) = ctx.original_snapshot.decode_sid(sid) {
                 if let Ok(Some(persisted_sid)) = store.find_subject_sid(&iri) {
                     return Some(persisted_sid);
@@ -2538,7 +2532,7 @@ impl Operator for BinaryScanOperator {
             crate::term_components::require_indexed_links(ctx)?;
         }
         // Resolve store and g_id from context.
-        self.store = ctx.binary_store.clone();
+        self.store = ctx.binary_store().cloned();
         self.g_id = ctx.binary_g_id;
         // The same operator reopens per graph (GRAPH ?g, per-row probes), and
         // a pooled graph remaps the index below.
@@ -2673,7 +2667,7 @@ impl Operator for BinaryScanOperator {
             let dtc = self.pattern.dtc.as_ref();
             let lang = dtc.and_then(|d| d.lang_tag());
             let dt_sid = dtc.map(fluree_db_core::DatatypeConstraint::datatype);
-            let dict_novelty = ctx.dict_novelty.as_ref();
+            let dict_novelty = ctx.dict_novelty();
             let stats_view = cached_stats_view_for_db(
                 fluree_db_core::GraphDbRef::new(
                     ctx.active_snapshot,
@@ -3266,7 +3260,7 @@ impl Operator for BinaryScanOperator {
                             dt,
                             None,
                             store_ref,
-                            ctx.dict_novelty.as_ref(),
+                            ctx.dict_novelty(),
                             None,
                         ),
                         None => Err(std::io::Error::new(
@@ -3304,7 +3298,7 @@ impl Operator for BinaryScanOperator {
                             &Sid::xsd_string(),
                             None,
                             store_ref,
-                            ctx.dict_novelty.as_ref(),
+                            ctx.dict_novelty(),
                             None,
                         )
                     });
@@ -3354,7 +3348,7 @@ impl Operator for BinaryScanOperator {
             .as_ref()
             .filter(|b| b.has_term_component_bounds())
         {
-            match encode_term_key_filter(bounds, store_ref, ctx.dict_novelty.as_ref()) {
+            match encode_term_key_filter(bounds, store_ref, ctx.dict_novelty()) {
                 Ok(f) => self.term_key_filter = Some(f),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return self.open_overlay_only_fallback(ctx, &s_sid, &p_sid).await;
@@ -3576,7 +3570,7 @@ impl Operator for BinaryScanOperator {
                         let (mut ops, untrans, eph) = translate_overlay_flakes_with_untranslated(
                             ctx.overlay(),
                             &store_arc,
-                            ctx.dict_novelty.as_ref(),
+                            ctx.dict_novelty(),
                             ctx.runtime_small_dicts,
                             ctx.to_t,
                             self.g_id,
@@ -3642,7 +3636,7 @@ impl Operator for BinaryScanOperator {
                     translate_overlay_flakes_in_range(
                         ctx.overlay(),
                         &store_arc,
-                        ctx.dict_novelty.as_ref(),
+                        ctx.dict_novelty(),
                         ctx.runtime_small_dicts,
                         ctx.to_t,
                         self.g_id,
@@ -4417,7 +4411,7 @@ fn collect_segment_merged_ops(
         let cached = translate_segment_cached(
             overlay,
             store,
-            ctx.dict_novelty.as_ref(),
+            ctx.dict_novelty(),
             ctx.runtime_small_dicts,
             g_id,
             index,

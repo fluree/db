@@ -521,7 +521,7 @@ impl ShortestPathOperator {
         start: &Sid,
         end: &Sid,
     ) -> Result<Option<Option<Vec<Sid>>>> {
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return Ok(None);
         };
         if !ctx.allow_unfiltered() || ctx.is_multi_ledger() {
