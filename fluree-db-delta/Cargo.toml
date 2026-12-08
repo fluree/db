@@ -8,6 +8,8 @@ description = "Delta Lake table reader for Fluree DB graph sources (Delta Kernel
 
 [dependencies]
 fluree-db-tabular = { path = "../fluree-db-tabular" }
+# The instance's shared on-disk cache, where data-file column chunks are kept.
+fluree-db-core = { path = "../fluree-db-core", features = ["native"] }
 # `MappingSource` / `ConfigValue` are shared with the Iceberg and SQL graph
 # sources. The base crate (no `aws` feature) is HTTP + serde only.
 fluree-db-iceberg = { path = "../fluree-db-iceberg", default-features = false }
@@ -29,12 +31,23 @@ futures.workspace = true
 lru.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+chrono = { workspace = true }
 thiserror.workspace = true
 # The Unity Catalog client. `object_store`'s own reqwest is its private business.
 reqwest = { workspace = true, features = ["json"] }
 percent-encoding = "2"
 tracing.workspace = true
 url = "2"
+# An Azure service principal's certificate sign-in (`azure_cert`): a PS256
+# client assertion. All already linked through `fluree-db-iceberg`'s Google
+# auth (`jsonwebtoken` brings `pem`, `base64` and `ring`, which reads the
+# key to find its certificate), so they add no crate.
+jsonwebtoken.workspace = true
+pem = "3"
+ring = "0.17"
+base64 = "0.22"
+sha2.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 tempfile = "3.19"

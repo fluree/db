@@ -348,6 +348,30 @@ pub struct EnvelopeLedgers {
     /// ledger, read with the engine's own dataset parsing (a SPARQL alias from
     /// the text the dispatcher runs, a JSON-LD alias from its body).
     pub members: IndexMap<String, Vec<SubqueryLedger>>,
+    /// Every distinct ledger a sub-query reads besides its dataset (the
+    /// ledger a `rulesFrom` or `# PRAGMA rules-from:` names), canonical id.
+    /// The snapshot does not pin these, so they are not in [`Self::distinct`];
+    /// a host that authorizes the ledgers an envelope reads checks them as
+    /// well ([`Self::read`]).
+    pub beyond_datasets: BTreeSet<String>,
+}
+
+impl EnvelopeLedgers {
+    /// Every distinct ledger the envelope reads: its sub-queries' datasets'
+    /// and those they read beyond them.
+    pub fn read(&self) -> impl Iterator<Item = &String> {
+        self.distinct
+            .iter()
+            .chain(self.beyond_datasets.difference(&self.distinct))
+    }
+}
+
+/// What one sub-query reads: its dataset's members that name a ledger, and
+/// the ledgers it reads besides its dataset.
+#[derive(Debug, Default)]
+struct AliasReads {
+    members: Vec<SubqueryLedger>,
+    beyond: Vec<fluree_db_core::LedgerId>,
 }
 
 /// One dataset member of a sub-query that names a ledger.
@@ -412,6 +436,7 @@ pub fn validate_envelope_ledgers(
     let envelope_pinned = req.as_of.is_some();
     let mut distinct_ledgers: BTreeSet<String> = BTreeSet::new();
     let mut members: IndexMap<String, Vec<SubqueryLedger>> = IndexMap::new();
+    let mut beyond_datasets: BTreeSet<String> = BTreeSet::new();
 
     for (alias, sq) in &req.queries {
         if alias.is_empty() {
@@ -427,7 +452,7 @@ pub fn validate_envelope_ledgers(
             }
         }
 
-        let alias_members = match sq.language {
+        let alias_reads = match sq.language {
             SubqueryLanguage::JsonLd => {
                 validate_jsonld_subquery(alias, sq, req.opts.as_ref(), envelope_pinned)?
             }
@@ -435,8 +460,9 @@ pub fn validate_envelope_ledgers(
                 validate_sparql_subquery(alias, sq, req.context.as_ref(), envelope_pinned)?
             }
         };
-        distinct_ledgers.extend(alias_members.iter().map(|m| m.ledger.clone()));
-        members.insert(alias.clone(), alias_members);
+        distinct_ledgers.extend(alias_reads.members.iter().map(|m| m.ledger.clone()));
+        beyond_datasets.extend(alias_reads.beyond.iter().map(ToString::to_string));
+        members.insert(alias.clone(), alias_reads.members);
     }
 
     if distinct_ledgers.len() > bounds.max_distinct_ledgers {
@@ -456,6 +482,7 @@ pub fn validate_envelope_ledgers(
     Ok(EnvelopeLedgers {
         distinct: distinct_ledgers,
         members,
+        beyond_datasets,
     })
 }
 
@@ -521,7 +548,7 @@ fn validate_jsonld_subquery(
     sq: &MultiQuerySubquery,
     envelope_opts: Option<&JsonValue>,
     envelope_pinned: bool,
-) -> Result<Vec<SubqueryLedger>, MultiQueryValidationError> {
+) -> Result<AliasReads, MultiQueryValidationError> {
     let raw =
         sq.query
             .as_object()
@@ -595,8 +622,14 @@ fn validate_jsonld_subquery(
             });
         }
     }
+    let beyond = crate::dataset::jsonld_ledgers_beyond_dataset(&effective).map_err(|e| {
+        MultiQueryValidationError::JsonLdDatasetUnreadable {
+            alias: alias.to_string(),
+            message: e.to_string(),
+        }
+    })?;
 
-    Ok(members)
+    Ok(AliasReads { members, beyond })
 }
 
 /// The members of a SPARQL sub-query's dataset, read from its
@@ -607,7 +640,7 @@ fn validate_sparql_subquery(
     sq: &MultiQuerySubquery,
     envelope_context: Option<&JsonValue>,
     envelope_pinned: bool,
-) -> Result<Vec<SubqueryLedger>, MultiQueryValidationError> {
+) -> Result<AliasReads, MultiQueryValidationError> {
     let body = sq
         .query
         .as_str()
@@ -621,7 +654,7 @@ fn validate_sparql_subquery(
 
     let text = sparql_subquery_text(body, envelope_context);
     let Ok(ast) = crate::query::helpers::parse_sparql_strict(&text) else {
-        return Ok(Vec::new());
+        return Ok(AliasReads::default());
     };
 
     // Fluree's history-range extension (`FROM <a> TO <b>`) reads a range of
@@ -647,8 +680,14 @@ fn validate_sparql_subquery(
             });
         }
     }
+    let beyond = crate::dataset::sparql_ledgers_beyond_dataset(&ast).map_err(|e| {
+        MultiQueryValidationError::SparqlUnreadable {
+            alias: alias.to_string(),
+            message: e.to_string(),
+        }
+    })?;
 
-    Ok(members)
+    Ok(AliasReads { members, beyond })
 }
 
 /// The dataset clause of a parsed SPARQL query, if it has one.
@@ -1616,7 +1655,9 @@ mod tests {
     // -------------------------------------------------------------------------
 
     fn sparql_members(text: &str) -> Vec<SubqueryLedger> {
-        validate_sparql_subquery("a", &sparql(text), None, false).expect("SPARQL parses")
+        validate_sparql_subquery("a", &sparql(text), None, false)
+            .expect("SPARQL parses")
+            .members
     }
 
     fn pin_count(members: &[SubqueryLedger]) -> usize {
@@ -1691,7 +1732,8 @@ mod tests {
             format!("PREFIX ex: <http://example.org/>\n{text}")
         );
         let members = validate_sparql_subquery("a", &sparql(text), Some(&context), false)
-            .expect("SPARQL parses");
+            .expect("SPARQL parses")
+            .members;
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].ledger, "ledgerA:main");
     }
@@ -1706,7 +1748,9 @@ mod tests {
             parsed.has_errors() && parsed.ast.is_some(),
             "the fixture must parse with an error and still yield an AST"
         );
-        let members = validate_sparql_subquery("a", &sparql(text), None, false).unwrap();
+        let members = validate_sparql_subquery("a", &sparql(text), None, false)
+            .unwrap()
+            .members;
         assert_eq!(members, Vec::new());
     }
 

@@ -5,8 +5,7 @@
 
 use crate::branch;
 use crate::convert::{
-    commit_ref, commit_summary, flake, from_json, jsonld_columns, sparql_columns, sparql_params,
-    time_spec, to_json, to_jsonld,
+    commit_ref, commit_summary, flake, from_json, sparql_params, time_spec, to_json, to_jsonld,
 };
 use crate::cypher;
 use crate::error::{api_error, fluree_error, import_error, invalid_request, not_found};
@@ -1429,20 +1428,18 @@ fn start_stream(
     // The producer reads a dataset, which keeps the view's policy with it: the
     // graphs a SPARQL `FROM` names in this ledger, as `query()` reads them, or
     // else the view alone.
-    let (input, columns, params, dataset) = match query {
+    let (input, params, dataset) = match query {
         QueryText::Sparql(sparql, params) => {
-            let columns = sparql_columns(&sparql);
             let dataset = fluree
                 .sparql_dataset_within_ledger(&db, &sparql)
                 .map_err(api_error)?;
             let dataset = dataset.unwrap_or_else(|| DataSetDb::single(db));
-            (OwnedStreamQuery::Sparql(sparql), columns, params, dataset)
+            (OwnedStreamQuery::Sparql(sparql), params, dataset)
         }
         QueryText::JsonLd(json) => {
             jsonld_reads_ledger(&json, &db.ledger_id).map_err(api_error)?;
-            let columns = jsonld_columns(&json);
             let dataset = DataSetDb::single(db);
-            (OwnedStreamQuery::JsonLd(json), columns, None, dataset)
+            (OwnedStreamQuery::JsonLd(json), None, dataset)
         }
     };
     let cancellation = controls.cancellation();
@@ -1456,6 +1453,9 @@ fn start_stream(
         fluree.plan_stream_query_dataset_with_options(&dataset, &input, &options),
     )?
     .map_err(api_error)?;
+    // Known before the run for a named projection; `SELECT *` takes the head
+    // record's.
+    let columns = plan.named_head();
     let tracker = controls
         .tracking()
         .map_or_else(Tracker::disabled, Tracker::new);

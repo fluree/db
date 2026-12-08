@@ -211,7 +211,7 @@ fn cases() -> Vec<Case> {
             var: "label",
             expected: &["inf", "pos"],
             site: TOP_K,
-            overlay_fires: false,
+            overlay_fires: true,
         },
         Case {
             name: "top-k labels of > -INF: NaN is not above it",
@@ -221,7 +221,7 @@ fn cases() -> Vec<Case> {
             var: "label",
             expected: &["inf", "neg", "pos", "zero"],
             site: TOP_K,
-            overlay_fires: false,
+            overlay_fires: true,
         },
         Case {
             name: "top-k labels of > NaN",
@@ -231,7 +231,7 @@ fn cases() -> Vec<Case> {
             var: "label",
             expected: &[],
             site: TOP_K,
-            overlay_fires: false,
+            overlay_fires: true,
         },
         Case {
             name: "top-k labels of integers > NaN",
@@ -241,7 +241,7 @@ fn cases() -> Vec<Case> {
             var: "label",
             expected: &[],
             site: TOP_K,
-            overlay_fires: false,
+            overlay_fires: true,
         },
         Case {
             name: "top-k labels of integers > -INF",
@@ -251,7 +251,7 @@ fn cases() -> Vec<Case> {
             var: "label",
             expected: &["inf", "nan", "nan2", "neg", "ninf", "pos", "zero"],
             site: TOP_K,
-            overlay_fires: false,
+            overlay_fires: true,
         },
         Case {
             name: "COUNT of >= 2^53 + 1, which rounds down to 2^53",
@@ -287,7 +287,7 @@ fn cases() -> Vec<Case> {
             var: "label",
             expected: &["zero"],
             site: TOP_K,
-            overlay_fires: false,
+            overlay_fires: true,
         },
         Case {
             name: "top-k labels of > 2^53 - 1",
@@ -297,7 +297,7 @@ fn cases() -> Vec<Case> {
             var: "label",
             expected: &["pos", "zero"],
             site: TOP_K,
-            overlay_fires: false,
+            overlay_fires: true,
         },
     ]
 }

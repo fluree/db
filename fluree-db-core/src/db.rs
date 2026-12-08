@@ -1450,6 +1450,13 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
         }
     }
 
+    // How many string ids a bulk import left in the order of their strings.
+    const FLAG_EXT2_ORDERED_STRING_IDS: u8 = 1 << 4;
+    if version == 4 && bytes[7] & FLAG_EXT2_ORDERED_STRING_IDS != 0 {
+        ensure(bytes, pos, 4, "ordered string ids")?;
+        pos += 4;
+    }
+
     // Trailing-byte sentinel: any unread bytes after the last section
     // indicate a future format extension or a writer bug. Surface that
     // explicitly rather than silently drop the bytes.

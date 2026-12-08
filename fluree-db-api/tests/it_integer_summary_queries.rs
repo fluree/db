@@ -946,3 +946,107 @@ GRAPH <{G2}> {{ ex:a ex:n 100 . ex:b ex:n 200 . }}
         failures.join("\n")
     );
 }
+
+/// One Cypher query's rows, and how often each summary lane answered in it.
+async fn cypher(
+    fluree: &Fluree,
+    id: &str,
+    text: &str,
+    store: &support::span_capture::SpanStore,
+) -> (Value, usize, usize) {
+    let before = store.find_events("fast-path outcome").len();
+    let db = fluree.db(id).await.expect("view");
+    let rows = fluree
+        .query_cypher(&db, text)
+        .await
+        .unwrap_or_else(|e| panic!("{text}: {e}"))
+        .to_cypher_json_async(db.as_graph_db_ref())
+        .await
+        .unwrap_or_else(|e| panic!("{text}: {e}"))["results"][0]["data"][0]["row"]
+        .clone();
+    let proceeded = |site: &str| {
+        store.find_events("fast-path outcome")[before..]
+            .iter()
+            .filter(|e| {
+                e.fields.get("site").map(String::as_str) == Some(site)
+                    && e.fields.get("outcome").map(String::as_str) == Some("proceed")
+            })
+            .count()
+    };
+    (rows, proceeded(SITE), proceeded(NOVELTY_SITE))
+}
+
+/// Cypher's `avg` and `sum` of a property, over every node and over a label,
+/// answer from the property's integer summary where the index alone answers.
+/// `min` and `max` beside them keep their own reads, novelty still gives the
+/// right rows, and the generic pipeline agrees throughout.
+#[tokio::test(flavor = "current_thread")]
+async fn cypher_avg_and_sum_answer_from_the_summary() {
+    let _guard = FastPathGuard::acquire();
+    // Read once per process; no other test here runs Cypher.
+    std::env::set_var("FLUREE_CYPHER_ALLOW_FULL_SCAN", "1");
+    fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
+        integer_min_values: 0,
+        ..fluree_db_indexer::stats::StatsThresholds::RELEASE
+    });
+    let (store, _tracing) = support::span_capture::init_test_tracing();
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build Fluree");
+    let id = "intsum-cypher:main";
+    fluree.create_ledger(id).await.expect("create");
+    let insert_nodes = |nodes: Value| {
+        let fluree = &fluree;
+        async move {
+            let ledger = fluree.ledger(id).await.expect("ledger");
+            fluree
+                .insert_with_opts(
+                    ledger,
+                    &json!({"@graph": nodes}),
+                    TxnOpts::default(),
+                    CommitOpts::default(),
+                    &no_auto_index(),
+                )
+                .await
+                .expect("insert");
+        }
+    };
+    insert_nodes(json!([
+        {"@id": "a", "@type": "Person", "age": 10},
+        {"@id": "b", "@type": "Person", "age": 20},
+        {"@id": "c", "@type": "Person", "age": 30},
+        {"@id": "d", "@type": "Person"},
+        {"@id": "e", "@type": "Robot", "serial": 7}
+    ]))
+    .await;
+    fluree
+        .reindex(id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+
+    let all = "MATCH (n) RETURN min(n.age), max(n.age), avg(n.age), sum(n.age)";
+    let labelled = "MATCH (n:Person) RETURN avg(n.age), sum(n.age)";
+    for (condition, text, expected, lanes) in [
+        ("indexed", all, json!([10, 30, "20", 60]), (2, 0)),
+        ("indexed", labelled, json!(["20", 60]), (2, 0)),
+    ] {
+        let (rows, indexed, corrected) = cypher(&fluree, id, text, &store).await;
+        assert_eq!(rows, expected, "[{condition}] {text}");
+        assert_eq!((indexed, corrected), lanes, "[{condition}] {text}: lanes");
+        set_fast_paths_disabled(true);
+        let (generic, ..) = cypher(&fluree, id, text, &store).await;
+        set_fast_paths_disabled(false);
+        assert_eq!(generic, expected, "[{condition}] {text}: generic");
+    }
+
+    // One leaf holds the whole property, so the correction for novelty would
+    // read all of it twice and leaves the answer to the scan.
+    insert_nodes(json!([{"@id": "f", "@type": "Person", "age": 40}])).await;
+    let (rows, ..) = cypher(&fluree, id, all, &store).await;
+    assert_eq!(rows, json!([10, 40, "25", 100]), "[novelty] {all}");
+    set_fast_paths_disabled(true);
+    let (generic, ..) = cypher(&fluree, id, all, &store).await;
+    set_fast_paths_disabled(false);
+    assert_eq!(generic, json!([10, 40, "25", 100]), "[novelty] generic");
+}

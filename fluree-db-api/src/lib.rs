@@ -183,9 +183,11 @@ pub use commit_transfer::{
 };
 pub use config_vocab::{list_storage_txn, list_storage_unrecorded};
 pub use dataset::{
-    parsed_sparql_dataset_ledgers, sparql_dataset_ledger_ids, sparql_dataset_ledgers,
-    sparql_has_dataset_clause, DatasetParseError, DatasetSpec, GovernanceOptions, GraphSource,
-    TimeSpec, ACCEPTED_TIME_SPEC_SPELLINGS,
+    jsonld_ledgers_beyond_dataset, jsonld_read_ledgers, parsed_sparql_dataset_ledgers,
+    parsed_sparql_ledgers_beyond_dataset, parsed_sparql_read_ledgers, sparql_dataset_ledger_ids,
+    sparql_dataset_ledgers, sparql_has_dataset_clause, sparql_ledgers_beyond_dataset,
+    sparql_read_ledgers, DatasetParseError, DatasetSpec, GovernanceOptions, GraphSource, TimeSpec,
+    ACCEPTED_TIME_SPEC_SPELLINGS,
 };
 pub use error::{ApiError, BuilderError, BuilderErrors, Result, TargetTally};
 pub use fluree_db_core::ledger_config::ListStorage;
@@ -194,7 +196,8 @@ pub use fluree_db_core::RemoteObject;
 pub use fluree_db_core::VerifiedIdentity;
 pub use fluree_db_core::{
     commit_to_summary, find_common_ancestor, walk_commit_summaries, CommitSummary, CommonAncestor,
-    ConflictKey, QueryCancellation, QueryCancellationReason,
+    ConflictKey, QueryCancellation, QueryCancellationReason, ReasoningDataTally, ReasoningTally,
+    RuleTally, RulesSourceTally,
 };
 pub use fluree_db_core::{
     CommitId, ContentId, LedgerId, LedgerIdParseError, LedgerName, LedgerRef,
@@ -229,7 +232,8 @@ pub use import::{
 };
 pub use ledger::CreateLedgerOptions;
 pub use ledger_info::{
-    redact_graph_source_config, redact_graph_source_record_config, LedgerInfoBuilder,
+    is_secret_config_key, redact_graph_source_config, redact_graph_source_record_config,
+    LedgerInfoBuilder,
 };
 pub use ledger_manager::GuardedStagedCommit;
 pub use ledger_manager::{
@@ -317,12 +321,14 @@ pub use graph_source::{
 
 #[cfg(feature = "delta")]
 pub use fluree_db_delta::{
-    AzureAuth as DeltaAzureAuth, DeltaIoConfig, UnityConfig as DeltaUnityConfig,
+    check_client_certificate_pem, AzureAuth as DeltaAzureAuth, DeltaIoConfig,
+    UnityConfig as DeltaUnityConfig,
 };
 #[cfg(feature = "delta")]
 pub use fluree_db_delta::{
     BrowseDepth as DeltaBrowseDepth, DeclaredForeignKey as DeltaDeclaredForeignKey,
-    ListedTable as DeltaListedTable, UnityListing as DeltaUnityListing,
+    ListedTable as DeltaListedTable, RootListing as DeltaRootListing,
+    UnityListing as DeltaUnityListing,
 };
 #[cfg(feature = "delta")]
 pub use fluree_db_iceberg::ConfigValue as DeltaConfigValue;
@@ -5856,6 +5862,7 @@ impl Fluree {
     fn clear_decoded(&self) {
         self.leaflet_cache().clear();
         crate::ontology_imports::global_schema_bundle_cache().clear();
+        fluree_db_query::binary_scan::clear_translated_overlay_ops();
     }
 
     /// Disconnect the Fluree system, performing best-effort cleanup

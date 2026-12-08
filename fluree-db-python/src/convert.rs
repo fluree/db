@@ -10,7 +10,7 @@ use crate::error::{fluree_error, invalid_request};
 use fluree_db_api::rdf::{Datatype, Term};
 use fluree_db_api::{CommitRef, ResolvedFlake, ResolvedValue, TimeSpec};
 use fluree_db_core::{CommitSummary, ContentId};
-use fluree_db_sparql::ast::{QueryBody, SelectVariables};
+use fluree_db_sparql::ast::QueryBody;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -475,28 +475,22 @@ pub(crate) fn commit_ref(commit: &Bound<'_, PyAny>) -> PyResult<CommitRef> {
 }
 
 /// A SPARQL result: the engine's SPARQL results JSON (JSON-LD for CONSTRUCT
-/// and DESCRIBE), plus what the query text says about its shape.
+/// and DESCRIBE), and whether the query constructs a graph.
 pub(crate) struct SparqlResult {
     json: JsonValue,
     construct: bool,
-    /// Column names in projection order; `None` for `SELECT *`.
-    columns: Option<Vec<String>>,
 }
 
 impl SparqlResult {
-    /// SPARQL results JSON orders its head by name, but rows unpack
-    /// positionally, so they take the order the query text projects. The
-    /// engine has already accepted `sparql` when this runs.
+    /// The engine has already accepted `sparql` when this runs.
     pub(crate) fn new(sparql: &str, json: JsonValue) -> Self {
-        let body = fluree_db_sparql::parse_sparql(sparql)
-            .ast
-            .map(|ast| ast.body);
-        let construct = matches!(body, Some(QueryBody::Construct(_) | QueryBody::Describe(_)));
-        Self {
-            json,
-            construct,
-            columns: body.as_ref().and_then(select_columns),
-        }
+        let construct = matches!(
+            fluree_db_sparql::parse_sparql(sparql)
+                .ast
+                .map(|ast| ast.body),
+            Some(QueryBody::Construct(_) | QueryBody::Describe(_))
+        );
+        Self { json, construct }
     }
 }
 
@@ -515,35 +509,6 @@ pub(crate) fn sparql_form(sparql: &str) -> Option<&'static str> {
     })
 }
 
-/// The SELECT columns a SPARQL query projects, in order; `None` for `SELECT *`
-/// and for other query forms.
-pub(crate) fn sparql_columns(sparql: &str) -> Option<Vec<String>> {
-    fluree_db_sparql::parse_sparql(sparql)
-        .ast
-        .and_then(|ast| select_columns(&ast.body))
-}
-
-fn select_columns(body: &QueryBody) -> Option<Vec<String>> {
-    match body {
-        QueryBody::Select(select) => match &select.select.variables {
-            SelectVariables::Explicit(vars) => {
-                Some(vars.iter().map(|v| v.var().name.to_string()).collect())
-            }
-            SelectVariables::Star => None,
-        },
-        _ => None,
-    }
-}
-
-/// The columns a JSON-LD query's `select` projects (`"?x"` or `["?x", ...]`).
-pub(crate) fn jsonld_columns(query: &JsonValue) -> Option<Vec<String>> {
-    let var = |v: &JsonValue| v.as_str()?.strip_prefix('?').map(str::to_string);
-    match query.get("select")? {
-        JsonValue::Array(vars) => vars.iter().map(var).collect(),
-        single => var(single).map(|v| vec![v]),
-    }
-}
-
 /// `("select", columns, rows)`, `("ask", bool)`, or `("graph", jsonld)`.
 pub(crate) fn sparql_to_py<'py>(
     py: Python<'py>,
@@ -559,15 +524,13 @@ pub(crate) fn sparql_to_py<'py>(
         return ("ask", boolean).into_pyobject(py).map(Bound::into_any);
     }
 
-    let columns = match &result.columns {
-        Some(columns) => columns.clone(),
-        None => json["head"]["vars"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-    };
+    // In SELECT order; sorted by name for `SELECT *`.
+    let columns: Vec<String> = json["head"]["vars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
     let rows = PyList::empty(py);
     for binding in json["results"]["bindings"].as_array().into_iter().flatten() {
         let cells = columns

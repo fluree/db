@@ -20,7 +20,9 @@ use super::{
     StatsLookup,
 };
 use crate::{Novelty, Segment};
-use fluree_db_core::{is_rdf_type, Flake, FlakeValue, GraphId, IndexStats, LedgerSnapshot, Sid};
+use fluree_db_core::{
+    is_rdf_reifies, is_rdf_type, Flake, FlakeValue, GraphId, IndexStats, LedgerSnapshot, Sid,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -40,6 +42,8 @@ pub(crate) struct SegmentSums {
     graph_properties: FxHashMap<(GraphId, Sid), GraphPropertySums>,
     /// Value and subject counts for the predicates the index has no ndv for.
     ndv: FxHashMap<Sid, NdvSums>,
+    /// `rdf:reifies` links, by the predicate of the triple each one reifies.
+    links: FxHashMap<Sid, i64>,
 }
 
 #[derive(Default)]
@@ -98,6 +102,11 @@ impl SegmentSums {
                     *sums.classes.entry(class_sid.clone()).or_insert(0) += delta;
                 }
                 continue;
+            }
+            if let FlakeValue::TripleTerm(term) = &flake.o {
+                if is_rdf_reifies(&flake.p) {
+                    *sums.links.entry(term.p.clone()).or_insert(0) += delta;
+                }
             }
             let tag = runtime_datatype_tag(flake);
             if !indexed_ndv.contains(&(flake.p.namespace_code, &*flake.p.name)) {
@@ -161,10 +170,6 @@ pub(super) fn planner_stats(
     to_t: i64,
     lookup: Option<&dyn StatsLookup>,
 ) -> Option<IndexStats> {
-    // The sums carry no `rdf:reifies` link deltas, which only the walk counts.
-    if novelty.has_annotations() {
-        return None;
-    }
     let segments: Vec<&Segment> = novelty
         .graphs
         .lists()
@@ -203,6 +208,7 @@ pub(super) fn planner_stats(
     let mut property_deltas = build_property_deltas(indexed);
     let mut graph_properties: FxHashMap<(GraphId, &Sid), GraphPropertySums> = FxHashMap::default();
     let mut ndv_acc: FxHashMap<(u16, &str), NdvRefs<'_>> = FxHashMap::default();
+    let mut link_deltas: HashMap<Sid, i64> = HashMap::new();
     for segment in &sums {
         flakes_delta += segment.flakes;
         for (&g_id, &delta) in &segment.graph_flakes {
@@ -233,6 +239,9 @@ pub(super) fn planner_stats(
             for &tag in &sum.observed {
                 note_observed_tag(&mut merged.observed, tag);
             }
+        }
+        for (p, &delta) in &segment.links {
+            *link_deltas.entry(p.clone()).or_insert(0) += delta;
         }
         for (p, ndv) in &segment.ndv {
             if indexed_ndv.contains(&(p.namespace_code, &*p.name)) {
@@ -301,7 +310,7 @@ pub(super) fn planner_stats(
         graphs: None,
         graph_classes: None,
         historical_since_t: indexed.historical_since_t,
-        links: super::finalize_links(indexed, snapshot, HashMap::new()),
+        links: super::finalize_links(indexed, snapshot, link_deltas),
         class_placement: indexed.class_placement,
     };
     if graphs.is_empty() || indexed.graphs_unfilled() {

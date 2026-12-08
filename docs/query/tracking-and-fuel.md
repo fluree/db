@@ -216,9 +216,11 @@ before reaching fixpoint, meaning results may be missing entailments):
 }
 ```
 
-The same JSON rides the `x-fdb-reasoning` response header. See
-[Reasoning — materialization budget](reasoning.md#materialization-budget)
-for budget configuration.
+The same JSON rides the `x-fdb-reasoning` response header. Under a non-root
+view policy the block holds only `capped`, `duration_ms`, `rule_set` and
+`data`; see
+[Reasoning — materialization budget](reasoning.md#materialization-budget) for
+budget configuration and what the block leaves out.
 
 Tracked transaction responses (`/insert`, `/upsert`, `/update`, including Turtle/TriG, and SPARQL UPDATE when tracking headers or pragmas are used) expose the same top-level `time`, `fuel`, and `policy` fields when present, alongside the transaction receipt fields.
 

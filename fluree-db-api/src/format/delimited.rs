@@ -370,45 +370,8 @@ fn reject_non_tabular(result: &QueryResult, delimiter: Delimiter) -> Result<()> 
     Ok(())
 }
 
-/// Resolve the select variable list, handling Wildcard mode.
 fn resolve_select_vars(result: &QueryResult) -> Vec<VarId> {
-    if result.output.is_wildcard() {
-        let mut pairs: Vec<(String, VarId)> = result
-            .batches
-            .first()
-            .map(|b| {
-                b.schema()
-                    .iter()
-                    .copied()
-                    .filter(|&vid| !super::is_internal_var_name(result.vars.name(vid)))
-                    .map(|vid| {
-                        let name = result
-                            .vars
-                            .name(vid)
-                            .strip_prefix('?')
-                            .unwrap_or(result.vars.name(vid))
-                            .to_string();
-                        (name, vid)
-                    })
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                // Empty result set: derive vars from the registry.
-                result
-                    .vars
-                    .iter()
-                    .filter(|(name, _)| !super::is_internal_var_name(name))
-                    .map(|(name, vid)| {
-                        let stripped = name.strip_prefix('?').unwrap_or(name).to_string();
-                        (stripped, vid)
-                    })
-                    .collect()
-            });
-        pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
-        pairs.into_iter().map(|(_, vid)| vid).collect()
-    } else {
-        result.output.projected_vars_or_empty()
-    }
+    super::sparql::compute_head(result).1
 }
 
 /// Write the header row (variable names without `?` prefix).

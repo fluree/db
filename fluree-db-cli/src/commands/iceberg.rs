@@ -722,11 +722,14 @@ fn print_iceberg_info_remote(name: &str, info: &serde_json::Value) -> CliResult<
 }
 
 fn ensure_remote_iceberg_info(name: &str, info: &serde_json::Value) -> CliResult<()> {
-    let info_type = info.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
+    let view = crate::graph_source_display::graph_source_view(info).ok_or_else(|| {
+        CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+    })?;
+    let info_type = view.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
         CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
     })?;
 
-    if !is_iceberg_family_type_str(info_type) || info.get("graph_source_id").is_none() {
+    if !is_iceberg_family_type_str(info_type) {
         return Err(CliError::NotFound(format!(
             "'{name}' is not an Iceberg graph source"
         )));
@@ -944,6 +947,29 @@ fn is_iceberg_family_type_str(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mapped source's server `/info` is ledger-shaped: it is still an
+    /// Iceberg-family source to `info` and `drop`. A ledger, or a source of
+    /// another family, is not.
+    #[test]
+    fn a_virtual_info_is_an_iceberg_family_source() {
+        let virtual_info = |kind: &str| {
+            serde_json::json!({
+                "ledger_id": "lake:main",
+                "nameservice": { "f:name": "lake", "f:branch": "main" },
+                "source": { "virtual": true, "type": kind }
+            })
+        };
+        for kind in ["Iceberg", "Delta"] {
+            assert!(ensure_remote_iceberg_info("lake", &virtual_info(kind)).is_ok());
+        }
+        let ledger = serde_json::json!({ "ledger_id": "books:main", "t": 3 });
+        assert!(ensure_remote_iceberg_info("books", &ledger).is_err());
+        let search = serde_json::json!({
+            "name": "docs", "type": "BM25", "graph_source_id": "docs:main"
+        });
+        assert!(ensure_remote_iceberg_info("docs", &search).is_err());
+    }
 
     /// `fluree iceberg map gs <args>`, as clap parses it.
     fn parse(args: &[&str]) -> IcebergMapArgs {

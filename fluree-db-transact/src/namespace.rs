@@ -159,12 +159,6 @@ impl NamespaceRegistry {
     /// Look up the `Sid` for an IRI without allocating a fresh
     /// namespace code if the prefix is new. Returns `None` when the
     /// IRI's prefix is unknown to this registry.
-    ///
-    /// Use this from cross-ledger governance translation paths where
-    /// allocating a code for an IRI the data ledger has never seen
-    /// would be churn — the corresponding governance triple should
-    /// just be dropped, because the data ledger has no data of that
-    /// IRI for the governance assertion to apply against.
     pub fn lookup_sid_for_iri(&self, iri: &str) -> Option<fluree_db_core::Sid> {
         let (prefix, suffix) = fluree_db_core::ns_encoding::canonical_split(iri, self.split_mode());
         let code = self.codes.get_code(prefix)?;
@@ -181,7 +175,7 @@ impl NamespaceRegistry {
     /// write would store once the table is full, else the EMPTY-namespace
     /// full-IRI Sid, which matches no stored data. Lookup-only — never
     /// allocates a code.
-    fn encode_iri_with_fallback(&self, iri: &str) -> fluree_db_core::Sid {
+    pub fn encode_iri_with_fallback(&self, iri: &str) -> fluree_db_core::Sid {
         fluree_db_core::ns_encoding::encode_registered(
             iri,
             self.split_mode(),

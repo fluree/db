@@ -19,7 +19,6 @@ use super::{materialize, ByteLimit, FormatError, Result};
 use fluree_db_binary_index::BinaryGraphView;
 use fluree_db_core::{DatatypeConstraint, FlakeValue, Sid};
 use fluree_db_query::binding::Binding;
-use fluree_db_query::VarId;
 
 const SPARQL_XML_NS: &str = "http://www.w3.org/2005/sparql-results#";
 
@@ -56,41 +55,7 @@ pub fn format(
         ));
     }
 
-    // Build head.vars from select list (without ? prefix).
-    // For wildcard, use the operator schema (all variables).
-    // Fall back to VarRegistry when batches are empty.
-    let head_vars: Vec<VarId> = if result.output.is_wildcard() {
-        result
-            .batches
-            .first()
-            .map(|b| {
-                b.schema()
-                    .iter()
-                    .copied()
-                    .filter(|&vid| !super::is_internal_var_name(result.vars.name(vid)))
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                result
-                    .vars
-                    .iter()
-                    .filter(|(name, _)| !super::is_internal_var_name(name))
-                    .map(|(_, id)| id)
-                    .collect()
-            })
-    } else {
-        result.output.projected_vars_or_empty()
-    };
-
-    // Order head vars lexicographically by variable name (without '?') for stability.
-    let mut head_pairs: Vec<(String, VarId)> = head_vars
-        .iter()
-        .map(|&var_id| (strip_question_mark(result.vars.name(var_id)), var_id))
-        .collect();
-    head_pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-    let head_names: Vec<String> = head_pairs.iter().map(|(name, _)| name.clone()).collect();
-    let head_vars: Vec<VarId> = head_pairs.into_iter().map(|(_, id)| id).collect();
+    let (head_names, head_vars) = super::sparql::compute_head(result);
 
     let select_one = result.output.is_select_one();
     let mut cells = CellWriter::new(result, compactor, head_vars.len());
@@ -468,10 +433,6 @@ fn write_double(out: &mut String, d: f64) {
     fluree_graph_ir::push_canonical_xsd_double(out, d);
 }
 
-fn strip_question_mark(var_name: &str) -> String {
-    var_name.strip_prefix('?').unwrap_or(var_name).to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,20 +749,37 @@ mod tests {
         assert!(!xml.contains(r#"<binding name="b">"#), "{xml}");
     }
 
-    #[test]
-    fn head_vars_sorted_lexicographically() {
-        let c = make_test_compactor();
-        let r = make_result(
+    fn zebra_apple_result() -> QueryResult {
+        make_result(
             &["?zebra", "?apple"],
             vec![vec![
                 Binding::sid(Sid::new(100, "z")),
                 Binding::sid(Sid::new(100, "a")),
             ]],
+        )
+    }
+
+    #[test]
+    fn head_vars_keep_select_order() {
+        let c = make_test_compactor();
+        let xml = fmt(&zebra_apple_result(), &c);
+        let apple = xml.find(r#"<variable name="apple"/>"#).unwrap();
+        let zebra = xml.find(r#"<variable name="zebra"/>"#).unwrap();
+        assert!(
+            zebra < apple,
+            "head vars must follow the SELECT clause: {xml}"
         );
+    }
+
+    #[test]
+    fn wildcard_head_vars_sorted() {
+        let c = make_test_compactor();
+        let mut r = zebra_apple_result();
+        r.output = fluree_db_query::ir::QueryOutput::wildcard();
         let xml = fmt(&r, &c);
         let apple = xml.find(r#"<variable name="apple"/>"#).unwrap();
         let zebra = xml.find(r#"<variable name="zebra"/>"#).unwrap();
-        assert!(apple < zebra, "head vars must be sorted: {xml}");
+        assert!(apple < zebra, "SELECT * head vars must be sorted: {xml}");
     }
 
     #[test]

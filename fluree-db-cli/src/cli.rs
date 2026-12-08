@@ -4059,6 +4059,21 @@ pub struct DeltaSourceArgs {
     #[arg(long, value_name = "VAR")]
     pub azure_client_secret_env: Option<String>,
 
+    /// PEM file holding the service principal's private key and certificate,
+    /// for a principal that signs in with a certificate instead of a secret
+    /// (stored with the graph source; prefer --azure-client-certificate-env)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["azure_client_certificate_env", "azure_client_secret", "azure_client_secret_env"]
+    )]
+    pub azure_client_certificate_file: Option<std::path::PathBuf>,
+
+    /// Environment variable holding that PEM text, read by the process that
+    /// reads the tables
+    #[arg(long, value_name = "VAR", conflicts_with_all = ["azure_client_secret", "azure_client_secret_env"])]
+    pub azure_client_certificate_env: Option<String>,
+
     #[command(flatten)]
     pub unity: DeltaUnityArgs,
 }

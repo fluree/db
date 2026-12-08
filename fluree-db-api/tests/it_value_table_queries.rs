@@ -226,8 +226,31 @@ async fn check(
     }
 }
 
+/// Holds the process-global kill switch for one test: the tests here run on
+/// their own threads, and one's generic phase would otherwise disable the
+/// other's fast phase. Restores the switch, including on panic.
+struct FastPathGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl FastPathGuard {
+    fn acquire() -> Self {
+        static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Self(
+            SWITCH
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+impl Drop for FastPathGuard {
+    fn drop(&mut self) {
+        set_fast_paths_disabled(false);
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn counts_answer_from_the_value_table_only_when_the_index_alone_answers() {
+    let _guard = FastPathGuard::acquire();
     fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
         integer_min_values: 0,
         ..fluree_db_indexer::stats::StatsThresholds::RELEASE
@@ -324,4 +347,114 @@ async fn counts_answer_from_the_value_table_only_when_the_index_alone_answers() 
     .await;
 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Cypher's histogram of a property over a label, with and without a filter
+/// on the value, reads the property's exact value table where the index alone
+/// answers. A node with two values, a node with none, novelty and the generic
+/// pipeline all give the same groups.
+#[tokio::test(flavor = "current_thread")]
+async fn cypher_histogram_answers_from_the_value_table() {
+    const SITE: &str = "group_by_object_count_table";
+    let _guard = FastPathGuard::acquire();
+    fluree_db_indexer::stats::override_thresholds(fluree_db_indexer::stats::StatsThresholds {
+        integer_min_values: 0,
+        ..fluree_db_indexer::stats::StatsThresholds::RELEASE
+    });
+    let (store, _tracing) = support::span_capture::init_test_tracing();
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build Fluree");
+    let id = "values-cypher:main";
+    fluree.create_ledger(id).await.expect("create");
+    let insert_nodes = |nodes: Value| {
+        let fluree = &fluree;
+        async move {
+            let ledger = fluree.ledger(id).await.expect("ledger");
+            fluree
+                .insert_with_opts(
+                    ledger,
+                    &json!({"@graph": nodes}),
+                    TxnOpts::default(),
+                    CommitOpts::default(),
+                    &no_auto_index(),
+                )
+                .await
+                .expect("insert");
+        }
+    };
+    insert_nodes(json!([
+        {"@id": "a", "@type": "Person", "age": [25, 30]},
+        {"@id": "b", "@type": "Person"},
+        {"@id": "c", "@type": "Person", "age": 30},
+        {"@id": "d", "@type": "Person", "age": 40}
+    ]))
+    .await;
+    fluree
+        .reindex(id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+
+    // The histogram's groups, sorted, and whether the table answered.
+    let histogram = |text: &'static str| {
+        let (fluree, store) = (&fluree, &store);
+        async move {
+            let before = store.find_events("fast-path outcome").len();
+            let db = fluree.db(id).await.expect("view");
+            let cj = fluree
+                .query_cypher(&db, text)
+                .await
+                .unwrap_or_else(|e| panic!("{text}: {e}"))
+                .to_cypher_json_async(db.as_graph_db_ref())
+                .await
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+            let mut groups: Vec<Value> = cj["results"][0]["data"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r["row"].clone())
+                .collect();
+            groups.sort_by_key(std::string::ToString::to_string);
+            let from_table = store.find_events("fast-path outcome")[before..]
+                .iter()
+                .any(|e| {
+                    e.fields.get("site").map(String::as_str) == Some(SITE)
+                        && e.fields.get("outcome").map(String::as_str) == Some("proceed")
+                });
+            (json!(groups), from_table)
+        }
+    };
+    let all = "MATCH (n:Person) RETURN n.age, COUNT(*)";
+    let adults = "MATCH (n:Person) WHERE n.age >= 30 RETURN n.age, COUNT(*)";
+    let check = |condition: &'static str, text: &'static str, expected: Value, table: bool| {
+        let histogram = &histogram;
+        async move {
+            let (groups, from_table) = histogram(text).await;
+            assert_eq!(groups, expected, "[{condition}] {text}");
+            assert_eq!(from_table, table, "[{condition}] {text}: table lane");
+            set_fast_paths_disabled(true);
+            let (generic, _) = histogram(text).await;
+            set_fast_paths_disabled(false);
+            assert_eq!(generic, expected, "[{condition}] {text}: generic");
+        }
+    };
+    check(
+        "indexed",
+        all,
+        json!([[25, 1], [30, 2], [40, 1], [null, 1]]),
+        true,
+    )
+    .await;
+    check("indexed", adults, json!([[30, 2], [40, 1]]), true).await;
+
+    // Novelty on the property: the table is the index's alone.
+    insert_nodes(json!([{"@id": "e", "@type": "Person", "age": 25}])).await;
+    check(
+        "novelty",
+        all,
+        json!([[25, 2], [30, 2], [40, 1], [null, 1]]),
+        false,
+    )
+    .await;
 }

@@ -6599,22 +6599,38 @@ async fn a_scan_is_deterministic_unless_no_slice_can_observe_its_order() {
 
 /// The fused aggregate folds its table through a scan of its own, which owes
 /// the query the same order as the generic one: `Any` for an aggregate with no
-/// slice, deterministic when a LIMIT sits over it. Two shapes, because the
-/// fused operator is built at two sites: a plain COUNT reaches it as the
-/// SQL-lane detector's fallback; a SUM over a top-level BIND, which that
-/// detector declines (its block must be the whole WHERE), reaches the fused
-/// operator directly.
+/// slice, deterministic when a LIMIT sits over it — unless the one row it
+/// answers with is the same in any order (a count, an exact sum), which no
+/// slice can tell apart. A floating sum rounds as it goes, so it keeps the
+/// order. Three shapes, because the fused operator is built at two sites: a
+/// plain COUNT reaches it as the SQL-lane detector's fallback; a SUM over a
+/// top-level BIND, which that detector declines (its block must be the whole
+/// WHERE), reaches the fused operator directly.
 #[tokio::test]
 async fn a_fused_aggregate_scan_follows_the_query_slice() {
-    for with_bind in [false, true] {
-        for (limit, want) in [(None, ScanOrder::Any), (Some(1), ScanOrder::Deterministic)] {
-            let label = format!("bind={with_bind} limit={limit:?}");
+    for (with_bind, floating) in [(false, false), (true, false), (false, true)] {
+        let sliced = if floating {
+            ScanOrder::Deterministic
+        } else {
+            ScanOrder::Any
+        };
+        for (limit, want) in [(None, ScanOrder::Any), (Some(1), sliced)] {
+            let label = format!("bind={with_bind} floating={floating} limit={limit:?}");
             let fluree = FlureeBuilder::memory().build_memory();
             let mut ledger = genesis_ledger(&fluree, "fa:main").await;
             Arc::make_mut(&mut ledger.snapshot)
                 .insert_namespace_code(9_999, "http://example.org/".to_string())
                 .unwrap();
-            let (datatype, batch) = if with_bind {
+            let (datatype, batch) = if floating {
+                (
+                    "xsd:double",
+                    id_val_batch(
+                        vec![Some(1), Some(2), Some(3)],
+                        Column::Float64(vec![Some(0.5), Some(1.0), Some(1.5)]),
+                        FieldType::Float64,
+                    ),
+                )
+            } else if with_bind {
                 (
                     "xsd:decimal",
                     id_val_batch(
@@ -6640,10 +6656,13 @@ async fn a_fused_aggregate_scan_follows_the_query_slice() {
                     ),
                 )
             };
-            let mapping = R2rmlLoader::from_turtle(&val_mapping(datatype))
-                .unwrap()
-                .compile()
-                .unwrap();
+            // With a key each row is its own solution, which a floating
+            // value needs to be folded at all.
+            let keyed = val_mapping(datatype).replace(
+                r#"rr:tableName "t""#,
+                r#"rr:tableName "t" ; <https://ns.flur.ee/db#key> ( "id" )"#,
+            );
+            let mapping = R2rmlLoader::from_turtle(&keyed).unwrap().compile().unwrap();
             let provider = MockR2rmlProvider::new(mapping, vec![batch]);
             let mut vars = VarRegistry::new();
             let s = vars.get_or_insert("?s");
@@ -6672,6 +6691,8 @@ async fn a_fused_aggregate_scan_follows_the_query_slice() {
                     },
                 });
                 AggregateFn::Sum(e, InputSemantics::List)
+            } else if floating {
+                AggregateFn::Sum(o, InputSemantics::List)
             } else {
                 AggregateFn::Count(o)
             };
@@ -6701,7 +6722,11 @@ async fn a_fused_aggregate_scan_follows_the_query_slice() {
                 .iter()
                 .find_map(|b| (!b.is_empty()).then(|| format!("{:?}", b.get(0, out))))
                 .expect("one row");
-            let expected = if with_bind { "120" } else { "3" };
+            let expected = match (with_bind, floating) {
+                (true, _) => "120",
+                (false, true) => "3.0",
+                (false, false) => "3",
+            };
             assert!(value.contains(expected), "{label}: {value}");
             let orders = provider.orders.lock().unwrap().clone();
             assert_eq!(orders, vec![Some(want)], "{label}: the one scan's order");

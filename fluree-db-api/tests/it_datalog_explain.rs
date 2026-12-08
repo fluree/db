@@ -326,7 +326,10 @@ async fn a_rule_that_cannot_be_replayed_is_named() {
     .await;
     assert_eq!(explanation.facts.len(), 1);
     assert!(explanation.facts[0].derivations.is_empty());
-    assert_eq!(explanation.not_replayed, vec!["ex:mint".to_string()]);
+    assert_eq!(
+        explanation.not_replayed,
+        vec!["http://example.org/mint".to_string()]
+    );
 }
 
 /// A count taken inside a named graph is explained by the solutions in that
@@ -436,13 +439,13 @@ async fn language_tagged_facts_stay_distinct() {
             (
                 json!({"@value": "chat", "@language": "en"}),
                 true,
-                vec!["ex:fromEn".to_string()],
+                vec!["http://example.org/fromEn".to_string()],
                 false
             ),
             (
                 json!({"@value": "chat", "@language": "fr"}),
                 false,
-                vec!["ex:fromFr".to_string()],
+                vec!["http://example.org/fromFr".to_string()],
                 false
             ),
         ]

@@ -17,6 +17,12 @@ mod it_jsonld_join_batched_lane;
 mod it_materializer_decode_errors;
 #[path = "it_nested_select_modifiers.rs"]
 mod it_nested_select_modifiers;
+#[path = "it_novelty_encoded_scan.rs"]
+mod it_novelty_encoded_scan;
+#[path = "it_overlay_ops_older_snapshot.rs"]
+mod it_overlay_ops_older_snapshot;
+#[path = "it_overlay_ops_per_segment.rs"]
+mod it_overlay_ops_per_segment;
 #[path = "it_query_agent_json.rs"]
 mod it_query_agent_json;
 #[path = "it_query_aggregates.rs"]

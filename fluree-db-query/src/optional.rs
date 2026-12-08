@@ -2645,13 +2645,15 @@ impl Operator for OptionalOperator {
     /// required rows — bounding the required side to `k` is sound (the `LIMIT`
     /// above truncates any surplus). The optional (inner) side is deliberately NOT
     /// budgeted: it must still produce every match for a given required row.
-    /// The budget also sizes the first coalesced seed.
+    /// The first coalesced seed opens at the budget: every required row comes
+    /// out, so that seed alone meets the `LIMIT` unless something above the
+    /// join drops rows, and then the seeds widen.
     /// Gated by `FLUREE_R2RML_BUDGET_OPTIONAL`; OFF swallows the budget (the
     /// pre-item-11 full outer scan — byte-identical results).
     fn set_row_budget(&mut self, budget: usize) {
         if crate::r2rml::optional_budget_enabled() {
             self.coalesce_schedule =
-                FlushSchedule::budgeted(budget, self.optional_builder.seed_coalesce_cap());
+                FlushSchedule::budgeted_in_steps(budget, self.optional_builder.seed_coalesce_cap());
             self.required.set_row_budget(budget);
         } else {
             tracing::debug!(budget, "OPTIONAL row-budget forwarding disabled by switch");
@@ -3242,11 +3244,18 @@ mod tests {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let vars = VarRegistry::new();
         let ctx = ExecutionContext::new(&snapshot, &vars);
-        let first = op.pull_coalesced_required(&ctx).await.unwrap().unwrap();
-        assert_eq!(first.len(), MIN_FLUSH);
-        let second = op.pull_coalesced_required(&ctx).await.unwrap().unwrap();
-        assert_eq!(second.len(), ROWS - MIN_FLUSH);
-        assert_eq!(second.get_by_col(0, 0), &subject(MIN_FLUSH));
+        // The first window opens at the budget and widens in steps.
+        let mut taken = 0;
+        for step in [10, 80, 640, MIN_FLUSH - 730] {
+            let seed = op.pull_coalesced_required(&ctx).await.unwrap().unwrap();
+            assert_eq!(seed.len(), step);
+            assert_eq!(seed.get_by_col(0, 0), &subject(taken));
+            taken += step;
+        }
+        assert_eq!(taken, MIN_FLUSH);
+        let rest = op.pull_coalesced_required(&ctx).await.unwrap().unwrap();
+        assert_eq!(rest.len(), ROWS - MIN_FLUSH);
+        assert_eq!(rest.get_by_col(0, 0), &subject(MIN_FLUSH));
         assert!(op.pull_coalesced_required(&ctx).await.unwrap().is_none());
     }
 

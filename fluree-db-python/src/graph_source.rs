@@ -96,6 +96,8 @@ pub(crate) struct AzureSpec {
     client_id: String,
     client_secret: Option<String>,
     client_secret_env: Option<String>,
+    client_certificate: Option<String>,
+    client_certificate_env: Option<String>,
 }
 
 #[derive(FromPyObject)]
@@ -364,6 +366,8 @@ pub(crate) fn map_delta<'py>(
                 client_id: Some(azure.client_id),
                 client_secret: azure.client_secret,
                 client_secret_env: azure.client_secret_env,
+                client_certificate: azure.client_certificate,
+                client_certificate_env: azure.client_certificate_env,
             }
             .into_auth()
             .map_err(api_error)

@@ -16,7 +16,8 @@ uv run --locked --python 3.12 scripts/delta-fixtures/fixture.py /tmp/delta-basic
 uv run --locked --python 3.12 scripts/delta-fixtures/spark_fixture.py /tmp/delta-spark-001
 ```
 
-- `fixture.py` (delta-rs): `dim_store`; `flags` (a nullable boolean); and
+- `fixture.py` (delta-rs): `dim_store`; `flags` (a nullable boolean);
+  `float_text` (floats whose printed form is not their value); and
   `fact_order` — five versions covering initial rows, an append, an update, a
   delete and an added nullable column, with nullable amounts, a null partition
   value, and a checkpoint on the latest version.
@@ -25,7 +26,9 @@ uv run --locked --python 3.12 scripts/delta-fixtures/spark_fixture.py /tmp/delta
   (rename, drop, re-add over one Parquet file), `in_commit_time`,
   `history_loss` (a version whose data file is gone), `checkpointed` and
   `log_cleaned` (the same 13-commit table with and without the commits below
-  its checkpoint), `types` (every scalar type plus a row of nulls),
+  its checkpoint), `types` (every scalar type plus a row of nulls), `numbers` (decimals in each
+  form Parquet stores them, a float and a double, with the values at the edge
+  of what a float or a double holds),
   `partitioned`, `change_feed` (an update, a delete, an append, a MERGE that
   updates, inserts and deletes, and a deleted key inserted again, with its
   change data feed on throughout) and `change_feed_late` (its feed turned on

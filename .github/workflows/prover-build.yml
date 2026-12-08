@@ -14,14 +14,22 @@ jobs:
   guest:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # Lowers the caller's (a release's is `contents: write`): rzup gets this token.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Install rzup
+        run: curl -sSL https://risczero.com/install | bash
       - name: Install RISC Zero's toolchain (risc0-build reads its version, even in the container)
+        env:
+          # rzup asks the GitHub API for the toolchain release; unauthenticated,
+          # that shares the runner IP's rate limit and fails releases.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          curl -sSL https://risczero.com/install | bash
           "$HOME/.risc0/bin/rzup" install rust
           echo "$HOME/.risc0/bin" >> "$GITHUB_PATH"
       - name: Build the guest in the pinned container
@@ -37,6 +45,8 @@ jobs:
 
   build:
     needs: guest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
