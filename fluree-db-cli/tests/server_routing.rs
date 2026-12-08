@@ -260,3 +260,73 @@ async fn a_graph_source_the_server_holds_wins_over_a_tracked_remote_of_its_name(
         .assert()
         .stderr(predicate::str::contains("routing through local server"));
 }
+
+/// `--track` with `--format csv` / `tsv` against a server: the CLI sends the
+/// tracking headers with `Accept: text/csv`, writes the body as the untracked
+/// query writes it, and prints the tally the server put in the `x-fdb-*`
+/// headers on its stderr footer, a capped reasoning run included. The CLI
+/// refused the combination before the server could answer it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracked_csv_query_through_the_server_prints_the_tally() {
+    let dir = project();
+    let _server = ProjectServer::start(dir.path(), &[]).await;
+    fluree(dir.path())
+        .args(["create", "earners"])
+        .assert()
+        .success();
+    fluree(dir.path())
+        .args([
+            "insert",
+            "-e",
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix f: <https://ns.flur.ee/db#> .\n\
+             ex:p0 ex:name \"P0\" ; ex:salary 150000 .\n\
+             ex:p1 ex:name \"P1\" ; ex:salary 250000 .\n\
+             ex:p2 ex:name \"P2\" ; ex:salary 300000 .\n\
+             ex:p3 ex:name \"P3\" ; ex:salary 400000 .\n\
+             ex:highEarnerRule f:rule \"PREFIX ex: <http://example.org/> CONSTRUCT { ?p a ex:HighEarner } WHERE { ?p ex:salary ?s FILTER(?s > 200000) }\"^^f:sparql .",
+        ])
+        .assert()
+        .success();
+
+    let run = |args: &[&str]| {
+        let out = fluree(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("routing through local server"), "{stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let select = "SELECT ?n ?s WHERE { ?p <http://example.org/name> ?n ; \
+                  <http://example.org/salary> ?s } ORDER BY ?n";
+    for format in ["csv", "tsv"] {
+        let (untracked, _) = run(&["query", "--sparql", "--format", format, "-e", select]);
+        let (tracked, footer) = run(&[
+            "query", "--sparql", "--format", format, "--track", "-e", select,
+        ]);
+        assert_eq!(
+            tracked, untracked,
+            "{format}: stdout is the untracked output"
+        );
+        assert!(untracked.contains("P3"), "{format}: {untracked}");
+        assert!(
+            footer.contains("fuel ") && footer.contains("time "),
+            "{format}: {footer}"
+        );
+    }
+
+    let names = "PREFIX ex: <http://example.org/>\n\
+                 SELECT ?n WHERE { ?p a ex:HighEarner ; ex:name ?n } ORDER BY ?n";
+    let capped = format!("# PRAGMA reasoning: datalog\n# PRAGMA reasoning-max-facts: 1\n{names}");
+    let (_, footer) = run(&[
+        "query", "--sparql", "--format", "csv", "--track", "-e", &capped,
+    ]);
+    assert!(
+        footer.contains("reasoning capped (facts): results may be incomplete"),
+        "{footer}"
+    );
+    let complete = format!("# PRAGMA reasoning: datalog\n{names}");
+    let (_, footer) = run(&[
+        "query", "--sparql", "--format", "csv", "--track", "-e", &complete,
+    ]);
+    assert!(!footer.contains("reasoning capped"), "{footer}");
+}

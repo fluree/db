@@ -1818,6 +1818,88 @@ fn query_csv_output() {
         .stdout(predicate::str::contains("beta"));
 }
 
+/// Three of four people earn enough for the stored rule to derive
+/// `ex:HighEarner`, so a reasoning budget of one fact caps the run.
+const HIGH_EARNERS: &str = "@prefix ex: <http://example.org/> .\n\
+    @prefix f: <https://ns.flur.ee/db#> .\n\
+    ex:p0 ex:name \"P0\" ; ex:salary 150000 .\n\
+    ex:p1 ex:name \"P1\" ; ex:salary 250000 .\n\
+    ex:p2 ex:name \"P2\" ; ex:salary 300000 .\n\
+    ex:p3 ex:name \"P3\" ; ex:salary 400000 .\n\
+    ex:highEarnerRule f:rule \"PREFIX ex: <http://example.org/> CONSTRUCT { ?p a ex:HighEarner } WHERE { ?p ex:salary ?s FILTER(?s > 200000) }\"^^f:sparql .";
+
+const HIGH_EARNER_NAMES: &str = "PREFIX ex: <http://example.org/>\n\
+    SELECT ?n WHERE { ?p a ex:HighEarner ; ex:name ?n } ORDER BY ?n";
+
+/// `--track` with `--format csv` / `tsv` was refused as incompatible. It
+/// writes the CSV or TSV the untracked query writes, and the tally (and a
+/// capped reasoning run) on the stderr footer. SPARQL and JSON-LD.
+#[test]
+fn query_track_with_delimited_output_prints_the_tally() {
+    let tmp = TempDir::new().unwrap();
+    fluree_cmd(&tmp).arg("init").assert().success();
+    fluree_cmd(&tmp)
+        .args(["create", "trackcsv"])
+        .assert()
+        .success();
+    fluree_cmd(&tmp)
+        .args(["insert", "-e", HIGH_EARNERS])
+        .assert()
+        .success();
+
+    let run = |args: &[&str]| {
+        let out = fluree_cmd(&tmp).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let select = "SELECT ?n ?s WHERE { ?p <http://example.org/name> ?n ; \
+                  <http://example.org/salary> ?s } ORDER BY ?n";
+    let jsonld = r#"{"@context": {"ex": "http://example.org/"}, "select": ["?n", "?s"],
+                     "where": {"@id": "?p", "ex:name": "?n", "ex:salary": "?s"}, "orderBy": "?n"}"#;
+    for format in ["csv", "tsv"] {
+        for (lang, query) in [("--sparql", select), ("--jsonld", jsonld)] {
+            let (untracked, _) = run(&["query", lang, "--format", format, "-e", query]);
+            let (tracked, footer) =
+                run(&["query", lang, "--format", format, "--track", "-e", query]);
+            assert_eq!(
+                tracked, untracked,
+                "{format} {lang}: stdout is the untracked output"
+            );
+            assert!(untracked.contains("P3"), "{format} {lang}: {untracked}");
+            assert!(
+                footer.contains("fuel ") && footer.contains("time "),
+                "{format} {lang}: {footer}"
+            );
+            assert!(!footer.contains("reasoning capped"), "{footer}");
+        }
+    }
+
+    // A capped run says so on the footer; the complete run does not.
+    let capped = format!(
+        "# PRAGMA reasoning: datalog\n# PRAGMA reasoning-max-facts: 1\n{HIGH_EARNER_NAMES}"
+    );
+    let (_, footer) = run(&[
+        "query", "--sparql", "--format", "csv", "--track", "-e", &capped,
+    ]);
+    assert!(
+        footer.contains("reasoning capped (facts): results may be incomplete"),
+        "{footer}"
+    );
+    let complete = format!("# PRAGMA reasoning: datalog\n{HIGH_EARNER_NAMES}");
+    let (rows, footer) = run(&[
+        "query", "--sparql", "--format", "csv", "--track", "-e", &complete,
+    ]);
+    assert!(!footer.contains("reasoning capped"), "{footer}");
+    assert!(rows.contains("P1") && rows.contains("P3"), "{rows}");
+}
+
 // ============================================================================
 // v1.1 — --at time travel tests
 // ============================================================================

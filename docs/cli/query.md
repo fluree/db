@@ -116,7 +116,15 @@ Alice
 Bob
 ```
 
-Note: `--format csv` (and `--format tsv`) are only supported for **local** ledgers. Tracked/remote ledgers support `json` and `table` output.
+Note: on a tracked or remote ledger, `--format csv` (and `--format tsv`) are supported for SPARQL queries; JSON-LD queries there support `json` and `table` output.
+
+With `--track` (or `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`), CSV and TSV are written to stdout exactly as without it, and the tally goes to the stderr footer, locally and against a server:
+
+```
+(csv, 12.3ms, time 9.81ms, fuel 1.016)
+```
+
+Whatever the output format, a footer for a tracked query whose reasoning budget cut the run short ends with `reasoning capped (facts): results may be incomplete`; so does the footer of an NDJSON stream whose `end` record says so.
 
 ### NDJSON (streaming)
 

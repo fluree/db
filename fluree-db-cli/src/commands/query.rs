@@ -153,6 +153,105 @@ fn format_tally_suffix(
     }
 }
 
+/// What a tracked query reported, whichever form it came back in: the tracked
+/// response (local), its JSON envelope (remote JSON), the tally beside a text
+/// answer (local TSV/CSV), or the `x-fdb-*` headers (remote TSV/CSV).
+#[derive(Debug, Default)]
+struct CliTally {
+    fuel: Option<f64>,
+    time: Option<String>,
+    policy: Option<std::collections::HashMap<String, fluree_db_api::PolicyStats>>,
+    enforcement: Option<fluree_db_api::PolicyEnforcement>,
+    reasoning: Option<fluree_db_api::ReasoningTally>,
+}
+
+impl CliTally {
+    fn from_tally(tally: Option<&fluree_db_api::TrackingTally>) -> Self {
+        let Some(tally) = tally else {
+            return Self::default();
+        };
+        Self {
+            fuel: tally.fuel,
+            time: tally.time.clone(),
+            policy: tally.policy.clone(),
+            enforcement: tally.policy_enforcement.clone(),
+            reasoning: tally.reasoning.as_deref().cloned(),
+        }
+    }
+
+    fn from_response(response: &fluree_db_api::TrackedQueryResponse) -> Self {
+        Self {
+            fuel: response.fuel,
+            time: response.time.clone(),
+            policy: response.policy.clone(),
+            enforcement: response.policy_enforcement.clone(),
+            reasoning: response.reasoning.clone(),
+        }
+    }
+
+    /// The tally of a tracked response's JSON envelope
+    /// (`{status, result, time, fuel, policy, ...}`).
+    fn from_envelope(envelope: &serde_json::Value) -> Self {
+        let field = |name: &str| envelope.get(name).cloned();
+        Self {
+            fuel: envelope.get("fuel").and_then(serde_json::Value::as_f64),
+            time: envelope
+                .get("time")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from),
+            policy: field("policy").and_then(|v| serde_json::from_value(v).ok()),
+            enforcement: field("policy_enforcement").and_then(|v| serde_json::from_value(v).ok()),
+            reasoning: field("reasoning").and_then(|v| serde_json::from_value(v).ok()),
+        }
+    }
+
+    /// The tally a text answer's `x-fdb-*` response headers carry: fuel and
+    /// time as text, policy statistics as base64 JSON, enforcement and
+    /// reasoning as JSON.
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        use base64::Engine as _;
+        let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        Self {
+            fuel: text("x-fdb-fuel").and_then(|v| v.parse().ok()),
+            time: text("x-fdb-time").map(String::from),
+            policy: text("x-fdb-policy")
+                .and_then(|v| base64::engine::general_purpose::STANDARD.decode(v).ok())
+                .and_then(|json| serde_json::from_slice(&json).ok()),
+            enforcement: text("x-fdb-policy-enforcement")
+                .and_then(|v| serde_json::from_str(v).ok()),
+            reasoning: text("x-fdb-reasoning").and_then(|v| serde_json::from_str(v).ok()),
+        }
+    }
+
+    /// The footer suffix: the metrics asked for (see [`format_tally_suffix`]),
+    /// and a capped reasoning run whatever was asked for, since it says the
+    /// answer may be incomplete.
+    fn suffix(&self, metrics: (bool, bool, bool)) -> String {
+        let mut suffix = format_tally_suffix(
+            self.fuel,
+            self.time.as_deref(),
+            self.policy.as_ref(),
+            self.enforcement.as_ref(),
+            metrics,
+        );
+        if let Some(note) = reasoning_note(self.reasoning.as_ref()) {
+            suffix.push_str(", ");
+            suffix.push_str(&note);
+        }
+        suffix
+    }
+}
+
+/// A capped reasoning run, for a footer: the budget cut materialization short,
+/// so the answer may be missing entailments. `None` for a complete run.
+fn reasoning_note(reasoning: Option<&fluree_db_api::ReasoningTally>) -> Option<String> {
+    let reasoning = reasoning.filter(|r| r.capped)?;
+    Some(match reasoning.capped_reason.as_deref() {
+        Some(reason) => format!("reasoning capped ({reason}): results may be incomplete"),
+        None => "reasoning capped: results may be incomplete".to_string(),
+    })
+}
+
 /// Parse a `--at` value into a `TimeSpec`.
 ///
 /// The grammar lives in [`fluree_db_api::TimeSpec::parse_at`] — the same
@@ -391,8 +490,8 @@ pub async fn run(
 
     // --track* / --max-fuel: validate combinations and resolve metrics.
     // Tracking uses an alternate code path that emits a tally to stderr, so
-    // it is incompatible with --bench, --explain, and the delimited fast
-    // paths (TSV/CSV).
+    // it is incompatible with --bench and --explain. TSV/CSV are written as
+    // they are untracked, with the tally on stderr.
     if tracking.any() {
         if bench {
             return Err(CliError::Usage(
@@ -402,11 +501,6 @@ pub async fn run(
         if explain {
             return Err(CliError::Usage(
                 "--track* / --max-fuel are not compatible with --explain".to_string(),
-            ));
-        }
-        if matches!(output_format, OutputFormatKind::Tsv | OutputFormatKind::Csv) {
-            return Err(CliError::Usage(
-                "--track* / --max-fuel are not compatible with --format tsv/csv".to_string(),
             ));
         }
     }
@@ -705,22 +799,33 @@ pub async fn run(
                                 },
                             )?;
                         client
-                            .query_connection_sparql_accept_bytes(&injected, accept)
+                            .query_connection_sparql_accept(&injected, accept, &tracking_headers)
                             .await?
                     }
                     None => {
                         client
-                            .query_sparql_accept_bytes(&remote_alias, &content, accept)
+                            .query_sparql_accept(&remote_alias, &content, accept, &tracking_headers)
                             .await?
                     }
                 };
                 let elapsed = timer.elapsed();
+                let (bytes, headers) = bytes;
 
                 context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
 
                 use std::io::Write;
                 std::io::stdout().write_all(&bytes)?;
-                eprintln!("({output_format}, {})", format_duration(elapsed));
+                // A tracked answer's tally rides the `x-fdb-*` headers: the
+                // body is the text an untracked request gets.
+                let tally_suffix = if is_tracked {
+                    CliTally::from_headers(&headers).suffix(tracking_metrics)
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "({output_format}, {}{tally_suffix})",
+                    format_duration(elapsed)
+                );
                 return Ok(());
             }
 
@@ -904,21 +1009,7 @@ pub async fn run(
                     .get("result")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-                let time = envelope
-                    .get("time")
-                    .and_then(serde_json::Value::as_str)
-                    .map(String::from);
-                let fuel = envelope.get("fuel").and_then(serde_json::Value::as_f64);
-                let policy = envelope.get("policy").and_then(|v| {
-                    serde_json::from_value::<
-                        std::collections::HashMap<String, fluree_db_api::PolicyStats>,
-                    >(v.clone())
-                    .ok()
-                });
-                let enforcement = envelope.get("policy_enforcement").and_then(|v| {
-                    serde_json::from_value::<fluree_db_api::PolicyEnforcement>(v.clone()).ok()
-                });
-                (inner, Some((fuel, time, policy, enforcement)))
+                (inner, Some(CliTally::from_envelope(&envelope)))
             } else {
                 (result, None)
             };
@@ -954,14 +1045,8 @@ pub async fn run(
             let output =
                 output::format_result(&result, display_format, query_format, effective_limit)?;
             println!("{}", output.text);
-            if let Some((fuel, time, policy, enforcement)) = tracked_tally {
-                let tally_suffix = format_tally_suffix(
-                    fuel,
-                    time.as_deref(),
-                    policy.as_ref(),
-                    enforcement.as_ref(),
-                    tracking_metrics,
-                );
+            if let Some(tally) = tracked_tally {
+                let tally_suffix = tally.suffix(tracking_metrics);
                 let time_str = format_duration(elapsed);
                 let total = output.total_rows;
                 match effective_limit {
@@ -1051,12 +1136,38 @@ pub async fn run(
 
             // Tracked path: route through the tracked SDK builder so we get a
             // pre-formatted JsonValue plus fuel/time/policy tally. Mutually
-            // exclusive with --bench / --explain / TSV / CSV (checked above).
+            // exclusive with --bench / --explain (checked above).
             if let Some(opts) = tracking_opts.clone() {
                 let json_query: Option<serde_json::Value> = match query_format {
                     detect::QueryFormat::JsonLd => Some(serde_json::from_str(&content)?),
                     detect::QueryFormat::Sparql => None,
                 };
+                // TSV/CSV: the text the untracked path writes, with the tally
+                // beside it.
+                if matches!(output_format, OutputFormatKind::Tsv | OutputFormatKind::Csv) {
+                    let timer = Instant::now();
+                    let builder = view
+                        .query(&fluree)
+                        .tracking(opts)
+                        .format(cli_delimited_config(output_format));
+                    let builder = match query_format {
+                        detect::QueryFormat::Sparql => builder.sparql(content.as_str()),
+                        detect::QueryFormat::JsonLd => {
+                            builder.jsonld(json_query.as_ref().expect("parsed above"))
+                        }
+                    };
+                    let answer = builder.execute_tracked_string().await?;
+                    let elapsed = timer.elapsed();
+                    use std::io::Write;
+                    std::io::stdout().write_all(answer.text().as_bytes())?;
+                    let tally_suffix =
+                        CliTally::from_tally(answer.tally()).suffix(tracking_metrics);
+                    eprintln!(
+                        "({output_format}, {}{tally_suffix})",
+                        format_duration(elapsed)
+                    );
+                    return Ok(());
+                }
                 let timer = Instant::now();
                 let builder =
                     GraphSnapshotQueryBuilder::new_from_parts(&fluree, &view).tracking(opts);
@@ -1077,13 +1188,7 @@ pub async fn run(
                     output::format_result(&response.result, display_format, query_format, None)?;
                 println!("{}", output.text);
 
-                let tally_suffix = format_tally_suffix(
-                    response.fuel,
-                    response.time.as_deref(),
-                    response.policy.as_ref(),
-                    response.policy_enforcement.as_ref(),
-                    tracking_metrics,
-                );
+                let tally_suffix = CliTally::from_response(&response).suffix(tracking_metrics);
                 eprintln!(
                     "({} rows, {}{tally_suffix})",
                     format_count(output.total_rows),
@@ -1534,6 +1639,9 @@ fn print_stream_footer(outcome: &query_stream::StreamOutcome, elapsed: std::time
         } else {
             "policy enforced".to_string()
         });
+    }
+    if let Some(note) = reasoning_note(outcome.reasoning.as_ref()) {
+        parts.push(note);
     }
     eprintln!("({})", parts.join(", "));
 }
