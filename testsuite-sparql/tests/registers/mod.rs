@@ -697,3 +697,5 @@ pub const RDF12_TRIG_READER: &[&str] = &[
     "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-trig/eval#trig12-annotation-04",
     "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-trig/eval#trig12-reified-triples-annotation-01",
 ];
+
+pub const RDF12_XML_READER: &[&str] = &[];
