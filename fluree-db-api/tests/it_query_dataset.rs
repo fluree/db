@@ -4369,14 +4369,21 @@ async fn two_spellings_of_one_member_are_one_member() {
     }
 }
 
-/// What `GRAPH <graph>` reads over a connection dataset: the sorted
-/// `schema:name`s, or the status the query is refused with. `dataset` is a
+/// What `GRAPH <graph>` reads: the sorted `schema:name`s, or the status the
+/// query is refused with.
+type GraphOutcome = Result<Vec<String>, u16>;
+
+/// A JSON-LD `fromNamed` value, its SPARQL dataset-clause twin, and what each
+/// `GRAPH` name reads over either.
+type DatasetTwinCase<'a> = (JsonValue, &'a str, Vec<(&'a str, GraphOutcome)>);
+
+/// What `GRAPH <graph>` reads over a connection dataset. `dataset` is a
 /// SPARQL dataset clause, or a JSON-LD `fromNamed` value.
 async fn graph_outcome(
     fluree: &MemoryFluree,
     dataset: Result<&str, &JsonValue>,
     graph: &str,
-) -> Result<Vec<String>, u16> {
+) -> GraphOutcome {
     let rows = match dataset {
         Ok(clause) => {
             let sparql = format!(
@@ -4441,13 +4448,12 @@ async fn an_object_members_graph_and_time_keys_are_part_of_its_address() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
     seed_spelled_ledger(&fluree).await;
-    let names = |names: &[&str]| -> Result<Vec<String>, u16> {
-        Ok(names.iter().map(|n| (*n).to_string()).collect())
-    };
+    let names =
+        |names: &[&str]| -> GraphOutcome { Ok(names.iter().map(|n| (*n).to_string()).collect()) };
     let head = names(&["Alice", "Dave"]);
     let in_g = names(&["Gina"]);
     let at_t1 = names(&["Alice"]);
-    let cases: Vec<(JsonValue, &str, Vec<(&str, Result<Vec<String>, u16>)>)> = vec![
+    let cases: Vec<DatasetTwinCase> = vec![
         (
             json!([{"@id": "sp", "graph": "http://ex.org/g"}, "sp:main"]),
             "FROM NAMED <sp#http://ex.org/g> FROM NAMED <sp:main>",
