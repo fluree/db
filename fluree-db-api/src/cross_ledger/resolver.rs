@@ -192,11 +192,12 @@ pub(crate) async fn rules_from_head(
                 .map_err(rules_from_error)?;
             // Before the pin reads the ledger's storage.
             reject_if_reserved_graph(&published.ledger_id, graph_iri).map_err(rules_from_error)?;
-            let head = pinned_head(ctx, &published, spec).await?;
+            let PinnedHead { head, drops_after } = pinned_head(ctx, &published, spec).await?;
             // Without a commit the key names a `t` alone, which a later
             // rebase can give other contents: read it, but don't keep it
-            // past this request.
-            let cacheable = head.commit_id.is_some();
+            // past this request. A graph dropped since the pin holds nothing
+            // as of it any more, whatever was read there (and kept) before.
+            let cacheable = head.commit_id.is_some() && !drops_after;
             let before_head = head.t < published.commit.t;
             (
                 published.ledger_id,
@@ -266,6 +267,14 @@ fn rules_from_error(e: CrossLedgerError) -> crate::error::ApiError {
     }
 }
 
+/// What a pin resolved to ([`pinned_head`]).
+struct PinnedHead {
+    head: ModelHead,
+    /// A graph of the ledger has been dropped since: what it held as of the
+    /// pin is gone.
+    drops_after: bool,
+}
+
 /// The head a pin names on a model ledger: the `t` it resolves to (`@t:` as
 /// given, `@commit:` its commit's `t`, `@time:` / `@recorded:` the last
 /// commit at or before that time), and the commit at that `t`.
@@ -294,7 +303,7 @@ async fn pinned_head(
     ctx: &ResolveCtx<'_>,
     published: &fluree_db_nameservice::LiveHead,
     spec: &TimeSpec,
-) -> crate::error::Result<ModelHead> {
+) -> crate::error::Result<PinnedHead> {
     let id = &published.ledger_id;
     let handle = ctx.fluree.ledger_cached(id.as_str()).await?;
     let cached = handle.snapshot().await.to_ledger_state();
@@ -367,7 +376,7 @@ async fn head_at(
     state: &crate::LedgerState,
     canonical_ledger_id: &LedgerId,
     t: i64,
-) -> crate::error::Result<ModelHead> {
+) -> crate::error::Result<PinnedHead> {
     let head_t = state.t();
     if t > head_t {
         return Err(crate::error::ApiError::Ledger(
@@ -380,18 +389,19 @@ async fn head_at(
              is t=1"
         )));
     }
+    let pinned = |commit_id| PinnedHead {
+        head: ModelHead { t, commit_id },
+        drops_after: !state.snapshot.graph_registry.dropped_after(t).is_empty(),
+    };
     if t == head_t {
-        return Ok(ModelHead {
-            t,
-            commit_id: state.head_commit_id.clone(),
-        });
+        return Ok(pinned(state.head_commit_id.clone()));
     }
     let commit_id =
         crate::ledger_view::resolve_t_to_commit_id(&state.snapshot, &*state.novelty, t, head_t)
             .await
             .map_err(|e| tracing::debug!(t, error = %e, "rulesFrom pin names no single commit"))
             .ok();
-    Ok(ModelHead { t, commit_id })
+    Ok(pinned(commit_id))
 }
 
 /// Resolve `graph_iri` of the canonical model ledger at `head` to a `kind`

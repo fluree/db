@@ -1482,6 +1482,54 @@ async fn a_pin_that_needs_a_removed_rule_is_refused() {
     }
 }
 
+/// `DROP GRAPH` takes what a graph held as of every earlier `t`: a pin before
+/// the drop finds no such graph, as a query's own `from` does, though this
+/// instance read (and cached) the rules there before. The rules of R's other
+/// graphs are still read at that pin.
+#[tokio::test]
+async fn a_pin_before_its_graph_was_dropped_finds_no_graph() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/dropped-rules:main",
+        "test/rules-from/dropped-model:main",
+        "test/rules-from/dropped-data:main",
+    );
+    ledgers(&fluree, rules_id, model_id, data_id).await;
+    let other_graph = "http://example.org/other-rules";
+    let pin = store_rules(
+        &fluree,
+        rules_id,
+        other_graph,
+        vec![account_rule("ex:other", "ex:OtherDerived")],
+        false,
+    )
+    .await;
+    let at_pin = |graph: &str| json!({"rulesFrom": format!("{rules_id}@t:{}#{graph}", pin.t)});
+    for what in ["the rules as of the pin", "and cached"] {
+        let (rows, _) = classes(&fluree, data_id, at_pin(RULES_GRAPH))
+            .await
+            .expect(what);
+        assert_ran_pinned_rules(&rows, what);
+    }
+
+    fluree
+        .graph(rules_id)
+        .transact()
+        .sparql_update(&format!("DROP GRAPH <{RULES_GRAPH}>"))
+        .commit()
+        .await
+        .expect("drop the rules graph");
+    let err = classes(&fluree, data_id, at_pin(RULES_GRAPH))
+        .await
+        .expect_err("the graph was dropped");
+    assert_eq!(err.status, 404, "{}", err.error);
+    assert!(err.error.contains(RULES_GRAPH), "{}", err.error);
+    let (rows, _) = classes(&fluree, data_id, at_pin(other_graph))
+        .await
+        .expect("another graph at the pin");
+    assert!(has(&rows, "ex:alice", "ex:OtherDerived"), "{rows:?}");
+}
+
 /// When several instances share a storage root, another can drop R and create
 /// it again under its name while this one holds the old R in its cache. A
 /// `@t:` pin reads the rules R holds there now, not the dropped ledger's at
