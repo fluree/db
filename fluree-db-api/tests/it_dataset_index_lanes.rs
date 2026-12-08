@@ -525,6 +525,137 @@ async fn a_graph_block_probes_carried_subjects_by_iri() {
     }
 }
 
+/// How many times the block's inner subplan ran: its root's instances.
+///
+/// (The colliding-codes twin of these tests, a batched block keeping its
+/// parent rows' literals in their own terms, is in
+/// `it_cross_ledger_term_encoding`.)
+fn inner_runs(report: &JsonValue) -> u64 {
+    let (_, inner) = graph_block(report);
+    inner
+        .iter()
+        .map(|n| n["instances"].as_u64().unwrap_or(0))
+        .sum()
+}
+
+/// A conjunctive `GRAPH` block over another ledger runs once per batch of
+/// parent rows, not once per row, for `GRAPH <labels>` and `GRAPH ?g` alike,
+/// on both surfaces, with the answers it gave per row.
+#[tokio::test]
+async fn a_conjunctive_graph_block_runs_once_per_parent_batch() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let expected = label_join_rows(7);
+    for graph in [format!("<{LABELS}>"), "?g".to_string()] {
+        for query in label_join(&graph) {
+            let (rows, report) = run(&fluree, &query).await;
+            assert_eq!(rows, expected, "{query:?}");
+            assert_eq!(
+                inner_runs(&report),
+                1,
+                "{query:?}: the ten parent rows arrive in one batch, so the block \
+                 runs once\n{report:#}"
+            );
+        }
+    }
+    // An enumerated `?g` the block does not bind itself is bound to the
+    // graph's name on the batched output, as on the per-row path.
+    let named: BTreeMap<String, usize> = (0..N)
+        .filter(|i| i % 20 == 7)
+        .map(|i| {
+            (
+                row_key([("c", format!("{EX}c{i}")), ("g", LABELS.to_string())]),
+                1,
+            )
+        })
+        .collect();
+    let query = sparql(
+        &format!("FROM <{CASES}> FROM NAMED <{LABELS}>"),
+        "?c ?g",
+        "?c ex:kind 7 . GRAPH ?g { ?c ex:labelClass ?x }",
+        "",
+    );
+    let (rows, report) = run(&fluree, &query).await;
+    assert_eq!(rows, named, "{query:?}\n{report:#}");
+    assert_eq!(inner_runs(&report), 1, "{query:?}\n{report:#}");
+}
+
+/// A batched block still reads the outer variables each parent row binds:
+/// a FILTER and a BIND over them answer per row, as the block answered when
+/// it ran once per row.
+///
+/// `GRAPH <labels>` only: whether such a block sees the outer variables
+/// depends on where the planner puts it, and it puts the `GRAPH ?g` twin
+/// first, where the outer variables are unbound, batched or not (see #2548's
+/// caution; that question is open and this change leaves it alone).
+#[tokio::test]
+async fn a_batched_graph_block_reads_each_rows_outer_variables() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let from = format!("FROM <{CASES}> FROM NAMED <{LABELS}>");
+    // Subjects whose kind (i % 20) is below 7 and equals their rank (i % 7).
+    let filtered: BTreeMap<String, usize> = (0..N)
+        .filter(|i| i % 20 < 7 && i % 20 == i % 7)
+        .map(|i| {
+            (
+                row_key([("c", format!("{EX}c{i}")), ("r", (i % 7).to_string())]),
+                1,
+            )
+        })
+        .collect();
+    let bound: BTreeMap<String, usize> = (0..N)
+        .filter(|i| i % 20 == 7)
+        .map(|i| {
+            (
+                row_key([
+                    ("c", format!("{EX}c{i}")),
+                    ("w", format!("S{}", i % 3)),
+                    ("x", label_of(i).0),
+                ]),
+                1,
+            )
+        })
+        .collect();
+    {
+        let graph = format!("<{LABELS}>");
+        let filter = sparql(
+            &from,
+            "?c ?r",
+            &format!(
+                "?c ex:kind ?k FILTER(?k < 7) \
+                 GRAPH {graph} {{ ?c ex:labelRank ?r FILTER(?r = ?k) }}"
+            ),
+            "",
+        );
+        let bind = sparql(
+            &from,
+            "?c ?w ?x",
+            &format!(
+                "?c ex:kind 7 ; ex:status ?v . \
+                 GRAPH {graph} {{ ?c ex:labelClass ?x BIND(?v AS ?w) }}"
+            ),
+            "",
+        );
+        for (query, expected) in [(filter, &filtered), (bind, &bound)] {
+            let (rows, report) = run(&fluree, &query).await;
+            assert_eq!(&rows, expected, "{query:?}\n{report:#}");
+            let (block, _) = graph_block(&report);
+            let parent = block["children"]
+                .as_array()
+                .and_then(|kids| kids.iter().find(|k| k["edge"] == "child"))
+                .and_then(|k| k["op"].as_str());
+            assert_ne!(
+                parent,
+                Some("EmptyOperator"),
+                "{query:?}: the block runs after the outer pattern\n{report:#}"
+            );
+            assert_eq!(inner_runs(&report), 1, "{query:?}: {report:#}");
+        }
+    }
+}
+
 /// The connection path that attaches no store to a dataset spanning ledgers
 /// (the one search queries take) reads its default graph in
 /// namespace-neutral terms: the default graph's member is stamped, so it

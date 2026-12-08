@@ -144,6 +144,11 @@ pub struct GraphOperator {
     primed_hits: Option<Option<rustc_hash::FxHashSet<GraphId>>>,
     /// The inner subplan being read, streaming its output batch by batch.
     stream: Option<InnerStream>,
+    /// Whether every inner pattern is a triple, a FILTER, a BIND or a VALUES:
+    /// each answers a seeded row from that row alone, so the block over a
+    /// batch of parent rows answers what it answers over each row in turn
+    /// (see [`Self::batch_work`]).
+    conjunctive: bool,
 }
 
 /// One queued inner execution: a parent row's subplan in one graph.
@@ -156,6 +161,9 @@ struct GraphWork {
     /// a refusal of that class (`QueryError::is_unreadable_graph_source`) while
     /// opening means no rows for this binding, not a failed query.
     unreadable_is_empty: bool,
+    /// Run the block once over the whole parent batch rather than for the
+    /// row `row_idx` ([`GraphOperator::open_batch_in_graph`]).
+    whole_batch: bool,
 }
 
 /// An inner subplan kept open across `next_batch` calls, so its rows stream
@@ -237,11 +245,23 @@ impl GraphOperator {
             GraphName::Iri(_) => false,
         };
 
+        let conjunctive = !inner_patterns.is_empty()
+            && inner_patterns.iter().all(|p| {
+                matches!(
+                    p,
+                    Pattern::Triple(_)
+                        | Pattern::Filter(_)
+                        | Pattern::Bind { .. }
+                        | Pattern::Values { .. }
+                )
+            });
+
         Self {
             child,
             graph_name,
             inner_patterns,
             schema,
+            conjunctive,
             state: OperatorState::Created,
             parent_batch: None,
             work: std::collections::VecDeque::new(),
@@ -677,6 +697,125 @@ impl GraphOperator {
         Ok(())
     }
 
+    /// The executions that answer the whole of `parent_batch` at once, one per
+    /// graph, or `None` when the block runs per parent row.
+    ///
+    /// Only in a dataset that spans ledgers, over named graphs the caller
+    /// loaded as ledger graphs, and for a conjunctive block
+    /// ([`Self::conjunctive`]). Seeded with the whole batch, each inner row
+    /// carries its parent row as the per-row seed carries it, so a FILTER or
+    /// BIND reading an outer variable reads that row's value either way, and
+    /// a triple, FILTER, BIND or VALUES answers each seeded row from that row
+    /// alone: the block over the batch answers what it answers over each row
+    /// in turn, in another order. The inner join then probes the batch's
+    /// subjects together through the member's index, where the per-row block
+    /// plans, opens and reads a leaflet per row.
+    ///
+    /// `GRAPH <iri>` runs once over a named graph; an unbound `GRAPH ?g` once
+    /// per named graph. A `?g` the parent rows bind stays per row.
+    fn batch_work(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        parent_batch: &Batch,
+        graph_name: &GraphName,
+    ) -> Option<std::collections::VecDeque<GraphWork>> {
+        if !self.conjunctive {
+            return None;
+        }
+        let ds = ctx
+            .explicit_dataset()
+            .filter(|ds| ds.spans_multiple_ledgers())?;
+        let native = |iri: &str| ctx.graph_is_native(iri) && !ctx.r2rml_graph_ids.contains(iri);
+        let work = |graph_iri: Arc<str>, bind_graph_var: Option<VarId>| GraphWork {
+            row_idx: 0,
+            graph_iri,
+            bind_graph_var,
+            unreadable_is_empty: false,
+            whole_batch: true,
+        };
+        match graph_name {
+            GraphName::Iri(iri) => {
+                if !ds.has_named_graph(iri) {
+                    // Not in the dataset: no output for any row.
+                    return Some(std::collections::VecDeque::new());
+                }
+                native(iri).then(|| std::iter::once(work(iri.clone(), None)).collect())
+            }
+            GraphName::Var(var) => {
+                if parent_batch.schema().contains(var) {
+                    return None;
+                }
+                let iris = ds.named_graph_iris();
+                iris.iter()
+                    .all(|iri| native(iri))
+                    .then(|| iris.into_iter().map(|iri| work(iri, Some(*var))).collect())
+            }
+        }
+    }
+
+    /// Run the block in `graph_iri` once over the whole `parent_batch`
+    /// ([`Self::batch_work`]), seeded with the batch as the per-row path seeds
+    /// a row: decoded where the scope cannot decode it, stamped in the outer
+    /// scope's ledger, and with the graph variable bound when the block always
+    /// binds it.
+    async fn open_batch_in_graph(
+        &mut self,
+        ctx: &ExecutionContext<'_>,
+        parent_batch: &Batch,
+        graph_iri: Arc<str>,
+        bind_graph_var: Option<VarId>,
+    ) -> Result<()> {
+        let stamp_ledger_id = stamp_ledger_of(ctx, &graph_iri);
+        let graph_ctx = graph_scope(ctx, &graph_iri, stamp_ledger_id.as_ref(), true);
+        crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
+        let crossing = crate::object_binding::ScopeCrossing::between(ctx, &graph_ctx);
+        let mut seed = crossing.enter_batch(parent_batch)?;
+        if let Some(var) =
+            bind_graph_var.filter(|var| self.seed_graph_var && !parent_batch.schema().contains(var))
+        {
+            let (schema, mut columns, len) = seed.into_parts();
+            let mut schema_vec = schema.to_vec();
+            schema_vec.push(var);
+            columns.push(vec![Binding::iri(graph_iri.clone()); len]);
+            seed = Batch::from_parts(Arc::from(schema_vec.into_boxed_slice()), columns, len)?;
+        }
+        if stamp_ledger_id.is_some() {
+            seed = crate::dataset_operator::stamp_seed_batch(seed, ctx)?;
+        }
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(BatchSeedOperator::from_batch(seed))),
+                &self.inner_patterns,
+                None,
+                None,
+                &self.planning,
+            )?,
+            0,
+        );
+        if let Some(budget) = self.row_budget {
+            inner.set_row_budget(budget);
+        }
+        if let Some((ordering, k)) = &self.topk {
+            inner.set_topk(ordering, *k);
+        }
+        // Rebuild-boundary memory accounting, as on the per-row path: the
+        // subplan's builds are freed when it is exhausted.
+        let mem_before = graph_ctx.mem_used();
+        inner.open(&graph_ctx).await?;
+        let charged = graph_ctx.mem_used() as isize - mem_before as isize;
+        self.stream = Some(InnerStream {
+            inner,
+            graph_iri,
+            arm_scan_provenance: stamp_ledger_id.is_some(),
+            stamp_ledger_id,
+            parent_row: None,
+            bind_graph_var,
+            crossing,
+            charged,
+        });
+        Ok(())
+    }
+
     /// The next non-empty batch of the open inner subplan, in this operator's
     /// schema, or `None` once it is exhausted (it is then closed and its charge
     /// released) or when none is open.
@@ -708,9 +847,19 @@ impl GraphOperator {
             }
             // Stamp cross-ledger provenance before merging so the formatter
             // decodes SIDs against this graph's home ledger (see `open_in_graph`).
+            // Only the columns the block bound: the parent's entered stamped
+            // (`stamp_seed_row`), and a literal of theirs is in the outer
+            // scope's terms already, which stamping would re-code as the
+            // member's.
             let batch = match &st.stamp_ledger_id {
                 Some(ledger_id) => {
-                    crate::dataset_operator::stamp_provenance(batch, ledger_id, &graph_ctx)?
+                    let parent = self.child.schema();
+                    crate::dataset_operator::stamp_bound_columns(
+                        batch,
+                        ledger_id,
+                        &graph_ctx,
+                        |var| !parent.contains(&var),
+                    )?
                 }
                 None => batch,
             };
@@ -731,10 +880,40 @@ impl GraphOperator {
                 // Batched: the inner output already carries the parent columns
                 // (threaded through the multi-row seed) plus the new vars.
                 None => {
+                    // An enumerated `GRAPH ?g`: the `{?g → graph}` binding
+                    // joins the inner solutions, as on the per-row path below.
+                    let batch = match st.bind_graph_var {
+                        Some(gvar) if batch.schema().contains(&gvar) => {
+                            let mut keep = Vec::with_capacity(batch.len());
+                            for row in 0..batch.len() {
+                                keep.push(match batch.get(row, gvar) {
+                                    Some(Binding::Unbound | Binding::Poisoned) | None => true,
+                                    Some(b) => {
+                                        Self::extract_graph_iri_from_binding(&graph_ctx, b)?
+                                            .as_deref()
+                                            == Some(st.graph_iri.as_ref())
+                                    }
+                                });
+                            }
+                            match batch.filter_rows(&keep) {
+                                Some(batch) => batch,
+                                None => continue,
+                            }
+                        }
+                        _ => batch,
+                    };
                     if self.schema.is_empty() {
                         return Ok(Some(Batch::empty_schema_with_len(batch.len())));
                     }
-                    let out = crossing.leave_batch(batch, &self.schema, parent_len)?;
+                    let mut out = crossing.leave_batch(batch, &self.schema, parent_len)?;
+                    if let Some(gvar) = st.bind_graph_var {
+                        let rows = out.len();
+                        let (schema, mut columns, len) = out.into_parts();
+                        if let Some(i) = schema.iter().position(|v| *v == gvar) {
+                            columns[i] = vec![Binding::iri(st.graph_iri.clone()); rows];
+                        }
+                        out = Batch::from_parts(schema, columns, len)?;
+                    }
                     if into_outer_terms {
                         let (schema, columns, len) = out.into_parts();
                         let columns = columns.into_iter().map(leave).collect();
@@ -930,15 +1109,24 @@ impl Operator for GraphOperator {
                     .parent_batch
                     .take()
                     .expect("queued GRAPH work has its parent batch");
-                let opened = self
-                    .open_in_graph(
+                let opened = if work.whole_batch {
+                    self.open_batch_in_graph(
+                        ctx,
+                        &parent_batch,
+                        work.graph_iri,
+                        work.bind_graph_var,
+                    )
+                    .await
+                } else {
+                    self.open_in_graph(
                         ctx,
                         &parent_batch,
                         work.row_idx,
                         work.graph_iri,
                         work.bind_graph_var,
                     )
-                    .await;
+                    .await
+                };
                 self.parent_batch = Some(parent_batch);
                 match opened {
                     Err(e) if work.unreadable_is_empty && e.is_unreadable_graph_source() => {}
@@ -956,6 +1144,16 @@ impl Operator for GraphOperator {
                     return Ok(None);
                 }
             };
+
+            // A conjunctive block over native graphs of a dataset that spans
+            // ledgers runs once per graph over the whole batch.
+            if let Some(work) = self.batch_work(ctx, &parent_batch, &graph_name) {
+                if !work.is_empty() {
+                    self.work = work;
+                    self.parent_batch = Some(parent_batch);
+                }
+                continue;
+            }
 
             // Fast path: a concrete-IRI R2RML graph source in single-db mode.
             // Run the whole parent batch through ONE uncorrelated scan so the
@@ -996,6 +1194,7 @@ impl Operator for GraphOperator {
                                     graph_iri: iri.clone(),
                                     bind_graph_var: None,
                                     unreadable_is_empty: false,
+                                    whole_batch: false,
                                 });
                             }
                             // else: graph not found → no output for this row
@@ -1022,6 +1221,7 @@ impl Operator for GraphOperator {
                                     graph_iri: iri.clone(),
                                     bind_graph_var: None,
                                     unreadable_is_empty: false,
+                                    whole_batch: false,
                                 });
                             }
                         }
@@ -1040,6 +1240,7 @@ impl Operator for GraphOperator {
                                             graph_iri: bound_iri,
                                             bind_graph_var: None,
                                             unreadable_is_empty: false,
+                                            whole_batch: false,
                                         });
                                     }
                                     // else: graph not found → no output
@@ -1074,6 +1275,7 @@ impl Operator for GraphOperator {
                                             // An empty mapping surfaces only when the
                                             // rewrite compiles it, as the work opens.
                                             unreadable_is_empty: is_r2rml_gs,
+                                            whole_batch: false,
                                         });
                                     }
                                 }
@@ -1088,6 +1290,7 @@ impl Operator for GraphOperator {
                                         graph_iri: iri,
                                         bind_graph_var: Some(*var),
                                         unreadable_is_empty: false,
+                                        whole_batch: false,
                                     });
                                 }
                             } else {
@@ -1114,6 +1317,7 @@ impl Operator for GraphOperator {
                                         graph_iri: iri,
                                         bind_graph_var: Some(*var),
                                         unreadable_is_empty: false,
+                                        whole_batch: false,
                                     });
                                 }
                             }

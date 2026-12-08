@@ -43,7 +43,8 @@ async fn seed() -> MemoryFluree {
              a:b2 a:tag \"decoy2\" ; a:kind 92 ; a:note \"dn2\" ; a:rank 82 .
              f:x f:y 0 .
              b:b1 b:tag \"a1\" ; b:kind 1 ; b:note \"an1\" .
-             b:b2 b:tag \"a2\" ; b:kind 2 ; b:note \"an2\" ."
+             b:b2 b:tag \"a2\" ; b:kind 2 ; b:note \"an2\" .
+             b:b1 a:code \"c1\"^^a:Code . b:b2 a:code \"c2\"^^a:Code ."
         ),
     )
     .await;
@@ -479,4 +480,45 @@ async fn an_iri_only_another_ledger_holds_meets_its_default_graph_constant() {
         let got = rows(&fluree, sparql).await;
         assert_eq!(got.as_ref(), Ok(expected), "{what}\n{sparql}");
     }
+}
+
+/// A block over the other ledger that runs once over a batch of parent rows
+/// carries their columns through its inner plan: a parent literal whose
+/// datatype `alpha` codes where `beta` codes another namespace leaves the
+/// block with the datatype it came in with, and the block's own rows with
+/// theirs.
+#[tokio::test]
+async fn a_batched_block_keeps_its_parent_rows_terms() {
+    let checks = vec![
+        (
+            "a parent literal's custom datatype, through a block",
+            dataset(
+                &format!(
+                    // The block reads `?x`, which keeps it after the pattern
+                    // binding it (it answers nothing placed first), so `?x`
+                    // passes through it; the sub-select keeps the BIND after.
+                    "{{ SELECT ?s ?x ?r WHERE {{
+                         ?s a:code ?x . GRAPH <{BETA}> {{ ?s b:rank ?r FILTER(BOUND(?x)) }}
+                     }} }}
+                     BIND(DATATYPE(?x) AS ?dt)"
+                ),
+                "?s ?x ?dt ?r",
+            ),
+            table(&[
+                &["b:b1", "c1", "a:Code", "11"],
+                &["b:b2", "c2", "a:Code", "12"],
+            ]),
+        ),
+        (
+            "a parent literal compared inside the block",
+            dataset(
+                &format!(
+                    "?s a:code ?x . GRAPH <{BETA}> {{ ?s b:rank ?r FILTER(DATATYPE(?x) = a:Code) }}"
+                ),
+                "?s ?r",
+            ),
+            table(&[&["b:b1", "11"], &["b:b2", "12"]]),
+        ),
+    ];
+    each_state(&checks).await;
 }

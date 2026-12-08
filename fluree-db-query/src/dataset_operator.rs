@@ -778,6 +778,16 @@ pub(crate) fn column_into_primary_terms(
         .collect()
 }
 
+/// [`stamp_seed_row`] for every row of `batch`.
+pub(crate) fn stamp_seed_batch(batch: Batch, ctx: &ExecutionContext<'_>) -> Result<Batch> {
+    let (schema, columns, len) = batch.into_parts();
+    let columns = columns
+        .into_iter()
+        .map(|col| stamp_seed_row(col, ctx))
+        .collect();
+    Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))
+}
+
 /// Stamp a single binding with ledger provenance.
 ///
 /// `Binding::Sid` is converted to `IriMatch`. A literal whose datatype is
