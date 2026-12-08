@@ -228,8 +228,8 @@ impl Fluree {
             return Ok(Some(ServedGeneration {
                 view: generation_view(db, &generation.state),
                 tally: ReasoningIndexTally {
-                    index_id: index_id.to_string(),
-                    generation: generation.manifest.generation,
+                    index_id: Some(index_id.to_string()),
+                    generation: Some(generation.manifest.generation),
                     basis_t: generation.manifest.basis.t,
                     basis_commit: generation.manifest.basis.commit.to_string(),
                 },

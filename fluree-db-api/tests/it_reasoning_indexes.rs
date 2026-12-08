@@ -104,8 +104,8 @@ async fn an_index_answers_owl2rl_queries_at_its_commit_and_follows_the_branch() 
     assert_eq!(served, expected);
     let index = index.expect("the index answers at its basis");
     assert_eq!(
-        (index.index_id.as_str(), index.generation),
-        (index_id.as_str(), 1)
+        (index.index_id.as_deref(), index.generation),
+        (Some(index_id.as_str()), Some(1))
     );
 
     // Without reasoning nothing is derived, and the index is not consulted.
@@ -137,7 +137,7 @@ async fn an_index_answers_owl2rl_queries_at_its_commit_and_follows_the_branch() 
     assert_eq!((generation, kind), (2, GenerationKind::Logical));
     let (served, index) = rows(&fluree, id, &people_query()).await;
     assert_eq!(served, fallback);
-    assert_eq!(index.map(|h| h.generation), Some(2));
+    assert_eq!(index.and_then(|h| h.generation), Some(2));
 
     // Retracting the support removes the derived fact.
     let _ledger = fluree
@@ -163,7 +163,7 @@ async fn an_index_answers_owl2rl_queries_at_its_commit_and_follows_the_branch() 
         other => panic!("expected a published generation, got {other:?}"),
     }
     let (served, index) = rows(&fluree, id, &people_query()).await;
-    assert_eq!(index.map(|h| h.generation), Some(3));
+    assert_eq!(index.and_then(|h| h.generation), Some(3));
     assert_eq!(served, vec![json!("ex:bob"), json!("ex:carol")]);
 
     assert_eq!(
@@ -465,7 +465,10 @@ async fn a_sparql_reasoning_query_is_served_from_the_index() {
         .await
         .unwrap();
     let index_tally = resp.reasoning.and_then(|r| r.index);
-    assert_eq!(index_tally.map(|h| h.index_id), Some(index.to_string()));
+    assert_eq!(
+        index_tally.and_then(|h| h.index_id),
+        Some(index.to_string())
+    );
     let text = resp.result.to_string();
     assert!(text.contains("alice"), "{text}");
 }
@@ -741,7 +744,7 @@ async fn superseded_generations_are_released_after_the_guard() {
     }
     assert_eq!(chain_len(&fluree, id, &index).await, 1);
     let (people, served) = rows(&fluree, id, &people_query()).await;
-    assert_eq!(served.map(|h| h.generation), Some(3));
+    assert_eq!(served.and_then(|h| h.generation), Some(3));
     assert_eq!(
         people,
         vec![json!("ex:alice"), json!("ex:bob"), json!("ex:carol")]
@@ -900,7 +903,7 @@ async fn an_index_serves_only_its_own_evaluation_time() {
         .unwrap();
     published(fluree.refresh_reasoning_index(id, &fixed).await.unwrap());
     let (got, served, _) = rows_at(&fluree, id, &overdue(Some(EARLY))).await;
-    assert_eq!(served.map(|h| h.index_id), Some(fixed.to_string()));
+    assert_eq!(served.and_then(|h| h.index_id), Some(fixed.to_string()));
     assert_eq!(got, vec![json!("ex:early")]);
     let (got, served, _) = rows_at(&fluree, id, &overdue(Some(LATE))).await;
     assert!(served.is_none(), "a fixed-time index serves a later time");
@@ -922,7 +925,7 @@ async fn an_index_serves_only_its_own_evaluation_time() {
             .unwrap(),
     );
     let (at_commit_rows, served, _) = rows_at(&fluree, id, &overdue(None)).await;
-    assert_eq!(served.map(|h| h.index_id), Some(at_commit.to_string()));
+    assert_eq!(served.and_then(|h| h.index_id), Some(at_commit.to_string()));
     // Matching compares the requested time, not the resolved one: naming the
     // commit's time is another request, answered at query time alike.
     let (got, served, _) = rows_at(&fluree, id, &overdue(Some(&commit_time))).await;
@@ -967,7 +970,7 @@ async fn the_worker_follows_commits() {
         async move {
             for _ in 0..200 {
                 if let (people, Some(index)) = rows(&fluree, id, &people_query()).await {
-                    if index.generation >= generation {
+                    if index.generation >= Some(generation) {
                         return people;
                     }
                 }
@@ -1366,7 +1369,7 @@ async fn a_sweep_keeps_what_the_indexes_reach() {
     // older one through its manifest.
     assert_eq!(chain_len(&reader, id, &index).await, 2);
     let (people, served) = rows(&reader, id, &people_query()).await;
-    assert_eq!(served.map(|h| h.generation), Some(2));
+    assert_eq!(served.and_then(|h| h.generation), Some(2));
     assert_eq!(
         people,
         vec![json!("ex:alice"), json!("ex:bob"), json!("ex:carol")]
@@ -1376,7 +1379,7 @@ async fn a_sweep_keeps_what_the_indexes_reach() {
     let (_, kind) = published(writer.refresh_reasoning_index(id, &index).await.unwrap());
     assert_eq!(kind, GenerationKind::Logical);
     let (people, served) = rows(&writer, id, &people_query()).await;
-    assert_eq!(served.map(|h| h.generation), Some(3));
+    assert_eq!(served.and_then(|h| h.generation), Some(3));
     assert_eq!(people.len(), 4);
 }
 
@@ -1523,7 +1526,7 @@ async fn a_rebase_under_an_index_selects_the_rebuild_path() {
     );
     assert_eq!((generation, kind), (2, GenerationKind::Rebuild));
     let (people, served) = rows(&fluree, dev_id, &people_query()).await;
-    assert_eq!(served.map(|h| h.generation), Some(2));
+    assert_eq!(served.and_then(|h| h.generation), Some(2));
     assert_eq!(people, expected);
 }
 
@@ -1770,7 +1773,7 @@ async fn two_indexes_of_a_branch_publish_concurrently() {
     assert!(doc.indexes[&owl].head.is_some());
     assert!(doc.indexes[&datalog].head.is_some());
     let (people, served) = rows(&fluree, id, &people_query()).await;
-    assert_eq!(served.map(|h| h.index_id), Some(owl.to_string()));
+    assert_eq!(served.and_then(|h| h.index_id), Some(owl.to_string()));
     assert_eq!(people, vec![json!("ex:alice"), json!("ex:bob")]);
 }
 
@@ -2237,7 +2240,7 @@ async fn a_refresh_rebuilds_when_an_external_schema_changes() {
             .unwrap(),
     );
     let (employees, served) = rows(&fluree, data_id, &typed("ex:Employee")).await;
-    assert_eq!(served.map(|h| h.generation), Some(1));
+    assert_eq!(served.and_then(|h| h.generation), Some(1));
     assert_eq!(employees, vec![json!("ex:anita")]);
 
     fluree
@@ -2261,7 +2264,7 @@ async fn a_refresh_rebuilds_when_an_external_schema_changes() {
     );
     assert_eq!((generation, kind), (2, GenerationKind::Rebuild));
     let (people, served) = rows(&fluree, data_id, &typed("ex:Person")).await;
-    assert_eq!(served.map(|h| h.generation), Some(2));
+    assert_eq!(served.and_then(|h| h.generation), Some(2));
     assert_eq!(people, vec![json!("ex:anita")]);
 }
 
@@ -2389,8 +2392,8 @@ async fn as_of_takes_the_newest_generation_across_indexes() {
     let (people, served) = rows(&fluree, id, &as_of).await;
     let served = served.expect("an index answers");
     assert_eq!(
-        (served.index_id.as_str(), served.basis_t),
-        (second.as_str(), 2)
+        (served.index_id.as_deref(), served.basis_t),
+        (Some(second.as_str()), 2)
     );
     assert_eq!(
         people,

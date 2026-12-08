@@ -249,5 +249,10 @@ async fn a_restricted_query_is_served_from_an_index() {
     let rows = body.get("result").unwrap_or(&body);
     assert_eq!(rows, &json!(["Bob"]), "{body}");
     let reasoning = reasoning.expect("x-fdb-reasoning");
-    assert!(reasoning.contains("indexId"), "{reasoning}");
+    // An index answered, at its basis; which index, and which build, are the
+    // administrator's.
+    let header: JsonValue = serde_json::from_str(&reasoning).expect("json header");
+    assert!(header["index"]["basisT"].is_i64(), "{reasoning}");
+    assert!(header["index"].get("indexId").is_none(), "{reasoning}");
+    assert!(header["index"].get("generation").is_none(), "{reasoning}");
 }
