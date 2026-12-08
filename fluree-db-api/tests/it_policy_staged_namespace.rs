@@ -1,0 +1,272 @@
+//! Modify-policy `f:query` conditions that read the text of a term whose
+//! namespace the write being judged brings in (allocated while staging, not
+//! yet in the ledger's committed namespace table).
+//!
+//! A condition reads such a term through `STR()` the way it reads any other:
+//! the decision must match the one made once the namespace is committed.
+//! Each case runs with the namespace new to the write and, as the control,
+//! with it committed by an earlier transaction; conditions are written in
+//! SPARQL and in JSON-LD, and the write in JSON-LD, SPARQL UPDATE and
+//! Turtle, and as a commit pushed from another branch.
+
+use crate::support::genesis_ledger;
+use fluree_db_api::{FlureeBuilder, GovernanceOptions};
+use serde_json::{json, Value as JsonValue};
+
+const LINK: &str = "http://example.org/ns/link";
+
+/// How a condition is written.
+#[derive(Clone, Copy, Debug)]
+enum Condition {
+    Sparql,
+    JsonLd,
+}
+
+/// How the write under test is written.
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    JsonLd,
+    SparqlUpdate,
+    /// A Turtle insert, which stages its parsed flakes directly.
+    Turtle,
+    /// A commit written on a branch with no policy, pushed to the ledger
+    /// under the policy.
+    Push,
+}
+
+/// A policy whose only grant to modify `ex:link` is a required condition
+/// that the new value's IRI starts with `prefix` (or, `negated`, does not).
+fn policy(condition: Condition, prefix: &str, negated: bool) -> GovernanceOptions {
+    let query = match condition {
+        Condition::Sparql => {
+            let test = format!("STRSTARTS(STR($value), \"{prefix}\")");
+            let test = if negated { format!("!{test}") } else { test };
+            json!({"@type": "f:sparql", "@value": format!("ASK {{ FILTER({test}) }}")})
+        }
+        Condition::JsonLd => {
+            let test = format!("(strStarts (str ?$value) \"{prefix}\")");
+            let test = if negated {
+                format!("(not {test})")
+            } else {
+                test
+            };
+            json!({"@type": "@json", "@value": {"where": [["filter", test]]}})
+        }
+    };
+    GovernanceOptions {
+        policy: Some(json!([
+            {
+                "@id": "ex:linkRule",
+                "f:required": true,
+                "f:onProperty": [{"@id": LINK}],
+                "f:action": [{"@id": "f:modify"}],
+                "f:query": query
+            },
+            {
+                "@id": "ex:everythingElse",
+                "f:action": [{"@id": "f:view"}, {"@id": "f:modify"}],
+                "f:allow": true
+            }
+        ])),
+        default_allow: Some(false),
+        ..Default::default()
+    }
+}
+
+/// Write `ex:bm1 ex:link <link>` to `ledger_id` under `opts`, the policy
+/// built on the ledger as it stands before the write.
+async fn write_link(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    opts: &GovernanceOptions,
+    write: Write,
+    link: &str,
+) -> fluree_db_api::Result<()> {
+    let jsonld = json!({"@id": "http://example.org/ns/bm1", LINK: {"@id": link}});
+    if let Write::Push = write {
+        return push_link(fluree, ledger_id, opts, &jsonld).await;
+    }
+    let ledger = fluree.ledger(ledger_id).await.expect("ledger");
+    let policy = fluree_db_api::build_transact_policy_context(
+        fluree,
+        &ledger.snapshot,
+        ledger.novelty.as_ref(),
+        Some(ledger.novelty.as_ref()),
+        ledger.t(),
+        opts,
+    )
+    .await
+    .expect("policy")
+    .expect("a policy governs the write");
+    drop(ledger);
+    let sparql = format!("INSERT DATA {{ <http://example.org/ns/bm1> <{LINK}> <{link}> . }}");
+    let turtle = format!("<http://example.org/ns/bm1> <{LINK}> <{link}> .");
+    let graph = fluree.graph(ledger_id);
+    let tx = graph.transact();
+    let tx = match write {
+        Write::JsonLd => tx.insert(&jsonld),
+        Write::SparqlUpdate => tx.sparql_update(&sparql),
+        Write::Turtle => tx.insert_turtle(&turtle),
+        Write::Push => unreachable!("pushed above"),
+    };
+    tx.policy(policy).commit().await.map(|_| ())
+}
+
+/// Write `data` on a new branch of `ledger_id` with no policy, then push
+/// that commit to `ledger_id` under `opts`.
+async fn push_link(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    opts: &GovernanceOptions,
+    data: &JsonValue,
+) -> fluree_db_api::Result<()> {
+    let name = ledger_id.strip_suffix(":main").expect("a main branch");
+    let base = fluree
+        .ledger(ledger_id)
+        .await
+        .expect("ledger")
+        .head_commit_id
+        .expect("head");
+    fluree
+        .create_branch(name, "src", None, None)
+        .await
+        .expect("branch");
+    let src = format!("{name}:src");
+    fluree
+        .graph(&src)
+        .transact()
+        .insert(data)
+        .commit()
+        .await
+        .expect("write on the branch");
+    let mut page = fluree
+        .export_commit_range(
+            &fluree.ledger_cached(&src).await.expect("branch handle"),
+            &fluree_db_api::ExportCommitsRequest {
+                lineage: true,
+                base_id: Some(base),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("export");
+    page.commits.reverse();
+    fluree
+        .push_commits(
+            ledger_id,
+            fluree_db_api::PushCommitsRequest {
+                commits: page.commits,
+                blobs: page.blobs,
+                ..Default::default()
+            },
+            opts,
+            &fluree.default_index_config(),
+        )
+        .await
+        .map(|_| ())
+}
+
+/// Whether `err` is a modify-policy refusal: a staging error on a local
+/// write, a 403 on a push.
+fn is_policy_refusal(err: &fluree_db_api::ApiError) -> bool {
+    matches!(
+        err,
+        fluree_db_api::ApiError::Transact(fluree_db_api::TransactError::PolicyViolation(_))
+    ) || (err.status_code() == 403
+        && err
+            .to_string()
+            .contains("Policy enforcement prevents modification"))
+}
+
+#[tokio::test]
+async fn modify_condition_reads_an_iri_in_a_namespace_the_write_introduces() {
+    const ALLOWED: &str = "http://new.example/allowed/page";
+    const FORBIDDEN: &str = "http://new.example/forbidden/page";
+    // (label, required prefix, negated, written link, whether it is allowed)
+    let cases = [
+        (
+            "allow-list, allowed",
+            "http://new.example/allowed/",
+            false,
+            ALLOWED,
+            true,
+        ),
+        (
+            "allow-list, other",
+            "http://new.example/allowed/",
+            false,
+            FORBIDDEN,
+            false,
+        ),
+        (
+            "deny-list, forbidden",
+            "http://new.example/forbidden/",
+            true,
+            FORBIDDEN,
+            false,
+        ),
+        (
+            "deny-list, other",
+            "http://new.example/forbidden/",
+            true,
+            ALLOWED,
+            true,
+        ),
+    ];
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mut misses: Vec<String> = Vec::new();
+    let mut n = 0;
+    for (label, prefix, negated, link, allowed) in cases {
+        for condition in [Condition::Sparql, Condition::JsonLd] {
+            for write in [
+                Write::JsonLd,
+                Write::SparqlUpdate,
+                Write::Turtle,
+                Write::Push,
+            ] {
+                for known in [false, true] {
+                    n += 1;
+                    let ledger_id = format!("policy-staged-ns/case-{n}:main");
+                    let ledger = genesis_ledger(&fluree, &ledger_id).await;
+                    let mut seed: Vec<JsonValue> = vec![
+                        json!({"@id": "http://example.org/ns/bm1", "http://example.org/ns/note": "a bookmark"}),
+                    ];
+                    if known {
+                        let ns = &link[..=link.rfind('/').unwrap()];
+                        seed.push(json!({"@id": format!("{ns}seed"), "http://example.org/ns/note": "seen before"}));
+                    }
+                    fluree
+                        .insert(ledger, &json!({"@graph": seed}))
+                        .await
+                        .expect("seed");
+                    let outcome = write_link(
+                        &fluree,
+                        &ledger_id,
+                        &policy(condition, prefix, negated),
+                        write,
+                        link,
+                    )
+                    .await;
+                    let as_expected = match &outcome {
+                        Ok(()) => allowed,
+                        Err(e) => !allowed && is_policy_refusal(e),
+                    };
+                    if !as_expected {
+                        let ns = if known { "known-ns" } else { "new-ns" };
+                        misses.push(format!(
+                            "{label} / {condition:?} condition / {write:?} write / {ns}: expected {}, got {:?}",
+                            if allowed { "allowed" } else { "a policy refusal" },
+                            outcome.map(|()| "committed")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "{} miss(es):\n{}",
+        misses.len(),
+        misses.join("\n")
+    );
+}
