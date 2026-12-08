@@ -890,22 +890,22 @@ pub(crate) struct StagedShaclContext<'a> {
     /// any IRIs the in-flight transaction has registered. Required
     /// for a cross-ledger `f:shapesSource` (the term context for
     /// compiling M's wire-form shapes against D, so IRIs the in-flight
-    /// transaction introduced are encodable); also the
-    /// lowering-time IRI resolver for `sh:sparql` constraint
-    /// queries, so constraints over namespaces this transaction
-    /// introduced match their staged data. `None` (commit replay)
-    /// lowers against the snapshot registry.
+    /// transaction introduced are encodable). `None` on commit replay.
     pub staged_ns: Option<&'a fluree_db_transact::namespace::NamespaceRegistry>,
 
     /// Namespace codes this operation introduced, which the snapshot will not
-    /// carry until it commits. Violation messages resolve against these on top
-    /// of the snapshot's, so a term the operation itself brought in still has
-    /// an IRI to report rather than a bare code.
+    /// carry until it commits. Validation reads the staged view through the
+    /// snapshot with these added, so every constraint that reads a term's
+    /// text (`sh:pattern`, the length facets, `STR()` in `sh:sparql`, a
+    /// cross-ledger `sh:class` probe) reads a term the operation itself
+    /// brought in as it reads any other; violation messages resolve against
+    /// them too, so such a term has an IRI to report rather than a bare code.
     ///
     /// Every path holds these somewhere of its own — a staging registry's
     /// delta, or the namespace deltas of the commits being replayed — so this
-    /// is the map rather than any one path's carrier for it.
-    pub uncommitted_namespaces: Option<&'a HashMap<u16, String>>,
+    /// is the map rather than any one path's carrier for it. Required: a
+    /// pass without them would misjudge exactly those terms.
+    pub uncommitted_namespaces: &'a HashMap<u16, String>,
 
     /// The JSON-LD context the transaction supplied, used to compact
     /// identifiers in violation messages to the terms the author wrote.
@@ -1016,13 +1016,10 @@ pub(crate) struct CrossLedgerShapesModel {
 #[cfg(feature = "shacl")]
 impl CrossLedgerShapesModel {
     /// Handle for `sh:class` value-set probes against this model's shapes
-    /// graph after a local membership miss. `data_ns_map` maps the data
-    /// ledger's namespace codes to prefixes, which translates a data-side Sid
-    /// into the model's term space.
-    pub(crate) fn membership<'a>(
-        &'a self,
-        data_ns_map: &'a HashMap<u16, String>,
-    ) -> fluree_db_shacl::CrossLedgerMembership<'a> {
+    /// graph after a local membership miss. A data-side Sid reaches the
+    /// model's term space through its IRI, which the data snapshot validation
+    /// reads names.
+    pub(crate) fn membership(&self) -> fluree_db_shacl::CrossLedgerMembership<'_> {
         fluree_db_shacl::CrossLedgerMembership {
             model_db: fluree_db_core::GraphDbRef::new(
                 &self.model_db.snapshot,
@@ -1030,7 +1027,6 @@ impl CrossLedgerShapesModel {
                 self.model_db.overlay.as_ref(),
                 self.model_db.t,
             ),
-            data_ns_map,
             same_term_space: false,
         }
     }
@@ -1041,18 +1037,6 @@ impl CrossLedgerShapesModel {
             _ => None,
         }
     }
-}
-
-/// Namespace code → IRI prefix for every code `ns_registry` knows, including
-/// codes the transaction allocated — which the staged base snapshot alone
-/// cannot decode.
-#[cfg(feature = "shacl")]
-pub(crate) fn namespace_prefix_map(ns_registry: &NamespaceRegistry) -> HashMap<u16, String> {
-    ns_registry
-        .all_codes()
-        .into_iter()
-        .filter_map(|code| ns_registry.get_prefix(code).map(|p| (code, p.to_string())))
-        .collect()
 }
 
 /// Resolve a cross-ledger `f:shapesSource` (if the config carries one) and
@@ -1459,16 +1443,11 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     };
     // Cross-ledger `sh:class` value-sets: the model's shapes graph (where the
     // controlled vocabulary lives alongside the shapes) is consulted on
-    // demand after a local membership miss, translating D's Sids through the
-    // staged namespace map.
-    let model_ns_map = shapes_model
-        .as_ref()
-        .and(ctx.staged_ns)
-        .map(namespace_prefix_map);
+    // demand after a local membership miss, translating D's Sids through
+    // their IRIs, which the snapshot validation reads names.
     let cross_ledger_membership = shapes_model
         .as_ref()
-        .zip(model_ns_map.as_ref())
-        .map(|(model, ns_map)| model.membership(ns_map));
+        .map(CrossLedgerShapesModel::membership);
 
     // Current (novelty-aware) RDFS hierarchy: subclass targeting must see
     // relations committed since the last index build. Cached on the ledger
@@ -1554,8 +1533,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
                     // namespaces: the wire compiles against the staged registry,
                     // and a namespace delta can change which of M's shapes
                     // translate.
-                    let no_new_namespaces =
-                        ctx.uncommitted_namespaces.is_some_and(HashMap::is_empty);
+                    let no_new_namespaces = ctx.uncommitted_namespaces.is_empty();
                     if no_new_namespaces && cross_ledger_schema.is_none() {
                         let source = CachedShapeSource::CrossLedger {
                             model_ledger_id: wire.origin.model_ledger_id.clone(),
@@ -1691,14 +1669,9 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     fluree_db_transact::attach_staged_dicts(view)?;
     let view: &StagedLedger = view;
 
-    // 6. Validate each pass over its own graphs, in their own modes.
-    // sh:sparql constraint queries lower against the staged registry when
-    // the caller threads one — snapshot namespaces plus this transaction's
-    // allocations — so a constraint over a namespace the in-flight
-    // transaction introduced still matches its staged data.
-    let sparql_iri_encoder = ctx
-        .staged_ns
-        .map(|r| r as &(dyn fluree_db_query::parse::IriEncoder + Sync));
+    // 6. Validate each pass over its own graphs, in their own modes, reading
+    //    the view through the snapshot plus the namespaces this operation
+    //    introduced, so its own terms read as any other's.
     let mut warn_violations = Vec::new();
     let mut reject_violations = Vec::new();
     if let (Some(cache), Some(policy)) = (stored_cache, &stored_policy) {
@@ -1710,7 +1683,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &membership_g_ids,
             cross_ledger_membership,
-            sparql_iri_encoder,
+            ctx.uncommitted_namespaces,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);
@@ -1724,7 +1697,6 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
         let inline_membership =
             inline_bundle_db.map(|model_db| fluree_db_shacl::CrossLedgerMembership {
                 model_db,
-                data_ns_map: view.base().snapshot.namespaces(),
                 same_term_space: true,
             });
         let outcome = validate_view_with_shacl(
@@ -1735,7 +1707,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &[fluree_db_core::DEFAULT_GRAPH_ID],
             inline_membership,
-            sparql_iri_encoder,
+            ctx.uncommitted_namespaces,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);
@@ -1783,18 +1755,17 @@ fn violation_namespaces(
     ctx: &StagedShaclContext<'_>,
 ) -> std::sync::Arc<std::collections::HashMap<u16, String>> {
     let base = view.base().snapshot.shared_namespaces();
-    match ctx.uncommitted_namespaces {
-        Some(uncommitted) if !uncommitted.is_empty() => {
-            let mut merged = (*base).clone();
-            merged.extend(
-                uncommitted
-                    .iter()
-                    .map(|(code, prefix)| (*code, prefix.clone())),
-            );
-            std::sync::Arc::new(merged)
-        }
-        _ => base,
+    let uncommitted = ctx.uncommitted_namespaces;
+    if uncommitted.is_empty() {
+        return base;
     }
+    let mut merged = (*base).clone();
+    merged.extend(
+        uncommitted
+            .iter()
+            .map(|(code, prefix)| (*code, prefix.clone())),
+    );
+    std::sync::Arc::new(merged)
 }
 
 /// The graphs inline request shapes (`opts.shapes`) validate, with their mode:
@@ -2072,7 +2043,7 @@ async fn validate_staged_shacl(
             graph_delta: Some(graph_delta),
             tracker,
             staged_ns: Some(ns_registry),
-            uncommitted_namespaces: Some(ns_registry.delta()),
+            uncommitted_namespaces: ns_registry.delta(),
             txn_context,
             inline_shape_bundle,
             requested_validation_mode: request.requested_validation_mode,
@@ -4489,7 +4460,8 @@ impl crate::Fluree {
         // Carries f:modify policy for the parsed flakes. Without it a Turtle
         // write would skip transaction-time enforcement entirely (the JSON/IR
         // path applies it via StageOptions; the direct flake path must too).
-        let options = stage_options(index_config, policy, tracker);
+        let options =
+            stage_options(index_config, policy, tracker).with_new_namespaces(ns_registry.delta());
         let mut view = match stage_flakes(ledger, flakes, options).await {
             Ok(view) => view,
             Err(e) => {
