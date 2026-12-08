@@ -1022,6 +1022,17 @@ A multi-query response larger than its 64 MiB limit was answered `500`. It is no
 
 The string terminal (and the server's ledger-scoped SPARQL Results XML responses, which use it) wrote two things the value path does not: in SPARQL Results JSON it wrote the query's compact IRIs (`ex:a`) where the format calls for absolute ones, and in SPARQL Results XML it omitted the datatype of integers, decimals, doubles, booleans and other inferable values, so `42` came back as `<literal>42</literal>`, which reads as a plain string. Both now match the value path and the synchronous formatter: absolute IRIs, and `datatype` on every literal but `xsd:string` (`with_compact_iris` still opts the JSON format back into compaction). Every string form is also written from the state the query read, as the value path is, whichever view the caller passes. Clients of `Accept: application/sparql-results+xml` see the added `datatype` attributes.
 
+#### A tracked request for a text format answers 200, with the tally in headers
+
+A tracked query (`fluree-track-*` or `fluree-max-fuel` headers, a `# PRAGMA meta` or `max-fuel`, or a JSON-LD query's `opts.meta` or `opts.max-fuel`) that asked for CSV, TSV, SPARQL Results XML, Turtle, N-Triples, RDF/XML, TriG or N-Quads was refused with `406` ("… is not supported for tracked queries"), so a reasoning answer its budget capped could not be told from a complete one in those formats. It is now answered `200` with the body the untracked request gets, byte for byte, and the tally in the `x-fdb-time`, `x-fdb-fuel`, `x-fdb-policy`, `x-fdb-policy-enforcement` and `x-fdb-reasoning` headers. This holds on the ledger-scoped query route (SPARQL, its `FROM` and identity-scoped lanes, and JSON-LD), for JSON-LD on the connection route, for the SPARQL protocol `GET` and for the Graph Store `GET`. Formats a route does not serve untracked are refused as before, with the same `406` tracked or not. A client that relied on the `406` to retry untracked now gets the answer on the first request. See [Tracking and Fuel Limits](../query/tracking-and-fuel.md#text-formats).
+
+Two tracked requests that answered wrongly are fixed with it:
+
+- The identity-scoped SPARQL lane of the ledger route (a policy selected by `fluree-identity`, `fluree-policy`, `fluree-policy-class` or `fluree-default-allow: false`, with no `FROM` clause and no time pin) ignored tracking: a tracked request got the untracked answer and no `x-fdb-*` headers. It now gets the tracked response, as every other lane does: a JSON answer comes in the tracked response body (`status`, `result`, `fuel`, …) and a graph text format with the tally in the headers. A client that sent tracking headers on this lane and read the bare result must read `result`.
+- A Graph Store `GET` of a named graph with tracking headers answered `500`: its existence probe carries the caller's headers, and its tracked answer was read as a missing boolean. It now answers.
+
+Rust: `ViewQueryBuilder`, `DatasetQueryBuilder` and `FromQueryBuilder` have `execute_tracked_string()`, which returns `TrackedText`: the text `execute_formatted_string()` writes, with the `TrackingTally` beside it. `execute_tracked()` and `execute_tracked_json()` are unchanged, a `CONSTRUCT` / `DESCRIBE` included (still written as JSON-LD).
+
 ## Supported Data Formats
 
 ### JSON-LD

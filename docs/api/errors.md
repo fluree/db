@@ -224,6 +224,34 @@ A reference that names another ledger where only the target ledger can be
 read (a ledger route's dataset, a view's JSON-LD `from`, an update's `USING`)
 is a 400, as is one whose grammar is wrong.
 
+#### 406 Not Acceptable
+
+The route cannot write the answer in any format the `Accept` header admits.
+
+**Common Causes:**
+- A graph format (Turtle, N-Triples, RDF/XML, TriG, N-Quads) asked of a `SELECT` / `ASK`, or a
+  solution-table format (CSV, TSV, SPARQL Results XML, AgentJson) asked of a `CONSTRUCT` / `DESCRIBE`
+- A format the route does not serve: text formats on connection-scoped SPARQL, CSV/TSV for a SPARQL
+  dataset clause, an identity-scoped query, a history query or a graph source
+
+Tracking does not make a format unavailable: a tracked request for a text format gets the same
+body as an untracked one, with the tally in the
+[tracking headers](headers.md#tracking-headers).
+
+**Example:**
+```json
+{
+  "error": "CSV is only available for SPARQL SELECT/ASK queries; CONSTRUCT/DESCRIBE return a graph (use the default JSON-LD, Turtle, N-Triples or RDF/XML)",
+  "status": 406,
+  "@type": "err:api/NotAcceptable"
+}
+```
+
+**How to Fix:**
+- Ask for a format the query form has (see the
+  [SPARQL output negotiation](endpoints.md#post-queryledger) table)
+- For text formats from SPARQL, use the ledger-scoped route `POST /query/{ledger}`
+
 #### 408 Request Timeout
 
 The request took too long to process.

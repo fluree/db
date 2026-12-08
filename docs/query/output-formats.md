@@ -207,7 +207,7 @@ A `CONSTRUCT` or `DESCRIBE` result is an RDF graph rather than a table of soluti
 | TriG | `application/trig` | `FormatterConfig::trig()` |
 | N-Quads | `application/n-quads` | `FormatterConfig::nquads()` |
 
-All but JSON-LD are strings: use `execute_formatted_string()` or `format_results_string()`. Every format sorts each graph and removes duplicate triples.
+All but JSON-LD are strings: use `execute_formatted_string()` or `format_results_string()`, or `execute_tracked_string()` for the same text with its tally (see [Text formats, tracked](#text-formats-tracked)). Every format sorts each graph and removes duplicate triples.
 
 ```sparql
 PREFIX ex: <http://example.org/ns/>
@@ -443,6 +443,35 @@ Builder methods:
 - `.with_agent_json_context(ctx)` — Set SPARQL text, FROM count, and ISO timestamp for AgentJson resume queries
 
 All three query paths (`db.query()`, `dataset.query()`, `fluree.query_from()`) support `.format()`.
+
+### Text formats, tracked
+
+`execute_formatted_string()` writes an answer in any format as text: CSV, TSV, SPARQL Results XML,
+the graph text formats, or JSON. `execute_tracked_string()` writes the same text, byte for byte,
+and returns the tally beside it (time, fuel, policy, and the reasoning outcome), since a text format
+has no envelope to carry it. A caller that needs CSV or Turtle reads `reasoning.capped` from here to
+tell an answer a reasoning budget cut short from a complete one:
+
+```rust
+let tracked = db.query(&fluree)
+    .sparql("PREFIX ex: <http://example.org/>\n\
+             SELECT ?n WHERE { ?p a ex:HighEarner ; ex:name ?n }")
+    .format(FormatterConfig::csv())
+    .track_all()
+    .execute_tracked_string()
+    .await?;
+let capped = tracked
+    .tally()
+    .and_then(|t| t.reasoning.as_ref())
+    .is_some_and(|r| r.capped);
+let csv: String = tracked.into_text();
+```
+
+Tracking is set as for `execute_tracked()` (`.track_all()`, `.tracking(opts)`, or a JSON-LD query's
+`opts.meta` / `opts.max-fuel`), and the text is held to the response-size limit as the untracked
+terminal's is. Over HTTP, the same answer comes with the tally in the
+[tracking headers](../api/headers.md#tracking-headers); see
+[Tracking and Fuel Limits](tracking-and-fuel.md#text-formats).
 
 ### Direct formatting on QueryResult
 

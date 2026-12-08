@@ -222,6 +222,55 @@ view policy the block holds only `capped`, `duration_ms`, `rule_set` and
 [Reasoning — materialization budget](reasoning.md#materialization-budget) for
 budget configuration and what the block leaves out.
 
+### Text formats
+
+CSV, TSV, SPARQL Results XML and the graph text formats (Turtle, N-Triples,
+RDF/XML, TriG, N-Quads) have no JSON body to wrap a tally in. A tracked request
+for one (tracking asked for by `fluree-track-*` / `fluree-max-fuel` headers, a
+`# PRAGMA meta` / `max-fuel`, or a JSON-LD query's `opts.meta` / `opts.max-fuel`)
+is answered with the body the untracked request gets, byte for byte, and the
+tally in the [tracking headers](../api/headers.md#tracking-headers) alone:
+`x-fdb-time`, `x-fdb-fuel`, `x-fdb-policy`, `x-fdb-policy-enforcement` and
+`x-fdb-reasoning`. Read `capped` from `x-fdb-reasoning` to tell an answer a
+reasoning budget cut short from a complete one:
+
+```bash
+curl -i -X POST http://localhost:8090/v1/fluree/query/mydb:main \
+  -H 'Content-Type: application/sparql-query' \
+  -H 'Accept: text/csv' \
+  -H 'fluree-track-meta: true' \
+  --data-binary $'# PRAGMA reasoning: datalog\n# PRAGMA reasoning-max-facts: 1\nPREFIX ex: <http://example.org/>\nSELECT ?n WHERE { ?p a ex:HighEarner ; ex:name ?n }'
+```
+
+```http
+HTTP/1.1 200 OK
+content-type: text/csv; charset=utf-8
+x-fdb-time: 2.41ms
+x-fdb-fuel: 1.016
+x-fdb-reasoning: {"capped":true,"capped_reason":"facts",...}
+
+n
+...
+```
+
+A text format is served tracked wherever it is served untracked: on the
+ledger-scoped query route (SPARQL, including its `FROM` and identity-scoped
+lanes, and JSON-LD), JSON-LD on the connection route, the SPARQL protocol
+`GET`, and the [Graph Store](../api/graph-store.md) `GET`. A route that does not
+offer a format (CSV/TSV for a SPARQL dataset clause; CSV/TSV and SPARQL
+Results XML for an identity-scoped SPARQL query; CSV/TSV for a JSON-LD history,
+dataset, identity-scoped or graph-source query; any text format for
+connection-scoped SPARQL) refuses it with the same `406` whether the request is
+tracked or not. Under a non-root view policy the
+`x-fdb-reasoning` header is the trimmed block described above.
+
+From Rust, `execute_tracked_string()` on a query builder returns the same text
+as `execute_formatted_string()` with the `TrackingTally` beside it; see
+[Output Formats](output-formats.md#text-formats-tracked).
+
+The [streaming endpoint](../api/endpoints.md) writes NDJSON only; its `end`
+record carries `fuel`, `time` and `policy_enforcement`.
+
 Tracked transaction responses (`/insert`, `/upsert`, `/update`, including Turtle/TriG, and SPARQL UPDATE when tracking headers or pragmas are used) expose the same top-level `time`, `fuel`, and `policy` fields when present, alongside the transaction receipt fields.
 
 ## Best Practices
