@@ -497,48 +497,76 @@ pub(crate) async fn run_envelope(
 /// Each sub-query counts its result before it gives its concurrency permit
 /// back, so no more than the limit is held in finished results, plus the one
 /// that passed it: a sub-query that starts after that is not run, and the
-/// rest are stopped.
+/// rest are stopped. The count and the alias whose result passed the limit
+/// are kept together, so the envelope's error names that alias whichever
+/// task the dispatcher hears from first.
 struct HeldResults {
-    bytes: std::sync::atomic::AtomicUsize,
+    state: std::sync::Mutex<Held>,
     limit: ByteLimit,
+}
+
+#[derive(Default)]
+struct Held {
+    bytes: usize,
+    /// The alias whose result took the total past the limit, and the total.
+    crossed: Option<(String, usize)>,
+}
+
+/// How a sub-query task ends.
+#[cfg(not(target_arch = "wasm32"))]
+enum TaskEnd {
+    /// It ran to an outcome, and its result (if any) fits the envelope.
+    Done(AliasOutcomeKind),
+    /// The results held passed the envelope's limit: by its own result, or
+    /// before it ran.
+    OverLimit,
 }
 
 impl HeldResults {
     fn new(limit: ByteLimit) -> Self {
         Self {
-            bytes: std::sync::atomic::AtomicUsize::new(0),
+            state: std::sync::Mutex::new(Held::default()),
             limit,
         }
     }
 
-    /// Count a finished outcome; the held total once it passes the limit.
-    fn add(&self, kind: &AliasOutcomeKind) -> Result<(), usize> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        // A panic while holding the lock leaves the count consistent.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count `alias`'s finished outcome: `false` once the results held have
+    /// passed the limit. The result that takes the total past the limit is
+    /// recorded as the one that did.
+    fn add(&self, alias: &str, kind: &AliasOutcomeKind) -> bool {
         let AliasOutcomeKind::Success { text, .. } = kind else {
-            return Ok(());
+            return self.held().crossed.is_none();
         };
-        let held = self
-            .bytes
-            .fetch_add(text.len(), std::sync::atomic::Ordering::AcqRel)
-            + text.len();
-        if self.limit.check(held).is_ok() {
-            Ok(())
-        } else {
-            Err(held)
+        let mut held = self.held();
+        held.bytes = held.bytes.saturating_add(text.len());
+        if self.limit.check(held.bytes).is_ok() {
+            return true;
         }
+        if held.crossed.is_none() {
+            held.crossed = Some((alias.to_string(), held.bytes));
+        }
+        false
     }
 
-    /// The held total, when it has passed the limit.
+    /// Whether the results held have passed the limit.
     #[cfg(not(target_arch = "wasm32"))]
-    fn exceeded(&self) -> Option<usize> {
-        let held = self.bytes.load(std::sync::atomic::Ordering::Acquire);
-        self.limit.check(held).is_err().then_some(held)
+    fn exceeded(&self) -> bool {
+        self.held().crossed.is_some()
     }
 
-    /// The error for an envelope that held `actual` bytes when `alias`'s
-    /// result passed the limit.
-    fn error(&self, alias: &str, actual: usize) -> ResponseAssemblyError {
+    /// The envelope's error: the alias whose result passed the limit, and the
+    /// total it took the results to.
+    fn error(&self) -> ResponseAssemblyError {
+        let (alias, actual) = self.held().crossed.clone().unwrap_or_default();
         ResponseAssemblyError::ResponseSizeExceeded {
-            alias: alias.to_string(),
+            alias,
             actual,
             limit: self.limit.get().unwrap_or(usize::MAX),
         }
@@ -570,8 +598,7 @@ async fn dispatch_subqueries(
     let deadline = Instant::now() + Duration::from_millis(config.envelope_timeout_ms);
 
     let aliases: Vec<String> = envelope.queries.keys().cloned().collect();
-    // A task's outcome, or the bytes held when its result passed the limit.
-    let mut set: JoinSet<(usize, Result<AliasOutcomeKind, usize>)> = JoinSet::new();
+    let mut set: JoinSet<(usize, TaskEnd)> = JoinSet::new();
     let held = Arc::new(HeldResults::new(config.limit));
 
     for (idx, (alias, sub)) in envelope.queries.into_iter().enumerate() {
@@ -606,7 +633,7 @@ async fn dispatch_subqueries(
                     Err(_) => {
                         return (
                             idx,
-                            Ok(AliasOutcomeKind::Error {
+                            TaskEnd::Done(AliasOutcomeKind::Error {
                                 code: "internal".into(),
                                 message: "dispatcher semaphore closed".into(),
                             }),
@@ -614,8 +641,8 @@ async fn dispatch_subqueries(
                     }
                 };
                 tracing::debug!(alias = %log_alias, "mq.sub.permit.acquired");
-                if let Some(actual) = held.exceeded() {
-                    return (idx, Err(actual));
+                if held.exceeded() {
+                    return (idx, TaskEnd::OverLimit);
                 }
 
                 // Effective timeout = min(opts.timeoutMs, remaining envelope budget),
@@ -653,9 +680,10 @@ async fn dispatch_subqueries(
                 tracing::debug!(alias = %log_alias, status, "mq.sub.done");
 
                 // Counted while this sub-query still holds its permit.
-                match held.add(&kind) {
-                    Ok(()) => (idx, Ok(kind)),
-                    Err(actual) => (idx, Err(actual)),
+                if held.add(&log_alias, &kind) {
+                    (idx, TaskEnd::Done(kind))
+                } else {
+                    (idx, TaskEnd::OverLimit)
                 }
             }
             .instrument(span),
@@ -677,11 +705,11 @@ async fn dispatch_subqueries(
                     Some(Ok((idx, outcome))) => {
                         if idx < results.len() {
                             match outcome {
-                                Ok(kind) => results[idx] = Some(kind),
-                                Err(actual) => {
-                                    tracing::debug!(actual, "mq.drain.size_exceeded");
+                                TaskEnd::Done(kind) => results[idx] = Some(kind),
+                                TaskEnd::OverLimit => {
+                                    tracing::debug!("mq.drain.size_exceeded");
                                     set.abort_all();
-                                    return Err(held.error(&aliases[idx], actual));
+                                    return Err(held.error());
                                 }
                             }
                         }
@@ -703,8 +731,8 @@ async fn dispatch_subqueries(
                     if let Ok((idx, outcome)) = joined {
                         if idx < results.len() {
                             match outcome {
-                                Ok(kind) => results[idx] = Some(kind),
-                                Err(actual) => return Err(held.error(&aliases[idx], actual)),
+                                TaskEnd::Done(kind) => results[idx] = Some(kind),
+                                TaskEnd::OverLimit => return Err(held.error()),
                             }
                         }
                     }
@@ -778,10 +806,10 @@ async fn dispatch_subqueries(
             )
             .await,
         );
-        match held.add(&kind) {
-            Ok(()) => outcomes.push(AliasOutcome { alias, kind }),
-            Err(actual) => return Err(held.error(&alias, actual)),
+        if !held.add(&alias, &kind) {
+            return Err(held.error());
         }
+        outcomes.push(AliasOutcome { alias, kind });
     }
     Ok(outcomes)
 }
@@ -1062,38 +1090,42 @@ mod tests {
     }
 
     /// Finished results count against the envelope's limit as each finishes,
-    /// so the one that passes it is found then, and a sub-query that has not
-    /// started is told not to.
+    /// and the envelope's error names the alias whose result passed it, not
+    /// one that came after: a sub-query skipped because the limit had been
+    /// passed, or one counted later, which the dispatcher may hear from
+    /// first.
     #[test]
-    fn held_results_pass_the_limit_as_they_finish() {
+    fn held_results_name_the_alias_that_passed_the_limit() {
         let done = |len: usize| AliasOutcomeKind::Success {
             text: "x".repeat(len),
             tally: None,
         };
         let held = HeldResults::new(ByteLimit::new(Some(100)));
-        assert_eq!(held.add(&done(60)), Ok(()));
-        assert_eq!(held.add(&done(40)), Ok(()), "exactly the limit fits");
-        assert_eq!(held.exceeded(), None);
+        assert!(held.add("a", &done(60)));
+        assert!(held.add("b", &done(40)), "exactly the limit fits");
+        assert!(!held.exceeded());
         let failed = AliasOutcomeKind::Error {
             code: "api_error".into(),
             message: "y".repeat(1_000),
         };
-        assert_eq!(held.add(&failed), Ok(()), "an error holds no result");
-        assert_eq!(held.add(&done(1)), Err(101));
-        assert_eq!(held.exceeded(), Some(101));
+        assert!(held.add("e", &failed), "an error holds no result");
+        assert!(!held.add("c", &done(1)), "c passes the limit");
+        assert!(held.exceeded(), "a sub-query starting now is not run");
+        // Another result counted after c, before the dispatcher hears of c.
+        assert!(!held.add("d", &done(5)));
         let ResponseAssemblyError::ResponseSizeExceeded {
             alias,
             actual,
             limit,
-        } = held.error("c", 101)
+        } = held.error()
         else {
             panic!("a size error");
         };
         assert_eq!((alias.as_str(), actual, limit), ("c", 101, 100));
 
         let unlimited = HeldResults::new(ByteLimit::NONE);
-        assert_eq!(unlimited.add(&done(1_000)), Ok(()));
-        assert_eq!(unlimited.exceeded(), None);
+        assert!(unlimited.add("a", &done(1_000)));
+        assert!(!unlimited.exceeded());
     }
 
     #[test]

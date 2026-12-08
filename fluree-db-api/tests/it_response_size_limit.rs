@@ -7,6 +7,7 @@
 //! envelope.
 
 use crate::support;
+use fluree_db_api::query::multi::response::ResponseAssemblyError;
 use fluree_db_api::query::multi::{MultiQueryBounds, MultiQueryError, MultiQueryRequest};
 use fluree_db_api::{
     ApiError, FlureeBuilder, FormatError, FormatterConfig, GraphDb, QueryExecutionOptions,
@@ -482,4 +483,75 @@ async fn a_limit_of_zero_is_no_limit() {
         .expect("a multi-query bound of 0 refuses nothing");
     let body: JsonValue = serde_json::from_slice(&response.body.concat()).unwrap();
     assert_eq!(body["status"], "ok", "{body}");
+}
+
+/// With its sub-queries running in parallel, an envelope past its limit names
+/// the alias whose result took the results held past it: never one that was
+/// skipped because the limit had already been passed, which the dispatcher
+/// can hear from first.
+///
+/// Two sub-queries hold results of the limit's size, so the second of them
+/// to finish passes it; between and after them, sub-queries that fail fast
+/// (holding nothing) keep taking the other permit, so some get it just as
+/// the limit is passed and are skipped. On several threads, so the order the
+/// dispatcher hears of them varies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parallel_envelope_names_the_alias_that_passed_the_limit() {
+    let (fluree, _graph) = setup().await;
+    let big = format!(
+        "PREFIX ex: <http://example.org/ns/> SELECT ?s ?n FROM <{LEDGER}> \
+         WHERE {{ ?s ex:name ?n }} ORDER BY ?n"
+    );
+    let mut queries = serde_json::Map::new();
+    for (alias, sparql) in std::iter::once(("big1".to_string(), big.as_str()))
+        .chain((0..20).map(|i| (format!("fails{i:02}"), "SELECT nothing")))
+        .chain(std::iter::once(("big2".to_string(), big.as_str())))
+        .chain((20..60).map(|i| (format!("fails{i:02}"), "SELECT nothing")))
+    {
+        queries.insert(alias, json!({"language": "sparql", "query": sparql}));
+    }
+    let envelope = || -> MultiQueryRequest {
+        serde_json::from_value(json!({"opts": {"maxConcurrency": 2}, "queries": queries})).unwrap()
+    };
+
+    // The big result's size, measured with no limit in the way.
+    let whole = fluree
+        .multi_query()
+        .envelope(envelope())
+        .execute()
+        .await
+        .unwrap();
+    let size = serde_json::to_string(&whole.results["big1"]).unwrap().len();
+    assert_eq!(
+        size,
+        serde_json::to_string(&whole.results["big2"]).unwrap().len()
+    );
+    assert!(whole.errors.contains_key("fails00"), "{whole:?}");
+
+    for round in 0..50 {
+        let err = fluree
+            .multi_query()
+            .envelope(envelope())
+            .bounds(MultiQueryBounds {
+                max_response_size_bytes: size,
+                ..MultiQueryBounds::DEFAULT
+            })
+            .execute_json()
+            .await
+            .expect_err("two results of the limit's size cannot be held");
+        let MultiQueryError::ResponseAssembly(ResponseAssemblyError::ResponseSizeExceeded {
+            alias,
+            actual,
+            limit,
+        }) = err
+        else {
+            panic!("round {round}: expected a size error, got {err:?}");
+        };
+        assert!(
+            (alias == "big1" || alias == "big2") && actual == 2 * size && limit == size,
+            "round {round}: named '{alias}' at {actual} of {limit}; \
+             the second big result passes it at {}",
+            2 * size
+        );
+    }
 }
