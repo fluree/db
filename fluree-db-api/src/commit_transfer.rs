@@ -810,7 +810,7 @@ impl Fluree {
                         // snapshot until after validation, so a violation on a
                         // term they introduce resolves through here or not at
                         // all.
-                        uncommitted_namespaces: Some(&pushed_namespaces),
+                        uncommitted_namespaces: &pushed_namespaces,
                         // Replay carries no `opts` payload, so there is no
                         // authoring context to compact against — violations
                         // here name full IRIs.

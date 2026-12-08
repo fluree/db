@@ -2157,16 +2157,22 @@ pub async fn enforce_modify_policy(
 /// on a snapshot that already holds it: an operation after the first in a
 /// multi-operation request stages on a state holding the namespaces earlier
 /// operations registered, while its context was built before any of them.
+///
+/// `terms` is the snapshot as the write reads it (its own namespaces added,
+/// [`LedgerSnapshot::with_uncommitted_namespaces`]); `registers_namespaces`
+/// says whether the write added any.
+///
+/// [`LedgerSnapshot::with_uncommitted_namespaces`]: fluree_db_core::LedgerSnapshot::with_uncommitted_namespaces
 fn policy_in_staged_terms(
     policy: &PolicyContext,
-    terms: &fluree_db_query::parse::StagedTerms<'_>,
+    terms: &fluree_db_core::LedgerSnapshot,
+    registers_namespaces: bool,
     snapshot_namespaces: usize,
 ) -> Option<PolicyContext> {
-    use fluree_db_query::parse::IriEncoder;
     let table_grew = policy
         .terms_table()
         .is_some_and(|built| snapshot_namespaces > built);
-    if terms.is_snapshot() && !table_grew {
+    if !registers_namespaces && !table_grew {
         return None;
     }
     policy.with_modify_terms(&|sid| {
@@ -2262,8 +2268,10 @@ async fn list_owner_checks(
 /// Judge `staged`, everything the write stages and the post-state a
 /// condition reads, under `policy`. A change to a stored list cell is judged
 /// also as a change to the list's owner ([`list_owner_checks`]).
-/// `new_namespaces` are those `staged` uses beyond the ledger's snapshot
-/// ([`policy_in_staged_terms`]).
+/// `new_namespaces` are those `staged` uses beyond the ledger's snapshot.
+/// Conditions read the pre- and post-state through the snapshot with them
+/// added, so a condition lowers, binds and reads (`STR()`) a term the write
+/// introduces as it does any other ([`policy_in_staged_terms`]).
 async fn enforce_modify_policies(
     staged: &[Flake],
     policy: &PolicyContext,
@@ -2272,9 +2280,15 @@ async fn enforce_modify_policies(
     reverse_graph: &HashMap<Sid, GraphId>,
     new_namespaces: &HashMap<u16, String>,
 ) -> Result<()> {
-    let terms = fluree_db_query::parse::StagedTerms::new(&ledger.snapshot, new_namespaces);
-    let in_staged_terms =
-        policy_in_staged_terms(policy, &terms, ledger.snapshot.namespaces().len());
+    let pre_state = ledger
+        .snapshot
+        .with_uncommitted_namespaces(new_namespaces)?;
+    let in_staged_terms = policy_in_staged_terms(
+        policy,
+        &pre_state,
+        !new_namespaces.is_empty(),
+        ledger.snapshot.namespaces().len(),
+    );
     let policy = in_staged_terms.as_ref().unwrap_or(policy);
     let owner_checks = list_owner_checks(ledger, staged, reverse_graph).await?;
     let flakes: std::borrow::Cow<'_, [Flake]> = if owner_checks.is_empty() {
@@ -2368,17 +2382,22 @@ async fn enforce_modify_policies(
     } else {
         None
     };
+    let post_state = staged_view
+        .as_ref()
+        .map(|view| view.db().with_uncommitted_namespaces(new_namespaces))
+        .transpose()?;
+    let post_state = staged_view.as_ref().zip(post_state.as_deref());
 
     // Enforce modify policies with full f:query support
     enforce_modify_policy_per_flake(
         flakes,
         policy,
         ledger,
+        &pre_state,
         tracker,
         reverse_graph,
         &states,
-        staged_view.as_ref(),
-        &terms,
+        post_state,
     )
     .await
 }
@@ -2463,19 +2482,21 @@ async fn classify_subject_lifecycle(
 /// the policy's f:exMessage if any flake is denied.
 ///
 /// This function supports f:query policies by executing them against
-/// the pre-transaction ledger view (db + novelty at current t); conditions
-/// declaring `f:queryState f:postState` execute against `staged_view`
-/// (committed + this transaction's staged flakes) instead.
+/// the pre-transaction ledger view (`pre_state` + novelty at current t);
+/// conditions declaring `f:queryState f:postState` execute against
+/// `post_state`'s view (committed + this transaction's staged flakes) read
+/// through its snapshot instead. Both snapshots carry the write's own
+/// namespaces.
 #[allow(clippy::too_many_arguments)]
 async fn enforce_modify_policy_per_flake(
     flakes: &[Flake],
     policy: &PolicyContext,
     ledger: &LedgerState,
+    pre_state: &fluree_db_core::LedgerSnapshot,
     tracker: Option<&Tracker>,
     reverse_graph: &HashMap<Sid, GraphId>,
     states: &HashMap<(GraphId, Sid), SubjectWriteState>,
-    staged_view: Option<&StagedLedger>,
-    terms: &fluree_db_query::parse::StagedTerms<'_>,
+    post_state: Option<(&StagedLedger, &fluree_db_core::LedgerSnapshot)>,
 ) -> Result<()> {
     // Build per-graph QueryPolicyExecutors so f:query policies execute against
     // the correct graph. Cache executors to avoid rebuilding for every flake.
@@ -2494,19 +2515,13 @@ async fn enforce_modify_policy_per_flake(
             // Modify policy queries see the state *before* this transaction
             // by default; f:postState conditions read through the staged
             // overlay when one was built.
-            let mut ex = QueryPolicyExecutor::with_overlay(
-                &ledger.snapshot,
-                ledger.novelty.as_ref(),
-                ledger.t(),
-            )
-            .with_graph_id(g_id);
-            if let Some(staged) = staged_view {
+            let mut ex =
+                QueryPolicyExecutor::with_overlay(pre_state, ledger.novelty.as_ref(), ledger.t())
+                    .with_graph_id(g_id);
+            if let Some((staged, snapshot)) = post_state {
                 ex = ex
                     .with_post_state(staged, staged.staged_t())
-                    .with_post_state_snapshot(staged.db());
-            }
-            if !terms.is_snapshot() {
-                ex = ex.with_staged_terms(terms);
+                    .with_post_state_snapshot(snapshot);
             }
             ex
         });
@@ -3791,8 +3806,19 @@ impl ShaclValidationOutcome {
 /// map are validated, each in the mode the map gives it. Graphs absent from
 /// the map are skipped, so an empty map validates nothing.
 ///
+/// `uncommitted_namespaces` are the namespace codes the write behind `view`
+/// allocated and no commit has recorded yet (a staging registry's delta, or
+/// the namespace deltas of commits being replayed). Validation reads the view
+/// through the snapshot with them added
+/// ([`LedgerSnapshot::with_uncommitted_namespaces`]): without them, a term the
+/// write introduced has no IRI, and every constraint that reads one
+/// (`sh:pattern`, the length facets, `STR()` in `sh:sparql`) would misjudge
+/// it.
+///
 /// Returns a [`ShaclValidationOutcome`] split into reject / warn buckets.
 /// The caller decides whether to propagate an error, log warnings, or both.
+///
+/// [`LedgerSnapshot::with_uncommitted_namespaces`]: fluree_db_core::LedgerSnapshot::with_uncommitted_namespaces
 #[cfg(feature = "shacl")]
 #[allow(clippy::too_many_arguments)]
 pub async fn validate_view_with_shacl(
@@ -3803,7 +3829,7 @@ pub async fn validate_view_with_shacl(
     per_graph_policy: &HashMap<GraphId, ShaclGraphPolicy>,
     membership_g_ids: &[GraphId],
     cross_ledger: Option<fluree_db_shacl::CrossLedgerMembership<'_>>,
-    sparql_iri_encoder: Option<&(dyn fluree_db_query::parse::IriEncoder + Sync)>,
+    uncommitted_namespaces: &HashMap<u16, String>,
 ) -> Result<ShaclValidationOutcome> {
     // Fast path: no shapes or no participating graph, nothing to validate.
     if shacl_cache.is_empty() || per_graph_policy.is_empty() {
@@ -3830,13 +3856,16 @@ pub async fn validate_view_with_shacl(
         .with_additional_data_graphs(additional_data_g_ids)
         .with_constraint_failures(std::sync::Arc::clone(&constraint_failures));
     let enabled_graphs: HashSet<GraphId> = per_graph_policy.keys().copied().collect();
+    let snapshot = view
+        .db()
+        .with_uncommitted_namespaces(uncommitted_namespaces)?;
     let report = validate_staged_nodes(
         view,
+        &snapshot,
         &engine,
         tracker,
         &enabled_graphs,
         cross_ledger,
-        sparql_iri_encoder,
     )
     .await?;
 
@@ -3902,14 +3931,17 @@ pub async fn validate_view_with_shacl(
 /// — this loop only drives per-graph *validation*. `sh:class` value membership
 /// additionally consults the engine's `membership_g_ids` (the `f:shapesSource`
 /// vocabulary graph[s]) unioned with each focus node's own data graph.
+///
+/// `snapshot` is the one the view is read through: `view`'s, with the
+/// write's uncommitted namespaces added.
 #[cfg(feature = "shacl")]
 async fn validate_staged_nodes(
     view: &StagedLedger,
+    snapshot: &fluree_db_core::LedgerSnapshot,
     engine: &ShaclEngine,
     tracker: Option<&fluree_db_core::Tracker>,
     enabled_graphs: &HashSet<GraphId>,
     cross_ledger: Option<fluree_db_shacl::CrossLedgerMembership<'_>>,
-    sparql_iri_encoder: Option<&(dyn fluree_db_query::parse::IriEncoder + Sync)>,
 ) -> Result<ValidationReport> {
     use fluree_vocab::namespaces::RDF;
     use fluree_vocab::rdf_names;
@@ -3963,7 +3995,6 @@ async fn validate_staged_nodes(
         }
     }
 
-    let snapshot = view.db();
     let mut all_results = Vec::new();
 
     for (g_id, subjects) in &subjects_by_graph {
@@ -4010,7 +4041,7 @@ async fn validate_staged_nodes(
             // SubjectsOf/ObjectsOf handling there for why hints can't be
             // reliably built from staged flakes alone.
             let report = engine
-                .validate_node(db, subject, &node_types, cross_ledger, sparql_iri_encoder)
+                .validate_node(db, subject, &node_types, cross_ledger)
                 .await?;
             // Tag each result with the graph it was validated under so the
             // caller can route warn vs reject per-graph (see

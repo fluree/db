@@ -700,6 +700,39 @@ impl LedgerSnapshot {
         Ok(())
     }
 
+    /// This snapshot as a write in flight reads it: its namespace table
+    /// extended by `uncommitted`, the codes the write allocated that no
+    /// commit has recorded yet. Every term the write's staged flakes carry
+    /// then decodes (and encodes) through the result, so whatever reads the
+    /// staged view through it (SHACL, a constraint or policy query, a report)
+    /// sees the write's terms as the write does.
+    ///
+    /// Borrowed, and free, when the table already holds every code: the
+    /// write introduced no namespace. Otherwise a copy, for the read only:
+    /// the snapshot the write commits onto is not touched, so a write that
+    /// is refused or stages nothing leaves no code behind.
+    ///
+    /// # Errors
+    ///
+    /// A code or prefix the table already maps differently, which
+    /// [`Self::apply_envelope_deltas`] would refuse at commit.
+    pub fn with_uncommitted_namespaces<'a>(
+        &'a self,
+        uncommitted: &HashMap<u16, String>,
+    ) -> Result<std::borrow::Cow<'a, LedgerSnapshot>> {
+        if uncommitted
+            .iter()
+            .all(|(code, prefix)| self.namespace_codes.get(code) == Some(prefix))
+        {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let mut read = self.clone();
+        for (code, prefix) in uncommitted {
+            read.insert_namespace_code(*code, prefix.clone())?;
+        }
+        Ok(std::borrow::Cow::Owned(read))
+    }
+
     /// Record a commit's graph drops at `t` (see `Commit::graph_drops`): the
     /// registry marks them, and their index statistics go, since the index
     /// facts they count are no longer visible. Applies before the commit's
@@ -1823,6 +1856,49 @@ mod tests {
             db.namespace_reverse().get("http://other.org/"),
             Some(&200u16)
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // with_uncommitted_namespaces — the snapshot a write in flight reads
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn uncommitted_namespaces_already_held_borrow_the_snapshot() {
+        let db = snapshot_with_ns(100, "http://example.org/");
+        let none = HashMap::new();
+        let held = HashMap::from([(100u16, "http://example.org/".to_string())]);
+        for uncommitted in [&none, &held] {
+            let read = db.with_uncommitted_namespaces(uncommitted).unwrap();
+            assert!(matches!(read, std::borrow::Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn uncommitted_namespaces_decode_and_encode_in_the_read_only() {
+        let db = snapshot_with_ns(100, "http://example.org/");
+        let new = Sid::new(200, "page");
+        let uncommitted = HashMap::from([(200u16, "http://new.example/".to_string())]);
+        let read = db.with_uncommitted_namespaces(&uncommitted).unwrap();
+        assert_eq!(
+            read.decode_sid(&new).as_deref(),
+            Some("http://new.example/page")
+        );
+        assert_eq!(
+            read.encode_iri_strict("http://new.example/page"),
+            Some(new.clone())
+        );
+        // The snapshot the write commits onto is untouched.
+        assert_eq!(db.decode_sid(&new), None);
+        assert_eq!(db.encode_iri_strict("http://new.example/page"), None);
+    }
+
+    #[test]
+    fn uncommitted_namespaces_that_conflict_are_refused() {
+        let db = snapshot_with_ns(100, "http://example.org/");
+        let code_taken = HashMap::from([(100u16, "http://other.org/".to_string())]);
+        let prefix_taken = HashMap::from([(200u16, "http://example.org/".to_string())]);
+        assert!(db.with_uncommitted_namespaces(&code_taken).is_err());
+        assert!(db.with_uncommitted_namespaces(&prefix_taken).is_err());
     }
 
     #[test]
