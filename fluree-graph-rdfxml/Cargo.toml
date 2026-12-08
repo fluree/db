@@ -1,0 +1,16 @@
+[package]
+name = "fluree-graph-rdfxml"
+description = "RDF/XML parser for Fluree graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fluree-graph-ir = { path = "../fluree-graph-ir" }
+fluree-vocab = { path = "../fluree-vocab" }
+quick-xml = "0.42"
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
