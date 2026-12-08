@@ -9,10 +9,11 @@ use crate::error::BuilderErrors;
 use crate::format::{FormatterConfig, Render, Rendered};
 use crate::graph::Graph;
 use crate::query::builder::QueryCore;
+use crate::query::{TrackedAnswer, TrackedOutcome};
 use crate::view::GraphDb;
 use crate::{
     ApiError, Fluree, QueryExecutionOptions, QueryResult, Result, TrackedErrorResponse,
-    TrackedQueryResponse, TrackingOptions,
+    TrackedJson, TrackedQueryResponse, TrackingOptions,
 };
 
 #[cfg(feature = "iceberg")]
@@ -375,8 +376,25 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
 
     /// Execute with tracking (fuel, time, policy stats).
     pub async fn execute_tracked(
-        mut self,
+        self,
     ) -> std::result::Result<TrackedQueryResponse, TrackedErrorResponse> {
+        self.tracked(Render::Tree)
+            .await
+            .and_then(TrackedAnswer::into_response)
+    }
+
+    /// [`Self::execute_tracked`], with the answer written as JSON text; see
+    /// [`crate::ViewQueryBuilder::execute_tracked_json`]. What the server
+    /// answers a tracked query on a graph source with.
+    pub async fn execute_tracked_json(self) -> Result<TrackedJson> {
+        let limit = self.core.byte_limit();
+        self.tracked(Render::Json)
+            .await
+            .map_err(TrackedErrorResponse::into_api_error)?
+            .into_json(limit)
+    }
+
+    async fn tracked(mut self, render: Render) -> TrackedOutcome {
         let errs = self.core.validate();
         if !errs.is_empty() {
             let msg = BuilderErrors(errs).to_string();
@@ -392,7 +410,7 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
         let r2rml = self.core.r2rml.take();
         let format_config = self.core.format.take();
         let tracking = self.core.tracking.take();
-        let execution = self.core.execution();
+        let execution = self.core.execution().rendering(render);
         let input = self.core.input.take().unwrap();
 
         // Intercept a virtual-dataset subgraph crawl BEFORE dispatch, exactly
@@ -423,7 +441,7 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
             .await
             {
                 Ok(Some(expanded)) => {
-                    return Ok(TrackedQueryResponse::success(expanded, tracker.tally()));
+                    return Ok(TrackedAnswer::tree(expanded, tracker.tally()));
                 }
                 Ok(None) => {}
                 Err(e) => return Err(TrackedErrorResponse::from_api(e, tracker.tally())),
@@ -454,7 +472,6 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
                     .await
             }
         }
-        .and_then(crate::query::TrackedAnswer::into_response)
     }
 }
 

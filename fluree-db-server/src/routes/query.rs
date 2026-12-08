@@ -4269,6 +4269,32 @@ async fn execute_sparql_ledger(
                             fmt.name().to_uppercase()
                         )));
                     }
+                    // Tracked: the tracked response and its `x-fdb-*` headers,
+                    // as on a ledger's lanes.
+                    if headers.has_tracking() {
+                        let response = state
+                            .fluree
+                            .graph(ledger_id)
+                            .query()
+                            .sparql(sparql)
+                            .tracking(headers.to_tracking_options())
+                            .execution_options(execution())
+                            .execute_tracked_json()
+                            .await
+                            .map_err(|e| {
+                                set_span_error_code(&span, "error:QueryFailed");
+                                ServerError::Api(e)
+                            })?;
+                        record_tracker_fields(&span, response.tally());
+                        tracing::info!(
+                            status = "success",
+                            graph_source = true,
+                            tracked = true,
+                            time = ?response.tally().and_then(|t| t.time.as_deref()),
+                            fuel = response.tally().and_then(|t| t.fuel)
+                        );
+                        return tracked_json_response(response, HeaderMap::new());
+                    }
                     let body = state
                         .fluree
                         .graph(ledger_id)
