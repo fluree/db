@@ -116,7 +116,7 @@ Alice
 Bob
 ```
 
-Note: on a tracked or remote ledger, `--format csv` (and `--format tsv`) are supported for SPARQL queries; JSON-LD queries there support `json` and `table` output.
+Note: on a tracked or remote ledger, and through a local server, `--format csv` (and `--format tsv`) are supported for SPARQL and JSON-LD queries: the CLI asks the server's ledger route for the text. A JSON-LD query with `--at` is refused there, because the server answers a JSON-LD query pinned to a time in JSON only.
 
 With `--track` (or `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`), CSV and TSV are written to stdout exactly as without it, and the tally goes to the stderr footer, locally and against a server:
 

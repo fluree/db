@@ -695,10 +695,11 @@ pub async fn run(
             // flag was set. Sent on every non-explain query path below.
             let tracking_headers = tracking.as_request_headers();
             let is_tracked = tracking_opts.is_some();
-            // Tracking is incompatible with TSV/CSV and explain (already
-            // rejected up-front by the early validation block). It is, however,
-            // compatible with --at: time-travel headers (FROM injection for
-            // SPARQL, body `from` for JSON-LD) compose with tracking headers.
+            // Tracking is incompatible with explain (already rejected up-front
+            // by the early validation block). It composes with TSV/CSV (the
+            // tally comes back in the `x-fdb-*` headers) and with --at:
+            // time-travel headers (FROM injection for SPARQL, body `from` for
+            // JSON-LD) compose with tracking headers.
             // Attach policy flags to the remote client so headers + body opts
             // ride through on every request (see RemoteLedgerClient::with_policy).
             let client = client.with_policy(policy.clone());
@@ -759,23 +760,37 @@ pub async fn run(
                 return Ok(());
             }
 
-            // Delimited fast path: for SPARQL + TSV/CSV, request the format directly
-            // from the server and stream the raw bytes to stdout (no JSON round-trip).
+            // Delimited fast path: request TSV/CSV directly from the server and
+            // write the raw bytes to stdout (no JSON round-trip). The ledger
+            // route answers SPARQL and JSON-LD in either.
             if matches!(output_format, OutputFormatKind::Tsv | OutputFormatKind::Csv) {
-                if query_format != detect::QueryFormat::Sparql {
-                    return Err(CliError::Usage(
-                        "--format tsv/csv is only supported for SPARQL queries on remote ledgers"
-                            .to_string(),
-                    ));
-                }
                 let accept = if output_format == OutputFormatKind::Tsv {
                     "text/tab-separated-values"
                 } else {
                     "text/csv"
                 };
                 let timer = Instant::now();
-                let bytes = match at {
-                    Some(at_str) => {
+                let bytes = match (query_format, at) {
+                    (detect::QueryFormat::JsonLd, Some(_)) => {
+                        return Err(CliError::Usage(
+                            "--format tsv/csv with --at is not supported for JSON-LD queries \
+                             on remote ledgers: the server answers a JSON-LD query pinned to \
+                             a time in JSON only"
+                                .to_string(),
+                        ));
+                    }
+                    (detect::QueryFormat::JsonLd, None) => {
+                        let json_query: serde_json::Value = serde_json::from_str(&content)?;
+                        client
+                            .query_jsonld_accept(
+                                &remote_alias,
+                                &json_query,
+                                accept,
+                                &tracking_headers,
+                            )
+                            .await?
+                    }
+                    (detect::QueryFormat::Sparql, Some(at_str)) => {
                         if fluree_db_api::sparql_has_dataset_clause(&content) {
                             return Err(CliError::Usage(
                                 "SPARQL query already contains FROM/FROM NAMED; \
@@ -802,7 +817,7 @@ pub async fn run(
                             .query_connection_sparql_accept(&injected, accept, &tracking_headers)
                             .await?
                     }
-                    None => {
+                    (detect::QueryFormat::Sparql, None) => {
                         client
                             .query_sparql_accept(&remote_alias, &content, accept, &tracking_headers)
                             .await?

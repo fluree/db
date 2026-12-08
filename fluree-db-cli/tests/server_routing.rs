@@ -330,3 +330,114 @@ async fn a_tracked_csv_query_through_the_server_prints_the_tally() {
     ]);
     assert!(!footer.contains("reasoning capped"), "{footer}");
 }
+
+/// A JSON-LD query through the server in `--format csv` / `tsv`: the CLI
+/// asks the ledger route for the text (which serves JSON-LD CSV and TSV as
+/// it does SPARQL's), tracked or not, and a tracked run's footer carries the
+/// tally from the `x-fdb-*` headers, a capped reasoning run included. The
+/// CLI refused JSON-LD there as SPARQL-only. With `--at` it still refuses,
+/// saying why: the server answers a time-pinned JSON-LD query in JSON only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_jsonld_csv_query_through_the_server_is_answered_in_csv() {
+    let dir = project();
+    let _server = ProjectServer::start(dir.path(), &[]).await;
+    fluree(dir.path())
+        .args(["create", "jsonld-csv"])
+        .assert()
+        .success();
+    fluree(dir.path())
+        .args([
+            "insert",
+            "-e",
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix f: <https://ns.flur.ee/db#> .\n\
+             ex:p0 ex:name \"P0\" ; ex:salary 150000 .\n\
+             ex:p1 ex:name \"P1\" ; ex:salary 250000 .\n\
+             ex:p2 ex:name \"P2\" ; ex:salary 300000 .\n\
+             ex:p3 ex:name \"P3\" ; ex:salary 400000 .\n\
+             ex:highEarnerRule f:rule \"PREFIX ex: <http://example.org/> CONSTRUCT { ?p a ex:HighEarner } WHERE { ?p ex:salary ?s FILTER(?s > 200000) }\"^^f:sparql .",
+        ])
+        .assert()
+        .success();
+
+    let run = |args: &[&str]| {
+        let out = fluree(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("routing through local server"), "{stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let select = r#"{"@context": {"ex": "http://example.org/"}, "select": ["?n", "?s"],
+                     "where": {"@id": "?p", "ex:name": "?n", "ex:salary": "?s"}, "orderBy": "?n"}"#;
+    for (format, header) in [("csv", "n,s"), ("tsv", "n\ts")] {
+        let (untracked, footer) = run(&["query", "--jsonld", "--format", format, "-e", select]);
+        assert_eq!(
+            untracked.lines().next(),
+            Some(header),
+            "{format}: {untracked}"
+        );
+        assert_eq!(untracked.lines().count(), 5, "{format}: {untracked}");
+        assert!(untracked.contains("P3"), "{format}: {untracked}");
+        assert!(!footer.contains("fuel "), "{format}: untracked: {footer}");
+        let (tracked, footer) = run(&[
+            "query", "--jsonld", "--format", format, "--track", "-e", select,
+        ]);
+        assert_eq!(
+            tracked, untracked,
+            "{format}: stdout is the untracked output"
+        );
+        assert!(
+            footer.contains("fuel ") && footer.contains("time "),
+            "{format}: {footer}"
+        );
+    }
+
+    let names = |budget: &str| {
+        format!(
+            r#"{{"@context": {{"ex": "http://example.org/"}}, "select": ["?n"],
+                "where": {{"@id": "?p", "@type": "ex:HighEarner", "ex:name": "?n"}},
+                "reasoning": "datalog"{budget}}}"#
+        )
+    };
+    let (_, footer) = run(&[
+        "query",
+        "--jsonld",
+        "--format",
+        "csv",
+        "--track",
+        "-e",
+        &names(r#", "reasoningBudget": {"maxFacts": 1}"#),
+    ]);
+    assert!(
+        footer.contains("reasoning capped (facts): results may be incomplete"),
+        "{footer}"
+    );
+    let (rows, footer) = run(&[
+        "query",
+        "--jsonld",
+        "--format",
+        "csv",
+        "--track",
+        "-e",
+        &names(""),
+    ]);
+    assert!(!footer.contains("reasoning capped"), "{footer}");
+    assert_eq!(
+        rows.lines().count(),
+        4,
+        "the header and three earners: {rows}"
+    );
+
+    let out = fluree(dir.path())
+        .args([
+            "query", "--jsonld", "--format", "csv", "--at", "1", "-e", select,
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("not supported for JSON-LD queries on remote ledgers"),
+        "{stderr}"
+    );
+}

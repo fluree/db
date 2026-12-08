@@ -759,7 +759,8 @@ across JSON-LD and SPARQL. Servers should accept either.
    | `x-fdb-reasoning` | tracker.reasoning | JSON object (only when a reasoning mode ran); `"capped": true` means the answer may be incomplete |
 
 5. **A tracked request for a text format** (`--format csv` / `tsv`, sent as
-   `Accept: text/csv` / `text/tab-separated-values`) gets the body an
+   `Accept: text/csv` / `text/tab-separated-values` with a SPARQL or JSON-LD
+   query to `POST /query/{ledger}`) gets the body an
    untracked request gets, with the tally in the headers above alone. The
    CLI writes the body to stdout as it is and prints the tally on its
    stderr footer, e.g. `(csv, 12.3ms, time 9.81ms, fuel 1.016)`, adding

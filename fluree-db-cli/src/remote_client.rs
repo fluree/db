@@ -868,8 +868,35 @@ impl RemoteLedgerClient {
         extra_headers: &[(&'static str, String)],
     ) -> Result<(bytes::Bytes, reqwest::header::HeaderMap), RemoteLedgerError> {
         let url = Self::with_default_context_param(self.op_url("query", ledger));
-        self.sparql_accept(&url, sparql, accept, extra_headers)
-            .await
+        self.text_accept(
+            &url,
+            "application/sparql-query",
+            RequestBody::Text(sparql),
+            accept,
+            extra_headers,
+        )
+        .await
+    }
+
+    /// A JSON-LD query against a ledger, answered in the text format `accept`
+    /// names (`text/csv`, `text/tab-separated-values`): the response's bytes
+    /// and headers, as [`Self::query_sparql_accept`] returns them.
+    pub async fn query_jsonld_accept(
+        &self,
+        ledger: &str,
+        body: &serde_json::Value,
+        accept: &str,
+        extra_headers: &[(&'static str, String)],
+    ) -> Result<(bytes::Bytes, reqwest::header::HeaderMap), RemoteLedgerError> {
+        let url = Self::with_default_context_param(self.op_url("query", ledger));
+        self.text_accept(
+            &url,
+            "application/json",
+            RequestBody::Json(body),
+            accept,
+            extra_headers,
+        )
+        .await
     }
 
     /// Execute a connection-scoped SPARQL query and return raw response bytes with a custom Accept header.
@@ -894,14 +921,21 @@ impl RemoteLedgerClient {
         extra_headers: &[(&'static str, String)],
     ) -> Result<(bytes::Bytes, reqwest::header::HeaderMap), RemoteLedgerError> {
         let url = self.op_url_root("query");
-        self.sparql_accept(&url, sparql, accept, extra_headers)
-            .await
+        self.text_accept(
+            &url,
+            "application/sparql-query",
+            RequestBody::Text(sparql),
+            accept,
+            extra_headers,
+        )
+        .await
     }
 
-    async fn sparql_accept(
+    async fn text_accept(
         &self,
         url: &str,
-        sparql: &str,
+        content_type: &str,
+        body: RequestBody<'_>,
         accept: &str,
         extra_headers: &[(&'static str, String)],
     ) -> Result<(bytes::Bytes, reqwest::header::HeaderMap), RemoteLedgerError> {
@@ -909,10 +943,10 @@ impl RemoteLedgerClient {
             .send_raw_with_headers(
                 reqwest::Method::POST,
                 url,
-                "application/sparql-query",
+                content_type,
                 Some(accept),
                 extra_headers,
-                Some(RequestBody::Text(sparql)),
+                Some(body),
             )
             .await?;
 
