@@ -352,6 +352,52 @@ pub fn is_turtle_double(lexical: &str) -> bool {
     mantissa_ok && !exponent.is_empty() && exponent.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Whether `c` is an XML `NameStartChar` other than `:` (XML 1.0 5th ed.
+/// §2.3, as Namespaces in XML restricts it for an `NCName`).
+pub fn is_xml_name_start_char(c: char) -> bool {
+    matches!(c,
+        'A'..='Z' | '_' | 'a'..='z'
+        | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+        | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+        | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+        | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+}
+
+/// Whether `c` is an XML `NameChar` other than `:`.
+pub fn is_xml_name_char(c: char) -> bool {
+    is_xml_name_start_char(c)
+        || matches!(c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+}
+
+/// Whether `s` is an XML `NCName`: what RDF/XML requires of an element or
+/// attribute's local name, an `rdf:ID` and an `rdf:nodeID`.
+pub fn is_ncname(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(is_xml_name_start_char) && chars.all(is_xml_name_char)
+}
+
+/// The longest suffix of `iri` that is an [`NCName`](is_ncname), as the byte
+/// offset where it starts: where an RDF/XML writer splits a predicate into a
+/// namespace and a local name. `None` when no suffix is an `NCName` (an IRI
+/// ending in a digit run after a non-name character, such as
+/// `http://example.org/p/2024`), which RDF/XML cannot write as a property.
+pub fn ncname_suffix_start(iri: &str) -> Option<usize> {
+    // Walk back over name characters; the suffix may then start at any name
+    // start character inside that run, and the longest one starts at the
+    // first such character.
+    let run_start = iri
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_xml_name_char(c))
+        .last()
+        .map(|(i, _)| i)?;
+    iri[run_start..]
+        .char_indices()
+        .find(|&(_, c)| is_xml_name_start_char(c))
+        .map(|(i, _)| run_start + i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +547,28 @@ mod tests {
         assert!(is_turtle_double("1.0E6") && is_turtle_double("-2e-3") && is_turtle_double(".5E1"));
         assert!(!is_turtle_double("NaN") && !is_turtle_double("INF") && !is_turtle_double("1.5"));
         assert!(!is_turtle_double(".E1") && !is_turtle_double("1E"));
+    }
+    #[test]
+    fn xml_names() {
+        assert!(is_ncname("hasName") && is_ncname("_x") && is_ncname("näme") && is_ncname("a-b.c"));
+        assert!(!is_ncname("") && !is_ncname("2024") && !is_ncname("a:b") && !is_ncname("-a"));
+        fn split(iri: &str) -> Option<(&str, &str)> {
+            ncname_suffix_start(iri).map(|i| iri.split_at(i))
+        }
+        assert_eq!(split("urn:x:hasName"), Some(("urn:x:", "hasName")));
+        assert_eq!(
+            split("http://example.org/2024Revenue"),
+            Some(("http://example.org/2024", "Revenue"))
+        );
+        assert_eq!(
+            split("http://example.org/näme"),
+            Some(("http://example.org/", "näme"))
+        );
+        assert_eq!(
+            split("http://example.org/a#b/c"),
+            Some(("http://example.org/a#b/", "c"))
+        );
+        assert_eq!(split("http://example.org/p/2024"), None);
+        assert_eq!(split("http://example.org/"), None);
     }
 }
