@@ -247,6 +247,35 @@ impl DataSetDb {
         }
     }
 
+    /// Refuse a `fromNamed` alias that spells, in any spelling, an address
+    /// another member answers to through the address index: its own address
+    /// (`"urn:fluree:L:main"` beside `L`), a pinned member's address without
+    /// the pin (`"L"` beside `L@t:5`), or a default-graph graph source's id.
+    /// `GRAPH <alias>` would read the aliased member while every other
+    /// spelling of that address reads the other one. An aliased member, or a
+    /// `from` member that is not a graph source, answers to no other spelling,
+    /// so an alias may spell its address.
+    pub(crate) fn refuse_aliases_spelling_members<'a>(
+        &self,
+        aliases: impl IntoIterator<Item = &'a str>,
+    ) -> crate::Result<()> {
+        if !matches!(self.spellings, Spellings::Addresses(_)) {
+            return Ok(());
+        }
+        for alias in aliases {
+            let member = match self.spelled(alias) {
+                Spelled::Nothing => continue,
+                Spelled::Member(member) => member,
+                Spelled::Ambiguous(members) => Arc::clone(&members[0]),
+            };
+            return Err(crate::ApiError::invalid_query(format!(
+                "alias '{alias}' spells an address member '{member}' answers to; \
+                 choose an alias that spells no member's address"
+            )));
+        }
+        Ok(())
+    }
+
     /// What `name`, read as another spelling of a member's name, reaches.
     fn spelled(&self, name: &str) -> Spelled<'_> {
         match &self.spellings {

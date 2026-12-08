@@ -4660,10 +4660,16 @@ async fn a_graph_name_two_members_claim_is_refused() {
 
 /// A JSON-LD alias that spells an address another member answers to is
 /// refused, however it spells it: the member's address (`"urn:fluree:sp:main"`
-/// beside `"sp"`), or a pinned member's address without its pin (`"sp"` beside
-/// `"sp@t:1"`). Every other spelling of that address reaches the member, so
-/// the alias would make two spellings of one address read two members. (An
-/// alias written exactly as a member is refused already.)
+/// beside `"sp"`, `"sp@t:1"` beside `{"@id": "sp", "t": 1}`), or a pinned
+/// member's address without its pin (`"sp"` beside `"sp@t:1"`). Every other
+/// spelling of that address reaches the member, so the alias would make two
+/// spellings of one address read two members. (An alias written exactly as a
+/// member is refused already.)
+///
+/// Only a member the address index holds answers to another spelling: one in
+/// `fromNamed` without an alias (or a graph source in the default graph). An
+/// alias spelling an aliased member's address, or a `from` member's, names one
+/// member and is kept, as it always was.
 #[tokio::test]
 async fn an_alias_spelling_another_members_address_is_refused() {
     assert_index_defaults();
@@ -4682,6 +4688,17 @@ async fn an_alias_spelling_another_members_address_is_refused() {
             json!([{"@id": "sp:dev", "alias": "sp@t:1"}, "sp:main@t:1"]),
             "sp:main@t:1",
         ),
+        (
+            json!([{"@id": "sp:dev", "alias": "sp@t:1"}, {"@id": "sp", "t": 1}]),
+            "sp",
+        ),
+        (
+            json!([
+                {"@id": "sp:dev", "alias": "sp#http://ex.org/g"},
+                {"@id": "sp:main", "graph": "http://ex.org/g"}
+            ]),
+            "sp:main",
+        ),
     ] {
         let query = json!({
             "@context": {"schema": "http://schema.org/"},
@@ -4698,20 +4715,47 @@ async fn an_alias_spelling_another_members_address_is_refused() {
         );
     }
 
-    // An alias spelling its own member's address names one member.
-    let query = json!({
-        "@context": {"schema": "http://schema.org/"},
-        "fromNamed": {"sp": {"@id": "sp:main@t:1"}},
-        "select": ["?name"],
-        "where": [["graph", "sp", {"@id": "?s", "schema:name": "?name"}]]
-    });
-    let rows = fluree
-        .query_from()
-        .jsonld(&query)
-        .execute_formatted()
-        .await
-        .unwrap_or_else(|e| panic!("{query}: {e}"));
-    assert_eq!(rows, json!([["Alice"]]), "{query}");
+    // Kept: an alias spelling its own member's address, an aliased member's
+    // address (which answers to its alias only), a `from` member's, or another
+    // time of a member's address. Each alias reads its own member.
+    for (dataset, alias, expected) in [
+        (
+            json!({"fromNamed": {"sp": {"@id": "sp:main@t:1"}}}),
+            "sp",
+            json!([["Alice"]]),
+        ),
+        (
+            json!({"fromNamed": {"cur": {"@id": "sp:main"}, "sp": {"@id": "sp:main@t:1"}}}),
+            "sp",
+            json!([["Alice"]]),
+        ),
+        (
+            json!({"from": "sp:main", "fromNamed": {"sp": {"@id": "sp:main@t:1"}}}),
+            "sp",
+            json!([["Alice"]]),
+        ),
+        (
+            json!({"fromNamed": [{"@id": "sp:main@t:1", "alias": "sp@t:2"}, "sp"]}),
+            "sp@t:2",
+            json!([["Alice"]]),
+        ),
+    ] {
+        let mut query = json!({
+            "@context": {"schema": "http://schema.org/"},
+            "select": ["?name"],
+            "where": [["graph", alias, {"@id": "?s", "schema:name": "?name"}]]
+        });
+        for (key, value) in dataset.as_object().unwrap() {
+            query[key] = value.clone();
+        }
+        let rows = fluree
+            .query_from()
+            .jsonld(&query)
+            .execute_formatted()
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert_eq!(rows, expected, "{query}");
+    }
 }
 
 /// The within-ledger twin: a view's SPARQL `FROM NAMED` names graphs of its

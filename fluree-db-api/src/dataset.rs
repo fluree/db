@@ -417,15 +417,6 @@ impl GraphSource {
         })
     }
 
-    /// The address the member's text as written spells, pin included, when it
-    /// names one. The parsed reference holds no pin (the member's time does,
-    /// and a `t` key or a host's snapshot may set that time without the text
-    /// spelling it), so the text is read again for the pin it spells.
-    pub(crate) fn written_address(&self) -> Option<LedgerRef> {
-        self.address()?;
-        LedgerRef::parse(self.written()).ok()
-    }
-
     /// Whether this member and `other` are one member: neither has an alias,
     /// and both read one address at one time under one per-source policy,
     /// however each spells it (`FROM NAMED <L@t:2> FROM NAMED <L:main@t:2>`,
@@ -1297,13 +1288,10 @@ fn parse_source_policy_override(
 /// (across both 'from' and 'fromNamed'), return an error."
 ///
 /// Also validates that an alias does not collide with another member's text as
-/// written, since a member without an alias is known by that text, nor spell
-/// an address another member answers to any other way: that member's address
-/// (`"L"` or `"urn:fluree:L:main"` beside a member written `L:main`), or, for a
-/// pinned named member with no alias, its address without the pin (`"L"`
-/// beside `L@t:2`). Every spelling of such an address reaches that member, so
-/// the alias would make two spellings of one address name two members. An
-/// alias spelling its own member's address names one member and stays.
+/// written, since a member without an alias is known by that text. An alias
+/// spelling another member's address some other way is refused when the
+/// dataset is built ([`crate::view::DataSetDb::refuse_aliases_spelling_members`]),
+/// where the address each member answers to is known.
 fn validate_alias_uniqueness(spec: &DatasetSpec) -> Result<(), DatasetParseError> {
     use std::collections::HashSet;
 
@@ -1313,44 +1301,6 @@ fn validate_alias_uniqueness(spec: &DatasetSpec) -> Result<(), DatasetParseError
             if !all_keys.insert(alias) {
                 return Err(DatasetParseError::DuplicateAlias(alias.to_string()));
             }
-        }
-    }
-
-    // The addresses each member answers to besides its text as written.
-    let answers_to: Vec<(Option<LedgerRef>, Option<LedgerRef>)> = spec
-        .sources()
-        .enumerate()
-        .map(|(i, source)| {
-            let unpinned = (i >= spec.default_graphs.len())
-                .then(|| source.name_address())
-                .flatten()
-                .filter(|address| address.at().is_some())
-                .map(LedgerRef::without_at);
-            (source.written_address(), unpinned)
-        })
-        .collect();
-    for (i, source) in spec.sources().enumerate() {
-        let Some(alias) = source.alias() else {
-            continue;
-        };
-        let Ok(spelled) = LedgerRef::parse(alias) else {
-            continue;
-        };
-        let other =
-            spec.sources()
-                .zip(&answers_to)
-                .enumerate()
-                .find(|(j, (_, (written, unpinned)))| {
-                    *j != i
-                        && (written.as_ref() == Some(&spelled)
-                            || unpinned.as_ref() == Some(&spelled))
-                });
-        if let Some((_, (other, _))) = other {
-            return Err(DatasetParseError::InvalidGraphSource(format!(
-                "alias '{alias}' spells an address member '{}' answers to; choose an alias \
-                 that spells no member's address",
-                other.written()
-            )));
         }
     }
     Ok(())
@@ -2754,67 +2704,6 @@ mod tests {
         );
         let err = result.unwrap_err();
         assert!(matches!(err, DatasetParseError::DuplicateAlias(ref a) if a == "ledger1:main"));
-    }
-
-    /// An alias spelling an address another member answers to is refused
-    /// however it spells it; one spelling its own member's address, an
-    /// aliased member's address without its pin, or another time, is kept.
-    #[test]
-    fn test_alias_spelling_another_members_address_error() {
-        for (from, from_named, member) in [
-            (
-                json!(null),
-                json!([{"@id": "other", "alias": "mydb"}, "mydb:main"]),
-                "mydb:main",
-            ),
-            (
-                json!(null),
-                json!([{"@id": "other", "alias": "urn:fluree:mydb:main"}, "mydb"]),
-                "mydb",
-            ),
-            (
-                json!(null),
-                json!([{"@id": "other", "alias": "mydb:main@t:1"}, "mydb@t:1"]),
-                "mydb@t:1",
-            ),
-            // A pinned member answers to its address without the pin.
-            (
-                json!(null),
-                json!([{"@id": "other", "alias": "mydb"}, "mydb@t:1"]),
-                "mydb@t:1",
-            ),
-            // A `from` member's text counts, as it does for the text check.
-            (
-                json!("mydb:main"),
-                json!({"mydb": {"@id": "other"}}),
-                "mydb:main",
-            ),
-        ] {
-            let mut query = json!({"fromNamed": from_named, "select": ["?s"]});
-            if !from.is_null() {
-                query["from"] = from;
-            }
-            let err = DatasetSpec::from_json(&query).expect_err(&query.to_string());
-            assert!(
-                err.to_string()
-                    .contains(&format!("spells an address member '{member}' answers to")),
-                "{query}: {err}"
-            );
-        }
-
-        for from_named in [
-            json!({"mydb": {"@id": "mydb:main@t:1"}}),
-            json!({"old": {"@id": "mydb@t:1"}, "mydb": {"@id": "mydb:main"}}),
-            json!([{"@id": "other", "alias": "mydb@t:2"}, "mydb@t:1"]),
-            json!([{"@id": "other", "alias": "products"}, "mydb:main"]),
-        ] {
-            let query = json!({"fromNamed": from_named, "select": ["?s"]});
-            assert!(
-                DatasetSpec::from_json(&query).is_ok(),
-                "{query}: {:?}",
-                DatasetSpec::from_json(&query).err()
-            );
-        }
     }
 
     #[test]

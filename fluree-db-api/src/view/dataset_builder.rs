@@ -116,9 +116,13 @@ macro_rules! build_dataset_view_from_spec {
                             gs_id.as_ref(),
                         ))
                     }));
-            Ok(dataset_db
-                .named_by_address(named_by_address)
-                .with_model_heads(loads.model_heads()))
+            let dataset_db = dataset_db.named_by_address(named_by_address);
+            dataset_db.refuse_aliases_spelling_members(
+                spec.named_graphs
+                    .iter()
+                    .filter_map(dataset::GraphSource::alias),
+            )?;
+            Ok(dataset_db.with_model_heads(loads.model_heads()))
         }
     }};
 }
@@ -422,6 +426,54 @@ mod tests {
             assert_eq!(err.status_code(), 400, "{iri}: {err}");
             assert!(err.to_string().contains("no target"), "{iri}: {err}");
         }
+    }
+
+    /// A `fromNamed` alias spelling a default-graph graph source's id, in any
+    /// spelling, is refused: the graph source is a member named by its id,
+    /// which every spelling of that id reaches, so the alias would make two
+    /// spellings of one id read two members. Beside a `from` ledger that is
+    /// no graph source, an alias spelling its address names one member and is
+    /// kept, as before.
+    #[cfg(feature = "iceberg")]
+    #[tokio::test]
+    async fn an_alias_spelling_a_default_graph_sources_id_is_refused() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        fluree.create_ledger("plain").await.unwrap();
+        let config =
+            crate::R2rmlCreateConfig::new_direct("gs-a", "s3://bucket/wh/table", "mapping")
+                .to_iceberg_gs_config("mapping-address")
+                .to_json()
+                .unwrap();
+        fluree
+            .publisher()
+            .unwrap()
+            .publish_graph_source(
+                "gs-a",
+                "main",
+                fluree_db_nameservice::GraphSourceType::Iceberg,
+                &config,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        for alias in ["gs-a", "urn:fluree:gs-a:main"] {
+            let spec = DatasetSpec::new()
+                .with_default(source("gs-a:main"))
+                .with_named(source("plain:main").with_alias(alias));
+            let err = fluree.build_dataset_view(&spec).await.unwrap_err();
+            assert_eq!(err.status_code(), 400, "{alias}: {err}");
+            assert!(
+                err.to_string()
+                    .contains("spells an address member 'gs-a:main' answers to"),
+                "{alias}: {err}"
+            );
+        }
+
+        let spec = DatasetSpec::new()
+            .with_default(source("plain:main"))
+            .with_named(source("gs-a:main").with_alias("plain"));
+        fluree.build_dataset_view(&spec).await.unwrap();
     }
 
     /// [`Fluree::build_dataset_view`], with the model ledger's override control

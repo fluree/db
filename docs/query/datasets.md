@@ -320,7 +320,7 @@ In this example, both ledgers have a graph with the same IRI (`http://example.or
 **Validation Rules:**
 - Aliases must be unique across the entire dataset (both `from` and `fromNamed`)
 - Aliases cannot collide with identifiers (the `@id` values)
-- Aliases cannot spell, in any spelling, an address another member answers to: `"mydb"` or `"urn:fluree:mydb:main"` beside a `mydb:main` member, or `"mydb"` beside `mydb@t:5`. Every spelling of a member's address reaches that member, so such an alias would make two spellings of one address read two members. An alias may spell its own member's address.
+- A `fromNamed` alias cannot spell, in any spelling, an address another member answers to: `"mydb"` or `"urn:fluree:mydb:main"` beside a `mydb:main` member without an alias, or `"mydb"` beside `mydb@t:5`. Every spelling of such a member's address reaches it, so the alias would make two spellings of one address read two members. The members that answer to another spelling are the `fromNamed` members without an alias, and a graph source in the default graph; an alias may spell the address of its own member, of an aliased member, or of a `from` ledger.
 - Duplicate aliases will cause an error
 
 Members without aliases that read one address at one time under one policy are one member, however each `@id` spells it: `["mydb@t:5", "mydb:main@t:5"]` holds one member, named `mydb@t:5`.
@@ -593,7 +593,7 @@ Query multiple ledgers at the same point in time:
 |-------|-------|------------|
 | Duplicate alias | Same `alias` used twice in dataset spec | Use unique aliases for each source |
 | Alias collision | `alias` matches an existing `@id` | Choose a different alias name |
-| Alias spells a member's address | `alias` is another spelling of an address another member answers to (`mydb` beside `mydb:main` or `mydb@t:5`) | Choose an alias that spells no member's address |
+| Alias spells a member's address | A `fromNamed` alias is another spelling of an address another member answers to (`mydb` beside a `mydb:main` or `mydb@t:5` member without an alias) | Choose an alias that spells no member's address |
 | Ambiguous graph name | A `GRAPH` name could mean two or more named members: two pins of one ledger claim it without a time (`GRAPH <mydb>` over `mydb@t:5` and `mydb@t:7`), or two members spell one address with different times or policies | Name one member as the dataset clause wrote it (`GRAPH <mydb@t:5>`), or give the members aliases |
 | Ambiguous graph selector | Both `#txn-meta` fragment AND `graph` field specified | Use only one method |
 | Unknown ledger | Ledger reference not found | Verify ledger exists and is accessible |
