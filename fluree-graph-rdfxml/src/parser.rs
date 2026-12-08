@@ -286,6 +286,14 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
         if !self.seen_root {
             return Err(self.syntax("the document has no root element".to_string()));
         }
+        // A document cut off mid-element would otherwise yield what was read
+        // before the cut, and a sync would retract everything after it.
+        if !self.stack.is_empty() {
+            return Err(self.syntax(format!(
+                "the document ends with {} element(s) still open; is it truncated?",
+                self.stack.len()
+            )));
+        }
         Ok(())
     }
 

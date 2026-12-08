@@ -279,3 +279,29 @@ fn literals_follow_xml_lang_and_datatype_scoping() {
                 .is_some_and(|(_, dt, _)| dt.as_iri() == "http://www.w3.org/2001/XMLSchema#integer")
     }));
 }
+
+/// A document cut off before its elements close is an error, not the
+/// statements read before the cut.
+#[test]
+fn a_truncated_document_is_an_error() {
+    let head = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                xmlns:ex=\"http://example.org/\">\n\
+                <rdf:Description rdf:about=\"http://example.org/s\"><ex:p>v</ex:p>";
+    for doc in [
+        head.to_string(),
+        format!("{head}</rdf:Description>"),
+        format!("{head}\n<ex:q>"),
+    ] {
+        let err = read_err(&doc);
+        assert!(err.to_string().contains("truncated"), "{doc}: {err}");
+        assert_eq!(err.line(), doc.lines().count(), "{doc}: {err}");
+    }
+    // The whole document reads.
+    let g = read(&format!("{head}</rdf:Description></rdf:RDF>"));
+    assert!(has(
+        &g,
+        "http://example.org/s",
+        "http://example.org/p",
+        &Term::string("v")
+    ));
+}
