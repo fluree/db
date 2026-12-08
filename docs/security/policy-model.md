@@ -324,7 +324,7 @@ Each request can supply these `opts` fields (JSON-LD form). Over SPARQL, the equ
 | `opts` field | HTTP header | Description |
 |--------------|-------------|-------------|
 | `identity` | `fluree-identity` | IRI of an identity entity. Drives `f:policyClass` discovery and binds `?$identity`. |
-| `policy-class` | `fluree-policy-class` | Class IRI(s) to load stored policies by. Repeated header or comma-separated. |
+| `policy-class` | `fluree-policy-class` | Class IRI(s) to load stored policies by. Repeated header or comma-separated. A class no stored policy has at the read's `t` selects none and `default-allow` decides; that includes a class whose namespace the ledger has not seen, or had not yet seen at a pinned `t`. A blank class is a 400. |
 | `policy-values` | `fluree-policy-values` | JSON object of additional `?$var` bindings injected into every policy's `f:query`. |
 | `policy` | `fluree-policy` | Inline policy array (full JSON-LD). |
 | `default-allow` | `fluree-default-allow` | `true` / `false`. Fallback decision for flakes that no policy targets. |

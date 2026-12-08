@@ -1638,18 +1638,28 @@ fn resolve_identity_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Result<S
     })
 }
 
-/// Resolve a policy class IRI **strictly**.
+/// Resolve a policy class IRI to the Sid the write path stores it under.
 ///
-/// Server-level policy defaults (and query `opts.policy-class`) should not silently
-/// fall back to EMPTY namespace encoding, because that would make the class lookup
-/// a no-op and effectively disable policy enforcement. Once the namespace table is
-/// full, every IRI encodes as the write path stores it, so a stored class is found;
-/// a class no stored policy has loads none, as a misspelled class under a prefix
-/// with a code does, and `default-allow` governs.
+/// The class lookup is a query, so the class encodes as queries encode IRIs
+/// ([`resolve_iri_to_sid`]): an IRI whose prefix has no code while the
+/// namespace table has room falls back to the EMPTY namespace with the full
+/// IRI as its name. No stored subject has that Sid unless the write path
+/// stored the same IRI there (a bare name, which has the empty prefix), so a
+/// class in a namespace this snapshot has not seen, whether its namespace
+/// arrives in a later commit (a read pinned before it) or never, has no
+/// members and selects no policies. That is what a class under a known prefix
+/// that no policy has selects, and what every unknown class selects once the
+/// table is full. `default-allow` then decides; a request that names a class
+/// still carries explicit policy input, so an unset default denies.
+///
+/// A blank IRI names no class at all, which is the caller's error.
 fn resolve_policy_class_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Result<Sid> {
-    snapshot
-        .encode_iri_strict(iri)
-        .ok_or_else(|| ApiError::query(format!("Failed to resolve IRI '{iri}' for policy-class")))
+    if iri.trim().is_empty() {
+        return Err(ApiError::invalid_query(
+            "policy-class must be a non-empty IRI",
+        ));
+    }
+    resolve_iri_to_sid(snapshot, iri)
 }
 
 /// Resolve a system vocabulary IRI **strictly**.

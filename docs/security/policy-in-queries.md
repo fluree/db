@@ -242,6 +242,7 @@ Policy evaluation honors the query's `t`. When you query `--at` a past `t`:
 
 - The policy set itself is resolved at that `t` (so retired policies still apply when you time-travel back to when they were live).
 - Identity attributes used in `f:query` are evaluated at that `t`.
+- A `policy-class` with no policies at that `t`, including one whose namespace the ledger first saw later, selects none there, and `default-allow` decides.
 
 This makes audit-style queries — *"What could Alice see on 2024-06-15?"* — directly expressible:
 
