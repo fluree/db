@@ -27,6 +27,7 @@
 
 use crate::dataset::{DataSet, GraphRef, MemberKind};
 use crate::stats_cache::cached_stats_view_for_db;
+use fluree_db_core::stats_view::ValueCountsByPredicate;
 use fluree_db_core::{
     FlakeValue, GraphDbRef, GraphScopeStats, LedgerSnapshot, PropertyStatData, Sid,
     StatsIriEncoder, StatsView,
@@ -354,9 +355,15 @@ impl CacheKey {
 /// The last few datasets' statistics, most recent last. Member views are
 /// rebuilt when their ledger changes, so an entry is reused exactly while
 /// every member is unchanged; re-keying a ledger's view on every query would
-/// cost the size of its class table. Held by what the views weigh, counting
-/// the member views an entry keeps alive: a composite over
-/// [`DatasetStatsCache::MAX_BYTES`] is built per query instead.
+/// cost the size of its class table.
+///
+/// Weighed by what an entry alone holds ([`owned_bytes`]): the composite's own
+/// copy of the default graph's view and the scope views built for it, each
+/// counted once. The primary's and the members' views are not counted: they
+/// are the stats cache's, and an entry keeps one alive only while the stats
+/// cache does too ([`prune_unreachable`]). Together the entries stay within
+/// [`DatasetStatsCache::MAX_BYTES`], and a composite heavier than that alone is
+/// built per query instead.
 struct DatasetStatsCache {
     slots: parking_lot::Mutex<Vec<CacheSlot>>,
     capacity: usize,
@@ -389,6 +396,7 @@ impl DatasetStatsCache {
     ) -> Arc<StatsView> {
         {
             let mut slots = self.slots.lock();
+            prune_unreachable(&mut slots);
             if let Some(pos) = slots.iter().position(|slot| slot.key.same(&key)) {
                 let hit = slots.remove(pos);
                 let view = Arc::clone(&hit.view);
@@ -397,7 +405,7 @@ impl DatasetStatsCache {
             }
         }
         let view = build();
-        let bytes = key.bytes() + composite_bytes(&view);
+        let bytes = owned_bytes(&view, &key);
         if bytes > self.max_bytes {
             return view;
         }
@@ -415,31 +423,100 @@ impl DatasetStatsCache {
     }
 }
 
-/// A composite view's own weight: its default-graph maps and its scopes'.
-fn composite_bytes(view: &StatsView) -> usize {
-    let scopes = view.graph_scopes.as_deref().map_or(0, |scopes| {
-        scopes
-            .named
-            .values()
-            .chain(scopes.any_named.iter())
-            .map(|scope| scope.byte_size())
+/// What a composite built for `key` holds that nothing else does: its copy of
+/// the default graph's view, and each scope view it built (a member's view
+/// re-keyed, a merge), counted once however many names share it. A scope that
+/// is one of the key's views is not counted.
+fn owned_bytes(view: &StatsView, key: &CacheKey) -> usize {
+    let mut counted: Vec<*const StatsView> = key.views().map(Arc::as_ptr).collect();
+    // Value tables a built view shares with a key view are the stats cache's.
+    let mut tables: Vec<*const ValueCountsByPredicate> = key
+        .views()
+        .filter_map(|v| v.value_counts.as_ref().map(Arc::as_ptr))
+        .collect();
+    let mut bytes = view.byte_size() + unweighed_bytes(view, &mut tables);
+    if let Some(scopes) = view.graph_scopes.as_deref() {
+        for scope in scopes.named.values().chain(scopes.any_named.iter()) {
+            let at = Arc::as_ptr(scope);
+            if !counted.contains(&at) {
+                counted.push(at);
+                bytes += scope.byte_size() + unweighed_bytes(scope, &mut tables);
+            }
+        }
+    }
+    bytes
+}
+
+/// What [`StatsView::byte_size`] leaves out of a view this cache builds: the
+/// ref-only flags and link counts it holds, and its value tables unless they
+/// are in `tables` already (counted, or the stats cache's), an estimate like
+/// `byte_size`'s.
+fn unweighed_bytes(view: &StatsView, tables: &mut Vec<*const ValueCountsByPredicate>) -> usize {
+    use std::mem::size_of;
+    let flags = view
+        .property_ref_only
+        .keys()
+        .map(|sid| size_of::<u16>() + sid.name.len() + size_of::<bool>())
+        .sum::<usize>()
+        + view
+            .property_ref_only_by_iri
+            .keys()
+            .map(|iri| iri.len() + size_of::<bool>())
+            .sum::<usize>();
+    let links = view.links.as_ref().map_or(0, |links| {
+        links
+            .keys()
+            .map(|sid| size_of::<u16>() + sid.name.len() + size_of::<u64>())
             .sum()
     });
-    view.byte_size() + scopes
+    let values = match view.value_counts.as_ref() {
+        Some(own) if !tables.contains(&Arc::as_ptr(own)) => {
+            tables.push(Arc::as_ptr(own));
+            own.iter()
+                .map(|(p, counts)| {
+                    size_of::<u16>()
+                        + p.name.len()
+                        + counts.len() * (size_of::<FlakeValue>() + size_of::<u64>())
+                })
+                .sum()
+        }
+        _ => 0,
+    };
+    flags + links + values
+}
+
+/// Drop the entries no query can reach again: those naming a view nothing
+/// outside this cache holds. A caller presents the views the stats cache hands
+/// it, so once the stats cache has let one go no key can name it again (a view
+/// built anew is another allocation, and this one's address is not reused
+/// while it is held here). Dropping the entry releases the view, so the cache
+/// never keeps a view alive past the stats cache's own budget.
+fn prune_unreachable(slots: &mut Vec<CacheSlot>) {
+    let mut held: HashMap<*const StatsView, usize> = HashMap::new();
+    for slot in slots.iter() {
+        let scopes = slot.view.graph_scopes.as_deref();
+        let inside = scopes.into_iter().flat_map(|scopes| {
+            std::iter::once(&scopes.primary)
+                .chain(scopes.named.values())
+                .chain(scopes.any_named.iter())
+        });
+        for view in slot.key.views().chain(inside) {
+            *held.entry(Arc::as_ptr(view)).or_default() += 1;
+        }
+    }
+    slots.retain(|slot| {
+        slot.key
+            .views()
+            .all(|view| Arc::strong_count(view) > held[&Arc::as_ptr(view)])
+    });
 }
 
 impl CacheKey {
-    /// The weight of the member views an entry keeps alive.
-    fn bytes(&self) -> usize {
-        let members = self
-            .default
-            .iter()
-            .flatten()
-            .chain(self.named.iter().filter_map(|(_, view)| view.as_ref()));
+    /// Every view the key names, the primary's first.
+    fn views(&self) -> impl Iterator<Item = &Arc<StatsView>> {
         std::iter::once(&self.primary)
-            .chain(members)
-            .map(|view| view.byte_size())
-            .sum()
+            .chain(self.default.iter().flatten())
+            .chain(self.named.iter().filter_map(|(_, view)| view.as_ref()))
     }
 }
 
@@ -518,6 +595,178 @@ mod tests {
         bare.get_or_build(key(&primary, &[]), build);
         assert_eq!(built.get(), 5);
         assert!(bare.slots.lock().is_empty());
+    }
+
+    /// A primary view near the budget still caches. An entry holds two copies
+    /// of it of its own: the default graph's, and the merge `GRAPH ?g` reads.
+    /// It counts those, and nothing for the views the stats cache holds (the
+    /// primary, named by the key three times and by two scopes, and the
+    /// member). Counted once per mention it weighed seven copies and was
+    /// rebuilt, a deep clone and every member's re-keying, on every query.
+    #[test]
+    fn a_large_primary_caches_and_is_cloned_once() {
+        let primary_snapshot = snapshot("primary:main", &[(500, NS)]);
+        let other_snapshot = snapshot("other:main", &[(700, NS)]);
+        let mut primary = StatsView::default();
+        for i in 0..20_000 {
+            primary
+                .properties
+                .insert(Sid::new(500, format!("p{i}").as_str()), property(10));
+        }
+        let primary = Arc::new(primary);
+        let mut labels = StatsView::default();
+        labels
+            .properties
+            .insert(Sid::new(700, "label"), property(40));
+        let labels = Arc::new(labels);
+        let budget = 3 * primary.byte_size();
+
+        let kept = cache(64, budget);
+        let builds = std::cell::Cell::new(0);
+        for _ in 0..3 {
+            let default = [Some(Member {
+                view: Arc::clone(&primary),
+                snapshot: &primary_snapshot,
+            })];
+            let named = [
+                (
+                    Arc::<str>::from("labels"),
+                    Some(Member {
+                        view: Arc::clone(&labels),
+                        snapshot: &other_snapshot,
+                    }),
+                ),
+                (
+                    Arc::<str>::from("primary"),
+                    Some(Member {
+                        view: Arc::clone(&primary),
+                        snapshot: &primary_snapshot,
+                    }),
+                ),
+            ];
+            let key = CacheKey {
+                primary: Arc::clone(&primary),
+                default: default
+                    .iter()
+                    .map(|m| m.as_ref().map(|m| Arc::clone(&m.view)))
+                    .collect(),
+                named: named
+                    .iter()
+                    .map(|(n, m)| (Arc::clone(n), m.as_ref().map(|m| Arc::clone(&m.view))))
+                    .collect(),
+                enumerated: 2,
+            };
+            kept.get_or_build(key, || {
+                builds.set(builds.get() + 1);
+                Arc::new(build(&primary_snapshot, &primary, &default, &named, 2))
+            });
+        }
+        assert_eq!(builds.get(), 1, "built once, then served from the cache");
+        let slots = kept.slots.lock();
+        let held: usize = slots.iter().map(|slot| slot.bytes).sum();
+        assert!(
+            held >= 2 * primary.byte_size() && held <= budget,
+            "the entry counts its own two copies once each: {held} of {budget}"
+        );
+    }
+
+    /// Value tables are weighed where an entry built them (a member's re-keyed
+    /// tables), and not where it shares the stats cache's (the primary's,
+    /// which the default graph's copy points at).
+    #[test]
+    fn value_tables_are_weighed_where_built() {
+        let primary_snapshot = snapshot("primary:main", &[(500, NS)]);
+        let other_snapshot = snapshot("other:main", &[(700, NS)]);
+        let tables = |ns: u16| {
+            Arc::new(HashMap::from([(
+                Sid::new(ns, "kind"),
+                (0..1_000)
+                    .map(|i| (FlakeValue::Long(i), 1))
+                    .collect::<HashMap<_, _>>(),
+            )]))
+        };
+        let mut primary = StatsView::default();
+        primary
+            .properties
+            .insert(Sid::new(500, "kind"), property(1_000));
+        primary.value_counts = Some(tables(500));
+        let primary = Arc::new(primary);
+        let mut labels = StatsView::default();
+        labels
+            .properties
+            .insert(Sid::new(700, "kind"), property(1_000));
+        labels.value_counts = Some(tables(700));
+        let labels = Arc::new(labels);
+        let member = |view: &Arc<StatsView>, snapshot| Member {
+            view: Arc::clone(view),
+            snapshot,
+        };
+        let weigh = |named: Vec<(Arc<str>, Option<Member<'_>>)>| {
+            let key = CacheKey {
+                primary: Arc::clone(&primary),
+                default: vec![Some(Arc::clone(&primary))],
+                named: named
+                    .iter()
+                    .map(|(n, m)| (Arc::clone(n), m.as_ref().map(|m| Arc::clone(&m.view))))
+                    .collect(),
+                enumerated: named.len(),
+            };
+            let default = [Some(member(&primary, &primary_snapshot))];
+            let view = build(&primary_snapshot, &primary, &default, &named, named.len());
+            owned_bytes(&view, &key)
+        };
+        let one_table = 1_000 * (std::mem::size_of::<FlakeValue>() + std::mem::size_of::<u64>());
+        let own = weigh(vec![(
+            Arc::from("self"),
+            Some(member(&primary, &primary_snapshot)),
+        )]);
+        let with_member = weigh(vec![(
+            Arc::from("labels"),
+            Some(member(&labels, &other_snapshot)),
+        )]);
+        assert!(own < one_table, "the primary's tables are shared: {own}");
+        assert!(
+            with_member >= own + one_table,
+            "the member's re-keyed tables are the entry's: {with_member} against {own}"
+        );
+    }
+
+    /// An entry whose views the stats cache has let go is dropped at the next
+    /// lookup, releasing them: views the budget does not count are never kept
+    /// alive by this cache alone. While the stats cache holds them, the entry
+    /// stays.
+    #[test]
+    fn an_entry_goes_when_the_stats_cache_lets_its_views_go() {
+        let primary = Arc::new(StatsView::default());
+        let labels = Arc::new(StatsView::default());
+        let composite = |primary: &Arc<StatsView>| {
+            Arc::new(StatsView {
+                graph_scopes: Some(Arc::new(GraphScopeStats {
+                    primary: Arc::clone(primary),
+                    named: HashMap::from([(Arc::from("self"), Arc::clone(primary))]),
+                    any_named: Some(Arc::clone(primary)),
+                })),
+                ..StatsView::default()
+            })
+        };
+        let kept = cache(64, usize::MAX);
+        kept.get_or_build(key(&primary, &[("labels", &labels)]), || {
+            composite(&primary)
+        });
+        let other = Arc::new(StatsView::default());
+        kept.get_or_build(key(&other, &[]), || composite(&other));
+        assert_eq!(
+            kept.slots.lock().len(),
+            2,
+            "both still held by their callers"
+        );
+
+        let released = Arc::downgrade(&primary);
+        drop(primary);
+        kept.get_or_build(key(&other, &[]), || composite(&other));
+        assert_eq!(kept.slots.lock().len(), 1, "the entry naming it is dropped");
+        assert!(released.upgrade().is_none(), "and the view is freed");
+        assert_eq!(Arc::strong_count(&labels), 1, "so is the member's");
     }
 
     /// Another ledger codes the same namespace differently, and holds one the
