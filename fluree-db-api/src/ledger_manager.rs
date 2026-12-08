@@ -1608,10 +1608,19 @@ async fn prefetch_novelty_dict_probes(
     store: &fluree_db_binary_index::BinaryIndexStore,
     novelty: &fluree_db_novelty::Novelty,
 ) {
+    prefetch_dict_probes(store, novelty.iter_flakes(fluree_db_core::IndexType::Post)).await;
+}
+
+/// The reverse-dict leaves `populate_dict_novelty_safe` probes for `flakes`.
+#[cfg(any(target_arch = "wasm32", feature = "residency"))]
+async fn prefetch_dict_probes<'a>(
+    store: &fluree_db_binary_index::BinaryIndexStore,
+    flakes: impl IntoIterator<Item = &'a fluree_db_core::Flake>,
+) {
     use fluree_db_core::FlakeValue;
     let mut subjects: Vec<(u16, &str)> = Vec::new();
     let mut strings: Vec<&str> = Vec::new();
-    for f in novelty.iter_flakes(fluree_db_core::IndexType::Post) {
+    for f in flakes {
         subjects.push((f.s.namespace_code, &f.s.name));
         match &f.o {
             FlakeValue::Ref(sid) => subjects.push((sid.namespace_code, &sid.name)),
@@ -3681,6 +3690,35 @@ impl LedgerManager {
                     view.snapshot.read_class_tables(&dropped).await;
                 }
 
+                // Registering the commits' terms probes the index's
+                // dictionaries, sync and under the lock: fetch those leaves
+                // first, as a load does. Each commit registers its metadata
+                // flakes too, whose commit ids and addresses are new strings.
+                #[cfg(any(target_arch = "wasm32", feature = "residency"))]
+                {
+                    let view = handle.snapshot().await;
+                    let store = view
+                        .snapshot
+                        .range_provider
+                        .as_ref()
+                        .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
+                        .map(|brp| Arc::clone(brp.store()));
+                    if let Some(store) = store {
+                        let meta: Vec<fluree_db_core::Flake> = commits
+                            .iter()
+                            .flat_map(|c| {
+                                fluree_db_novelty::generate_commit_flakes(
+                                    c,
+                                    &ledger_id_canonical,
+                                    c.t,
+                                )
+                            })
+                            .collect();
+                        let flakes = commits.iter().flat_map(|c| c.flakes.iter());
+                        prefetch_dict_probes(&store, flakes.chain(meta.iter())).await;
+                    }
+                }
+
                 #[cfg(any(target_arch = "wasm32", feature = "residency"))]
                 let translation_prefetch: Option<(
                     Arc<fluree_db_binary_index::BinaryIndexStore>,
@@ -3770,14 +3808,25 @@ impl LedgerManager {
                     // mid-loop failure, or the live cached state is stranded with
                     // `range_provider == None` and silently loses overlay
                     // translation for this ledger until a reload.
+                    //
+                    // Each commit's terms are registered against the index's
+                    // dictionaries, as its commit registered them: a term the
+                    // index holds keeps its id.
                     let mut apply_err = None;
                     for commit in commits {
+                        use fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe;
+                        let store = provider_store.as_deref();
+                        let register =
+                            |dict: &mut fluree_db_core::DictNovelty,
+                             flakes: &[fluree_db_core::Flake]| {
+                                populate_dict_novelty_safe(dict, store, flakes)
+                            };
                         if let Err(e) = write_guard
                             .state_mut()
-                            .apply_single_commit(commit, &ledger_id_canonical)
+                            .apply_single_commit_registering(commit, &ledger_id_canonical, register)
                             .await
                         {
-                            apply_err = Some(ApiError::internal(format!("apply commit: {e}")));
+                            apply_err = Some(e);
                             break;
                         }
                     }
@@ -3820,8 +3869,18 @@ impl LedgerManager {
                             .await;
                     }
 
+                    // A failed apply can leave the cached state part-applied
+                    // (a registration read that failed after the commit's
+                    // flakes went in): replace it.
                     if let Some(e) = apply_err {
-                        return Err(e);
+                        tracing::warn!(
+                            alias = %input.ledger_id,
+                            error = %e,
+                            "incremental catch-up: apply failed, falling back to reload"
+                        );
+                        drop(write_guard);
+                        self.reload(&input.ledger_id).await?;
+                        return Ok(NotifyResult::Reloaded);
                     }
                 }
 
@@ -3946,7 +4005,6 @@ impl LedgerManager {
     /// Bring the cached `ledger_id` up to `t` if it is behind, or wait for
     /// the catch-up already in flight on it ([`Self::catch_up`]). Nothing
     /// when it is not cached. Best effort: `false` when it is still behind.
-    #[cfg(feature = "iceberg")]
     pub(crate) async fn catch_up_to(&self, ledger_id: &LedgerId, t: i64) -> Result<bool> {
         match self.ready_handle(ledger_id).await {
             Some(handle) => self.catch_up(&handle, Some(t)).await,
@@ -3986,7 +4044,7 @@ impl LedgerManager {
 // Tests
 // ============================================================================
 
-#[cfg(all(test, feature = "iceberg"))]
+#[cfg(test)]
 #[path = "../tests/support/recording_ns.rs"]
 #[allow(dead_code)]
 mod recording_ns;
@@ -4001,7 +4059,6 @@ mod tests {
 
     /// An instance whose cached copy of `ledger` is three commits behind one
     /// sharing its storage, the nameservice it reads, and the current `t`.
-    #[cfg(feature = "iceberg")]
     async fn instance_behind(
         ledger: &str,
     ) -> (
@@ -4031,7 +4088,6 @@ mod tests {
     /// Requests that find one cached ledger behind together catch it up once:
     /// one reads the record and applies its commits, and the rest wait for it
     /// and find the ledger caught up, rather than reload it.
-    #[cfg(feature = "iceberg")]
     #[tokio::test]
     async fn concurrent_requests_catch_a_ledger_up_once() {
         use super::recording_ns::Asked;

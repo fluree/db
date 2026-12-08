@@ -13,8 +13,8 @@
 //! that is already warm.
 //!
 //! Stored `f:rule` definitions are used throughout: query-time rules are
-//! stripped under any non-root policy, which would make a denied-head check
-//! pass for the wrong reason.
+//! refused under any non-root policy, so a denied-head check written with
+//! them would pass for the wrong reason.
 
 use crate::support::{
     genesis_ledger, instances_sharing_storage, normalize_rows, rebuild_and_publish_index,

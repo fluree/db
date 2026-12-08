@@ -2219,6 +2219,8 @@ fn lower_options(opts: &UnresolvedOptions) -> ReasoningConfig {
         modes: opts.reasoning.clone().unwrap_or_default(),
         schema_bundle: None,
         rules_source_g_id: None,
+        imported_rules: None,
+        under_view_policy: false,
     }
 }
 

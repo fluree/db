@@ -280,3 +280,72 @@ async fn dropped_constraints_model_fails_data_writes_closed_and_config_writes_co
         .await
         .expect("with uniqueness turned off, the data write commits");
 }
+
+/// A unique property whose namespace the data ledger first registers in the
+/// transaction being checked.
+#[tokio::test]
+async fn cross_ledger_unique_property_in_a_new_namespace() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let model_id = "test/cross-ledger-constraints/new-ns-model:main";
+    let constraints_graph_iri = "http://example.org/governance/constraints";
+    fluree
+        .stage_owned(genesis_ledger(&fluree, model_id).await)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+
+            GRAPH <{constraints_graph_iri}> {{
+                <http://contact.example/email> f:enforceUnique true .
+            }}
+        "
+        ))
+        .execute()
+        .await
+        .expect("seed M constraints graph");
+
+    let data_id = "test/cross-ledger-constraints/new-ns-data:main";
+    let config_iri = config_graph_iri(data_id);
+    let data = fluree
+        .stage_owned(genesis_ledger(&fluree, data_id).await)
+        .upsert_turtle(&format!(
+            r"
+            @prefix f:   <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+            GRAPH <{config_iri}> {{
+                <urn:cfg:main> rdf:type f:LedgerConfig .
+                <urn:cfg:main> f:transactDefaults <urn:cfg:transact> .
+                <urn:cfg:transact> f:uniqueEnabled true .
+                <urn:cfg:transact> f:constraintsSource <urn:cfg:constraints-ref> .
+                <urn:cfg:constraints-ref> rdf:type f:GraphRef ;
+                                          f:graphSource <urn:cfg:constraints-src> .
+                <urn:cfg:constraints-src> f:ledger <{model_id}> ;
+                                          f:graphSelector <{constraints_graph_iri}> .
+            }}
+        "
+        ))
+        .execute()
+        .await
+        .expect("seed D cross-ledger constraints config")
+        .ledger;
+
+    let err = fluree
+        .insert(
+            data,
+            &json!([
+                {"@id": "http://example.org/ns/alice", "http://contact.example/email": "a@example.com"},
+                {"@id": "http://example.org/ns/bob", "http://contact.example/email": "a@example.com"}
+            ]),
+        )
+        .await
+        .expect_err("one email on two subjects");
+    assert!(
+        matches!(
+            err,
+            fluree_db_api::ApiError::Transact(
+                fluree_db_transact::TransactError::UniqueConstraintViolation { .. }
+            )
+        ),
+        "expected UniqueConstraintViolation, got: {err:?}"
+    );
+}

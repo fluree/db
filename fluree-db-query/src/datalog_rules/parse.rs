@@ -54,17 +54,16 @@ pub fn parse_query_time_rule(
     snapshot: &LedgerSnapshot,
     index: usize,
 ) -> Result<DatalogRule> {
-    // The rule's `@id` names it in diagnostics; an unnamed rule gets its
-    // position.
+    let f_rule = json
+        .get("f:rule")
+        .or_else(|| json.get(fluree_vocab::fluree::RULE));
+    // The rule's `@id` names it; an unnamed rule gets its position.
     let rule_id = match json.get("@id").and_then(|v| v.as_str()) {
-        Some(id_str) => Sid::new(0, id_str),
+        Some(id) => Sid::new(0, query_time_rule_iri(id, json, f_rule)),
         None => Sid::new(0, format!("_:query_rule_{index}")),
     };
 
-    if let Some(f_rule) = json
-        .get("f:rule")
-        .or_else(|| json.get(fluree_vocab::fluree::RULE))
-    {
+    if let Some(f_rule) = f_rule {
         if let Some(source) = as_sparql_typed_value(f_rule) {
             return parse_sparql_rule(&rule_id, source, snapshot, RuleOrigin::QueryTime);
         }
@@ -88,6 +87,29 @@ pub fn parse_query_time_rule(
         &json.to_string(),
         RuleOrigin::QueryTime,
     )
+}
+
+/// The IRI a query-time rule's `@id` names: expanded against the rule's
+/// `@context` (the one beside the `@id`, or, for a stored-rule document that
+/// has none, the rule value's own). A stored rule is named by its subject's
+/// full IRI, and one IRI names one rule, so a compact `@id` has to be expanded
+/// to be found the same as the stored rule it names. An `@id` the context
+/// does not expand, or one beside a context that does not parse (which the
+/// rule is refused for where its body is parsed), stands as written.
+fn query_time_rule_iri(id: &str, json: &JsonValue, f_rule: Option<&JsonValue>) -> String {
+    let context_of = |value: &JsonValue| {
+        value
+            .get("@context")
+            .or_else(|| value.get("context"))
+            .cloned()
+    };
+    context_of(json)
+        .or_else(|| context_of(f_rule?.get("@value")?))
+        .and_then(|context| parse_context(&context).ok())
+        .map_or_else(
+            || id.to_string(),
+            |context| fluree_graph_json_ld::expand_iri_with_vocab(id, &context, false),
+        )
 }
 
 /// Where a rule came from, which decides how strictly ledger-state-dependent

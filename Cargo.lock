@@ -2767,7 +2767,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3363,11 +3363,11 @@ checksum = "8bf7cc16383c4b8d58b9905a8509f02926ce3058053c056376248d958c9df1e8"
 
 [[package]]
 name = "fluree-bench-alloc"
-version = "5.0.0"
+version = "5.0.2"
 
 [[package]]
 name = "fluree-bench-support"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "chrono",
  "rand 0.8.8",
@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-bench-virtual"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-api"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "apache-avro",
  "async-trait",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-binary-index"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3535,14 +3535,14 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-bolt"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "fluree-db-browser"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3570,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-cli"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "assert_cmd",
  "async-trait",
@@ -3645,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-connection"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3670,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-consensus"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -3704,7 +3704,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-core"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "bigdecimal 0.4.10",
@@ -3749,7 +3749,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-credential"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -3764,7 +3764,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-crypto"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-cypher"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "fluree-db-core",
  "fluree-db-query",
@@ -3799,20 +3799,28 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-delta"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
+ "chrono",
  "delta_kernel",
  "delta_kernel_default_engine",
+ "fluree-db-core",
  "fluree-db-iceberg",
  "fluree-db-tabular",
  "futures",
+ "jsonwebtoken",
  "lru 0.18.5",
+ "pem",
  "percent-encoding",
+ "rand 0.8.8",
  "reqwest 0.13.5",
+ "ring",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -3823,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-doc"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -3858,7 +3866,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-docs"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "pulldown-cmark",
  "rust-embed",
@@ -3869,7 +3877,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-erasure"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "bincode",
@@ -3886,7 +3894,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-graphql"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-graphql",
  "async-trait",
@@ -3902,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-iceberg"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "apache-avro",
  "arrow",
@@ -3945,7 +3953,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-indexer"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "bigdecimal 0.4.10",
@@ -3985,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-ledger"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "fluree-db-core",
@@ -4002,7 +4010,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-mcp"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "fluree-db-docs",
  "fluree-db-memory",
@@ -4015,7 +4023,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-memory"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "chrono",
  "fluree-db-api",
@@ -4037,7 +4045,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-nameservice"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "fluree-db-core",
@@ -4056,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-nameservice-sync"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -4085,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-novelty"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4104,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-ontology"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "csv",
  "fluree-doc-xlsx",
@@ -4122,7 +4130,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-peer"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4144,7 +4152,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-policy"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "fluree-db-core",
  "fluree-vocab",
@@ -4157,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-python"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4185,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-query"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "bigdecimal 0.4.10",
@@ -4241,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-r2rml"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "fluree-db-tabular",
@@ -4260,7 +4268,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-reasoner"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "bigdecimal 0.4.10",
@@ -4292,7 +4300,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-server"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "ahash",
  "async-trait",
@@ -4364,7 +4372,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-shacl"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "fluree-db-core",
@@ -4380,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-sparql"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "bigdecimal 0.4.10",
  "fluree-db-core",
@@ -4399,7 +4407,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-spatial"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "crc32fast",
@@ -4432,7 +4440,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-sql"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -4452,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-stats"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "fluree-db-tabular",
  "hex",
@@ -4464,7 +4472,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-storage-aws"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -4486,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-storage-ipfs"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "cid",
@@ -4504,14 +4512,14 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-tabular"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "fluree-db-transact"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "bigdecimal 0.4.10",
@@ -4553,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-db-wasm"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "console_error_panic_hook",
  "fluree-db-api",
@@ -4572,7 +4580,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-docx"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",
@@ -4582,7 +4590,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-email"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "cfb",
  "encoding_rs",
@@ -4593,7 +4601,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-html"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "encoding_rs",
  "fluree-doc-model",
@@ -4604,7 +4612,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-markdown"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "fluree-doc-html",
  "fluree-doc-model",
@@ -4614,7 +4622,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-model"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "serde",
  "serde_json",
@@ -4624,7 +4632,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-ooxml"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "fluree-doc-model",
  "quick-xml 0.36.2",
@@ -4634,8 +4642,9 @@ dependencies = [
 [[package]]
 name = "fluree-doc-pdf"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
+ "flate2",
  "fluree-doc-markdown",
  "fluree-doc-model",
  "fluree-doc-vision",
@@ -4643,6 +4652,7 @@ dependencies = [
  "hayro-interpret",
  "hayro-syntax",
  "kurbo",
+ "memchr",
  "png 0.17.16",
  "read-fonts",
  "rustc-hash",
@@ -4654,7 +4664,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-pptx"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",
@@ -4665,7 +4675,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-transcript"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "fluree-doc-model",
 ]
@@ -4673,7 +4683,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-vision"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "serde",
  "serde_json",
@@ -4682,7 +4692,7 @@ dependencies = [
 [[package]]
 name = "fluree-doc-xlsx"
 version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=8a6587629c922b1fcfc4b3f286f0022b5131469d#8a6587629c922b1fcfc4b3f286f0022b5131469d"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",
@@ -4691,7 +4701,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-graph-format"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "fluree-graph-ir",
  "fluree-graph-json-ld",
@@ -4707,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-graph-ir"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "fluree-vocab",
  "pretty_assertions",
@@ -4718,7 +4728,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-graph-json-ld"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "fluree-graph-ir",
  "fluree-vocab",
@@ -4734,7 +4744,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-graph-turtle"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "fluree-graph-ir",
  "fluree-test-support",
@@ -4750,7 +4760,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-raft-core"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -4771,7 +4781,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-search-httpd"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -4797,7 +4807,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-search-protocol"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4807,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-search-service"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "async-trait",
  "fluree-db-core",
@@ -4825,14 +4835,14 @@ dependencies = [
 
 [[package]]
 name = "fluree-sse"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "fluree-test-support"
-version = "5.0.0"
+version = "5.0.2"
 dependencies = [
  "toml",
  "tracing",
@@ -4840,7 +4850,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-vocab"
-version = "5.0.0"
+version = "5.0.2"
 
 [[package]]
 name = "fnv"
@@ -8194,9 +8204,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-binfmt"
-version = "3.0.5"
+version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d836c6ad82f4ced7c61d5feedf905a17780312e393aa681d29cc0bbc5131672b"
+checksum = "6b93e36f8e78ea163b0f69c84a2f858ba1c1be27676c2f8c44fda463cac353d1"
 dependencies = [
  "anyhow",
  "borsh",
@@ -8216,9 +8226,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-keccak"
-version = "4.0.6"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c731e12429eb4457e1ddc69c56ee7343a1e10b86e4aa55bc8f4d2b13734abb9"
+checksum = "1b7eacd7699646e47b0f4563304feb13ac5e4ea7ba9e48cf5f950328ded10035"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -8232,13 +8242,12 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-recursion"
-version = "4.0.5"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40dd640122abcc67d4d4e4f055c68cbc3ad2efb8589c65c2b23d354632971b60"
+checksum = "7669f85fd71e871d4de56bdd5964e951132b4e0be39846982fd8517ee66678a9"
 dependencies = [
  "anyhow",
  "bytemuck",
- "hex",
  "metal",
  "risc0-core",
  "risc0-zkp",
@@ -8247,9 +8256,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-rv32im"
-version = "4.0.5"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb11231aa4b74bcc0c8d16597893fbd7ea6f6a9ebbc35e16bfd06b467c7ee104"
+checksum = "22ba1052a54888200a31d104e1c560ef6d95965ab8eb801cfa3a3e534b90dca7"
 dependencies = [
  "anyhow",
  "bit-vec",
@@ -8275,9 +8284,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-groth16"
-version = "3.0.5"
+version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0ca702ea7d0162766defe7ed6a79bda4a747ad9e2684000a6edd14df0a6d1f3"
+checksum = "386b24397b788d034a4c77d8be2f53eb897e663848437ed13e23c43b8a3c8370"
 dependencies = [
  "anyhow",
  "ark-bn254",
@@ -8307,9 +8316,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-zkp"
-version = "3.0.5"
+version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21c0c921e5e2d44197940d387a45e29c6165e318b5a168fdfdbd50f50ba03678"
+checksum = "34b077406ce8fcf21a28052958936aa8c8653cd7b00df59a62574811e39bd3ce"
 dependencies = [
  "anyhow",
  "blake2",
@@ -8332,9 +8341,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-zkvm"
-version = "3.0.6"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5d4f24ec767f71a1663a4d24cf9d02b6bfee44c64647cae677227817051007a"
+checksum = "e204f853cb4e40174b1c1fb697cbc79fbd443595311e2d68c33a6a7be7ba6351"
 dependencies = [
  "anyhow",
  "borsh",
@@ -11422,7 +11431,7 @@ dependencies = [
  "memchr",
  "nix",
  "typed-path",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

@@ -38,6 +38,56 @@ fn authorize(
     extract_principal(context).filter(|p| p.can_read(ledger))
 }
 
+/// Whether `principal` may read every ledger a query reads beyond the
+/// tool's `ledger` (the ledger a `# PRAGMA rules-from:` names, whose stored
+/// rules the query reasons with), from the query's parse (`None` when it does
+/// not parse). A query that does not parse, or whose pragma does not, reads no
+/// other ledger: it fails where it runs.
+fn reads_beyond_ledger_in_scope(
+    principal: &McpPrincipal,
+    ast: Option<&fluree_db_sparql::SparqlAst>,
+) -> bool {
+    let Some(ast) = ast else {
+        return true;
+    };
+    fluree_db_api::sparql_ledgers_beyond_dataset(ast).map_or(true, |ledgers| {
+        ledgers.iter().all(|id| principal.can_read(id))
+    })
+}
+
+/// The queries `sparql_query` refuses up front, from the query's parse
+/// (`None` when it does not parse).
+///
+/// The Agent JSON envelope (and its byte budget) assume a SELECT solution
+/// table. ASK returns a bare boolean, and CONSTRUCT/DESCRIBE return a JSON-LD
+/// graph that bypasses `max_bytes` entirely — both contradict the advertised
+/// contract, so non-SELECT is refused. A genuine parse error falls through to
+/// execution, which surfaces it as a normal query error.
+fn screen_agent_sparql(
+    ast: Option<&fluree_db_sparql::SparqlAst>,
+) -> Result<(), fluree_db_api::ApiError> {
+    let Some(ast) = ast else {
+        return Ok(());
+    };
+    if !matches!(ast.body, fluree_db_sparql::ast::QueryBody::Select(_)) {
+        return Err(fluree_db_api::ApiError::http(
+            400,
+            "sparql_query supports SELECT queries only; ASK, CONSTRUCT, DESCRIBE, and \
+             UPDATE are not supported by this tool",
+        ));
+    }
+    // Refused rather than ignored: either would change which data the
+    // query sees.
+    if ast.pragmas.has_policy_selection() || ast.pragmas.min_t.is_some() {
+        return Err(fluree_db_api::ApiError::http(
+            400,
+            "sparql_query does not take policy or min-t pragmas: the connection's \
+             identity selects policy, and the `t` argument pins the snapshot",
+        ));
+    }
+    Ok(())
+}
+
 /// Parse a tool's `ledger` argument once, so the scope check and the load
 /// see the same ledger. A `@` time suffix is refused rather than stripped:
 /// the loaders refuse it too, and `sparql_query` takes `t` instead. The error
@@ -152,6 +202,15 @@ impl FlureeToolService {
         let Some(principal) = authorize(&context, address.id()) else {
             return Ok(ledger_not_found());
         };
+        // One parse for the scope check and the tool's own refusals.
+        let screened = {
+            let ast = fluree_db_sparql::parse_sparql(&req.query).ast;
+            // The same answer for a ledger the query reads beyond `ledger`.
+            if !reads_beyond_ledger_in_scope(&principal, ast.as_ref()) {
+                return Ok(ledger_not_found());
+            }
+            screen_agent_sparql(ast.as_ref())
+        };
         // The principal's identity drives policy enforcement.
         let identity = principal.identity.as_deref();
 
@@ -164,15 +223,19 @@ impl FlureeToolService {
         );
 
         let max_bytes = self.state.config.mcp_agent_json_max_bytes;
-        let result = self
-            .execute_sparql_agent_json(
-                &load_address(&address),
-                &req.query,
-                identity,
-                req.t,
-                max_bytes,
-            )
-            .await;
+        let result = match screened {
+            Ok(()) => {
+                self.run_sparql_agent_json(
+                    &load_address(&address),
+                    &req.query,
+                    identity,
+                    req.t,
+                    max_bytes,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
 
         match result {
             Ok(envelope) => {
@@ -224,30 +287,21 @@ impl FlureeToolService {
         t: Option<i64>,
         max_bytes: usize,
     ) -> Result<serde_json::Value, fluree_db_api::ApiError> {
-        // The Agent JSON envelope (and its byte budget) assume a SELECT solution table. ASK
-        // returns a bare boolean, and CONSTRUCT/DESCRIBE return a JSON-LD graph that bypasses
-        // `max_bytes` entirely — both contradict the advertised contract, so reject non-SELECT up
-        // front. A genuine parse error (`ast` is None) falls through to execution, which surfaces
-        // it as a normal query error.
-        if let Some(ast) = fluree_db_sparql::parse_sparql(query).ast {
-            if !matches!(ast.body, fluree_db_sparql::ast::QueryBody::Select(_)) {
-                return Err(fluree_db_api::ApiError::http(
-                    400,
-                    "sparql_query supports SELECT queries only; ASK, CONSTRUCT, DESCRIBE, and \
-                     UPDATE are not supported by this tool",
-                ));
-            }
-            // Refused rather than ignored: either would change which data the
-            // query sees.
-            if ast.pragmas.has_policy_selection() || ast.pragmas.min_t.is_some() {
-                return Err(fluree_db_api::ApiError::http(
-                    400,
-                    "sparql_query does not take policy or min-t pragmas: the connection's \
-                     identity selects policy, and the `t` argument pins the snapshot",
-                ));
-            }
-        }
+        screen_agent_sparql(fluree_db_sparql::parse_sparql(query).ast.as_ref())?;
+        self.run_sparql_agent_json(ledger, query, identity, t, max_bytes)
+            .await
+    }
 
+    /// [`Self::execute_sparql_agent_json`] for a query already screened
+    /// ([`screen_agent_sparql`]).
+    async fn run_sparql_agent_json(
+        &self,
+        ledger: &str,
+        query: &str,
+        identity: Option<&str>,
+        t: Option<i64>,
+        max_bytes: usize,
+    ) -> Result<serde_json::Value, fluree_db_api::ApiError> {
         // No AgentJsonContext: the ledger (and optional `t`) fully scope a single-ledger query,
         // so `t` is always included and the formatter's FROM-based resume / multi-ledger advice
         // — which target the connection-scoped path and don't round-trip through this

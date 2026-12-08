@@ -21,6 +21,7 @@
 //! uses `rewrite_patterns_for_r2rml` to convert contained triple patterns
 //! to R2RML patterns before building the operator tree.
 
+pub mod cells;
 mod fused_aggregate;
 mod operator;
 pub(crate) mod policy;
@@ -31,7 +32,9 @@ pub mod set_semantics;
 pub mod sql_lane;
 
 pub use fluree_db_tabular::plan;
-pub use fused_aggregate::{detect_fused_r2rml_aggregate, FusedR2rmlAggregateOperator};
+pub use fused_aggregate::{
+    detect_fused_r2rml_aggregate, FusedR2rmlAggregateOperator, FUSED_CELL_FILTER_SITE,
+};
 pub use operator::{R2rmlParentMemo, R2rmlScanOperator};
 pub use provider::{
     effective_table_keys, BatchSchema, ColumnBatchStream, NoOpR2rmlProvider, ObjectConstant,

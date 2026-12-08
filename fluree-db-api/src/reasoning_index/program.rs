@@ -13,6 +13,7 @@
 
 use fluree_db_core::reasoning_index::{program_id, ClockPolicy, SemanticKey};
 use fluree_db_core::{ContentId, ContentKind, GraphId};
+use fluree_db_query::datalog_rules::{ImportOrigin, ImportedRules, RuleLanguage};
 use fluree_db_query::ir::ReasoningConfig;
 use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
@@ -161,7 +162,7 @@ fn settled_value(reasoning: &ReasoningConfig, g_id: GraphId) -> JsonValue {
             }
             hex::encode(hasher.finalize())
         });
-    serde_json::json!({
+    let mut settled = serde_json::json!({
         "rdfs": modes.rdfs,
         "owl2ql": modes.owl2ql,
         "datalog": modes.datalog,
@@ -173,7 +174,38 @@ fn settled_value(reasoning: &ReasoningConfig, g_id: GraphId) -> JsonValue {
         "rulesSource": reasoning.rules_source_g_id,
         "graph": g_id,
         "schema": schema_digest,
-    })
+    });
+    // Present only with rules from another ledger, so every other settled
+    // key is the one it was.
+    if let Some(imported) = reasoning.imported_rules.as_deref() {
+        settled["importedRules"] = imported_rules_value(imported);
+    }
+    settled
+}
+
+/// Rules read from another ledger, as a settled key holds them: whether they
+/// run beside the ledger's own stored rules or in their place, and each rule
+/// by IRI, language and the digest of its source. Not where or when they were
+/// read: the same rules derive the same facts.
+fn imported_rules_value(imported: &ImportedRules) -> JsonValue {
+    let mut rules: Vec<(&str, &str, String)> = imported
+        .rules
+        .iter()
+        .map(|rule| {
+            let language = match rule.language {
+                RuleLanguage::JsonLd => "jsonld",
+                RuleLanguage::Sparql => "sparql",
+            };
+            let source = hex::encode(Sha256::digest(rule.source.as_bytes()));
+            (rule.id.as_str(), language, source)
+        })
+        .collect();
+    rules.sort();
+    let origin = match imported.origin {
+        ImportOrigin::RulesSource => "rulesSource",
+        ImportOrigin::RulesFrom => "rulesFrom",
+    };
+    serde_json::json!({"origin": origin, "rules": rules})
 }
 
 /// Whether settled reasoning runs anything an index could hold.
@@ -206,6 +238,7 @@ pub(crate) fn served_reasoning(settled: &ReasoningConfig) -> ReasoningConfig {
     modes.owl_datalog = false;
     modes.rules.clear();
     served.rules_source_g_id = None;
+    served.imported_rules = None;
     served
 }
 
@@ -238,6 +271,55 @@ mod tests {
             registration_key(&snapshot).clock,
             ClockPolicy::SnapshotCommitTime
         );
+    }
+
+    /// Rules from another ledger are part of the key, by content and by
+    /// whether they replace the ledger's own; without them the key is the
+    /// one it was.
+    #[test]
+    fn imported_rules_are_part_of_the_settled_key() {
+        use fluree_db_query::datalog_rules::ImportedRule;
+        let rule = |id: &str, source: &str| ImportedRule {
+            id: id.to_string(),
+            language: RuleLanguage::JsonLd,
+            source: source.to_string(),
+        };
+        let imported = |origin, rules: Vec<ImportedRule>| ReasoningConfig {
+            imported_rules: Some(std::sync::Arc::new(ImportedRules {
+                ledger: "rules:main".to_string(),
+                graph: "http://example.org/rules".to_string(),
+                t: 1,
+                commit_id: None,
+                rules,
+                origin,
+            })),
+            ..Default::default()
+        };
+        let key = |config: &ReasoningConfig| settled_key(config, 0, 1);
+        let configured = imported(ImportOrigin::RulesSource, vec![rule("ex:a", "{}")]);
+
+        let none = ReasoningConfig::default();
+        assert!(settled_value(&none, 0).get("importedRules").is_none());
+
+        assert_ne!(key(&none), key(&configured));
+        assert_ne!(
+            key(&configured),
+            key(&imported(ImportOrigin::RulesFrom, vec![rule("ex:a", "{}")]))
+        );
+        assert_ne!(
+            key(&configured),
+            key(&imported(
+                ImportOrigin::RulesSource,
+                vec![rule("ex:a", "{ }")]
+            ))
+        );
+        let mut elsewhere = imported(ImportOrigin::RulesSource, vec![rule("ex:a", "{}")]);
+        if let Some(rules) = elsewhere.imported_rules.as_mut() {
+            let rules = std::sync::Arc::make_mut(rules);
+            rules.ledger = "other:main".to_string();
+            rules.t = 9;
+        }
+        assert_eq!(key(&configured), key(&elsewhere));
     }
 
     #[test]
