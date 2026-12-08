@@ -1859,27 +1859,47 @@ impl Operator for NestedLoopJoinOperator {
         // the object/exists lanes still require an overlay-free graph and
         // otherwise force the per-row scan path (whose binary cursor merges
         // overlay ops).
-        self.batched_overlay_deferred = self.defers_batched_overlay(ctx);
+        // A neutral scope over one member with a store of its own (a `GRAPH`
+        // body over another ledger) has none: its lanes read the member
+        // through the member's context, as its scans do, keying the carried
+        // terms by IRI and stamping what they bind (`stamp_lane_rows`).
+        // Only for a pattern the member codes as the query does, and with no
+        // FILTER or BIND evaluated on the lane's rows before they are stamped.
+        let member_ctx = ctx.neutral_member_ctx().filter(|member| {
+            self.inline_ops.is_empty()
+                && self.right_scan_inline_ops.is_empty()
+                && crate::context::constants_coded_alike(
+                    ctx,
+                    member.active_snapshot,
+                    &self.right_pattern,
+                    self.object_bounds.as_ref(),
+                )
+        });
+        let lane_ctx = member_ctx.as_ref().unwrap_or(ctx);
+        self.batched_overlay_deferred = self.defers_batched_overlay(lane_ctx);
         if !self.batched_overlay_deferred {
-            self.batched_overlay_mode = self.compute_batched_overlay_mode(ctx)?;
+            self.batched_overlay_mode = self.compute_batched_overlay_mode(lane_ctx)?;
         }
         let pair_lane = self.batched_pair_eligible && !crate::fast_paths_disabled();
         let use_batched = (self.batched_eligible
             || self.batched_object_eligible
             || self.batched_exists_eligible
             || pair_lane)
-                && ctx.binary_store.is_some()
+                && lane_ctx.binary_store.is_some()
                 && (self.batched_overlay_deferred
                     || !matches!(self.batched_overlay_mode, ProbeLanePlan::Decline))
                 // Under eager materialization (reasoning, datalog rule
                 // bodies) the lanes emit decoded bindings, as the per-row path
                 // does. Multi-ledger eager rows also need `IriMatch`
                 // provenance, which only the per-row path stamps.
-                && !(ctx.eager_materialization && ctx.is_multi_ledger())
+                && !(lane_ctx.eager_materialization && lane_ctx.is_multi_ledger())
                 // The pair lane does not decode what it emits.
-                && !(ctx.eager_materialization && self.batched_pair_eligible)
+                && !(lane_ctx.eager_materialization && self.batched_pair_eligible)
+                // A member's lanes stamp the rows they emit; the wildcard
+                // cursor's are not stamped.
+                && !(member_ctx.is_some() && self.wildcard_direction.is_some())
                 // The batched lanes read one graph's leaves (`binary_g_id`'s).
-                && ctx.reads_exactly_one_graph()
+                && lane_ctx.reads_exactly_one_graph()
                 // Object-batched path currently emits `Binding::EncodedSid` for the new
                 // subject var. Keep it to a scope with no dataset, to avoid dataset-mode
                 // IriMatch requirements.
@@ -1951,6 +1971,7 @@ impl Operator for NestedLoopJoinOperator {
             }
             // 1. Pre-built output from batched flush
             if let Some(batch) = self.batched_output.pop_front() {
+                let batch = self.stamp_lane_rows(batch, ctx, member_ctx.is_some())?;
                 return Ok(trim_batch(&self.out_schema, batch));
             }
 
@@ -2064,7 +2085,8 @@ impl Operator for NestedLoopJoinOperator {
                         // Left exhausted — flush any remaining accumulator
                         if !self.batched_accumulator.is_empty() {
                             ctx.check_cancelled()?;
-                            self.flush_batched_accumulator_for_ctx(ctx, true).await?;
+                            self.flush_batched_accumulator_for_ctx(lane_ctx, true)
+                                .await?;
                             ctx.check_cancelled()?;
                             continue;
                         }
@@ -2115,10 +2137,10 @@ impl Operator for NestedLoopJoinOperator {
                         self.batched_keys_unresolved = true;
                         Some(UNRESOLVED_LANE_KEY)
                     } else {
-                        let memo = ctx
+                        let memo = lane_ctx
                             .eager_materialization
                             .then_some(&mut self.batched_key_memo);
-                        resolve_lane_key(ctx, memo, binding, object_lane)
+                        resolve_lane_key(lane_ctx, memo, binding, object_lane)
                     };
                     key.filter(|_| {
                         // The pair join matches a reference object by id; any
@@ -2130,7 +2152,7 @@ impl Operator for NestedLoopJoinOperator {
                         pair_object =
                             match left_batch.get_by_col(left_row, self.object_left_col.unwrap()) {
                                 object @ (Binding::EncodedSid { .. } | Binding::Sid { .. }) => {
-                                    resolve_left_key(ctx, None, object)
+                                    resolve_left_key(lane_ctx, None, object)
                                 }
                                 _ => None,
                             };
@@ -2146,7 +2168,8 @@ impl Operator for NestedLoopJoinOperator {
                     }
                     if self.batched_accumulator.len() >= self.flush_schedule.size() {
                         ctx.check_cancelled()?;
-                        self.flush_batched_accumulator_for_ctx(ctx, false).await?;
+                        self.flush_batched_accumulator_for_ctx(lane_ctx, false)
+                            .await?;
                         ctx.check_cancelled()?;
                         self.flush_schedule.advance();
                     }
@@ -2562,6 +2585,28 @@ impl NestedLoopJoinOperator {
             LaneOutput::DecodesForEager
         } else {
             LaneOutput::Encoded
+        }
+    }
+
+    /// `batch`, emitted by a batched lane, as the scope reads it: when the
+    /// lane read a member of a neutral scope (`member`,
+    /// [`ExecutionContext::neutral_member_ctx`]), the columns the lane bound
+    /// are stamped with the scope's ledger, as the member's scans stamp
+    /// theirs; the left rows' columns are the scope's already.
+    fn stamp_lane_rows(
+        &self,
+        batch: Batch,
+        ctx: &ExecutionContext<'_>,
+        member: bool,
+    ) -> Result<Batch> {
+        match (&ctx.scan_provenance_ledger, member) {
+            (Some(ledger), true) => {
+                let left = self.left.schema();
+                crate::dataset_operator::stamp_bound_columns(batch, ledger, ctx, |var| {
+                    !left.contains(&var)
+                })
+            }
+            _ => Ok(batch),
         }
     }
 

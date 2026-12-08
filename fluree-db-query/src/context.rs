@@ -636,6 +636,50 @@ pub(crate) fn reencode_sid(
         .and_then(|iri| target.encode_iri(&iri))
 }
 
+/// Whether `target` codes every constant of `pattern` (and of `bounds`) as
+/// the query's patterns are coded, in [`ExecutionContext::original_snapshot`]:
+/// a reader of `target`'s store takes a pattern's `Sid`s as `target`'s own,
+/// so it may read `pattern` there only when this holds. The range scan
+/// re-codes each constant itself ([`reencode_sid`]) and needs no such check.
+///
+/// Always within the primary's ledger, whose namespace codes are the same
+/// at every time. A triple-term restriction in `bounds` is never counted
+/// alike.
+pub(crate) fn constants_coded_alike(
+    ctx: &ExecutionContext<'_>,
+    target: &LedgerSnapshot,
+    pattern: &crate::ir::triple::TriplePattern,
+    bounds: Option<&fluree_db_core::ObjectBounds>,
+) -> bool {
+    use crate::ir::triple::{Ref, Term};
+    if target.ledger_id == ctx.original_snapshot.ledger_id {
+        return true;
+    }
+    let alike = |sid: &fluree_db_core::Sid| {
+        namespace_code_is_shared(sid.namespace_code)
+            || reencode_sid(ctx, target, sid).as_ref() == Some(sid)
+    };
+    let s = match &pattern.s {
+        Ref::Sid(sid) => alike(sid),
+        _ => true,
+    };
+    let p = match &pattern.p {
+        Ref::Sid(sid) => alike(sid),
+        _ => true,
+    };
+    let o = match &pattern.o {
+        Term::Sid(sid) => alike(sid),
+        Term::Value(fluree_db_core::FlakeValue::Ref(sid)) => alike(sid),
+        Term::Value(fluree_db_core::FlakeValue::TripleTerm(_)) => false,
+        _ => true,
+    };
+    let dt = pattern.dtc.as_ref().is_none_or(|dtc| alike(dtc.datatype()));
+    let bounds = bounds.is_none_or(|b| {
+        b.term_predicate.is_none() && b.term_subject.is_none() && b.term_object.is_none()
+    });
+    s && p && o && dt && bounds
+}
+
 /// Whether a SID in namespace `ns_code` names the same IRI, coded the same
 /// way, in every ledger: the built-in prefixes (`xsd:`, `rdf:`, …). A user
 /// namespace's code is allocated per ledger, and a full-IRI code (`EMPTY`,
@@ -1626,6 +1670,35 @@ impl<'a> ExecutionContext<'a> {
     /// body over another ledger) hands them on that way.
     pub fn takes_neutral_terms_home(&self) -> bool {
         self.dataset.is_some_and(DataSet::spans_multiple_ledgers) && self.holds_primary_terms()
+    }
+
+    /// The context an index lane of this scope reads its one graph through,
+    /// when the scope is namespace-neutral (`scan_provenance_ledger`: a
+    /// `GRAPH` body over another ledger of a dataset that spans ledgers) and
+    /// that graph has a store of its own: the graph's own context, as its
+    /// scans read it (`with_graph_ref`), decoding what it reads. A lane that
+    /// reads through it keys a carried term by its IRI and stamps what it
+    /// binds with the scope's ledger before the scope sees it.
+    ///
+    /// `None` elsewhere, a history range included, so a lane there reads
+    /// through this context or not at all.
+    pub(crate) fn neutral_member_ctx(&self) -> Option<ExecutionContext<'a>> {
+        if self.scan_provenance_ledger.is_none()
+            || self.binary_store.is_some()
+            || self.is_history_range()
+        {
+            return None;
+        }
+        let ActiveGraphs::Many(graphs) = self.active_graphs() else {
+            return None;
+        };
+        let [graph] = graphs.as_slice() else {
+            return None;
+        };
+        Self::binary_range_provider(graph.snapshot)?;
+        let mut member = self.with_graph_ref(graph);
+        member.eager_materialization = true;
+        Some(member)
     }
 
     /// Whether this scope's bindings are the primary ledger's own terms: its

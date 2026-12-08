@@ -98,6 +98,19 @@ pub trait DatasetBuilder: Send + Sync {
     ) -> Option<UnionGroupCount<'_>> {
         None
     }
+
+    /// Whether `target` codes every constant the built operators read as
+    /// the query's patterns are coded
+    /// ([`constants_coded_alike`](crate::context::constants_coded_alike)),
+    /// so a member of another ledger may read through its own store.
+    /// Default: no, and such a member reads through the range scan.
+    fn constants_coded_alike_in(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        _target: &fluree_db_core::LedgerSnapshot,
+    ) -> bool {
+        false
+    }
 }
 
 // =============================================================================
@@ -187,6 +200,23 @@ impl DatasetBuilder for ScanDatasetBuilder {
             m.insert("object-bounds".into(), true.into());
         }
         m
+    }
+
+    fn constants_coded_alike_in(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        target: &fluree_db_core::LedgerSnapshot,
+    ) -> bool {
+        // A FILTER or BIND evaluated inside the scan reads its constants
+        // against the member's store too, and is not checked here: such a
+        // scan keeps the range scan.
+        self.inline_ops.is_empty()
+            && crate::context::constants_coded_alike(
+                ctx,
+                target,
+                &self.pattern,
+                self.object_bounds.as_ref(),
+            )
     }
 
     fn build(&self) -> Result<BoxedOperator> {
@@ -419,21 +449,33 @@ enum MemberRead {
     Encoded,
     /// Through its own store, decoding as it scans.
     Decoded,
-    /// Through the range scan, with no store: its rows leave decoded.
+    /// Through the range scan, with no store: its rows leave decoded. A
+    /// union of several ledgers' default graphs, and a history range, whose
+    /// rows are stamped.
     Range,
 }
 
 impl MemberRead {
     /// How the members of a scope over `graphs` read, as
     /// [`DatasetOperator::open`] decides: `stamped` when the rows leave
-    /// namespace-neutral, stamped with their ledger.
+    /// namespace-neutral, stamped with their ledger; `coded_alike` whether a
+    /// member codes the scan's constants as the query does
+    /// ([`DatasetBuilder::constants_coded_alike_in`]).
     fn of(
         ctx: &ExecutionContext<'_>,
         graphs: &[&crate::dataset::GraphRef<'_>],
         stamped: bool,
+        coded_alike: impl FnOnce(&crate::dataset::GraphRef<'_>) -> bool,
     ) -> Self {
+        // One member whose rows are stamped (a `GRAPH` body over another
+        // ledger) reads through its own store, decoding as it scans
+        // (`stamp_provenance` takes decoded terms), when it codes the scan's
+        // constants as the query does: a store read takes them as its own.
         if stamped {
-            return MemberRead::Range;
+            return match graphs {
+                [graph] if !ctx.is_history_range() && coded_alike(graph) => MemberRead::Decoded,
+                _ => MemberRead::Range,
+            };
         }
         let union_on_one_store = matches!(
             ctx.index_scope_policy_cleared(),
@@ -460,9 +502,9 @@ impl DatasetOperator {
     /// on another store or novelty) members decode as they scan, where their
     /// own view is at hand ([`MemberRead::Decoded`]).
     ///
-    /// Members whose rows are stamped with their ledger read through the
-    /// range scan ([`MemberRead::Range`]): `stamp_provenance` cannot decode
-    /// an encoded id.
+    /// Members whose rows are stamped with their ledger leave decoded, since
+    /// `stamp_provenance` cannot decode an encoded id: one member through its
+    /// own store, several through the range scan ([`MemberRead::of`]).
     fn member_ctx<'a>(
         &self,
         ctx: &ExecutionContext<'a>,
@@ -609,6 +651,36 @@ pub(crate) fn stamp_provenance(
         .collect::<Result<Vec<_>>>()?;
 
     Batch::new(schema, stamped_columns).map_err(|e| QueryError::Internal(e.to_string()))
+}
+
+/// [`stamp_provenance`] of the columns of `batch` whose variable `bound`
+/// accepts: the columns an operator bound itself, leaving those it carried
+/// from its input (already in their scope's terms) as they are.
+pub(crate) fn stamp_bound_columns(
+    batch: Batch,
+    ledger_id: &Arc<str>,
+    ctx: &ExecutionContext<'_>,
+    bound: impl Fn(VarId) -> bool,
+) -> Result<Batch> {
+    if batch.schema().is_empty() {
+        return Ok(batch);
+    }
+    let (schema, columns, len) = batch.into_parts();
+    let mut recoded: Option<(Sid, Sid)> = None;
+    let columns = schema
+        .iter()
+        .zip(columns)
+        .map(|(var, col)| {
+            if bound(*var) {
+                col.into_iter()
+                    .map(|b| stamp_binding(b, ledger_id, ctx, &mut recoded))
+                    .collect::<Result<Vec<_>>>()
+            } else {
+                Ok(col)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))
 }
 
 /// Re-code the object each fact matched as [`stamp_provenance`] re-codes a
@@ -937,7 +1009,10 @@ impl Operator for DatasetOperator {
                     None
                 };
 
-                self.member_read = MemberRead::of(ctx, &graphs, multi_ledger);
+                let builder = &self.builder;
+                self.member_read = MemberRead::of(ctx, &graphs, multi_ledger, |graph| {
+                    builder.constants_coded_alike_in(ctx, graph.snapshot)
+                });
 
                 for graph in &graphs {
                     let mut inner = self.builder.build()?;

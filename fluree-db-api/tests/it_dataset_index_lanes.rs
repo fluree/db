@@ -246,3 +246,305 @@ async fn the_default_graph_reads_its_ledger_index_beside_another_ledger() {
         "the shapes must take index lanes, or the comparison is blind ({lanes})"
     );
 }
+
+/// The class and rank `labels` gives subject `i`.
+fn label_of(i: usize) -> (String, usize) {
+    (format!("L{}", i % 5), i % 7)
+}
+
+/// The `GRAPH` block's operator in a profile, and the operators of its inner
+/// subplan (the trees it runs at run time: one instance per execution).
+fn graph_block(report: &JsonValue) -> (&JsonValue, Vec<&JsonValue>) {
+    fn find(node: &JsonValue) -> Option<&JsonValue> {
+        // `GRAPH ?g` plans a quad block, `GRAPH <iri>` a block a SQL source
+        // could take, each running the graph operator inside.
+        if node["op"].as_str().is_some_and(|op| {
+            ["QuadBlockOperator", "SqlBlockOperator", "GraphOperator"].contains(&op)
+        }) {
+            return Some(node);
+        }
+        node["children"].as_array()?.iter().find_map(find)
+    }
+    let block = report["roots"]
+        .as_array()
+        .and_then(|roots| roots.iter().find_map(find))
+        .unwrap_or_else(|| panic!("no GRAPH block in {report:#}"));
+    let inner = block["children"]
+        .as_array()
+        .map(|kids| kids.iter().filter(|k| k["edge"] == "runtime").collect())
+        .unwrap_or_default();
+    (block, inner)
+}
+
+/// Every fast-path stamp of the trees under `nodes`, as `site=outcome`.
+fn stamps_under(nodes: &[&JsonValue]) -> Vec<String> {
+    fn walk(n: &JsonValue, out: &mut Vec<String>) {
+        for fp in n["fast-paths"].as_array().into_iter().flatten() {
+            out.push(format!(
+                "{}={}",
+                fp["site"].as_str().unwrap_or_default(),
+                fp["outcome"].as_str().unwrap_or_default()
+            ));
+        }
+        for k in n["children"].as_array().into_iter().flatten() {
+            walk(k, out);
+        }
+    }
+    let mut out = Vec::new();
+    for n in nodes {
+        walk(n, &mut out);
+    }
+    out
+}
+
+/// The answer the label join over `kind` gives: each subject of that kind
+/// with its class.
+fn label_join_rows(kind: usize) -> BTreeMap<String, usize> {
+    (0..N)
+        .filter(|i| i % 20 == kind)
+        .map(|i| {
+            (
+                row_key([("c", format!("{EX}c{i}")), ("x", label_of(i).0)]),
+                1,
+            )
+        })
+        .collect()
+}
+
+/// The label join, on both surfaces: a selective pattern of `cases` beside a
+/// `GRAPH` block over `labels`.
+fn label_join(graph: &str) -> [Query; 2] {
+    let dataset = json!({"from": CASES, "fromNamed": [LABELS]});
+    [
+        sparql(
+            &format!("FROM <{CASES}> FROM NAMED <{LABELS}>"),
+            "?c ?x",
+            &format!("?c ex:kind 7 . GRAPH {graph} {{ ?c ex:labelClass ?x }}"),
+            "",
+        ),
+        jsonld(
+            &dataset,
+            json!({"select": ["?c", "?x"],
+                   "where": [{"@id": "?c", "ex:kind": 7},
+                             ["graph", graph.trim_start_matches('<').trim_end_matches('>'),
+                              {"@id": "?c", "ex:labelClass": "?x"}]]}),
+        ),
+    ]
+}
+
+/// A `GRAPH` block over another ledger reads that ledger through its own
+/// index: its join probes the subjects the default graph carries in through
+/// `labels`' store, keyed by their IRIs, for `GRAPH <labels>` and `GRAPH ?g`
+/// alike, on both surfaces. It used to read `labels` through the range scan,
+/// one lookup per carried subject.
+#[tokio::test]
+async fn a_graph_block_reads_another_ledger_through_its_index() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let expected = label_join_rows(7);
+    for graph in [format!("<{LABELS}>"), "?g".to_string()] {
+        for query in label_join(&graph) {
+            let (rows, report) = run(&fluree, &query).await;
+            assert_eq!(rows, expected, "{query:?}");
+            let (_, inner) = graph_block(&report);
+            let stamps = stamps_under(&inner);
+            assert!(
+                stamps.iter().any(|s| s == "nested-loop-batched=proceed"),
+                "{query:?}: the block's join must probe through the member's index: \
+                 {stamps:?}\n{report:#}"
+            );
+        }
+    }
+}
+
+const P: &str = "lanes-p:main";
+const Q: &str = "lanes-q:main";
+
+/// Two ledgers that code the predicates' namespace alike and the subjects'
+/// apart: `q` codes `http://q.example/` as `p` codes `http://p.example/`, and
+/// `http://decoy.example/` as `p` codes `http://q.example/`; both of those
+/// hold decoys. Each statement is its own transaction, so the codes are
+/// allocated in this order.
+async fn seed_colliding_subjects(fluree: &MemoryFluree) {
+    let ctx = json!({"ex": EX});
+    for (id, txns) in [
+        (
+            P,
+            vec![
+                json!({"@id": "ex:s0", "ex:tag": "seed"}),
+                json!({"@id": "http://p.example/d1", "ex:tag": "decoy", "ex:rank": 91}),
+                json!({"@id": "http://q.example/d1", "ex:tag": "real", "ex:kind": 1}),
+                json!({"@id": "http://q.example/d2", "ex:tag": "real2", "ex:kind": 1}),
+            ],
+        ),
+        (
+            Q,
+            vec![
+                json!({"@id": "ex:s0", "ex:tag": "seed"}),
+                json!({"@id": "http://q.example/d1", "ex:rank": 11,
+                       "ex:near": {"@id": "http://q.example/d2"},
+                       "http://q.example/score": 5}),
+                json!({"@id": "http://decoy.example/d1", "ex:rank": 91,
+                       "ex:near": {"@id": "http://decoy.example/d2"}}),
+                json!({"@id": "http://q.example/d2", "ex:rank": 12,
+                       "ex:near": {"@id": "http://q.example/d1"},
+                       "http://q.example/score": 6}),
+                json!({"@id": "http://decoy.example/d2", "ex:rank": 92}),
+                // More ranks, references and scores than the outer pattern
+                // has rows, so the block runs after it, over the subjects
+                // it carries.
+                JsonValue::Array(
+                    (0..40)
+                        .map(|i| {
+                            json!({"@id": format!("http://q.example/e{i}"), "ex:rank": i,
+                                   "ex:near": {"@id": format!("http://q.example/e{}", i + 1)},
+                                   "http://q.example/score": i})
+                        })
+                        .collect(),
+                ),
+            ],
+        ),
+    ] {
+        let mut ledger = genesis_ledger(fluree, id).await;
+        for txn in txns {
+            ledger = fluree
+                .insert(
+                    ledger,
+                    &json!({"@context": ctx, "@graph": match txn {
+                        JsonValue::Array(nodes) => nodes,
+                        node => vec![node],
+                    }}),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("seed {id}: {e}"))
+                .ledger;
+        }
+        crate::support::build_and_publish_index(fluree, id).await;
+    }
+    let code = |id: &'static str, iri: &'static str| async move {
+        fluree
+            .db(id)
+            .await
+            .expect("view")
+            .snapshot
+            .encode_iri(iri)
+            .expect("a code")
+            .namespace_code
+    };
+    assert_eq!(
+        code(Q, "http://q.example/d1").await,
+        code(P, "http://p.example/d1").await,
+        "q codes q.example as p codes p.example"
+    );
+    assert_eq!(
+        code(Q, "http://decoy.example/d1").await,
+        code(P, "http://q.example/d1").await,
+        "q codes decoy.example as p codes q.example"
+    );
+}
+
+/// A block over another ledger probes the subjects it is handed by their
+/// IRIs in that ledger's index, never by the code the primary gave them
+/// (which names a decoy there): through the batched lane, and on both
+/// surfaces. The references the lane binds leave the block by their IRIs
+/// too, not by `q`'s code (which names `p`'s decoys).
+#[tokio::test]
+async fn a_graph_block_probes_carried_subjects_by_iri() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed_colliding_subjects(&fluree).await;
+    let q = |s: &str| format!("http://q.example/{s}");
+    let ranks: BTreeMap<String, usize> = [("d1", "11"), ("d2", "12")]
+        .iter()
+        .map(|(s, r)| (row_key([("s", q(s)), ("r", r.to_string())]), 1))
+        .collect();
+    let nears: BTreeMap<String, usize> = [("d1", "d2"), ("d2", "d1")]
+        .iter()
+        .map(|(s, o)| (row_key([("s", q(s)), ("o", q(o))]), 1))
+        .collect();
+    let hops: BTreeMap<String, usize> = [("d1", "d2", "6"), ("d2", "d1", "5")]
+        .iter()
+        .map(|(s, o, x)| (row_key([("s", q(s)), ("o", q(o)), ("x", x.to_string())]), 1))
+        .collect();
+    let dataset = json!({"from": P, "fromNamed": [Q]});
+    let from = format!("FROM <{P}> FROM NAMED <{Q}>");
+    for (query, expected) in [
+        (
+            sparql(
+                &from,
+                "?s ?r",
+                &format!("?s ex:kind 1 . GRAPH <{Q}> {{ ?s ex:rank ?r }}"),
+                "",
+            ),
+            &ranks,
+        ),
+        (
+            jsonld(
+                &dataset,
+                json!({"select": ["?s", "?r"],
+                       "where": [{"@id": "?s", "ex:kind": 1},
+                                 ["graph", Q, {"@id": "?s", "ex:rank": "?r"}]]}),
+            ),
+            &ranks,
+        ),
+        (
+            sparql(
+                &from,
+                "?s ?o",
+                &format!("?s ex:kind 1 . GRAPH <{Q}> {{ ?s ex:near ?o }}"),
+                "",
+            ),
+            &nears,
+        ),
+        (
+            // The second hop's predicate is in a namespace the two ledgers
+            // code apart, so it reads `q` through the range scan, per row,
+            // substituting the reference the first hop's lane bound: by its
+            // IRI, which the lane's stamp carries.
+            sparql(
+                &from,
+                "?s ?o ?x",
+                &format!(
+                    "?s ex:kind 1 . GRAPH <{Q}> {{ ?s ex:near ?o . ?o <http://q.example/score> ?x }}"
+                ),
+                "",
+            ),
+            &hops,
+        ),
+    ] {
+        let (rows, report) = run(&fluree, &query).await;
+        assert_eq!(&rows, expected, "{query:?}\n{report:#}");
+        let (_, inner) = graph_block(&report);
+        assert!(
+            stamps_under(&inner)
+                .iter()
+                .any(|s| s == "nested-loop-batched=proceed"),
+            "{query:?}: the probe must run through the member's index\n{report:#}"
+        );
+    }
+}
+
+/// The connection path that attaches no store to a dataset spanning ledgers
+/// (the one search queries take) reads its default graph in
+/// namespace-neutral terms: the default graph's member is stamped, so it
+/// reads through its own store decoded, as a `GRAPH` body over another
+/// ledger does.
+#[tokio::test]
+async fn a_neutral_default_graph_reads_its_member_decoded() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let query = json!({
+        "@context": {"ex": EX},
+        "from": CASES,
+        "fromNamed": [LABELS],
+        "select": ["?c", "?v"],
+        "where": {"@id": "?c", "ex:kind": 7, "ex:status": "?v"}
+    });
+    let result = fluree
+        .query_connection_with_bm25(&query)
+        .await
+        .expect("a query over a neutral default graph");
+    assert_eq!(result.row_count(), N / 20);
+}
