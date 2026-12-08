@@ -268,8 +268,10 @@ From Rust, `execute_tracked_string()` on a query builder returns the same text
 as `execute_formatted_string()` with the `TrackingTally` beside it; see
 [Output Formats](output-formats.md#text-formats-tracked).
 
-The [streaming endpoint](../api/endpoints.md) writes NDJSON only; its `end`
-record carries `fuel`, `time` and `policy_enforcement`.
+The [streaming endpoint](../api/streaming-query.md) writes NDJSON only; its
+`end` record carries `fuel`, `time`, `policy_enforcement` and, when a reasoning
+mode ran, the same `reasoning` block (trimmed the same way under a view
+policy).
 
 Tracked transaction responses (`/insert`, `/upsert`, `/update`, including Turtle/TriG, and SPARQL UPDATE when tracking headers or pragmas are used) expose the same top-level `time`, `fuel`, and `policy` fields when present, alongside the transaction receipt fields.
 

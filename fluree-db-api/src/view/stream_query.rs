@@ -255,6 +255,7 @@ impl Fluree {
                     tracker.current_fuel(),
                     tally.as_ref().and_then(|t| t.time.as_deref()),
                     tally.as_ref().and_then(|t| t.policy_enforcement.as_ref()),
+                    tally.as_ref().and_then(|t| t.reasoning.as_deref()),
                 )
             }
             Err(err) => {
@@ -564,6 +565,7 @@ impl Fluree {
                     tracker.current_fuel(),
                     tally.as_ref().and_then(|t| t.time.as_deref()),
                     tally.as_ref().and_then(|t| t.policy_enforcement.as_ref()),
+                    tally.as_ref().and_then(|t| t.reasoning.as_deref()),
                 )
             }
             Err(err) => {

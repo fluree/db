@@ -81,7 +81,7 @@ The response is a stream of newline-terminated JSON objects, one per line. The
 | `head` | `{"type":"head","vars":["s","name"]}` | First record. The ordered output column names. Emitted before the first row is pulled, so the client learns the schema immediately. |
 | `row` | `{"type":"row","row":{ ... }}` | One result row. The `row` body is a [SPARQL-Results-JSON binding object](https://www.w3.org/TR/sparql11-results-json/) (`{"name":{"type":"literal","value":"Alice"}}`) — byte-identical to the `bindings` entries `/query` would return. |
 | `heartbeat` | `{"type":"heartbeat","t_ms":14982,"fuel":84.213}` | Keep-alive emitted during stalls. `fuel` is present only when fuel tracking is active. |
-| `end` | `{"type":"end","rows":2,"t":42,"fuel":1.01,"time":"3.4ms"}` | **Success terminator.** Final row count plus `t`/`fuel`/`time` when tracked. |
+| `end` | `{"type":"end","rows":2,"t":42,"fuel":1.01,"time":"3.4ms"}` | **Success terminator.** Final row count plus `t`/`fuel`/`time` when tracked, `policy_enforcement` when policy governed the request, and `reasoning` when a reasoning mode ran. |
 | `error` | `{"type":"error","error":{"code":"timeout","message":"..."},"rows":1}` | **Failure terminator.** Carries a machine-readable `code` (see below), a human `message`, and rows emitted before the failure. Emitted *instead of* `end`. |
 
 Example stream:
@@ -210,6 +210,18 @@ The endpoint tracks fuel and time by default. `max-fuel` is honored from JSON-LD
 `Fluree-Max-Fuel` header. The running fuel total rides on `heartbeat` records
 and the final total on the `end` record; a `max-fuel` overrun surfaces as a
 `{"type":"error","error":{"code":"fuel_exhausted"}}` terminal.
+
+When a reasoning mode ran, the `end` record carries the same `reasoning` block
+a tracked `/query` response does. `"capped": true` means a reasoning budget cut
+materialization short, so the rows streamed may be missing entailments:
+
+```json
+{"type":"end","rows":1,"t":2,"fuel":1.03,"time":"4.1ms","reasoning":{"capped":true,"capped_reason":"facts",...}}
+```
+
+Under a non-root view policy the block holds only `capped`, `duration_ms`,
+`rule_set` and `data`; see
+[Reasoning — materialization budget](../query/reasoning.md#materialization-budget).
 
 ## Compression
 
