@@ -436,6 +436,15 @@ impl Fluree {
         options: QueryExecutionOptions,
     ) -> Result<QueryResult> {
         let input = q.into();
+        // A graph source's view reads through its R2RML provider; without one
+        // the query would match nothing and answer empty.
+        #[cfg(feature = "iceberg")]
+        if db.graph_source_id.is_some() {
+            let provider = crate::graph_source::FlureeR2rmlProvider::new(self);
+            return self
+                .query_view_with_r2rml_options(db, input, &provider, &provider, options)
+                .await;
+        }
         match self.lower_view_query(db, input, &options)? {
             LoweredViewQuery::Dataset { dataset, ast } => {
                 // query_dataset_with_prepared_ast returns a concrete boxed future
@@ -860,10 +869,25 @@ impl Fluree {
 
         let exec_start = fluree_db_core::clock::Instant::now();
         let noop = crate::NoOpR2rmlProvider::new();
-        let r2rml = crate::R2rmlProviders {
+        #[allow(unused_mut)]
+        let mut r2rml = crate::R2rmlProviders {
             provider: &noop,
             table_provider: &noop,
         };
+        // A graph source's view was wrapped onto the provider's path above; it
+        // reads through the real provider, or its patterns match nothing.
+        #[cfg(feature = "iceberg")]
+        let source = db
+            .graph_source_id
+            .is_some()
+            .then(|| crate::graph_source::FlureeR2rmlProvider::new(self));
+        #[cfg(feature = "iceberg")]
+        if let Some(source) = &source {
+            r2rml = crate::R2rmlProviders {
+                provider: source,
+                table_provider: source,
+            };
+        }
         let (batches, reasoned_overlay) = self
             .execute_view_read(db, &vars, &executable, tracker, r2rml, options)
             .await?;
@@ -885,6 +909,7 @@ impl Fluree {
             db.binary_graph(),
         );
         result = result.with_read_view(db, reasoned_overlay);
+        mark_graph_source_result(&mut result, db);
         Ok(result)
     }
 
@@ -1177,6 +1202,25 @@ impl Fluree {
     ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
     {
         let input = q.into();
+        // A graph source's view reads through its R2RML provider, as in
+        // `query_with_options`.
+        #[cfg(feature = "iceberg")]
+        if db.graph_source_id.is_some() {
+            let provider = crate::graph_source::FlureeR2rmlProvider::new(self);
+            return self
+                .query_tracked_with_r2rml_options(
+                    db,
+                    input,
+                    format_config,
+                    tracking_override,
+                    crate::R2rmlProviders {
+                        provider: &provider,
+                        table_provider: &provider,
+                    },
+                    options,
+                )
+                .await;
+        }
 
         // #1473: parse SPARQL once. Within-ledger SPARQL dataset (see
         // `query_with_options`) on the tracked path: delegate (threading the

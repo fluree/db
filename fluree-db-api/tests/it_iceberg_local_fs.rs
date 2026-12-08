@@ -1591,6 +1591,70 @@ async fn a_dropped_graph_source_no_longer_answers() {
     assert!(err.is_not_found(), "graph query after drop: {err}");
 }
 
+/// A graph source's view reads its rows however it was resolved and however
+/// it is queried. `db_with_policy` and `db_at_t_with_policy` resolved only a
+/// ledger and answered not-found; a view queried through its builder, the
+/// direct entry point or Cypher ran without the R2RML provider, so its
+/// patterns matched nothing and it answered no rows.
+#[tokio::test]
+async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
+    use fluree_db_api::GovernanceOptions;
+    let location = table_location();
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let config = R2rmlCreateConfig::new_direct("view-people", &location, PEOPLE_R2RML)
+        .with_mapping_media_type("text/turtle");
+    fluree
+        .create_r2rml_graph_source(config)
+        .await
+        .expect("create graph source");
+    let sparql = "SELECT ?name WHERE { ?s <http://example.org/name> ?name }";
+    let cypher = "MATCH (p:`http://example.org/Person`) \
+                  RETURN p.`http://example.org/name` AS name";
+
+    let view = fluree
+        .db_or_graph_source("view-people:main")
+        .await
+        .expect("db_or_graph_source");
+    let direct = fluree.query(&view, sparql).await.expect("query");
+    assert_eq!(direct.row_count(), 5, "query");
+    let built = view
+        .query(&fluree)
+        .sparql(sparql)
+        .execute()
+        .await
+        .expect("view builder");
+    assert_eq!(built.row_count(), 5, "view builder");
+    let cypher_rows = fluree
+        .query_cypher_with_options(&view, cypher, None, &Default::default())
+        .await
+        .expect("cypher");
+    assert_eq!(cypher_rows.row_count(), 5, "cypher");
+
+    let governed = fluree
+        .db_with_policy("view-people:main", &GovernanceOptions::default())
+        .await
+        .expect("db_with_policy");
+    let rows = governed
+        .query(&fluree)
+        .sparql(sparql)
+        .execute()
+        .await
+        .expect("db_with_policy view");
+    assert_eq!(rows.row_count(), 5, "db_with_policy");
+    let Err(e) = fluree
+        .db_with_policy("nope:main", &GovernanceOptions::default())
+        .await
+    else {
+        panic!("no ledger or graph source is named nope");
+    };
+    assert_eq!(
+        e.error_type(),
+        fluree_vocab::errors::LEDGER_NOT_FOUND,
+        "{e:?}"
+    );
+}
+
 /// `ORDER BY ... LIMIT k` hands `k = LIMIT + OFFSET` to the scan-side top-k,
 /// whose heap starts at a capped capacity: a `LIMIT` far beyond the table's
 /// rows answers from the rows there are, on SPARQL and JSON-LD.
