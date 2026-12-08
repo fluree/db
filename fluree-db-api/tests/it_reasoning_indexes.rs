@@ -2268,6 +2268,181 @@ async fn a_refresh_rebuilds_when_an_external_schema_changes() {
     assert_eq!(people, vec![json!("ex:anita")]);
 }
 
+/// `ex:<name>`: everything with an `ex:score` is an instance of `class`.
+fn scored_rule(name: &str, class: &str) -> JsonValue {
+    json!({"@id": format!("ex:{name}"), "f:rule": {"@type": "@json", "@value": {
+        "@context": {"ex": "http://example.org/"},
+        "where": {"@id": "?x", "ex:score": "?s"},
+        "insert": {"@id": "?x", "@type": class}
+    }}})
+}
+
+async fn store_rule(fluree: &Fluree, ledger_id: &str, rule: JsonValue) {
+    let mut doc = rule;
+    doc["@context"] = json!({"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"});
+    let ledger = fluree.ledger(ledger_id).await.unwrap();
+    fluree.insert(ledger, &doc).await.unwrap();
+}
+
+fn classes_of_anita() -> JsonValue {
+    json!({
+        "@context": ctx(),
+        "select": "?c",
+        "where": {"@id": "ex:anita", "@type": "?c"},
+        "reasoning": "datalog"
+    })
+}
+
+/// A tracked query's whole reasoning block.
+async fn reasoning_block(
+    fluree: &Fluree,
+    ledger_id: &str,
+    query: &JsonValue,
+) -> fluree_db_core::ReasoningTally {
+    let response = fluree
+        .graph(ledger_id)
+        .query()
+        .jsonld(query)
+        .track_all()
+        .execute_tracked()
+        .await
+        .unwrap_or_else(|e| panic!("query failed: {e:?}"));
+    response.reasoning.expect("a reasoning block")
+}
+
+/// A rules ledger holding `ex:one`, and a data ledger that stores `ex:own`
+/// and reads its other rules from the rules ledger (a cross-ledger
+/// `f:rulesSource`). `ex:anita` is scored.
+async fn data_over_a_rules_ledger(fluree: &Fluree, rules_id: &str, data_id: &str) {
+    fluree.create_ledger(rules_id).await.unwrap();
+    store_rule(fluree, rules_id, scored_rule("one", "ex:One")).await;
+    let data = fluree.create_ledger(data_id).await.unwrap();
+    let config = format!(
+        r"
+        @prefix f:   <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        GRAPH <urn:fluree:{data_id}#config> {{
+            <urn:cfg:main>      rdf:type          f:LedgerConfig ;
+                                f:datalogDefaults <urn:cfg:datalog> .
+            <urn:cfg:datalog>   f:rulesSource     <urn:cfg:rules-ref> .
+            <urn:cfg:rules-ref> rdf:type          f:GraphRef ;
+                                f:graphSource     <urn:cfg:rules-src> .
+            <urn:cfg:rules-src> f:ledger          <{rules_id}> ;
+                                f:graphSelector   f:defaultGraph .
+        }}"
+    );
+    let data = fluree
+        .stage_owned(data)
+        .upsert_turtle(&config)
+        .execute()
+        .await
+        .unwrap()
+        .ledger;
+    fluree
+        .insert(
+            data,
+            &json!({"@context": ctx(), "@id": "ex:anita", "ex:score": 7}),
+        )
+        .await
+        .unwrap();
+    store_rule(fluree, data_id, scored_rule("own", "ex:Own")).await;
+}
+
+/// An index-served answer's block names the rules a query-time run over the
+/// same commit names, by set and one by one (stored, read from another ledger
+/// and the query's own), beside the index that answered, whose basis is its
+/// `data`. A second query, and the connection path, name them alike.
+#[tokio::test]
+async fn a_served_answers_block_names_the_rules_of_a_query_time_run() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let rules_id = "reasoning-indexes/served-rules-model:main";
+    let data_id = "reasoning-indexes/served-rules-data:main";
+    data_over_a_rules_ledger(&fluree, rules_id, data_id).await;
+    let asked = json!({
+        "@id": "http://example.org/asked",
+        "@context": {"ex": "http://example.org/"},
+        "where": {"@id": "?x", "ex:score": "?s"},
+        "insert": {"@id": "?x", "@type": "ex:Asked"}
+    });
+    let program = json!({"reasoning": "datalog", "rules": [asked]});
+    let query = with(classes_of_anita(), "rules", program["rules"].clone());
+
+    let at_query_time = reasoning_block(&fluree, data_id, &query).await;
+    assert!(at_query_time.index.is_none());
+    assert_eq!(at_query_time.rules.len(), 3);
+    let index = fluree
+        .register_reasoning_index(data_id, &program)
+        .await
+        .unwrap();
+    published(
+        fluree
+            .refresh_reasoning_index(data_id, &index)
+            .await
+            .unwrap(),
+    );
+
+    let mut connection = query.clone();
+    connection["from"] = json!(data_id);
+    connection["opts"] = json!({"meta": true});
+    for (served, what) in [
+        (reasoning_block(&fluree, data_id, &query).await, "first"),
+        (reasoning_block(&fluree, data_id, &query).await, "again"),
+        (
+            fluree
+                .query_connection_tracked(&connection)
+                .await
+                .unwrap()
+                .reasoning
+                .unwrap(),
+            "connection",
+        ),
+    ] {
+        assert!(served.index.is_some(), "{what}");
+        assert_eq!(served.rule_set, at_query_time.rule_set, "{what}");
+        assert!(served.rule_set.is_some(), "{what}");
+        assert_eq!(served.rules, at_query_time.rules, "{what}");
+        assert_eq!(served.rules_source, at_query_time.rules_source, "{what}");
+        assert_eq!(served.data, at_query_time.data, "{what}");
+    }
+}
+
+/// Under `asOf`, an older generation answers with the rules stored at its
+/// basis, not the ones stored since; an instance that never read the ledger
+/// there names the same ones.
+#[tokio::test]
+async fn an_as_of_answers_block_names_the_rules_at_its_basis() {
+    let (writer, reader) = crate::support::instances_sharing_storage();
+    let id = "reasoning-indexes/served-rules-as-of:main";
+    let ledger = writer.create_ledger(id).await.unwrap();
+    writer
+        .insert(
+            ledger,
+            &json!({"@context": ctx(), "@id": "ex:anita", "ex:score": 7}),
+        )
+        .await
+        .unwrap();
+    store_rule(&writer, id, scored_rule("one", "ex:One")).await;
+    let index = writer
+        .register_reasoning_index(id, &json!({"reasoning": "datalog"}))
+        .await
+        .unwrap();
+    published(writer.refresh_reasoning_index(id, &index).await.unwrap());
+    let at_basis = reasoning_block(&writer, id, &classes_of_anita()).await;
+    assert!(at_basis.index.is_some());
+    store_rule(&writer, id, scored_rule("two", "ex:Two")).await;
+
+    let as_of = with(classes_of_anita(), "reasoningFreshness", json!("asOf"));
+    for (fluree, what) in [(&reader, "a fresh instance"), (&writer, "this one")] {
+        let (classes, _) = rows(fluree, id, &as_of).await;
+        assert_eq!(classes, vec![json!("ex:One")], "{what}");
+        let served = reasoning_block(fluree, id, &as_of).await;
+        assert_eq!(served.data, at_basis.data, "{what}");
+        assert_eq!(served.rules, at_basis.rules, "{what}");
+        assert_eq!(served.rules.len(), 1, "{what}");
+        assert_eq!(served.rule_set, at_basis.rule_set, "{what}");
+    }
+}
+
 fn closure_of(outcome: RefreshOutcome) -> fluree_db_core::reasoning_index::ClosureMode {
     match outcome {
         RefreshOutcome::Published { stats, .. } => stats.closure,

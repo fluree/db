@@ -1843,8 +1843,45 @@ impl Fluree {
         let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
         let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
-        record_served(tracker, &served.view, &settled, restricted, served.tally);
+        let rules = self
+            .served_rule_tally(tracker, primary, &settled, &served)
+            .await;
+        record_served(
+            tracker,
+            &served.view,
+            &settled,
+            restricted,
+            rules,
+            served.tally,
+        );
         Ok(Some(swapped))
+    }
+
+    /// The rules a served generation of a program over `db` was computed
+    /// with, for a tracked query's tally: `None` when nothing tracks the query
+    /// or no datalog ran. A failure to name them leaves them out of the tally
+    /// rather than failing the answer.
+    async fn served_rule_tally(
+        &self,
+        tracker: Option<&Tracker>,
+        db: &GraphDb,
+        settled: &fluree_db_query::ir::ReasoningConfig,
+        served: &crate::reasoning_index::serve::ServedGeneration,
+    ) -> Option<Vec<(String, String)>> {
+        if !tracker.is_some_and(Tracker::is_enabled) || !settled.modes.datalog {
+            return None;
+        }
+        match self.served_rules(db, settled, &served.generation).await {
+            Ok(rules) => Some(rules),
+            Err(error) => {
+                tracing::debug!(
+                    ledger = %db.ledger_id,
+                    %error,
+                    "the rules of a served reasoning index could not be named"
+                );
+                None
+            }
+        }
     }
 
     /// Swap in a reasoning index when one can answer `executable` against
@@ -1872,7 +1909,15 @@ impl Fluree {
         let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
         let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
-        record_served(tracker, &served.view, &settled, restricted, served.tally);
+        let rules = self.served_rule_tally(tracker, db, &settled, &served).await;
+        record_served(
+            tracker,
+            &served.view,
+            &settled,
+            restricted,
+            rules,
+            served.tally,
+        );
         Ok(Some(served.view))
     }
 
@@ -3742,15 +3787,17 @@ fn rules_answered_by_an_index(shape: DefaultGraphShape) -> bool {
 
 /// Report in the tracker's reasoning slot that a reasoning index answered:
 /// the index, the data its generation was computed from (`view`, the
-/// generation's view), and where the `settled` reasoning's stored rules come
-/// from when not the graph it reads. Not the rule set or its rules: naming
-/// them means loading the rules, which an index answers without. A caller
-/// under a view policy (`restricted`) is shown what a query-time run shows it.
+/// generation's view), where the `settled` reasoning's stored rules come from
+/// when not the graph it reads, and the rules themselves by name and text
+/// digest (`rules`, from [`Fluree::served_rules`]), with the rule set they make
+/// up. A caller under a view policy (`restricted`) is shown what a query-time
+/// run shows it.
 fn record_served(
     tracker: Option<&Tracker>,
     view: &GraphDb,
     settled: &fluree_db_query::ir::ReasoningConfig,
     restricted: bool,
+    rules: Option<Vec<(String, String)>>,
     tally: fluree_db_core::ReasoningIndexTally,
 ) {
     let Some(tracker) = tracker.filter(|tracker| tracker.is_enabled()) else {
@@ -3766,8 +3813,14 @@ fn record_served(
         pending_rules: Vec::new(),
         evaluation_time: None,
         rules_fired: Default::default(),
-        rule_set: None,
-        rules: Vec::new(),
+        rule_set: rules
+            .as_deref()
+            .map(fluree_db_query::datalog_rules::rule_set_digest),
+        rules: rules
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, hash)| fluree_db_core::RuleTally { id, hash })
+            .collect(),
         rules_source: fluree_db_query::execute::rules_source_tally(settled, view.as_graph_db_ref()),
         data: Some(fluree_db_core::ReasoningDataTally {
             ledger: view.snapshot.ledger_id.to_string(),
