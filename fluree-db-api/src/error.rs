@@ -200,6 +200,10 @@ pub enum ApiError {
     #[error("Turtle parse error: {0}")]
     Turtle(#[from] fluree_graph_turtle::TurtleError),
 
+    /// RDF/XML parse errors
+    #[error("{0}")]
+    RdfXml(#[from] fluree_graph_rdfxml::RdfXmlError),
+
     /// BM25 index builder errors
     #[error("BM25 builder error: {0}")]
     Bm25Builder(#[from] fluree_db_query::bm25::BuilderError),
@@ -811,6 +815,7 @@ impl ApiError {
             | ApiError::CypherLower(_)
             | ApiError::CypherUpdateLower(_)
             | ApiError::Turtle(_)
+            | ApiError::RdfXml(_)
             | ApiError::Format(_)
             | ApiError::Builder(_)
             | ApiError::InvalidBranch(_)
@@ -1027,6 +1032,7 @@ impl ApiError {
             }
             ApiError::Parse(_) => errors::JSONLD_PARSE,
             ApiError::Turtle(_) => errors::TURTLE_PARSE,
+            ApiError::RdfXml(_) => errors::RDFXML_PARSE,
             ApiError::Sparql { .. } => errors::SPARQL_PARSE,
             ApiError::SparqlLower(_) => errors::SPARQL_LOWER,
             ApiError::Cypher { .. } => errors::CYPHER_PARSE,
@@ -1885,6 +1891,7 @@ mod tests {
                 | ApiError::CypherLower(_)
                 | ApiError::CypherUpdateLower(_)
                 | ApiError::Turtle(_)
+                | ApiError::RdfXml(_)
                 | ApiError::Bm25Builder(_)
                 | ApiError::Bm25Serialize(_)
                 | ApiError::Novelty(_)

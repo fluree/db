@@ -83,8 +83,8 @@ async fn operations_see_earlier_ones_and_commit_once() {
     txn.stage(TxnOperation::SparqlUpdate(BIRTHDAY.into(), None))
         .await
         .unwrap();
-    txn.stage(TxnOperation::InsertTurtle(
-        "@prefix ex: <http://example.org/> . ex:bob ex:name \"Bob\" .".into(),
+    txn.stage(TxnOperation::insert_turtle(
+        "@prefix ex: <http://example.org/> . ex:bob ex:name \"Bob\" .",
     ))
     .await
     .unwrap();
@@ -567,11 +567,11 @@ async fn every_kind_of_operation_is_checked_against_the_policy() {
         ("update", TxnOperation::Update(json!({ "insert": bob }))),
         (
             "insert turtle",
-            TxnOperation::InsertTurtle(turtle.to_string()),
+            TxnOperation::insert_turtle(turtle.to_string()),
         ),
         (
             "upsert turtle",
-            TxnOperation::UpsertTurtle(turtle.to_string()),
+            TxnOperation::upsert_turtle(turtle.to_string()),
         ),
         (
             "sparql update",
@@ -627,8 +627,8 @@ async fn a_rollback_keeps_a_turtle_upserts_blank_nodes() {
     const ITEM: &str = "SELECT ?item WHERE { ex:order ex:item ?item }";
     let fluree = fluree().await;
     let mut txn = begin(&fluree).await;
-    txn.stage(TxnOperation::UpsertTurtle(
-        "@prefix ex: <http://example.org/> .\nex:order ex:item [ ex:sku \"A1\" ] .\n".into(),
+    txn.stage(TxnOperation::upsert_turtle(
+        "@prefix ex: <http://example.org/> .\nex:order ex:item [ ex:sku \"A1\" ] .\n",
     ))
     .await
     .unwrap();

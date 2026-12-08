@@ -91,7 +91,14 @@ async fn sync_rdf(
     opts: SyncGraphOpts,
 ) -> fluree_db_api::Result<SyncGraphReport> {
     fluree
-        .sync_named_graph_rdf_with(ledger_id, ONT_IRI, text, opts, TxnOpts::default(), None)
+        .sync_named_graph_rdf_with(
+            ledger_id,
+            ONT_IRI,
+            fluree_db_api::RdfInput::turtle(text),
+            opts,
+            TxnOpts::default(),
+            None,
+        )
         .await
 }
 

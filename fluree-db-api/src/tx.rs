@@ -25,7 +25,7 @@ use fluree_db_transact::stage_with_graph_delta as stage_txn;
 use fluree_db_transact::validate_view_with_shacl;
 use fluree_db_transact::{
     commit as commit_txn, parse_transaction, CommitOpts, CommitReceipt, GraphSel,
-    NamespaceRegistry, Placement, StageOptions, Txn, TxnOpts, TxnType,
+    NamespaceRegistry, Placement, RdfInput, RdfSyntax, StageOptions, Txn, TxnOpts, TxnType,
 };
 use fluree_vocab::config_iris;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -637,12 +637,21 @@ impl<'a> TrackedTransactionInput<'a> {
     }
 }
 
-/// A document that does not parse is a Turtle parse error (HTTP 400,
-/// `TURTLE_PARSE`), whichever part of it failed; anything else the document
-/// raised stays the transaction error it is.
+/// Why the direct flake path could not read an insert's text.
+enum InsertParseError {
+    /// Turtle the streaming parser stopped on, which may be TriG.
+    Turtle(fluree_graph_turtle::TurtleError),
+    /// RDF/XML that does not parse.
+    RdfXml(Box<fluree_graph_rdfxml::RdfXmlError>),
+}
+
+/// A document that does not parse is a parse error in its syntax (HTTP 400,
+/// `TURTLE_PARSE` or `RDFXML_PARSE`), whichever part of it failed; anything
+/// else the document raised stays the transaction error it is.
 fn rdf_text_error(e: fluree_db_transact::TransactError) -> ApiError {
     match e {
         fluree_db_transact::TransactError::Turtle(e) => ApiError::Turtle(e),
+        fluree_db_transact::TransactError::RdfXml(e) => ApiError::RdfXml(e),
         other => other.into(),
     }
 }
@@ -3159,14 +3168,14 @@ fn parse_graph_payload<'a>(
     };
     let txn_json = match payload {
         crate::GraphPayload::JsonLd(json) => std::borrow::Cow::Borrowed(json),
-        crate::GraphPayload::Rdf(text) => {
+        crate::GraphPayload::Rdf(input) => {
             let target = match graph {
                 GraphSel::Graph(iri) => Some(iri.as_str()),
                 GraphSel::Default => None,
             };
             let sync = matches!(mode, GraphOpMode::Sync { .. });
             let (txn, summary) = fluree_db_transact::parse_rdf_text_txn(
-                text,
+                input,
                 TxnType::Insert,
                 Placement::Into(target),
                 sync,
@@ -3723,7 +3732,7 @@ impl crate::Fluree {
         &self,
         ledger: LedgerState,
         txn_type: TxnType,
-        text: &str,
+        input: RdfInput<'_>,
         txn_opts: TxnOpts,
         index_config: Option<&IndexConfig>,
         external_tracker: Option<&Tracker>,
@@ -3732,7 +3741,7 @@ impl crate::Fluree {
         self.stage_rdf_text_governed(
             ledger,
             txn_type,
-            text,
+            input,
             txn_opts,
             index_config,
             external_tracker,
@@ -3749,7 +3758,7 @@ impl crate::Fluree {
         &self,
         ledger: LedgerState,
         txn_type: TxnType,
-        text: &str,
+        input: RdfInput<'_>,
         txn_opts: TxnOpts,
         index_config: Option<&IndexConfig>,
         external_tracker: Option<&Tracker>,
@@ -3758,11 +3767,15 @@ impl crate::Fluree {
     ) -> Result<StageResult> {
         let mut ns_registry = NamespaceRegistry::from_db(&ledger.snapshot);
         let (txn, _) = {
-            let parse_span =
-                tracing::debug_span!("txn_parse", txn_type = ?txn_type, rdf_bytes = text.len());
+            let parse_span = tracing::debug_span!(
+                "txn_parse",
+                txn_type = ?txn_type,
+                syntax = input.syntax.name(),
+                rdf_bytes = input.text.len()
+            );
             let _guard = parse_span.enter();
             fluree_db_transact::parse_rdf_text_txn(
-                text,
+                input,
                 txn_type,
                 Placement::AsWritten,
                 false,
@@ -4571,9 +4584,9 @@ impl crate::Fluree {
         };
 
         let staged = self
-            .stage_turtle_insert_with_opts(
+            .stage_rdf_insert_with_opts(
                 ledger,
-                turtle,
+                RdfInput::turtle(turtle),
                 txn_opts,
                 Some(index_config),
                 None,
@@ -4598,9 +4611,9 @@ impl crate::Fluree {
         tracker: Option<&Tracker>,
         policy: Option<&crate::PolicyContext>,
     ) -> Result<StageResult> {
-        self.stage_turtle_insert_with_opts(
+        self.stage_rdf_insert_with_opts(
             ledger,
-            turtle,
+            RdfInput::turtle(turtle),
             TxnOpts::default(),
             index_config,
             tracker,
@@ -4617,10 +4630,10 @@ impl crate::Fluree {
     /// at a TriG document's first block. Only then is the document read as
     /// TriG, which keeps the second parse off plain Turtle entirely.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn stage_turtle_insert_with_opts(
+    pub(crate) async fn stage_rdf_insert_with_opts(
         &self,
         ledger: LedgerState,
-        turtle: &str,
+        input: RdfInput<'_>,
         #[cfg_attr(not(feature = "shacl"), allow(unused_mut))] mut txn_opts: TxnOpts,
         index_config: Option<&IndexConfig>,
         tracker: Option<&Tracker>,
@@ -4644,7 +4657,8 @@ impl crate::Fluree {
             "stage_turtle_insert",
             ledger_t = ledger.t(),
             new_t = ledger.t() + 1,
-            turtle_bytes = turtle.len()
+            syntax = input.syntax.name(),
+            turtle_bytes = input.text.len()
         );
         let _guard = span.enter();
 
@@ -4660,14 +4674,22 @@ impl crate::Fluree {
             .await
             .map_err(ApiError::from)?;
 
-        // Parse Turtle directly to flakes
+        // Parse the text directly to flakes
         let parse_span =
-            tracing::debug_span!("turtle_parse_to_flakes", turtle_bytes = turtle.len());
+            tracing::debug_span!("turtle_parse_to_flakes", turtle_bytes = input.text.len());
         let parsed = {
             let _g = parse_span.enter();
             let mut sink = FlakeSink::new(&mut ns_registry, new_t, txn_id.clone())
                 .with_list_storage(list_storage);
-            fluree_graph_turtle::parse(turtle, &mut sink).map(|()| sink.into_flakes_and_lists())
+            match input.syntax {
+                RdfSyntax::Turtle => fluree_graph_turtle::parse(input.text, &mut sink)
+                    .map_err(InsertParseError::Turtle),
+                // RDF/XML has no graph blocks, so its error is final: no
+                // TriG reading follows it.
+                RdfSyntax::RdfXml => fluree_graph_rdfxml::parse(input.text, &mut sink)
+                    .map_err(|e| InsertParseError::RdfXml(Box::new(e))),
+            }
+            .map(|()| sink.into_flakes_and_lists())
         };
         let flakes = match parsed {
             Ok(parts) => {
@@ -4682,11 +4704,12 @@ impl crate::Fluree {
                 );
                 flakes
             }
-            Err(turtle_err) => {
+            Err(InsertParseError::RdfXml(e)) => return Err(ApiError::RdfXml(*e)),
+            Err(InsertParseError::Turtle(turtle_err)) => {
                 return self
                     .stage_trig_insert(
                         ledger,
-                        turtle,
+                        input.text,
                         turtle_err.into(),
                         txn_opts,
                         index_config,
@@ -4927,7 +4950,7 @@ impl crate::Fluree {
             .stage_rdf_text_tracked(
                 ledger,
                 TxnType::Upsert,
-                turtle,
+                RdfInput::turtle(turtle),
                 txn_opts,
                 Some(index_config),
                 None,

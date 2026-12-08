@@ -3239,7 +3239,7 @@ async fn every_write_path_takes_triple_term_values() {
         fluree.sync_named_graph_rdf_with(
             ledger_id,
             "http://example.org/g",
-            TERM_VALUES,
+            fluree_db_api::RdfInput::turtle(TERM_VALUES),
             fluree_db_api::SyncGraphOpts::default(),
             fluree_db_api::TxnOpts::default(),
             None,

@@ -56,6 +56,8 @@ tempfile = "3"
 
 # Turtle/TriG parser (required for trig_meta, optional import mode)
 fluree-graph-turtle = { path = "../fluree-graph-turtle" }
+# RDF/XML reader, for RDF/XML write payloads
+fluree-graph-rdfxml = { path = "../fluree-graph-rdfxml" }
 
 # Hash map for trig_meta parser + FxHashSet for worker cache
 rustc-hash = "2"
