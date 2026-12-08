@@ -1201,18 +1201,21 @@ impl RemoteLedgerClient {
         .await
     }
 
-    /// Insert Turtle data into a ledger.
-    pub async fn insert_turtle(
+    /// Insert RDF text into a ledger, sent as `content_type` (`text/turtle`,
+    /// which the server reads N-Triples and TriG by too, or
+    /// `application/rdf+xml`).
+    pub async fn insert_rdf(
         &self,
         ledger: &str,
-        turtle: &str,
+        body: &str,
+        content_type: &str,
     ) -> Result<serde_json::Value, RemoteLedgerError> {
         let url = self.op_url("insert", ledger);
         self.send_json(
             reqwest::Method::POST,
             &url,
-            "text/turtle",
-            Some(RequestBody::Text(turtle)),
+            content_type,
+            Some(RequestBody::Text(body)),
         )
         .await
     }
@@ -1237,18 +1240,21 @@ impl RemoteLedgerClient {
         .await
     }
 
-    /// Upsert Turtle data into a ledger.
-    pub async fn upsert_turtle(
+    /// Upsert RDF text into a ledger, sent as `content_type` (`text/turtle`,
+    /// which the server reads N-Triples and TriG by too, or
+    /// `application/rdf+xml`).
+    pub async fn upsert_rdf(
         &self,
         ledger: &str,
-        turtle: &str,
+        body: &str,
+        content_type: &str,
     ) -> Result<serde_json::Value, RemoteLedgerError> {
         let url = self.op_url("upsert", ledger);
         self.send_json(
             reqwest::Method::POST,
             &url,
-            "text/turtle",
-            Some(RequestBody::Text(turtle)),
+            content_type,
+            Some(RequestBody::Text(body)),
         )
         .await
     }
@@ -1304,7 +1310,7 @@ impl RemoteLedgerClient {
 
     /// [`sync_jsonld`](Self::sync_jsonld) with an RDF text body sent as
     /// `content_type` (`text/turtle`, `application/n-triples`,
-    /// `application/trig`). A server that does not read RDF bodies on
+    /// `application/trig`, `application/rdf+xml`). A server that does not read RDF bodies on
     /// `/sync` refuses before staging anything, so the caller may retry in
     /// another format: 415 ([`RemoteLedgerError::UnsupportedMediaType`]), or
     /// on v4.2.0 and v4.2.1 a 400 ([`RemoteLedgerError::BadRequest`]) asking

@@ -22,6 +22,9 @@ pub enum OutputFormatKind {
     /// path. Emits one bare binding object per line (or the full record
     /// protocol when `--envelope` is set). See `commands::query_stream`.
     Ndjson,
+    /// A CONSTRUCT / DESCRIBE graph as RDF text: Turtle, N-Triples,
+    /// RDF/XML, TriG or N-Quads (never JSON-LD, which is `Json`).
+    Graph(fluree_db_api::rdf::RdfFormat),
 }
 
 impl std::fmt::Display for OutputFormatKind {
@@ -34,6 +37,7 @@ impl std::fmt::Display for OutputFormatKind {
             Self::Csv => f.write_str("csv"),
             Self::Tsv => f.write_str("tsv"),
             Self::Ndjson => f.write_str("ndjson"),
+            Self::Graph(format) => f.write_str(format.name()),
         }
     }
 }
@@ -350,8 +354,8 @@ pub fn format_result(
             })
         }
         OutputFormatKind::Table => format_as_table(json, query_format, limit),
-        OutputFormatKind::Csv | OutputFormatKind::Tsv => {
-            // TSV/CSV should be handled before reaching this function (via QueryResult methods).
+        OutputFormatKind::Csv | OutputFormatKind::Tsv | OutputFormatKind::Graph(_) => {
+            // TSV/CSV and graph text are handled before reaching this function (via QueryResult methods).
             // If we get here, the caller didn't have access to the raw QueryResult.
             Err(crate::error::CliError::Usage(format!(
                 "{format} format requires direct access to query results (not available for remote queries)",

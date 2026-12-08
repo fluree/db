@@ -886,9 +886,11 @@ pub(crate) enum ImportSource {
     Virtual,
 }
 
-/// Format of an individual remote object, derived from its extension.
+/// Format of an import file or remote object, derived from its extension by
+/// [`FileFormat::of`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RemoteFormat {
+pub(crate) enum FileFormat {
+    /// Turtle or N-Triples (a Turtle subset, parsed as Turtle).
     Ttl,
     Trig,
     Nquads,
@@ -896,6 +898,33 @@ pub(crate) enum RemoteFormat {
     /// Newline-delimited JSON-LD (`.jsonl`/`.ndjson`). Routed to the streaming
     /// `JsonLdStream` source rather than the whole-object producer.
     Ndjson,
+    /// RDF/XML (`.rdf`/`.owl`). It has no statement boundaries a splitter
+    /// could cut at, so each file is read whole as one chunk.
+    RdfXml,
+}
+
+impl FileFormat {
+    /// The format an import path names by its effective extension (an outer
+    /// `.gz`/`.zst` stripped), or `None` for a file the import does not read.
+    /// The RDF extensions are [`RdfFormat::from_extension`]'s, so the import
+    /// recognizes exactly the files every other RDF reader does; only the
+    /// newline-delimited JSON-LD family is import-specific.
+    ///
+    /// [`RdfFormat::from_extension`]: crate::rdf::RdfFormat::from_extension
+    fn of(path: &Path) -> Option<Self> {
+        use crate::rdf::RdfFormat;
+        let ext = effective_extension(path).0?;
+        if matches!(ext.as_str(), "jsonl" | "ndjson") {
+            return Some(Self::Ndjson);
+        }
+        Some(match RdfFormat::from_extension(&ext)? {
+            RdfFormat::Turtle | RdfFormat::NTriples => Self::Ttl,
+            RdfFormat::TriG => Self::Trig,
+            RdfFormat::NQuads => Self::Nquads,
+            RdfFormat::JsonLd => Self::JsonLd,
+            RdfFormat::RdfXml => Self::RdfXml,
+        })
+    }
 }
 
 /// Which document a chunk came from, and where inside it.
@@ -1165,7 +1194,7 @@ pub struct RemoteChunkProducer {
     pub(crate) estimated_count: usize,
     /// Per-object format, indexed by chunk_idx. Chunks arrive in the producer's
     /// input order, so chunk_idx == position in this vec.
-    pub(crate) per_chunk_format: Vec<RemoteFormat>,
+    pub(crate) per_chunk_format: Vec<FileFormat>,
 }
 
 /// Channel-fed producer for **local directory** imports of Turtle/N-Triples files.
@@ -1199,7 +1228,7 @@ pub struct LocalChunkProducer {
 }
 
 impl RemoteChunkProducer {
-    fn format_at(&self, idx: usize) -> Option<RemoteFormat> {
+    fn format_at(&self, idx: usize) -> Option<FileFormat> {
         self.per_chunk_format.get(idx).copied()
     }
 
@@ -1207,13 +1236,7 @@ impl RemoteChunkProducer {
     fn all_ttl(&self) -> bool {
         self.per_chunk_format
             .iter()
-            .all(|f| matches!(f, RemoteFormat::Ttl))
-    }
-
-    fn has_jsonld(&self) -> bool {
-        self.per_chunk_format
-            .iter()
-            .any(|f| matches!(f, RemoteFormat::JsonLd))
+            .all(|f| matches!(f, FileFormat::Ttl))
     }
 }
 
@@ -1333,18 +1356,30 @@ impl ChunkSource {
         }
     }
 
-    /// Whether chunk at `index` is a TriG file (case-insensitive), including
-    /// compressed variants (`.trig.gz`, `.trig.zst`).
-    pub fn is_trig(&self, index: usize) -> bool {
+    /// The format of chunk `index`: a `Files` chunk's by its file's
+    /// extension, a remote one's as the producer classified it. `None` for
+    /// the channel-fed Turtle sources (`Streaming`, `LocalRechunk`, which
+    /// carry only Turtle/N-Triples) and the ndjson stream.
+    fn format_at(&self, index: usize) -> Option<FileFormat> {
         match self {
-            Self::Files(files) => files
-                .get(index)
-                .is_some_and(|p| effective_extension(p).0.as_deref() == Some("trig")),
-            // Streaming and local rechunk are Turtle/N-Triples only.
-            Self::Streaming(_) | Self::LocalRechunk(_) => false,
-            Self::Remote(producer) => matches!(producer.format_at(index), Some(RemoteFormat::Trig)),
-            Self::JsonLdStream(_) => false,
+            Self::Files(files) => files.get(index).and_then(|p| FileFormat::of(p)),
+            Self::Remote(producer) => producer.format_at(index),
+            Self::Streaming(_) | Self::LocalRechunk(_) | Self::JsonLdStream(_) => None,
         }
+    }
+
+    /// Whether any chunk is in `format`.
+    fn has_format(&self, format: FileFormat) -> bool {
+        match self {
+            Self::Files(files) => files.iter().any(|p| FileFormat::of(p) == Some(format)),
+            Self::Remote(producer) => producer.per_chunk_format.contains(&format),
+            Self::Streaming(_) | Self::LocalRechunk(_) | Self::JsonLdStream(_) => false,
+        }
+    }
+
+    /// Whether chunk at `index` is TriG (`.trig`, also compressed).
+    pub fn is_trig(&self, index: usize) -> bool {
+        self.format_at(index) == Some(FileFormat::Trig)
     }
 
     /// Whether chunk at `index` is an N-Quads file (`.nq`, also compressed).
@@ -1352,61 +1387,37 @@ impl ChunkSource {
     /// N-Quads is converted to TriG and dispatched through the same serial
     /// `import_trig_commit` path, so it is handled wherever `is_trig` is.
     pub fn is_nquads(&self, index: usize) -> bool {
-        match self {
-            Self::Files(files) => files
-                .get(index)
-                .is_some_and(|p| effective_extension(p).0.as_deref() == Some("nq")),
-            // Streaming and local rechunk are Turtle/N-Triples only.
-            Self::Streaming(_) | Self::LocalRechunk(_) => false,
-            Self::Remote(producer) => {
-                matches!(producer.format_at(index), Some(RemoteFormat::Nquads))
-            }
-            Self::JsonLdStream(_) => false,
-        }
+        self.format_at(index) == Some(FileFormat::Nquads)
     }
 
     /// Whether any chunk is N-Quads. Used to force serial import — the parallel
     /// pipeline only handles plain Turtle.
     pub fn has_nquads(&self) -> bool {
-        match self {
-            Self::Files(files) => files
-                .iter()
-                .any(|p| effective_extension(p).0.as_deref() == Some("nq")),
-            Self::Streaming(_) | Self::LocalRechunk(_) => false,
-            Self::Remote(producer) => producer
-                .per_chunk_format
-                .iter()
-                .any(|f| matches!(f, RemoteFormat::Nquads)),
-            Self::JsonLdStream(_) => false,
-        }
+        self.has_format(FileFormat::Nquads)
+    }
+
+    /// Whether chunk at `index` is RDF/XML (`.rdf`/`.owl`, also compressed):
+    /// one whole file, parsed by `parse_rdf_xml_chunk`.
+    pub fn is_rdf_xml(&self, index: usize) -> bool {
+        self.format_at(index) == Some(FileFormat::RdfXml)
+    }
+
+    /// Whether any chunk is RDF/XML. Used to force serial import — the
+    /// parallel pipeline only handles plain Turtle.
+    pub fn has_rdf_xml(&self) -> bool {
+        self.has_format(FileFormat::RdfXml)
     }
 
     /// Whether chunk at `index` is a JSON-LD file (`.json`/`.jsonld`, also compressed).
     pub fn is_jsonld(&self, index: usize) -> bool {
-        match self {
-            Self::Files(files) => files
-                .get(index)
-                .is_some_and(|p| is_jsonld_ext(effective_extension(p).0.as_deref())),
-            Self::Streaming(_) | Self::LocalRechunk(_) => false,
-            Self::Remote(producer) => {
-                matches!(producer.format_at(index), Some(RemoteFormat::JsonLd))
-            }
-            Self::JsonLdStream(_) => true,
-        }
+        matches!(self, Self::JsonLdStream(_)) || self.format_at(index) == Some(FileFormat::JsonLd)
     }
 
     /// Whether any file in this source is JSON-LD.
     ///
     /// Used to force serial import — the parallel pipeline only handles Turtle.
     pub fn has_jsonld(&self) -> bool {
-        match self {
-            Self::Files(files) => files
-                .iter()
-                .any(|p| is_jsonld_ext(effective_extension(p).0.as_deref())),
-            Self::Streaming(_) | Self::LocalRechunk(_) => false,
-            Self::Remote(producer) => producer.has_jsonld(),
-            Self::JsonLdStream(_) => true,
-        }
+        matches!(self, Self::JsonLdStream(_)) || self.has_format(FileFormat::JsonLd)
     }
 }
 
@@ -1452,30 +1463,17 @@ pub(crate) fn effective_extension(path: &Path) -> (Option<String>, Compression) 
     (inner, comp)
 }
 
-/// Whether an effective (inner) extension from [`effective_extension`] names
-/// the newline-delimited JSON-LD family. Single source of truth for
-/// `.jsonl`/`.ndjson` routing — keep classification sites on this predicate.
-pub(crate) fn is_ndjson_ext(ext: Option<&str>) -> bool {
-    matches!(ext, Some("jsonl" | "ndjson"))
-}
-
-/// Whether an effective extension names a whole-document JSON-LD file.
-/// `.json` is accepted because it is a common JSON-LD filename convention.
-pub(crate) fn is_jsonld_ext(ext: Option<&str>) -> bool {
-    matches!(ext, Some("json" | "jsonld"))
-}
-
-/// Whether `path` names a file the bulk-import pipeline accepts: any supported
-/// RDF/JSON-LD extension (`.ttl`/`.nt`/`.nq`/`.trig`/`.json`/`.jsonld`/`.jsonl`/
-/// `.ndjson`, case-insensitive), optionally compressed with `.gz`/`.zst`.
+/// Whether `path` names a file the bulk-import pipeline accepts: any RDF
+/// extension [`RdfFormat::from_extension`] knows (`.ttl`/`.nt`/`.nq`/`.trig`/
+/// `.json`/`.jsonld`/`.rdf`/`.owl`) or newline-delimited JSON-LD (`.jsonl`/
+/// `.ndjson`), case-insensitive, optionally compressed with `.gz`/`.zst`.
 ///
 /// Single source of truth shared with the CLI's import-vs-transact routing —
-/// keep new formats here so callers cannot drift.
+/// keep new formats in [`FileFormat::of`] so callers cannot drift.
+///
+/// [`RdfFormat::from_extension`]: crate::rdf::RdfFormat::from_extension
 pub fn is_bulk_import_file(path: &Path) -> bool {
-    let inner = effective_extension(path).0;
-    is_ndjson_ext(inner.as_deref())
-        || is_jsonld_ext(inner.as_deref())
-        || matches!(inner.as_deref(), Some("ttl" | "nt" | "trig" | "nq"))
+    FileFormat::of(path).is_some()
 }
 
 /// Buffer size for decoded input streams, sized to match the splitter's scan
@@ -1576,7 +1574,7 @@ fn resolve_chunk_source(
         let all_ndjson = !files.is_empty()
             && files
                 .iter()
-                .all(|p| is_ndjson_ext(effective_extension(p).0.as_deref()));
+                .all(|p| FileFormat::of(p) == Some(FileFormat::Ndjson));
         if all_ndjson {
             let chunk_size_bytes = config.effective_chunk_size_mb() as u64 * 1024 * 1024;
             let channel_capacity = config.effective_max_inflight();
@@ -1593,11 +1591,12 @@ fn resolve_chunk_source(
 
         // A directory of purely Turtle/N-Triples files can be rechunked through
         // the channel-fed producer (true N-wide parsing + bounded chunk count).
-        // Any TriG/N-Quads/JSON-LD file forces the index-based `Files` path,
-        // which routes those formats through their dedicated serial parsers.
+        // Any TriG/N-Quads/JSON-LD/RDF/XML file forces the index-based `Files`
+        // path, which routes those formats through their dedicated serial
+        // parsers.
         let all_turtle = files
             .iter()
-            .all(|p| matches!(effective_extension(p).0.as_deref(), Some("ttl" | "nt")));
+            .all(|p| FileFormat::of(p) == Some(FileFormat::Ttl));
 
         if all_turtle && !files.is_empty() {
             let chunk_size_bytes = config.effective_chunk_size_mb() as u64 * 1024 * 1024;
@@ -1638,7 +1637,8 @@ fn resolve_chunk_source(
     // `.nt` (N-Triples) is a strict subset of Turtle, so it streams/splits
     // through the same triple-boundary reader as `.ttl`. `.ttl.gz` / `.nt.gz`
     // and the `.zst` variants stream too — via the new factory constructor.
-    let (inner_ext, compression) = effective_extension(path);
+    let compression = effective_extension(path).1;
+    let format = FileFormat::of(path);
 
     // Newline-delimited JSON-LD (`.jsonl`/`.ndjson`) streams via NdjsonReader,
     // which transforms each line group into a standalone JSON-LD document
@@ -1646,7 +1646,7 @@ fn resolve_chunk_source(
     // chained-producer source — same machinery (and completion protocol) as
     // directories and remote objects. `open_decoded` transparently handles
     // `.gz`/`.zst`.
-    if is_ndjson_ext(inner_ext.as_deref()) {
+    if format == Some(FileFormat::Ndjson) {
         let chunk_size_bytes = config.effective_chunk_size_mb() as u64 * 1024 * 1024;
         let channel_capacity = config.effective_max_inflight();
         let doc_ids = single_file_docs(path)?;
@@ -1661,7 +1661,7 @@ fn resolve_chunk_source(
         return Ok((ChunkSource::JsonLdStream(producer), doc_ids));
     }
 
-    let is_ttl = matches!(inner_ext.as_deref(), Some("ttl" | "nt"));
+    let is_ttl = format == Some(FileFormat::Ttl);
 
     if is_ttl && file_size > chunk_size_bytes {
         // Large file: stream chunks via background reader thread.
@@ -1721,7 +1721,8 @@ fn resolve_chunk_source(
         Ok((ChunkSource::Streaming(reader), single_file_docs(path)?))
     } else {
         // Small file or non-TTL: treat as a single-element source. The Files
-        // variant's `read_chunk` transparently decodes `.gz` / `.zst`.
+        // variant's `read_chunk` transparently decodes `.gz` / `.zst`. An
+        // RDF/XML file of any size lands here: it is read whole, as one chunk.
         Ok((
             ChunkSource::Files(vec![path.to_path_buf()]),
             single_file_docs(path)?,
@@ -1748,7 +1749,7 @@ async fn resolve_remote_objects(
     storage: &Arc<dyn StorageRead>,
     source: &RemoteSource,
     skolem_namespace: &str,
-) -> std::result::Result<(Vec<RemoteObject>, Vec<RemoteFormat>, DocIds), ImportError> {
+) -> std::result::Result<(Vec<RemoteObject>, Vec<FileFormat>, DocIds), ImportError> {
     let all_objects = match source {
         RemoteSource::OrderedObjects(objs) => objs.clone(),
         RemoteSource::Prefix { prefix } => {
@@ -1774,53 +1775,39 @@ async fn resolve_remote_objects(
     }
 
     // Detect format by *effective* extension (compression suffix stripped,
-    // mirroring local discover_chunks rules). Turtle-family (.ttl/.trig) and
+    // mirroring local discover_chunks rules). The RDF-text family and
     // JSON-LD must not be mixed in a single import.
     let mut has_turtle = false;
     let mut has_jsonld = false;
     let mut has_ndjson = false;
     let mut accepted: Vec<RemoteObject> = Vec::with_capacity(all_objects.len());
-    let mut extensions: Vec<RemoteFormat> = Vec::with_capacity(all_objects.len());
+    let mut extensions: Vec<FileFormat> = Vec::with_capacity(all_objects.len());
     let mut skipped: Vec<String> = Vec::new();
     for obj in all_objects {
-        let (ext, comp) = effective_extension(std::path::Path::new(&obj.address));
-        let compressed = !matches!(comp, Compression::None);
-        if is_ndjson_ext(ext.as_deref()) {
+        let path = std::path::Path::new(&obj.address);
+        let compressed = !matches!(effective_extension(path).1, Compression::None);
+        let format = match FileFormat::of(path) {
             // ndjson decodes through a sequential decoder, so compressed
             // remote objects are supported (mirrors the local path).
-            has_ndjson = true;
-            accepted.push(obj);
-            extensions.push(RemoteFormat::Ndjson);
-        } else if compressed {
+            Some(FileFormat::Ndjson) => FileFormat::Ndjson,
             // Whole-object remote fetches do not decode `.gz`/`.zst` yet.
-            skipped.push(obj.address);
-        } else {
-            match ext.as_deref() {
-                // `.nt` (N-Triples) is a Turtle subset — parse it as Turtle.
-                Some("ttl" | "nt") => {
-                    has_turtle = true;
-                    accepted.push(obj);
-                    extensions.push(RemoteFormat::Ttl);
-                }
-                Some("trig") => {
-                    has_turtle = true;
-                    accepted.push(obj);
-                    extensions.push(RemoteFormat::Trig);
-                }
-                // N-Quads → converted to TriG and dispatched via the serial path.
-                Some("nq") => {
-                    has_turtle = true;
-                    accepted.push(obj);
-                    extensions.push(RemoteFormat::Nquads);
-                }
-                Some("json" | "jsonld") => {
-                    has_jsonld = true;
-                    accepted.push(obj);
-                    extensions.push(RemoteFormat::JsonLd);
-                }
-                _ => skipped.push(obj.address),
+            Some(_) if compressed => {
+                skipped.push(obj.address);
+                continue;
             }
+            Some(format) => format,
+            None => {
+                skipped.push(obj.address);
+                continue;
+            }
+        };
+        match format {
+            FileFormat::Ndjson => has_ndjson = true,
+            FileFormat::JsonLd => has_jsonld = true,
+            _ => has_turtle = true,
         }
+        accepted.push(obj);
+        extensions.push(format);
     }
 
     if !skipped.is_empty() {
@@ -1838,7 +1825,8 @@ async fn resolve_remote_objects(
 
     if accepted.is_empty() {
         return Err(ImportError::NoChunks(
-            "remote source contains no .ttl/.nt/.nq/.trig/.json/.jsonld/.jsonl/.ndjson objects"
+            "remote source contains no .ttl/.nt/.nq/.trig/.rdf/.owl/.json/.jsonld/.jsonl/.ndjson \
+             objects"
                 .into(),
         ));
     }
@@ -1878,7 +1866,7 @@ async fn resolve_remote_objects(
 fn spawn_remote_producer(
     storage: Arc<dyn StorageRead>,
     objects: Vec<RemoteObject>,
-    per_chunk_format: Vec<RemoteFormat>,
+    per_chunk_format: Vec<FileFormat>,
     doc_ids: Vec<u64>,
     in_flight: usize,
 ) -> RemoteChunkProducer {
@@ -3515,14 +3503,15 @@ impl<'a> CreateBuilder<'a> {
 /// What kind of data files a directory contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectoryFormat {
-    /// Only `.ttl` / `.nt` / `.nq` / `.trig` files found.
+    /// Only RDF-text files found: `.ttl` / `.nt` / `.nq` / `.trig`, and
+    /// RDF/XML `.rdf` / `.owl`.
     Turtle,
     /// Only `.jsonld` files found.
     JsonLd,
 }
 
 /// Enforce the format-family mixing rules shared by local directories and
-/// remote sources: the Turtle family (`.ttl`/`.nt`/`.nq`/`.trig`) and the
+/// remote sources: the RDF-text family (`.ttl`/`.nt`/`.nq`/`.trig`/`.rdf`/`.owl`) and the
 /// JSON-LD family (`.jsonld`/`.jsonl`/`.ndjson`) cannot be mixed, and
 /// whole-document `.jsonld` cannot be mixed with newline-delimited
 /// `.jsonl`/`.ndjson` (they take different parse paths).
@@ -3534,7 +3523,7 @@ fn validate_format_families(
 ) -> std::result::Result<(), ImportError> {
     if has_turtle && (has_jsonld || has_ndjson) {
         return Err(ImportError::MixedFormats(format!(
-            "{source_desc} contains both Turtle-family (.ttl/.nt/.nq/.trig) and \
+            "{source_desc} contains both RDF-text (.ttl/.nt/.nq/.trig/.rdf/.owl) and \
              JSON-LD-family (.jsonld/.jsonl/.ndjson) files; use a single format \
              family per import"
         )));
@@ -3550,7 +3539,7 @@ fn validate_format_families(
 
 /// Scan a directory and determine its data format.
 ///
-/// Returns [`DirectoryFormat::Turtle`] if all supported files are `.ttl`/`.nt`/`.nq`/`.trig`,
+/// Returns [`DirectoryFormat::Turtle`] if all supported files are `.ttl`/`.nt`/`.nq`/`.trig`/`.rdf`/`.owl`,
 /// [`DirectoryFormat::JsonLd`] if all are `.jsonld`.
 /// Returns [`ImportError::MixedFormats`] on mixed formats,
 /// [`ImportError::NoChunks`] on empty directories or directories with no supported files.
@@ -3569,15 +3558,11 @@ pub fn scan_directory_format(dir: &Path) -> std::result::Result<DirectoryFormat,
         }
         // `effective_extension` strips an outer `.gz`/`.zst` so compressed
         // RDF files (`foo.ttl.gz`, `foo.nq.zst`, …) classify identically.
-        let inner = effective_extension(&entry.path()).0;
-        if is_ndjson_ext(inner.as_deref()) {
-            has_ndjson = true;
-        } else {
-            match inner.as_deref() {
-                Some("ttl" | "trig" | "nt" | "nq") => has_turtle = true,
-                Some("json" | "jsonld") => has_jsonld = true,
-                _ => {}
-            }
+        match FileFormat::of(&entry.path()) {
+            Some(FileFormat::Ndjson) => has_ndjson = true,
+            Some(FileFormat::JsonLd) => has_jsonld = true,
+            Some(_) => has_turtle = true,
+            _ => {}
         }
     }
 
@@ -3595,7 +3580,8 @@ pub fn scan_directory_format(dir: &Path) -> std::result::Result<DirectoryFormat,
         (true, _) => Ok(DirectoryFormat::Turtle),
         (false, true) => Ok(DirectoryFormat::JsonLd),
         (false, false) => Err(ImportError::NoChunks(format!(
-            "no supported data files (.ttl, .nt, .nq, .trig, .json, .jsonld, .jsonl, .ndjson) found in {}",
+            "no supported data files (.ttl, .nt, .nq, .trig, .rdf, .owl, .json, .jsonld, .jsonl, \
+             .ndjson) found in {}",
             dir.display()
         ))),
     }
@@ -3605,7 +3591,7 @@ pub fn scan_directory_format(dir: &Path) -> std::result::Result<DirectoryFormat,
 // Chunk discovery
 // ============================================================================
 
-/// Discover and sort `.ttl`, `.nt`, `.nq`, `.trig`, or `.jsonld` files from a directory (case-insensitive).
+/// Discover and sort the import files of a directory (see [`is_bulk_import_file`]; case-insensitive).
 ///
 /// Returns an error if the directory contains a mix of Turtle (`.ttl`/`.trig`) and
 /// JSON-LD (`.jsonld`) files — all files must be the same format family.
@@ -3738,7 +3724,7 @@ where
                 let all_ndjson = !per_chunk_format.is_empty()
                     && per_chunk_format
                         .iter()
-                        .all(|f| matches!(f, RemoteFormat::Ndjson));
+                        .all(|f| matches!(f, FileFormat::Ndjson));
 
                 if all_ndjson {
                     let producer = spawn_remote_ndjson_producer(
@@ -4280,7 +4266,7 @@ where
     use fluree_db_indexer::run_index::{persist_namespaces, SortedCommitInfo};
     use fluree_db_transact::import::{
         finalize_parsed_chunk, import_trig_commit, parse_chunk, parse_chunk_with_prelude,
-        parse_jsonld_chunk, ImportState, JsonLdChunk, ParsedChunk,
+        parse_jsonld_chunk, parse_rdf_xml_chunk, ImportState, JsonLdChunk, ParsedChunk,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -5315,7 +5301,8 @@ where
         // Serial channel-fed path: chunks arrive one at a time on a shared
         // channel and are dispatched to the format-specific parser
         // (`import_trig_commit` for `.trig`, `parse_jsonld_chunk` for
-        // `.jsonld`/ndjson, `parse_chunk` otherwise). Used whenever the source
+        // `.jsonld`/ndjson, `parse_rdf_xml_chunk` for `.rdf`/`.owl`,
+        // `parse_chunk` otherwise). Used whenever the source
         // contains any `.trig`/`.jsonld` objects, or is an ndjson/jsonl stream.
         // Single-threaded by design (TriG/JSON-LD parsers do not parallelize
         // across chunks today).
@@ -5411,6 +5398,18 @@ where
                         } else {
                             JsonLdChunk::Document
                         },
+                    )
+                } else if chunk_source.is_rdf_xml(idx) {
+                    parse_rdf_xml_chunk(
+                        &content,
+                        &shared_alloc,
+                        t,
+                        &skolem_base,
+                        doc.sub_chunk,
+                        compress,
+                        Some(&spool_dir),
+                        Some(&spool_config),
+                        idx,
                     )
                 } else {
                     parse_chunk(
@@ -5523,7 +5522,14 @@ where
         let has_trig = (0..estimated_total).any(|i| chunk_source.is_trig(i));
         let has_nquads = chunk_source.has_nquads();
         let has_jsonld = chunk_source.has_jsonld();
-        if estimated_total > 0 && num_threads > 0 && !has_trig && !has_nquads && !has_jsonld {
+        let has_rdf_xml = chunk_source.has_rdf_xml();
+        if estimated_total > 0
+            && num_threads > 0
+            && !has_trig
+            && !has_nquads
+            && !has_jsonld
+            && !has_rdf_xml
+        {
             let next_chunk = Arc::new(AtomicUsize::new(0));
             // One whole file per chunk, so chunk index == document index.
             let file_doc_ids: Arc<Vec<u64>> = Arc::new(doc_ids.ids());
@@ -5622,7 +5628,8 @@ where
                 handle.join().expect("parse thread panicked");
             }
         } else if estimated_total > 0 {
-            // Serial fallback (0 threads, TriG, or JSON-LD files present).
+            // Serial fallback (0 threads, or TriG / N-Quads / JSON-LD /
+            // RDF/XML files present).
             //
             // Uses parse_chunk / parse_jsonld_chunk + finalize_parsed_chunk
             // (same as the parallel path) so that namespace codes are allocated
@@ -5671,7 +5678,7 @@ where
                     published_codes.extend(state.ns_registry.all_codes());
                     r
                 } else {
-                    // TTL and JSON-LD: parse via shared allocator, then
+                    // TTL, JSON-LD and RDF/XML: parse via shared allocator, then
                     // finalize. `Files` reads one whole file per chunk.
                     let skolem_base = DocChunk::whole(doc_ids.id(i)).skolem_base();
                     let parsed = if chunk_source.is_jsonld(i) {
@@ -5687,6 +5694,18 @@ where
                             i,
                             alias,
                             JsonLdChunk::Document,
+                        )
+                    } else if chunk_source.is_rdf_xml(i) {
+                        parse_rdf_xml_chunk(
+                            &content,
+                            &shared_alloc,
+                            t,
+                            &skolem_base,
+                            0,
+                            compress,
+                            Some(&spool_dir),
+                            Some(&spool_config),
+                            i,
                         )
                     } else {
                         parse_chunk(

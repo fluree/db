@@ -328,7 +328,7 @@ pub fn slice_catalog(catalog: &[Quad], slice: &Slice) -> Vec<Quad> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::read::{parse, RdfFormat};
+    use crate::read::{parse, Syntax};
 
     const VOCAB: &str = r#"
         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -348,7 +348,7 @@ mod tests {
     "#;
 
     fn ontology() -> (Vec<Quad>, Vec<(String, String)>) {
-        let parsed = parse(VOCAB, RdfFormat::Turtle, None).unwrap();
+        let parsed = parse(VOCAB, Syntax::Turtle, None).unwrap();
         (parsed.quads, parsed.prefixes)
     }
 

@@ -2,7 +2,7 @@ use crate::cli::PolicyArgs;
 use crate::commands::insert::resolve_inputs;
 use crate::commands::query_stream::{self, NdjsonConsumer};
 use crate::context::{self, LedgerMode};
-use crate::detect;
+use crate::detect::{self, RdfFormat};
 use crate::error::{CliError, CliResult};
 use crate::input;
 use crate::output::{self, OutputFormatKind};
@@ -347,13 +347,37 @@ pub async fn run(
         "csv" => OutputFormatKind::Csv,
         "tsv" => OutputFormatKind::Tsv,
         "ndjson" | "nd-json" | "jsonl" => OutputFormatKind::Ndjson,
-        other => {
+        // Every RDF syntax but JSON-LD, which the JSON names above take.
+        other => match other.parse::<RdfFormat>() {
+            Ok(format) if format != RdfFormat::JsonLd => OutputFormatKind::Graph(format),
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "unknown output format '{other}'; valid formats: json, jsonld, typed-json, \
+                     cypher-json, table, csv, tsv, ndjson, and for CONSTRUCT and DESCRIBE \
+                     turtle (ttl), ntriples (nt), rdfxml (rdf-xml), trig, nquads (nq)"
+                )));
+            }
+        },
+    };
+    // A graph format needs a graph: a CONSTRUCT or DESCRIBE, rendered whole.
+    if let OutputFormatKind::Graph(format) = output_format {
+        if bench {
             return Err(CliError::Usage(format!(
-                "unknown output format '{other}'; valid formats: json, jsonld, typed-json, \
-                 cypher-json, table, csv, tsv, ndjson"
+                "--bench is not compatible with --format {format}"
             )));
         }
-    };
+        let form = if is_cypher {
+            Some("a Cypher query")
+        } else {
+            non_graph_query_form(query_format, &content)
+        };
+        if let Some(form) = form {
+            return Err(CliError::Usage(format!(
+                "--format {format} is for CONSTRUCT and DESCRIBE queries, and this is {form}; \
+                 use json, table, csv or tsv"
+            )));
+        }
+    }
 
     // `--envelope` only changes NDJSON output shape; it is meaningless elsewhere.
     if envelope && output_format != OutputFormatKind::Ndjson {
@@ -404,10 +428,13 @@ pub async fn run(
                 "--track* / --max-fuel are not compatible with --explain".to_string(),
             ));
         }
-        if matches!(output_format, OutputFormatKind::Tsv | OutputFormatKind::Csv) {
-            return Err(CliError::Usage(
-                "--track* / --max-fuel are not compatible with --format tsv/csv".to_string(),
-            ));
+        if matches!(
+            output_format,
+            OutputFormatKind::Tsv | OutputFormatKind::Csv | OutputFormatKind::Graph(_)
+        ) {
+            return Err(CliError::Usage(format!(
+                "--track* / --max-fuel are not compatible with --format {output_format}"
+            )));
         }
     }
     let tracking_opts = tracking.as_options();
@@ -419,6 +446,13 @@ pub async fn run(
     // resolved transport.
     let force_connection = connection.is_some();
     let connection_remote = connection.filter(|c| !c.is_empty());
+    if force_connection && matches!(output_format, OutputFormatKind::Graph(_)) {
+        // The server's connection-scoped route answers 406 for graph text.
+        return Err(CliError::Usage(format!(
+            "--format {output_format} is not available on the connection-scoped path; \
+             query the ledger without --connection"
+        )));
+    }
 
     // Resolve the query target: --remote / --connection <remote> build a remote
     // client; otherwise probe local ledgers, then graph sources, then tracked
@@ -662,6 +696,59 @@ pub async fn run(
                 query_stream::drive_response(response, &mut consumer).await?;
                 let outcome = consumer.finish()?;
                 print_stream_footer(&outcome, timer.elapsed());
+                return Ok(());
+            }
+
+            // Graph text: ask the ledger route for it by `Accept` and print the
+            // body as is. `--at` takes the pinned ledger path, or on a server
+            // that predates path pins the ledger route with an injected FROM;
+            // the connection route does not serve graph text.
+            if let OutputFormatKind::Graph(format) = output_format {
+                if query_format != detect::QueryFormat::Sparql {
+                    return Err(CliError::Usage(format!(
+                        "--format {format} is only supported for SPARQL queries on remote ledgers"
+                    )));
+                }
+                let accept = format.media_type();
+                let timer = Instant::now();
+                let bytes = match at {
+                    Some(at_str) => {
+                        let pinned = match pinned_remote_path(&remote_alias, at_str)? {
+                            Some(path) => {
+                                let response = client
+                                    .query_sparql_accept_bytes(&path, &content, accept)
+                                    .await;
+                                unless_server_predates_path_pins(response, &path)?
+                            }
+                            None => None,
+                        };
+                        match pinned {
+                            Some(bytes) => bytes,
+                            None => {
+                                let injected = inject_remote_time_travel_sparql(
+                                    &content,
+                                    &remote_alias,
+                                    at_str,
+                                )?;
+                                client
+                                    .query_sparql_accept_bytes(&remote_alias, &injected, accept)
+                                    .await?
+                            }
+                        }
+                    }
+                    None => {
+                        client
+                            .query_sparql_accept_bytes(&remote_alias, &content, accept)
+                            .await?
+                    }
+                };
+                let elapsed = timer.elapsed();
+
+                context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
+
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes)?;
+                eprintln!("({output_format}, {})", format_duration(elapsed));
                 return Ok(());
             }
 
@@ -1155,6 +1242,22 @@ pub async fn run(
                         print_footer(total_rows, Some(BENCH_ROWS), elapsed);
                     }
                 }
+            } else if let OutputFormatKind::Graph(format) = output_format {
+                let fmt_timer = Instant::now();
+                let text = fluree_db_api::format::format_results_string(
+                    &result,
+                    &result.context,
+                    &view.snapshot,
+                    &graph_formatter_config(format),
+                )?;
+                let fmt_elapsed = fmt_timer.elapsed();
+                use std::io::Write;
+                std::io::stdout().write_all(text.as_bytes())?;
+                eprintln!(
+                    "(query: {}, {output_format}: {})",
+                    format_duration(elapsed),
+                    format_duration(fmt_elapsed),
+                );
             } else if matches!(output_format, OutputFormatKind::Tsv | OutputFormatKind::Csv) {
                 // Delimited fast path: write bytes directly to stdout (no JSON intermediate).
                 let total_rows = result.row_count();
@@ -1990,7 +2093,10 @@ fn reject_graph_source_unsupported(
     }
     if matches!(
         output_format,
-        OutputFormatKind::Ndjson | OutputFormatKind::Csv | OutputFormatKind::Tsv
+        OutputFormatKind::Ndjson
+            | OutputFormatKind::Csv
+            | OutputFormatKind::Tsv
+            | OutputFormatKind::Graph(_)
     ) {
         return Err(CliError::Usage(format!(
             "`--format {output_format}` is not supported for graph source targets; \
@@ -2013,6 +2119,37 @@ fn reject_graph_source_unsupported(
 /// default it inherited.
 fn cli_sparql_json_config() -> fluree_db_api::FormatterConfig {
     fluree_db_api::FormatterConfig::sparql_json().with_compact_iris()
+}
+
+/// The config a CONSTRUCT / DESCRIBE graph is written with as `format`.
+fn graph_formatter_config(format: RdfFormat) -> fluree_db_api::FormatterConfig {
+    match format {
+        RdfFormat::NTriples => fluree_db_api::FormatterConfig::ntriples(),
+        RdfFormat::RdfXml => fluree_db_api::FormatterConfig::rdf_xml(),
+        RdfFormat::TriG => fluree_db_api::FormatterConfig::trig(),
+        RdfFormat::NQuads => fluree_db_api::FormatterConfig::nquads(),
+        RdfFormat::Turtle | RdfFormat::JsonLd => fluree_db_api::FormatterConfig::turtle(),
+    }
+}
+
+/// The form of a query that has no graph to write, for the usage error a
+/// graph format gets: `None` for a CONSTRUCT or DESCRIBE (and for a query
+/// that does not parse, which its own error reports when it runs).
+fn non_graph_query_form(query_format: detect::QueryFormat, content: &str) -> Option<&'static str> {
+    use fluree_db_api::SparqlQueryBody as Body;
+    match query_format {
+        detect::QueryFormat::Sparql => match fluree_db_api::parse_sparql(content).ast?.body {
+            Body::Select(_) => Some("a SELECT query"),
+            Body::Ask(_) => Some("an ASK query"),
+            Body::Update(_) => Some("an update"),
+            Body::Construct(_) | Body::Describe(_) => None,
+        },
+        detect::QueryFormat::JsonLd => serde_json::from_str::<serde_json::Value>(content)
+            .ok()?
+            .as_object()
+            .filter(|query| !query.contains_key("construct"))
+            .map(|_| "a JSON-LD select query"),
+    }
 }
 
 /// The CSV/TSV config the CLI renders with — same rationale as
@@ -2194,7 +2331,10 @@ async fn run_connection_query(
     }
     if matches!(
         output_format,
-        OutputFormatKind::Ndjson | OutputFormatKind::Csv | OutputFormatKind::Tsv
+        OutputFormatKind::Ndjson
+            | OutputFormatKind::Csv
+            | OutputFormatKind::Tsv
+            | OutputFormatKind::Graph(_)
     ) {
         return Err(CliError::Usage(format!(
             "`--format {output_format}` is not supported on the connection/federated path; \

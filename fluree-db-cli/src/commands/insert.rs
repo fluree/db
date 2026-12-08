@@ -3,8 +3,10 @@ use crate::context::{self, LedgerMode};
 use crate::detect;
 use crate::error::{CliError, CliResult};
 use crate::input;
+use crate::remote_client::{RemoteLedgerClient, RemoteLedgerError};
+use fluree_db_api::rdf::RdfFormat;
 use fluree_db_api::server_defaults::FlureeDir;
-use fluree_db_api::CommitOpts;
+use fluree_db_api::{CommitOpts, RdfSyntax};
 use std::path::{Path, PathBuf};
 
 /// Resolve positional args for insert/query/upsert/update commands.
@@ -12,7 +14,8 @@ use std::path::{Path, PathBuf};
 /// Returns `(ledger_name, inline_input, file_path)`:
 /// - 0 args: active ledger, no inline or file
 /// - 1 arg: auto-detected as inline input (if it looks like a query/data),
-///   file path (if the path exists), or ledger name (otherwise)
+///   file path (if the path exists), inline input again if it holds
+///   whitespace (no ledger name does), or ledger name (otherwise)
 /// - 2 args: first is ledger name, second is inline input
 pub fn resolve_positional_args(
     args: &[String],
@@ -28,6 +31,12 @@ pub fn resolve_positional_args(
                 if p.is_file() {
                     // Backwards compat: existing file path as positional arg
                     Ok((None, None, Some(p.to_path_buf())))
+                } else if args[0].trim().contains(char::is_whitespace) {
+                    // Data the sniff above doesn't know, such as Turtle that
+                    // opens with a prefixed name (`ex:alice a ex:Person .`).
+                    // Read as a ledger name it was either "not found" or,
+                    // worse, a ledger that then waited on stdin for data.
+                    Ok((None, Some(&args[0]), None))
                 } else {
                     // Ledger name
                     Ok((Some(&args[0]), None, None))
@@ -100,11 +109,7 @@ fn looks_like_path(s: &str) -> bool {
         return true;
     }
     let lower = t.to_ascii_lowercase();
-    [
-        ".json", ".jsonld", ".ttl", ".nt", ".nq", ".trig", ".rq", ".sparql",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
+    detect::has_data_file_extension(&lower) || lower.ends_with(".rq") || lower.ends_with(".sparql")
 }
 
 /// Heuristic: does this string look like a query or data literal rather than a
@@ -146,8 +151,43 @@ fn looks_like_query(s: &str) -> bool {
     )
 }
 
+/// The write `insert` and `upsert` make; everything else about the two
+/// commands is the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOp {
+    Insert,
+    Upsert,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
+    args: &[String],
+    ledger_flag: Option<&str>,
+    expr: Option<&str>,
+    file_flag: Option<&Path>,
+    format_flag: Option<&str>,
+    dirs: &FlureeDir,
+    remote_flag: Option<&str>,
+    policy: &PolicyArgs,
+) -> CliResult<()> {
+    run_write(
+        WriteOp::Insert,
+        args,
+        ledger_flag,
+        expr,
+        file_flag,
+        format_flag,
+        dirs,
+        remote_flag,
+        policy,
+    )
+    .await
+}
+
+/// `fluree insert` or `fluree upsert`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_write(
+    op: WriteOp,
     args: &[String],
     ledger_flag: Option<&str>,
     expr: Option<&str>,
@@ -171,6 +211,7 @@ pub async fn run(
     // For format detection, prefer the -f path, then positional file
     let detect_path = file_flag.or(positional_file.as_deref());
     let data_format = detect::detect_data_format(detect_path, &content, format_flag)?;
+    let body = detect::WriteBody::new(data_format, &content)?;
 
     // Resolve ledger mode: --remote flag, local, tracked, or auto-route to local server
     let mode = if let Some(remote_name) = remote_flag {
@@ -189,15 +230,7 @@ pub async fn run(
             ..
         } => {
             let client = client.with_policy(policy.clone());
-            let result = match data_format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
-                    client.insert_turtle(&remote_alias, &content).await?
-                }
-                detect::DataFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    client.insert_jsonld(&remote_alias, &json).await?
-                }
-            };
+            let result = write_remote(&client, op, &remote_alias, &body).await?;
 
             context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
 
@@ -205,31 +238,20 @@ pub async fn run(
             print_txn_result(&result);
         }
         LedgerMode::Local { fluree, alias } => {
-            let commit_opts = CommitOpts::default();
-
             let policy_ctx = build_policy_ctx(&fluree, &alias, policy).await?;
             let graph = fluree.graph(&alias);
-
-            let result = match data_format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
-                    let mut b = graph
-                        .transact()
-                        .insert_turtle(&content)
-                        .commit_opts(commit_opts);
-                    if let Some(ctx) = policy_ctx {
-                        b = b.policy(ctx);
-                    }
-                    b.commit().await?
-                }
-                detect::DataFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    let mut b = graph.transact().insert(&json).commit_opts(commit_opts);
-                    if let Some(ctx) = policy_ctx {
-                        b = b.policy(ctx);
-                    }
-                    b.commit().await?
-                }
-            };
+            let txn = graph.transact();
+            let mut b = match (op, &body) {
+                (WriteOp::Insert, detect::WriteBody::JsonLd(json)) => txn.insert(json),
+                (WriteOp::Upsert, detect::WriteBody::JsonLd(json)) => txn.upsert(json),
+                (WriteOp::Insert, detect::WriteBody::Rdf(input)) => txn.insert_rdf(*input),
+                (WriteOp::Upsert, detect::WriteBody::Rdf(input)) => txn.upsert_rdf(*input),
+            }
+            .commit_opts(CommitOpts::default());
+            if let Some(ctx) = policy_ctx {
+                b = b.policy(ctx);
+            }
+            let result = b.commit().await?;
 
             println!(
                 "Committed t={}, {} flakes",
@@ -240,6 +262,51 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+/// Send `body` to a remote insert or upsert under its media type. A server
+/// that cannot read RDF/XML refuses it before staging anything (see
+/// [`detect::server_cannot_read_rdf_xml`]); for that one the RDF/XML is
+/// converted to Turtle, which holds the same graph, and sent again.
+async fn write_remote(
+    client: &RemoteLedgerClient,
+    op: WriteOp,
+    ledger: &str,
+    body: &detect::WriteBody<'_>,
+) -> CliResult<serde_json::Value> {
+    match body {
+        detect::WriteBody::JsonLd(json) => Ok(match op {
+            WriteOp::Insert => client.insert_jsonld(ledger, json).await?,
+            WriteOp::Upsert => client.upsert_jsonld(ledger, json).await?,
+        }),
+        detect::WriteBody::Rdf(input) => {
+            match send_rdf(client, op, ledger, input.text, body.media_type()).await {
+                Err(e)
+                    if input.syntax == RdfSyntax::RdfXml
+                        && detect::server_cannot_read_rdf_xml(&e) =>
+                {
+                    let turtle = detect::rdf_xml_as_turtle(input.text)?;
+                    detect::note_rdf_xml_sent_as_turtle();
+                    let media_type = RdfFormat::Turtle.media_type();
+                    Ok(send_rdf(client, op, ledger, &turtle, media_type).await?)
+                }
+                other => Ok(other?),
+            }
+        }
+    }
+}
+
+async fn send_rdf(
+    client: &RemoteLedgerClient,
+    op: WriteOp,
+    ledger: &str,
+    text: &str,
+    media_type: &str,
+) -> Result<serde_json::Value, RemoteLedgerError> {
+    match op {
+        WriteOp::Insert => client.insert_rdf(ledger, text, media_type).await,
+        WriteOp::Upsert => client.upsert_rdf(ledger, text, media_type).await,
+    }
 }
 
 /// Build a `PolicyContext` from `PolicyArgs` against a freshly-loaded ledger state.
@@ -310,5 +377,110 @@ pub fn warn_novelty_if_needed(indexing: &fluree_db_api::IndexingStatus) {
             size_kb,
             gap,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::graph_sync::tests::{stub, stub_replying};
+    use crate::detect::tests::OWL_UNION;
+
+    /// A remote insert or upsert sends RDF/XML as `application/rdf+xml` and
+    /// the Turtle family as `text/turtle`; a server that cannot read RDF/XML
+    /// (a 415, or a 400 from reading the body as JSON) gets it again as
+    /// Turtle.
+    #[tokio::test]
+    async fn a_remote_write_sends_rdf_xml_and_falls_back_to_turtle() {
+        let rdf_xml = detect::WriteBody::new(RdfFormat::RdfXml, OWL_UNION).unwrap();
+        let turtle = detect::WriteBody::new(RdfFormat::Turtle, "<urn:s> <urn:p> 1 .").unwrap();
+        for op in [WriteOp::Insert, WriteOp::Upsert] {
+            let (client, seen) = stub(vec![200]).await;
+            write_remote(&client, op, "db:main", &rdf_xml)
+                .await
+                .unwrap();
+            assert_eq!(*seen.lock().unwrap(), ["application/rdf+xml"], "{op:?}");
+
+            let (client, seen) = stub(vec![200]).await;
+            write_remote(&client, op, "db:main", &turtle).await.unwrap();
+            assert_eq!(*seen.lock().unwrap(), ["text/turtle"], "{op:?}");
+
+            let (client, seen) = stub(vec![415, 200]).await;
+            write_remote(&client, op, "db:main", &rdf_xml)
+                .await
+                .unwrap();
+            assert_eq!(
+                *seen.lock().unwrap(),
+                ["application/rdf+xml", "text/turtle"],
+                "{op:?}"
+            );
+
+            let (client, seen) = stub_replying(vec![
+                (
+                    400,
+                    r#"{"error":"Invalid JSON: expected value at line 1 column 1","status":400,"@type":"err:parse/JsonParse"}"#,
+                ),
+                (200, r#"{"ledger":"db:main","t":2}"#),
+            ])
+            .await;
+            write_remote(&client, op, "db:main", &rdf_xml)
+                .await
+                .unwrap();
+            assert_eq!(
+                *seen.lock().unwrap(),
+                ["application/rdf+xml", "text/turtle"],
+                "{op:?}"
+            );
+        }
+    }
+
+    /// A refusal that is a verdict on the data stands: the RDF/XML reader's
+    /// own error, and any refusal of Turtle.
+    #[tokio::test]
+    async fn a_verdict_on_the_data_is_not_retried() {
+        let rdf_xml = detect::WriteBody::new(RdfFormat::RdfXml, OWL_UNION).unwrap();
+        let (client, seen) = stub_replying(vec![(
+            400,
+            r#"{"error":"RDF/XML parse error: line 3, column 5: unexpected end","status":400,"@type":"err:parse/RdfXmlParse"}"#,
+        )])
+        .await;
+        let err = write_remote(&client, WriteOp::Insert, "db:main", &rdf_xml)
+            .await
+            .expect_err("stands");
+        assert!(err.to_string().contains("line 3"), "{err}");
+        assert_eq!(*seen.lock().unwrap(), ["application/rdf+xml"]);
+
+        let turtle = detect::WriteBody::new(RdfFormat::Turtle, "<urn:s> <urn:p> 1 .").unwrap();
+        let (client, seen) = stub(vec![415]).await;
+        write_remote(&client, WriteOp::Insert, "db:main", &turtle)
+            .await
+            .expect_err("Turtle has nothing to fall back to");
+        assert_eq!(*seen.lock().unwrap(), ["text/turtle"]);
+    }
+
+    /// One argument: data if it looks like data or holds whitespace, a file
+    /// if it names one, a ledger otherwise (#1573).
+    #[test]
+    fn one_positional_argument_is_data_a_file_or_a_ledger() {
+        let args = |a: &str| vec![a.to_string()];
+        for data in [
+            "ex:alice a ex:Person .",
+            "_:b <http://example.org/p> 1 .",
+            "MATCH (n) RETURN n",
+            "<?xml version=\"1.0\"?><rdf:RDF/>",
+        ] {
+            let a = args(data);
+            let (ledger, inline, file) = resolve_positional_args(&a).unwrap();
+            assert_eq!((ledger, inline, file), (None, Some(data), None), "{data}");
+        }
+        for ledger in ["mydb", "mydb:main", "org/mydb:dev"] {
+            let a = args(ledger);
+            let (l, inline, file) = resolve_positional_args(&a).unwrap();
+            assert_eq!((l, inline, file), (Some(ledger), None, None), "{ledger}");
+        }
+        assert!(looks_like_path("onto.owl"));
+        assert!(looks_like_path("data.rdf.gz"));
+        assert!(looks_like_path("q.rq"));
+        assert!(!looks_like_path("mydb:main"));
     }
 }

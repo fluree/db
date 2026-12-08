@@ -13,7 +13,7 @@ fluree upsert [LEDGER] [DATA] [OPTIONS]
 | Arguments | Behavior |
 |-----------|----------|
 | (none) | Active ledger; provide data via `-e`, `-f`, or stdin |
-| `<arg>` | Auto-detected: if it looks like data (JSON, Turtle), uses it inline with the active ledger; if it's an existing file, reads from it; otherwise treats it as a ledger name |
+| `<arg>` | Auto-detected: if it looks like data (JSON, Turtle, RDF/XML), uses it inline with the active ledger; if it's an existing file, reads from it; if it holds whitespace, it is inline data (no ledger name does); otherwise it is a ledger name |
 | `<ledger> <data>` | Specified ledger + inline data |
 
 ## Options
@@ -24,7 +24,7 @@ fluree upsert [LEDGER] [DATA] [OPTIONS]
 | `-e, --expr <EXPR>` | Inline data expression (alternative to positional) |
 | `-f, --file <FILE>` | Read data from a file |
 | `-m, --message <MSG>` | Commit message |
-| `--format <FORMAT>` | Data format: `turtle` (`nt` for N-Triples), `trig` or `jsonld` (auto-detected if omitted) |
+| `--format <FORMAT>` | Data format: `turtle` (`ttl`), `ntriples` (`nt`), `trig`, `jsonld` or `rdfxml` (`rdf`, `owl`); auto-detected if omitted |
 | `--remote <NAME>` | Execute against a remote server (by remote name, e.g., `origin`) |
 
 ## Description
@@ -35,7 +35,7 @@ Upserts RDF data into a ledger. Unlike `insert`, upsert will:
 
 This is useful for updating data without needing to know whether it exists.
 
-Supports Turtle, N-Triples, TriG and JSON-LD. In TriG, values are replaced within each `GRAPH <iri> { ... }` block's named graph, and a `GRAPH <#txn-meta> { ... }` block becomes commit metadata. The format is detected the same way as for [`insert`](insert.md#data-format-detection): `--format`, then the extension (`.ttl`/`.nt`, `.trig`, `.json`/`.jsonld`), then the content, and Turtle that contains graph blocks is read as TriG.
+Supports Turtle, N-Triples, TriG, JSON-LD and RDF/XML. In TriG, values are replaced within each `GRAPH <iri> { ... }` block's named graph, and a `GRAPH <#txn-meta> { ... }` block becomes commit metadata. The format is detected the same way as for [`insert`](insert.md#data-format-detection): `--format`, then the extension (`.ttl`/`.nt`, `.trig`, `.json`/`.jsonld`, `.rdf`/`.owl`), then the content, and Turtle that contains graph blocks is read as TriG.
 
 ## Examples
 

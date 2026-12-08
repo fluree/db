@@ -1,16 +1,7 @@
 use crate::error::{CliError, CliResult};
+pub use fluree_db_api::rdf::RdfFormat;
+use fluree_db_api::{RdfInput, RdfSyntax};
 use std::path::Path;
-
-/// Format for data mutations (insert).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataFormat {
-    Turtle,
-    /// Turtle plus graph blocks. `insert` and `upsert` send it to the Turtle
-    /// entry points, which place the blocks in their named graphs; a command
-    /// that reads one graph refuses it.
-    Trig,
-    JsonLd,
-}
 
 /// Format for queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,75 +10,75 @@ pub enum QueryFormat {
     JsonLd,
 }
 
-/// Detect data format from file extension and content.
+/// The RDF format of a data file or body: the `--format` flag, else the
+/// file's extension, else the text itself.
 ///
-/// Priority: explicit `--format` flag > file extension > content sniffing.
+/// The names, aliases and extensions are [`RdfFormat`]'s, so every command
+/// spells formats one way; this adds the sniffing and the N-Quads refusal.
+/// A data command gets Turtle, N-Triples, TriG, JSON-LD or RDF/XML. TriG is
+/// returned when it is named; a TriG body named or sniffed as Turtle stays
+/// Turtle, which `insert` and `upsert` read with their graph blocks, `sync`
+/// finds with [`is_trig_body`], and `validate` and `--shacl` refuse with
+/// [`refuse_trig_body`].
 pub fn detect_data_format(
     path: Option<&Path>,
     content: &str,
     explicit: Option<&str>,
-) -> CliResult<DataFormat> {
-    // Explicit flag
-    if let Some(fmt) = explicit {
-        return match fmt.to_lowercase().as_str() {
-            // N-Triples is a subset of Turtle; `.nt` files already route here.
-            "turtle" | "ttl" | "nt" => Ok(DataFormat::Turtle),
-            "trig" => Ok(DataFormat::Trig),
-            "jsonld" | "json-ld" | "json" => Ok(DataFormat::JsonLd),
-            other if is_nquads(other) => Err(CliError::Usage(nquads_help(other))),
-            other => Err(CliError::Usage(format!(
-                "unknown data format '{other}'\n  {} valid formats: {ACCEPTED_FORMATS}",
-                colored::Colorize::bold(colored::Colorize::cyan("help:"))
-            ))),
-        };
+) -> CliResult<RdfFormat> {
+    let (format, spelled) = match explicit {
+        Some(name) => (
+            name.parse::<RdfFormat>()
+                .map_err(|_| unknown_format(name))?,
+            name.to_ascii_lowercase(),
+        ),
+        None => match path.and_then(format_of_path) {
+            Some((format, ext)) => (format, ext),
+            None => return Ok(sniff_data_format(content)),
+        },
+    };
+    if format == RdfFormat::NQuads {
+        // An N-Quads file would otherwise reach a parser that dies on its
+        // fourth term, which tells the reader nothing. `fluree export
+        // --format nquads` produces these, so feeding one straight back
+        // deserves the actual answer.
+        return Err(CliError::Usage(nquads_help(&spelled)));
     }
+    Ok(format)
+}
 
-    // File extension. Strip an outer `.gz`/`.zst` so `.ttl.gz` / `.jsonld.zst`
-    // map to the same DataFormat as their plain counterparts (the bulk-import
-    // path decompresses transparently; the insert/upsert HTTP path does not
-    // yet, and will surface a UTF-8 error if a raw compressed file is sent).
-    if let Some(p) = path {
-        let outer = p
-            .extension()
+/// The format a file's extension names, with the extension. An outer
+/// `.gz`/`.zst` is looked through, so `.ttl.gz` names what `.ttl` does (the
+/// bulk-import path decompresses transparently; the insert/upsert path does
+/// not, and reports a UTF-8 error for a compressed file).
+pub fn format_of_path(path: &Path) -> Option<(RdfFormat, String)> {
+    let ext = |p: &Path| {
+        p.extension()
             .and_then(|e| e.to_str())
-            .map(str::to_lowercase);
-        let inner = match outer.as_deref() {
-            Some("gz" | "zst" | "zstd") => p
-                .file_stem()
-                .map(std::path::Path::new)
-                .and_then(|s| s.extension())
-                .and_then(|e| e.to_str())
-                .map(str::to_lowercase),
-            _ => outer,
-        };
-        if let Some(ext) = inner {
-            return match ext.as_str() {
-                // `.nt` (N-Triples) is a Turtle subset — same parser.
-                "ttl" | "nt" => Ok(DataFormat::Turtle),
-                "trig" => Ok(DataFormat::Trig),
-                "json" | "jsonld" => Ok(DataFormat::JsonLd),
-                // An N-Quads file would otherwise sniff as Turtle and die in
-                // the parser on its fourth term, which tells the reader
-                // nothing. `fluree export --format nquads` produces these, so
-                // feeding one straight back deserves the actual answer.
-                other if is_nquads(other) => Err(CliError::Usage(nquads_help(other))),
-                _ => sniff_data_format(content),
-            };
-        }
+            .map(str::to_ascii_lowercase)
+    };
+    let mut ext_of = ext(path)?;
+    if matches!(ext_of.as_str(), "gz" | "zst" | "zstd") {
+        ext_of = ext(Path::new(path.file_stem()?))?;
     }
+    RdfFormat::from_extension(&ext_of).map(|format| (format, ext_of))
+}
 
-    // Content sniffing. A TriG body sniffs as Turtle, which is fine for
-    // insert and upsert: their Turtle entry points read graph blocks too.
-    // `sync` looks for it with `is_trig_body`, and `validate` and `--shacl`
-    // refuse it with `refuse_trig_body`.
-    sniff_data_format(content)
+/// Whether `name` has an RDF data-file extension (compressed or not), for
+/// the commands that read an argument naming no existing file as a typo'd
+/// path rather than as inline data or a ledger.
+pub fn has_data_file_extension(name: &str) -> bool {
+    format_of_path(Path::new(name)).is_some()
 }
 
 /// Every spelling `--format` accepts, for the errors that list them.
-const ACCEPTED_FORMATS: &str = "turtle (ttl, nt), trig, jsonld (json-ld, json)";
+const ACCEPTED_FORMATS: &str = "turtle (ttl), ntriples (nt, n-triples), trig, \
+                                jsonld (json-ld, json), rdfxml (rdf-xml, rdf/xml, rdf, owl)";
 
-fn is_nquads(s: &str) -> bool {
-    matches!(s, "nq" | "nquads" | "n-quads")
+fn unknown_format(name: &str) -> CliError {
+    CliError::Usage(format!(
+        "unknown data format '{name}'\n  {} valid formats: {ACCEPTED_FORMATS}",
+        colored::Colorize::bold(colored::Colorize::cyan("help:"))
+    ))
 }
 
 /// One message for both routes into the same dead end.
@@ -134,13 +125,127 @@ pub fn refuse_trig_body(command: &str, content: &str) -> CliResult<()> {
     }
 }
 
-fn sniff_data_format(content: &str) -> CliResult<DataFormat> {
-    // Attempt JSON parse for robust detection (not just first-char)
-    if serde_json::from_str::<serde_json::Value>(content).is_ok() {
-        Ok(DataFormat::JsonLd)
+/// The format of a body with no name or flag to go by: RDF/XML when it
+/// opens like an XML document, JSON-LD when it parses as JSON, Turtle (which
+/// covers N-Triples and TriG) otherwise.
+pub fn sniff_data_format(content: &str) -> RdfFormat {
+    if looks_like_rdf_xml(content) {
+        RdfFormat::RdfXml
+    } else if serde_json::from_str::<serde_json::Value>(content).is_ok() {
+        RdfFormat::JsonLd
     } else {
-        Ok(DataFormat::Turtle)
+        RdfFormat::Turtle
     }
+}
+
+/// Whether `text` opens like an XML document: past a byte-order mark,
+/// whitespace and XML comments, an XML declaration or `DOCTYPE`, or a
+/// start tag that carries attributes (`<rdf:RDF xmlns:rdf=…`) or is an
+/// `RDF` element.
+///
+/// Turtle can open with `<` too, but an IRI holds no whitespace, so
+/// `<urn:x> …` and `<http://…>` never read as a tag, and `<<` (a triple
+/// term) has no name at all.
+pub fn looks_like_rdf_xml(text: &str) -> bool {
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    while let Some(comment) = rest.strip_prefix("<!--") {
+        match comment.find("-->") {
+            Some(end) => rest = comment[end + 3..].trim_start(),
+            None => return false,
+        }
+    }
+    if rest.starts_with("<?xml") || rest.starts_with("<!DOCTYPE") {
+        return true;
+    }
+    let Some(tag) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let name_end = tag
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.')))
+        .unwrap_or(tag.len());
+    let (name, after) = tag.split_at(name_end);
+    match after.chars().next() {
+        _ if name.is_empty() || name.starts_with(['-', '.']) => false,
+        Some(c) if c.is_whitespace() => true,
+        Some('>') => name == "RDF" || name.ends_with(":RDF"),
+        _ => false,
+    }
+}
+
+/// A write's body in the form the transact builders take.
+pub enum WriteBody<'a> {
+    JsonLd(serde_json::Value),
+    Rdf(RdfInput<'a>),
+}
+
+impl<'a> WriteBody<'a> {
+    /// `content` read as `format`. Turtle, N-Triples and TriG share the
+    /// Turtle reader, which places TriG graph blocks in their graphs.
+    pub fn new(format: RdfFormat, content: &'a str) -> CliResult<Self> {
+        Ok(match format {
+            RdfFormat::JsonLd => WriteBody::JsonLd(serde_json::from_str(content)?),
+            RdfFormat::RdfXml => WriteBody::Rdf(RdfInput::rdf_xml(content)),
+            RdfFormat::Turtle | RdfFormat::NTriples | RdfFormat::TriG => {
+                WriteBody::Rdf(RdfInput::turtle(content))
+            }
+            RdfFormat::NQuads => return Err(CliError::Usage(nquads_help("nq"))),
+        })
+    }
+
+    /// The media type a remote write sends this body as. Turtle, N-Triples
+    /// and TriG go as `text/turtle`, which every server's Turtle reader
+    /// takes for all three.
+    pub fn media_type(&self) -> &'static str {
+        match self {
+            WriteBody::JsonLd(_) => RdfFormat::JsonLd.media_type(),
+            WriteBody::Rdf(input) => match input.syntax {
+                RdfSyntax::Turtle => RdfFormat::Turtle.media_type(),
+                RdfSyntax::RdfXml => RdfFormat::RdfXml.media_type(),
+            },
+        }
+    }
+}
+
+/// Whether a server refused an RDF/XML body because it cannot read RDF/XML.
+///
+/// A server from before RDF/XML answers in one of three ways, all before
+/// staging anything: a 415; on `/sync`, the 400 asking for JSON-LD that
+/// v4.2.0 and v4.2.1 give; or, on a write endpoint that reads a content type
+/// it does not know as JSON, a 400 from the JSON reader. An RDF/XML body is
+/// never JSON, so a server that reads RDF/XML never gives that last answer.
+pub fn server_cannot_read_rdf_xml(err: &crate::remote_client::RemoteLedgerError) -> bool {
+    use crate::remote_client::RemoteLedgerError;
+    match err {
+        RemoteLedgerError::UnsupportedMediaType(_) => true,
+        RemoteLedgerError::BadRequest(msg) => {
+            msg.starts_with("Invalid JSON")
+                || msg.contains("expected value at line 1 column")
+                || msg.contains(
+                    "sync accepts application/json (JSON-LD); convert Turtle payloads client-side",
+                )
+        }
+        _ => false,
+    }
+}
+
+/// RDF/XML as Turtle, for a server that cannot read RDF/XML. Both hold one
+/// graph and the Turtle writer spells collections as `( … )`, so the server
+/// stores what it would have stored from the RDF/XML.
+pub fn rdf_xml_as_turtle(text: &str) -> CliResult<String> {
+    use fluree_db_api::rdf;
+    let dataset = rdf::parse(text, RdfFormat::RdfXml, None)
+        .map_err(|e| CliError::Input(format!("invalid RDF/XML: {e}")))?;
+    rdf::serialize(&dataset, RdfFormat::Turtle, &rdf::PrefixMap::default())
+        .map_err(|e| CliError::Input(format!("cannot convert the RDF/XML to Turtle: {e}")))
+}
+
+/// The notice printed when [`rdf_xml_as_turtle`] stands in for a server.
+pub fn note_rdf_xml_sent_as_turtle() {
+    eprintln!(
+        "  {} the server does not read RDF/XML, so the data was converted to Turtle and sent \
+         again; upgrade the server to send RDF/XML as is.",
+        colored::Colorize::bold(colored::Colorize::yellow("notice:"))
+    );
 }
 
 /// Detect query format from file extension and content.
@@ -253,7 +358,7 @@ fn sniff_query_format(content: &str) -> CliResult<QueryFormat> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// Every spelling the match arms accept is named by the error that lists
     /// them.
     ///
@@ -264,17 +369,31 @@ mod tests {
     /// accepts is the one moment where being incomplete costs the most.
     #[test]
     fn the_usage_error_names_every_format_the_flag_accepts() {
-        let accepted = ["turtle", "ttl", "nt", "trig", "jsonld", "json-ld", "json"];
+        let accepted = [
+            "turtle",
+            "ttl",
+            "ntriples",
+            "nt",
+            "n-triples",
+            "trig",
+            "jsonld",
+            "json-ld",
+            "json",
+            "rdfxml",
+            "rdf-xml",
+            "rdf/xml",
+            "rdf",
+            "owl",
+        ];
         for fmt in accepted {
             assert!(
                 super::detect_data_format(None, "", Some(fmt)).is_ok(),
                 "--format {fmt} must be accepted"
             );
         }
-        // `nquads` takes the N-Quads branch, and `rdfxml` the generic one.
-        // Both are errors a user reaches by guessing, so both owe the full
-        // list.
-        for guess in ["nquads", "rdfxml"] {
+        // `nquads` takes the N-Quads branch, and `n3` the generic one. Both
+        // are errors a user reaches by guessing, so both owe the full list.
+        for guess in ["nquads", "n3"] {
             let err = match super::detect_data_format(None, "", Some(guess)) {
                 Ok(_) => panic!("'{guess}' is not a data format the flag accepts"),
                 Err(e) => e.to_string(),
@@ -288,13 +407,153 @@ mod tests {
         }
     }
 
+    /// An RDF/XML file is RDF/XML by its extension (`.rdf`, `.owl`, also
+    /// compressed) or, with no extension to go by, by how it opens; it used
+    /// to sniff as Turtle and die in the Turtle parser.
+    #[test]
+    fn rdf_xml_is_detected_by_flag_extension_and_content() {
+        let doc = r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>"#;
+        for name in [
+            "onto.owl",
+            "data.rdf",
+            "ONTO.OWL",
+            "data.rdf.gz",
+            "onto.owl.zst",
+        ] {
+            assert_eq!(
+                detect_data_format(Some(Path::new(name)), "", None).unwrap(),
+                RdfFormat::RdfXml,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            detect_data_format(None, "", Some("owl")).unwrap(),
+            RdfFormat::RdfXml
+        );
+        // No extension, or one that names no RDF format: sniffed.
+        for path in [None, Some(Path::new("ontology")), Some(Path::new("x.xml"))] {
+            assert_eq!(
+                detect_data_format(path, doc, None).unwrap(),
+                RdfFormat::RdfXml,
+                "{path:?}"
+            );
+        }
+        // The extension outranks the body, and the flag outranks both.
+        assert_eq!(
+            detect_data_format(Some(Path::new("x.ttl")), doc, None).unwrap(),
+            RdfFormat::Turtle
+        );
+        assert_eq!(
+            detect_data_format(Some(Path::new("x.owl")), doc, Some("ttl")).unwrap(),
+            RdfFormat::Turtle
+        );
+        assert!(has_data_file_extension("onto.owl"));
+        assert!(!has_data_file_extension("mydb:main"));
+    }
+
+    /// The RDF/XML sniff reads how an XML document opens, and nothing a
+    /// Turtle, N-Triples or JSON-LD body opens with.
+    #[test]
+    fn the_rdf_xml_sniff_tells_xml_from_turtle() {
+        for xml in [
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<rdf:RDF/>",
+            "\u{feff}<?xml version=\"1.0\"?><rdf:RDF/>",
+            "  \n<!-- generated -->\n<!-- twice -->\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>",
+            "<!DOCTYPE rdf:RDF [ <!ENTITY owl \"http://www.w3.org/2002/07/owl#\"> ]>\n<rdf:RDF/>",
+            "<rdf:RDF>\n</rdf:RDF>",
+            "<RDF xmlns=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>",
+            "<Ontology\n  xmlns=\"http://www.w3.org/2002/07/owl#\"/>",
+        ] {
+            assert!(looks_like_rdf_xml(xml), "{xml}");
+            assert_eq!(sniff_data_format(xml), RdfFormat::RdfXml, "{xml}");
+        }
+        for not_xml in [
+            "<http://example.org/s> <http://example.org/p> <http://example.org/o> .",
+            "<urn:x> <urn:p> <urn:o> .",
+            "<s> <p> <o> .",
+            "<< <http://example.org/s> <http://example.org/p> 1 >> <http://example.org/q> 2 .",
+            "@prefix ex: <http://example.org/> .",
+            "ex:alice a ex:Person .",
+            "<!-- never closed <rdf:RDF xmlns:rdf=\"x\"/>",
+            "{\"@id\": \"http://example.org/s\"}",
+            "",
+        ] {
+            assert!(!looks_like_rdf_xml(not_xml), "{not_xml}");
+        }
+        assert_eq!(
+            sniff_data_format("{\"@id\": \"http://example.org/s\"}"),
+            RdfFormat::JsonLd
+        );
+        assert_eq!(sniff_data_format("<s> <p> <o> ."), RdfFormat::Turtle);
+    }
+
+    /// Each body goes to the reader for its syntax, and a remote write sends
+    /// it under a media type the server reads it by: the Turtle family as
+    /// `text/turtle`, as always, and RDF/XML as `application/rdf+xml`.
+    #[test]
+    fn a_write_body_carries_its_syntax_and_media_type() {
+        for (format, media) in [
+            (RdfFormat::Turtle, "text/turtle"),
+            (RdfFormat::NTriples, "text/turtle"),
+            (RdfFormat::TriG, "text/turtle"),
+            (RdfFormat::RdfXml, "application/rdf+xml"),
+        ] {
+            let body = WriteBody::new(format, "").unwrap();
+            assert_eq!(body.media_type(), media, "{format}");
+            let WriteBody::Rdf(input) = body else {
+                panic!("{format} is RDF text")
+            };
+            let syntax = if format == RdfFormat::RdfXml {
+                RdfSyntax::RdfXml
+            } else {
+                RdfSyntax::Turtle
+            };
+            assert_eq!(input.syntax, syntax, "{format}");
+        }
+        assert!(matches!(
+            WriteBody::new(RdfFormat::JsonLd, "{}").unwrap(),
+            WriteBody::JsonLd(_)
+        ));
+    }
+
+    /// The conversion a server without RDF/XML gets keeps the graph: an
+    /// `rdf:parseType="Collection"` comes out as a Turtle collection, which
+    /// the server stores as list items just as it would the RDF/XML.
+    #[test]
+    fn rdf_xml_converts_to_turtle_with_its_collections() {
+        let turtle = rdf_xml_as_turtle(OWL_UNION).expect("converts");
+        assert!(
+            turtle.contains("( <http://example.org/Cat> <http://example.org/Dog> )"),
+            "{turtle}"
+        );
+        let again = fluree_db_api::rdf::parse(&turtle, RdfFormat::Turtle, None).unwrap();
+        let direct = fluree_db_api::rdf::parse(OWL_UNION, RdfFormat::RdfXml, None).unwrap();
+        assert_eq!(again.default.len(), direct.default.len());
+        let err = rdf_xml_as_turtle("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n<rdf:Description></rdf:RDF>")
+            .expect_err("mismatched end tag");
+        assert!(err.to_string().contains("line"), "{err}");
+    }
+
+    pub(crate) const OWL_UNION: &str = r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <owl:Class rdf:about="http://example.org/Pet">
+    <owl:unionOf rdf:parseType="Collection">
+      <owl:Class rdf:about="http://example.org/Cat"/>
+      <owl:Class rdf:about="http://example.org/Dog"/>
+    </owl:unionOf>
+  </owl:Class>
+</rdf:RDF>
+"#;
+
     /// TriG is a format of its own, by flag or by extension, so each command
     /// decides what it can do with graph blocks.
     #[test]
     fn trig_is_detected_by_flag_and_extension() {
         assert_eq!(
             super::detect_data_format(None, "", Some("TriG")).unwrap(),
-            super::DataFormat::Trig
+            super::RdfFormat::TriG
         );
         for name in ["dump.trig", "dump.trig.gz", "DUMP.TRIG"] {
             assert_eq!(
@@ -304,7 +563,7 @@ mod tests {
                     None,
                 )
                 .unwrap(),
-                super::DataFormat::Trig,
+                super::RdfFormat::TriG,
                 "{name}"
             );
         }
@@ -326,7 +585,7 @@ mod tests {
         ] {
             assert_eq!(
                 super::detect_data_format(None, trig, None).unwrap(),
-                super::DataFormat::Turtle
+                super::RdfFormat::Turtle
             );
             let err = super::refuse_trig_body("validate", trig)
                 .expect_err("graph blocks are TriG")

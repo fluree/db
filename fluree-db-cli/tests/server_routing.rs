@@ -260,3 +260,97 @@ async fn a_graph_source_the_server_holds_wins_over_a_tracked_remote_of_its_name(
         .assert()
         .stderr(predicate::str::contains("routing through local server"));
 }
+
+/// Sorted N-Triples lines of a CONSTRUCT over everything in `ledger`.
+fn statements_of(project: &Path, ledger: &str) -> Vec<String> {
+    let out = fluree(project)
+        .args([
+            "query",
+            ledger,
+            "--format",
+            "nt",
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut lines: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// Through the server, an RDF/XML file goes as `application/rdf+xml` on
+/// insert, upsert and sync and lands what its Turtle twin lands, and a
+/// CONSTRUCT comes back as graph text by `Accept`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rdf_xml_writes_and_graph_text_go_through_the_server() {
+    let dir = project();
+    std::fs::write(
+        dir.path().join("pets.owl"),
+        include_str!("fixtures/pets.owl"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pets.rdf"),
+        include_str!("fixtures/pets.owl"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pets.ttl"),
+        include_str!("fixtures/pets.ttl"),
+    )
+    .unwrap();
+    let server = ProjectServer::start(dir.path(), &[]).await;
+
+    for ledger in ["ttl", "ins", "ups", "syn"] {
+        fluree(dir.path())
+            .args(["create", ledger])
+            .assert()
+            .success();
+    }
+    for (verb, ledger, file) in [
+        ("insert", "ttl", "pets.ttl"),
+        ("insert", "ins", "pets.owl"),
+        ("upsert", "ups", "pets.owl"),
+        ("sync", "syn", "pets.rdf"),
+    ] {
+        fluree(dir.path())
+            .args([verb, ledger, "-f", file])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("routing through local server"))
+            .stderr(predicate::str::contains("converted").not());
+    }
+
+    let expected = statements_of(dir.path(), "ttl");
+    assert!(expected.len() >= 10, "{expected:#?}\n{}", server.output());
+    for ledger in ["ins", "ups", "syn"] {
+        assert_eq!(statements_of(dir.path(), ledger), expected, "{ledger}");
+    }
+
+    let xml = fluree(dir.path())
+        .args([
+            "query",
+            "ins",
+            "--format",
+            "rdfxml",
+            "PREFIX ex: <http://example.org/>\nCONSTRUCT { ?s ex:name ?n } WHERE { ?s ex:name ?n }",
+        ])
+        .output()
+        .unwrap();
+    assert!(xml.status.success());
+    assert!(
+        String::from_utf8_lossy(&xml.stdout).contains("rdf:RDF"),
+        "{}",
+        String::from_utf8_lossy(&xml.stdout)
+    );
+}

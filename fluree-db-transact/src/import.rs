@@ -11,6 +11,7 @@
 //! - **TriG**: Default graph + named GRAPH blocks with g_id allocation
 //! - **JSON-LD**: Expanded JSON-LD documents via GraphSink adapter, `@graph`
 //!   scoping (graph selectors and JSON-LD named graphs) included
+//! - **RDF/XML**: Default graph triples only, one whole document per chunk
 //!
 //! See the Phase 3 plan for full semantics documentation.
 
@@ -1317,8 +1318,74 @@ mod inner {
         spool_config: Option<&crate::import_sink::SpoolConfig>,
         chunk_idx: usize,
     ) -> Result<ParsedChunk> {
-        let _parse_span = tracing::debug_span!("parse_chunk", t, ttl_bytes = ttl.len(),).entered();
+        parse_whole_chunk(
+            alloc,
+            t,
+            skolem_base,
+            sub_chunk,
+            compress,
+            spool_dir.zip(spool_config),
+            chunk_idx,
+            |sink| {
+                let _parse_span =
+                    tracing::debug_span!("parse_chunk", t, ttl_bytes = ttl.len(),).entered();
+                fluree_graph_turtle::parse(ttl, sink)
+                    .map_err(|e| TransactError::Parse(e.to_string()))
+            },
+        )
+    }
 
+    /// Parse an RDF/XML document into a `ParsedChunk`: [`parse_chunk`] for
+    /// RDF/XML. The document is one chunk (RDF/XML has no statement
+    /// boundaries a splitter could cut at), so its blank-node labels and
+    /// `xmlns` prefixes are the document's. A collection
+    /// (`rdf:parseType="Collection"`) arrives as indexed list items, as
+    /// Turtle's `( … )` does. A malformed document is refused with the line
+    /// and column of the fault.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_rdf_xml_chunk(
+        rdf_xml: &str,
+        alloc: &Arc<SharedNamespaceAllocator>,
+        t: i64,
+        skolem_base: &str,
+        sub_chunk: u32,
+        compress: bool,
+        spool_dir: Option<&std::path::Path>,
+        spool_config: Option<&crate::import_sink::SpoolConfig>,
+        chunk_idx: usize,
+    ) -> Result<ParsedChunk> {
+        parse_whole_chunk(
+            alloc,
+            t,
+            skolem_base,
+            sub_chunk,
+            compress,
+            spool_dir.zip(spool_config),
+            chunk_idx,
+            |sink| {
+                let _parse_span =
+                    tracing::debug_span!("parse_rdf_xml_chunk", t, rdf_xml_bytes = rdf_xml.len(),)
+                        .entered();
+                Ok(fluree_graph_rdfxml::parse(rdf_xml, sink)?)
+            },
+        )
+    }
+
+    /// Read one chunk with `read` into a fresh [`ImportSink`] (spooling when
+    /// `spool` is given) and package what it wrote. Named graphs come only
+    /// from a spool config's target graph: neither Turtle nor RDF/XML has
+    /// syntax for one.
+    #[allow(clippy::too_many_arguments)]
+    fn parse_whole_chunk(
+        alloc: &Arc<SharedNamespaceAllocator>,
+        t: i64,
+        skolem_base: &str,
+        sub_chunk: u32,
+        compress: bool,
+        spool: Option<(&std::path::Path, &crate::import_sink::SpoolConfig)>,
+        chunk_idx: usize,
+        read: impl FnOnce(&mut ImportSink<'_>) -> Result<()>,
+    ) -> Result<ParsedChunk> {
         let mut worker_cache = WorkerCache::new(Arc::clone(alloc));
         let mut sink = ImportSink::new_cached(
             &mut worker_cache,
@@ -1329,19 +1396,15 @@ mod inner {
         )
         .map_err(|e| TransactError::Parse(format!("failed to create import sink: {e}")))?;
 
-        if let Some((dir, config)) = spool_dir.zip(spool_config) {
+        if let Some((dir, config)) = spool {
             let spool_path = dir.join(format!("chunk_{chunk_idx}.spool"));
             let spool_ctx = crate::import_sink::SpoolContext::new(spool_path, chunk_idx, 0, config)
                 .map_err(|e| TransactError::Parse(format!("spool create: {e}")))?;
             sink.set_spool_context(spool_ctx);
         }
 
-        fluree_graph_turtle::parse(ttl, &mut sink)
-            .map_err(|e| TransactError::Parse(e.to_string()))?;
-        drop(_parse_span);
+        read(&mut sink)?;
 
-        // Named graphs come only from a spool config's target graph: Turtle
-        // has no syntax for one.
         let output = sink
             .into_output()
             .map_err(crate::import_sink::encode_failure)?;
@@ -1752,6 +1815,6 @@ mod inner {
 
 pub use inner::{
     finalize_parsed_chunk, import_commit_with_prelude, import_trig_commit, parse_chunk,
-    parse_chunk_with_prelude, parse_jsonld_chunk, target_graph_iri, ImportCommitResult,
-    ImportState, JsonLdChunk, ParsedChunk,
+    parse_chunk_with_prelude, parse_jsonld_chunk, parse_rdf_xml_chunk, target_graph_iri,
+    ImportCommitResult, ImportState, JsonLdChunk, ParsedChunk,
 };

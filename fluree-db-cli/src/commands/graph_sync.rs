@@ -16,8 +16,9 @@ use crate::error::{CliError, CliResult};
 use crate::input;
 use crate::remote_client::{RemoteLedgerClient, RemoteLedgerError};
 use colored::Colorize;
+use fluree_db_api::rdf::RdfFormat;
 use fluree_db_api::server_defaults::FlureeDir;
-use fluree_db_api::{GraphPayload, GraphSel, SyncGraphOpts, SyncGraphReport, TxnOpts};
+use fluree_db_api::{GraphPayload, GraphSel, RdfInput, SyncGraphOpts, SyncGraphReport, TxnOpts};
 use std::path::Path;
 
 /// Arguments for [`run`].
@@ -46,24 +47,34 @@ pub struct SyncArgs<'a> {
 /// output (locally, or via a server-side materialization when running
 /// `--remote`) into the same payload.
 pub enum SyncSource {
-    /// Turtle, TriG or JSON-LD text, already read from a file / expression /
-    /// stdin.
-    RdfText {
-        content: String,
-        format: detect::DataFormat,
-    },
+    /// Turtle, N-Triples, TriG, RDF/XML or JSON-LD text, already read from a
+    /// file / expression / stdin.
+    RdfText { content: String, format: RdfFormat },
 }
 
 /// The desired contents, as submitted.
 pub enum SyncPayload {
     JsonLd(serde_json::Value),
-    /// RDF text as written: Turtle, N-Triples, or TriG (`trig`) whose graph
-    /// blocks must name the target graph. It is parsed once where it is
-    /// staged, as every write lane parses RDF text.
+    /// RDF text as written, in `format`: Turtle (N-Triples included), TriG
+    /// whose graph blocks must name the target graph, or RDF/XML. It is
+    /// parsed once where it is staged, as every write lane parses RDF text.
     Rdf {
         text: String,
-        trig: bool,
+        format: RdfFormat,
     },
+}
+
+impl SyncPayload {
+    /// The payload as the local sync takes it.
+    fn graph_payload(&self) -> GraphPayload<'_> {
+        match self {
+            SyncPayload::JsonLd(json) => GraphPayload::JsonLd(json),
+            SyncPayload::Rdf { text, format } => GraphPayload::Rdf(match format {
+                RdfFormat::RdfXml => RdfInput::rdf_xml(text),
+                _ => RdfInput::turtle(text),
+            }),
+        }
+    }
 }
 
 impl SyncSource {
@@ -71,31 +82,34 @@ impl SyncSource {
     /// written; nothing converts it to JSON-LD on the way.
     pub fn into_payload(self) -> CliResult<SyncPayload> {
         match self {
-            SyncSource::RdfText { content, format } => match format {
-                detect::DataFormat::JsonLd => {
-                    Ok(SyncPayload::JsonLd(serde_json::from_str(&content)?))
-                }
-                detect::DataFormat::Turtle => {
-                    let trig = detect::is_trig_body(&content);
-                    Ok(SyncPayload::Rdf {
-                        text: content,
-                        trig,
-                    })
-                }
-                detect::DataFormat::Trig => Ok(SyncPayload::Rdf {
+            SyncSource::RdfText { content, format } => {
+                let format = match format {
+                    RdfFormat::JsonLd => {
+                        return Ok(SyncPayload::JsonLd(serde_json::from_str(&content)?))
+                    }
+                    RdfFormat::Turtle | RdfFormat::NTriples if detect::is_trig_body(&content) => {
+                        RdfFormat::TriG
+                    }
+                    RdfFormat::Turtle | RdfFormat::NTriples => RdfFormat::Turtle,
+                    RdfFormat::TriG | RdfFormat::NQuads => RdfFormat::TriG,
+                    RdfFormat::RdfXml => RdfFormat::RdfXml,
+                };
+                Ok(SyncPayload::Rdf {
                     text: content,
-                    trig: true,
-                }),
-            },
+                    format,
+                })
+            }
         }
     }
 }
 
-/// Send `payload` to a remote `/sync`. RDF text goes as written; only a
-/// server from before `/sync` read RDF bodies refuses it (see
-/// [`predates_rdf_sync`]), and for that one Turtle is converted to JSON-LD
-/// here and sent again (TriG has no JSON-LD form for its blocks, so it gets
-/// the refusal).
+/// Send `payload` to a remote `/sync`. RDF text goes as written, under its
+/// media type. A server that cannot read RDF/XML refuses it before staging
+/// (see [`detect::server_cannot_read_rdf_xml`]); for that one it is
+/// converted to Turtle, which holds the same graph, collections included,
+/// and sent as Turtle is. Turtle a server from before `/sync` read RDF bodies
+/// refuses (see [`predates_rdf_sync`]) is converted to JSON-LD here and sent
+/// again (TriG has no JSON-LD form for its blocks, so it gets the refusal).
 async fn sync_remote(
     client: &RemoteLedgerClient,
     ledger: &str,
@@ -108,31 +122,68 @@ async fn sync_remote(
         SyncPayload::JsonLd(json) => Ok(client
             .sync_jsonld(ledger, graph, json, dry_run, allow_empty)
             .await?),
-        SyncPayload::Rdf { text, trig } => {
-            let content_type = if *trig {
-                "application/trig"
-            } else {
-                "text/turtle"
-            };
+        SyncPayload::Rdf {
+            text,
+            format: RdfFormat::Turtle,
+        } => sync_turtle(client, ledger, graph, text, dry_run, allow_empty).await,
+        SyncPayload::Rdf { text, format } => {
             match client
-                .sync_rdf(ledger, graph, text, content_type, dry_run, allow_empty)
+                .sync_rdf(
+                    ledger,
+                    graph,
+                    text,
+                    format.media_type(),
+                    dry_run,
+                    allow_empty,
+                )
                 .await
             {
-                Err(e) if !*trig && predates_rdf_sync(&e) => {
-                    eprintln!(
-                        "  {} the server predates RDF bodies on /sync, so the Turtle was converted \
-                         to JSON-LD client-side,\n  which can lose collection order and mishandle \
-                         IRIs with schemes like `tag:` or `kb:`. Upgrade the server to avoid this.",
-                        "warning:".yellow().bold()
-                    );
-                    let json = turtle_as_json_ld(text)?;
-                    Ok(client
-                        .sync_jsonld(ledger, graph, &json, dry_run, allow_empty)
-                        .await?)
+                Err(e)
+                    if *format == RdfFormat::RdfXml && detect::server_cannot_read_rdf_xml(&e) =>
+                {
+                    let turtle = detect::rdf_xml_as_turtle(text)?;
+                    detect::note_rdf_xml_sent_as_turtle();
+                    sync_turtle(client, ledger, graph, &turtle, dry_run, allow_empty).await
                 }
                 other => Ok(other?),
             }
         }
+    }
+}
+
+/// [`sync_remote`] for Turtle.
+async fn sync_turtle(
+    client: &RemoteLedgerClient,
+    ledger: &str,
+    graph: Option<&str>,
+    text: &str,
+    dry_run: bool,
+    allow_empty: bool,
+) -> CliResult<serde_json::Value> {
+    match client
+        .sync_rdf(
+            ledger,
+            graph,
+            text,
+            RdfFormat::Turtle.media_type(),
+            dry_run,
+            allow_empty,
+        )
+        .await
+    {
+        Err(e) if predates_rdf_sync(&e) => {
+            eprintln!(
+                "  {} the server predates RDF bodies on /sync, so the Turtle was converted \
+                 to JSON-LD client-side,\n  which can lose collection order and mishandle \
+                 IRIs with schemes like `tag:` or `kb:`. Upgrade the server to avoid this.",
+                "warning:".yellow().bold()
+            );
+            let json = turtle_as_json_ld(text)?;
+            Ok(client
+                .sync_jsonld(ledger, graph, &json, dry_run, allow_empty)
+                .await?)
+        }
+        other => Ok(other?),
     }
 }
 
@@ -233,15 +284,11 @@ pub async fn run(a: SyncArgs<'_>) -> CliResult<()> {
                 Some(iri) => GraphSel::Graph(iri.to_string()),
                 None => GraphSel::Default,
             };
-            let graph_payload = match &payload {
-                SyncPayload::JsonLd(json) => GraphPayload::JsonLd(json),
-                SyncPayload::Rdf { text, .. } => GraphPayload::Rdf(text),
-            };
             let report = fluree
                 .sync_graph_with(
                     &alias,
                     &graph,
-                    graph_payload,
+                    payload.graph_payload(),
                     SyncGraphOpts {
                         dry_run: a.dry_run,
                         allow_empty: a.allow_empty,
@@ -335,7 +382,7 @@ fn print_remote_response(graph: Option<&str>, value: &serde_json::Value, dry_run
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -362,7 +409,7 @@ mod tests {
         );
     }
 
-    fn payload_of(content: &str, format: detect::DataFormat) -> CliResult<SyncPayload> {
+    fn payload_of(content: &str, format: RdfFormat) -> CliResult<SyncPayload> {
         SyncSource::RdfText {
             content: content.to_string(),
             format,
@@ -378,10 +425,10 @@ mod tests {
     fn rdf_text_is_sent_as_written() {
         let trig =
             "GRAPH <http://example.org/g> { <http://example.org/s> <http://example.org/p> 1 . }";
-        for format in [detect::DataFormat::Trig, detect::DataFormat::Turtle] {
+        for format in [RdfFormat::TriG, RdfFormat::Turtle, RdfFormat::NTriples] {
             assert!(matches!(
                 payload_of(trig, format),
-                Ok(SyncPayload::Rdf { text, trig: true }) if text == trig
+                Ok(SyncPayload::Rdf { text, format: RdfFormat::TriG }) if text == trig
             ));
         }
         for turtle in [
@@ -389,15 +436,15 @@ mod tests {
             "<http://example.org/s> <http://example.org/p>",
         ] {
             assert!(matches!(
-                payload_of(turtle, detect::DataFormat::Turtle),
-                Ok(SyncPayload::Rdf { text, trig: false }) if text == turtle
+                payload_of(turtle, RdfFormat::Turtle),
+                Ok(SyncPayload::Rdf { text, format: RdfFormat::Turtle }) if text == turtle
             ));
         }
     }
 
     /// A stub `/sync` answering its requests with `statuses` in turn,
     /// recording each request's content type.
-    async fn stub(statuses: Vec<u16>) -> (RemoteLedgerClient, Arc<Mutex<Vec<String>>>) {
+    pub(crate) async fn stub(statuses: Vec<u16>) -> (RemoteLedgerClient, Arc<Mutex<Vec<String>>>) {
         stub_replying(
             statuses
                 .into_iter()
@@ -415,7 +462,7 @@ mod tests {
     }
 
     /// [`stub`] with each reply's body given.
-    async fn stub_replying(
+    pub(crate) async fn stub_replying(
         replies: Vec<(u16, &'static str)>,
     ) -> (RemoteLedgerClient, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -476,7 +523,7 @@ mod tests {
     fn turtle() -> SyncPayload {
         SyncPayload::Rdf {
             text: "<http://example.org/s> <http://example.org/p> ( 1 2 ) .".to_string(),
-            trig: false,
+            format: RdfFormat::Turtle,
         }
     }
 
@@ -536,7 +583,7 @@ mod tests {
             text:
                 "GRAPH <http://example.org/g> { <http://example.org/s> <http://example.org/p> 1 . }"
                     .to_string(),
-            trig: true,
+            format: RdfFormat::TriG,
         };
         let err = sync_remote(
             &client,
@@ -550,5 +597,76 @@ mod tests {
         .expect_err("no JSON-LD form for graph blocks");
         assert!(err.to_string().contains("415"), "{err}");
         assert_eq!(*seen.lock().unwrap(), ["application/trig"]);
+    }
+
+    fn rdf_xml() -> SyncPayload {
+        SyncPayload::Rdf {
+            text: crate::detect::tests::OWL_UNION.to_string(),
+            format: RdfFormat::RdfXml,
+        }
+    }
+
+    /// RDF/XML is RDF/XML whether it was named (`.owl`) or sniffed, and goes
+    /// out as written, not as Turtle.
+    #[test]
+    fn rdf_xml_is_sent_as_written() {
+        let doc = crate::detect::tests::OWL_UNION;
+        let format = detect::detect_data_format(None, doc, None).unwrap();
+        assert!(matches!(
+            payload_of(doc, format),
+            Ok(SyncPayload::Rdf { text, format: RdfFormat::RdfXml }) if text == doc
+        ));
+        assert!(matches!(
+            rdf_xml().graph_payload(),
+            GraphPayload::Rdf(input) if input.syntax == fluree_db_api::RdfSyntax::RdfXml
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reads_rdf_xml_gets_the_rdf_xml() {
+        let (client, seen) = stub(vec![200]).await;
+        sync_remote(&client, "db:main", None, &rdf_xml(), false, false)
+            .await
+            .expect("sync");
+        assert_eq!(*seen.lock().unwrap(), ["application/rdf+xml"]);
+    }
+
+    /// A server that cannot read RDF/XML gets the same graph as Turtle, not
+    /// the lossy JSON-LD conversion, and an even older one then gets the
+    /// Turtle path's own fallback.
+    #[tokio::test]
+    async fn rdf_xml_falls_back_to_turtle_then_as_turtle_does() {
+        let (client, seen) = stub(vec![415, 200]).await;
+        sync_remote(&client, "db:main", None, &rdf_xml(), false, false)
+            .await
+            .expect("sync after the fallback");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["application/rdf+xml", "text/turtle"]
+        );
+
+        let (client, seen) = stub(vec![415, 415, 200]).await;
+        sync_remote(&client, "db:main", None, &rdf_xml(), false, false)
+            .await
+            .expect("sync after both fallbacks");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["application/rdf+xml", "text/turtle", "application/json"]
+        );
+    }
+
+    /// A server that reads RDF/XML and finds it malformed has the last word.
+    #[tokio::test]
+    async fn an_rdf_xml_parse_error_is_reported_not_converted() {
+        let (client, seen) = stub_replying(vec![(
+            400,
+            r#"{"error":"RDF/XML parse error: line 3, column 5: unexpected end","status":400,"@type":"err:parse/RdfXmlParse"}"#,
+        )])
+        .await;
+        let err = sync_remote(&client, "db:main", None, &rdf_xml(), false, false)
+            .await
+            .expect_err("the server's verdict stands");
+        assert!(err.to_string().contains("line 3"), "{err}");
+        assert_eq!(*seen.lock().unwrap(), ["application/rdf+xml"]);
     }
 }

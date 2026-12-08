@@ -13,6 +13,7 @@ use crate::cli::{
     CatalogAction, CatalogFromArgs, OntologyAction, OntologyCheckArgs, OntologyFromArgs,
     OntologyFromFormat, OntologyInputFormat, OntologyOutputFormat,
 };
+use crate::detect::{self, RdfFormat};
 use crate::error::{CliError, CliResult};
 use colored::Colorize;
 use fluree_db_ontology::catalog::{self, CatalogOptions};
@@ -23,7 +24,7 @@ use fluree_db_ontology::read::Parsed;
 use fluree_db_ontology::read::Quad;
 use fluree_db_ontology::vocab::{WELL_KNOWN_PREFIXES, XT_INSTANCES};
 use fluree_db_ontology::write::{self, OutputFormat};
-use fluree_db_ontology::{check, CheckOptions, Finding, RdfFormat, Report};
+use fluree_db_ontology::{check, CheckOptions, Finding, Report, Syntax};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::Path;
@@ -49,35 +50,47 @@ fn read_text(path: &Path) -> CliResult<String> {
         .map_err(|e| CliError::Input(format!("failed to read {}: {e}", path.display())))
 }
 
-/// The RDF format to read `path` as: the flag, else its extension, else the
-/// text's first character.
-fn input_format(
-    path: &Path,
-    flag: Option<OntologyInputFormat>,
-    text: &str,
-) -> CliResult<RdfFormat> {
-    if let Some(flag) = flag {
-        return Ok(match flag {
-            OntologyInputFormat::Turtle => RdfFormat::Turtle,
-            OntologyInputFormat::Jsonld => RdfFormat::JsonLd,
-        });
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("trig") => Err(CliError::Input(format!(
-            "{}: TriG isn't read yet; pass the ontology as Turtle or JSON-LD (a saved request as JSON-LD works)",
-            path.display()
+/// The RDF syntax to read `path` as: the flag, else its extension, else how
+/// the text opens. Names and extensions are the data commands' own.
+fn input_format(path: &Path, flag: Option<OntologyInputFormat>, text: &str) -> CliResult<Syntax> {
+    let format = match flag {
+        Some(OntologyInputFormat::Turtle) => RdfFormat::Turtle,
+        Some(OntologyInputFormat::Jsonld) => RdfFormat::JsonLd,
+        Some(OntologyInputFormat::Rdfxml) => RdfFormat::RdfXml,
+        None => match detect::format_of_path(path) {
+            Some((format, _)) => format,
+            // Spellings this command has always read as Turtle, which the
+            // shared table does not name (N3 read as its Turtle subset).
+            None if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("turtle") || e.eq_ignore_ascii_case("n3")
+            }) =>
+            {
+                RdfFormat::Turtle
+            }
+            None if path != Path::new("-") && path.extension().is_some() => {
+                return Err(CliError::Input(format!(
+                    "{}: not an RDF file this command reads (Turtle .ttl, JSON-LD .jsonld or \
+                     RDF/XML .rdf/.owl); use --input-format to say which it is",
+                    path.display()
+                )))
+            }
+            None => detect::sniff_data_format(text),
+        },
+    };
+    match format {
+        RdfFormat::Turtle | RdfFormat::NTriples => Ok(Syntax::Turtle),
+        RdfFormat::JsonLd => Ok(Syntax::JsonLd),
+        RdfFormat::RdfXml => Ok(Syntax::RdfXml),
+        RdfFormat::TriG | RdfFormat::NQuads => Err(CliError::Input(format!(
+            "{}: {} isn't read yet; pass the ontology as Turtle, JSON-LD or RDF/XML (a \
+             saved request as JSON-LD works)",
+            path.display(),
+            if format == RdfFormat::TriG {
+                "TriG"
+            } else {
+                "N-Quads"
+            }
         ))),
-        Some(_) if RdfFormat::from_path(path).is_none() && path != Path::new("-") => {
-            Err(CliError::Input(format!(
-                "{}: not an RDF file this command reads (Turtle .ttl or JSON-LD .jsonld); use --input-format to say which it is",
-                path.display()
-            )))
-        }
-        _ => Ok(RdfFormat::from_path(path).unwrap_or_else(|| RdfFormat::sniff(text))),
     }
 }
 
@@ -323,7 +336,9 @@ enum Source {
 
 fn source(path: &Path, flag: Option<OntologyFromFormat>) -> Source {
     match flag {
-        Some(OntologyFromFormat::Turtle | OntologyFromFormat::Jsonld) => return Source::Rdf,
+        Some(
+            OntologyFromFormat::Turtle | OntologyFromFormat::Jsonld | OntologyFromFormat::Rdfxml,
+        ) => return Source::Rdf,
         Some(OntologyFromFormat::Csv) => return Source::Csv,
         Some(OntologyFromFormat::Xlsx) => return Source::Workbook,
         Some(OntologyFromFormat::Sql) => return Source::Sql,
@@ -689,6 +704,7 @@ fn run_from(args: &OntologyFromArgs) -> CliResult<()> {
     let rdf_format = match args.input_format {
         Some(OntologyFromFormat::Turtle) => Some(OntologyInputFormat::Turtle),
         Some(OntologyFromFormat::Jsonld) => Some(OntologyInputFormat::Jsonld),
+        Some(OntologyFromFormat::Rdfxml) => Some(OntologyInputFormat::Rdfxml),
         _ => None,
     };
     let (parsed, _) = parse_file(&args.file, rdf_format)?;
