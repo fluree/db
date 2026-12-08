@@ -17,6 +17,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+fluree-graph-rdfxml = { path = "../fluree-graph-rdfxml" }
 fluree-graph-turtle = { path = "../fluree-graph-turtle" }
 pretty_assertions = "1.4"
 

@@ -53,7 +53,6 @@ mod json_write;
 mod jsonld;
 mod materialize;
 pub mod ndjson_stream;
-mod rdf_xml;
 mod service_description;
 pub(crate) mod sparql;
 mod sparql_xml;
@@ -143,7 +142,6 @@ pub(crate) fn triple_term_node(
 // agent-JSON, delimited) routes through this predicate so the rule stays
 // consistent across output shapes.
 pub(crate) use fluree_db_query::var_registry::is_internal_var_name;
-mod xml_escape;
 
 pub use config::{AgentJsonContext, FormatterConfig, OutputFormat, QueryOutput};
 pub use iri::{IriCompactor, NodeRef};

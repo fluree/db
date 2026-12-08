@@ -55,19 +55,23 @@ pub enum RdfFormat {
     NQuads,
     /// JSON-LD, with named graphs as `{"@id": g, "@graph": [...]}` nodes.
     JsonLd,
+    /// RDF/XML: the default graph only.
+    RdfXml,
 }
 
 impl RdfFormat {
     /// Every format, in the order the names are usually listed.
-    pub const ALL: [RdfFormat; 5] = [
+    pub const ALL: [RdfFormat; 6] = [
         RdfFormat::Turtle,
         RdfFormat::TriG,
         RdfFormat::NTriples,
         RdfFormat::NQuads,
         RdfFormat::JsonLd,
+        RdfFormat::RdfXml,
     ];
 
-    /// The format's name: `turtle`, `trig`, `ntriples`, `nquads` or `jsonld`.
+    /// The format's name: `turtle`, `trig`, `ntriples`, `nquads`, `jsonld` or
+    /// `rdfxml`.
     pub fn name(self) -> &'static str {
         match self {
             RdfFormat::Turtle => "turtle",
@@ -75,11 +79,12 @@ impl RdfFormat {
             RdfFormat::NTriples => "ntriples",
             RdfFormat::NQuads => "nquads",
             RdfFormat::JsonLd => "jsonld",
+            RdfFormat::RdfXml => "rdfxml",
         }
     }
 
     /// The format a file extension (`ttl`, `trig`, `nt`, `nq`, `jsonld`,
-    /// `json`; any case, with or without the dot) names.
+    /// `json`, `rdf`, `owl`; any case, with or without the dot) names.
     pub fn from_extension(extension: &str) -> Option<Self> {
         let extension = extension.strip_prefix('.').unwrap_or(extension);
         match extension.to_ascii_lowercase().as_str() {
@@ -88,6 +93,7 @@ impl RdfFormat {
             "nt" => Some(RdfFormat::NTriples),
             "nq" => Some(RdfFormat::NQuads),
             "jsonld" | "json" => Some(RdfFormat::JsonLd),
+            "rdf" | "owl" => Some(RdfFormat::RdfXml),
             _ => None,
         }
     }
@@ -100,6 +106,7 @@ impl RdfFormat {
             RdfFormat::NTriples => "application/n-triples",
             RdfFormat::NQuads => "application/n-quads",
             RdfFormat::JsonLd => "application/ld+json",
+            RdfFormat::RdfXml => "application/rdf+xml",
         }
     }
 
@@ -122,7 +129,8 @@ impl FromStr for RdfFormat {
     type Err = RdfError;
 
     /// A format by name, or by a common alias (`ttl`, `nt`, `n-triples`,
-    /// `nq`, `n-quads`, `json-ld`, `json`), in any case.
+    /// `nq`, `n-quads`, `json-ld`, `json`, `rdf-xml`, `rdf`, `owl`), in any
+    /// case.
     fn from_str(name: &str) -> Result<Self, RdfError> {
         match name.to_ascii_lowercase().as_str() {
             "turtle" | "ttl" => Ok(RdfFormat::Turtle),
@@ -130,8 +138,10 @@ impl FromStr for RdfFormat {
             "ntriples" | "n-triples" | "nt" => Ok(RdfFormat::NTriples),
             "nquads" | "n-quads" | "nq" => Ok(RdfFormat::NQuads),
             "jsonld" | "json-ld" | "json" => Ok(RdfFormat::JsonLd),
+            "rdfxml" | "rdf-xml" | "rdf/xml" | "rdf" | "owl" => Ok(RdfFormat::RdfXml),
             _ => Err(RdfError::Invalid(format!(
-                "unknown RDF format {name:?}; expected turtle, trig, ntriples, nquads or jsonld"
+                "unknown RDF format {name:?}; expected turtle, trig, ntriples, nquads, jsonld \
+                 or rdfxml"
             ))),
         }
     }
@@ -353,6 +363,16 @@ fn read(
         }
         RdfFormat::NTriples => parse_ntriples(text, &mut sink),
         RdfFormat::NQuads => parse_nquads(text, &mut sink),
+        RdfFormat::RdfXml => {
+            let mut rdfxml = fluree_graph_rdfxml::RdfXmlOptions::new()
+                .with_collections(fluree_graph_ir::CollectionStyle::Spine);
+            if let Some(base) = options.base {
+                rdfxml = rdfxml.with_base(base);
+            }
+            fluree_graph_rdfxml::parse_with_options(text, &mut sink, &rdfxml)
+                .map_err(rdfxml_error)?;
+            return Ok(sink.into_ordered_dataset());
+        }
         RdfFormat::JsonLd => {
             read_jsonld(text, options, &mut sink)?;
             let mut read = sink.into_ordered_dataset();
@@ -580,6 +600,7 @@ pub fn serialize(
         RdfFormat::NTriples => format_ntriples(&dataset.default),
         RdfFormat::NQuads => format_nquads(dataset),
         RdfFormat::JsonLd => return write_jsonld(dataset, &[], prefixes),
+        RdfFormat::RdfXml => return write_rdf_xml(&dataset.default, prefixes),
     };
     written.map_err(|e| RdfError::Unwritable(e.to_string()))
 }
@@ -610,6 +631,7 @@ pub fn serialize_ordered(
         RdfFormat::NTriples => format_ntriples(&dataset.default),
         RdfFormat::NQuads => format_nquads_ordered(&dataset, graph_order),
         RdfFormat::JsonLd => return write_jsonld(&dataset, graph_order, prefixes),
+        RdfFormat::RdfXml => return write_rdf_xml(&dataset.default, prefixes),
     };
     written.map_err(|e| RdfError::Unwritable(e.to_string()))
 }
@@ -746,6 +768,24 @@ fn jsonld_document(
 }
 
 /// A reader error with its line and column rather than a byte offset.
+fn write_rdf_xml(graph: &Graph, prefixes: &PrefixMap) -> Result<String, RdfError> {
+    fluree_graph_format::format_rdf_xml(graph, prefixes).map_err(|e| RdfError::Unwritable(e.0))
+}
+
+fn rdfxml_error(error: fluree_graph_rdfxml::RdfXmlError) -> RdfError {
+    use fluree_graph_rdfxml::RdfXmlError as E;
+    let (line, column) = (error.line(), error.column());
+    let message = match error {
+        E::Syntax { message, .. } | E::Unsupported { message, .. } => message,
+        E::Sink { source, .. } => source.to_string(),
+    };
+    RdfError::Syntax {
+        line,
+        column,
+        message,
+    }
+}
+
 fn located(text: &str, error: TurtleError) -> RdfError {
     let (TurtleError::Parse { position, message } | TurtleError::Lexer { position, message }) =
         error

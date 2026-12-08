@@ -13,7 +13,7 @@ from fluree import _fluree as native
 from fluree._terms import BlankNode, Quad, to_lexical, to_python, trusted_quad, trusted_triple
 from fluree.errors import InvalidRequestError
 
-RdfFormat = _Literal["turtle", "trig", "ntriples", "nquads", "jsonld"]
+RdfFormat = _Literal["turtle", "trig", "ntriples", "nquads", "jsonld", "rdfxml"]
 
 _SUFFIXES: dict[str, RdfFormat] = {
     ".ttl": "turtle",
@@ -22,6 +22,8 @@ _SUFFIXES: dict[str, RdfFormat] = {
     ".nq": "nquads",
     ".jsonld": "jsonld",
     ".json": "jsonld",
+    ".rdf": "rdfxml",
+    ".owl": "rdfxml",
 }
 
 
@@ -108,7 +110,7 @@ def parse(
                 raise InvalidRequestError(f"cannot tell the format of {path.name}; pass format=")
         data = path.read_text(encoding="utf-8")
     elif format is None:
-        raise InvalidRequestError("pass format= (turtle, trig, ntriples, nquads or jsonld)")
+        raise InvalidRequestError("pass format= (turtle, trig, ntriples, nquads, jsonld or rdfxml)")
     if literals not in ("value", "lexical"):
         raise InvalidRequestError(f"literals= is 'value' or 'lexical', not {literals!r}")
     literal = to_python if literals == "value" else to_lexical

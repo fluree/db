@@ -9,9 +9,11 @@
 use super::config::{FormatterConfig, OutputFormat};
 use super::construct::instantiate_construct_graph;
 use super::iri::IriCompactor;
-use super::{rdf_xml, FormatError, Result};
+use super::{FormatError, Result};
 use crate::QueryResult;
-use fluree_graph_format::{format_nquads, format_ntriples, format_trig, format_turtle, PrefixMap};
+use fluree_graph_format::{
+    format_nquads, format_ntriples, format_rdf_xml, format_trig, format_turtle, PrefixMap,
+};
 
 pub fn format(
     result: &QueryResult,
@@ -57,7 +59,8 @@ pub fn format(
     }
     let graph = &dataset.default;
     match config.format {
-        OutputFormat::RdfXml => rdf_xml::format_graph(graph),
+        OutputFormat::RdfXml => format_rdf_xml(graph, &prefixes())
+            .map_err(|e| FormatError::InvalidBinding(e.to_string())),
         OutputFormat::Turtle => format_turtle(graph, &prefixes()).map_err(invalid),
         _ => format_ntriples(graph).map_err(invalid),
     }

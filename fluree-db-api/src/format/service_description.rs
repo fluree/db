@@ -3,9 +3,9 @@
 //! draft's versioned languages).
 
 use super::config::{FormatterConfig, OutputFormat};
-use super::{rdf_xml, FormatError, Result};
+use super::{FormatError, Result};
 use fluree_graph_format::{
-    format_jsonld, format_ntriples, format_turtle, JsonLdFormatConfig, PrefixMap,
+    format_jsonld, format_ntriples, format_rdf_xml, format_turtle, JsonLdFormatConfig, PrefixMap,
 };
 use fluree_graph_ir::{Graph, Term};
 
@@ -99,7 +99,8 @@ pub fn sparql_service_description(
         OutputFormat::NTriples => {
             format_ntriples(&graph).map_err(|e| FormatError::InvalidBinding(e.to_string()))
         }
-        OutputFormat::RdfXml => rdf_xml::format_graph(&graph),
+        OutputFormat::RdfXml => format_rdf_xml(&graph, &PrefixMap::default())
+            .map_err(|e| FormatError::InvalidBinding(e.to_string())),
         other => Err(FormatError::InvalidBinding(format!(
             "a service description is an RDF graph; {other:?} is not a graph format"
         ))),

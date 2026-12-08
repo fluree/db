@@ -375,8 +375,8 @@ node, the form of the JSON-LD-star community group report:
 ```
 
 TSV and CSV write `<<( s p o )>>`. In a CONSTRUCT result, Turtle, TriG, N-Triples and N-Quads
-write `<<( s p o )>>` and JSON-LD the embedded node; RDF/XML has no syntax for a triple term and
-refuses such a result. JSON-LD writes take the same embedded node as a value (see
+write `<<( s p o )>>`, JSON-LD the embedded node, and RDF/XML a property element with
+`rdf:parseType="Triple"` (under `rdf:version="1.2"`). JSON-LD writes take the same embedded node as a value (see
 [Edge annotations](../concepts/edge-annotations.md#triple-terms-as-values)).
 
 ## Rust API
