@@ -673,7 +673,11 @@ It is informational: the source is registered and answers correctly.
 `fallback:gate_declined` when it deduplicates, and `fallback:kill_switch`
 when fast paths are disabled (`FLUREE_DISABLE_QUERY_FAST_PATHS`, which
 deduplicates everything). A fused aggregate that deduplicates stamps
-`fused_r2rml_aggregate_dedupe`. To see them, run the server with
+`fused_r2rml_aggregate_dedupe`, and one with a `FILTER` stamps
+`fused_aggregate_cell_filter`: `proceed` when it compared the columns' own
+values, `fallback:gate_declined` when it built a term for each row to compare
+(a mapping whose datatype rounds the column, a `!=`, an `||`, or any
+expression other than a column against a constant). To see them, run the server with
 `RUST_LOG=info,fluree::fastpath=debug`, or the CLI with
 `RUST_LOG=fluree::fastpath=debug fluree --verbose query …`:
 

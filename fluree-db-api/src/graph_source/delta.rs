@@ -11,14 +11,16 @@ use std::sync::Arc;
 
 use fluree_db_delta::{
     ColumnFilter, DeltaError, DeltaGsConfig, DeltaIoConfig, DeltaSnapshot, DeltaTable, FilterOp,
-    FilterValue, Placement, UnityConfig,
+    FilterValue, Placement, TopK, UnityConfig,
 };
 use fluree_db_iceberg::config::MappingSource;
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 use fluree_db_query::error::{QueryError, Result as QueryResult};
 use fluree_db_query::r2rml::{
-    ColumnBatchStream, ScanCmpOp, ScanFilter, ScanValue, SourceTime, TableWatermark,
+    ColumnBatchStream, ScanCmpOp, ScanFilter, ScanOrder, ScanTopK, ScanValue, SourceTime,
+    TableWatermark, TermOrder,
 };
+use fluree_db_tabular::FieldType;
 use futures::StreamExt;
 use tracing::{info, warn};
 
@@ -55,12 +57,16 @@ pub struct DeltaCreateConfig {
 /// The flat Azure service-principal fields the CLI and HTTP surfaces accept.
 /// `client_secret_env` names an environment variable read where the tables are
 /// read, so the secret itself is never stored; `client_secret` is a literal.
+/// A principal that signs in with a certificate gives `client_certificate`
+/// (PEM text: the private key and the certificate) or its `_env` instead.
 #[derive(Debug, Clone, Default)]
 pub struct DeltaAzureFields {
     pub tenant_id: Option<String>,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub client_secret_env: Option<String>,
+    pub client_certificate: Option<String>,
+    pub client_certificate_env: Option<String>,
 }
 
 impl DeltaAzureFields {
@@ -75,10 +81,17 @@ impl DeltaAzureFields {
             "azure_client_secret_env",
             self.client_secret_env,
         )?;
+        let certificate = super::surface::secret_field(
+            "azure_client_certificate",
+            self.client_certificate,
+            "azure_client_certificate_env",
+            self.client_certificate_env,
+        )?;
         Ok(super::surface::azure_auth(
             self.tenant_id,
             self.client_id,
             client_secret,
+            certificate,
         )?)
     }
 }
@@ -222,7 +235,19 @@ impl DeltaCreateConfig {
         }
         self.to_gs_config("")
             .validate()
-            .map_err(|e| crate::ApiError::Config(e.to_string()))
+            .map_err(|e| crate::ApiError::Config(e.to_string()))?;
+        // Read once here, as given, rather than on every query that loads
+        // the stored config. A variable or a reference is read where it
+        // resolves, at the first sign-in.
+        if let Some(fluree_db_delta::AzureAuth::ClientCertificate {
+            certificate: fluree_db_iceberg::ConfigValue::Literal(text),
+            ..
+        }) = &self.io.azure
+        {
+            fluree_db_delta::check_client_certificate_pem(text)
+                .map_err(|e| crate::ApiError::Config(e.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -548,6 +573,7 @@ impl DeltaSource {
                 &placement,
                 &self.config,
                 fluree.identity_context(),
+                &fluree_db_iceberg::DiskArtifactCache::for_dir(&fluree.binary_store_cache_dir()),
             )
             .await
             .map_err(|e| self.query_error(table_name, e))?;
@@ -564,8 +590,18 @@ impl DeltaSource {
         fluree: &crate::Fluree,
         table_name: &str,
     ) -> QueryResult<i64> {
+        version_id(table_name, self.latest(fluree, table_name).await?.version())
+    }
+
+    /// The latest version of `table_name`, outside any query: what the
+    /// source's `info` describes.
+    pub(crate) async fn latest(
+        &self,
+        fluree: &crate::Fluree,
+        table_name: &str,
+    ) -> QueryResult<DeltaSnapshot> {
         let (_, _, snapshot) = self.replay(fluree, table_name, None).await?;
-        version_id(table_name, snapshot.version())
+        Ok(snapshot)
     }
 
     /// One materialize window of `table_name`, ending at version `to` (`None` =
@@ -610,7 +646,7 @@ impl DeltaSource {
                 to_sequence: None,
                 change_feed: false,
                 stopped_at: None,
-                stream: self.stream(&snapshot, table_name, projection, &[])?,
+                stream: self.stream(&snapshot, table_name, projection, &[], ScanOrder::Any)?,
             })
         };
         let Some(from) = from else {
@@ -678,26 +714,43 @@ impl DeltaSource {
     ) -> QueryResult<ColumnBatchStream> {
         let pin = Some(SourceTime::SnapshotId(version));
         let (_, _, snapshot) = self.replay(fluree, table_name, pin).await?;
-        self.stream(&snapshot, table_name, &[], filters)
+        self.stream(&snapshot, table_name, &[], filters, ScanOrder::Any)
     }
 
-    /// The pinned version's row count from the log, when it provably equals a
-    /// scan's; see [`DeltaSnapshot::exact_row_count`].
+    /// The pinned version's count of the rows that meet `equal`, from the
+    /// log, when it provably equals a scan's; see
+    /// [`DeltaSnapshot::exact_row_count`].
     pub(crate) async fn row_count(
         &self,
         fluree: &crate::Fluree,
         session: &IcebergCatalogSession,
         table_name: &str,
         non_null_cols: &[String],
+        equal: &[ScanFilter],
         pin: Option<SourceTime>,
     ) -> QueryResult<Option<u64>> {
+        let Some(equal) = equal
+            .iter()
+            .map(|filter| {
+                let value = cell_value(&filter.value).filter(|_| filter.op == ScanCmpOp::Eq)?;
+                Some(ColumnFilter {
+                    column: filter.column.clone(),
+                    op: FilterOp::Eq,
+                    value,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
         let snapshot = self.snapshot(fluree, session, table_name, pin).await?;
         snapshot
-            .exact_row_count(non_null_cols)
+            .exact_row_count(non_null_cols, &equal)
             .await
             .map_err(|e| self.query_error(table_name, e))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn scan(
         &self,
         fluree: &crate::Fluree,
@@ -705,10 +758,30 @@ impl DeltaSource {
         table_name: &str,
         projection: &[String],
         filters: &[ScanFilter],
+        topk: Option<&ScanTopK>,
+        order: ScanOrder,
         pin: Option<SourceTime>,
     ) -> QueryResult<ColumnBatchStream> {
         let snapshot = self.snapshot(fluree, session, table_name, pin).await?;
-        self.stream(&snapshot, table_name, projection, filters)
+        match topk.and_then(|topk| best_rows(&snapshot, filters, topk)) {
+            Some(top) => {
+                info!(
+                    graph_source_id = %self.graph_source_id,
+                    table_name = %table_name,
+                    version = snapshot.version(),
+                    projection = ?projection,
+                    order_by = %top.column,
+                    ascending = top.ascending,
+                    k = top.k,
+                    "Starting Delta table scan for the best rows"
+                );
+                let stream = snapshot
+                    .scan_top_k(projection, &top)
+                    .map_err(|e| self.query_error(table_name, e))?;
+                Ok(self.query_stream(stream, table_name, snapshot.version()))
+            }
+            None => self.stream(&snapshot, table_name, projection, filters, order),
+        }
     }
 
     fn stream(
@@ -717,19 +790,33 @@ impl DeltaSource {
         table_name: &str,
         projection: &[String],
         filters: &[ScanFilter],
+        order: ScanOrder,
     ) -> QueryResult<ColumnBatchStream> {
-        let filters: Vec<ColumnFilter> = filters.iter().filter_map(column_filter).collect();
+        let columns = snapshot.columns();
+        let filters: Vec<ColumnFilter> = filters
+            .iter()
+            .flat_map(|filter| {
+                let field_type = columns
+                    .iter()
+                    .find(|(name, ..)| *name == filter.column)
+                    .and_then(|(_, field_type, _)| *field_type);
+                column_filters(filter, field_type)
+            })
+            .collect();
         info!(
             graph_source_id = %self.graph_source_id,
             table_name = %table_name,
             version = snapshot.version(),
             projection = ?projection,
             filters = filters.len(),
+            ?order,
             "Starting Delta table scan"
         );
-        let stream = snapshot
-            .scan(projection, &filters)
-            .map_err(|e| self.query_error(table_name, e))?;
+        let stream = match order {
+            ScanOrder::Deterministic => snapshot.scan_in_order(projection, &filters),
+            ScanOrder::Any => snapshot.scan(projection, &filters),
+        }
+        .map_err(|e| self.query_error(table_name, e))?;
         Ok(self.query_stream(stream, table_name, snapshot.version()))
     }
 
@@ -763,31 +850,67 @@ impl DeltaSource {
     }
 }
 
-/// A pushed filter in the reader's terms, or `None` for a value it has no
-/// exact form for (decimals). The reader drops any it cannot state against the
-/// column's physical type.
-fn column_filter(filter: &ScanFilter) -> Option<ColumnFilter> {
-    fn value(v: &ScanValue) -> Option<FilterValue> {
-        Some(match v {
-            ScanValue::Bool(b) => FilterValue::Bool(*b),
-            ScanValue::Int(n) => FilterValue::Int(*n),
-            ScanValue::Date(days) => FilterValue::Date(*days),
-            ScanValue::Str(s) => FilterValue::Str(s.clone()),
-            ScanValue::Double(d) => FilterValue::Double(*d),
-            ScanValue::TemplateKey(raw) => FilterValue::Raw(raw.clone()),
-            ScanValue::Timestamp { micros, tz } => FilterValue::Timestamp {
-                micros: *micros,
-                tz: *tz,
-            },
-            ScanValue::Set(members) => {
-                FilterValue::Set(members.iter().map(value).collect::<Option<_>>()?)
-            }
-            ScanValue::Decimal { .. } => return None,
-        })
+/// What to ask the reader for when the engine keeps only the best `topk.k`
+/// rows, or `None` when a plain scan must serve it: a filter could drop a row
+/// the reader counted, or the column's values do not sort as its terms do.
+fn best_rows(snapshot: &DeltaSnapshot, filters: &[ScanFilter], topk: &ScanTopK) -> Option<TopK> {
+    if !filters.is_empty() {
+        return None;
     }
-    Some(ColumnFilter {
+    let (_, field_type, _) = snapshot
+        .columns()
+        .into_iter()
+        .find(|(name, ..)| *name == topk.sort_column)?;
+    sorts_as_its_terms(field_type?, topk.order, topk.datatype.as_deref()).then(|| TopK {
+        column: topk.sort_column.clone(),
+        k: topk.k,
+        ascending: topk.ascending,
+        required: topk.required_columns.clone(),
+    })
+}
+
+/// Whether two values of a `field_type` column compare as the terms the
+/// mapping makes of them do, under the engine's `order` and the mapping's
+/// `datatype`: the same way, and equal only when the values are. The reader
+/// leaves out a row whose value is behind the k-th, which is wrong for a row
+/// whose term ties with it: two integers past 2^24 are one `xsd:float`, and
+/// the query's next sort key then decides between them.
+///
+/// An integer column sorts as its terms only under a datatype that holds its
+/// every value: one past the datatype's range (300 as `xsd:byte`) is not a
+/// number to the engine, and sorts apart from those that are.
+///
+/// A float's statistics do not place a NaN, and the reader keeps none for a
+/// boolean or a binary column.
+fn sorts_as_its_terms(field_type: FieldType, order: TermOrder, datatype: Option<&str>) -> bool {
+    use fluree_vocab::xsd;
+    match field_type {
+        FieldType::String => order == TermOrder::Lexical,
+        FieldType::Int32 => matches!(
+            datatype,
+            Some(xsd::INT | xsd::LONG | xsd::INTEGER | xsd::DECIMAL)
+        ),
+        FieldType::Int64 => matches!(datatype, Some(xsd::LONG | xsd::INTEGER | xsd::DECIMAL)),
+        FieldType::Decimal { .. } => datatype == Some(xsd::DECIMAL),
+        FieldType::Date => order == TermOrder::Date,
+        FieldType::Timestamp | FieldType::TimestampTz => order == TermOrder::Instant,
+        _ => false,
+    }
+}
+
+/// A pushed filter in the reader's terms: none, one, or the two bounds of a
+/// range.
+///
+/// The engine compares the terms the mapping makes of a column's cells, and
+/// the reader the cells. A comparison with a number is given to the reader as
+/// the cells whose terms pass it ([`on_cells`]), which for a float read as
+/// `xsd:double` are bounded by another value than the one compared with. What
+/// is not stated here the engine applies on its own, as it does every filter.
+fn column_filters(filter: &ScanFilter, field_type: Option<FieldType>) -> Vec<ColumnFilter> {
+    use fluree_db_query::r2rml::cells::on_cells;
+    let of = |op, value| ColumnFilter {
         column: filter.column.clone(),
-        op: match filter.op {
+        op: match op {
             ScanCmpOp::Eq => FilterOp::Eq,
             ScanCmpOp::NotEq => FilterOp::NotEq,
             ScanCmpOp::Lt => FilterOp::Lt,
@@ -796,7 +919,69 @@ fn column_filter(filter: &ScanFilter) -> Option<ColumnFilter> {
             ScanCmpOp::GtEq => FilterOp::GtEq,
             ScanCmpOp::In => FilterOp::In,
         },
-        value: value(&filter.value)?,
+        value,
+    };
+    let as_a_number = match field_type {
+        Some(FieldType::Decimal { .. } | FieldType::Float32 | FieldType::Float64) => true,
+        Some(FieldType::Int32 | FieldType::Int64) => is_a_number(&filter.value),
+        _ => false,
+    };
+    match field_type {
+        Some(field_type) if as_a_number => on_cells(
+            field_type,
+            filter.datatype.as_deref(),
+            filter.op,
+            &filter.value,
+        )
+        .map(|on| on.tests)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|test| of(test.op, cell_test_value(test.value)))
+        .collect(),
+        _ => cell_value(&filter.value)
+            .map(|value| of(filter.op, value))
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn is_a_number(value: &ScanValue) -> bool {
+    match value {
+        ScanValue::Int(_) | ScanValue::Double(_) | ScanValue::Decimal { .. } => true,
+        ScanValue::Set(members) => members.iter().all(is_a_number),
+        _ => false,
+    }
+}
+
+fn cell_test_value(value: fluree_db_query::r2rml::cells::CellValue) -> FilterValue {
+    use fluree_db_query::r2rml::cells::CellValue;
+    match value {
+        CellValue::Int(n) => FilterValue::Int(n),
+        CellValue::Float(f) => FilterValue::Float(f),
+        CellValue::Double(d) => FilterValue::Double(d),
+        CellValue::Decimal { unscaled, .. } => FilterValue::Decimal(unscaled),
+        CellValue::Set(members) => {
+            FilterValue::Set(members.into_iter().map(cell_test_value).collect())
+        }
+    }
+}
+
+/// A value the reader compares with a cell of its own kind.
+fn cell_value(value: &ScanValue) -> Option<FilterValue> {
+    Some(match value {
+        ScanValue::Bool(b) => FilterValue::Bool(*b),
+        ScanValue::Int(n) => FilterValue::Int(*n),
+        ScanValue::Date(days) => FilterValue::Date(*days),
+        ScanValue::Str(s) => FilterValue::Str(s.clone()),
+        ScanValue::TemplateKey(raw) => FilterValue::Raw(raw.clone()),
+        ScanValue::Timestamp { micros, tz } => FilterValue::Timestamp {
+            micros: *micros,
+            tz: *tz,
+        },
+        ScanValue::Set(members) => {
+            FilterValue::Set(members.iter().map(cell_value).collect::<Option<_>>()?)
+        }
+        ScanValue::Double(_) | ScanValue::Decimal { .. } => return None,
     })
 }
 
@@ -900,6 +1085,93 @@ mod tests {
     use super::*;
     use fluree_db_delta::AzureAuth;
 
+    fn pushed(
+        field_type: FieldType,
+        datatype: &str,
+        op: ScanCmpOp,
+        value: ScanValue,
+    ) -> Vec<(FilterOp, FilterValue)> {
+        let filter = ScanFilter {
+            column: "c".to_string(),
+            op,
+            value,
+            datatype: Some(datatype.to_string()),
+        };
+        column_filters(&filter, Some(field_type))
+            .into_iter()
+            .map(|f| (f.op, f.value))
+            .collect()
+    }
+
+    /// A filter that names no datatype is a constant object or a template
+    /// key, matched by a cell's text: stated for a cell whose text is its
+    /// value, never for a decimal or a float.
+    #[test]
+    fn a_filter_without_a_datatype_is_stated_only_for_cells_matched_by_their_text() {
+        let stated = |field_type| {
+            let filter = ScanFilter {
+                column: "c".to_string(),
+                op: ScanCmpOp::Eq,
+                value: ScanValue::Int(100_000_000_000_000),
+                datatype: None,
+            };
+            column_filters(&filter, Some(field_type)).len()
+        };
+        assert_eq!(stated(FieldType::Int64), 1);
+        assert_eq!(stated(FieldType::Float32), 0);
+        assert_eq!(stated(FieldType::Float64), 0);
+        assert_eq!(
+            stated(FieldType::Decimal {
+                precision: 18,
+                scale: 2
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn a_numeric_filter_is_stated_to_the_reader_as_its_cells() {
+        use fluree_vocab::xsd;
+        let decimal = FieldType::Decimal {
+            precision: 18,
+            scale: 2,
+        };
+        assert_eq!(
+            pushed(decimal, xsd::DECIMAL, ScanCmpOp::Gt, ScanValue::Int(15_000)),
+            vec![(FilterOp::Gt, FilterValue::Decimal(1_500_000))]
+        );
+        assert_eq!(
+            pushed(
+                FieldType::Float32,
+                xsd::FLOAT,
+                ScanCmpOp::Eq,
+                ScanValue::Int(3)
+            ),
+            vec![
+                (FilterOp::GtEq, FilterValue::Float(3.0)),
+                (FilterOp::LtEq, FilterValue::Float(3.0))
+            ]
+        );
+        let long =
+            |datatype, n| pushed(FieldType::Int64, datatype, ScanCmpOp::Lt, ScanValue::Int(n));
+        assert_eq!(
+            long(xsd::INTEGER, 7),
+            vec![(FilterOp::Lt, FilterValue::Int(7))]
+        );
+        // 16777217 is 16777216 as a float, and under a bound it equals.
+        assert_eq!(long(xsd::FLOAT, 1 << 24), vec![]);
+
+        // A key read out of a subject template is compared as the cell's text.
+        let key = ScanValue::Set(vec![ScanValue::TemplateKey("7".to_string())]);
+        assert_eq!(
+            pushed(FieldType::Int64, xsd::INTEGER, ScanCmpOp::In, key),
+            vec![(
+                FilterOp::In,
+                FilterValue::Set(vec![FilterValue::Raw("7".to_string())])
+            )]
+        );
+    }
+
     fn google_unity() -> UnityConfig {
         UnityConfig {
             uri: "https://workspace.invalid".to_string(),
@@ -936,6 +1208,7 @@ mod tests {
                 &Placement::Unity("main.sales.orders".to_string()),
                 &config,
                 fluree.identity_context(),
+                &fluree_db_iceberg::DiskArtifactCache::for_dir(&fluree.binary_store_cache_dir()),
             )
             .await;
         let error = match opened {
@@ -998,6 +1271,9 @@ mod tests {
                     &Placement::Path(location.to_string()),
                     &config,
                     fluree.identity_context(),
+                    &fluree_db_iceberg::DiskArtifactCache::for_dir(
+                        &fluree.binary_store_cache_dir(),
+                    ),
                 )
                 .await
             {
@@ -1102,6 +1378,7 @@ mod tests {
             client_id: client.map(str::to_string),
             client_secret: secret.map(str::to_string),
             client_secret_env: secret_env.map(str::to_string),
+            ..Default::default()
         }
     }
 
@@ -1217,6 +1494,26 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    /// A certificate given as text is read when the source is mapped, not
+    /// at its first sign-in; one named by a variable is read where it
+    /// resolves.
+    #[test]
+    fn a_literal_certificate_that_cannot_sign_in_is_refused_when_mapped() {
+        let with = |certificate| {
+            let mut config =
+                DeltaCreateConfig::new("sales", "abfss://c@a.dfs.core.windows.net/t", "");
+            config.io.azure = Some(fluree_db_delta::AzureAuth::ClientCertificate {
+                tenant_id: "contoso.onmicrosoft.com".to_string(),
+                client_id: "app".to_string(),
+                certificate,
+            });
+            config.validate()
+        };
+        let e = with(fluree_db_iceberg::ConfigValue::literal("not pem")).unwrap_err();
+        assert!(e.to_string().contains("is not PEM"), "{e}");
+        with(fluree_db_iceberg::ConfigValue::from_env("SP_CERT")).unwrap();
+    }
+
     #[test]
     fn no_azure_fields_means_ambient_credentials() {
         assert!(fields(None, None, None, None)
@@ -1246,7 +1543,54 @@ mod tests {
             .expect("service principal");
         let json = serde_json::to_string(&auth).unwrap();
         assert!(json.contains("DELTA_TEST_AZURE_SECRET"), "{json}");
-        let AzureAuth::ClientSecret { client_secret, .. } = auth;
+        let AzureAuth::ClientSecret { client_secret, .. } = auth else {
+            panic!("a secret principal: {auth:?}");
+        };
         assert!(!client_secret.is_literal());
+    }
+
+    fn certificate_principal(certificate: Option<&str>, env: Option<&str>) -> DeltaAzureFields {
+        DeltaAzureFields {
+            client_certificate: certificate.map(str::to_string),
+            client_certificate_env: env.map(str::to_string),
+            ..fields(Some("t"), Some("c"), None, None)
+        }
+    }
+
+    #[test]
+    fn a_principal_signs_in_with_a_certificate_or_a_secret_never_both() {
+        let auth = certificate_principal(None, Some("SP_CERT_PEM"))
+            .into_auth()
+            .unwrap()
+            .expect("service principal");
+        let AzureAuth::ClientCertificate {
+            tenant_id,
+            client_id,
+            certificate,
+        } = &auth
+        else {
+            panic!("a certificate principal: {auth:?}");
+        };
+        assert_eq!((tenant_id.as_str(), client_id.as_str()), ("t", "c"));
+        assert!(!certificate.is_literal());
+        let json = serde_json::to_value(&auth).unwrap();
+        assert_eq!(json["type"], "client_certificate");
+        assert_eq!(json["certificate"]["env_var"], "SP_CERT_PEM");
+
+        for refused in [
+            // Both ways to sign in: which one was meant?
+            DeltaAzureFields {
+                client_secret: Some("s".to_string()),
+                ..certificate_principal(Some("pem"), None)
+            },
+            certificate_principal(Some("pem"), Some("SP_CERT_PEM")),
+            // A certificate without the principal it belongs to.
+            DeltaAzureFields {
+                client_certificate: Some("pem".to_string()),
+                ..Default::default()
+            },
+        ] {
+            assert!(refused.clone().into_auth().is_err(), "{refused:?}");
+        }
     }
 }

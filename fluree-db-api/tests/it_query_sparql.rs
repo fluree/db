@@ -374,7 +374,7 @@ async fn sparql_basic_query_outputs_jsonld_and_sparql_json() {
     assert_eq!(
         sparql_json,
         json!({
-            "head": {"vars": ["fullName", "person"]},
+            "head": {"vars": ["person", "fullName"]},
             "results": {"bindings": [
                 {
                     "person": {"type": "uri", "value": "http://example.org/ns/jdoe"},
@@ -432,7 +432,7 @@ async fn sparql_filter_query_outputs_jsonld_and_sparql_json() {
     assert_eq!(
         normalize_sparql_bindings(&sparql_json),
         normalize_sparql_bindings(&json!({
-            "head": {"vars": ["favNum", "handle"]},
+            "head": {"vars": ["handle", "favNum"]},
             "results": {"bindings": [
                 {
                     "handle": {"type": "literal", "value": "bbob"},
@@ -448,6 +448,96 @@ async fn sparql_filter_query_outputs_jsonld_and_sparql_json() {
                 }
             ]}
         }))
+    );
+}
+
+/// The head of every results format, in the order it names its columns.
+fn head_in_each_format(
+    result: &fluree_db_api::QueryResult,
+    snapshot: &fluree_db_core::LedgerSnapshot,
+) -> (JsonValue, String, String) {
+    let json = result.to_sparql_json(snapshot).expect("to_sparql_json")["head"]["vars"].clone();
+    let xml = fluree_db_api::format::format_results_string(
+        result,
+        &result.context,
+        snapshot,
+        &FormatterConfig::sparql_xml(),
+    )
+    .expect("sparql xml");
+    let xml_head = xml[xml.find("<head>").unwrap()..xml.find("</head>").unwrap()].to_string();
+    let csv = result.to_csv(snapshot).expect("to_csv");
+    let csv_head = csv.lines().next().unwrap_or_default().to_string();
+    (json, xml_head, csv_head)
+}
+
+/// A results head lists a named projection in SELECT order, an aggregate alias
+/// included (here `favTotal` sorts before `handle`); only `SELECT *` is sorted.
+#[tokio::test]
+async fn sparql_head_vars_follow_select_order() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_people(&fluree, "people:main").await;
+
+    let named = r"
+        PREFIX person: <http://example.org/Person#>
+        SELECT ?handle (SUM(?favNum) AS ?favTotal)
+        WHERE { ?person person:handle ?handle ; person:favNums ?favNum . }
+        GROUP BY ?handle
+    ";
+    let result = support::query_sparql(&fluree, &ledger, named)
+        .await
+        .expect("named projection");
+    assert_eq!(
+        head_in_each_format(&result, &ledger.snapshot),
+        (
+            json!(["handle", "favTotal"]),
+            r#"<head><variable name="handle"/><variable name="favTotal"/>"#.to_string(),
+            "handle,favTotal".to_string(),
+        )
+    );
+
+    let wildcard = r"
+        PREFIX person: <http://example.org/Person#>
+        SELECT * WHERE { ?person person:handle ?handle ; person:fullName ?fullName . }
+    ";
+    let result = support::query_sparql(&fluree, &ledger, wildcard)
+        .await
+        .expect("wildcard");
+    assert_eq!(
+        head_in_each_format(&result, &ledger.snapshot),
+        (
+            json!(["fullName", "handle", "person"]),
+            r#"<head><variable name="fullName"/><variable name="handle"/><variable name="person"/>"#
+                .to_string(),
+            "fullName,handle,person".to_string(),
+        )
+    );
+}
+
+/// JSON-LD twin of [`sparql_head_vars_follow_select_order`]: the same IR
+/// projection, written as SPARQL results.
+#[tokio::test]
+async fn jsonld_head_vars_follow_select_order() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_people(&fluree, "people:main").await;
+
+    let query = json!({
+        "@context": {"person": "http://example.org/Person#"},
+        "select": ["?handle", "(as (sum ?favNum) ?favTotal)"],
+        "where": {"@id": "?person", "person:handle": "?handle", "person:favNums": "?favNum"},
+        "groupBy": ["?handle"]
+    });
+    let result = support::query_jsonld(&fluree, &ledger, &query)
+        .await
+        .expect("jsonld query");
+    assert_eq!(
+        head_in_each_format(&result, &ledger.snapshot),
+        (
+            json!(["handle", "favTotal"]),
+            r#"<head><variable name="handle"/><variable name="favTotal"/>"#.to_string(),
+            "handle,favTotal".to_string(),
+        )
     );
 }
 
@@ -5410,6 +5500,182 @@ async fn sparql_bind_scoping() {
         0,
         "bind10: outer BIND should not be visible in nested scope: {bindings:?}"
     );
+}
+
+/// A nested `{ }` group hands the query around it every variable it binds:
+/// the name a `GRAPH ?g` binds, and an annotated triple's positions.
+#[tokio::test]
+async fn sparql_nested_group_exports_what_it_binds() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = fluree
+        .stage_owned(genesis_ledger(&fluree, "nested-group:exports").await)
+        .upsert_turtle(
+            r#"
+            @prefix ex: <http://example.org/> .
+            ex:alice ex:knows ex:bob {| ex:since 2020 |} .
+            GRAPH <http://example.org/g1> { ex:a ex:v "one" . }
+            "#,
+        )
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+    let rows = |query: &'static str| {
+        let (fluree, ledger) = (&fluree, &ledger);
+        async move {
+            let result = support::query_sparql(fluree, ledger, query)
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            normalize_sparql_bindings(&result.to_sparql_json(&ledger.snapshot).expect("json"))
+        }
+    };
+
+    let graph = rows(
+        r#"PREFIX ex: <http://example.org/>
+           SELECT ?g WHERE { { GRAPH ?g { ?s ex:v ?o } FILTER(?o = "one") } }"#,
+    )
+    .await;
+    assert_eq!(
+        graph,
+        vec![json!({"g": {"type": "uri", "value": "http://example.org/g1"}})]
+    );
+
+    let annotated = rows(
+        r"PREFIX ex: <http://example.org/>
+          SELECT ?f ?y WHERE { { ex:alice ex:knows ?f {| ex:since ?y |} . FILTER(?y > 2000) } }",
+    )
+    .await;
+    assert_eq!(annotated.len(), 1, "{annotated:?}");
+    assert_eq!(
+        annotated[0]["f"],
+        json!({"type": "uri", "value": "http://example.org/bob"})
+    );
+    assert_eq!(annotated[0]["y"]["value"], json!("2020"));
+}
+
+/// A nested group's `GRAPH ?g` joins the `?g` bound outside it. When the group
+/// did not export `?g`, each outer row paired with both graphs' values: 20 rows
+/// where 10 are right.
+#[tokio::test]
+async fn sparql_nested_group_joins_on_its_graph_variable() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mut ttl = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..10 {
+        ttl.push_str(&format!(
+            "ex:s{i} ex:home <http://example.org/g{}> ; ex:p ex:x .\n",
+            i % 2
+        ));
+    }
+    for g in 0..2 {
+        ttl.push_str(&format!("GRAPH <http://example.org/g{g}> {{\n"));
+        for i in 0..10 {
+            ttl.push_str(&format!("  ex:s{i} ex:v \"g{g}-{i}\" .\n"));
+        }
+        ttl.push_str("}\n");
+    }
+    let ledger = fluree
+        .stage_owned(genesis_ledger(&fluree, "nested-group:graph-join").await)
+        .upsert_turtle(&ttl)
+        .execute()
+        .await
+        .expect("seed")
+        .ledger;
+
+    let query = r"PREFIX ex: <http://example.org/>
+        SELECT ?s ?o WHERE { ?s ex:home ?g . { ?s ex:p ?x . GRAPH ?g { ?s ex:v ?o } } }";
+    let result = support::query_sparql(&fluree, &ledger, query)
+        .await
+        .expect("query");
+    let mut rows: Vec<String> = result.to_sparql_json(&ledger.snapshot).expect("json")["results"]
+        ["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .map(|b| format!("{} {}", b["s"]["value"], b["o"]["value"]))
+        .collect();
+    rows.sort();
+    let mut expected: Vec<String> = (0..10)
+        .map(|i| format!("\"http://example.org/s{i}\" \"g{}-{i}\"", i % 2))
+        .collect();
+    expected.sort();
+    assert_eq!(rows, expected);
+}
+
+/// `FILTER(?x = ?y)` folds into a join by renaming `?y` to `?x`. An `EXISTS`
+/// in a neighbouring filter that reads `?y` must still test the row it sits
+/// on: through a property path the rename cannot reach, so the fold stands
+/// down, and through a UNION it renames. Indexed, since the fold needs stats.
+#[tokio::test]
+async fn equijoin_fold_beside_an_embedded_exists() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "equijoin-fold:embedded-exists";
+    fluree
+        .stage_owned(genesis_ledger(&fluree, ledger_id).await)
+        .upsert_turtle(
+            r#"
+            @prefix ex: <http://example.org/> .
+            ex:alice ex:site "acme" ; ex:memberOf ex:t1 .
+            ex:bob ex:site "other" ; ex:memberOf ex:t1 ; ex:reportsTo ex:mid .
+            ex:carol ex:site "other" ; ex:memberOf ex:t2 .
+            ex:dave ex:site "other" ; ex:reportsTo ex:ceo .
+            ex:mid ex:reportsTo ex:ceo .
+            "#,
+        )
+        .execute()
+        .await
+        .expect("seed");
+    support::rebuild_and_publish_index(&fluree, ledger_id).await;
+    let ledger = fluree.ledger(ledger_id).await.expect("reload");
+
+    // alice by her site, bob by his chain to the CEO; carol has neither, and
+    // dave is in no team.
+    let expected = json!([["ex:alice"], ["ex:bob"]]);
+    let context = json!({
+        "ex": "http://example.org/",
+        "reportsToPlus": {"@path": "ex:reportsTo+"}
+    });
+
+    for exists in [
+        "?y ex:reportsTo+ ex:ceo",
+        "{ ?y ex:reportsTo ex:mid } UNION { ?y ex:reportsTo ex:ceo }",
+    ] {
+        let sparql = format!(
+            "PREFIX ex: <http://example.org/> SELECT ?x WHERE {{ \
+               ?x ex:site ?site . ?y ex:memberOf ?team . FILTER(?x = ?y) \
+               FILTER(EXISTS {{ {exists} }} || ?site = \"acme\") }} ORDER BY ?x"
+        );
+        let rows = support::query_sparql_formatted(&fluree, &ledger, &sparql)
+            .await
+            .unwrap_or_else(|e| panic!("{exists}: {e}"));
+        assert_eq!(rows, expected, "sparql: {exists}");
+    }
+
+    for exists in [
+        json!({"@id": "?y", "reportsToPlus": {"@id": "ex:ceo"}}),
+        json!(["union",
+            {"@id": "?y", "ex:reportsTo": {"@id": "ex:mid"}},
+            {"@id": "?y", "ex:reportsTo": {"@id": "ex:ceo"}}
+        ]),
+    ] {
+        let query = json!({
+            "@context": context,
+            "select": ["?x"],
+            "where": [
+                {"@id": "?x", "ex:site": "?site"},
+                {"@id": "?y", "ex:memberOf": "?team"},
+                ["filter", ["=", "?x", "?y"]],
+                ["filter", ["or", ["exists", exists], ["=", "?site", "acme"]]]
+            ],
+            "orderBy": "?x"
+        });
+        let rows = support::query_jsonld_formatted(&fluree, &ledger, &query)
+            .await
+            .unwrap_or_else(|e| panic!("{exists}: {e}"));
+        assert_eq!(rows, expected, "json-ld: {exists}");
+    }
 }
 
 /// Post-query VALUES with UNDEF (values04 pattern).

@@ -1086,6 +1086,14 @@ fn projected_field_ids(
 /// file pruning. Filters on unknown columns are skipped; an empty result is
 /// `None`. Conservative — pruning never drops matching rows because the
 /// in-engine FILTER still runs.
+///
+/// The engine compares the terms a mapping makes of a column's cells, and the
+/// reader the cells. Under a datatype that does not hold a cell's value the
+/// two differ: a decimal `-0.05` read as `xsd:float` is below `-0.05`. So a
+/// comparison of a numeric column's terms is pushed as the cells whose terms
+/// pass it ([`on_cells`](fluree_db_query::r2rml::cells::on_cells)) — under a
+/// datatype that rounds the cells, a range a little wider than those — and
+/// not at all where that is not stated.
 fn build_iceberg_filter(
     filters: &[ScanFilter],
     schema: &fluree_db_iceberg::metadata::Schema,
@@ -1095,6 +1103,12 @@ fn build_iceberg_filter(
         let Some(field) = schema.field_by_name(&f.column) else {
             continue;
         };
+        if let Some(datatype) = &f.datatype {
+            if let Some(cells) = numeric_cells(field.type_string(), &f.value) {
+                comparisons.extend(term_comparisons(f, datatype, cells, field.id));
+                continue;
+            }
+        }
         // Item 7 (F-AUD-5): a set-membership filter builds `Expression::In` — the
         // backend keeps a file iff ANY member could lie in its column bounds
         // (pruning.rs). It is pushed whole or not at all: if a single member
@@ -1134,6 +1148,100 @@ fn build_iceberg_filter(
         1 => comparisons.into_iter().next(),
         _ => Some(Expression::And(comparisons)),
     }
+}
+
+/// The cells of a `field_type` column, when a comparison of its terms with
+/// `value` is one of numbers: a decimal or a floating-point column, or an
+/// integer column compared with a number.
+fn numeric_cells(
+    field_type: Option<&str>,
+    value: &ScanValue,
+) -> Option<fluree_db_tabular::FieldType> {
+    use fluree_db_iceberg::io::batch::IcebergFieldTypeExt;
+    use fluree_db_tabular::FieldType;
+    fn is_a_number(value: &ScanValue) -> bool {
+        match value {
+            ScanValue::Int(_) | ScanValue::Double(_) | ScanValue::Decimal { .. } => true,
+            ScanValue::Set(members) => members.iter().all(is_a_number),
+            _ => false,
+        }
+    }
+    match FieldType::from_iceberg_type(field_type?)? {
+        cells @ (FieldType::Decimal { .. } | FieldType::Float32 | FieldType::Float64) => {
+            Some(cells)
+        }
+        cells @ (FieldType::Int32 | FieldType::Int64) if is_a_number(value) => Some(cells),
+        _ => None,
+    }
+}
+
+/// A comparison of the terms `datatype` makes of a numeric column, as the
+/// comparisons of its `cells` that every row it keeps passes. A test with no
+/// literal here is left out, which keeps more rows and no fewer: a `float`
+/// column's among them, whose bounds the reader does not compare.
+fn term_comparisons(
+    filter: &ScanFilter,
+    datatype: &str,
+    cells: fluree_db_tabular::FieldType,
+    field_id: i32,
+) -> Vec<Expression> {
+    use fluree_db_query::r2rml::cells::{on_cells, CellValue};
+    fn literal(value: &CellValue, cells: fluree_db_tabular::FieldType) -> Option<LiteralValue> {
+        use fluree_db_tabular::FieldType;
+        Some(match (value, cells) {
+            (CellValue::Int(n), FieldType::Int32) => LiteralValue::Int32(i32::try_from(*n).ok()?),
+            (CellValue::Int(n), FieldType::Int64) => LiteralValue::Int64(*n),
+            (CellValue::Double(d), FieldType::Float64) => LiteralValue::Float64(*d),
+            (CellValue::Decimal { unscaled, scale }, FieldType::Decimal { .. }) => {
+                LiteralValue::Decimal {
+                    unscaled: *unscaled,
+                    scale: *scale,
+                }
+            }
+            _ => return None,
+        })
+    }
+    // With numeric pushdown off, an integer is not compared with a decimal
+    // column's bounds.
+    let integer = |value: &ScanValue| !matches!(value, ScanValue::Decimal { .. });
+    let reverted = matches!(cells, fluree_db_tabular::FieldType::Decimal { .. })
+        && match &filter.value {
+            ScanValue::Set(members) => members.iter().any(integer),
+            value => integer(value),
+        }
+        && !iceberg_numeric_stats_enabled();
+    let Some(on) = on_cells(cells, Some(datatype), filter.op, &filter.value).filter(|_| !reverted)
+    else {
+        return Vec::new();
+    };
+    on.tests
+        .iter()
+        .filter_map(|test| {
+            let column = filter.column.clone();
+            let op = match (test.op, &test.value) {
+                (ScanCmpOp::In, CellValue::Set(members)) => {
+                    let values = members
+                        .iter()
+                        .map(|member| literal(member, cells))
+                        .collect::<Option<Vec<_>>>()?;
+                    return Some(Expression::in_list(field_id, column, values));
+                }
+                (ScanCmpOp::In, _) => return None,
+                (ScanCmpOp::Eq, _) => ComparisonOp::Eq,
+                (ScanCmpOp::NotEq, _) => ComparisonOp::NotEq,
+                (ScanCmpOp::Lt, _) => ComparisonOp::Lt,
+                (ScanCmpOp::LtEq, _) => ComparisonOp::LtEq,
+                (ScanCmpOp::Gt, _) => ComparisonOp::Gt,
+                (ScanCmpOp::GtEq, _) => ComparisonOp::GtEq,
+            };
+            Some(Expression::Comparison {
+                field_id,
+                column,
+                op,
+                value: literal(&test.value, cells)?,
+            })
+        })
+        .collect()
 }
 
 /// Map each member of an `IN` set to an Iceberg [`LiteralValue`] against the
@@ -3651,6 +3759,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
         table_name: &str,
         non_null_cols: &[String],
+        equal: &[ScanFilter],
         _as_of_t: Option<i64>,
     ) -> QueryResult<Option<u64>> {
         // Time the manifest-only read as one span (the same `.instrument` split as
@@ -3665,7 +3774,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
             table_name,
             fired = tracing::field::Empty
         );
-        self.table_row_count_inner(graph_source_id, table_name, non_null_cols, _as_of_t)
+        self.table_row_count_inner(graph_source_id, table_name, non_null_cols, equal, _as_of_t)
             .instrument(span)
             .await
     }
@@ -4246,16 +4355,9 @@ impl FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
         table_name: &str,
         non_null_cols: &[String],
+        equal: &[ScanFilter],
         _as_of_t: Option<i64>,
     ) -> QueryResult<Option<u64>> {
-        #[cfg(feature = "sql")]
-        if let Some(sql) = self.sql_source(graph_source_id).await? {
-            self.refuse_pin_on_sql_source(graph_source_id)?;
-            let mapping = self.compiled_mapping(graph_source_id, None).await?;
-            return sql
-                .row_count(&self.session, &mapping, table_name, non_null_cols)
-                .await;
-        }
         #[cfg(feature = "delta")]
         if let Some(delta) = self.delta_source(graph_source_id).await? {
             return delta
@@ -4264,8 +4366,22 @@ impl FlureeR2rmlProvider<'_> {
                     &self.session,
                     table_name,
                     non_null_cols,
+                    equal,
                     self.source_time(graph_source_id),
                 )
+                .await;
+        }
+        // Only a Delta log is read for which rows meet a condition.
+        if !equal.is_empty() {
+            tracing::Span::current().record("fired", false);
+            return Ok(None);
+        }
+        #[cfg(feature = "sql")]
+        if let Some(sql) = self.sql_source(graph_source_id).await? {
+            self.refuse_pin_on_sql_source(graph_source_id)?;
+            let mapping = self.compiled_mapping(graph_source_id, None).await?;
+            return sql
+                .row_count(&self.session, &mapping, table_name, non_null_cols)
                 .await;
         }
         // A filtered map counts the rows its filter keeps, which no manifest
@@ -5202,8 +5318,9 @@ impl FlureeR2rmlProvider<'_> {
                 .scan(&self.session, &mapping, table_name, projection, filters)
                 .await;
         }
-        // `filters` are applied where the reader can state them exactly and
-        // `topk` is ignored; the operator above enforces both.
+        // `filters` are applied where the reader can state them exactly, and
+        // `topk` narrows the read where the table's statistics order the
+        // column; the operator above enforces both. `order` is kept.
         #[cfg(feature = "delta")]
         if let Some(delta) = self.delta_source(graph_source_id).await? {
             return delta
@@ -5213,6 +5330,8 @@ impl FlureeR2rmlProvider<'_> {
                     table_name,
                     projection,
                     filters,
+                    topk,
+                    order,
                     self.source_time(graph_source_id),
                 )
                 .await;
@@ -6594,11 +6713,97 @@ mod tests {
         }
     }
 
+    /// A comparison of terms is pushed as the comparison of cells that keeps
+    /// the same rows, and not at all under a datatype that makes other values
+    /// of the cells: a decimal `-0.05` read as `xsd:float` is below `-0.05`.
+    #[test]
+    fn a_numeric_filter_is_pushed_on_the_cells_whose_terms_pass_it() {
+        use fluree_vocab::xsd;
+        let s = key_schema();
+        let under = |col: &str, datatype: &str, op, value| {
+            let filter = ScanFilter {
+                datatype: Some(datatype.to_string()),
+                ..cmp_filter(col, op, value)
+            };
+            build_iceberg_filter(&[filter], &s)
+        };
+        let bound = || ScanValue::Decimal {
+            unscaled: -5,
+            scale: 2,
+        };
+
+        // Under a datatype that rounds the cells, a bound a little past the
+        // value: a decimal -0.05 is below -0.05 as a float, and stays under it.
+        for rounding in [xsd::FLOAT, xsd::DOUBLE] {
+            assert!(
+                matches!(
+                    under("dec_key", rounding, ScanCmpOp::Lt, bound()),
+                    Some(Expression::Comparison {
+                        op: ComparisonOp::LtEq,
+                        value: LiteralValue::Decimal { unscaled, scale: 0 },
+                        ..
+                    }) if (0..=1).contains(&unscaled)
+                ),
+                "a decimal column as {rounding}"
+            );
+        }
+        assert!(matches!(
+            under("double_key", xsd::FLOAT, ScanCmpOp::Lt, bound()),
+            Some(Expression::Comparison {
+                op: ComparisonOp::LtEq,
+                value: LiteralValue::Float64(v),
+                ..
+            }) if v > -0.05 && v < -0.049_999
+        ));
+        // A term that is no number passes no comparison, and a `float`
+        // column's bounds the reader does not compare.
+        assert!(under("dec_key", xsd::STRING, ScanCmpOp::Lt, bound()).is_none());
+        assert!(under("float_key", xsd::FLOAT, ScanCmpOp::Lt, bound()).is_none());
+        // 16777217 is 16777216 as a float, and passes a bound it is not under.
+        assert!(under(
+            "long_key",
+            xsd::FLOAT,
+            ScanCmpOp::Lt,
+            ScanValue::Int(16_777_217)
+        )
+        .is_none());
+
+        // Where the terms are the cells, the comparison is the one given.
+        assert!(matches!(
+            under("dec_key", xsd::DECIMAL, ScanCmpOp::Lt, bound()),
+            Some(Expression::Comparison {
+                op: ComparisonOp::LtEq,
+                value: LiteralValue::Decimal {
+                    unscaled: -1,
+                    scale: 0
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            under("long_key", xsd::LONG, ScanCmpOp::Lt, ScanValue::Int(7)),
+            Some(Expression::Comparison {
+                op: ComparisonOp::Lt,
+                value: LiteralValue::Int64(7),
+                ..
+            })
+        ));
+        assert!(matches!(
+            under("double_key", xsd::DOUBLE, ScanCmpOp::GtEq, ScanValue::Double(0.5)),
+            Some(Expression::Comparison {
+                op: ComparisonOp::GtEq,
+                value: LiteralValue::Float64(v),
+                ..
+            }) if v == 0.5
+        ));
+    }
+
     fn key_filter(col: &str, raw: &str) -> ScanFilter {
         ScanFilter {
             column: col.to_string(),
             op: ScanCmpOp::Eq,
             value: ScanValue::TemplateKey(raw.to_string()),
+            datatype: None,
         }
     }
 
@@ -6638,6 +6843,7 @@ mod tests {
             column: col.to_string(),
             op,
             value,
+            datatype: None,
         }
     }
 
@@ -6825,6 +7031,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::Eq,
             value: ScanValue::Date(19_737), // 2024-01-15, days since epoch
+            datatype: None,
         };
         // Physically-`date` column: the scan filter compares like the operator.
         assert!(matches!(
@@ -6845,6 +7052,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::Lt,
             value: ScanValue::Double(9.99),
+            datatype: None,
         };
         // Physically-`double`: pushes as an exact f64 bound.
         assert!(matches!(
@@ -6863,6 +7071,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::In,
             value: ScanValue::Set(values),
+            datatype: None,
         }
     }
 
@@ -6951,6 +7160,7 @@ mod tests {
             column: col.to_string(),
             op: ScanCmpOp::Gt,
             value: ScanValue::Timestamp { micros, tz },
+            datatype: None,
         }
     }
 
@@ -7024,6 +7234,7 @@ mod tests {
             column: "dec_key".to_string(),
             op: ScanCmpOp::Gt,
             value: ScanValue::Int(1_000_000),
+            datatype: None,
         };
         assert!(matches!(
             only_literal(&[f], &s),
@@ -7048,6 +7259,7 @@ mod tests {
                 unscaled: 999,
                 scale: 2,
             },
+            datatype: None,
         };
         assert!(matches!(
             only_literal(&[dec("dec_key")], &s),
@@ -8986,7 +9198,7 @@ mod tests {
             let gs_id = gs_id.to_string();
             async move {
                 FlureeR2rmlProvider::new(fluree)
-                    .table_row_count_inner(&gs_id, "ns.t", &[], None)
+                    .table_row_count_inner(&gs_id, "ns.t", &[], &[], None)
                     .await
                     .map_err(|e| e.to_string())
             }

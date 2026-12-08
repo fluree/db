@@ -94,39 +94,11 @@ pub fn format_sparql_table_from_result(
     let compactor = IriCompactor::new(snapshot.shared_namespaces(), &result.context);
     let gv = result.binary_graph.as_ref();
 
-    let head_var_ids: Vec<fluree_db_query::VarId> = if result.output.is_wildcard() {
-        result
-            .batches
-            .first()
-            .map(|b| {
-                b.schema()
-                    .iter()
-                    .copied()
-                    // Skip internal variables (?__pp0, ?__s0, etc.) from wildcard output.
-                    .filter(|&vid| !result.vars.name(vid).starts_with("?__"))
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                // Empty result set: derive vars from the registry (all user-visible variables).
-                result
-                    .vars
-                    .iter()
-                    .filter(|(name, _)| !name.starts_with("?__"))
-                    .map(|(_, id)| id)
-                    .collect()
-            })
-    } else {
-        result.output.projected_vars_or_empty()
-    };
-
-    // Match SPARQL JSON head var behavior: strip '?' and sort lexicographically.
-    let mut head_pairs: Vec<(String, fluree_db_query::VarId)> = head_var_ids
-        .iter()
-        .map(|&var_id| (strip_question_mark(result.vars.name(var_id)), var_id))
-        .collect();
-    head_pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-    let headers: Vec<String> = head_pairs.iter().map(|(name, _)| name.clone()).collect();
+    // The head every SPARQL results writer uses, so a local table and a
+    // remote one show the same columns in the same order.
+    let (headers, head_var_ids) = fluree_db_api::format::sparql_head(result);
+    let head_pairs: Vec<(String, fluree_db_query::VarId)> =
+        headers.iter().cloned().zip(head_var_ids).collect();
     if headers.is_empty() {
         return Ok(FormatOutput {
             text: "(empty result set)".to_string(),
@@ -210,10 +182,6 @@ fn unresolved_cell(reason: &str, detail: &str) -> String {
 const NO_GRAPH_VIEW: &str = "no binary graph view on the query result";
 /// The graph view was present and the resolver still came up empty.
 const RESOLVER_MISS: &str = "graph view could not resolve the ID";
-
-fn strip_question_mark(var_name: &str) -> String {
-    var_name.strip_prefix('?').unwrap_or(var_name).to_string()
-}
 
 fn sparql_table_cell(
     b: &Binding,
@@ -903,6 +871,39 @@ mod tests {
             !output.text.contains(UNRESOLVED_CELL_PREFIX),
             "a resolvable binding fell back to the placeholder:\n{}",
             output.text
+        );
+    }
+
+    /// Table columns follow the SELECT clause; only `SELECT *` is sorted, and
+    /// it hides what the SPARQL results head hides.
+    #[tokio::test(flavor = "current_thread")]
+    async fn table_columns_follow_select_order() {
+        let (fluree, _ledger, db) = indexed_ledger_with_novelty_subject().await;
+        let header = async |query: &str| -> Vec<String> {
+            let result = fluree.query(&db, query).await.expect("query runs");
+            let output =
+                format_sparql_table_from_result(&result, &db.snapshot, None).expect("renders");
+            let row = output.text.lines().nth(1).expect("header row").to_string();
+            row.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+
+        assert_eq!(header(ENCODED_SID_QUERY).await, ["s", "o"]);
+        assert_eq!(
+            header("SELECT * WHERE { ?s <http://example.org/knows> ?o }").await,
+            ["o", "s"]
+        );
+        // A blank node in the pattern is not a projected variable, labelled
+        // or not: the table shows the JSON head's columns.
+        assert_eq!(
+            header("SELECT * WHERE { _:b <http://example.org/knows> ?o }").await,
+            ["o"]
+        );
+        assert_eq!(
+            header("SELECT * WHERE { [] <http://example.org/knows> ?o }").await,
+            ["o"]
         );
     }
 

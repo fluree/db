@@ -9,6 +9,8 @@ mod it_query_join_count;
 
 #[path = "it_limit_stops_work.rs"]
 mod it_limit_stops_work;
+#[path = "it_scan_value_range.rs"]
+mod it_scan_value_range;
 
 #[path = "it_graph_scope_streams.rs"]
 mod it_graph_scope_streams;

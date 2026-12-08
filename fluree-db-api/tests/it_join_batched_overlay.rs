@@ -203,6 +203,184 @@ async fn batched_subject_join_merges_novelty() {
     }
 }
 
+/// Between two commits every query reads the same novelty, so a lane's
+/// translation of its predicate's overlay flakes is made once and reused by
+/// the queries that follow. The next commit is a different overlay: its
+/// queries translate again and see what it wrote.
+#[tokio::test]
+async fn overlay_translation_is_reused_until_the_next_commit() {
+    const PEOPLE: usize = 300;
+    const REUSED: &str = "overlay ops: translation reused";
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/join-batched-overlay-shared:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let people = |ages: std::ops::Range<usize>| -> Vec<serde_json::Value> {
+        ages.map(|i| {
+            json!({
+                "@id": format!("ex:p{i}"),
+                "ex:age": i,
+                "ex:knows": {"@id": format!("ex:p{}", (i + 1) % PEOPLE)},
+            })
+        })
+        .collect()
+    };
+    let receipt = fluree
+        .insert(
+            ledger,
+            &json!({"@context": ctx(), "@graph": people(0..PEOPLE / 2)}),
+        )
+        .await
+        .expect("base insert");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex base");
+    let receipt = fluree
+        .insert(
+            receipt.ledger,
+            &json!({"@context": ctx(), "@graph": people(PEOPLE / 2..PEOPLE)}),
+        )
+        .await
+        .expect("novelty insert");
+
+    let query = "PREFIX ex: <http://example.org/ns/>
+        SELECT ?a ?age WHERE { ?a ex:knows ?b . ?b ex:age ?age }";
+    let read = |view: fluree_db_api::GraphDb| {
+        let fluree = &fluree;
+        async move {
+            let (spans, guard) = span_capture::init_test_tracing();
+            let rows = run_query(fluree, &view, query).await;
+            drop(guard);
+            (rows, spans.has_event(REUSED))
+        }
+    };
+
+    let view = fluree.db(ledger_id).await.expect("view");
+    let (first, reused) = read(view.clone()).await;
+    assert_eq!(first.len(), PEOPLE);
+    assert!(!reused, "nothing is translated before the first read");
+    let (second, reused) = read(view).await;
+    assert!(reused, "the second read of one overlay translates nothing");
+    assert_eq!(second, first);
+
+    // p7 is indexed: its age changes in novelty. p200 is in novelty already.
+    let receipt = fluree
+        .update(
+            receipt.ledger,
+            &json!({
+                "@context": ctx(),
+                "where":  [{"@id": "ex:p7", "ex:age": "?a"}, {"@id": "ex:p200", "ex:age": "?b"}],
+                "delete": [{"@id": "ex:p7", "ex:age": "?a"}, {"@id": "ex:p200", "ex:age": "?b"}],
+                "insert": [{"@id": "ex:p7", "ex:age": 7000}, {"@id": "ex:p200", "ex:age": 2000}]
+            }),
+        )
+        .await
+        .expect("change two ages");
+    drop(receipt);
+    let view = fluree.db(ledger_id).await.expect("view after the commit");
+    let (third, reused) = read(view).await;
+    assert!(!reused, "another commit is another overlay");
+    let expected: Vec<serde_json::Value> = normalize_rows(&json!((0..PEOPLE)
+        .map(|i| {
+            let known = (i + 1) % PEOPLE;
+            let age = match known {
+                7 => 7000,
+                200 => 2000,
+                other => other,
+            };
+            json!([format!("ex:p{i}"), age])
+        })
+        .collect::<Vec<_>>()));
+    assert_eq!(third, expected);
+
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex all");
+    let view = fluree.db(ledger_id).await.expect("indexed view");
+    assert_eq!(run_query(&fluree, &view, query).await, expected);
+}
+
+/// Two open transactions that each staged one statement on the same head
+/// are overlays at the same `t` over the same index, with different flakes.
+/// Only the overlay's content version tells their translations apart: each
+/// transaction has to read what it staged, not what the other did.
+#[tokio::test]
+async fn open_transactions_at_one_t_read_their_own_staged_values() {
+    use fluree_db_api::{GovernanceOptions, TrackingOptions};
+    const PEOPLE: usize = 300;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/join-batched-overlay-txns:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let people: Vec<serde_json::Value> = (0..PEOPLE)
+        .map(|i| {
+            json!({
+                "@id": format!("p{i}"),
+                "@type": "Person",
+                "age": i,
+                "knows": {"@id": format!("p{}", (i + 1) % PEOPLE)},
+            })
+        })
+        .collect();
+    fluree
+        .insert(ledger, &json!({"@graph": people}))
+        .await
+        .expect("base insert");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex base");
+
+    let mut staged = Vec::new();
+    for age in [1000, 2000] {
+        let mut txn = fluree
+            .begin_cypher_transaction(
+                ledger_id,
+                GovernanceOptions::default(),
+                TrackingOptions::default(),
+            )
+            .await
+            .expect("begin");
+        fluree
+            .cypher_transaction_write(
+                &mut txn,
+                &format!("MATCH (p:Person) SET p.age = {age}"),
+                None,
+            )
+            .await
+            .expect("stage");
+        staged.push((age, txn));
+    }
+
+    // Each transaction twice: the second read of one reuses its own
+    // translation, and never the other's.
+    for (round, (age, txn)) in staged.iter().chain(&staged).enumerate() {
+        let view = fluree.cypher_transaction_view(txn).await.expect("view");
+        let (spans, guard) = span_capture::init_test_tracing();
+        let result = fluree
+            .query_cypher(&view, "MATCH (a:Person)-[:knows]->(b) RETURN b.age")
+            .await
+            .expect("cypher");
+        let json = result
+            .to_cypher_json_async(view.as_graph_db_ref())
+            .await
+            .expect("format");
+        drop(guard);
+        let rows = json["results"][0]["data"].as_array().expect("data");
+        assert_eq!(rows.len(), PEOPLE);
+        assert!(
+            rows.iter().all(|entry| entry["row"][0] == json!(*age)),
+            "the transaction that staged {age} read {:?}",
+            rows.iter().find(|entry| entry["row"][0] != json!(*age))
+        );
+        assert_eq!(
+            spans.has_event("overlay ops: translation reused"),
+            round >= staged.len(),
+            "round {round}"
+        );
+    }
+}
+
 async fn run_query(
     fluree: &fluree_db_api::Fluree,
     view: &fluree_db_api::GraphDb,
@@ -1443,6 +1621,126 @@ async fn batched_subject_join_loads_only_leaflets_holding_probed_subjects() {
     let view = fluree.db(ledger_id).await.expect("reindexed view");
     let rows = run_query(&fluree, &view, query).await;
     assert_eq!(vals(&rows), [115, 600, 1150], "reindexed: {rows:?}");
+}
+
+/// A label check over a hub's neighbours decodes each class once, where it
+/// decoded the class of every probed row. The classes are named as Cypher
+/// names a label, without a namespace, so each decode is a search of the
+/// subject dictionary. Nodes with two types, a type changed in novelty and a
+/// class that exists only in novelty keep the answer a reindexed ledger gives.
+#[tokio::test]
+async fn label_check_decodes_each_class_once() {
+    const PROBE: &str = "batched subject probe complete";
+    const NODES: usize = 300;
+    // Fewer neighbours than the class has members, so the join starts at the hub.
+    const KNOWN: usize = 120;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/join-batched-label-check:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+
+    let mut graph: Vec<serde_json::Value> = (0..NODES)
+        .map(|i| {
+            let mut types = vec![if i % 2 == 0 { "Person" } else { "Robot" }];
+            if i % 3 == 0 {
+                types.push("Agent");
+            }
+            json!({"@id": format!("ex:n{i:03}"), "@type": types})
+        })
+        .collect();
+    let neighbours: Vec<serde_json::Value> = (0..KNOWN)
+        .map(|i| json!({"@id": format!("ex:n{i:03}")}))
+        .collect();
+    graph.push(json!({"@id": "ex:hub", "ex:knows": neighbours}));
+    let receipt = fluree
+        .insert(ledger, &json!({"@context": ctx(), "@graph": graph}))
+        .await
+        .expect("insert");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+
+    let label_check = |class: &str| {
+        json!({
+            "@context": ctx(),
+            "select": ["?x"],
+            "where": [{"@id": "ex:hub", "ex:knows": "?x"}, {"@id": "?x", "@type": class}]
+        })
+    };
+    let people = label_check("Person");
+    let query = QueryInput::JsonLd(&people);
+    let ids = |keep: &dyn Fn(usize) -> bool| -> Vec<serde_json::Value> {
+        normalize_rows(&json!((0..KNOWN)
+            .filter(|&i| keep(i))
+            .map(|i| vec![format!("ex:n{i:03}")])
+            .collect::<Vec<_>>()))
+    };
+
+    let (spans, guard) = span_capture::init_test_tracing();
+    let view = fluree.db(ledger_id).await.expect("indexed view");
+    // Sibling tests can pin the lane's callsite to "never" while the
+    // subscriber installs: run once, then recompute.
+    run_input(&fluree, &view, &query).await;
+    tracing::callsite::rebuild_interest_cache();
+
+    let store = view.binary_store().expect("indexed store").clone();
+    let probes_before = spans.find_events(PROBE).len();
+    let lookups_before = store.subject_reverse_leaf_lookups();
+    let result = fluree.query(&view, query).await.expect("query");
+    let lookups = store.subject_reverse_leaf_lookups() - lookups_before;
+    let probed: Vec<usize> = spans.find_events(PROBE)[probes_before..]
+        .iter()
+        .map(|e| e.fields["subjects"].parse().expect("count"))
+        .collect();
+    assert_eq!(
+        probed,
+        [KNOWN],
+        "the label check probes the hub's neighbours"
+    );
+    assert!(
+        lookups < 16,
+        "{lookups} subject dictionary lookups for three classes over {KNOWN} neighbours"
+    );
+    let rows = normalize_rows(&result.to_jsonld(&view.snapshot).expect("to_jsonld"));
+    assert_eq!(rows, ids(&|i| i % 2 == 0), "indexed");
+    drop(guard);
+
+    // n000 stops being a Person, n001 becomes one, and n003 takes a class no
+    // index has seen.
+    fluree
+        .update(
+            receipt.ledger,
+            &json!({
+                "@context": ctx(),
+                "delete": {"@id": "ex:n000", "@type": "Person"},
+                "insert": [
+                    {"@id": "ex:n001", "@type": "Person"},
+                    {"@id": "ex:n003", "@type": "Cyborg"}
+                ]
+            }),
+        )
+        .await
+        .expect("retype");
+    let expected = ids(&|i| i == 1 || (i % 2 == 0 && i != 0));
+    let view = fluree.db(ledger_id).await.expect("novelty view");
+    assert_eq!(run_input(&fluree, &view, &query).await, expected, "novelty");
+    let cyborgs = label_check("Cyborg");
+    assert_eq!(
+        run_input(&fluree, &view, &QueryInput::JsonLd(&cyborgs)).await,
+        ids(&|i| i == 3),
+        "novelty-only class"
+    );
+
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex ground truth");
+    let view = fluree.db(ledger_id).await.expect("reindexed view");
+    assert_eq!(
+        run_input(&fluree, &view, &query).await,
+        expected,
+        "reindexed"
+    );
 }
 
 /// Four subjects probed over leaves of two small leaflets: the nested-loop

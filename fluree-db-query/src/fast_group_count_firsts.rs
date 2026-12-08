@@ -530,7 +530,7 @@ pub(crate) const GROUP_BY_OBJECT_COUNT_TABLE_SITE: &str = "group_by_object_count
 
 /// [`group_count_v6`]'s answer from an exact value table: the `limit`
 /// groups best by (count DESC, `o_type` ASC, `o_key` ASC).
-fn group_count_from_table(
+pub(crate) fn group_count_from_table(
     table: &fluree_db_core::value_counts::ValueCounts,
     limit: usize,
 ) -> Vec<(u16, u64, i64)> {

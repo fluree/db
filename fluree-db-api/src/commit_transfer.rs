@@ -753,6 +753,7 @@ impl Fluree {
                 index_config,
                 policy_ctx.as_ref(),
                 &routing.graph_ids,
+                &pushed_namespaces,
             )
             .await
             {
@@ -1673,10 +1674,12 @@ async fn stage_commit_flakes(
     index_config: &IndexConfig,
     policy_ctx: Option<&PolicyContext>,
     graph_ids: &HashMap<Sid, GraphId>,
+    pushed_namespaces: &HashMap<u16, String>,
 ) -> std::result::Result<fluree_db_ledger::StagedLedger, fluree_db_transact::TransactError> {
     let mut options = fluree_db_transact::StageOptions::new()
         .with_index_config(index_config)
-        .with_graph_ids(graph_ids);
+        .with_graph_ids(graph_ids)
+        .with_new_namespaces(pushed_namespaces);
     if let Some(policy_ctx) = policy_ctx.filter(|p| !p.wrapper().is_root()) {
         options = options.with_policy(policy_ctx);
     }

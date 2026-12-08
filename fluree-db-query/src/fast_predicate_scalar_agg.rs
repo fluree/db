@@ -205,7 +205,7 @@ pub const INTEGER_SUMMARY_NOVELTY_SITE: &str = "integer summary + novelty";
 /// stats that are not that index's, an entry without a summary, a novelty
 /// correction that declines, or a live value outside the integer family.
 /// The result goes through the generic aggregate's own finalize.
-fn integer_summary_answer(
+pub(crate) fn integer_summary_answer(
     ctx: &crate::context::ExecutionContext<'_>,
     predicate: &Ref,
     kind: ScalarAggKind,

@@ -136,7 +136,7 @@ async fn stream_query_connection_inner(
         // Bearer scope over every FROM/FROM NAMED ledger.
         if let Some(p) = bearer.0.as_ref() {
             if !credential.is_signed() {
-                crate::routes::query::authorize_parsed_sparql_dataset(p, &parsed)?;
+                crate::routes::query::authorize_parsed_sparql_reads(p, &parsed, &span)?;
             }
         }
 
@@ -299,14 +299,19 @@ async fn stream_query_inner(
         let sparql = resolve_sparql_text(&params, &credential)?;
         // Merge the `# PRAGMA` options into the headers (see `with_sparql_pragmas`).
         let headers = headers.clone().with_sparql_request_pragmas(&sparql)?;
+        // One parse for the scope check, the dataset-clause check below and
+        // planning, which is handed it.
+        let parsed = Arc::new(fluree_db_api::SparqlParse::new(&sparql));
+        // The path's ledger, and every ledger the query reads beyond its
+        // dataset (which resolves inside the path's ledger).
         if let Some(p) = bearer.0.as_ref() {
-            if !credential.is_signed() && !p.can_read(&crate::error::scope_id(&ledger)?) {
-                return Err(ServerError::not_found("Ledger not found"));
+            if !credential.is_signed() {
+                if !p.can_read(&crate::error::scope_id(&ledger)?) {
+                    return Err(ServerError::not_found("Ledger not found"));
+                }
+                crate::routes::query::authorize_sparql_reads_beyond_dataset(p, &parsed, &span)?;
             }
         }
-        // One parse for the dataset-clause check below and for planning,
-        // which is handed it.
-        let parsed = Arc::new(fluree_db_api::SparqlParse::new(&sparql));
         // Resolve identity + policy the same way /query's SPARQL path does:
         // SPARQL has no body `opts`, so policy arrives via the resolved identity
         // (bearer/header), the server default policy class, and the

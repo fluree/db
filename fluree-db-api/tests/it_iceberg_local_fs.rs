@@ -2857,6 +2857,135 @@ async fn decimal_filters_answer_exactly() {
     assert_eq!(ids, [1, 2, 3, 4, 5], "JSON-LD (< ?p 1000): {rows}");
 }
 
+/// `silver.amounts` with its decimal `ratio` read as `xsd:float`, joined to
+/// `silver.people` on the id the two share.
+const FLOAT_AMOUNTS_R2RML: &str = r#"
+    @prefix rr: <http://www.w3.org/ns/r2rml#> .
+    @prefix ex: <http://example.org/> .
+    @prefix f: <https://ns.flur.ee/db#> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+    ex:PeopleMap a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "silver.people" ; f:key ( "id" ) ] ;
+        rr:subjectMap [ rr:template "http://example.org/person/{id}" ; rr:class ex:Person ] ;
+        rr:predicateObjectMap [ rr:predicate ex:name ; rr:objectMap [ rr:column "name" ] ] .
+    ex:AmountsMap a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "silver.amounts" ; f:key ( "id" ) ] ;
+        rr:subjectMap [ rr:template "http://example.org/amount/{id}" ; rr:class ex:Amount ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:id ;
+            rr:objectMap [ rr:column "id" ; rr:datatype xsd:long ]
+        ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:ratio ;
+            rr:objectMap [ rr:column "ratio" ; rr:datatype xsd:float ]
+        ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:person ;
+            rr:objectMap [
+                rr:parentTriplesMap ex:PeopleMap ;
+                rr:joinCondition [ rr:child "id" ; rr:parent "id" ]
+            ]
+        ] .
+"#;
+
+/// A FILTER compares the terms a mapping makes of a column, and the reader
+/// that leaves rows out for it the cells. Row 5's `ratio` is the decimal
+/// -0.05, which as `xsd:float` is a little below -0.05: the filter keeps it,
+/// and a reader given the bound for the cells would not.
+#[tokio::test]
+async fn a_filter_on_a_decimal_read_as_a_float_keeps_the_rows_its_terms_pass() {
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let location = format!(
+        "file://{}/tests/fixtures/iceberg/silver",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let config = R2rmlCreateConfig::new_direct("float-amounts", &location, FLOAT_AMOUNTS_R2RML)
+        .with_mapping_media_type("text/turtle");
+    fluree
+        .create_r2rml_graph_source(config)
+        .await
+        .expect("create graph source");
+    let (store, _tracing_guard) = span_capture::init_test_tracing();
+    let fused = |from: usize| {
+        store.find_events("fast-path outcome")[from..]
+            .iter()
+            .filter(|e| e.fields.get("site").map(String::as_str) == Some("fused_r2rml_aggregate"))
+            .filter_map(|e| e.fields.get("outcome").cloned())
+            .collect::<Vec<_>>()
+    };
+    const BELOW: &str = r#"FILTER(?r < "-0.05"^^xsd:decimal)"#;
+    let sparql = |select: &str, rest: &str| {
+        format!(
+            "PREFIX ex: <http://example.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
+             SELECT {select} FROM <float-amounts:main> \
+             WHERE {{ ?o ex:ratio ?r ; ex:id ?id {rest} {BELOW} }}"
+        )
+    };
+    let bindings = |query: String| {
+        let fluree = fluree.clone();
+        async move {
+            let result = fluree
+                .query_from()
+                .sparql(&query)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            result["results"]["bindings"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{query}: {result}"))
+                .clone()
+        }
+    };
+    let values = |rows: &[serde_json::Value], var: &str| {
+        rows.iter()
+            .map(|row| row[var]["value"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // The rows themselves, counted, and counted through the join.
+    let rows = bindings(sparql("?id", "")).await;
+    assert_eq!(values(&rows, "id"), ["5"]);
+
+    let seen = store.find_events("fast-path outcome").len();
+    let rows = bindings(sparql("(COUNT(?o) AS ?n)", "")).await;
+    assert_eq!(values(&rows, "n"), ["1"]);
+    assert_eq!(fused(seen), ["proceed"]);
+
+    let seen = store.find_events("fast-path outcome").len();
+    let joined = sparql(
+        "?name (COUNT(?o) AS ?n)",
+        "; ex:person ?p . ?p ex:name ?name",
+    ) + " GROUP BY ?name";
+    let rows = bindings(joined).await;
+    assert_eq!(
+        (values(&rows, "name"), values(&rows, "n")),
+        (vec!["erin".to_string()], vec!["1".to_string()])
+    );
+    assert_eq!(fused(seen), ["proceed"]);
+
+    // The same from JSON-LD, whose bound is the double -0.05.
+    let seen = store.find_events("fast-path outcome").len();
+    let result = fluree
+        .query_from()
+        .jsonld(&serde_json::json!({
+            "@context": {"ex": "http://example.org/"},
+            "from": "float-amounts:main",
+            "select": ["?name", "(count ?o)"],
+            "where": [
+                {"@id": "?o", "ex:ratio": "?r", "ex:person": {"@id": "?p", "ex:name": "?name"}},
+                ["filter", "(< ?r -0.05)"],
+            ],
+            "groupBy": "?name",
+        }))
+        .execute_formatted()
+        .await
+        .expect("JSON-LD joined count");
+    assert_eq!(result, serde_json::json!([["erin", 1]]));
+    assert_eq!(fused(seen), ["proceed"]);
+}
+
 const LITERALS_R2RML: &str = r#"
     @prefix rr: <http://www.w3.org/ns/r2rml#> .
     @prefix ex: <http://example.org/> .

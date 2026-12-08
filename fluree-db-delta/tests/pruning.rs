@@ -126,24 +126,24 @@ async fn row_groups_and_pages_no_filter_can_match_are_not_decoded() {
     assert_eq!(ids, (1300..=1500).collect::<Vec<_>>());
     assert_eq!(decoded, 800);
 
-    // A filter on a column the scan does not project still prunes; with no
-    // row filter to finish the job, the rows sharing its pages come back too.
+    // A filter on a column the scan does not project prunes and filters all
+    // the same: the column is decoded for the test alone.
     let (ids, decoded) = scan(
         &plain,
         &["id"],
         vec![filter("amount", FilterOp::Eq, int(15_000))],
     )
     .await;
-    assert!(ids.contains(&1500));
-    assert_eq!(ids.len(), 400);
+    assert_eq!(ids, [1500]);
     assert_eq!(decoded, 400);
 
     // `!=` rules nothing out.
     let (ids, decoded) = scan(&plain, &all, vec![filter("id", FilterOp::NotEq, int(7))]).await;
     assert_eq!((ids.len(), decoded), (4095, 4096));
 
-    // A deletion vector addresses rows by position in the file, so a file that
-    // carries one is decoded whole: 1023 is deleted, 1025 is not.
+    // A deletion vector addresses rows by position in the file, and still
+    // finds them among the pages a filter leaves: 1023 is deleted, 1025 is
+    // not. A deleted row is not decoded: of the 400 in those pages, two.
     let vectored = table.snapshot(VersionSelector::Latest).await.unwrap();
     let (ids, decoded) = scan(
         &vectored,
@@ -156,7 +156,41 @@ async fn row_groups_and_pages_no_filter_can_match_are_not_decoded() {
     )
     .await;
     assert_eq!(ids, [1025]);
-    assert_eq!(decoded, 4096);
+    assert_eq!(decoded, 398);
+    // Whatever pages a filter leaves, the rows are those the whole table
+    // holds within it. Each file's row groups hold 505 rows in pages of 200:
+    // ids 1415 to 1430 sit in the second page of a group whose first page
+    // holds a deleted row (1023, 1024) at the place they have in theirs.
+    let (live, _) = scan(&vectored, &all, vec![]).await;
+    assert_eq!(live.len(), 4096 - 9);
+    for (from, to) in [
+        (1, 300),
+        (1000, 1100),
+        (1415, 1430),
+        (2040, 2060),
+        (4000, 4096),
+        (1, 4096),
+    ] {
+        let (ids, decoded) = scan(
+            &vectored,
+            &all,
+            vec![
+                filter("id", FilterOp::GtEq, int(from)),
+                filter("id", FilterOp::LtEq, int(to)),
+            ],
+        )
+        .await;
+        let within: Vec<i64> = live
+            .iter()
+            .copied()
+            .filter(|id| (from..=to).contains(id))
+            .collect();
+        assert_eq!(ids, within, "ids {from} to {to}");
+        assert!(
+            decoded < 4096 || (from, to) == (1, 4096),
+            "ids {from} to {to} decoded {decoded} rows"
+        );
+    }
 
     // Each comparable type, on Spark's own encodings. With the log's statistics
     // removed every file is opened; row 1 sits alone in one file, rows 2 and 3
@@ -221,6 +255,79 @@ async fn row_groups_and_pages_no_filter_can_match_are_not_decoded() {
         let (ids, decoded) = scan(&types, &[], vec![filter(column, op, value)]).await;
         assert_eq!(ids, [1], "{column}");
         assert_eq!(decoded, decoded_rows, "{column}");
+    }
+
+    // Decimals stored as INT32 (`price`), INT64 (`amount`) and fixed-length
+    // bytes (`big`, `wide`), and a float. The log's bounds for these are not
+    // used, so every file is opened and its footer decides.
+    let decimal = FilterValue::Decimal;
+    for (column, op, value) in [
+        ("price", FilterOp::Gt, decimal(0)),
+        ("big", FilterOp::Gt, decimal(0)),
+        ("approx", FilterOp::GtEq, FilterValue::Float(2.5)),
+    ] {
+        let (ids, decoded) = scan(&types, &[], vec![filter(column, op, value)]).await;
+        assert_eq!((ids, decoded), (vec![1], 1), "{column}");
+    }
+    // `numbers`: 2000 rows in two files of several row groups; `amount` is
+    // `id * 0.37`, `wide` `(id - 1000) * 12345.6789`, `weight` `id % 1000 / 10`
+    // up to id 1989, then 16777216, 16777218, 0, -0, NaN, INF, -INF, 7e-26,
+    // null and 0.1.
+    let numbers = DeltaTable::open(
+        "numbers",
+        fixtures().join("numbers").to_str().unwrap(),
+        &DeltaIoConfig::default(),
+        &IdentityContext::default(),
+    )
+    .unwrap()
+    .snapshot(VersionSelector::Latest)
+    .await
+    .unwrap();
+    let (every, whole) = scan(&numbers, &["id"], vec![]).await;
+    assert_eq!((every.len(), whole), (2000, 2000));
+    // Row groups hold 166 rows, in pages of a few.
+    for (column, op, value, expected, decoded_rows) in [
+        (
+            "amount",
+            FilterOp::Lt,
+            decimal(1000),
+            (0..=27).collect::<Vec<i64>>(),
+            166,
+        ),
+        ("amount", FilterOp::Eq, decimal(37_000), vec![1000], 166),
+        (
+            "wide",
+            FilterOp::Gt,
+            decimal(123_000_000_000),
+            vec![1997, 1998, 1999],
+            4,
+        ),
+        (
+            "wide",
+            FilterOp::LtEq,
+            decimal(-123_456_789_000),
+            vec![0],
+            166,
+        ),
+        // Row 1994 is a NaN, which passes no comparison.
+        (
+            "weight",
+            FilterOp::GtEq,
+            FilterValue::Float(99.85),
+            vec![999, 1990, 1991, 1995],
+            170,
+        ),
+        (
+            "weight",
+            FilterOp::LtEq,
+            FilterValue::Float(0.0),
+            vec![0, 1000, 1992, 1993, 1996],
+            502,
+        ),
+    ] {
+        let (ids, decoded) = scan(&numbers, &["id", column], vec![filter(column, op, value)]).await;
+        assert_eq!(ids, expected, "{column} {op:?}");
+        assert_eq!(decoded, decoded_rows, "{column} {op:?}");
     }
 
     // A data file never changes, so its footer is read once per process. With

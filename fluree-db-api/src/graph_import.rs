@@ -288,6 +288,9 @@ pub(crate) async fn splice_graph_into_index(
     });
 
     let mut root = base.clone();
+    // The graph's strings are numbered above the base's, out of order with
+    // them.
+    root.freeze_ordered_string_ids();
     if seed.refills {
         // What the drop left of the graph — the arenas a purge keeps — goes,
         // and the graph exists again from the import's first commit.
