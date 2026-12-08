@@ -505,6 +505,17 @@ async fn check_tracked(fluree: &fluree_db_api::Fluree, graph: &GraphDb, state: &
     );
 }
 
+/// The rows of a `select ["?s", "?p", "?o"]` answer whose property is
+/// `property`.
+fn properties(answer: &JsonValue, property: &str) -> usize {
+    answer
+        .as_array()
+        .expect("an array of rows")
+        .iter()
+        .filter(|row| row[1] == property)
+        .count()
+}
+
 /// The dataset route's untracked runner, and a policy-scoped JSON-LD query
 /// (inline `opts.policy`), agree with their trees.
 async fn check_policy_and_runner(fluree: &fluree_db_api::Fluree, state: &str) {
@@ -530,9 +541,16 @@ async fn check_policy_and_runner(fluree: &fluree_db_api::Fluree, state: &str) {
             .execute_formatted()
             .await
             .unwrap();
+        // Structural, not a substring: a generated blank-node label can
+        // contain "42" on its own.
+        assert_eq!(
+            properties(&tree, "ex:int"),
+            0,
+            "{state}: the policy hides ex:int: {tree}"
+        );
         assert!(
-            !serde_json::to_string(&tree).unwrap().contains("42"),
-            "{state}: the policy hides ex:int"
+            properties(&tree, "ex:name") > 0,
+            "{state}: and only ex:int: {tree}"
         );
         let bytes = fluree
             .query_from()
