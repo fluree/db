@@ -4369,6 +4369,149 @@ async fn two_spellings_of_one_member_are_one_member() {
     }
 }
 
+/// What `GRAPH <graph>` reads over a connection dataset: the sorted
+/// `schema:name`s, or the status the query is refused with. `dataset` is a
+/// SPARQL dataset clause, or a JSON-LD `fromNamed` value.
+async fn graph_outcome(
+    fluree: &MemoryFluree,
+    dataset: Result<&str, &JsonValue>,
+    graph: &str,
+) -> Result<Vec<String>, u16> {
+    let rows = match dataset {
+        Ok(clause) => {
+            let sparql = format!(
+                "PREFIX schema: <http://schema.org/> SELECT ?name {clause} \
+                 WHERE {{ GRAPH <{graph}> {{ ?s schema:name ?name }} }}"
+            );
+            let result = fluree
+                .query_from()
+                .sparql(&sparql)
+                .format(fluree_db_api::FormatterConfig::sparql_json())
+                .execute_formatted()
+                .await
+                .map_err(|e| e.status_code())?;
+            result["results"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .iter()
+                .map(|b| b["name"]["value"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+        Err(from_named) => {
+            let query = json!({
+                "@context": {"schema": "http://schema.org/"},
+                "fromNamed": from_named,
+                "select": ["?name"],
+                "where": [["graph", graph, {"@id": "?s", "schema:name": "?name"}]]
+            });
+            let rows = fluree
+                .query_from()
+                .jsonld(&query)
+                .execute_formatted()
+                .await
+                .map_err(|e| e.status_code())?;
+            rows.as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| {
+                    let v = row.as_array().and_then(|r| r.first()).unwrap_or(row);
+                    v.as_str().unwrap().to_string()
+                })
+                .collect()
+        }
+    };
+    let mut rows = rows;
+    rows.sort();
+    Ok(rows)
+}
+
+/// A JSON-LD member's `graph` and `t` / `at` keys are part of the address it
+/// answers to, as the same graph and pin written into its `@id` are:
+/// `{"@id": "sp", "graph": "http://ex.org/g"}` is `sp#http://ex.org/g` and
+/// `{"@id": "sp", "t": 1}` is `sp@t:1`. Each object form reads, by every
+/// spelling of its address, what its SPARQL `FROM NAMED` text twin reads. The
+/// address index used to read only the `@id`, so `GRAPH <sp#http://ex.org/g>`
+/// read nothing, `{"@id": "sp", "graph": …}` beside `"sp:main"` made
+/// `GRAPH <urn:fluree:sp:main>` a 400 naming both, and `{"@id": "sp", "t": 1}`
+/// beside `"sp@t:2"` let `GRAPH <sp:main>` read t=1 where the SPARQL twin
+/// refuses it. (A member's own `@id` stays its name, so `GRAPH <sp>` reads
+/// the member written `{"@id": "sp", …}` itself, and is left out here.)
+#[tokio::test]
+async fn an_object_members_graph_and_time_keys_are_part_of_its_address() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed_spelled_ledger(&fluree).await;
+    let names = |names: &[&str]| -> Result<Vec<String>, u16> {
+        Ok(names.iter().map(|n| (*n).to_string()).collect())
+    };
+    let head = names(&["Alice", "Dave"]);
+    let in_g = names(&["Gina"]);
+    let at_t1 = names(&["Alice"]);
+    let cases: Vec<(JsonValue, &str, Vec<(&str, Result<Vec<String>, u16>)>)> = vec![
+        (
+            json!([{"@id": "sp", "graph": "http://ex.org/g"}, "sp:main"]),
+            "FROM NAMED <sp#http://ex.org/g> FROM NAMED <sp:main>",
+            vec![
+                ("urn:fluree:sp:main", head.clone()),
+                ("sp:main", head.clone()),
+                ("sp#http://ex.org/g", in_g.clone()),
+                ("urn:fluree:sp:main#http://ex.org/g", in_g.clone()),
+            ],
+        ),
+        (
+            json!([{"@id": "sp", "t": 1}]),
+            "FROM NAMED <sp@t:1>",
+            vec![
+                ("sp@t:1", at_t1.clone()),
+                ("urn:fluree:sp:main@t:1", at_t1.clone()),
+                ("sp:main", at_t1.clone()),
+                ("sp:main@t:2", names(&[])),
+            ],
+        ),
+        (
+            json!([{"@id": "sp", "at": "t:1"}]),
+            "FROM NAMED <sp@t:1>",
+            vec![
+                ("sp:main@t:1", at_t1.clone()),
+                ("urn:fluree:sp:main", at_t1.clone()),
+            ],
+        ),
+        (
+            json!([{"@id": "sp", "graph": "http://ex.org/g", "t": 1}]),
+            "FROM NAMED <sp@t:1#http://ex.org/g>",
+            vec![
+                ("sp:main@t:1#http://ex.org/g", in_g.clone()),
+                ("sp#http://ex.org/g", in_g.clone()),
+                ("sp:main", names(&[])),
+            ],
+        ),
+        (
+            json!([{"@id": "sp", "t": 1}, "sp@t:2"]),
+            "FROM NAMED <sp@t:1> FROM NAMED <sp@t:2>",
+            vec![
+                ("sp:main", Err(400)),
+                ("urn:fluree:sp:main", Err(400)),
+                ("sp:main@t:1", at_t1.clone()),
+                ("sp:main@t:2", head.clone()),
+            ],
+        ),
+    ];
+    for (from_named, clause, graphs) in &cases {
+        for (graph, expected) in graphs {
+            assert_eq!(
+                &graph_outcome(&fluree, Err(from_named), graph).await,
+                expected,
+                "fromNamed {from_named} GRAPH <{graph}>"
+            );
+            assert_eq!(
+                &graph_outcome(&fluree, Ok(clause), graph).await,
+                expected,
+                "{clause} GRAPH <{graph}>"
+            );
+        }
+    }
+}
+
 /// A `GRAPH` name the dataset's naming rules give to two or more members is
 /// refused with a 400 naming them, rather than read as an empty graph: two
 /// pins claim one address with no time, however each spells it, or two members

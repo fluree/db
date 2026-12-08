@@ -325,6 +325,8 @@ In this example, both ledgers have a graph with the same IRI (`http://example.or
 
 Members without aliases that read one address at one time under one policy are one member, however each `@id` spells it: `["mydb@t:5", "mydb:main@t:5"]` holds one member, named `mydb@t:5`.
 
+A member's `graph` and `t` / `at` keys are part of the address `GRAPH` reaches it by, as a graph or pin written into its `@id` is: `{"@id": "mydb", "graph": "http://ex.org/g", "t": 5}` answers to `GRAPH <mydb@t:5#http://ex.org/g>` in any spelling, as well as to its own `@id`, `mydb`.
+
 ### Graph Selector Values
 
 The `graph` field accepts three types of values:

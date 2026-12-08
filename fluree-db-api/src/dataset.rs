@@ -398,15 +398,23 @@ impl GraphSource {
         self
     }
 
-    /// The address a named member's name spells, pin included, when the
-    /// member is known by an address (it has no alias): `L@t:2`,
-    /// `L:main@t:2` and `urn:fluree:L:main@t:2` all spell one. Another
-    /// spelling of that address names the same member.
+    /// The address a named member answers to besides its name, when it is
+    /// known by an address (it has no alias): the address it reads, graph and
+    /// time included, however they were given. `L@t:2`, `L:main@t:2`,
+    /// `urn:fluree:L:main@t:2` and `{"@id": "L", "t": 2}` are one address,
+    /// and so are `L#<g>` and `{"@id": "L", "graph": "<g>"}`. Another spelling
+    /// of that address names the same member. These are the fields
+    /// [`GraphSource::same_member_as`] compares, so two members are one
+    /// member exactly when they answer to one address under one policy.
     pub(crate) fn name_address(&self) -> Option<LedgerRef> {
         if self.alias.is_some() {
             return None;
         }
-        self.written_address()
+        let address = self.address()?.clone();
+        Some(match &self.at {
+            Some(at) => address.with_at(at.clone()),
+            None => address,
+        })
     }
 
     /// The address the member's text as written spells, pin included, when it
