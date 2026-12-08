@@ -467,7 +467,7 @@ pub struct ExecutionContext<'a> {
     pub dict_novelty: Option<Arc<DictNovelty>>,
     /// Snapshot-derived namespace codes used when a novelty subject resolves to
     /// a namespace introduced after the attached binary store was loaded.
-    pub namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
+    pub namespace_codes_fallback: Option<Arc<fluree_db_core::NamespaceTable>>,
     /// Ledger-scoped runtime IDs for predicates and datatypes.
     pub runtime_small_dicts: Option<&'a RuntimeSmallDicts>,
     /// Optional spatial index providers for `Pattern::S2Search`.

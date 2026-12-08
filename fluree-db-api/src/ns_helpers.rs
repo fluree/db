@@ -42,7 +42,7 @@ pub fn sync_store_and_snapshot_ns(
     //    - prefix→code: store's prefix already in snapshot under a different code
     for (code, prefix) in store.namespace_codes() {
         // Forward check: same code, different prefix?
-        if let Some(existing_prefix) = snapshot.namespaces().get(code) {
+        if let Some(existing_prefix) = snapshot.namespaces().prefix(*code) {
             if existing_prefix != prefix {
                 return Err(ApiError::internal(format!(
                     "namespace reconciliation failure: index root ns code {code} maps to {prefix:?} \
@@ -55,7 +55,7 @@ pub fn sync_store_and_snapshot_ns(
             continue;
         }
         // Reverse check: same prefix, different code?
-        if let Some(&existing_code) = snapshot.namespace_reverse().get(prefix.as_str()) {
+        if let Some(existing_code) = snapshot.namespaces().code(prefix) {
             if existing_code != *code {
                 return Err(ApiError::internal(format!(
                     "namespace reconciliation failure: prefix {prefix:?} has code {code} in index root \
@@ -80,9 +80,7 @@ pub fn binary_store_missing_snapshot_namespaces(state: &LedgerState) -> bool {
         return false;
     };
 
-    state
-        .snapshot
-        .namespaces()
-        .iter()
-        .any(|(code, prefix)| store.namespace_codes().get(code) != Some(prefix))
+    state.snapshot.namespaces().iter().any(|(code, prefix)| {
+        store.namespace_codes().get(&code).map(String::as_str) != Some(prefix)
+    })
 }

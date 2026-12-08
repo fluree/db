@@ -11,13 +11,12 @@ use crate::ids::GraphId;
 use crate::index_schema::IndexSchema;
 use crate::index_stats::IndexStats;
 use crate::ledger_id::{IntoLedgerId, LedgerId};
-use crate::namespaces::default_namespace_codes;
-use crate::ns_encoding::{encode_registered, table_full, NsSplitMode};
+use crate::namespace_table::NamespaceTable;
+use crate::ns_encoding::NsSplitMode;
 use crate::range_provider::RangeProvider;
 use crate::schema_hierarchy::SchemaHierarchy;
 use crate::sid::Sid;
 use crate::storage::StorageRead;
-use fluree_vocab::namespaces::{is_full_iri, OVERFLOW};
 use once_cell::sync::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -101,31 +100,15 @@ pub struct LedgerSnapshot {
     /// Index version
     pub version: i32,
 
-    /// Namespace code -> IRI prefix mapping.
+    /// The ledger's namespace table, with the split mode its IRIs are
+    /// divided under (immutable once the ledger allocates user namespace
+    /// codes).
     ///
-    /// Private to enforce bimap invariant with `namespace_reverse`.
-    /// Use `namespaces()` for read access, `insert_namespace_code()` for mutation.
-    ///
-    /// `Arc`-wrapped so per-query consumers (notably the result-formatting
-    /// `IriCompactor`) can share the table by refcount bump instead of deep-
-    /// cloning the whole map on every request. Mutations go through
-    /// `Arc::make_mut` (copy-on-write); writers are rare and serialized.
-    namespace_codes: Arc<HashMap<u16, String>>,
-
-    /// Reverse: IRI prefix -> namespace code (for O(1) canonical encode lookup).
-    /// Kept in sync with `namespace_codes` by all mutation paths. `Arc`-wrapped
-    /// for the same reason: a transaction's namespace registry layers over
-    /// both tables by refcount bump instead of rebuilding them.
-    namespace_reverse: Arc<HashMap<String, u16>>,
-
-    /// Ledger-fixed split mode for canonical IRI encoding.
-    ///
-    /// Determines how IRIs are split into `(prefix, suffix)` for SID encoding.
-    /// Defaults to `MostGranular`. Immutable once the ledger allocates user
-    /// namespace codes.
-    ///
-    /// Use `ns_split_mode()` for read access and `set_ns_split_mode()` for mutation.
-    ns_split_mode: NsSplitMode,
+    /// Read through [`Self::namespaces`]; written by
+    /// [`Self::insert_namespace_code`] and [`Self::apply_envelope_deltas`].
+    /// `Arc`-wrapped so a query or a transaction holds the table by a
+    /// refcount bump.
+    namespaces: Arc<NamespaceTable>,
 
     /// Index statistics (flakes count, total size).
     ///
@@ -207,9 +190,7 @@ impl Clone for LedgerSnapshot {
             t: self.t,
             base_t: self.base_t,
             version: self.version,
-            namespace_codes: self.namespace_codes.clone(),
-            namespace_reverse: self.namespace_reverse.clone(),
-            ns_split_mode: self.ns_split_mode,
+            namespaces: self.namespaces.clone(),
             stats: self.stats.clone(),
             schema: self.schema.clone(),
             schema_hierarchy_cache: self.schema_hierarchy_cache.clone(),
@@ -243,16 +224,6 @@ impl std::fmt::Debug for LedgerSnapshot {
     }
 }
 
-/// Build reverse map from code→prefix forward map.
-fn build_namespace_reverse(codes: &HashMap<u16, String>) -> Arc<HashMap<String, u16>> {
-    Arc::new(
-        codes
-            .iter()
-            .map(|(&code, prefix)| (prefix.clone(), code))
-            .collect(),
-    )
-}
-
 impl LedgerSnapshot {
     /// Create a genesis (empty) database for a new ledger.
     ///
@@ -266,17 +237,13 @@ impl LedgerSnapshot {
     /// has declared one since 4.0.
     pub fn genesis(ledger_id: impl IntoLedgerId) -> Self {
         let ledger_id = ledger_id.into_ledger_id();
-        let namespace_codes = default_namespace_codes();
-        let namespace_reverse = build_namespace_reverse(&namespace_codes);
         Self {
             graph_registry: GraphRegistry::new_for_ledger(&ledger_id),
             ledger_id,
             t: 0,
             base_t: 0,
             version: 3,
-            namespace_codes: Arc::new(namespace_codes),
-            namespace_reverse,
-            ns_split_mode: NsSplitMode::FOR_NEW_LEDGERS,
+            namespaces: Arc::new(NamespaceTable::with_defaults(NsSplitMode::FOR_NEW_LEDGERS)),
             stats: None,
             schema: None,
             schema_hierarchy_cache: OnceCell::new(),
@@ -299,10 +266,9 @@ impl LedgerSnapshot {
     /// An empty snapshot that encodes IRIs as a ledger under `mode` does: one
     /// standing in for an existing ledger's, over data already encoded there.
     pub fn genesis_with_split_mode(ledger_id: impl IntoLedgerId, mode: NsSplitMode) -> Self {
-        Self {
-            ns_split_mode: mode,
-            ..Self::genesis(ledger_id)
-        }
+        let mut snapshot = Self::genesis(ledger_id);
+        Arc::make_mut(&mut snapshot.namespaces).set_split_mode(mode);
+        snapshot
     }
 
     /// Create a Db from metadata only (no index roots).
@@ -323,15 +289,15 @@ impl LedgerSnapshot {
         let mut graph_registry = graph_registry;
         graph_registry.set_graph_drops(meta.graph_drops.iter().copied());
 
-        let namespace_reverse = build_namespace_reverse(&meta.namespace_codes);
+        let namespaces =
+            NamespaceTable::from_code_map(&meta.namespace_codes, meta.ns_split_mode)
+                .map_err(|e| Error::invalid_index(format!("index root namespace codes: {e}")))?;
         let mut snapshot = Self {
             ledger_id: meta.ledger_id,
             t: meta.t,
             base_t: meta.base_t,
             version: 3,
-            namespace_codes: Arc::new(meta.namespace_codes),
-            namespace_reverse,
-            ns_split_mode: meta.ns_split_mode,
+            namespaces: Arc::new(namespaces),
             stats: None,
             schema: meta.schema,
             schema_hierarchy_cache: OnceCell::new(),
@@ -409,7 +375,7 @@ impl LedgerSnapshot {
             .flatten()
             .filter_map(|property| {
                 let stored = Sid::new(property.sid.0, &property.sid.1);
-                let canonical = self.encode_iri_inner(&self.decode_sid(&stored)?);
+                let canonical = self.namespaces.encode_iri(&self.decode_sid(&stored)?);
                 (canonical != stored).then_some((stored, canonical))
             })
             .collect();
@@ -489,7 +455,7 @@ impl LedgerSnapshot {
     /// query's datatype (a pattern constraint, `STRDT`, a typed literal in an
     /// expression) takes this fallback.
     pub fn encode_iri(&self, iri: &str) -> Option<Sid> {
-        Some(self.encode_iri_inner(iri))
+        Some(self.namespaces.encode_iri(iri))
     }
 
     /// Encode an IRI to a SID, returning `None` for an IRI this ledger cannot
@@ -507,24 +473,7 @@ impl LedgerSnapshot {
     /// though EMPTY is a registered code. This is correct — such strings are not
     /// valid IRIs in any known namespace.
     pub fn encode_iri_strict(&self, iri: &str) -> Option<Sid> {
-        let sid = self.encode_iri_inner(iri);
-        if sid.namespace_code == fluree_vocab::namespaces::EMPTY {
-            None
-        } else {
-            Some(sid)
-        }
-    }
-
-    /// Shared IRI → SID encoding using canonical splitting and exact-prefix
-    /// lookup, per [`encode_registered`]. No longest-prefix-match — canonical
-    /// encoding prohibits `starts_with` matching.
-    fn encode_iri_inner(&self, iri: &str) -> Sid {
-        encode_registered(
-            iri,
-            self.ns_split_mode,
-            |prefix| self.namespace_reverse.get(prefix).copied(),
-            || table_full(&self.namespace_codes),
-        )
+        self.namespaces.encode_iri_strict(iri)
     }
 
     /// Build a reverse lookup from graph Sid → GraphId.
@@ -567,43 +516,25 @@ impl LedgerSnapshot {
     /// - Registered code: returns `Some(prefix + name)`
     /// - Unknown code: returns `None` (corruption/bug)
     pub fn decode_sid(&self, sid: &Sid) -> Option<String> {
-        if is_full_iri(sid.namespace_code) {
-            return Some(sid.name.to_string());
-        }
-        self.namespace_codes
-            .get(&sid.namespace_code)
-            .map(|prefix| format!("{}{}", prefix, sid.name))
+        self.namespaces.decode_sid(sid)
     }
 
-    /// Get all registered namespace codes (code → prefix).
-    pub fn namespaces(&self) -> &HashMap<u16, String> {
-        &self.namespace_codes
+    /// The ledger's namespace table as of this snapshot.
+    #[inline]
+    pub fn namespaces(&self) -> &NamespaceTable {
+        &self.namespaces
     }
 
-    /// Get a cheap, shareable handle to the namespace table.
-    ///
-    /// Returns an `Arc` clone (refcount bump, no copy) so per-query consumers
-    /// such as the result-formatting `IriCompactor` can hold the stable table
-    /// without deep-cloning it on every request.
-    pub fn shared_namespaces(&self) -> Arc<HashMap<u16, String>> {
-        Arc::clone(&self.namespace_codes)
-    }
-
-    /// Get the reverse namespace map (prefix → code) for conflict checking.
-    pub fn namespace_reverse(&self) -> &HashMap<String, u16> {
-        &self.namespace_reverse
-    }
-
-    /// A shareable handle to the reverse namespace map, the twin of
-    /// [`Self::shared_namespaces`].
-    pub fn shared_namespace_reverse(&self) -> Arc<HashMap<String, u16>> {
-        Arc::clone(&self.namespace_reverse)
+    /// A shareable handle to the namespace table: a refcount bump, so a
+    /// per-query consumer holds the table without copying it.
+    pub fn shared_namespaces(&self) -> Arc<NamespaceTable> {
+        Arc::clone(&self.namespaces)
     }
 
     /// Get the ledger's split mode for canonical IRI encoding.
     #[inline]
     pub fn ns_split_mode(&self) -> NsSplitMode {
-        self.ns_split_mode
+        self.namespaces.split_mode()
     }
 
     /// Set the ledger's split mode (immutable after user namespace allocation).
@@ -613,14 +544,17 @@ impl LedgerSnapshot {
     ///
     /// `commit_t` is included in error messages for diagnostics.
     pub fn set_ns_split_mode(&mut self, mode: NsSplitMode, commit_t: i64) -> Result<()> {
-        if self.has_user_namespace_codes() && self.ns_split_mode != mode {
+        let current = self.namespaces.split_mode();
+        if current == mode {
+            return Ok(());
+        }
+        if self.has_user_namespace_codes() {
             return Err(Error::invalid_index(format!(
-                "ns_split_mode conflict: commit t={} declares {:?} \
-                 but ledger already has user namespaces under {:?}",
-                commit_t, mode, self.ns_split_mode
+                "ns_split_mode conflict: commit t={commit_t} declares {mode:?} \
+                 but ledger already has user namespaces under {current:?}"
             )));
         }
-        self.ns_split_mode = mode;
+        Arc::make_mut(&mut self.namespaces).set_split_mode(mode);
         Ok(())
     }
 
@@ -630,27 +564,16 @@ impl LedgerSnapshot {
     /// `Ok(false)` if the code was already registered (no-op), or `Err` if the
     /// prefix is already mapped to a different code (bimap conflict).
     pub fn insert_namespace_code(&mut self, code: u16, prefix: String) -> Result<bool> {
-        if let Some(existing) = self.namespace_codes.get(&code) {
-            if existing != &prefix {
-                return Err(Error::invalid_index(format!(
-                    "namespace bimap conflict: code {code} already maps to {existing:?} \
-                     but {prefix:?} was requested"
-                )));
-            }
-            return Ok(false);
+        let new = self
+            .namespaces
+            .admits(code, &prefix)
+            .map_err(|e| Error::invalid_index(format!("namespace bimap conflict: {e}")))?;
+        if new {
+            Arc::make_mut(&mut self.namespaces)
+                .insert(code, &prefix)
+                .map_err(|e| Error::invalid_index(format!("namespace bimap conflict: {e}")))?;
         }
-        if let Some(&existing_code) = self.namespace_reverse.get(&prefix) {
-            if existing_code != code {
-                return Err(Error::invalid_index(format!(
-                    "namespace bimap conflict: prefix {prefix:?} already maps to code {existing_code} \
-                     but code {code} was requested"
-                )));
-            }
-            return Ok(false);
-        }
-        Arc::make_mut(&mut self.namespace_reverse).insert(prefix.clone(), code);
-        Arc::make_mut(&mut self.namespace_codes).insert(code, prefix);
-        Ok(true)
+        Ok(new)
     }
 
     /// Apply commit envelope deltas (namespace + graph) to this snapshot.
@@ -671,30 +594,16 @@ impl LedgerSnapshot {
         ns_delta: &HashMap<u16, String>,
         graph_iris: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<()> {
-        // Validate delta against both directions of the bimap inline,
-        // using the already-maintained namespace_reverse map.
+        // Each entry is checked against both directions of the bimap. The
+        // table is unshared only for an entry it lacks, so a delta it already
+        // holds copies nothing.
         for (&code, prefix) in ns_delta {
-            // code → prefix direction
-            if let Some(existing) = self.namespace_codes.get(&code) {
-                if existing != prefix {
-                    return Err(Error::invalid_index(format!(
-                        "namespace conflict: code {code} maps to {existing:?} but delta has {prefix:?}"
-                    )));
-                }
-                continue;
+            let conflict = |e| Error::invalid_index(format!("commit delta: {e}"));
+            if self.namespaces.admits(code, prefix).map_err(conflict)? {
+                Arc::make_mut(&mut self.namespaces)
+                    .insert(code, prefix)
+                    .map_err(conflict)?;
             }
-            // prefix → code direction
-            if let Some(&existing_code) = self.namespace_reverse.get(prefix.as_str()) {
-                if existing_code != code {
-                    return Err(Error::invalid_index(format!(
-                        "namespace conflict: prefix {prefix:?} has code {existing_code} but delta has code {code}"
-                    )));
-                }
-                continue;
-            }
-            // New mapping — insert into both maps.
-            Arc::make_mut(&mut self.namespace_codes).insert(code, prefix.clone());
-            Arc::make_mut(&mut self.namespace_reverse).insert(prefix.clone(), code);
         }
         self.graph_registry.apply_delta(graph_iris);
         Ok(())
@@ -887,9 +796,7 @@ impl LedgerSnapshot {
     /// Once user codes exist, the `ns_split_mode` is locked — changing it would
     /// re-split existing IRIs differently, breaking decode consistency.
     pub fn has_user_namespace_codes(&self) -> bool {
-        self.namespace_codes
-            .keys()
-            .any(|&code| (fluree_vocab::namespaces::USER_START..OVERFLOW).contains(&code))
+        self.namespaces.has_user_codes()
     }
 
     /// Get the schema hierarchy for RDFS reasoning.
@@ -1517,6 +1424,7 @@ pub async fn load_ledger_snapshot(
 mod tests {
     use super::*;
     use fluree_vocab::namespaces::EMPTY;
+    use fluree_vocab::namespaces::OVERFLOW;
 
     /// Dropping a graph from a snapshot whose statistics another snapshot
     /// shares leaves that snapshot's statistics as they were, and the other
@@ -1815,14 +1723,8 @@ mod tests {
         db.apply_envelope_deltas(&delta, std::iter::empty::<&str>())
             .expect("new non-conflicting mapping should succeed");
         // Verify both directions.
-        assert_eq!(
-            db.namespaces().get(&200),
-            Some(&"http://other.org/".to_string())
-        );
-        assert_eq!(
-            db.namespace_reverse().get("http://other.org/"),
-            Some(&200u16)
-        );
+        assert_eq!(db.namespaces().prefix(200), Some("http://other.org/"));
+        assert_eq!(db.namespaces().code("http://other.org/"), Some(200u16));
     }
 
     #[test]

@@ -66,12 +66,7 @@ async fn query_bound_iri_in_new_namespace_after_index_returns_row() {
 
     // Sanity: snapshot namespace codes now include the new prefix.
     let b_prefix = "http://example.org/b/";
-    let Some((&b_code, _)) = ledger2
-        .snapshot
-        .namespaces()
-        .iter()
-        .find(|(_, p)| p.as_str() == b_prefix)
-    else {
+    let Some(b_code) = ledger2.snapshot.namespaces().code(b_prefix) else {
         panic!("expected snapshot to contain namespace prefix {b_prefix}");
     };
 

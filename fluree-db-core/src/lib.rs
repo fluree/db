@@ -63,6 +63,7 @@ pub mod ledger_config;
 pub mod ledger_id;
 pub mod link;
 pub mod list_index;
+pub mod namespace_table;
 pub mod namespaces;
 pub mod nonempty;
 pub mod ns_encoding;
@@ -166,6 +167,7 @@ pub use ledger_id::{
     IntoLedgerId, LedgerId, LedgerIdParseError, LedgerIdTimeSpec, LedgerName, ParsedLedgerId,
     COMMIT_PREFIX_MIN_LEN, DEFAULT_BRANCH, LEDGER_URN_PREFIX, TIME_TRAVEL_TAGS,
 };
+pub use namespace_table::{NamespaceTable, NamespaceTableId};
 pub use namespaces::{
     default_namespace_codes, is_annotation_predicate, is_owl_class_class,
     is_owl_datatype_property_class, is_owl_equivalent_class, is_owl_equivalent_property,

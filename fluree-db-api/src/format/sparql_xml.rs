@@ -449,7 +449,8 @@ mod tests {
         // `format_results_string` builds the XML compactor with the W3C profile
         // (`FormatterConfig::sparql_xml().absolute_iris`); mirror it, or these
         // tests measure a render path production never takes.
-        IriCompactor::from_namespaces(std::sync::Arc::new(namespaces)).with_absolute_iris(true)
+        IriCompactor::from_namespaces(crate::format::iri::test_table(namespaces))
+            .with_absolute_iris(true)
     }
 
     /// The pre-#45 profile, for asserting that a rule is actually flag-driven.

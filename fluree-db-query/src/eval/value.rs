@@ -713,7 +713,7 @@ impl ComparableValue {
     /// namespace codes are unavailable.
     pub fn into_string_value_with_namespaces(
         self,
-        namespace_codes: Option<&std::collections::HashMap<u16, String>>,
+        namespace_codes: Option<&fluree_db_core::NamespaceTable>,
     ) -> Option<ComparableValue> {
         match &self {
             ComparableValue::Sid(sid)
@@ -722,7 +722,7 @@ impl ComparableValue {
                 Some(ComparableValue::String(Arc::clone(&sid.name)))
             }
             ComparableValue::Sid(sid) => {
-                if let Some(prefix) = namespace_codes.and_then(|ns| ns.get(&sid.namespace_code)) {
+                if let Some(prefix) = namespace_codes.and_then(|ns| ns.prefix(sid.namespace_code)) {
                     Some(ComparableValue::String(Arc::from(format!(
                         "{}{}",
                         prefix, sid.name
@@ -1104,6 +1104,10 @@ pub(crate) fn legacy_import_infinity(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn table(codes: &std::collections::HashMap<u16, String>) -> fluree_db_core::NamespaceTable {
+        fluree_db_core::NamespaceTable::from_code_map(codes, Default::default()).unwrap()
+    }
     use fluree_db_core::Sid;
 
     // === Temporal subtraction (XPath op:subtract-dateTimes/-dates/-times) ===
@@ -1710,7 +1714,7 @@ mod tests {
 
         let sid = Sid::new(21, "packageType");
         let cv = ComparableValue::Sid(sid);
-        let sv = cv.into_string_value_with_namespaces(Some(&ns));
+        let sv = cv.into_string_value_with_namespaces(Some(&table(&ns)));
         assert_eq!(
             sv,
             Some(ComparableValue::String(Arc::from(
@@ -1726,7 +1730,7 @@ mod tests {
 
         let sid = Sid::new(21, "packageType");
         let cv = ComparableValue::Sid(sid);
-        let sv = cv.into_string_value_with_namespaces(Some(&ns));
+        let sv = cv.into_string_value_with_namespaces(Some(&table(&ns)));
         // Falls back to internal form
         assert_eq!(
             sv,
@@ -1742,7 +1746,7 @@ mod tests {
         for ns in [None, Some(HashMap::new())] {
             for code in [EMPTY, OVERFLOW] {
                 let sv = ComparableValue::Sid(Sid::new(code, iri))
-                    .into_string_value_with_namespaces(ns.as_ref());
+                    .into_string_value_with_namespaces(ns.as_ref().map(table).as_ref());
                 assert_eq!(sv, Some(ComparableValue::String(Arc::from(iri))));
             }
         }
@@ -1767,7 +1771,7 @@ mod tests {
 
         // Non-SID types delegate to into_string_value
         let cv = ComparableValue::Long(42);
-        let sv = cv.into_string_value_with_namespaces(Some(&ns));
+        let sv = cv.into_string_value_with_namespaces(Some(&table(&ns)));
         assert_eq!(sv, Some(ComparableValue::String(Arc::from("42"))));
     }
 

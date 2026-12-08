@@ -31,7 +31,7 @@ use fluree_db_core::clock::Instant;
 use fluree_db_core::{FlakeValue, Sid};
 use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -369,7 +369,7 @@ fn apply_aggregate(
     func: &AggregateFn,
     binding: &Binding,
     gv: Option<&fluree_db_binary_index::TermView>,
-    namespaces: Option<&HashMap<u16, String>>,
+    namespaces: Option<&fluree_db_core::NamespaceTable>,
 ) -> Result<Binding> {
     let needs_decoded_values = matches!(
         func,
@@ -880,14 +880,14 @@ fn is_iri_binding(b: &Binding) -> bool {
 /// expanded; it stays as-is and is skipped downstream, exactly as before.
 fn group_concat_expand_iris(
     values: &[Binding],
-    namespaces: Option<&HashMap<u16, String>>,
+    namespaces: Option<&fluree_db_core::NamespaceTable>,
 ) -> Vec<Binding> {
     values
         .iter()
         .map(|b| {
             let iri: Option<String> = match b {
                 Binding::Sid { sid, .. } => namespaces
-                    .and_then(|ns| ns.get(&sid.namespace_code))
+                    .and_then(|ns| ns.prefix(sid.namespace_code))
                     .map(|prefix| format!("{prefix}{}", sid.name)),
                 Binding::IriMatch { iri, .. } => Some(iri.to_string()),
                 Binding::Iri(iri) => Some(iri.to_string()),

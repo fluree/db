@@ -56,21 +56,18 @@ pub const BLANK_NODE_ID_PREFIX: &str = "fdb";
 /// selection, followed by exact-prefix lookup/allocation.
 #[derive(Debug, Clone)]
 pub struct NamespaceRegistry {
-    /// Two-way namespace map with allocation tracking.
+    /// Two-way namespace map with allocation tracking. Its table carries
+    /// the ledger-fixed split mode for canonical IRI encoding.
     codes: NamespaceCodes,
-
-    /// Ledger-fixed split mode for canonical IRI encoding.
-    split_mode: NsSplitMode,
 }
 
 impl NamespaceRegistry {
     /// A registry for a new ledger: the predefined namespaces, splitting IRIs
     /// under [`NsSplitMode::FOR_NEW_LEDGERS`].
     pub fn new() -> Self {
-        Self {
-            codes: NamespaceCodes::new(),
-            split_mode: NsSplitMode::FOR_NEW_LEDGERS,
-        }
+        let mut codes = NamespaceCodes::new();
+        codes.set_split_mode(NsSplitMode::FOR_NEW_LEDGERS);
+        Self { codes }
     }
 
     /// Create a registry seeded from a database's namespace codes.
@@ -84,36 +81,36 @@ impl NamespaceRegistry {
     /// defaults. This indicates corrupt persisted data — no legacy data
     /// exists to recover from, so failing fast is the correct behavior.
     pub fn from_db(snapshot: &LedgerSnapshot) -> Self {
-        // Shared by refcount, not copied: a ledger with thousands of
-        // namespaces would otherwise rebuild both tables on every
+        // The snapshot's entries are shared, not copied: a ledger with
+        // thousands of namespaces would otherwise rebuild the table on every
         // transaction.
-        let codes = NamespaceCodes::layered_over(
-            snapshot.shared_namespaces(),
-            snapshot.shared_namespace_reverse(),
-        )
-        .unwrap_or_else(|e| {
+        let codes = NamespaceCodes::layered_over(snapshot.namespaces()).unwrap_or_else(|e| {
             panic!(
                 "namespace conflict merging snapshot into defaults — \
                  snapshot namespace codes are corrupt: {e}"
             );
         });
 
-        Self {
-            codes,
-            split_mode: snapshot.ns_split_mode(),
-        }
+        Self { codes }
     }
 
     /// Set the split mode for canonical IRI encoding.
     #[inline]
     pub fn set_split_mode(&mut self, mode: NsSplitMode) {
-        self.split_mode = mode;
+        self.codes.set_split_mode(mode);
     }
 
     /// Get the current split mode.
     #[inline]
     pub fn split_mode(&self) -> NsSplitMode {
-        self.split_mode
+        self.codes.table().split_mode()
+    }
+
+    /// The table this registry encodes with: the snapshot's until the
+    /// registry allocates or adopts a code the snapshot lacks.
+    #[inline]
+    pub fn table(&self) -> &fluree_db_core::NamespaceTable {
+        self.codes.table()
     }
 
     /// Get the code for a prefix, allocating a new one if needed.
@@ -160,9 +157,7 @@ impl NamespaceRegistry {
     /// namespace code if the prefix is new. Returns `None` when the
     /// IRI's prefix is unknown to this registry.
     pub fn lookup_sid_for_iri(&self, iri: &str) -> Option<fluree_db_core::Sid> {
-        let (prefix, suffix) = fluree_db_core::ns_encoding::canonical_split(iri, self.split_mode());
-        let code = self.codes.get_code(prefix)?;
-        Some(fluree_db_core::Sid::new(code, suffix))
+        self.codes.table().encode_iri_coded(iri)
     }
 
     /// Look up a prefix by code
@@ -176,12 +171,7 @@ impl NamespaceRegistry {
     /// full-IRI Sid, which matches no stored data. Lookup-only — never
     /// allocates a code.
     pub fn encode_iri_with_fallback(&self, iri: &str) -> fluree_db_core::Sid {
-        fluree_db_core::ns_encoding::encode_registered(
-            iri,
-            self.split_mode(),
-            |prefix| self.codes.get_code(prefix),
-            || self.codes.is_full(),
-        )
+        self.codes.table().encode_iri(iri)
     }
 
     /// Check if a prefix is registered
@@ -225,7 +215,7 @@ impl NamespaceRegistry {
     /// When namespace codes are exhausted (`allocate_prefix` returns `Overflow`),
     /// the full IRI is used as the SID name — no prefix splitting.
     pub fn sid_for_iri(&mut self, iri: &str) -> Sid {
-        let (prefix, suffix) = canonical_split(iri, self.split_mode);
+        let (prefix, suffix) = canonical_split(iri, self.split_mode());
 
         let code = self.get_or_allocate(prefix);
         if code == OVERFLOW {
@@ -316,7 +306,7 @@ impl SharedNamespaceAllocator {
         Self {
             inner: RwLock::new(reg.codes.clone()),
             split_mode: AtomicU8::new(
-                reg.split_mode
+                reg.split_mode()
                     .to_byte()
                     .expect("split_mode must be persistable"),
             ),

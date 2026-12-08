@@ -631,7 +631,7 @@ impl BatchSink for CollectSink {
 /// returns, so they take its SPARQL-results profile: absolute IRIs, since a
 /// row carries no prefix map to expand a compact one against.
 fn row_compactor(
-    namespaces: std::sync::Arc<std::collections::HashMap<u16, String>>,
+    namespaces: std::sync::Arc<fluree_db_core::NamespaceTable>,
     context: &crate::ParsedContext,
 ) -> IriCompactor {
     IriCompactor::new(namespaces, context)

@@ -31,7 +31,6 @@ use fluree_db_binary_index::BinaryIndexStore;
 use fluree_db_core::{DictNovelty, Flake, RuntimeSmallDicts};
 use fluree_db_ledger::{LedgerState, StagedLedger};
 use fluree_db_query::BinaryRangeProvider;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) fn provider_of(state: &LedgerState) -> Option<&BinaryRangeProvider> {
@@ -54,7 +53,7 @@ impl StagedDicts {
     /// A range provider over these dictionaries.
     pub fn provider(
         &self,
-        namespace_codes_fallback: Arc<HashMap<u16, String>>,
+        namespace_codes_fallback: Arc<fluree_db_core::NamespaceTable>,
     ) -> Arc<BinaryRangeProvider> {
         Arc::new(BinaryRangeProvider::new(
             Arc::clone(&self.store),

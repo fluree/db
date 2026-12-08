@@ -2735,7 +2735,7 @@ async fn stream_where_into_accumulator(
         let in_ledger_encoding = |sid: &Sid| -> Sid {
             let code = sid.namespace_code;
             if fluree_vocab::namespaces::is_full_iri(code)
-                || ledger.snapshot.namespaces().contains_key(&code)
+                || ledger.snapshot.namespaces().contains_code(code)
             {
                 return sid.clone();
             }

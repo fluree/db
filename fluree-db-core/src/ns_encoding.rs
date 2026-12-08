@@ -27,13 +27,13 @@
 //! 4. **Strict decode**: decoding a SID must fail if the namespace code is not
 //!    registered (except EMPTY and OVERFLOW, which store the full IRI as the name).
 
+use crate::namespace_table::NamespaceTable;
 use crate::namespaces::default_namespace_codes;
 use crate::prefix_trie::PrefixTrie;
 use crate::sid::Sid;
 use fluree_vocab::namespaces::{is_full_iri, EMPTY, OVERFLOW, USER_START};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::LazyLock;
 
 // ============================================================================
@@ -545,32 +545,20 @@ impl std::error::Error for NsAllocError {}
 /// operations go through this type to enforce uniqueness invariants.
 #[derive(Debug, Clone)]
 pub struct NamespaceCodes {
-    /// A snapshot's tables, shared by refcount and never written: a
-    /// transaction's registry reads through them and keeps only what it adds
-    /// in the maps below. Absent for a registry built from scratch.
-    base: Option<SharedBase>,
-    /// Prefix → code, entries not in `base`
-    prefix_to_code: HashMap<String, u16>,
-    /// Code → prefix, entries not in `base`
-    code_to_prefix: HashMap<u16, String>,
-    /// Next allocatable code (≥ USER_START)
-    next_code: u16,
+    /// Every code this instance knows. Layered over a snapshot's table it
+    /// shares that table's entries and keeps only what it adds.
+    table: NamespaceTable,
     /// New allocations since last `take_delta()` (code → prefix)
     delta: HashMap<u16, String>,
-}
-
-#[derive(Debug, Clone)]
-struct SharedBase {
-    code_to_prefix: Arc<HashMap<u16, String>>,
-    prefix_to_code: Arc<HashMap<String, u16>>,
 }
 
 impl NamespaceCodes {
     /// Create a new instance seeded with the default (built-in) namespace codes.
     pub fn new() -> Self {
-        // Built-in defaults are hardcoded and known to be valid.
-        Self::from_code_to_prefix(default_namespace_codes())
-            .expect("built-in namespace codes must be a valid bimap")
+        Self {
+            table: NamespaceTable::with_defaults(NsSplitMode::default()),
+            delta: HashMap::new(),
+        }
     }
 
     /// Create from an existing `code → prefix` map (e.g., from an index root
@@ -582,70 +570,22 @@ impl NamespaceCodes {
     /// The built-in defaults are NOT automatically included — the caller is
     /// expected to have merged them already if desired.
     pub fn from_code_to_prefix(code_to_prefix: HashMap<u16, String>) -> Result<Self, NsAllocError> {
-        let prefix_to_code: HashMap<String, u16> = code_to_prefix
-            .iter()
-            .map(|(&code, prefix)| (prefix.clone(), code))
-            .collect();
-
-        // Bimap uniqueness: if two codes mapped to the same prefix, the reverse
-        // map will be shorter. This indicates corrupted input data.
-        if prefix_to_code.len() != code_to_prefix.len() {
-            // Find a representative conflict for the error message.
-            let mut seen: HashMap<&str, u16> = HashMap::new();
-            for (&code, prefix) in &code_to_prefix {
-                if let Some(&prev_code) = seen.get(prefix.as_str()) {
-                    return Err(NsAllocError::PrefixConflict {
-                        prefix: prefix.clone(),
-                        new_code: code,
-                        existing_code: prev_code,
-                    });
-                }
-                seen.insert(prefix.as_str(), code);
-            }
-        }
-
-        let max_code = code_to_prefix
-            .keys()
-            .filter(|&&c| c < OVERFLOW)
-            .max()
-            .copied()
-            .unwrap_or(0);
-        let next_code = (max_code + 1).max(USER_START);
-
         Ok(Self {
-            base: None,
-            prefix_to_code,
-            code_to_prefix,
-            next_code,
+            table: NamespaceTable::from_code_map(&code_to_prefix, NsSplitMode::default())?,
             delta: HashMap::new(),
         })
     }
 
-    /// Layer over a snapshot's namespace tables, shared by refcount: nothing
+    /// Layer over a snapshot's namespace table, sharing its entries: nothing
     /// is copied, and allocations land in this instance alone. The built-in
     /// defaults are added on top where the snapshot lacks them, as
     /// [`Self::new`] plus a merge would have it.
     ///
     /// Returns `Err` if a default conflicts with the snapshot's table, which
     /// means the persisted namespace data is corrupt.
-    pub fn layered_over(
-        code_to_prefix: Arc<HashMap<u16, String>>,
-        prefix_to_code: Arc<HashMap<String, u16>>,
-    ) -> Result<Self, NsAllocError> {
-        let max_code = code_to_prefix
-            .keys()
-            .filter(|&&c| c < OVERFLOW)
-            .max()
-            .copied()
-            .unwrap_or(0);
+    pub fn layered_over(table: &NamespaceTable) -> Result<Self, NsAllocError> {
         let mut codes = Self {
-            base: Some(SharedBase {
-                code_to_prefix,
-                prefix_to_code,
-            }),
-            prefix_to_code: HashMap::new(),
-            code_to_prefix: HashMap::new(),
-            next_code: (max_code + 1).max(USER_START),
+            table: table.clone(),
             delta: HashMap::new(),
         };
         static DEFAULTS: LazyLock<HashMap<u16, String>> = LazyLock::new(default_namespace_codes);
@@ -653,22 +593,28 @@ impl NamespaceCodes {
         Ok(codes)
     }
 
+    /// The table of every code this instance knows: the one it was built
+    /// over, until it allocates or merges a code that table lacks.
+    #[inline]
+    pub fn table(&self) -> &NamespaceTable {
+        &self.table
+    }
+
+    /// Split IRIs under `mode` (see [`NamespaceTable::set_split_mode`]).
+    pub fn set_split_mode(&mut self, mode: NsSplitMode) {
+        self.table.set_split_mode(mode);
+    }
+
     /// Look up the code for a prefix.
     #[inline]
     pub fn get_code(&self, prefix: &str) -> Option<u16> {
-        self.prefix_to_code
-            .get(prefix)
-            .or_else(|| self.base.as_ref()?.prefix_to_code.get(prefix))
-            .copied()
+        self.table.code(prefix)
     }
 
     /// Look up the prefix for a code.
     #[inline]
     pub fn get_prefix(&self, code: u16) -> Option<&str> {
-        self.code_to_prefix
-            .get(&code)
-            .or_else(|| self.base.as_ref()?.code_to_prefix.get(&code))
-            .map(std::string::String::as_str)
+        self.table.prefix(code)
     }
 
     /// Allocate a new code for a prefix, or return the existing code if
@@ -685,16 +631,11 @@ impl NamespaceCodes {
             return Ok(code);
         }
 
-        // Check for overflow
-        if self.next_code >= OVERFLOW {
+        let code = self.table.next_code();
+        if code >= OVERFLOW {
             return Err(NsAllocError::Overflow);
         }
-
-        let code = self.next_code;
-        self.next_code += 1;
-
-        self.prefix_to_code.insert(prefix.to_string(), code);
-        self.code_to_prefix.insert(code, prefix.to_string());
+        self.table.insert(code, prefix)?;
         self.delta.insert(code, prefix.to_string());
 
         Ok(code)
@@ -730,41 +671,7 @@ impl NamespaceCodes {
     ///
     /// Returns `Err(NsAllocError::CodeConflict | PrefixConflict)` on the first violation.
     pub fn merge_delta(&mut self, delta: &HashMap<u16, String>) -> Result<(), NsAllocError> {
-        for (&code, prefix) in delta {
-            // Check code → prefix direction
-            if let Some(existing) = self.get_prefix(code) {
-                if existing != prefix {
-                    return Err(NsAllocError::CodeConflict {
-                        code,
-                        new_prefix: prefix.clone(),
-                        existing_prefix: existing.to_string(),
-                    });
-                }
-                // Already registered with matching prefix — skip
-                continue;
-            }
-
-            // Check prefix → code direction
-            if let Some(existing_code) = self.get_code(prefix.as_str()) {
-                if existing_code != code {
-                    return Err(NsAllocError::PrefixConflict {
-                        prefix: prefix.clone(),
-                        new_code: code,
-                        existing_code,
-                    });
-                }
-                // Already registered — skip
-                continue;
-            }
-
-            // New mapping — insert
-            self.prefix_to_code.insert(prefix.clone(), code);
-            self.code_to_prefix.insert(code, prefix.clone());
-            if code >= self.next_code && code < OVERFLOW {
-                self.next_code = code + 1;
-            }
-        }
-        Ok(())
+        self.table.extend(delta)
     }
 
     /// Like [`merge_delta`](Self::merge_delta), but also records the new
@@ -781,40 +688,10 @@ impl NamespaceCodes {
         delta: &HashMap<u16, String>,
     ) -> Result<(), NsAllocError> {
         for (&code, prefix) in delta {
-            // Same conflict checks as merge_delta
-            if let Some(existing) = self.get_prefix(code) {
-                if existing != prefix {
-                    return Err(NsAllocError::CodeConflict {
-                        code,
-                        new_prefix: prefix.clone(),
-                        existing_prefix: existing.to_string(),
-                    });
-                }
-                // Already registered with matching prefix — record in delta only
-                // if this registry hasn't already persisted it.
-                self.delta.entry(code).or_insert_with(|| prefix.clone());
-                continue;
-            }
-
-            if let Some(existing_code) = self.get_code(prefix.as_str()) {
-                if existing_code != code {
-                    return Err(NsAllocError::PrefixConflict {
-                        prefix: prefix.clone(),
-                        new_code: code,
-                        existing_code,
-                    });
-                }
-                self.delta.entry(code).or_insert_with(|| prefix.clone());
-                continue;
-            }
-
-            // New mapping — insert into both lookup tables AND persistence delta
-            self.prefix_to_code.insert(prefix.clone(), code);
-            self.code_to_prefix.insert(code, prefix.clone());
-            self.delta.insert(code, prefix.clone());
-            if code >= self.next_code && code < OVERFLOW {
-                self.next_code = code + 1;
-            }
+            // A pair already registered is recorded only if this registry
+            // hasn't already persisted it.
+            self.table.insert(code, prefix)?;
+            self.delta.entry(code).or_insert_with(|| prefix.clone());
         }
         Ok(())
     }
@@ -837,12 +714,9 @@ impl NamespaceCodes {
         !self.delta.is_empty()
     }
 
-    /// The code → prefix map, materialized. Cheap for a registry built from
-    /// scratch; copies the shared base for one layered over a snapshot.
+    /// The code → prefix map, materialized: a copy of every entry.
     pub fn code_to_prefix_map(&self) -> HashMap<u16, String> {
-        self.iter()
-            .map(|(code, prefix)| (code, prefix.to_string()))
-            .collect()
+        self.table.to_code_map()
     }
 
     /// The prefix → code map, materialized (see [`Self::code_to_prefix_map`]).
@@ -854,33 +728,28 @@ impl NamespaceCodes {
 
     /// Number of registered namespace codes.
     pub fn len(&self) -> usize {
-        self.code_to_prefix.len() + self.base.as_ref().map_or(0, |b| b.code_to_prefix.len())
+        self.table.len()
     }
 
     /// Whether no codes are registered.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.table.is_empty()
     }
 
     /// The next code that will be allocated.
     pub fn next_code(&self) -> u16 {
-        self.next_code
+        self.table.next_code()
     }
 
     /// Whether every user code is taken, so a new prefix gets `OVERFLOW`:
     /// the same test as [`table_full`].
     pub fn is_full(&self) -> bool {
-        self.get_prefix(LAST_USER_CODE).is_some()
+        self.table.is_full()
     }
 
-    /// Iterate over all registered `(code, prefix)` pairs. The layers are
-    /// disjoint: an entry is added locally only when the base lacks it.
+    /// Iterate over all registered `(code, prefix)` pairs.
     pub fn iter(&self) -> impl Iterator<Item = (u16, &str)> {
-        self.base
-            .iter()
-            .flat_map(|b| b.code_to_prefix.iter())
-            .chain(self.code_to_prefix.iter())
-            .map(|(&code, prefix)| (code, prefix.as_str()))
+        self.table.iter()
     }
 }
 
@@ -1406,7 +1275,7 @@ mod tests {
     #[test]
     fn test_adopt_delta_records_new_mapping_in_delta() {
         let mut codes = NamespaceCodes::new();
-        let next_code_before = codes.next_code;
+        let next_code_before = codes.next_code();
 
         let mut delta = HashMap::new();
         delta.insert(next_code_before, "https://new.example.org/".to_string());
@@ -1441,7 +1310,7 @@ mod tests {
         delta.insert(200u16, "https://gap.example.org/".to_string());
         codes.adopt_delta_for_persistence(&delta).unwrap();
 
-        assert_eq!(codes.next_code, 201);
+        assert_eq!(codes.next_code(), 201);
 
         // The next allocate_prefix should land at 201.
         let new_code = codes.allocate_prefix("https://after.example.org/").unwrap();
@@ -1457,9 +1326,9 @@ mod tests {
         codes.adopt_delta_for_persistence(&delta).unwrap();
         // Second adopt of the same mapping must succeed and not duplicate
         // entries or change next_code.
-        let next_code_after_first = codes.next_code;
+        let next_code_after_first = codes.next_code();
         codes.adopt_delta_for_persistence(&delta).unwrap();
-        assert_eq!(codes.next_code, next_code_after_first);
+        assert_eq!(codes.next_code(), next_code_after_first);
         assert_eq!(codes.get_code("https://idem.example.org/"), Some(150));
     }
 
@@ -1684,19 +1553,17 @@ mod tests {
     /// top, allocation continues above the snapshot's highest code, and a
     /// conflicting default is reported rather than silently overwritten.
     #[test]
-    fn layered_codes_read_through_shared_tables_without_copying() {
+    fn layered_codes_read_through_the_snapshots_table() {
         let mut base: HashMap<u16, String> = default_namespace_codes();
         base.insert(USER_START, "http://a.example/".into());
         base.insert(USER_START + 7, "http://b.example/".into());
-        let reverse: HashMap<String, u16> = base.iter().map(|(&c, p)| (p.clone(), c)).collect();
-        let base = Arc::new(base);
-        let reverse = Arc::new(reverse);
-        let mut codes = NamespaceCodes::layered_over(Arc::clone(&base), Arc::clone(&reverse))
-            .expect("defaults agree with the snapshot");
+        let table = NamespaceTable::from_code_map(&base, NsSplitMode::default()).unwrap();
+        let mut codes =
+            NamespaceCodes::layered_over(&table).expect("defaults agree with the snapshot");
         assert_eq!(
-            Arc::strong_count(&base),
-            2,
-            "the code table is shared, not copied"
+            codes.table().id(),
+            table.id(),
+            "with nothing added it is the snapshot's table"
         );
         assert_eq!(codes.len(), base.len());
         assert_eq!(codes.get_code("http://b.example/"), Some(USER_START + 7));
@@ -1706,6 +1573,7 @@ mod tests {
             USER_START
         );
         assert!(!codes.has_delta(), "an existing prefix allocates nothing");
+        assert_eq!(codes.table().id(), table.id());
         let fresh = codes.allocate_prefix("http://c.example/").unwrap();
         assert_eq!(fresh, USER_START + 8);
         assert_eq!(
@@ -1713,29 +1581,24 @@ mod tests {
             Some("http://c.example/")
         );
         assert_eq!(codes.iter().count(), base.len() + 1);
-        assert_eq!(
-            Arc::strong_count(&base),
-            2,
-            "allocating never copies the base"
-        );
+        assert_ne!(codes.table().id(), table.id());
+        assert_eq!(table.len(), base.len(), "the snapshot's table is untouched");
 
         // A snapshot missing a default gets it layered on top.
         let (some_default, default_prefix) = default_namespace_codes().into_iter().next().unwrap();
-        let mut short = (*base).clone();
+        let mut short = base.clone();
         short.remove(&some_default);
-        let short_reverse: HashMap<String, u16> =
-            short.iter().map(|(&c, p)| (p.clone(), c)).collect();
-        let codes = NamespaceCodes::layered_over(Arc::new(short), Arc::new(short_reverse)).unwrap();
+        let short = NamespaceTable::from_code_map(&short, NsSplitMode::default()).unwrap();
+        let codes = NamespaceCodes::layered_over(&short).unwrap();
         assert_eq!(
             codes.get_prefix(some_default),
             Some(default_prefix.as_str())
         );
 
         // A snapshot that contradicts a default is corrupt.
-        let mut wrong = (*base).clone();
+        let mut wrong = base.clone();
         wrong.insert(some_default, "http://not-the-default.example/".into());
-        let wrong_reverse: HashMap<String, u16> =
-            wrong.iter().map(|(&c, p)| (p.clone(), c)).collect();
-        assert!(NamespaceCodes::layered_over(Arc::new(wrong), Arc::new(wrong_reverse)).is_err());
+        let wrong = NamespaceTable::from_code_map(&wrong, NsSplitMode::default()).unwrap();
+        assert!(NamespaceCodes::layered_over(&wrong).is_err());
     }
 }

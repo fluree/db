@@ -3866,12 +3866,12 @@ impl BinaryIndexStore {
     /// can reject the invalid state rather than crashing the process.
     pub fn augment_namespace_codes(
         &mut self,
-        codes: &std::collections::HashMap<u16, String>,
+        codes: &fluree_db_core::NamespaceTable,
     ) -> io::Result<()> {
         // Validate and collect genuinely new entries using bidirectional checks
         // against both forward (namespace_codes) and reverse (namespace_reverse) maps.
         let mut new_entries: Vec<(u16, String)> = Vec::new();
-        for (&code, prefix) in codes {
+        for (code, prefix) in codes.iter() {
             // code → prefix direction
             if let Some(existing) = self.dicts.namespace_codes.get(&code) {
                 if existing != prefix {
@@ -3885,7 +3885,7 @@ impl BinaryIndexStore {
                 continue; // already present and matching
             }
             // prefix → code direction
-            if let Some(&existing_code) = self.dicts.namespace_reverse.get(prefix.as_str()) {
+            if let Some(&existing_code) = self.dicts.namespace_reverse.get(prefix) {
                 if existing_code != code {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -3896,7 +3896,7 @@ impl BinaryIndexStore {
                 }
                 continue; // already present and matching
             }
-            new_entries.push((code, prefix.clone()));
+            new_entries.push((code, prefix.to_string()));
         }
 
         // Apply validated new entries to all three structures. The tables may
@@ -4578,7 +4578,7 @@ impl ArenaVector {
 pub struct TermView {
     store: Arc<BinaryIndexStore>,
     dict_novelty: Option<Arc<fluree_db_core::dict_novelty::DictNovelty>>,
-    namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
+    namespace_codes_fallback: Option<Arc<fluree_db_core::NamespaceTable>>,
     /// Optional fuel tracker. When set, each forward-pack dict touch (a call
     /// into the persisted dictionary that wasn't satisfied by in-memory
     /// novelty) charges 1 fuel = 1000 micro-fuel.
@@ -4717,7 +4717,7 @@ impl BinaryGraphView {
     /// [`TermView::with_namespace_codes_fallback`].
     pub fn with_namespace_codes_fallback(
         mut self,
-        namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
+        namespace_codes_fallback: Option<Arc<fluree_db_core::NamespaceTable>>,
     ) -> Self {
         self.terms = self
             .terms
@@ -4823,13 +4823,13 @@ impl TermView {
     /// the attached store predates a namespace-adding commit.
     pub fn with_namespace_codes_fallback(
         mut self,
-        namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
+        namespace_codes_fallback: Option<Arc<fluree_db_core::NamespaceTable>>,
     ) -> Self {
         self.namespace_codes_fallback = namespace_codes_fallback;
         self
     }
 
-    pub fn namespace_codes_fallback(&self) -> Option<Arc<HashMap<u16, String>>> {
+    pub fn namespace_codes_fallback(&self) -> Option<Arc<fluree_db_core::NamespaceTable>> {
         self.namespace_codes_fallback.clone()
     }
 
@@ -5269,7 +5269,7 @@ impl TermView {
             Err(err) => self
                 .namespace_codes_fallback
                 .as_ref()
-                .and_then(|codes| codes.get(&ns_code).cloned())
+                .and_then(|codes| codes.prefix(ns_code).map(str::to_owned))
                 .ok_or(err),
         }
     }
@@ -8468,10 +8468,13 @@ pub(crate) mod tests {
             let new_namespace = dn.subjects.assign_or_lookup(101, "product");
             let unknown = dn.subjects.assign_or_lookup(102, "product");
             let view = BinaryGraphView::with_novelty(Arc::new(store), 0, Some(Arc::new(dn)))
-                .with_namespace_codes_fallback(Some(Arc::new(HashMap::from([(
-                    101,
-                    "https://new.example.org/".to_string(),
-                )]))));
+                .with_namespace_codes_fallback(Some(Arc::new(
+                    fluree_db_core::NamespaceTable::from_code_map(
+                        &HashMap::from([(101, "https://new.example.org/".to_string())]),
+                        NsSplitMode::default(),
+                    )
+                    .unwrap(),
+                )));
             assert_eq!(
                 view.resolve_subject_iri(ordinary).unwrap(),
                 "https://example.org/product"

@@ -72,7 +72,7 @@ pub struct CrossLedgerMembership<'a> {
     /// allocations). Used to decode a D-term Sid to its full IRI before
     /// re-encoding it against M (whose split mode may differ), because the
     /// staged base snapshot alone can't decode namespaces introduced this txn.
-    pub data_ns_map: &'a HashMap<u16, String>,
+    pub data_ns_map: &'a fluree_db_core::NamespaceTable,
 }
 
 #[derive(Clone, Copy)]
@@ -2983,14 +2983,8 @@ async fn value_conforms_to_class(
 /// Mirrors `LedgerSnapshot::decode_sid` but reads from a supplied map so that
 /// namespaces this transaction *staged* (absent from the base snapshot) still
 /// decode. `EMPTY` / `OVERFLOW` codes carry the full IRI as the name.
-fn decode_sid_with_ns_map(ns_map: &HashMap<u16, String>, sid: &Sid) -> Option<String> {
-    use fluree_vocab::namespaces::is_full_iri;
-    if is_full_iri(sid.namespace_code) {
-        return Some(sid.name.to_string());
-    }
-    ns_map
-        .get(&sid.namespace_code)
-        .map(|prefix| format!("{}{}", prefix, sid.name))
+fn decode_sid_with_ns_map(ns_map: &fluree_db_core::NamespaceTable, sid: &Sid) -> Option<String> {
+    ns_map.decode_sid(sid)
 }
 
 /// Resolve `sh:class` membership against a cross-ledger model ledger `M`.

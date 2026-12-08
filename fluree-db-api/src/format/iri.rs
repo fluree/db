@@ -7,7 +7,7 @@
 //! the query's `@context`, a short prefix is auto-derived from the namespace
 //! URI so that every IRI in the database gets a compact display form.
 
-use fluree_db_core::Sid;
+use fluree_db_core::{NamespaceTable, Sid};
 use fluree_db_query::binding::Binding;
 use fluree_graph_json_ld::{ContextCompactor, ParsedContext};
 use fluree_vocab::namespaces;
@@ -38,7 +38,7 @@ pub struct IriCompactor {
     ///
     /// Shared (not cloned) from the snapshot so building a compactor per query
     /// is a refcount bump, not a deep copy of the whole namespace table.
-    namespace_codes: Arc<HashMap<u16, String>>,
+    namespace_codes: Arc<NamespaceTable>,
 
     /// Parsed @context from the query (for advanced access / @reverse lookups)
     context: ParsedContext,
@@ -124,7 +124,7 @@ impl IriCompactor {
     /// the context, a short prefix is auto-derived from the namespace URI — but
     /// that table is built lazily on first display use (see `fallback_prefixes`),
     /// so constructing a compactor for a query is independent of DB namespace count.
-    pub fn new(namespace_codes: Arc<HashMap<u16, String>>, context: &ParsedContext) -> Self {
+    pub fn new(namespace_codes: Arc<NamespaceTable>, context: &ParsedContext) -> Self {
         let compactor = ContextCompactor::new(context);
         let reverse_terms = build_reverse_terms(context);
         Self {
@@ -142,7 +142,7 @@ impl IriCompactor {
     ///
     /// No fallback prefixes are generated — IRIs come through uncompacted.
     /// Use `new()` with a `ParsedContext` to enable compaction.
-    pub fn from_namespaces(namespace_codes: Arc<HashMap<u16, String>>) -> Self {
+    pub fn from_namespaces(namespace_codes: Arc<NamespaceTable>) -> Self {
         let default_ctx = ParsedContext::default();
         let compactor = ContextCompactor::new(&default_ctx);
         Self {
@@ -244,7 +244,7 @@ impl IriCompactor {
         }
         let prefix = self
             .namespace_codes
-            .get(&sid.namespace_code)
+            .prefix(sid.namespace_code)
             .ok_or(FormatError::UnknownNamespace(sid.namespace_code))?;
         Ok(format!("{}{}", prefix, sid.name))
     }
@@ -261,7 +261,7 @@ impl IriCompactor {
         }
         let prefix = self
             .namespace_codes
-            .get(&sid.namespace_code)
+            .prefix(sid.namespace_code)
             .ok_or(FormatError::UnknownNamespace(sid.namespace_code))?;
         if prefix.is_empty() {
             return Ok(std::sync::Arc::clone(&sid.name));
@@ -287,8 +287,8 @@ impl IriCompactor {
             return Ok(None);
         }
         self.namespace_codes
-            .get(&sid.namespace_code)
-            .map(|p| Some(p.as_str()))
+            .prefix(sid.namespace_code)
+            .map(Some)
             .ok_or(FormatError::UnknownNamespace(sid.namespace_code))
     }
 
@@ -413,8 +413,8 @@ impl IriCompactor {
     pub fn try_encode_iri(&self, iri: &str) -> Option<Sid> {
         // Try each namespace prefix (longest match wins)
         let mut best: Option<(u16, &str, usize)> = None;
-        for (&code, prefix) in self.namespace_codes.iter() {
-            if iri.starts_with(prefix.as_str()) && prefix.len() > best.map_or(0, |b| b.2) {
+        for (code, prefix) in self.namespace_codes.iter() {
+            if iri.starts_with(prefix) && prefix.len() > best.map_or(0, |b| b.2) {
                 let local = &iri[prefix.len()..];
                 best = Some((code, local, prefix.len()));
             }
@@ -424,7 +424,7 @@ impl IriCompactor {
 
     /// Check if a namespace code is registered
     pub fn has_namespace(&self, code: u16) -> bool {
-        self.namespace_codes.contains_key(&code)
+        self.namespace_codes.contains_code(code)
     }
 
     /// Get the ParsedContext (for advanced use)
@@ -508,7 +508,7 @@ fn build_reverse_terms(context: &ParsedContext) -> HashMap<String, String> {
 ///
 /// Returns entries sorted longest-first for greedy matching.
 fn build_fallback_prefixes(
-    namespace_codes: &HashMap<u16, String>,
+    namespace_codes: &NamespaceTable,
     context: &ParsedContext,
 ) -> Vec<(String, String)> {
     // Only auto-derive when the context is non-empty — if the user/query
@@ -551,7 +551,7 @@ fn build_fallback_prefixes(
             continue;
         }
         // Skip if the context already covers this namespace.
-        if covered.contains(ns_iri.as_str()) {
+        if covered.contains(ns_iri) {
             continue;
         }
 
@@ -575,7 +575,7 @@ fn build_fallback_prefixes(
         };
 
         used_names.insert(name.clone());
-        fallbacks.push((ns_iri.clone(), name));
+        fallbacks.push((ns_iri.to_string(), name));
     }
 
     // Sort longest-first for greedy matching (most specific prefix wins).
@@ -628,20 +628,30 @@ fn derive_prefix_name(ns_iri: &str) -> String {
     name
 }
 
+/// A shared namespace table of `codes`, for a test's compactor.
+#[cfg(test)]
+pub(crate) fn test_table(codes: HashMap<u16, String>) -> Arc<NamespaceTable> {
+    Arc::new(NamespaceTable::from_code_map(&codes, Default::default()).unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fluree_vocab::{rdf, xsd};
     use serde_json::json;
 
-    fn make_test_namespaces() -> HashMap<u16, String> {
+    fn table(codes: HashMap<u16, String>) -> NamespaceTable {
+        NamespaceTable::from_code_map(&codes, Default::default()).unwrap()
+    }
+
+    fn make_test_namespaces() -> NamespaceTable {
         let mut map = HashMap::new();
         map.insert(0, String::new());
         map.insert(2, xsd::NS.to_string());
         map.insert(3, rdf::NS.to_string());
         map.insert(17, "http://schema.org/".to_string());
         map.insert(100, "http://example.org/".to_string());
-        map
+        table(map)
     }
 
     fn make_test_context() -> ParsedContext {
@@ -752,7 +762,7 @@ mod tests {
         )
         .unwrap();
 
-        let compactor = IriCompactor::new(Arc::new(namespaces), &context);
+        let compactor = IriCompactor::new(Arc::new(table(namespaces)), &context);
 
         // Context prefix works via standard method
         assert_eq!(
@@ -786,7 +796,7 @@ mod tests {
 
         // Need a non-empty context to trigger fallback generation
         let context = ParsedContext::parse(None, &json!({"ex": "http://example.org/"})).unwrap();
-        let compactor = IriCompactor::new(Arc::new(namespaces), &context);
+        let compactor = IriCompactor::new(Arc::new(table(namespaces)), &context);
 
         // Both derive "foo", but one should get "foo" and the other "foo2"
         let a = compactor.compact_for_display("http://a.org/foo/bar");
@@ -816,7 +826,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let compactor = IriCompactor::new(Arc::new(namespaces), &context);
+        let compactor = IriCompactor::new(Arc::new(table(namespaces)), &context);
 
         // SID under @vocab: the @id path must NOT collapse it to the bare term.
         let summer = Sid::new(100, "summer"); // http://example.org/lists/summer
@@ -854,7 +864,7 @@ mod tests {
         // Context DECLARES edw: (as a SPARQL PREFIX / @context would).
         let context =
             ParsedContext::parse(None, &json!({ "edw": "http://ns.fluree.dev/edw#" })).unwrap();
-        let compactor = IriCompactor::new(Arc::new(namespaces), &context);
+        let compactor = IriCompactor::new(Arc::new(table(namespaces)), &context);
 
         assert_eq!(
             compactor.compact_id_iri("http://ns.fluree.dev/edw#name"),
@@ -980,7 +990,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let compactor = IriCompactor::new(Arc::new(namespaces), &context);
+        let compactor = IriCompactor::new(Arc::new(table(namespaces)), &context);
 
         let under_base = Sid::new(100, "alice"); // https://flur.ee/base/alice
         let under_vocab = Sid::new(101, "bob"); //  https://flur.ee/vocab/bob

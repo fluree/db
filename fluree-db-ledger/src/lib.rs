@@ -1088,21 +1088,21 @@ impl LedgerState {
             if old_codes.len() != merged_snapshot.namespaces().len() {
                 let new_max = merged_snapshot
                     .namespaces()
-                    .keys()
-                    .copied()
+                    .iter()
+                    .map(|(code, _)| code)
                     .max()
                     .unwrap_or(0);
-                for (code, prefix) in old_codes {
-                    if *code > new_max && !merged_snapshot.namespaces().contains_key(code) {
-                        merged_snapshot.insert_namespace_code(*code, prefix.clone())?;
+                for (code, prefix) in old_codes.iter() {
+                    if code > new_max && !merged_snapshot.namespaces().contains_code(code) {
+                        merged_snapshot.insert_namespace_code(code, prefix.to_string())?;
                     }
                 }
                 // A table that still disagrees carries codes below the
                 // new maximum; take the slow path once rather than lose them.
                 if merged_snapshot.namespaces().len() != old_codes.len() {
-                    for (code, prefix) in old_codes {
-                        if !merged_snapshot.namespaces().contains_key(code) {
-                            merged_snapshot.insert_namespace_code(*code, prefix.clone())?;
+                    for (code, prefix) in old_codes.iter() {
+                        if !merged_snapshot.namespaces().contains_code(code) {
+                            merged_snapshot.insert_namespace_code(code, prefix.to_string())?;
                         }
                     }
                 }
@@ -1993,7 +1993,7 @@ mod tests {
             .insert_namespace_code(100, "http://example.org/again/".to_string())
             .unwrap();
         assert!(!state.apply_loaded_db(again, Some(&root_a), 0).unwrap());
-        assert!(state.snapshot.namespaces().get(&100).is_none());
+        assert!(state.snapshot.namespaces().prefix(100).is_none());
 
         let mut replacement = indexed();
         replacement
@@ -2009,7 +2009,7 @@ mod tests {
         assert!(!state.apply_loaded_db(indexed(), Some(&root_a), 0).unwrap());
         assert_eq!(state.head_index_id, Some(root_b));
         assert_eq!(
-            state.snapshot.namespaces().get(&100).map(String::as_str),
+            state.snapshot.namespaces().prefix(100),
             Some("http://example.org/replacement/")
         );
         assert_eq!((state.index_t(), state.t()), (1, 2));
@@ -2372,8 +2372,8 @@ mod tests {
 
         // Namespace code should be in snapshot
         assert_eq!(
-            state.snapshot.namespaces().get(&100),
-            Some(&"http://example.org/ns/".to_string())
+            state.snapshot.namespaces().prefix(100),
+            Some("http://example.org/ns/")
         );
         // Graph should be registered
         assert!(state
@@ -2528,8 +2528,8 @@ mod tests {
         // Key assertion: namespace code 100 must be preserved because
         // remaining novelty (t=2) may reference subjects/predicates using it
         assert_eq!(
-            state.snapshot.namespaces().get(&100),
-            Some(&"http://example.org/ns/".to_string()),
+            state.snapshot.namespaces().prefix(100),
+            Some("http://example.org/ns/"),
             "namespace code from post-index commit should be preserved"
         );
     }
@@ -2631,7 +2631,7 @@ mod tests {
         // Old namespace code 200 should NOT be carried forward since
         // there's no remaining novelty that needs it
         assert!(
-            !state.snapshot.namespaces().contains_key(&200),
+            !state.snapshot.namespaces().contains_code(200),
             "old namespace codes should not leak into new snapshot when novelty is empty"
         );
     }

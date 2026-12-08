@@ -1049,7 +1049,7 @@ mod tests {
         let mut ns = std::collections::HashMap::new();
         ns.insert(2u16, "http://www.w3.org/2001/XMLSchema#".to_string());
         ns.insert(100u16, "http://example.org/".to_string());
-        IriCompactor::from_namespaces(Arc::new(ns))
+        IriCompactor::from_namespaces(crate::format::iri::test_table(ns))
     }
 
     /// Build an `n`-row `QueryResult` for one of the data shapes.

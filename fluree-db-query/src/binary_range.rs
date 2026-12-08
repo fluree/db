@@ -316,7 +316,7 @@ pub struct BinaryRangeProvider {
     store: Arc<BinaryIndexStore>,
     dict_novelty: Arc<DictNovelty>,
     runtime_small_dicts: Arc<RuntimeSmallDicts>,
-    namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
+    namespace_codes_fallback: Option<Arc<fluree_db_core::NamespaceTable>>,
 }
 
 impl BinaryRangeProvider {
@@ -324,7 +324,7 @@ impl BinaryRangeProvider {
         store: Arc<BinaryIndexStore>,
         dict_novelty: Arc<DictNovelty>,
         runtime_small_dicts: Arc<RuntimeSmallDicts>,
-        namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
+        namespace_codes_fallback: Option<Arc<fluree_db_core::NamespaceTable>>,
     ) -> Self {
         Self {
             store,
@@ -1480,7 +1480,7 @@ fn binary_range_bounded_v3(
     store: &Arc<BinaryIndexStore>,
     dict_novelty: &Arc<DictNovelty>,
     runtime_small_dicts: &Arc<RuntimeSmallDicts>,
-    namespace_codes_fallback: &Option<Arc<HashMap<u16, String>>>,
+    namespace_codes_fallback: &Option<Arc<fluree_db_core::NamespaceTable>>,
     g_id: GraphId,
     index: IndexType,
     start_bound: &Flake,

@@ -112,11 +112,12 @@ async fn constant_overflow_iris_match_in_novelty_and_the_index() {
         ledger
             .snapshot
             .namespaces()
-            .contains_key(&(namespaces::OVERFLOW - 1))
-            && !ledger
+            .contains_code(namespaces::OVERFLOW - 1)
+            && ledger
                 .snapshot
-                .namespace_reverse()
-                .contains_key("http://new.example/"),
+                .namespaces()
+                .code("http://new.example/")
+                .is_none(),
         "the fixture must fill the namespace table before its IRIs"
     );
 

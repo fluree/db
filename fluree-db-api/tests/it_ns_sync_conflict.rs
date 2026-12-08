@@ -78,11 +78,10 @@ async fn reload_detects_forward_namespace_conflict() {
 
     // Find the "ex" namespace code in the snapshot.
     let ex_prefix = "http://example.org/ns/";
-    let (&ex_code, _) = ledger
+    let ex_code = ledger
         .snapshot
         .namespaces()
-        .iter()
-        .find(|(_, p)| p.as_str() == ex_prefix)
+        .code(ex_prefix)
         .expect("expected ex: namespace in snapshot");
 
     // Now, manually create a new Fluree from disk to trigger a fresh reload,
@@ -114,7 +113,7 @@ async fn reload_detects_forward_namespace_conflict() {
     );
 
     // Verify all snapshot namespaces are present in the store.
-    for (&code, prefix) in ledger_reloaded.snapshot.namespaces() {
+    for (code, prefix) in ledger_reloaded.snapshot.namespaces().iter() {
         if let Some(store_p) = store_ref.namespace_codes().get(&code) {
             assert_eq!(
                 store_p, prefix,
@@ -148,7 +147,7 @@ async fn reload_after_index_preserves_namespace_consistency() {
 
     // Every namespace in the store should match the snapshot.
     for (code, store_prefix) in store_ref.namespace_codes() {
-        if let Some(snap_prefix) = ledger.snapshot.namespaces().get(code) {
+        if let Some(snap_prefix) = ledger.snapshot.namespaces().prefix(*code) {
             assert_eq!(
                 store_prefix, snap_prefix,
                 "code {code}: store={store_prefix:?} snapshot={snap_prefix:?}"

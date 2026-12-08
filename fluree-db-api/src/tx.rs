@@ -1152,7 +1152,7 @@ impl CrossLedgerShapesModel {
     /// into the model's term space.
     pub(crate) fn membership<'a>(
         &'a self,
-        data_ns_map: &'a HashMap<u16, String>,
+        data_ns_map: &'a fluree_db_core::NamespaceTable,
     ) -> fluree_db_shacl::CrossLedgerMembership<'a> {
         fluree_db_shacl::CrossLedgerMembership {
             model_db: fluree_db_core::GraphDbRef::new(
@@ -1172,18 +1172,6 @@ impl CrossLedgerShapesModel {
             _ => None,
         }
     }
-}
-
-/// Namespace code → IRI prefix for every code `ns_registry` knows, including
-/// codes the transaction allocated — which the staged base snapshot alone
-/// cannot decode.
-#[cfg(feature = "shacl")]
-pub(crate) fn namespace_prefix_map(ns_registry: &NamespaceRegistry) -> HashMap<u16, String> {
-    ns_registry
-        .all_codes()
-        .into_iter()
-        .filter_map(|code| ns_registry.get_prefix(code).map(|p| (code, p.to_string())))
-        .collect()
 }
 
 /// Resolve a cross-ledger `f:shapesSource` (if the config carries one) and
@@ -1617,15 +1605,12 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     // Cross-ledger `sh:class` value-sets: the model's shapes graph (where the
     // controlled vocabulary lives alongside the shapes) is consulted on
     // demand after a local membership miss, translating D's Sids through the
-    // staged namespace map.
-    let model_ns_map = shapes_model
-        .as_ref()
-        .and(ctx.staged_ns)
-        .map(namespace_prefix_map);
+    // staged registry's table, which holds the codes the transaction
+    // allocated beside the snapshot's.
     let cross_ledger_membership = shapes_model
         .as_ref()
-        .zip(model_ns_map.as_ref())
-        .map(|(model, ns_map)| model.membership(ns_map));
+        .zip(ctx.staged_ns)
+        .map(|(model, staged_ns)| model.membership(staged_ns.table()));
 
     // Current (novelty-aware) RDFS hierarchy: subclass targeting must see
     // relations committed since the last index build. Cached on the ledger
@@ -1950,18 +1935,15 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
 fn violation_namespaces(
     view: &StagedLedger,
     ctx: &StagedShaclContext<'_>,
-) -> std::sync::Arc<std::collections::HashMap<u16, String>> {
+) -> std::sync::Arc<fluree_db_core::NamespaceTable> {
     let base = view.base().snapshot.shared_namespaces();
     match ctx.uncommitted_namespaces {
-        Some(uncommitted) if !uncommitted.is_empty() => {
-            let mut merged = (*base).clone();
-            merged.extend(
-                uncommitted
-                    .iter()
-                    .map(|(code, prefix)| (*code, prefix.clone())),
-            );
-            std::sync::Arc::new(merged)
-        }
+        // A namespace that contradicts the snapshot's names nothing the
+        // snapshot can report; its identifiers keep their codes.
+        Some(uncommitted) if !uncommitted.is_empty() => base
+            .extended(uncommitted)
+            .map(std::sync::Arc::new)
+            .unwrap_or(base),
         _ => base,
     }
 }
