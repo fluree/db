@@ -1607,19 +1607,69 @@ impl<'a> ExecutionContext<'a> {
 
     /// Whether this scope reads exactly one graph through its binary index
     /// ([`ScopeKind::reads_one_graph_index`]: one graph, a store attached, and
-    /// a dataset that does not span ledgers), which the planner answers too.
+    /// bindings in the terms of the store's ledger,
+    /// [`Self::holds_primary_terms`]), which the planner answers too.
     /// Individual call sites may layer additional conditions (e.g.
     /// `to_t >= base_t`).
     pub fn has_binary_store(&self) -> bool {
         self.scope_kind().reads_one_graph_index(
             self.binary_store.is_some(),
-            self.dataset.is_some_and(DataSet::spans_multiple_ledgers),
+            crate::index_scope::ScopeTerms::of(self.holds_primary_terms()),
         )
     }
 
+    /// Whether a namespace-neutral term (an `IriMatch`) that reaches this
+    /// scope is brought into the primary ledger's terms
+    /// (`dataset_operator::into_primary_terms`): a scope that holds them
+    /// ([`Self::holds_primary_terms`]) in a dataset that spans ledgers. A
+    /// producer of such terms there (a search hit, a `GRAPH` or `SERVICE`
+    /// body over another ledger) hands them on that way.
+    pub fn takes_neutral_terms_home(&self) -> bool {
+        self.dataset.is_some_and(DataSet::spans_multiple_ledgers) && self.holds_primary_terms()
+    }
+
+    /// Whether this scope's bindings are the primary ledger's own terms: its
+    /// `Sid`s, and the ids of the store this context reads it through. The
+    /// other form is namespace-neutral: every reference an `IriMatch`, which
+    /// carries its IRI and the ledger it came from.
+    ///
+    /// Always outside a dataset that spans ledgers. Inside one, a scope holds
+    /// the primary's terms when it reads only graphs of the primary's ledger,
+    /// through the primary's store, and no enclosing scope made it neutral
+    /// (`scan_provenance_ledger`, armed by every `GRAPH` body of such a
+    /// dataset and by a `SERVICE` body over another ledger): the default
+    /// graph of such a dataset when it is the primary ledger's alone, which
+    /// the query path then gives the primary's store. Patterns and
+    /// expressions are coded in the primary's terms, so no other ledger's
+    /// scope can hold its own: a scope over another ledger is neutral, its
+    /// rows are stamped on the way in (`dataset_operator::stamp_seed_row`)
+    /// and brought back into these terms on the way out
+    /// (`dataset_operator::into_primary_terms`).
+    pub fn holds_primary_terms(&self) -> bool {
+        let Some(ds) = self.dataset else {
+            return true;
+        };
+        if !ds.spans_multiple_ledgers() {
+            return true;
+        }
+        if self.scan_provenance_ledger.is_some() || self.binary_store.is_none() {
+            return false;
+        }
+        let primary = self.original_snapshot.ledger_id.as_str();
+        let of_primary = |g: &crate::dataset::GraphRef<'_>| g.ledger_id.as_ref() == primary;
+        match &self.active_graph {
+            ActiveGraph::Default => {
+                let members = ds.default_graphs();
+                !members.is_empty() && members.iter().all(of_primary)
+            }
+            ActiveGraph::Named(iri) => ds.named_graph(iri).is_some_and(of_primary),
+        }
+    }
+
     /// What this scope reads through the ledger's binary index, or `None`
-    /// where no index lane may run: no store attached, a dataset that spans
-    /// ledgers, a history range, a view policy that filters, or a default
+    /// where no index lane may run: no store attached, a scope whose bindings
+    /// are not the store's ledger's terms ([`Self::holds_primary_terms`]: a
+    /// scope over another ledger of a dataset that spans ledgers), a history range, a view policy that filters, or a default
     /// graph whose members are not all read through this context's store and
     /// dictionary novelty, or not all in trees of their own (pooled).
     ///
@@ -1649,7 +1699,7 @@ impl<'a> ExecutionContext<'a> {
         }
         match self.scope_kind() {
             ScopeKind::One => {
-                if self.dataset.is_some_and(DataSet::spans_multiple_ledgers) {
+                if !self.holds_primary_terms() {
                     return None;
                 }
                 Some(IndexScope::One(IndexMember::new(

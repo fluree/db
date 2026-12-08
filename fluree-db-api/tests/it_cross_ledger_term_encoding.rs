@@ -53,7 +53,8 @@ async fn seed() -> MemoryFluree {
         &format!(
             "@prefix b: <{B}> .
              b:b1 b:tag \"t1\" ; b:rank 11 ; b:note \"n1\" ; b:near b:b2 ; b:title \"rust guide\" .
-             b:b2 b:tag \"t2\" ; b:rank 12 ; b:note \"n2\" ; b:near b:b1 ; b:title \"rust notes\" ."
+             b:b2 b:tag \"t2\" ; b:rank 12 ; b:note \"n2\" ; b:near b:b1 ; b:title \"rust notes\" .
+             b:b2 b:far b:lone ."
         ),
     )
     .await;
@@ -329,5 +330,153 @@ async fn a_search_hit_from_another_ledger_joins_by_iri() {
                 "indexed {indexed}: {from}"
             );
         }
+    }
+}
+
+/// A term a block over the other ledger binds meets the default graph's terms
+/// wherever the two are compared: grouped, deduplicated, filtered, joined by
+/// a VALUES, an OPTIONAL or a MINUS, copied by a BIND, and read as a string.
+/// Once the default graph is read through its own index its rows bind its own
+/// ids, and the block's rows reach it from a ledger that codes the namespace
+/// differently: each surface must meet the two by IRI, never by the other
+/// ledger's code (which names `alpha`'s decoys here).
+#[tokio::test]
+async fn terms_a_block_binds_meet_the_default_graph_by_iri() {
+    let checks = vec![
+        (
+            "rows of both scopes grouped",
+            dataset(
+                &format!("{{ ?s b:tag ?t }} UNION {{ GRAPH <{BETA}> {{ ?s b:tag ?t }} }}"),
+                "?s (COUNT(?t) AS ?n)",
+            ) + " GROUP BY ?s",
+            table(&[&["b:b1", "2"], &["b:b2", "2"]]),
+        ),
+        (
+            "rows of both scopes deduplicated",
+            dataset(
+                &format!("{{ ?s b:tag ?t }} UNION {{ GRAPH <{BETA}> {{ ?s b:rank ?r }} }}"),
+                "?s",
+            ) + " GROUP BY ?s",
+            table(&[&["b:b1"], &["b:b2"]]),
+        ),
+        (
+            "a filter comparing terms of both scopes",
+            dataset(
+                &format!("?x b:kind ?k . GRAPH <{BETA}> {{ ?y b:rank ?r }} FILTER(?x = ?y)"),
+                "?x ?k ?r",
+            ),
+            table(&[&["b:b1", "1", "11"], &["b:b2", "2", "12"]]),
+        ),
+        (
+            "a VALUES over a block's subjects",
+            dataset(
+                &format!("GRAPH <{BETA}> {{ ?s b:rank ?r }} VALUES ?s {{ b:b2 a:b2 }}"),
+                "?s ?r",
+            ),
+            table(&[&["b:b2", "12"]]),
+        ),
+        (
+            "an OPTIONAL block",
+            dataset(
+                &format!("?s b:kind ?k OPTIONAL {{ GRAPH <{BETA}> {{ ?s b:near ?o }} }}"),
+                "?s ?k ?o",
+            ),
+            table(&[&["b:b1", "1", "b:b2"], &["b:b2", "2", "b:b1"]]),
+        ),
+        (
+            "a default pattern on an OPTIONAL block's object",
+            dataset(
+                &format!(
+                    "?s b:kind ?k OPTIONAL {{ GRAPH <{BETA}> {{ ?s b:near ?o }} }} ?o b:note ?n"
+                ),
+                "?s ?o ?n",
+            ),
+            table(&[&["b:b1", "b:b2", "an2"], &["b:b2", "b:b1", "an1"]]),
+        ),
+        (
+            "a MINUS of a block",
+            dataset(
+                &format!("?s b:kind ?k MINUS {{ GRAPH <{BETA}> {{ ?s b:near b:b1 }} }}"),
+                "?s ?k",
+            ),
+            table(&[&["b:b1", "1"]]),
+        ),
+        (
+            "a BIND copying a block's term out",
+            dataset(
+                &format!("GRAPH <{BETA}> {{ ?s b:near ?o BIND(?o AS ?p) }} ?p b:tag ?t"),
+                "?s ?p ?t",
+            ),
+            table(&[&["b:b1", "b:b2", "a2"], &["b:b2", "b:b1", "a1"]]),
+        ),
+        (
+            "a block's subject as a string",
+            dataset(
+                &format!("GRAPH <{BETA}> {{ ?s b:rank ?r }} BIND(STR(?s) AS ?str)"),
+                "?str ?r",
+            ),
+            table(&[&["b:b1", "11"], &["b:b2", "12"]]),
+        ),
+        (
+            "an EXISTS over a block, from the default graph",
+            dataset(
+                &format!(
+                    "?s b:note ?n FILTER EXISTS {{ GRAPH <{BETA}> {{ ?s b:near ?o . ?o b:rank 12 }} }}"
+                ),
+                "?s ?n",
+            ),
+            table(&[&["b:b1", "an1"]]),
+        ),
+        (
+            "a block's object grouped with the default graph's",
+            dataset(
+                &format!("{{ ?s a:near ?o }} UNION {{ GRAPH <{BETA}> {{ ?s b:near ?o }} }}"),
+                "?o (COUNT(?s) AS ?n)",
+            ) + " GROUP BY ?o",
+            table(&[&["a:b2", "1"], &["b:b1", "1"], &["b:b2", "1"]]),
+        ),
+    ];
+    each_state(&checks).await;
+}
+
+/// An IRI only the other ledger holds meets the default graph's constant for
+/// it: a block over that ledger binds it, a VALUES in the default graph names
+/// it, and grouping or joining the two finds one term. Over the indexed
+/// ledgers the default graph holds the primary's terms and the block's IRI is
+/// brought into them as it leaves (`into_primary_terms`), which the constant
+/// is coded in; the base answered two groups.
+///
+/// Indexed only: over an unindexed primary the default graph still holds
+/// namespace-neutral terms, where the VALUES constant stays the primary's
+/// code beside the block's IRI and the two group apart, as before this
+/// change.
+#[tokio::test]
+async fn an_iri_only_another_ledger_holds_meets_its_default_graph_constant() {
+    let checks = vec![
+        (
+            "an IRI only the other ledger holds, grouped with its constant",
+            dataset(
+                &format!(
+                    "{{ VALUES ?x {{ b:lone }} }} UNION {{ GRAPH <{BETA}> {{ ?s b:far ?x }} }}"
+                ),
+                "?x (COUNT(*) AS ?n)",
+            ) + " GROUP BY ?x",
+            table(&[&["b:lone", "2"]]),
+        ),
+        (
+            "an IRI only the other ledger holds, joined with its constant",
+            dataset(
+                &format!("GRAPH <{BETA}> {{ ?s b:far ?x }} VALUES ?x {{ b:lone }}"),
+                "?s ?x",
+            ),
+            table(&[&["b:b2", "b:lone"]]),
+        ),
+    ];
+    let fluree = seed().await;
+    build_and_publish_index(&fluree, ALPHA).await;
+    build_and_publish_index(&fluree, BETA).await;
+    for (what, sparql, expected) in &checks {
+        let got = rows(&fluree, sparql).await;
+        assert_eq!(got.as_ref(), Ok(expected), "{what}\n{sparql}");
     }
 }

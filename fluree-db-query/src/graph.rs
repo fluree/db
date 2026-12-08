@@ -430,41 +430,15 @@ impl GraphOperator {
         graph_iri: Arc<str>,
         bind_graph_var: Option<VarId>,
     ) -> Result<()> {
-        // Switch to the named graph context
-        let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
+        // Cross-ledger provenance for GRAPH patterns (see `stamp_ledger_of`).
+        let stamp_ledger_id = stamp_ledger_of(ctx, &graph_iri);
+        // The scans inside already stamp (the dataset spans ledgers), but a
+        // BIND-minted term, a VALUES cell, and a property path do not unless
+        // the context arms it — and each of those lands next to stamped scan
+        // output, where a raw `Sid` never unifies. Same machinery as the
+        // cross-ledger SERVICE path.
+        let graph_ctx = graph_scope(ctx, &graph_iri, stamp_ledger_id.as_ref(), true);
         crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
-
-        // Cross-ledger provenance for GRAPH patterns.
-        //
-        // Inside a `GRAPH <iri> { .. }` scope only one graph is active, so the
-        // inner `DatasetOperator`'s multi-ledger check (which compares the
-        // *active* graphs) is always false and it never stamps. The inner scan
-        // therefore emits plain `Binding::Sid` values encoded against this
-        // graph's namespace table. If the surrounding dataset spans multiple
-        // ledgers, those SIDs would later be decoded against the formatter's
-        // primary view (a different ledger), silently mis-decoding the IRI.
-        //
-        // When the dataset is multi-ledger, stamp inner results with this
-        // graph's home ledger so they carry `Binding::IriMatch` provenance —
-        // matching what `DatasetOperator` produces for the union (non-GRAPH)
-        // path. Forcing eager materialization makes the inner scan resolve
-        // `Binding::Sid` rather than late-materialized `Binding::EncodedSid`,
-        // which `stamp_provenance` cannot decode without the binary store.
-        let stamp_ledger_id: Option<Arc<str>> = match &ctx.dataset {
-            Some(ds) if ds.spans_multiple_ledgers() => ds
-                .named_graph(graph_iri.as_ref())
-                .map(|g| Arc::clone(&g.ledger_id)),
-            _ => None,
-        };
-        if let Some(ledger_id) = &stamp_ledger_id {
-            graph_ctx.eager_materialization = true;
-            // The scans inside already stamp (the dataset spans ledgers), but
-            // a BIND-minted term, a VALUES cell, and a property path do not
-            // unless the context arms it — and each of those lands next to
-            // stamped scan output, where a raw `Sid` never unifies. Same
-            // machinery as the cross-ledger SERVICE path.
-            graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
-        }
 
         // Check if this graph is backed by an R2RML mapping.
         // Prefer the precomputed set (populated in runner.rs from the query's
@@ -628,18 +602,9 @@ impl GraphOperator {
         parent_batch: &Batch,
         graph_iri: Arc<str>,
     ) -> Result<()> {
-        let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
+        let stamp_ledger_id = stamp_ledger_of(ctx, &graph_iri);
+        let graph_ctx = graph_scope(ctx, &graph_iri, stamp_ledger_id.as_ref(), false);
         crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
-
-        let stamp_ledger_id: Option<Arc<str>> = match &ctx.dataset {
-            Some(ds) if ds.spans_multiple_ledgers() => ds
-                .named_graph(graph_iri.as_ref())
-                .map(|g| Arc::clone(&g.ledger_id)),
-            _ => None,
-        };
-        if stamp_ledger_id.is_some() {
-            graph_ctx.eager_materialization = true;
-        }
 
         let mapping = r2rml_mapping_for_rewrite(ctx, &graph_iri).await?;
         let rewrite_result = rewrite_patterns_for_r2rml_source(
@@ -721,13 +686,12 @@ impl GraphOperator {
             let Some(st) = self.stream.as_mut() else {
                 return Ok(None);
             };
-            let mut graph_ctx = ctx.with_active_graph(st.graph_iri.clone());
-            if let Some(ledger_id) = &st.stamp_ledger_id {
-                graph_ctx.eager_materialization = true;
-                if st.arm_scan_provenance {
-                    graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
-                }
-            }
+            let graph_ctx = graph_scope(
+                ctx,
+                &st.graph_iri,
+                st.stamp_ledger_id.as_ref(),
+                st.arm_scan_provenance,
+            );
             let mem_before = graph_ctx.mem_used();
             let next = st.inner.next_batch(&graph_ctx).await;
             st.charged += graph_ctx.mem_used() as isize - mem_before as isize;
@@ -751,8 +715,18 @@ impl GraphOperator {
                 None => batch,
             };
             // Only the columns this scope binds leave through the crossing; the
-            // parent columns keep the outer graph's handles.
+            // parent columns keep the outer graph's handles. A neutral scope's
+            // columns leaving for a scope that holds the primary ledger's own
+            // terms are brought into them.
             let crossing = &st.crossing;
+            let into_outer_terms = st.stamp_ledger_id.is_some() && ctx.takes_neutral_terms_home();
+            let leave = |col: Vec<Binding>| -> Vec<Binding> {
+                if into_outer_terms {
+                    crate::dataset_operator::column_into_primary_terms(col, ctx)
+                } else {
+                    col
+                }
+            };
             let out = match &st.parent_row {
                 // Batched: the inner output already carries the parent columns
                 // (threaded through the multi-row seed) plus the new vars.
@@ -760,7 +734,14 @@ impl GraphOperator {
                     if self.schema.is_empty() {
                         return Ok(Some(Batch::empty_schema_with_len(batch.len())));
                     }
-                    crossing.leave_batch(batch, &self.schema, parent_len)?
+                    let out = crossing.leave_batch(batch, &self.schema, parent_len)?;
+                    if into_outer_terms {
+                        let (schema, columns, len) = out.into_parts();
+                        let columns = columns.into_iter().map(leave).collect();
+                        Batch::from_parts(schema, columns, len)?
+                    } else {
+                        out
+                    }
                 }
                 // Per row: each inner solution joins the parent row.
                 Some(parent_row) => {
@@ -818,7 +799,7 @@ impl GraphOperator {
                                 vec![Binding::iri(st.graph_iri.clone()); kept.len()]
                             } else {
                                 match batch.column(*var) {
-                                    Some(col) => crossing.leave_column(col, Some(&kept))?,
+                                    Some(col) => leave(crossing.leave_column(col, Some(&kept))?),
                                     None => vec![Binding::Unbound; kept.len()],
                                 }
                             })
@@ -830,6 +811,49 @@ impl GraphOperator {
             return Ok(Some(out));
         }
     }
+}
+
+/// The ledger a `GRAPH` scope over `graph_iri` stamps its rows with: the
+/// ledger of that named graph, when the dataset spans ledgers.
+///
+/// Inside a `GRAPH <iri> { .. }` scope only one graph is active, so the inner
+/// `DatasetOperator`'s check of the *active* graphs never asks it to stamp,
+/// and a scan there would emit `Binding::Sid`s coded in that graph's ledger,
+/// which a reader outside decodes in the primary's. Stamping the scope's rows
+/// with their ledger makes them `Binding::IriMatch`es, as a union of ledgers'
+/// default graphs makes its members' rows; the scope reads its members
+/// decoded (eager), since `stamp_provenance` cannot decode an encoded id.
+fn stamp_ledger_of(ctx: &ExecutionContext<'_>, graph_iri: &str) -> Option<Arc<str>> {
+    match &ctx.dataset {
+        Some(ds) if ds.spans_multiple_ledgers() => {
+            ds.named_graph(graph_iri).map(|g| Arc::clone(&g.ledger_id))
+        }
+        _ => None,
+    }
+}
+
+/// The context a `GRAPH` scope over `graph_iri` runs in. A scope that stamps
+/// its rows (`stamp_ledger_id`, see [`stamp_ledger_of`]) holds neutral
+/// bindings: it reads its members decoded, through no store of the outer
+/// scope's (whose ids name another ledger's terms), and, when `arm`, stamps
+/// what its own scans and minted terms bind.
+fn graph_scope<'a>(
+    ctx: &ExecutionContext<'a>,
+    graph_iri: &Arc<str>,
+    stamp_ledger_id: Option<&Arc<str>>,
+    arm: bool,
+) -> ExecutionContext<'a> {
+    let mut graph_ctx = ctx.with_active_graph(Arc::clone(graph_iri));
+    if let Some(ledger_id) = stamp_ledger_id {
+        graph_ctx.eager_materialization = true;
+        graph_ctx.binary_store = None;
+        graph_ctx.dict_novelty = None;
+        graph_ctx.namespace_codes_fallback = None;
+        if arm {
+            graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
+        }
+    }
+    graph_ctx
 }
 
 /// The required triple pattern of a GRAPH block that best narrows a probe:

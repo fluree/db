@@ -43,6 +43,29 @@ pub enum ScopeKind {
     None,
 }
 
+/// What a scope's bindings name terms by, for
+/// [`ScopeKind::reads_one_graph_index`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeTerms {
+    /// The ledger whose store the scope reads through: its `Sid`s, and the
+    /// ids of that store.
+    Store,
+    /// Namespace-neutral terms (`IriMatch`): a scope over another ledger of
+    /// a dataset that spans ledgers.
+    Neutral,
+}
+
+impl ScopeTerms {
+    /// [`Self::Store`] when `store_terms`, else [`Self::Neutral`].
+    pub fn of(store_terms: bool) -> Self {
+        if store_terms {
+            ScopeTerms::Store
+        } else {
+            ScopeTerms::Neutral
+        }
+    }
+}
+
 impl ScopeKind {
     /// The kind of the scope whose active graph is `active` over `dataset`
     /// (`None`: no dataset, a ledger's own default graph).
@@ -63,17 +86,18 @@ impl ScopeKind {
     }
 
     /// Whether a scope of this kind reads exactly one graph through that
-    /// graph's binary index: one graph, a store attached (`has_store`), and a
-    /// dataset that does not span ledgers (`spans_ledgers`). A dataset that
-    /// spans ledgers reads every graph, named ones included, through the
-    /// range scan: its bindings carry their ledger, which needs decoded
-    /// terms, so the query path attaches no store to it.
+    /// graph's binary index: one graph, a store attached (`has_store`), and
+    /// bindings in the terms of the store's ledger ([`ScopeTerms::Store`]). In a
+    /// dataset that spans ledgers, only a scope over the primary ledger alone
+    /// holds them (`ExecutionContext::holds_primary_terms`): a scope over
+    /// another ledger carries namespace-neutral bindings, which need decoded
+    /// terms, and reads through the range scan.
     ///
     /// The one definition behind `ExecutionContext::has_binary_store` and
     /// `PlanningContext::reads_one_graph_index`, for a lane that has no
     /// fallback without the index (the geo index search).
-    pub fn reads_one_graph_index(self, has_store: bool, spans_ledgers: bool) -> bool {
-        has_store && self == ScopeKind::One && !spans_ledgers
+    pub fn reads_one_graph_index(self, has_store: bool, terms: ScopeTerms) -> bool {
+        has_store && self == ScopeKind::One && terms == ScopeTerms::Store
     }
 }
 
@@ -261,18 +285,19 @@ mod tests {
         assert_eq!(ScopeKind::of(&default, Some(&ds)), ScopeKind::None);
 
         // One default graph beside another ledger's named graph reads one
-        // graph, as `reads_exactly_one_graph` always said; it has no index to
-        // read it through.
+        // graph, as `reads_exactly_one_graph` always said; whether it reads
+        // it through an index depends on the terms its scope holds.
         let ds = DataSet::new()
             .with_default_graph(graph(&snap, 0, "a:main"))
             .with_named_graph("urn:b", graph(&snap, 0, "b:main"));
         assert_eq!(ScopeKind::of(&default, Some(&ds)), ScopeKind::One);
-        assert!(!ScopeKind::One.reads_one_graph_index(true, ds.spans_multiple_ledgers()));
+        assert!(ScopeKind::One.reads_one_graph_index(true, ScopeTerms::Store));
+        assert!(!ScopeKind::One.reads_one_graph_index(true, ScopeTerms::Neutral));
     }
 
     #[test]
     fn a_planning_context_never_given_its_scope_reads_no_index() {
         assert_eq!(ScopeKind::default(), ScopeKind::None);
-        assert!(!ScopeKind::default().reads_one_graph_index(true, false));
+        assert!(!ScopeKind::default().reads_one_graph_index(true, ScopeTerms::Store));
     }
 }

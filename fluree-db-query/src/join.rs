@@ -4595,10 +4595,24 @@ fn resolve_left_key(
     memo: Option<&mut FxHashMap<Sid, Option<u64>>>,
     binding: &Binding,
 ) -> Option<u64> {
+    let recoded;
     let sid = match binding {
         Binding::EncodedSid { s_id, .. } => return Some(*s_id),
         Binding::Sid { sid, .. } => sid,
-        Binding::IriMatch { primary_sid, .. } => primary_sid,
+        // Coded in the ledger it came from: in another ledger's store, by its
+        // IRI.
+        Binding::IriMatch {
+            iri,
+            primary_sid,
+            ledger_alias,
+        } => {
+            if ledger_alias.as_ref() == ctx.active_snapshot.ledger_id.as_str() {
+                primary_sid
+            } else {
+                recoded = ctx.active_snapshot.encode_iri(iri)?;
+                &recoded
+            }
+        }
         _ => return None,
     };
     let lookup = || {
