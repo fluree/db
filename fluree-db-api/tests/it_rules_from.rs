@@ -1405,6 +1405,130 @@ async fn a_rules_ledgers_policy_is_read_again_where_another_ledger_holds_it() {
     );
 }
 
+/// A pin before a removal took a rule out of R's history is refused as any
+/// read of that rule as of then is, though this instance read (and cached)
+/// those rules before the removal. R's head and a pin at or after it answer,
+/// and so does a pin of a graph's rules when something else was removed.
+#[tokio::test]
+async fn a_pin_that_needs_a_removed_rule_is_refused() {
+    use fluree_db_api::retention::{FactSelector, RemovalRequest};
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/removed-rules:main",
+        "test/rules-from/removed-model:main",
+        "test/rules-from/removed-data:main",
+    );
+    let first = ledgers(&fluree, rules_id, model_id, data_id).await;
+    let head = fluree
+        .insert(
+            fluree.ledger(rules_id).await.expect("load R"),
+            &json!({"@context": {"ex": EX}, "@id": "ex:doc", "ex:note": "n"}),
+        )
+        .await
+        .expect("a note in R")
+        .receipt;
+    let remove = |subject: &str, predicate: &str, graph: Option<&str>| {
+        let request = RemovalRequest {
+            occurrences: vec![],
+            matching: vec![FactSelector {
+                subject: subject.to_string(),
+                predicate: predicate.to_string(),
+                graph: graph.map(str::to_string),
+                object: None,
+            }],
+        };
+        let fluree = &fluree;
+        async move {
+            fluree
+                .remove_occurrences(rules_id, request)
+                .await
+                .expect("remove")
+        }
+    };
+    let at = |t: i64| json!({"rulesFrom": format!("{rules_id}@t:{t}#{RULES_GRAPH}")});
+    for what in ["the rules as of the pin", "and cached"] {
+        let (rows, _) = classes(&fluree, data_id, at(first.t)).await.expect(what);
+        assert_ran_pinned_rules(&rows, what);
+    }
+
+    remove(&format!("{EX}doc"), &format!("{EX}note"), None).await;
+    let (rows, _) = classes(&fluree, data_id, at(first.t))
+        .await
+        .expect("no rule was removed");
+    assert_ran_pinned_rules(&rows, "a note removed");
+    assert!(head.t > first.t);
+
+    remove(
+        &format!("{EX}r1"),
+        "https://ns.flur.ee/db#rule",
+        Some(RULES_GRAPH),
+    )
+    .await;
+    let err = classes(&fluree, data_id, at(first.t))
+        .await
+        .expect_err("a rule removed since the pin");
+    assert_eq!(err.status, 410, "{}", err.error);
+    let now = fluree.ledger(rules_id).await.expect("load R").t();
+    for rules_from in [
+        at(now),
+        json!({"rulesFrom": format!("{rules_id}#{RULES_GRAPH}")}),
+    ] {
+        let (rows, _) = classes(&fluree, data_id, rules_from.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{rules_from}: {} {}", e.status, e.error));
+        assert!(!has(&rows, "ex:bob", "ex:Candidate"), "{rows:?}");
+        assert!(has(&rows, "ex:bob", "ex:SparqlCandidate"), "{rows:?}");
+    }
+}
+
+/// When several instances share a storage root, another can drop R and create
+/// it again under its name while this one holds the old R in its cache. A
+/// `@t:` pin reads the rules R holds there now, not the dropped ledger's at
+/// the same `t`.
+#[tokio::test]
+async fn a_pin_reads_the_ledger_created_again_under_the_name() {
+    let (writer, reader) = crate::support::instances_sharing_storage();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/again-rules:main",
+        "test/rules-from/again-model:main",
+        "test/rules-from/again-data:main",
+    );
+    let first = ledgers(&writer, rules_id, model_id, data_id).await;
+    // The reader holds the old R, past the `t` the new one will reach.
+    store_rules(&writer, rules_id, RULES_GRAPH, vec![rule_r3()], false).await;
+    let at_first = json!({"rulesFrom": format!("{rules_id}@t:{}#{RULES_GRAPH}", first.t)});
+    assert!(cached_t(&reader, rules_id).await > first.t);
+    let (rows, _) = classes(&reader, data_id, at_first.clone())
+        .await
+        .expect("the old R");
+    assert_ran_pinned_rules(&rows, "the old R");
+
+    writer
+        .drop_ledger("test/rules-from/again-rules", fluree_db_api::DropMode::Hard)
+        .await
+        .expect("drop R");
+    let again = store_rules(
+        &writer,
+        rules_id,
+        RULES_GRAPH,
+        vec![account_rule("ex:again", "ex:Again")],
+        true,
+    )
+    .await;
+    assert_eq!(again.t, first.t);
+
+    let (rows, tally) = classes(&reader, data_id, at_first)
+        .await
+        .expect("R as it is now");
+    assert!(has(&rows, "ex:alice", "ex:Again"), "{rows:?}");
+    assert!(!has(&rows, "ex:bob", "ex:Candidate"), "{rows:?}");
+    assert_eq!(
+        tally.rules_source.and_then(|s| s.commit_id),
+        Some(again.commit_id.to_string())
+    );
+}
+
 /// `rulesFrom` lets a caller choose the rules a run reasons with, so it is
 /// admin-only exactly where query-time `rules` are: refused, naming it,
 /// under a non-root view policy and where the ledger's config denies

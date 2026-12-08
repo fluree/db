@@ -2320,7 +2320,9 @@ impl Fluree {
     /// instance, or a graph it does not hold at that `t`, is reported as the
     /// same mistake in a query's own `from` is (404 `NotFound` /
     /// `GraphNotFound`), and a pin raises the time-travel errors a query's
-    /// own pin does. A rule value of another datatype stays a cross-ledger
+    /// own pin does. So does a pin that needs a rule a removal took out of
+    /// the rules ledger's history (410, [`ApiError::HistoryUnavailable`]). A
+    /// rule value of another datatype stays a cross-ledger
     /// failure (`ApiError::CrossLedger`, 502), as for a configured source.
     ///
     /// The rules are read on the caller's behalf, so the caller's view
@@ -2339,6 +2341,24 @@ impl Fluree {
         }
         let at = crate::cross_ledger::rules_from_head(rules_from, ctx).await?;
         self.require_unrestricted_rules_ledger(db, &at).await?;
+        // A read as of a past commit, like any other: refused when it needs a
+        // rule whose occurrence a removal took out. Before the rules are read,
+        // since ones read there earlier may still be cached.
+        if at.before_head {
+            self.refuse_suppressed_history(
+                at.ledger_id.as_str(),
+                crate::retention::suppression::HistoricalRead {
+                    to_t: at.head.t,
+                    from_t: None,
+                    reads: || {
+                        use crate::retention::suppression::{Fact, Reads};
+                        let rule = fluree_vocab::fluree::RULE.to_string();
+                        Reads::Facts(vec![Fact::Of(None, rule)])
+                    },
+                },
+            )
+            .await?;
+        }
         let resolved = crate::cross_ledger::read_rules_from(rules_from, at, ctx).await?;
         let crate::cross_ledger::GovernanceArtifact::Rules(wire) = &resolved.artifact else {
             return Err(crate::error::ApiError::CrossLedger(

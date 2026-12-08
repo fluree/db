@@ -163,6 +163,9 @@ pub(crate) struct RulesFromHead {
     pub(crate) ledger_id: LedgerId,
     pub(crate) head: ModelHead,
     instance: Option<InstanceId>,
+    /// The pin resolved to a commit before the ledger's head, so what is read
+    /// is its history.
+    pub(crate) before_head: bool,
     cacheable: bool,
 }
 
@@ -175,13 +178,13 @@ pub(crate) async fn rules_from_head(
 ) -> crate::error::Result<RulesFromHead> {
     let model = rules_from.ledger().as_str();
     let graph_iri = rules_from.graph_iri();
-    let (ledger_id, head, instance, cacheable) = match rules_from.at() {
+    let (ledger_id, head, instance, before_head, cacheable) = match rules_from.at() {
         None | Some(TimeSpec::Latest) => {
             let (id, head, instance) = capture_model_head(model, graph_iri, ctx)
                 .await
                 .map_err(rules_from_error)?;
             reject_if_reserved_graph(&id, graph_iri).map_err(rules_from_error)?;
-            (id, head, instance, true)
+            (id, head, instance, false, true)
         }
         Some(spec) => {
             let published = live_model_head(model, graph_iri, ctx)
@@ -194,13 +197,21 @@ pub(crate) async fn rules_from_head(
             // rebase can give other contents: read it, but don't keep it
             // past this request.
             let cacheable = head.commit_id.is_some();
-            (published.ledger_id, head, published.instance, cacheable)
+            let before_head = head.t < published.commit.t;
+            (
+                published.ledger_id,
+                head,
+                published.instance,
+                before_head,
+                cacheable,
+            )
         }
     };
     Ok(RulesFromHead {
         ledger_id,
         head,
         instance,
+        before_head,
         cacheable,
     })
 }
@@ -277,7 +288,8 @@ fn rules_from_error(e: CrossLedgerError) -> crate::error::ApiError {
 /// reads the copy, and so does the materializer this one goes on to. Where
 /// that cannot be done (no ledger cache, a catch-up that failed, a copy on a
 /// history the published head is not in), the published ledger is loaded for
-/// this request.
+/// this request. A copy of a ledger since dropped and created again under its
+/// name is one such: its `t`s are another ledger's, so it answers no pin.
 async fn pinned_head(
     ctx: &ResolveCtx<'_>,
     published: &fluree_db_nameservice::LiveHead,
@@ -287,8 +299,9 @@ async fn pinned_head(
     let handle = ctx.fluree.ledger_cached(id.as_str()).await?;
     let cached = handle.snapshot().await.to_ledger_state();
     let t = crate::time_resolve::resolve_time_spec(&cached, spec).await;
-    if published.commit.t > cached.t()
-        && crate::time_resolve::later_commits_can_change(spec, &t, cached.t())
+    if !same_instance(&cached, published)
+        || (published.commit.t > cached.t()
+            && crate::time_resolve::later_commits_can_change(spec, &t, cached.t()))
     {
         tracing::debug!(
             ledger = %id,
@@ -326,9 +339,24 @@ async fn caught_up(
     }
     let handle = ctx.fluree.ledger_handle(id).await?;
     let state = handle.snapshot().await.to_ledger_state();
-    let reached = state.t() > published.commit.t
-        || (state.t() == published.commit.t && state.head_commit_id == published.commit.id);
+    let reached = same_instance(&state, published)
+        && (state.t() > published.commit.t
+            || (state.t() == published.commit.t && state.head_commit_id == published.commit.id));
     Ok(reached.then_some(state))
+}
+
+/// Whether `state` is the ledger `published` heads, not one dropped before it
+/// under the same name. A state or a head with no instance to compare is
+/// taken for it.
+fn same_instance(state: &crate::LedgerState, published: &fluree_db_nameservice::LiveHead) -> bool {
+    let held = state
+        .ns_record
+        .as_ref()
+        .and_then(fluree_db_nameservice::NsRecord::instance);
+    match (held, &published.instance) {
+        (Some(held), Some(published)) => held == *published,
+        _ => true,
+    }
 }
 
 /// The head at `t` of the ledger `state` holds at its head: a `t` past that
