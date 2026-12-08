@@ -323,7 +323,7 @@ impl SparqlParams {
     /// the query routes refuse it as they refuse any SPARQL UPDATE. Any other
     /// form body is left alone.
     pub(crate) fn absorb_form_body(&mut self, credential: &mut MaybeCredential) -> Result<()> {
-        if credential.is_sparql || credential.is_sparql_update || !is_form_encoded(credential) {
+        if credential.syntax != crate::extract::BodySyntax::Form {
             return Ok(());
         }
         let Ok(body) = std::str::from_utf8(&credential.body) else {
@@ -331,7 +331,7 @@ impl SparqlParams {
         };
         let pairs = super::sparql_protocol::decode_pairs(body)?;
         if pairs.iter().any(|(k, _)| k == "update") {
-            credential.is_sparql_update = true;
+            credential.syntax = crate::extract::BodySyntax::SparqlUpdate;
             return Ok(());
         }
         if !pairs.iter().any(|(k, _)| k == "query") {
@@ -340,7 +340,7 @@ impl SparqlParams {
         self.apply_pairs(pairs)?;
         let sparql = self.query.take().unwrap_or_default();
         credential.body = axum::body::Bytes::from(sparql);
-        credential.is_sparql = true;
+        credential.syntax = crate::extract::BodySyntax::SparqlQuery;
         Ok(())
     }
 
@@ -422,16 +422,6 @@ where
     }
 }
 
-/// The SPARQL text of the request, with the protocol dataset applied.
-///
-fn is_form_encoded(credential: &MaybeCredential) -> bool {
-    credential
-        .headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("application/x-www-form-urlencoded"))
-}
-
 /// If a `?query=` URL parameter is present and the credential body is empty,
 /// the query param value is the SPARQL string; otherwise the credential body.
 /// `default-graph-uri` / `named-graph-uri` then replace the query's own
@@ -474,7 +464,7 @@ pub(crate) fn is_sparql_request(
     credential: &MaybeCredential,
     params: &SparqlParams,
 ) -> bool {
-    headers.is_sparql_query() || credential.is_sparql || params.query.is_some()
+    headers.is_sparql_query() || credential.is_sparql() || params.query.is_some()
 }
 
 // ============================================================================
@@ -835,7 +825,7 @@ pub async fn query(
         ));
     }
     // SPARQL UPDATE should use the update endpoint, not query
-    if headers.is_sparql_update() || credential.is_sparql_update {
+    if headers.is_sparql_update() || credential.is_sparql_update() {
         let error = ServerError::bad_request(
             "SPARQL UPDATE requests should use the /v1/fluree/update endpoint, not /v1/fluree/query",
         );
@@ -1260,7 +1250,7 @@ pub async fn query_ledger(
     }
 
     // SPARQL UPDATE should use the update endpoint, not query
-    if headers.is_sparql_update() || credential.is_sparql_update {
+    if headers.is_sparql_update() || credential.is_sparql_update() {
         let error = ServerError::bad_request(
             "SPARQL UPDATE requests should use the /v1/fluree/update/<ledger...> endpoint, not /v1/fluree/query/<ledger...>",
         );
@@ -1647,7 +1637,7 @@ pub async fn explain_ledger(
         }
 
         // SPARQL UPDATE should use the update endpoint, not explain
-        if headers.is_sparql_update() || credential.is_sparql_update {
+        if headers.is_sparql_update() || credential.is_sparql_update() {
             let error = ServerError::bad_request(
                 "SPARQL UPDATE requests should use the /v1/fluree/update endpoint, not /v1/fluree/explain",
             );
@@ -4425,7 +4415,7 @@ pub async fn explain(
         }
 
         // SPARQL UPDATE should use the update endpoint, not explain
-        if headers.is_sparql_update() || credential.is_sparql_update {
+        if headers.is_sparql_update() || credential.is_sparql_update() {
             let error = ServerError::bad_request(
                 "SPARQL UPDATE requests should use the /v1/fluree/update endpoint, not /v1/fluree/explain",
             );

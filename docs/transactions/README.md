@@ -81,10 +81,11 @@ Destroy selected values under a zero-knowledge proof:
 
 ## Transaction Formats
 
-### [Turtle Ingest](turtle.md)
+### [Turtle, TriG and RDF/XML Ingest](turtle.md)
 
-Import RDF data in Turtle format:
+Import RDF data as Turtle, TriG or RDF/XML:
 - Turtle syntax
+- RDF/XML from OWL tools
 - Bulk imports
 - File uploads
 - Format conversion

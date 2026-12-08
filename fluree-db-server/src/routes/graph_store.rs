@@ -20,12 +20,13 @@
 use crate::config::ServerRole;
 use crate::error::{Result, ServerError};
 use crate::extract::{
-    negotiate_graph_format, FlureeHeaders, GraphFormat, MaybeCredential, MaybeDataBearer,
+    negotiate_graph_format, BodySyntax, FlureeHeaders, GraphFormat, MaybeCredential,
+    MaybeDataBearer, RdfBody,
 };
 use crate::routes::query::SparqlParams;
 use crate::routes::transact::{
-    effective_author, enforce_write_access, execute_transaction, execute_turtle_transaction,
-    forward_write_request, graph_target, submit_sparql_update, GraphWrite, TurtleOp,
+    effective_author, enforce_write_access, execute_rdf_transaction, execute_transaction,
+    forward_write_request, graph_target, submit_sparql_update, GraphWrite, RdfOp,
 };
 use crate::state::AppState;
 use axum::body::Body;
@@ -34,9 +35,6 @@ use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use fluree_db_api::{GraphSel, TxnType};
 use std::sync::Arc;
-
-/// Body formats `PUT` and `POST` accept.
-const JSON_LD_TYPES: [&str; 2] = ["application/ld+json", "application/json"];
 
 /// `GET /data/<ledger...>?graph=<iri>` (or `?default`). `HEAD` shares the
 /// handler but answers from an `ASK`, without building the graph.
@@ -150,30 +148,36 @@ async fn write_graph(
     // clears the graph, as the protocol specifies, and `POST` has nothing to
     // add, which graph insert refuses.
     let empty_body = credential.body.iter().all(u8::is_ascii_whitespace);
-    let is_rdf = credential.is_turtle_or_trig() || empty_body;
-    if !is_rdf && !has_content_type(&credential, &JSON_LD_TYPES) {
-        return Err(ServerError::unsupported_media_type(
-            "the body must be text/turtle, application/n-triples, application/trig, \
-             application/ld+json or application/json",
-        ));
-    }
+    let rdf = match credential.syntax {
+        // Read as Turtle, since an empty document is not well-formed XML.
+        _ if empty_body => Some(RdfBody::Turtle),
+        BodySyntax::Rdf(rdf) => Some(rdf),
+        BodySyntax::JsonLd => None,
+        _ => {
+            return Err(ServerError::unsupported_media_type(
+                "the body must be text/turtle, application/n-triples, application/trig, \
+                 application/rdf+xml, application/ld+json or application/json",
+            ))
+        }
+    };
 
     let existed = state.fluree.graph_exists(&ledger, &graph).await?;
-    let response = if is_rdf {
+    let response = if let Some(rdf) = rdf {
         let text = if empty_body {
             String::new()
         } else {
             credential.body_string()?
         };
-        let op = TurtleOp::Graph {
+        let op = RdfOp::Graph {
             graph: &graph,
             write,
             allow_empty: true,
         };
-        execute_turtle_transaction(
+        execute_rdf_transaction(
             &state,
             &ledger,
             op,
+            rdf,
             &text,
             &credential,
             &headers,
@@ -391,15 +395,6 @@ fn missing_graph(graph: &GraphSel) -> ServerError {
         GraphSel::Graph(iri) => ServerError::not_found(format!("graph <{iri}> does not exist")),
         GraphSel::Default => ServerError::not_found("the default graph does not exist"),
     }
-}
-
-fn has_content_type(credential: &MaybeCredential, types: &[&str]) -> bool {
-    credential
-        .headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|ct| ct.split(';').next())
-        .is_some_and(|ct| types.iter().any(|t| ct.trim().eq_ignore_ascii_case(t)))
 }
 
 fn with_status(mut response: Response, created: bool) -> Response {

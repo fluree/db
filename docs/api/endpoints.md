@@ -265,6 +265,7 @@ POST /insert/{ledger-id}
 - `text/turtle` - Turtle (fast direct flake path)
 - `application/n-triples` - N-Triples (parsed as Turtle)
 - `application/trig` - TriG: `GRAPH` blocks land in their named graphs, and a `<#txn-meta>` block becomes commit metadata. A `text/turtle` body with graph blocks is read the same way. To replace one named graph's contents instead, use [`/sync`](#post-sync).
+- `application/rdf+xml` - RDF/XML (fast direct flake path; default graph only)
 
 **Example (JSON-LD):**
 ```bash
@@ -299,6 +300,7 @@ POST /upsert/{ledger-id}
 - `text/turtle` - Turtle
 - `application/n-triples` - N-Triples (parsed as Turtle)
 - `application/trig` - TriG with named graphs
+- `application/rdf+xml` - RDF/XML
 
 **Example (JSON-LD):**
 ```bash
@@ -356,6 +358,7 @@ an explicitly empty payload, which clears the graph).
 - `text/turtle` - Turtle
 - `application/n-triples` - N-Triples
 - `application/trig` - TriG: `GRAPH` blocks must name the `graph` parameter's IRI, and may not sit beside default-graph triples (see [Payload formats](../transactions/sync.md#payload-formats))
+- `application/rdf+xml` - RDF/XML
 
 **Example:**
 ```bash

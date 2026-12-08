@@ -3,7 +3,9 @@
 Fluree reads and writes RDF documents without a ledger. You can parse a document
 into quads, work with them, and write them out in any of six syntaxes. RDF 1.2
 triple terms and reifications are carried through. Writing the quads to a ledger
-is an ordinary [insert](../transactions/insert.md).
+is an ordinary [insert](../transactions/insert.md), which also takes the
+document's text directly, RDF/XML included (see [Turtle, TriG and RDF/XML
+ingest](../transactions/turtle.md#transaction-endpoints)).
 
 - **Python:** `fluree.parse()` and `fluree.serialize()`, with quads as
   `fluree.Quad`. See [RDF documents](https://fluree.github.io/db/python/guide.html#rdf-documents)

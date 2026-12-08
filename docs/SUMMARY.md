@@ -168,7 +168,7 @@
   - [Time to live (TTL)](transactions/ttl.md)
   - [History retention](transactions/history-retention.md)
   - [Permanent erasure](transactions/permanent-erasure.md)
-  - [Turtle ingest](transactions/turtle.md)
+  - [Turtle, TriG and RDF/XML ingest](transactions/turtle.md)
   - [Signed / credentialed transactions](transactions/signed-transactions.md)
   - [Commit receipts and tx-id](transactions/commit-receipts.md)
   - [Indexing side-effects](transactions/indexing-side-effects.md)
