@@ -1,4 +1,4 @@
-use crate::cli::PolicyArgs;
+use crate::cli::RequestPolicy;
 use crate::commands::insert::{
     build_policy_ctx, print_txn_result, resolve_inputs, warn_novelty_if_needed,
 };
@@ -105,7 +105,7 @@ pub async fn run(
     format_flag: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     let (explicit_ledger, positional_inline, positional_file) = resolve_inputs(ledger_flag, args)?;
 
@@ -121,6 +121,30 @@ pub async fn run(
     // For format detection, prefer the -f path, then positional file
     let detect_path = file_flag.or(positional_file.as_deref());
     let txn_format = detect_update_format(detect_path, &content, format_flag)?;
+
+    // The policy the update runs under, settled before any route is chosen:
+    // the flags reconciled with the options the body names for itself (a
+    // JSON-LD `opts`, a SPARQL update's `# PRAGMA` lines). A disagreement is
+    // refused on every route alike.
+    let write_policy = match txn_format {
+        UpdateFormat::JsonLd => {
+            let json: serde_json::Value = serde_json::from_str(&content)?;
+            policy
+                .reconcile_jsonld(&json, "the update")
+                .map_err(CliError::Usage)?
+        }
+        UpdateFormat::SparqlUpdate => policy
+            .reconcile_sparql(&content, "the update")
+            .map_err(CliError::Usage)?,
+        // Policy enforcement on Cypher writes isn't wired on either transport;
+        // fail rather than silently ignore it.
+        UpdateFormat::Cypher if policy.is_set() => {
+            return Err(CliError::Usage(
+                "policy enforcement is not yet supported for Cypher writes".into(),
+            ));
+        }
+        UpdateFormat::Cypher => policy.to_options(),
+    };
 
     // Resolve ledger mode: --remote flag, local, tracked, or auto-route to local server
     let mode = if let Some(remote_name) = remote_flag {
@@ -138,13 +162,6 @@ pub async fn run(
             remote_name,
             ..
         } => {
-            // Policy enforcement on Cypher writes isn't wired on either transport
-            // (the local arm rejects it too); fail rather than silently ignore it.
-            if txn_format == UpdateFormat::Cypher && policy.is_set() {
-                return Err(CliError::Usage(
-                    "policy enforcement is not yet supported for Cypher writes".into(),
-                ));
-            }
             let client = client.with_policy(policy.clone());
             let result = match txn_format {
                 UpdateFormat::SparqlUpdate => client.update_sparql(&remote_alias, &content).await?,
@@ -164,11 +181,6 @@ pub async fn run(
         }
         LedgerMode::Local { fluree, alias } => match txn_format {
             UpdateFormat::Cypher => {
-                if policy.is_set() {
-                    return Err(CliError::Usage(
-                        "policy enforcement is not yet supported for Cypher writes".into(),
-                    ));
-                }
                 let ledger = fluree.ledger(&alias).await?;
                 let (cypher, params) = fluree_db_api::extract_cypher_envelope(&content);
                 let result = fluree
@@ -187,7 +199,7 @@ pub async fn run(
                 } else {
                     None
                 };
-                let policy_ctx = build_policy_ctx(&fluree, &alias, policy).await?;
+                let policy_ctx = build_policy_ctx(&fluree, &alias, &write_policy).await?;
                 let graph = fluree.graph(&alias);
                 let txn = graph.transact().commit_opts(CommitOpts::default());
                 let txn = match &json {

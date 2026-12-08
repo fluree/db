@@ -8991,3 +8991,528 @@ fn doc_read_writes_a_reading_of_several_calls_to_a_file_per_call() {
         2
     );
 }
+
+// ============================================================================
+// Policy flags on every route (#2534)
+// ============================================================================
+//
+// `fluree query` sends a query that names another ledger (SPARQL FROM / FROM
+// NAMED, a JSON-LD `from` list, `--connection`) down the connection path,
+// which used to apply none of the policy flags. Locally it then ran with no
+// policy at all. Each case below runs an unrestricted control first, so an
+// empty result under the flag cannot pass merely because the fixture reads
+// nothing.
+
+const PEOPLE: &str = r#"{"@context":{"ex":"http://example.org/"},"@graph":[
+    {"@id":"ex:Alice","@type":"ex:Person","ex:name":"Alice"},
+    {"@id":"ex:Bob","@type":"ex:Person","ex:name":"Bob"}]}"#;
+const PROJECTS: &str = r#"{"@context":{"ex":"http://example.org/"},"@graph":[
+    {"@id":"ex:Apollo","@type":"ex:Project","ex:name":"Apollo"}]}"#;
+
+/// The issue's two ledgers: `people` (Alice, Bob) and `projects` (Apollo). No
+/// policies exist, so a query under `--no-default-allow` reads nothing.
+fn seed_people_and_projects(tmp: &TempDir) {
+    fluree_cmd(tmp).arg("init").assert().success();
+    for (ledger, data) in [("people", PEOPLE), ("projects", PROJECTS)] {
+        fluree_cmd(tmp).args(["create", ledger]).assert().success();
+        fluree_cmd(tmp)
+            .args(["insert", "-l", ledger, "-e", data])
+            .assert()
+            .success();
+    }
+}
+
+/// `ledger bug-repro` from #1833: `ex:secret` is hidden by a required view
+/// policy only an `ex:Admin` identity passes, everything else is allowed, and
+/// `ex:userIdentity` selects both policies through `f:policyClass`.
+const BUG_REPRO: &str = r#"{
+  "@context": {"f": "https://ns.flur.ee/db#", "ex": "http://example.org/"},
+  "@graph": [
+    {"@id": "ex:alice", "ex:name": "Alice", "ex:secret": "alice-ssn-123"},
+    {"@id": "ex:bob",   "ex:name": "Bob",   "ex:secret": "bob-ssn-456"},
+    {"@id": "ex:hide-secret", "@type": ["f:AccessPolicy", "ex:TestPolicy"],
+     "f:required": true, "f:onProperty": [{"@id": "ex:secret"}],
+     "f:action": [{"@id": "f:view"}],
+     "f:query": {"@type": "https://ns.flur.ee/db#sparql",
+                 "@value": "ASK { $identity a <http://example.org/Admin> }"}},
+    {"@id": "ex:allow-all", "@type": ["f:AccessPolicy", "ex:TestPolicy"],
+     "f:action": [{"@id": "f:view"}], "f:allow": true},
+    {"@id": "ex:adminIdentity", "@type": "ex:Admin",
+     "f:policyClass": [{"@id": "ex:TestPolicy"}]},
+    {"@id": "ex:userIdentity", "f:policyClass": [{"@id": "ex:TestPolicy"}]}
+  ]
+}"#;
+
+const AS_USER: [&str; 4] = [
+    "--as",
+    "http://example.org/userIdentity",
+    "--policy-class",
+    "http://example.org/TestPolicy",
+];
+
+/// Run `fluree query <args> --format json` and count the rows it returns: SPARQL
+/// JSON bindings, or the entries of a JSON-LD result array.
+fn query_rows(tmp: &TempDir, args: &[&str]) -> usize {
+    let out = fluree_cmd(tmp)
+        .arg("query")
+        .args(args)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fluree query {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "fluree query {args:?} printed no JSON ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    match json.pointer("/results/bindings") {
+        Some(bindings) => bindings.as_array().map_or(0, Vec::len),
+        None => json.as_array().map_or(0, Vec::len),
+    }
+}
+
+/// The shapes that name another ledger, each with the rows it reads unrestricted.
+fn cross_ledger_queries() -> Vec<(&'static str, Vec<&'static str>, usize)> {
+    vec![
+        (
+            "SPARQL FROM both ledgers",
+            vec![
+                "people",
+                "--sparql",
+                "-e",
+                "PREFIX ex: <http://example.org/> SELECT ?n FROM <people:main> FROM <projects:main> WHERE { ?s ex:name ?n }",
+            ],
+            3,
+        ),
+        (
+            "SPARQL FROM the other ledger alone",
+            vec![
+                "people",
+                "--sparql",
+                "-e",
+                "PREFIX ex: <http://example.org/> SELECT ?n FROM <projects:main> WHERE { ?s ex:name ?n }",
+            ],
+            1,
+        ),
+        (
+            "SPARQL FROM NAMED the other ledger",
+            vec![
+                "people",
+                "--sparql",
+                "-e",
+                "PREFIX ex: <http://example.org/> SELECT ?n FROM NAMED <projects:main> WHERE { GRAPH ?g { ?s ex:name ?n } }",
+            ],
+            1,
+        ),
+        (
+            "JSON-LD from list",
+            vec![
+                "people",
+                "--jsonld",
+                "-e",
+                r#"{"@context":{"ex":"http://example.org/"},"from":["people:main","projects:main"],"select":["?n"],"where":{"@id":"?s","ex:name":"?n"}}"#,
+            ],
+            3,
+        ),
+        (
+            "--connection",
+            vec![
+                "people",
+                "--connection",
+                "--sparql",
+                "-e",
+                "PREFIX ex: <http://example.org/> SELECT ?n FROM <people:main> WHERE { ?s ex:name ?n }",
+            ],
+            2,
+        ),
+    ]
+}
+
+/// `--no-default-allow` with no policies must read nothing on every route a
+/// query can take. The single-ledger query always did; the connection-path
+/// shapes returned every row.
+#[test]
+fn no_default_allow_holds_on_every_dataset_route() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+
+    let single = [
+        "people",
+        "--sparql",
+        "-e",
+        "PREFIX ex: <http://example.org/> SELECT ?n WHERE { ?s ex:name ?n }",
+    ];
+    assert_eq!(query_rows(&tmp, &single), 2, "control");
+    let mut denied = single.to_vec();
+    denied.push("--no-default-allow");
+    assert_eq!(query_rows(&tmp, &denied), 0, "single ledger");
+
+    for (shape, args, unrestricted) in cross_ledger_queries() {
+        assert_eq!(query_rows(&tmp, &args), unrestricted, "{shape}: control");
+        let mut denied = args.clone();
+        denied.push("--no-default-allow");
+        assert_eq!(query_rows(&tmp, &denied), 0, "{shape}: --no-default-allow");
+        let mut denied = args.clone();
+        denied.extend([
+            "--policy-class",
+            "http://example.org/NoSuchPolicy",
+            "--no-default-allow",
+        ]);
+        assert_eq!(
+            query_rows(&tmp, &denied),
+            0,
+            "{shape}: --policy-class + --no-default-allow"
+        );
+    }
+}
+
+/// `--as` / `--policy-class` hide the secret on a query that also reads another
+/// ledger exactly as on the single-ledger query.
+#[test]
+fn identity_flags_hide_the_secret_across_ledgers() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+    fluree_cmd(&tmp)
+        .args(["create", "bug-repro"])
+        .assert()
+        .success();
+    fluree_cmd(&tmp)
+        .args(["insert", "-l", "bug-repro", "-e", BUG_REPRO])
+        .assert()
+        .success();
+
+    let sparql = |from: &str| {
+        format!(
+            "PREFIX ex: <http://example.org/> SELECT ?name ?secret {from} \
+             WHERE {{ ?s ex:name ?name . OPTIONAL {{ ?s ex:secret ?secret }} }}"
+        )
+    };
+    let run = |query: &str, flags: &[&str]| {
+        let out = fluree_cmd(&tmp)
+            .args([
+                "query",
+                "bug-repro",
+                "--sparql",
+                "--format",
+                "json",
+                "-e",
+                query,
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{query}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let both = sparql("FROM <bug-repro:main> FROM <people:main>");
+    let control = run(&both, &[]);
+    assert!(control.contains("alice-ssn-123"), "control: {control}");
+
+    let single = run(&sparql(""), &AS_USER);
+    assert!(single.contains("Alice"), "single ledger: {single}");
+    assert!(!single.contains("ssn-"), "single ledger: {single}");
+
+    let across = run(&both, &AS_USER);
+    assert!(across.contains("Alice"), "across ledgers: {across}");
+    assert!(!across.contains("ssn-"), "across ledgers: {across}");
+
+    let jsonld = r#"{"@context":{"ex":"http://example.org/"},"from":["bug-repro:main","people:main"],
+        "select":["?name","?secret"],
+        "where":[{"@id":"?s","ex:name":"?name"},["optional",{"@id":"?s","ex:secret":"?secret"}]]}"#;
+    let out = fluree_cmd(&tmp)
+        .args([
+            "query",
+            "bug-repro",
+            "--jsonld",
+            "--format",
+            "json",
+            "-e",
+            jsonld,
+        ])
+        .args(AS_USER)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Alice"), "JSON-LD from list: {stdout}");
+    assert!(!stdout.contains("ssn-"), "JSON-LD from list: {stdout}");
+}
+
+/// The query's own policy options apply on the local single-ledger route, as
+/// they do through a server: a JSON-LD `opts` or a SPARQL `# PRAGMA`. That
+/// route used to read neither.
+#[test]
+fn the_querys_own_policy_options_apply_locally() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+
+    let jsonld = |opts: &str| {
+        format!(
+            r#"{{"@context":{{"ex":"http://example.org/"}},"select":["?n"],"where":{{"@id":"?s","ex:name":"?n"}}{opts}}}"#
+        )
+    };
+    assert_eq!(
+        query_rows(&tmp, &["people", "--jsonld", "-e", &jsonld("")]),
+        2,
+        "control"
+    );
+    assert_eq!(
+        query_rows(
+            &tmp,
+            &[
+                "people",
+                "--jsonld",
+                "-e",
+                &jsonld(r#","opts":{"default-allow":false}"#)
+            ]
+        ),
+        0,
+        "JSON-LD opts.default-allow false"
+    );
+    assert_eq!(
+        query_rows(
+            &tmp,
+            &[
+                "people",
+                "--sparql",
+                "-e",
+                "# PRAGMA default-allow: false\nPREFIX ex: <http://example.org/> SELECT ?n WHERE { ?s ex:name ?n }",
+            ]
+        ),
+        0,
+        "SPARQL # PRAGMA default-allow false"
+    );
+}
+
+/// A flag and the query naming one policy option differently is refused on
+/// every route, naming both; where they agree the query runs. The local routes
+/// used to let the body win and the remote transport let the flag win.
+#[test]
+fn a_flag_disagreeing_with_the_query_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+
+    let jsonld = |from: &str| {
+        format!(
+            r#"{{"@context":{{"ex":"http://example.org/"}},{from}"select":["?n"],"where":{{"@id":"?s","ex:name":"?n"}},"opts":{{"default-allow":true}}}}"#
+        )
+    };
+    let sparql = |from: &str| {
+        format!(
+            "# PRAGMA default-allow: true\nPREFIX ex: <http://example.org/> SELECT ?n {from} WHERE {{ ?s ex:name ?n }}"
+        )
+    };
+    for (shape, format, query) in [
+        ("JSON-LD, single ledger", "--jsonld", jsonld("")),
+        (
+            "JSON-LD, from list",
+            "--jsonld",
+            jsonld(r#""from":["people:main","projects:main"],"#),
+        ),
+        ("SPARQL, single ledger", "--sparql", sparql("")),
+        (
+            "SPARQL, FROM both ledgers",
+            "--sparql",
+            sparql("FROM <people:main> FROM <projects:main>"),
+        ),
+    ] {
+        fluree_cmd(&tmp)
+            .args([
+                "query",
+                "people",
+                format,
+                "-e",
+                &query,
+                "--no-default-allow",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--no-default-allow"))
+            .stderr(predicate::str::contains("default-allow"))
+            .stderr(predicate::str::contains("the query's"));
+        // The same value on both sides is no conflict.
+        let rows = query_rows(&tmp, &["people", format, "-e", &query, "--default-allow"]);
+        assert!(rows > 0, "{shape}: agreeing values must run");
+    }
+
+    // A write's body `opts` is checked the same way.
+    fluree_cmd(&tmp)
+        .args([
+            "insert",
+            "-l",
+            "people",
+            "--as",
+            "http://example.org/alice",
+            "-e",
+            r#"{"@context":{"ex":"http://example.org/"},"@graph":[{"@id":"ex:Carol","ex:name":"Carol"}],"opts":{"identity":"http://example.org/bob"}}"#,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--as"))
+        .stderr(predicate::str::contains("the transaction's opts.identity"));
+}
+
+/// A policy flag that cannot be read or parsed fails the command on every
+/// route. The remote transport parsed `--policy` and `--policy-values` per
+/// request and dropped a failure, so the request went out without them: here
+/// the remote is unreachable, and the command used to fail only for that.
+#[test]
+fn an_unreadable_policy_flag_fails_on_the_remote_route() {
+    let tmp = TempDir::new().unwrap();
+    fluree_cmd(&tmp).arg("init").assert().success();
+    fluree_cmd(&tmp)
+        .args(["remote", "add", "origin", "http://127.0.0.1:1"])
+        .assert()
+        .success();
+
+    fluree_cmd(&tmp)
+        .args([
+            "query",
+            "mydb",
+            "--remote",
+            "origin",
+            "--policy",
+            "{not json",
+            "-e",
+            "SELECT ?s WHERE { ?s ?p ?o }",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--policy is not valid JSON"));
+    fluree_cmd(&tmp)
+        .args([
+            "insert",
+            "mydb",
+            "--remote",
+            "origin",
+            "--policy-values-file",
+            "no-such-values.json",
+            "-e",
+            r#"{"@id":"http://example.org/a","http://example.org/p":1}"#,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "could not read --policy-values-file",
+        ));
+}
+
+/// `--track*` and `--max-fuel` apply on the connection path too; it used to
+/// drop them, so a query reading another ledger printed no tally and ran past
+/// its fuel cap.
+#[test]
+fn tracking_flags_apply_on_the_connection_path() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+    let query = "PREFIX ex: <http://example.org/> SELECT ?n FROM <people:main> FROM <projects:main> WHERE { ?s ex:name ?n }";
+
+    fluree_cmd(&tmp)
+        .args(["query", "people", "--sparql", "-e", query, "--track-fuel"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("3 rows"))
+        .stderr(predicate::str::contains(", fuel "));
+
+    fluree_cmd(&tmp)
+        .args([
+            "query",
+            "people",
+            "--sparql",
+            "-e",
+            query,
+            "--max-fuel",
+            "0.001",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Fuel limit exceeded"));
+
+    // JSON-LD on the same path.
+    fluree_cmd(&tmp)
+        .args([
+            "query",
+            "people",
+            "--jsonld",
+            "-e",
+            r#"{"@context":{"ex":"http://example.org/"},"from":["people:main","projects:main"],"select":["?n"],"where":{"@id":"?s","ex:name":"?n"}}"#,
+            "--track-fuel",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("3 rows"))
+        .stderr(predicate::str::contains(", fuel "));
+}
+
+/// A write's own policy options apply in local mode, as a server applies them:
+/// a JSON-LD body's `opts` and a SPARQL update's `# PRAGMA` lines. Local writes
+/// used to run without them.
+#[test]
+fn a_writes_own_policy_options_apply_locally() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+
+    // Control: the same writes without the option commit.
+    fluree_cmd(&tmp)
+        .args([
+            "insert",
+            "-l",
+            "people",
+            "-e",
+            r#"{"@context":{"ex":"http://example.org/"},"@graph":[{"@id":"ex:Carol","ex:name":"Carol"}]}"#,
+        ])
+        .assert()
+        .success();
+
+    fluree_cmd(&tmp)
+        .args([
+            "insert",
+            "-l",
+            "people",
+            "-e",
+            r#"{"@context":{"ex":"http://example.org/"},"@graph":[{"@id":"ex:Dave","ex:name":"Dave"}],"opts":{"default-allow":false}}"#,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Policy enforcement prevents modification"));
+    fluree_cmd(&tmp)
+        .args([
+            "update",
+            "-l",
+            "people",
+            "--format",
+            "sparql",
+            "-e",
+            "# PRAGMA default-allow: false\nPREFIX ex: <http://example.org/> INSERT DATA { ex:Erin ex:name \"Erin\" }",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Policy enforcement prevents modification"));
+
+    assert_eq!(
+        query_rows(
+            &tmp,
+            &[
+                "people",
+                "--sparql",
+                "-e",
+                "PREFIX ex: <http://example.org/> SELECT ?n WHERE { ?s ex:name ?n }"
+            ]
+        ),
+        3,
+        "only the control write committed"
+    );
+}

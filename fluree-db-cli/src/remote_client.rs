@@ -54,7 +54,7 @@ fn encode_ledger_segment(s: &str) -> Cow<'_, str> {
     utf8_percent_encode(s, LEDGER_SEGMENT).into()
 }
 
-use crate::cli::PolicyArgs;
+use crate::cli::RequestPolicy;
 use fluree_db_api::{ExportCommitsResponse, PushCommitsResponse};
 use fluree_db_core::pack::{
     decode_frame, encode_end_frame, encode_manifest_frame, read_stream_preamble, PackError,
@@ -62,57 +62,19 @@ use fluree_db_core::pack::{
 };
 use fluree_db_nameservice::NsRecord;
 
-/// Build the set of HTTP headers that carry policy enforcement options to a
-/// remote Fluree server.
-///
-/// Returns an empty vec when `policy` is unset. The server accepts:
-///
-/// - `fluree-identity` — the identity IRI to execute as
-/// - `fluree-policy-class` — repeated for each policy class IRI (the server
-///   accumulates all instances; comma-separated values within a single header
-///   are also accepted)
-/// - `fluree-default-allow` — `"true"` to allow access absent matching rules
-///
-/// JSON-LD requests additionally carry the same fields via body `opts` so
-/// future opts-only fields ride through; see [`inject_policy_into_json_opts`].
-pub(crate) fn policy_headers(policy: &PolicyArgs) -> Vec<(&'static str, String)> {
-    let mut headers = Vec::new();
-    if let Some(id) = &policy.identity {
-        headers.push(("fluree-identity", id.clone()));
-    }
-    for pc in &policy.policy_class {
-        headers.push(("fluree-policy-class", pc.clone()));
-    }
-    // `--policy` and `--policy-values` are JSON-encoded values transported in
-    // headers as their compact JSON representation. Failures to read/parse the
-    // source flag/file are surfaced earlier (when the CLI builds opts), so a
-    // resolution error here is treated as a no-op.
-    if let Ok(Some(p)) = policy.resolve_policy() {
-        if let Ok(s) = serde_json::to_string(&p) {
-            headers.push(("fluree-policy", s));
-        }
-    }
-    if let Ok(Some(values)) = policy.resolve_policy_values() {
-        let obj: serde_json::Map<String, serde_json::Value> = values.into_iter().collect();
-        if let Ok(s) = serde_json::to_string(&serde_json::Value::Object(obj)) {
-            headers.push(("fluree-policy-values", s));
-        }
-    }
-    // Explicit `false` must travel too: the header is tri-state server-side, so
-    // omitting it would let the ledger's `f:defaultAllow` apply instead of the
-    // fail-closed posture `--no-default-allow` asked for.
-    if let Some(default_allow) = policy.default_allow_opt() {
-        headers.push(("fluree-default-allow", default_allow.to_string()));
-    }
-    headers
-}
-
-/// Inject policy opts into a JSON-LD query/transaction body.
+/// Put the policy flags into a JSON-LD query/transaction body's `opts`.
 ///
 /// Does nothing when `policy` is unset or `body` is not a JSON object. Uses
 /// the standard `opts.identity` / `opts.policy-class` / `opts.default-allow`
-/// shape the server parses via `GovernanceOptions::from_json`.
-pub(crate) fn inject_policy_into_json_opts(body: &mut serde_json::Value, policy: &PolicyArgs) {
+/// shape the server parses via `GovernanceOptions::from_json`. The headers
+/// ([`RequestPolicy::headers`]) carry the same fields on every request.
+///
+/// A flag's value replaces what the body says. A command checks its flags
+/// against the request's own options before it sends anything
+/// ([`RequestPolicy::reconcile`]) and refuses a disagreement, so the two only
+/// ever say the same thing here; replacing keeps a flag from being dropped by a
+/// body no command checked.
+pub(crate) fn inject_policy_into_json_opts(body: &mut serde_json::Value, policy: &RequestPolicy) {
     if !policy.is_set() {
         return;
     }
@@ -125,29 +87,31 @@ pub(crate) fn inject_policy_into_json_opts(body: &mut serde_json::Value, policy:
     let Some(opts_obj) = opts.as_object_mut() else {
         return;
     };
-    if let Some(id) = &policy.identity {
+    if let Some(id) = policy.identity() {
         opts_obj.insert(
             "identity".to_string(),
-            serde_json::Value::String(id.clone()),
+            serde_json::Value::String(id.to_string()),
         );
     }
-    if !policy.policy_class.is_empty() {
+    if !policy.policy_class().is_empty() {
         let arr = policy
-            .policy_class
+            .policy_class()
             .iter()
             .cloned()
             .map(serde_json::Value::String)
             .collect();
         opts_obj.insert("policy-class".to_string(), serde_json::Value::Array(arr));
     }
-    if let Ok(Some(p)) = policy.resolve_policy() {
-        opts_obj.insert("policy".to_string(), p);
+    if let Some(p) = policy.policy() {
+        opts_obj.insert("policy".to_string(), p.clone());
     }
-    if let Ok(Some(values)) = policy.resolve_policy_values() {
-        let obj: serde_json::Map<String, serde_json::Value> = values.into_iter().collect();
-        opts_obj.insert("policy-values".to_string(), serde_json::Value::Object(obj));
+    if let Some(values) = policy.policy_values_object() {
+        opts_obj.insert(
+            "policy-values".to_string(),
+            serde_json::Value::Object(values),
+        );
     }
-    if let Some(default_allow) = policy.default_allow_opt() {
+    if let Some(default_allow) = policy.default_allow() {
         opts_obj.insert(
             "default-allow".to_string(),
             serde_json::Value::Bool(default_allow),
@@ -199,7 +163,7 @@ pub struct RemoteLedgerClient {
     /// Optional policy flags that are automatically injected as HTTP headers
     /// on every request and (when the body is JSON-LD) as body-level `opts`
     /// fields. Set via [`RemoteLedgerClient::with_policy`].
-    policy: PolicyArgs,
+    policy: RequestPolicy,
 }
 
 /// `.flpack` import capabilities advertised by the server's discovery doc
@@ -387,7 +351,7 @@ impl RemoteLedgerClient {
             token: Arc::new(Mutex::new(auth_token)),
             refresh_config: None,
             refreshed: Arc::new(Mutex::new(None)),
-            policy: PolicyArgs::default(),
+            policy: RequestPolicy::default(),
         }
     }
 
@@ -404,7 +368,7 @@ impl RemoteLedgerClient {
     /// additionally injected into the body-level `opts` object for JSON-LD
     /// query/transaction requests (enabling multi-value `policy-class` and
     /// future opts-only fields). No-op when `policy` is empty.
-    pub fn with_policy(mut self, policy: PolicyArgs) -> Self {
+    pub fn with_policy(mut self, policy: RequestPolicy) -> Self {
         self.policy = policy;
         self
     }
@@ -762,7 +726,7 @@ impl RemoteLedgerClient {
         // Policy flags transport as HTTP headers on every request; servers read
         // them for SPARQL (which has no body opts) and merge them into body opts
         // for JSON-LD (with body values taking precedence).
-        for (k, v) in policy_headers(&self.policy) {
+        for (k, v) in self.policy.headers() {
             req = req.header(k, v);
         }
         match body {
@@ -3291,8 +3255,13 @@ mod tests {
         assert_eq!(client.base_url, "http://localhost:8090/fluree");
     }
 
-    fn default_allow_header(policy: &PolicyArgs) -> Option<String> {
-        policy_headers(policy)
+    fn resolved(args: crate::cli::PolicyArgs) -> RequestPolicy {
+        args.resolve().expect("flags resolve")
+    }
+
+    fn default_allow_header(policy: crate::cli::PolicyArgs) -> Option<String> {
+        resolved(policy)
+            .headers()
             .into_iter()
             .find(|(name, _)| *name == "fluree-default-allow")
             .map(|(_, value)| value)
@@ -3305,14 +3274,14 @@ mod tests {
     #[test]
     fn default_allow_header_travels_in_both_directions() {
         assert_eq!(
-            default_allow_header(&PolicyArgs {
+            default_allow_header(crate::cli::PolicyArgs {
                 default_allow: true,
                 ..Default::default()
             }),
             Some("true".to_string())
         );
         assert_eq!(
-            default_allow_header(&PolicyArgs {
+            default_allow_header(crate::cli::PolicyArgs {
                 no_default_allow: true,
                 ..Default::default()
             }),
@@ -3320,7 +3289,7 @@ mod tests {
         );
         // Unset sends no header, leaving the ledger's f:defaultAllow in force.
         assert_eq!(
-            default_allow_header(&PolicyArgs {
+            default_allow_header(crate::cli::PolicyArgs {
                 identity: Some("did:key:alice".into()),
                 ..Default::default()
             }),
@@ -3334,10 +3303,10 @@ mod tests {
         let mut body = serde_json::json!({});
         inject_policy_into_json_opts(
             &mut body,
-            &PolicyArgs {
+            &resolved(crate::cli::PolicyArgs {
                 no_default_allow: true,
                 ..Default::default()
-            },
+            }),
         );
         assert_eq!(
             body["opts"]["default-allow"],
@@ -3347,10 +3316,10 @@ mod tests {
         let mut body = serde_json::json!({});
         inject_policy_into_json_opts(
             &mut body,
-            &PolicyArgs {
+            &resolved(crate::cli::PolicyArgs {
                 identity: Some("did:key:alice".into()),
                 ..Default::default()
-            },
+            }),
         );
         assert!(body["opts"].get("default-allow").is_none());
     }

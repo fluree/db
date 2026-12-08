@@ -260,3 +260,150 @@ async fn a_graph_source_the_server_holds_wins_over_a_tracked_remote_of_its_name(
         .assert()
         .stderr(predicate::str::contains("routing through local server"));
 }
+
+/// #1833's ledger: `ex:secret` is hidden by a required view policy only an
+/// `ex:Admin` identity passes, everything else is allowed, and
+/// `ex:userIdentity` selects both policies through `f:policyClass`.
+const BUG_REPRO: &str = r#"{
+  "@context": {"f": "https://ns.flur.ee/db#", "ex": "http://example.org/"},
+  "@graph": [
+    {"@id": "ex:alice", "ex:name": "Alice", "ex:secret": "alice-ssn-123"},
+    {"@id": "ex:bob",   "ex:name": "Bob",   "ex:secret": "bob-ssn-456"},
+    {"@id": "ex:hide-secret", "@type": ["f:AccessPolicy", "ex:TestPolicy"],
+     "f:required": true, "f:onProperty": [{"@id": "ex:secret"}],
+     "f:action": [{"@id": "f:view"}],
+     "f:query": {"@type": "https://ns.flur.ee/db#sparql",
+                 "@value": "ASK { $identity a <http://example.org/Admin> }"}},
+    {"@id": "ex:allow-all", "@type": ["f:AccessPolicy", "ex:TestPolicy"],
+     "f:action": [{"@id": "f:view"}], "f:allow": true},
+    {"@id": "ex:adminIdentity", "@type": "ex:Admin",
+     "f:policyClass": [{"@id": "ex:TestPolicy"}]},
+    {"@id": "ex:userIdentity", "f:policyClass": [{"@id": "ex:TestPolicy"}]}
+  ]
+}"#;
+
+const AS_USER: [&str; 4] = [
+    "--as",
+    "http://example.org/userIdentity",
+    "--policy-class",
+    "http://example.org/TestPolicy",
+];
+
+/// #2534 through a server: a query that names another ledger goes to the
+/// connection route (`POST /query`), which used to carry none of the policy
+/// flags, so `--as` / `--policy-class` previewed the token's own view and
+/// `--no-default-allow` read everything. Every route now carries them, and the
+/// tracking flags too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_and_tracking_flags_reach_the_server_on_every_query_route() {
+    let dir = project();
+    let server = ProjectServer::start(dir.path(), &[]).await;
+    for (ledger, data) in [
+        ("bug-repro", BUG_REPRO),
+        (
+            "people",
+            r#"{"@context":{"ex":"http://example.org/"},"@graph":[
+                {"@id":"ex:Alice","ex:name":"Alice"},{"@id":"ex:Bob","ex:name":"Bob"}]}"#,
+        ),
+    ] {
+        fluree(dir.path())
+            .args(["create", ledger])
+            .assert()
+            .success();
+        fluree(dir.path())
+            .args(["insert", "-l", ledger, "-e", data])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("routing through local server"));
+    }
+
+    let run = |query: &str, format: &str, flags: &[&str]| {
+        let out = fluree(dir.path())
+            .args([
+                "query",
+                "bug-repro",
+                format,
+                "--format",
+                "json",
+                "-e",
+                query,
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            out.status.success(),
+            "{query} {flags:?}: {stderr}\n{}",
+            server.output()
+        );
+        assert!(stderr.contains("routing through local server"), "{stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let sparql = |from: &str| {
+        format!(
+            "PREFIX ex: <http://example.org/> SELECT ?name ?secret {from} \
+             WHERE {{ ?s ex:name ?name . OPTIONAL {{ ?s ex:secret ?secret }} }}"
+        )
+    };
+    let both = sparql("FROM <bug-repro:main> FROM <people:main>");
+
+    // Controls: unrestricted, the secret reads on both routes.
+    let (control, _) = run(&both, "--sparql", &[]);
+    assert!(control.contains("alice-ssn-123"), "control: {control}");
+
+    // The single-ledger route always applied the flags.
+    let (single, _) = run(&sparql(""), "--sparql", &AS_USER);
+    assert!(
+        single.contains("Alice") && !single.contains("ssn-"),
+        "{single}"
+    );
+
+    // The connection route: SPARQL FROM, a JSON-LD from list, --connection.
+    let (across, _) = run(&both, "--sparql", &AS_USER);
+    assert!(
+        across.contains("Alice") && !across.contains("ssn-"),
+        "{across}"
+    );
+
+    let jsonld = r#"{"@context":{"ex":"http://example.org/"},"from":["bug-repro:main","people:main"],
+        "select":["?name","?secret"],
+        "where":[{"@id":"?s","ex:name":"?name"},["optional",{"@id":"?s","ex:secret":"?secret"}]]}"#;
+    let (from_list, _) = run(jsonld, "--jsonld", &AS_USER);
+    assert!(
+        from_list.contains("Alice") && !from_list.contains("ssn-"),
+        "{from_list}"
+    );
+
+    let mut connection = vec!["--connection"];
+    connection.extend(AS_USER);
+    let (forced, _) = run(&sparql("FROM <bug-repro:main>"), "--sparql", &connection);
+    assert!(
+        forced.contains("Alice") && !forced.contains("ssn-"),
+        "{forced}"
+    );
+
+    // `--no-default-allow` with no matching policy reads nothing.
+    let (denied, _) = run(
+        &sparql("FROM <people:main>"),
+        "--sparql",
+        &[
+            "--policy-class",
+            "http://example.org/NoSuchPolicy",
+            "--no-default-allow",
+        ],
+    );
+    let denied: serde_json::Value = serde_json::from_str(&denied).unwrap();
+    assert_eq!(
+        denied
+            .pointer("/results/bindings")
+            .and_then(|b| b.as_array())
+            .map(Vec::len),
+        Some(0),
+        "{denied}"
+    );
+
+    // Tracking on the connection route reports its tally.
+    let (_, tracked) = run(&both, "--sparql", &["--track-fuel"]);
+    assert!(tracked.contains(", fuel "), "{tracked}");
+}

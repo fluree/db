@@ -1,4 +1,4 @@
-use crate::cli::PolicyArgs;
+use crate::cli::{names_policy, RequestPolicy};
 use crate::context::{self, LedgerMode};
 use crate::detect;
 use crate::error::{CliError, CliResult};
@@ -155,7 +155,7 @@ pub async fn run(
     format_flag: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     let (explicit_ledger, positional_inline, positional_file) = resolve_inputs(ledger_flag, args)?;
 
@@ -171,6 +171,7 @@ pub async fn run(
     // For format detection, prefer the -f path, then positional file
     let detect_path = file_flag.or(positional_file.as_deref());
     let data_format = detect::detect_data_format(detect_path, &content, format_flag)?;
+    let write_policy = write_policy(policy, data_format, &content)?;
 
     // Resolve ledger mode: --remote flag, local, tracked, or auto-route to local server
     let mode = if let Some(remote_name) = remote_flag {
@@ -207,7 +208,7 @@ pub async fn run(
         LedgerMode::Local { fluree, alias } => {
             let commit_opts = CommitOpts::default();
 
-            let policy_ctx = build_policy_ctx(&fluree, &alias, policy).await?;
+            let policy_ctx = build_policy_ctx(&fluree, &alias, &write_policy).await?;
             let graph = fluree.graph(&alias);
 
             let result = match data_format {
@@ -242,23 +243,44 @@ pub async fn run(
     Ok(())
 }
 
-/// Build a `PolicyContext` from `PolicyArgs` against a freshly-loaded ledger state.
+/// The policy an RDF write runs under, settled before any route is chosen: the
+/// flags reconciled with what a JSON-LD body names in its own `opts`. A flag
+/// that disagrees with the body is refused, locally and remotely alike, and a
+/// body's own options apply locally as the server applies them. Turtle and
+/// TriG name no options of their own.
+pub(crate) fn write_policy(
+    policy: &RequestPolicy,
+    data_format: detect::DataFormat,
+    content: &str,
+) -> CliResult<fluree_db_api::GovernanceOptions> {
+    match data_format {
+        detect::DataFormat::JsonLd => {
+            let json: serde_json::Value = serde_json::from_str(content)?;
+            policy
+                .reconcile_jsonld(&json, "the transaction")
+                .map_err(CliError::Usage)
+        }
+        detect::DataFormat::Turtle | detect::DataFormat::Trig => Ok(policy.to_options()),
+    }
+}
+
+/// Build a `PolicyContext` from a write's policy options against a
+/// freshly-loaded ledger state.
 ///
 /// The CLI has no auth layer, so the transact builders that take this context
 /// never get a `server_identity`: an `f:IdentityRestricted` override control
 /// (policy defaults, SHACL `validationMode`) denies CLI writes by design.
 ///
-/// Returns `None` when no policy flags are set.
+/// Returns `None` when the options name no policy.
 pub async fn build_policy_ctx(
     fluree: &fluree_db_api::Fluree,
     alias: &str,
-    policy: &PolicyArgs,
+    opts: &fluree_db_api::GovernanceOptions,
 ) -> CliResult<Option<fluree_db_api::PolicyContext>> {
-    if !policy.is_set() {
+    if !names_policy(opts) {
         return Ok(None);
     }
     let ledger = fluree.ledger(alias).await?;
-    let opts = policy.to_options().map_err(CliError::Usage)?;
     // Config-aware: honors f:policySource (same-ledger named graphs and
     // cross-ledger model references) and merges config policy defaults,
     // matching server-side transact enforcement.
@@ -268,7 +290,7 @@ pub async fn build_policy_ctx(
         ledger.novelty.as_ref(),
         Some(ledger.novelty.as_ref()),
         ledger.t(),
-        &opts,
+        opts,
     )
     .await?;
     Ok(ctx)
