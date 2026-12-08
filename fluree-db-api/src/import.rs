@@ -3523,9 +3523,9 @@ fn validate_format_families(
 ) -> std::result::Result<(), ImportError> {
     if has_turtle && (has_jsonld || has_ndjson) {
         return Err(ImportError::MixedFormats(format!(
-            "{source_desc} contains both RDF-text (.ttl/.nt/.nq/.trig/.rdf/.owl) and \
-             JSON-LD-family (.jsonld/.jsonl/.ndjson) files; use a single format \
-             family per import"
+            "{source_desc} contains both RDF text (Turtle, N-Triples, N-Quads, TriG or \
+             RDF/XML: .ttl/.nt/.nq/.trig/.rdf/.owl) and JSON-LD-family \
+             (.jsonld/.jsonl/.ndjson) files; use a single format family per import"
         )));
     }
     if has_jsonld && has_ndjson {
