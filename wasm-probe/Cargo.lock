@@ -1151,6 +1151,7 @@ dependencies = [
  "fluree-graph-format",
  "fluree-graph-ir",
  "fluree-graph-json-ld",
+ "fluree-graph-rdfxml",
  "fluree-graph-turtle",
  "fluree-search-protocol",
  "fluree-vocab",
@@ -1665,6 +1666,16 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "fluree-graph-rdfxml"
+version = "5.0.2"
+dependencies = [
+ "fluree-graph-ir",
+ "fluree-vocab",
+ "quick-xml",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2650,6 +2661,15 @@ dependencies = [
  "rand 0.10.2",
  "rand_xorshift",
  "unarray",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
