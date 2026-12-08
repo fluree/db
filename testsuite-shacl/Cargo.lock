@@ -1625,6 +1625,7 @@ dependencies = [
  "fluree-db-sparql",
  "fluree-graph-ir",
  "fluree-graph-json-ld",
+ "fluree-graph-rdfxml",
  "fluree-graph-turtle",
  "fluree-vocab",
  "futures",
