@@ -93,6 +93,8 @@ mod it_response_size_limit;
 mod it_seed_lookahead;
 #[path = "it_service_cross_ledger_iri.rs"]
 mod it_service_cross_ledger_iri;
+#[path = "it_tracked_text.rs"]
+mod it_tracked_text;
 #[path = "it_union_fact_identity.rs"]
 mod it_union_fact_identity;
 #[path = "it_unordered_output_order.rs"]

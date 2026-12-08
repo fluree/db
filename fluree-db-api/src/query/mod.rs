@@ -510,15 +510,68 @@ impl TrackedAnswer {
     /// reports it as an untracked one does. Any other error reports as
     /// [`Self::into_response`]'s does over HTTP: by its status.
     pub(crate) fn into_json(self, limit: format::ByteLimit) -> crate::Result<TrackedJson> {
+        let (result, tally) = self.into_text_and_tally(limit)?;
+        Ok(TrackedJson {
+            result,
+            tally,
+            limit,
+        })
+    }
+
+    /// The answer as the text its format writes, under `limit`
+    /// (`execute_tracked_string`). Errors report as [`Self::into_json`]'s do.
+    pub(crate) fn into_text(self, limit: format::ByteLimit) -> crate::Result<TrackedText> {
+        let (text, tally) = self.into_text_and_tally(limit)?;
+        Ok(TrackedText { text, tally })
+    }
+
+    fn into_text_and_tally(
+        self,
+        limit: format::ByteLimit,
+    ) -> crate::Result<(String, Option<TrackingTally>)> {
         match self.result.and_then(|r| r.into_text(limit)) {
-            Ok(result) => Ok(TrackedJson {
-                result,
-                tally: self.tally,
-                limit,
-            }),
+            Ok(text) => Ok((text, self.tally)),
             Err(e @ format::FormatError::ResponseTooLarge { .. }) => Err(e.into()),
             Err(e) => Err(TrackedErrorResponse::from_api(e, self.tally).into_api_error()),
         }
+    }
+}
+
+/// A tracked query's answer in the text its format writes (CSV, TSV, SPARQL
+/// Results XML, Turtle, N-Triples, RDF/XML, TriG, N-Quads, or a JSON
+/// format), with what its tracker counted: what `execute_tracked_string`
+/// returns.
+///
+/// The text is byte for byte what `execute_formatted_string` writes for the
+/// same query and format. A text format has no envelope to carry the tally,
+/// so it comes beside the text: a caller reads
+/// [`TrackingTally::reasoning`]'s `capped` from here to tell an answer a
+/// reasoning budget cut short from a complete one.
+#[derive(Debug)]
+pub struct TrackedText {
+    text: String,
+    tally: Option<TrackingTally>,
+}
+
+impl TrackedText {
+    /// What the tracker counted (time, fuel, policy, reasoning, SQL).
+    pub fn tally(&self) -> Option<&TrackingTally> {
+        self.tally.as_ref()
+    }
+
+    /// The answer's text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The answer's text alone.
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    /// The answer's text and the tally.
+    pub fn into_parts(self) -> (String, Option<TrackingTally>) {
+        (self.text, self.tally)
     }
 }
 
@@ -1060,7 +1113,16 @@ impl QueryResult {
     }
 
     /// [`Self::format_async_for_view_tracked`] in the form `render` asks for,
-    /// a text form held to `limit` as it is written.
+    /// a text form held to `limit` as it is written: what every tracked
+    /// terminal formats its answer through.
+    ///
+    /// A CONSTRUCT/DESCRIBE graph is written as JSON-LD in the JSON forms
+    /// ([`format::Render::Tree`], [`format::Render::Json`]) whatever format
+    /// was asked for, CSV and TSV included (the formatter refuses to build a
+    /// value in those). [`format::Render::Text`] writes it as
+    /// `execute_formatted_string` does: in the format asked for (Turtle,
+    /// N-Triples, RDF/XML, TriG, N-Quads), so a tracked text answer is the
+    /// untracked one byte for byte.
     pub(crate) async fn render_for_view_tracked(
         &self,
         view: &GraphDb,
@@ -1069,6 +1131,16 @@ impl QueryResult {
         render: format::Render,
         limit: format::ByteLimit,
     ) -> format::Result<format::Rendered> {
+        let jsonld;
+        let config = if render != format::Render::Text
+            && self.output.construct_template().is_some()
+            && config.format != format::OutputFormat::JsonLd
+        {
+            jsonld = FormatterConfig::jsonld();
+            &jsonld
+        } else {
+            config
+        };
         format::render_async(
             self,
             &self.context,

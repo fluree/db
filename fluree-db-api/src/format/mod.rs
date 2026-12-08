@@ -373,7 +373,8 @@ pub fn format_results(
     {
         return Err(FormatError::InvalidBinding(format!(
             "{:?} format produces bytes/String, not JsonValue. \
-             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead.",
+             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()).",
             config.format
         )));
     }
@@ -651,7 +652,8 @@ async fn format_results_async_inner(
     if matches!(config.format, OutputFormat::Tsv | OutputFormat::Csv) {
         return Err(FormatError::InvalidBinding(format!(
             "{:?} format produces bytes/String, not JsonValue. \
-             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead.",
+             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()).",
             config.format
         )));
     }
@@ -718,7 +720,9 @@ async fn format_results_async_inner(
         OutputFormat::AgentJson => agent_json::format(result, &compactor, config),
         OutputFormat::CypherJson => cypher::format(result, &compactor, config),
         OutputFormat::SparqlXml => Err(FormatError::InvalidBinding(
-            "SPARQL XML produces String, not JsonValue. Use format_results_string_async() instead."
+            "SPARQL XML produces String, not JsonValue. Use format_results_string_async() \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()) \
+             instead."
                 .to_string(),
         )),
         OutputFormat::RdfXml
@@ -726,7 +730,9 @@ async fn format_results_async_inner(
         | OutputFormat::NTriples
         | OutputFormat::TriG
         | OutputFormat::NQuads => Err(FormatError::InvalidBinding(format!(
-            "{:?} produces String, not JsonValue. Use format_results_string_async() instead.",
+            "{:?} produces String, not JsonValue. Use format_results_string_async() \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()) \
+             instead.",
             config.format
         ))),
         OutputFormat::Tsv | OutputFormat::Csv => {
@@ -755,7 +761,8 @@ pub async fn format_results_async_dataset(
     if matches!(config.format, OutputFormat::Tsv | OutputFormat::Csv) {
         return Err(FormatError::InvalidBinding(format!(
             "{:?} format produces bytes/String, not JsonValue. \
-             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead.",
+             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()).",
             config.format
         )));
     }

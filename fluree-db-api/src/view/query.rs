@@ -1248,7 +1248,7 @@ impl Fluree {
             QueryInput::Sparql(_) => crate::format::FormatterConfig::sparql_json(),
             _ => crate::format::FormatterConfig::jsonld(),
         };
-        let mut format_config = format_config.unwrap_or(default_format);
+        let format_config = format_config.unwrap_or(default_format);
 
         // Lower to common IR (SPARQL reuses the AST parsed above).
         let (vars, mut parsed) = match &input {
@@ -1324,13 +1324,6 @@ impl Fluree {
             db.binary_graph(),
         )
         .with_read_view(db, read);
-
-        // CONSTRUCT/DESCRIBE graph results must be formatted as JSON-LD.
-        if query_result.output.construct_template().is_some()
-            && format_config.format != crate::format::OutputFormat::JsonLd
-        {
-            format_config = crate::format::FormatterConfig::jsonld();
-        }
 
         // Format with tracking (boxed — the hydration crawl can itself recurse;
         // see the note above and fluree/db#1408).
@@ -1420,7 +1413,7 @@ impl Fluree {
             QueryInput::Sparql(_) => crate::format::FormatterConfig::sparql_json(),
             _ => crate::format::FormatterConfig::jsonld(),
         };
-        let mut format_config = format_config.unwrap_or(default_format);
+        let format_config = format_config.unwrap_or(default_format);
 
         let (vars, mut parsed) = match &input {
             QueryInput::JsonLd(json) => {
@@ -1481,12 +1474,6 @@ impl Fluree {
         );
         query_result = query_result.with_read_view(db, read);
         mark_graph_source_result(&mut query_result, db);
-
-        if query_result.output.construct_template().is_some()
-            && format_config.format != crate::format::OutputFormat::JsonLd
-        {
-            format_config = crate::format::FormatterConfig::jsonld();
-        }
 
         let result = query_result
             .render_for_view_tracked(
