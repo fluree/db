@@ -1293,3 +1293,143 @@ async fn stream_end_record_reports_the_reasoning_outcome() {
         "nothing else is shown: {end}"
     );
 }
+
+/// A streamed query a persisted reasoning index answers names the index in
+/// its `end` record (`reasoning.index`), as the tracked buffered response
+/// does: the rows came from a generation computed at its `basisT`, not from
+/// reasoning at query time. `strict` freshness makes the index the only way
+/// to answer. The ledger route's plain lane (SPARQL and JSON-LD) and its
+/// policy lane, and the connection route, each plan the index their own way
+/// (one view, or a dataset over it).
+#[tokio::test]
+async fn stream_end_record_names_the_reasoning_index() {
+    let (_tmp, state) = test_state().await;
+    let app = build_router(state);
+    let ledger = "strm-index:main";
+    create_ledger(&app, ledger).await;
+    let data = r#"
+        @prefix ex: <http://example.org/> .
+        @prefix f: <https://ns.flur.ee/db#> .
+        ex:p0 ex:name "P0" ; ex:salary 150000 .
+        ex:p1 ex:name "P1" ; ex:salary 250000 .
+        ex:p2 ex:name "P2" ; ex:salary 300000 .
+        ex:p3 ex:name "P3" ; ex:salary 400000 .
+        ex:highEarnerRule f:rule """PREFIX ex: <http://example.org/>
+            CONSTRUCT { ?p a ex:HighEarner } WHERE { ?p ex:salary ?s FILTER(?s > 200000) }"""^^f:sparql .
+    "#;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/fluree/upsert/{ledger}"))
+                .header("content-type", "text/turtle")
+                .body(Body::from(data))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "seed");
+
+    let post = |uri: String, body: JsonValue| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            (
+                status,
+                serde_json::from_slice::<JsonValue>(&bytes).unwrap_or(JsonValue::Null),
+            )
+        }
+    };
+    let (status, registered) = post(
+        "/v1/fluree/reasoning-indexes/register".to_string(),
+        json!({"ledger": ledger, "program": {"reasoning": "datalog"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    let (status, refreshed) = post(
+        "/v1/fluree/reasoning-indexes/refresh".to_string(),
+        json!({"ledger": ledger}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(
+        refreshed["results"][0]["outcome"], "published",
+        "{refreshed}"
+    );
+
+    let jsonld = |opts: JsonValue| {
+        json!({
+            "@context": { "ex": "http://example.org/" },
+            "select": ["?n"],
+            "where": {"@id": "?p", "@type": "ex:HighEarner", "ex:name": "?n"},
+            "reasoning": "datalog",
+            "reasoningFreshness": "strict",
+            "opts": opts
+        })
+    };
+    // What the tracked buffered response says.
+    let (status, buffered) = post(
+        format!("/v1/fluree/query/{ledger}"),
+        jsonld(json!({"meta": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{buffered}");
+    let index = buffered["reasoning"]["index"].clone();
+    assert_eq!(index["indexId"], registered["indexId"], "{buffered}");
+
+    let sparql = "# PRAGMA reasoning: datalog\n# PRAGMA reasoning-freshness: strict\n\
+                  PREFIX ex: <http://example.org/>\n\
+                  SELECT ?n WHERE { ?p a ex:HighEarner ; ex:name ?n }";
+    // A non-root policy that hides nothing the query reads.
+    let restricted = jsonld(json!({
+        "policy": [{
+            "@id": "ex:hideSecrets",
+            "f:onProperty": [{"@id": "http://example.org/secret"}],
+            "f:action": "f:view",
+            "f:allow": false
+        }],
+        "default-allow": true
+    }));
+    let mut connection = jsonld(json!({}));
+    connection["from"] = json!(ledger);
+    for (lane, resp) in [
+        (
+            "ledger, SPARQL",
+            stream_sparql(&app, ledger, sparql, None).await,
+        ),
+        (
+            "ledger, JSON-LD",
+            stream_jsonld(&app, ledger, &jsonld(json!({}))).await,
+        ),
+        (
+            "ledger, JSON-LD under a policy",
+            stream_jsonld(&app, ledger, &restricted).await,
+        ),
+        (
+            "connection, JSON-LD",
+            stream_jsonld_connection(&app, &connection).await,
+        ),
+    ] {
+        let (status, _ct, records) = ndjson_records(resp).await;
+        assert_eq!(status, StatusCode::OK, "{lane}: {records:?}");
+        let end = records
+            .iter()
+            .find(|r| r["type"] == "end")
+            .unwrap_or_else(|| panic!("{lane}: an end record: {records:?}"));
+        assert_eq!(end["rows"], 3, "{lane}: {end}");
+        assert_eq!(end["reasoning"]["index"], index, "{lane}: {end}");
+    }
+}
