@@ -13,26 +13,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::overlay::DerivedFactsOverlay;
+use fluree_db_core::ReadState;
 
 /// Cache key for derived facts
 ///
 /// MUST include all state that affects materialization to ensure cache correctness.
 /// A cache hit should only occur when all these values match.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ReasoningCacheKey {
-    /// Ledger alias (identifier for the ledger)
+    /// The ledger, which `state` names too: kept readable for
+    /// [`ReasoningCache::holds_ledger`].
     pub ledger_id: Arc<str>,
-    /// Commit epoch (more robust than raw t for snapshot/time-travel)
-    pub db_epoch: u64,
-    /// Query "as-of" time (historical query support)
-    pub to_t: i64,
-    /// The overlay's process-unique content stamp
-    /// ([`OverlayProvider::content_version`](fluree_db_core::OverlayProvider::content_version)),
-    /// never its epoch: a staged preview reports the very epoch the committed
-    /// novelty reports once those flakes commit, at the same `to_t`, so an
-    /// epoch key would serve the preview's materialization for the committed
-    /// state. Overlays that cannot vouch for a version are not cached.
-    pub overlay_version: u64,
+    /// The graph, index, overlay and `t` the facts were derived from. A
+    /// state with no name is not cached.
+    pub state: ReadState,
     /// Schema version that affects rules
     pub ontology_epoch: u64,
     /// Hash of rule-specific options
@@ -42,30 +36,6 @@ pub struct ReasoningCacheKey {
     /// EXCLUDE: purely observational toggles (collect rules_fired stats) unless they change output
     pub rule_config_hash: u64,
 }
-
-impl Hash for ReasoningCacheKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.ledger_id.hash(state);
-        self.db_epoch.hash(state);
-        self.to_t.hash(state);
-        self.overlay_version.hash(state);
-        self.ontology_epoch.hash(state);
-        self.rule_config_hash.hash(state);
-    }
-}
-
-impl PartialEq for ReasoningCacheKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.ledger_id == other.ledger_id
-            && self.db_epoch == other.db_epoch
-            && self.to_t == other.to_t
-            && self.overlay_version == other.overlay_version
-            && self.ontology_epoch == other.ontology_epoch
-            && self.rule_config_hash == other.rule_config_hash
-    }
-}
-
-impl Eq for ReasoningCacheKey {}
 
 /// Budget constraints for reasoning operations
 ///
@@ -198,6 +168,14 @@ pub struct ReasoningDiagnostics {
     /// The time datalog rule bodies evaluated `NOW()` and `TODAY()` at, when
     /// a rule called either.
     pub evaluation_time: Option<String>,
+    /// The datalog rule set that ran: its SHA-256 digest (hex), stable across
+    /// releases. `None` when no datalog ran. The rule set's content is part
+    /// of the cache key, so a cached result reports it as the run that cached
+    /// it did.
+    pub rule_set: Option<String>,
+    /// Each datalog rule that ran, by name, with the SHA-256 digest (hex) of
+    /// its source text, sorted by name.
+    pub rule_digests: Vec<(String, String)>,
 }
 
 impl ReasoningDiagnostics {
@@ -376,12 +354,12 @@ impl Default for ReasoningCache {
 mod tests {
     use super::*;
 
-    fn make_key(alias: &str, epoch: u64) -> ReasoningCacheKey {
+    fn make_key(ledger_id: &str, t: i64) -> ReasoningCacheKey {
+        let snapshot = fluree_db_core::LedgerSnapshot::genesis(ledger_id);
+        let db = fluree_db_core::GraphDbRef::new(&snapshot, 0, &fluree_db_core::NoOverlay, t);
         ReasoningCacheKey {
-            ledger_id: alias.into(),
-            db_epoch: epoch,
-            to_t: 0,
-            overlay_version: 0,
+            ledger_id: ledger_id.into(),
+            state: ReadState::of(db).expect("named"),
             ontology_epoch: 0,
             rule_config_hash: 0,
         }
@@ -397,7 +375,7 @@ mod tests {
     #[test]
     fn test_cache_insert_get() {
         let cache = ReasoningCache::new(4);
-        let key = make_key("test", 1);
+        let key = make_key("test:main", 1);
         let result = make_result();
 
         assert!(cache.get(&key).is_none());
@@ -412,20 +390,20 @@ mod tests {
 
         // Insert 3 items into cache with capacity 2
         for i in 0..3 {
-            cache.insert(make_key("test", i), make_result());
+            cache.insert(make_key("test:main", i), make_result());
         }
 
         // First item should be evicted
-        assert!(cache.get(&make_key("test", 0)).is_none());
-        assert!(cache.get(&make_key("test", 1)).is_some());
-        assert!(cache.get(&make_key("test", 2)).is_some());
+        assert!(cache.get(&make_key("test:main", 0)).is_none());
+        assert!(cache.get(&make_key("test:main", 1)).is_some());
+        assert!(cache.get(&make_key("test:main", 2)).is_some());
     }
 
     #[test]
     fn test_cache_key_equality() {
-        let key1 = make_key("test", 1);
-        let key2 = make_key("test", 1);
-        let key3 = make_key("test", 2);
+        let key1 = make_key("test:main", 1);
+        let key2 = make_key("test:main", 1);
+        let key3 = make_key("test:main", 2);
 
         assert_eq!(key1, key2);
         assert_ne!(key1, key3);

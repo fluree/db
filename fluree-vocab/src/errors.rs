@@ -379,6 +379,11 @@ pub const INDEX_TIMEOUT: &str = "err:system/IndexTimeout";
 /// A `strict` reasoning query found no reasoning index at its snapshot in time
 pub const REASONING_INDEX_NOT_READY: &str = "err:query/ReasoningIndexNotReady";
 
+/// A query asked for reasoning its request may not have: reasoning the
+/// ledger's config or the serving application fixes, or rules or another
+/// reasoning input under a view policy
+pub const REASONING_REFUSED: &str = "err:query/ReasoningRefused";
+
 /// Indexing disabled
 pub const INDEXING_DISABLED: &str = "err:system/IndexingDisabled";
 

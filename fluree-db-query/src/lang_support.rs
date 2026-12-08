@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 /// unsupported query forms (CONSTRUCT/DESCRIBE/UPDATE).
 pub type SparqlPolicyLowerFn = fn(
     source: &str,
-    snapshot: &LedgerSnapshot,
+    terms: &dyn crate::parse::IriEncoder,
     vars: &mut VarRegistry,
 ) -> Result<Vec<Pattern>, String>;
 
@@ -75,7 +75,7 @@ pub fn sparql_support() -> Option<&'static SparqlSupport> {
 /// string for parse failures, write statements, or unsupported forms.
 pub type CypherPolicyLowerFn = fn(
     source: &str,
-    snapshot: &LedgerSnapshot,
+    terms: &dyn crate::parse::IriEncoder,
     vars: &mut VarRegistry,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Vec<Pattern>, String>;

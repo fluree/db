@@ -77,8 +77,21 @@ impl FlushSchedule {
     /// `budgeted` would end still ends, so no input is read that `budgeted`
     /// would have left unread.
     pub(crate) fn budgeted_in_steps(budget: usize, cap: usize) -> Self {
+        Self::stepped_from(budget.max(1), budget, cap)
+    }
+
+    /// [`Self::budgeted_in_steps`] with the steps opening at one row whatever
+    /// the budget. For lanes that emit a window's rows in an order of their
+    /// own, so the windows decide the order of an unordered answer: every
+    /// budget up to [`MIN_FLUSH`] then takes the same windows, and the pages
+    /// of one answer, each a query with its own budget, see one order.
+    pub(crate) fn budgeted_in_fixed_steps(budget: usize, cap: usize) -> Self {
+        Self::stepped_from(1, budget, cap)
+    }
+
+    fn stepped_from(opening: usize, budget: usize, cap: usize) -> Self {
         let first = budget.clamp(MIN_FLUSH.min(cap), cap);
-        let size = Self::first_window_step(budget.max(1), first);
+        let size = Self::first_window_step(opening, first);
         Self {
             size,
             cap,
@@ -262,6 +275,26 @@ mod tests {
         assert_eq!(
             sizes(FlushSchedule::budgeted_in_steps(10, 100), 4),
             [10, 80, 10, 100]
+        );
+    }
+
+    #[test]
+    fn fixed_steps_take_the_same_windows_for_every_small_budget() {
+        for budget in [0, 1, 2, 100, 1000, 1024] {
+            assert_eq!(
+                sizes(FlushSchedule::budgeted_in_fixed_steps(budget, 100_000), 7),
+                [1, 8, 64, 512, 439, 8192, 65_536],
+                "budget {budget}"
+            );
+        }
+        // A larger budget still ends its first window where `budgeted` does.
+        assert_eq!(
+            sizes(FlushSchedule::budgeted_in_fixed_steps(5000, 100_000), 7),
+            [1, 8, 64, 512, 4415, 40_000, 100_000]
+        );
+        assert_eq!(
+            sizes(FlushSchedule::budgeted_in_fixed_steps(10, 100), 5),
+            [1, 8, 64, 27, 100]
         );
     }
 

@@ -19,6 +19,7 @@ use crate::eval::{expression_is_duplication_safe, PreparedBoolExpression};
 use crate::exists::ExistsOperator;
 use crate::filter::{contains_exists, FilterOperator};
 use crate::hash_join::HashJoinPlanner;
+use crate::ir::pattern::bind_referenced_vars;
 use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::{CompareOp, Expression, Function, Pattern};
 use crate::join::NestedLoopJoinOperator;
@@ -692,165 +693,24 @@ fn collect_grouped_single_triple_optionals(
 // Variable statistics (needed-vars + join participation)
 // ============================================================================
 
-#[inline]
-fn bump_count(counts: &mut HashMap<VarId, usize>, v: VarId) {
-    *counts.entry(v).or_insert(0) += 1;
-}
-
-/// Collect variable usage statistics for a pattern list.
+/// Count each variable's mentions across `patterns`, and collect the set of them.
 ///
-/// - `counts`: number of times each var appears across patterns (used to keep join vars).
-/// - `vars`: set of all vars mentioned anywhere in WHERE (useful for wrappers/tests).
+/// A variable counted twice is a join variable, which a scan has to emit
+/// (`emit_mask_for_triple`). One counted once is unread: the annotation-chain
+/// elision (`elide_redundant_chain`) and `elide_unread_term_binds` drop the
+/// lookup that binds it. A mention this misses is therefore a cartesian
+/// product or an unbound variable, so the count is taken from
+/// [`Pattern::referenced_vars`], which names every kind of pattern, and no
+/// second list of them is kept here.
 pub fn collect_var_stats(
     patterns: &[Pattern],
     counts: &mut HashMap<VarId, usize>,
     vars: &mut HashSet<VarId>,
 ) {
-    fn walk(patterns: &[Pattern], counts: &mut HashMap<VarId, usize>, vars: &mut HashSet<VarId>) {
-        for p in patterns {
-            match p {
-                Pattern::Triple(tp) => {
-                    for v in tp.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::ListView(lv) => {
-                    for v in lv.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::Values { vars: vs, .. } => {
-                    for v in vs {
-                        bump_count(counts, *v);
-                        vars.insert(*v);
-                    }
-                }
-                Pattern::Bind { var, expr } => {
-                    bump_count(counts, *var);
-                    vars.insert(*var);
-                    for v in expr.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::Unwind { var, list } => {
-                    bump_count(counts, *var);
-                    vars.insert(*var);
-                    for v in list.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                // Load-bearing for edge-annotation elision, not bookkeeping.
-                // `elide_redundant_chain` (`default_graph_source.rs`) drops a
-                // `f:reifies*` lookup whose variable nothing reads, and since
-                // `sink_filters_into_annotation_chains` moves a FILTER *into*
-                // the chain body, this arm is the only thing that reports the
-                // variables that filter reads. Remove it and a query like
-                // `COUNT(*) { ?s :knows ?o {| :conf ?c |} FILTER(?c > 0.5 && ?o != :x) }`
-                // elides `f:reifiesObject`, leaves `?o` unbound inside the
-                // chain and silently returns zero rows. Pinned by
-                // `it_annotation_filter_pushdown.rs`.
-                Pattern::Filter(expr) => {
-                    for v in expr.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::Optional(inner)
-                | Pattern::Minus(inner)
-                | Pattern::Exists(inner)
-                | Pattern::NotExists(inner) => walk(inner, counts, vars),
-                Pattern::Union(branches) => {
-                    for b in branches {
-                        walk(b, counts, vars);
-                    }
-                }
-                Pattern::Graph { name, patterns } => {
-                    if let crate::ir::GraphName::Var(v) = name {
-                        bump_count(counts, *v);
-                        vars.insert(*v);
-                    }
-                    walk(patterns, counts, vars);
-                }
-                Pattern::Subquery(sq) => {
-                    for v in &sq.select {
-                        bump_count(counts, *v);
-                        vars.insert(*v);
-                    }
-                    walk(&sq.patterns, counts, vars);
-                }
-                Pattern::PropertyPath(pp) => {
-                    for v in pp.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::TermComponents(tc) => {
-                    for v in tc.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                Pattern::ShortestPath(sp) => {
-                    for v in sp.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                    bump_count(counts, sp.path_var);
-                    vars.insert(sp.path_var);
-                }
-                // The DefaultGraphSource wrapper is structurally
-                // transparent — its inner patterns are part of the
-                // surrounding WHERE clause for join / var-counting
-                // purposes. Walking into it is required so vars that
-                // bridge the wrapper (e.g. `?ann` used both inside
-                // the wrapped f:reifies* chain AND in a sibling
-                // triple outside) are counted as join vars and not
-                // pruned from sibling scan outputs.
-                //
-                // Without this, the per-language pinning test
-                // `cross_language_annotation_does_not_cross_match`
-                // mis-joins: the sibling `?ann ex:source ?src` scan
-                // sees `?ann.count == 1` and emits only `?src`,
-                // the wrapper's inner subplan binds `?ann`
-                // independently, and the merge yields a cartesian
-                // product over `?src`.
-                Pattern::DefaultGraphSource { patterns } => {
-                    walk(patterns, counts, vars);
-                }
-                // Walks that run before annotation expansion (the `SELECT *`
-                // needed set in `operator_tree`) must still see the edge
-                // positions, the reifier and the body: the chain elision
-                // treats a variable they miss as unread and drops the
-                // `f:reifies*` lookup that binds it.
-                Pattern::EdgeAnnotation { .. } => {
-                    for v in p.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-                // A variable one of these shares with a triple is a join
-                // variable like any other: missed, the triple stops emitting
-                // it and the join becomes a cartesian product.
-                Pattern::IndexSearch(_)
-                | Pattern::VectorSearch(_)
-                | Pattern::R2rml(_)
-                | Pattern::GeoSearch(_)
-                | Pattern::S2Search(_)
-                | Pattern::Service(_) => {
-                    for v in p.referenced_vars() {
-                        bump_count(counts, v);
-                        vars.insert(v);
-                    }
-                }
-            }
-        }
+    for v in patterns.iter().flat_map(Pattern::referenced_vars) {
+        *counts.entry(v).or_default() += 1;
+        vars.insert(v);
     }
-
-    walk(patterns, counts, vars);
 }
 
 /// Compute WHERE-level variable stats used for emission pruning.
@@ -953,17 +813,10 @@ pub struct BindPattern {
 }
 
 impl BindPattern {
-    /// The variables this bind reads while it is pending: its expression's,
-    /// and its target, since once an earlier step binds the target the bind
-    /// is an equality check against it. A join step's live set and the
-    /// range-semijoin fold both count a pending bind's readers through this,
-    /// so the two cannot disagree.
-    pub fn read_vars(&self) -> impl Iterator<Item = VarId> {
-        let var = self.var;
-        self.expr
-            .referenced_vars()
-            .into_iter()
-            .chain(std::iter::once(var))
+    /// The variables this bind reads while it is pending: what
+    /// `Pattern::Bind` mentions.
+    pub fn read_vars(&self) -> Vec<VarId> {
+        bind_referenced_vars(self.var, &self.expr)
     }
 
     /// Construct a `BindPattern` only when all the expression's variables are
@@ -1030,6 +883,36 @@ impl FilterPattern {
             expr,
             guarded_copy_placed: false,
         }
+    }
+}
+
+/// The members of an inner-join block that a join step leaves for later.
+///
+/// The step keeps every column one of them reads, and the range-semijoin fold
+/// removes a probe only when none of them reads its value. Each site names
+/// every field, so a new kind of block member fails to compile there until
+/// the site says which of them are still to run.
+struct Unplaced<'a> {
+    triples: Vec<&'a TriplePattern>,
+    values: &'a [ValuesPattern],
+    binds: &'a [BindPattern],
+    filters: &'a [FilterPattern],
+}
+
+impl Unplaced<'_> {
+    fn read_vars(&self) -> impl Iterator<Item = VarId> + '_ {
+        let Self {
+            triples,
+            values,
+            binds,
+            filters,
+        } = self;
+        triples
+            .iter()
+            .flat_map(|tp| tp.referenced_vars())
+            .chain(values.iter().flat_map(|vp| vp.vars.iter().copied()))
+            .chain(binds.iter().flat_map(BindPattern::read_vars))
+            .chain(filters.iter().flat_map(|f| f.expr.referenced_vars()))
     }
 }
 
@@ -1719,10 +1602,7 @@ fn build_property_join_block(
     for op in &inline_ops {
         match op {
             InlineOperator::Filter(expr) => needed.extend(expr.referenced_vars()),
-            InlineOperator::Bind { var, expr } => {
-                needed.insert(*var);
-                needed.extend(expr.referenced_vars());
-            }
+            InlineOperator::Bind { var, expr } => needed.extend(bind_referenced_vars(*var, expr)),
         }
     }
 
@@ -2004,22 +1884,20 @@ fn build_sequential_join_block(
         // consumption). Inline-consumed and previously deferred/fused items no
         // longer contribute to liveness.
         let live_vars = base_vars.as_ref().map(|base| {
-            let mut live: HashSet<VarId> = base.clone();
-            live.extend(
-                triples[k + 1..]
+            let unplaced = Unplaced {
+                triples: triples[k + 1..]
                     .iter()
                     .zip(&folded[k + 1..])
                     .filter(|(_, folded)| !**folded)
-                    .flat_map(|(t, _)| t.referenced_vars()),
-            );
-            live.extend(
-                pending_filters
-                    .iter()
-                    .flat_map(|f| f.expr.referenced_vars()),
-            );
-            // A pending bind reads its target too (see `BindPattern::read_vars`);
-            // the reified-edge lowering joins component positions this way.
-            live.extend(pending_binds.iter().flat_map(BindPattern::read_vars));
+                    .map(|(t, _)| t)
+                    .collect(),
+                // Applied ahead of the block's first step.
+                values: &[],
+                binds: &pending_binds,
+                filters: &pending_filters,
+            };
+            let mut live: HashSet<VarId> = base.clone();
+            live.extend(unplaced.read_vars());
             live.into_iter().collect::<Vec<VarId>>()
         });
 
@@ -3284,6 +3162,9 @@ pub fn build_where_operators_seeded_with_needed(
                 let augmented_ref = augmented_rwv.as_deref();
 
                 if let Pattern::Optional(inner_patterns) = &patterns[i] {
+                    // A row goal is the required block's: the inner side must
+                    // still produce every match for the rows it is given.
+                    let inner_planning = planning.with_row_goal(None);
                     // Optimization: OPTIONAL { ... binds ?v ... } FILTER(!bound(?v))
                     // behaves like NOT EXISTS { ... } for the inner conjunctive block.
                     // Dispatch through the shared strategy helper so it picks
@@ -3303,7 +3184,7 @@ pub fn build_where_operators_seeded_with_needed(
                                     inner_patterns,
                                     true,
                                     stats.clone(),
-                                    *planning,
+                                    inner_planning,
                                 ));
                                 i += 2;
                                 continue;
@@ -3319,7 +3200,7 @@ pub fn build_where_operators_seeded_with_needed(
                         let builder = GroupedPatternOptionalBuilder::new(
                             required_schema.clone(),
                             grouped_optional_triples,
-                            *planning,
+                            inner_planning,
                         )?;
                         operator = Some(Box::new(
                             OptionalOperator::with_builder(
@@ -3341,7 +3222,7 @@ pub fn build_where_operators_seeded_with_needed(
                                     child,
                                     required_schema,
                                     inner_triple,
-                                    *planning,
+                                    inner_planning,
                                 )
                                 .with_out_schema(augmented_ref),
                             ));
@@ -3356,7 +3237,7 @@ pub fn build_where_operators_seeded_with_needed(
                         required_schema.clone(),
                         inner_patterns.clone(),
                         stats.clone(),
-                        *planning,
+                        inner_planning,
                     );
                     operator = Some(Box::new(
                         OptionalOperator::with_builder(child, required_schema, Box::new(builder))
@@ -4085,19 +3966,16 @@ fn build_sequential_triple_chain(
     for (k, pattern) in triples.iter().enumerate() {
         hash_planner.before_step(pattern, &seen_vars);
         seen_vars.extend(pattern.produced_vars());
-        // Compute live vars: required_where_vars ∪ vars from subsequent triples
         let live_vars = rwv_set.as_ref().map(|base| {
-            let suffix_vars: HashSet<VarId> = triples[k + 1..]
-                .iter()
-                .flat_map(crate::ir::triple::TriplePattern::referenced_vars)
-                .collect();
-            let mut live = base.union(&suffix_vars).copied().collect::<Vec<VarId>>();
-            for var in pending_values.iter().flat_map(|vp| &vp.vars) {
-                if !live.contains(var) {
-                    live.push(*var);
-                }
-            }
-            live
+            let unplaced = Unplaced {
+                triples: triples[k + 1..].iter().collect(),
+                values: &pending_values,
+                binds: &[],
+                filters: &[],
+            };
+            let mut live: HashSet<VarId> = base.clone();
+            live.extend(unplaced.read_vars());
+            live.into_iter().collect::<Vec<VarId>>()
         });
 
         let emit = emit_mask_for_triple(pattern, ctx.var_counts, ctx.protected_vars);
@@ -4259,13 +4137,20 @@ fn collect_range_semijoin_folds(
         {
             continue;
         }
-        let read_elsewhere = triples
-            .iter()
-            .enumerate()
-            .any(|(i, t)| i != j && t.referenced_vars().contains(v))
-            || pending_binds
+        let others = Unplaced {
+            triples: triples
                 .iter()
-                .any(|b| b.read_vars().any(|read| read == *v));
+                .enumerate()
+                .filter(|(i, _)| *i != j)
+                .map(|(_, t)| t)
+                .collect(),
+            // Applied ahead of the block's first step.
+            values: &[],
+            binds: pending_binds,
+            // Exactly one may read it, counted below.
+            filters: &[],
+        };
+        let read_elsewhere = others.read_vars().any(|read| read == *v);
         // Consumed constant filters are enforced by the scan/join we would
         // remove. Keep that probe unless its bounds are carried by the fold.
         if read_elsewhere || pushdown_bounds.contains_key(v) {
@@ -4709,6 +4594,72 @@ mod tests {
 
         let op = build_triple_operators(None, &triples, &HashMap::new()).unwrap();
         assert_ne!(op.describe().op, "CyclicBgpOperator");
+    }
+
+    /// Each kind of block member a step leaves for later keeps the columns it
+    /// reads alive: a bind's target as well as its expression's variables.
+    #[test]
+    fn unplaced_block_members_read_every_variable_they_mention() {
+        let triple = make_pattern(VarId(0), "p", VarId(1));
+        let values = [ValuesPattern::new(vec![VarId(2)], Vec::new())];
+        let binds = [BindPattern::when_eligible(
+            VarId(3),
+            &Expression::add(
+                Expression::Var(VarId(4)),
+                Expression::Const(FlakeValue::Long(1)),
+            ),
+            &HashSet::from([VarId(4)]),
+        )
+        .expect("its input is bound")];
+        let filters = [FilterPattern::new(
+            0,
+            Expression::gt(
+                Expression::Var(VarId(5)),
+                Expression::Const(FlakeValue::Long(1)),
+            ),
+        )];
+        let unplaced = Unplaced {
+            triples: vec![&triple],
+            values: &values,
+            binds: &binds,
+            filters: &filters,
+        };
+
+        assert_eq!(
+            unplaced.read_vars().collect::<HashSet<_>>(),
+            (0..=5).map(VarId).collect::<HashSet<_>>()
+        );
+    }
+
+    /// The path a shortest-path pattern binds is a mention like its endpoints,
+    /// so a pattern reading the path joins on it.
+    #[test]
+    fn the_join_variable_count_includes_a_shortest_paths_path() {
+        use crate::ir::{PathDirection, ShortestPathMode, ShortestPathPattern};
+
+        let (start, end, path) = (VarId(0), VarId(1), VarId(2));
+        let patterns = vec![
+            Pattern::ShortestPath(ShortestPathPattern {
+                start: Ref::Var(start),
+                end: Ref::Var(end),
+                predicate: None,
+                direction: PathDirection::Outgoing,
+                mode: ShortestPathMode::Single,
+                path_var: path,
+                min_hops: None,
+                max_hops: None,
+                needs_relationships: false,
+                node_filter: None,
+            }),
+            Pattern::Filter(Expression::Var(path)),
+        ];
+
+        let mut counts = HashMap::new();
+        let mut vars = HashSet::new();
+        collect_var_stats(&patterns, &mut counts, &mut vars);
+
+        assert_eq!(counts, HashMap::from([(start, 1), (end, 1), (path, 2)]));
+        assert_eq!(vars, HashSet::from([start, end, path]));
     }
 
     #[test]

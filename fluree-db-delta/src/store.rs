@@ -84,6 +84,11 @@ pub(crate) fn open(
     if kind == LocationKind::Azure {
         let url =
             Url::parse(&format!("{}/", location.trim_end_matches('/'))).map_err(|e| bad(&e))?;
+        // A table opened outside a graph source never had its config
+        // validated, and a principal's tenant becomes part of a token URL.
+        if let Some(azure) = &io.azure {
+            azure.validate()?;
+        }
         let builder = match (credentials, &io.azure) {
             (Credentials::Unity(unity, table), _) => MicrosoftAzureBuilder::new()
                 .with_credentials(crate::unity::Vending::azure(unity, table)),
@@ -109,6 +114,21 @@ pub(crate) fn open(
                     .map_err(|e| bad(&format!("Azure client secret: {e}")))?,
                 tenant_id,
             ),
+            (
+                Credentials::Ambient,
+                Some(AzureAuth::ClientCertificate {
+                    tenant_id,
+                    client_id,
+                    certificate,
+                }),
+            ) => {
+                let pem_text = certificate
+                    .resolve()
+                    .map_err(|e| bad(&format!("Azure client certificate: {e}")))?;
+                MicrosoftAzureBuilder::new().with_credentials(Arc::new(
+                    crate::azure_cert::ClientCertificate::new(tenant_id, client_id, &pem_text)?,
+                ))
+            }
         };
         let store = ReadOnlyStore {
             inner: Arc::new(
@@ -164,6 +184,37 @@ pub(crate) fn open(
         local: false,
     };
     Ok((url, Arc::new(store)))
+}
+
+/// Where the host's environment says the store `url` names is: the settings
+/// its client may take from the environment that point a bucket's or a
+/// container's name at another service. Empty for a local path, whose
+/// client reads none.
+pub(crate) fn ambient_endpoint(url: &Url) -> String {
+    let settings = std::env::vars_os().filter_map(|(name, value)| {
+        Some((
+            name.into_string().ok()?,
+            value.to_string_lossy().into_owned(),
+        ))
+    });
+    endpoint_settings(url, settings)
+}
+
+fn endpoint_settings(url: &Url, environment: impl Iterator<Item = (String, String)>) -> String {
+    let redirects: fn(&str) -> bool = match url.scheme() {
+        "s3" | "s3a" => |name| name.starts_with("AWS_ENDPOINT"),
+        // An endpoint, or the storage emulator in place of the account.
+        "abfss" => |name| {
+            name.starts_with("AZURE_") && (name.contains("ENDPOINT") || name.contains("EMULATOR"))
+        },
+        _ => return String::new(),
+    };
+    let mut settings: Vec<String> = environment
+        .filter(|(name, _)| redirects(name))
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    settings.sort();
+    settings.join("\n")
 }
 
 /// The host's ambient AWS identity may read the bucket `url` names: the `aws`
@@ -306,12 +357,66 @@ impl ObjectStore for ReadOnlyStore {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stores_endpoint_settings_are_the_ones_its_client_reads() {
+        let environment = || {
+            [
+                ("AWS_ENDPOINT_URL_S3", "http://minio:9000"),
+                ("AWS_ENDPOINT_URL", "http://elsewhere"),
+                ("AWS_REGION", "us-east-1"),
+                ("AZURE_STORAGE_ENDPOINT", "http://azurite:10000/acct"),
+                ("AZURE_STORAGE_USE_EMULATOR", "true"),
+                ("AZURE_CLIENT_ID", "app"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+        };
+        let settings = |url: &str| endpoint_settings(&Url::parse(url).unwrap(), environment());
+        assert_eq!(
+            settings("s3://bucket/t/"),
+            "AWS_ENDPOINT_URL=http://elsewhere\nAWS_ENDPOINT_URL_S3=http://minio:9000"
+        );
+        assert_eq!(
+            settings("abfss://lake@acct.dfs.core.windows.net/t/"),
+            "AZURE_STORAGE_ENDPOINT=http://azurite:10000/acct\nAZURE_STORAGE_USE_EMULATOR=true"
+        );
+        assert_eq!(settings("file:///data/t/"), "");
+    }
+
     fn with_endpoint(endpoint: &str) -> DeltaIoConfig {
         DeltaIoConfig {
             s3_region: Some("us-east-1".to_string()),
             s3_endpoint: Some(endpoint.to_string()),
             ..DeltaIoConfig::default()
         }
+    }
+
+    /// A table opened outside a graph source never had its config validated,
+    /// and a principal's tenant becomes part of the token URL.
+    #[test]
+    fn a_table_opened_directly_refuses_a_principal_that_names_no_tenant() {
+        let bundle = concat!(
+            include_str!("../tests/testdata/azure_cert/key-pkcs8.pem"),
+            include_str!("../tests/testdata/azure_cert/cert.pem"),
+        );
+        let io = DeltaIoConfig {
+            azure: Some(AzureAuth::ClientCertificate {
+                tenant_id: "common".to_string(),
+                client_id: "app".to_string(),
+                certificate: fluree_db_iceberg::ConfigValue::literal(bundle),
+            }),
+            ..DeltaIoConfig::default()
+        };
+        let Err(refused) = crate::DeltaTable::open(
+            "t",
+            "abfss://lake@acct.dfs.core.windows.net/Tables/t",
+            &io,
+            &IdentityContext::default(),
+        ) else {
+            panic!("refused before any request");
+        };
+        let said = refused.to_string();
+        assert!(said.contains("is not a tenant"), "{said}");
     }
 
     #[test]

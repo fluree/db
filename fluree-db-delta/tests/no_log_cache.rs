@@ -43,7 +43,7 @@ async fn with_no_budget_every_read_replays_the_log() {
             .unwrap(),
         2
     );
-    assert_eq!(latest.exact_row_count(&[]).await.unwrap(), Some(24));
+    assert_eq!(latest.exact_row_count(&[], &[]).await.unwrap(), Some(24));
     let rows: usize = latest
         .scan(&["id".to_string()], &[north])
         .unwrap()

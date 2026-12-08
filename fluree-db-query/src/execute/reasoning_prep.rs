@@ -4,11 +4,11 @@
 //! computation for OWL2-RL and datalog rules.
 
 use super::runner::QueryRequest;
-use crate::ir::ReasoningModes;
+use crate::ir::{ReasoningConfig, ReasoningModes};
 use crate::reasoning::{global_reasoning_cache, reason_owl2rl, ReasoningOverlay};
 use crate::Result;
 use fluree_db_binary_index::BinaryIndexStore;
-use fluree_db_core::{overlay::OverlayProvider, GraphDbRef, GraphId};
+use fluree_db_core::{overlay::OverlayProvider, GraphDbRef};
 use fluree_db_reasoner::{
     DerivedFactsBuilder, DerivedFactsOverlay, FrozenSameAs, ReasoningOptions,
 };
@@ -101,7 +101,7 @@ pub struct DerivedFactsOutcome {
     pub diagnostics: Option<fluree_db_reasoner::ReasoningDiagnostics>,
     /// Why a requested materialization did not complete, when reasoning
     /// went on without it: an OWL 2 RL pass that failed under a positive
-    /// datalog program, which still derives what it can.
+    /// datalog program, which still derives what it can, or alone.
     pub failed: Option<String>,
     /// The reasoning memory budget the overlay was materialized under. What
     /// queries keep beside it (`crate::reasoning_ops`) counts toward it too.
@@ -151,18 +151,21 @@ fn refuse_non_monotone_rules_under_rewrites(
 /// that fails naming the rule. So is a rule set that would read something
 /// its bodies cannot see, under `inputs`
 /// ([`refuse_unreadable_inputs`](crate::datalog_rules::refuse_unreadable_inputs)).
+///
+/// `config` carries every source of rules: the query's own, this ledger's
+/// (its query graph, or `rules_source_g_id`), and another ledger's
+/// (`imported_rules`). The diagnostics name the rule set that ran
+/// ([`ReasoningDiagnostics::rule_set`](fluree_db_reasoner::ReasoningDiagnostics::rule_set)).
 pub async fn compute_derived_facts(
     base_db: GraphDbRef<'_>,
-    reasoning: &ReasoningModes,
-    rules_source_g_id: Option<GraphId>,
+    config: &ReasoningConfig,
     binary_store: Option<&Arc<BinaryIndexStore>>,
     request: QueryRequest<'_>,
     inputs: crate::datalog_rules::RuleInputScope<'_>,
 ) -> crate::error::Result<DerivedFactsOutcome> {
     compute_derived_facts_with_cache(
         base_db,
-        reasoning,
-        rules_source_g_id,
+        config,
         binary_store,
         request,
         inputs,
@@ -179,15 +182,13 @@ pub async fn compute_derived_facts(
 /// fails the build, as a rule that does not validate does.
 pub async fn compute_derived_facts_uncached(
     base_db: GraphDbRef<'_>,
-    reasoning: &ReasoningModes,
-    rules_source_g_id: Option<GraphId>,
+    config: &ReasoningConfig,
     binary_store: Option<&Arc<BinaryIndexStore>>,
     request: QueryRequest<'_>,
 ) -> crate::error::Result<DerivedFactsOutcome> {
     compute_derived_facts_with_cache(
         base_db,
-        reasoning,
-        rules_source_g_id,
+        config,
         binary_store,
         request,
         crate::datalog_rules::RuleInputScope::default(),
@@ -198,8 +199,7 @@ pub async fn compute_derived_facts_uncached(
 
 async fn compute_derived_facts_with_cache(
     base_db: GraphDbRef<'_>,
-    reasoning: &ReasoningModes,
-    rules_source_g_id: Option<GraphId>,
+    config: &ReasoningConfig,
     binary_store: Option<&Arc<BinaryIndexStore>>,
     request: QueryRequest<'_>,
     inputs: crate::datalog_rules::RuleInputScope<'_>,
@@ -210,6 +210,9 @@ async fn compute_derived_facts_with_cache(
     };
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+
+    let reasoning = &config.modes;
+    let rules_source_g_id = config.rules_source_g_id;
 
     // One budget for both reasoning mechanisms — datalog reuses it rather than
     // standing up a second cap.
@@ -224,27 +227,30 @@ async fn compute_derived_facts_with_cache(
 
     // Datalog: load the rule set first so its content can key the cache.
     let (rule_set, datalog_key) = if reasoning.datalog {
-        let rule_set = load_rule_set(base_db, &reasoning.rules, rules_source_g_id).await?;
+        let rule_set = load_rule_set(
+            base_db,
+            &reasoning.rules,
+            rules_source_g_id,
+            config.imported_rules.as_deref(),
+        )
+        .await?;
         // Before the cache: its key leaves out rdfs and owl2ql, and how many
         // graphs the query's default graph merges.
         refuse_non_monotone_rules_under_rewrites(reasoning, &rule_set)?;
         refuse_unreadable_inputs(&rule_set, base_db, inputs).await?;
-        let key = overlay.content_version().map(|overlay_version| {
+        let key = fluree_db_core::ReadState::of(base_db).ok().map(|state| {
             let mut h = DefaultHasher::new();
             "datalog-v3".hash(&mut h);
             budget.config_hash().hash(&mut h);
-            // A defaulted evaluation time is the commit time at `to_t`, which
-            // the key already pins; a requested one is part of the key.
+            // A defaulted evaluation time is the commit time at the state's
+            // `t`; a requested one is part of the key.
             reasoning.evaluation_time.hash(&mut h);
             reasoning.owl2rl.hash(&mut h);
-            g_id.hash(&mut h);
             rules_source_g_id.hash(&mut h);
             rule_set.content_hash().hash(&mut h);
             ReasoningCacheKey {
                 ledger_id: snapshot.ledger_id.as_str().into(),
-                db_epoch: snapshot.t as u64,
-                to_t,
-                overlay_version,
+                state,
                 ontology_epoch: snapshot.schema_epoch().unwrap_or(0),
                 rule_config_hash: h.finish(),
             }
@@ -475,8 +481,16 @@ async fn compute_derived_facts_with_cache(
                 capped_rules: dl_diag.capped_rules,
                 pending_rules: dl_diag.pending_rules,
                 evaluation_time: dl_diag.evaluation_time,
+                rule_set: None,
+                rule_digests: Vec::new(),
             },
         });
+        // Name the rule set before the result is cached, so a cached run
+        // reports it as this one does.
+        if let Some(diagnostics) = diagnostics.as_mut() {
+            diagnostics.rule_set = Some(rule_set.digest());
+            diagnostics.rule_digests = rule_set.rule_digests();
+        }
         all_flakes.extend(datalog_result.derived_flakes);
     }
 
@@ -516,6 +530,46 @@ async fn compute_derived_facts_with_cache(
         diagnostics,
         failed: owl_failed,
         memory_limit_bytes: budget.max_memory_bytes,
+    })
+}
+
+/// Where a query's stored datalog rules come from, when not the graph it
+/// reads: another ledger's graph at the `t` the request resolved it to, or
+/// this ledger's own `f:rulesSource` graph at the query's `t`. `None` when no
+/// datalog runs, or the rules live in the graph the query reads.
+///
+/// The default graph has no IRI of its own. Rules read from it by a query
+/// over a named graph are named by the `f:defaultGraph` selector IRI
+/// ([`fluree_vocab::config_iris::DEFAULT_GRAPH`]), as another ledger's
+/// default graph is named (an `f:rulesSource` selecting it, or a `rulesFrom`
+/// naming no graph): leaving the source out would say the rules are in the
+/// graph the query reads.
+pub fn rules_source_tally(
+    config: &ReasoningConfig,
+    db: GraphDbRef<'_>,
+) -> Option<fluree_db_core::RulesSourceTally> {
+    if !config.modes.datalog {
+        return None;
+    }
+    if let Some(imported) = &config.imported_rules {
+        return Some(fluree_db_core::RulesSourceTally {
+            ledger: imported.ledger.clone(),
+            graph: imported.graph.clone(),
+            t: imported.t,
+            commit_id: imported.commit_id.clone(),
+        });
+    }
+    let g_id = config.rules_source_g_id.filter(|g| *g != db.g_id)?;
+    let graph = if g_id == fluree_db_core::DEFAULT_GRAPH_ID {
+        fluree_vocab::config_iris::DEFAULT_GRAPH
+    } else {
+        db.snapshot.graph_registry.iri_for_graph_id(g_id)?
+    };
+    Some(fluree_db_core::RulesSourceTally {
+        ledger: db.snapshot.ledger_id.to_string(),
+        graph: graph.to_string(),
+        t: db.t,
+        commit_id: None,
     })
 }
 
@@ -580,8 +634,7 @@ pub async fn compute_derived_facts_incremental(
 /// callers must only offer it to unrestricted readers.
 pub async fn explain_derived_facts(
     base_db: GraphDbRef<'_>,
-    reasoning: &ReasoningModes,
-    rules_source_g_id: Option<GraphId>,
+    config: &ReasoningConfig,
     binary_store: Option<&Arc<BinaryIndexStore>>,
     request: QueryRequest<'_>,
     inputs: crate::datalog_rules::RuleInputScope<'_>,
@@ -591,6 +644,7 @@ pub async fn explain_derived_facts(
         explain_facts, load_rule_set, materialized_facts, Explanation, RuleExecutionEnv,
     };
 
+    let reasoning = &config.modes;
     if !reasoning.datalog {
         return Err(crate::error::QueryError::InvalidQuery(
             "explaining derived facts needs datalog reasoning: set \"reasoning\" to \
@@ -602,16 +656,14 @@ pub async fn explain_derived_facts(
     // what materializing leaves of it bounds the replays.
     let deadline =
         fluree_db_core::clock::Instant::now().checked_add(reasoning_budget(reasoning).max_duration);
-    let outcome = compute_derived_facts(
+    let outcome = compute_derived_facts(base_db, config, binary_store, request, inputs).await?;
+    let rule_set = load_rule_set(
         base_db,
-        reasoning,
-        rules_source_g_id,
-        binary_store,
-        request,
-        inputs,
+        &reasoning.rules,
+        config.rules_source_g_id,
+        config.imported_rules.as_deref(),
     )
     .await?;
-    let rule_set = load_rule_set(base_db, &reasoning.rules, rules_source_g_id).await?;
     let diagnostics = outcome.diagnostics.unwrap_or_default();
     let evaluation_time = diagnostics
         .evaluation_time
@@ -652,7 +704,7 @@ pub async fn explain_derived_facts(
     .await?;
     Ok(Explanation {
         t: base_db.t,
-        rule_set: format!("{:016x}", rule_set.content_hash()),
+        rule_set: rule_set.digest(),
         evaluation_time: diagnostics.evaluation_time,
         complete: !diagnostics.capped && replayed,
         facts,
@@ -710,7 +762,7 @@ mod maintenance_tests {
             }
             let budget = reasoning_budget(&modes);
             let rule_config_hash = if datalog {
-                let rules = crate::datalog_rules::load_rule_set(db, &modes.rules, None)
+                let rules = crate::datalog_rules::load_rule_set(db, &modes.rules, None, None)
                     .await
                     .unwrap();
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -718,8 +770,7 @@ mod maintenance_tests {
                 budget.config_hash().hash(&mut h);
                 modes.evaluation_time.hash(&mut h);
                 modes.owl2rl.hash(&mut h);
-                db.g_id.hash(&mut h);
-                Option::<GraphId>::None.hash(&mut h);
+                Option::<fluree_db_core::GraphId>::None.hash(&mut h);
                 rules.content_hash().hash(&mut h);
                 h.finish()
             } else {
@@ -731,9 +782,7 @@ mod maintenance_tests {
             };
             let key = ReasoningCacheKey {
                 ledger_id: snapshot.ledger_id.as_str().into(),
-                db_epoch: snapshot.t as u64,
-                to_t: db.t,
-                overlay_version: overlay.content_version().unwrap(),
+                state: fluree_db_core::ReadState::of(db).unwrap(),
                 ontology_epoch: snapshot.schema_epoch().unwrap_or(0),
                 rule_config_hash,
             };
@@ -744,10 +793,13 @@ mod maintenance_tests {
                 ReasoningDiagnostics::default(),
             ));
             global_reasoning_cache().insert(key.clone(), sentinel.clone());
+            let config = ReasoningConfig {
+                modes: modes.clone(),
+                ..Default::default()
+            };
             let outcome = compute_derived_facts_uncached(
                 db,
-                &modes,
-                None,
+                &config,
                 None,
                 QueryRequest {
                     tracker: None,

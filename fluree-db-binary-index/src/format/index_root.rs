@@ -286,6 +286,15 @@ pub struct IndexRoot {
     /// this flag on the first post-import write.
     pub lex_sorted_string_ids: bool,
 
+    /// How many string ids, from 0, a bulk import assigned in the order of
+    /// their strings, once a later build has added strings past them and
+    /// cleared `lex_sorted_string_ids`. Those ids never change, so they stay
+    /// ordered among themselves. Zero on a ledger that was never imported.
+    ///
+    /// Carried in the root's last section, flagged by
+    /// `FLAG_EXT2_ORDERED_STRING_IDS`, and only when it is not zero.
+    pub import_ordered_string_ids: u32,
+
     /// How this root encodes `xsd:decimal` values: arena-only for a `main` (v2)
     /// root, otherwise the `FLAG_EXT_DECIMAL_ARENA_ONLY` flag. Sticky:
     /// incremental writes preserve it; only a full reindex changes it.
@@ -784,6 +793,33 @@ impl IndexRoot {
     const FLAG_EXT2_CLASS_DETAIL_IN_STORE: u8 = 1 << 2;
     /// Their ledger-wide union is there too, not in the stats section.
     const FLAG_EXT2_CLASS_UNION_IN_STORE: u8 = 1 << 3;
+    /// Root ends with `import_ordered_string_ids`.
+    const FLAG_EXT2_ORDERED_STRING_IDS: u8 = 1 << 4;
+
+    /// How many string ids, from 0, are in the UTF-8 byte order of their
+    /// strings.
+    pub fn ordered_string_ids(&self) -> u32 {
+        if self.lex_sorted_string_ids {
+            self.string_watermark.saturating_add(1)
+        } else {
+            self.import_ordered_string_ids
+        }
+    }
+
+    /// Before a write adds strings to the dictionary out of order (an
+    /// incremental build, an import into a named graph): the ids so far keep
+    /// their order, recorded in [`Self::import_ordered_string_ids`], and the
+    /// flag that every id is ordered clears. Called before
+    /// `string_watermark` moves.
+    pub fn freeze_ordered_string_ids(&mut self) {
+        self.import_ordered_string_ids = self.ordered_string_ids();
+        self.lex_sorted_string_ids = false;
+    }
+
+    /// Whether the root carries [`Self::import_ordered_string_ids`].
+    fn writes_ordered_string_ids(&self) -> bool {
+        !self.lex_sorted_string_ids && self.import_ordered_string_ids != 0
+    }
 
     /// The decimal-encoding policy this root writes under. Equivalent to reading
     /// [`decimal_encoding`](Self::decimal_encoding) directly; provided as the
@@ -1014,6 +1050,9 @@ impl IndexRoot {
                 flags_ext2 |= Self::FLAG_EXT2_CLASS_UNION_IN_STORE;
             }
         }
+        if wide && self.writes_ordered_string_ids() {
+            flags_ext2 |= Self::FLAG_EXT2_ORDERED_STRING_IDS;
+        }
         buf.push(flags_ext2);
         buf.extend_from_slice(&self.index_t.to_le_bytes());
         buf.extend_from_slice(&self.base_t.to_le_bytes());
@@ -1215,6 +1254,9 @@ impl IndexRoot {
         }
         if let (true, Some(refs)) = (wide, &self.class_store) {
             write_class_store_refs(&mut buf, refs);
+        }
+        if wide && self.writes_ordered_string_ids() {
+            buf.extend_from_slice(&self.import_ordered_string_ids.to_le_bytes());
         }
 
         buf
@@ -1609,6 +1651,13 @@ impl IndexRoot {
             }
         }
 
+        let import_ordered_string_ids = if wide && data[7] & Self::FLAG_EXT2_ORDERED_STRING_IDS != 0
+        {
+            read_u32_at(data, &mut pos)?
+        } else {
+            0
+        };
+
         // All optional sections consumed. `pos` should now equal the
         // input length — anything else means a future format added
         // bytes after the last section, or the writer emitted
@@ -1637,6 +1686,7 @@ impl IndexRoot {
             subject_watermarks,
             string_watermark,
             lex_sorted_string_ids,
+            import_ordered_string_ids,
             decimal_encoding,
             num_big_typing,
             total_commit_size,
@@ -2020,6 +2070,7 @@ mod tests {
             subject_watermarks: vec![50],
             string_watermark: 100,
             lex_sorted_string_ids: false,
+            import_ordered_string_ids: 0,
             total_commit_size: 1024,
             total_asserts: 10,
             total_retracts: 0,
@@ -2623,6 +2674,49 @@ mod tests {
         fluree_db_core::fir6_frame::inflate(bytes)
             .unwrap()
             .into_owned()
+    }
+
+    /// An import's root has every string id in order and says so with its
+    /// flag alone. Once a build has added strings, the root carries how many
+    /// the import ordered, in a last section both decoders read; a root with
+    /// none to carry is the bytes it always was.
+    #[test]
+    fn the_import_ordered_string_ids_round_trip() {
+        let mut root = minimal_root_v6();
+        root.string_watermark = 99;
+        let never_imported = root.encode();
+        assert_eq!(
+            IndexRoot::decode(&never_imported)
+                .unwrap()
+                .ordered_string_ids(),
+            0
+        );
+
+        root.lex_sorted_string_ids = true;
+        let imported = root.encode();
+        assert_eq!(
+            raw(&imported)[7] & IndexRoot::FLAG_EXT2_ORDERED_STRING_IDS,
+            0
+        );
+        assert_eq!(
+            IndexRoot::decode(&imported).unwrap().ordered_string_ids(),
+            100
+        );
+
+        root.import_ordered_string_ids = root.ordered_string_ids();
+        root.lex_sorted_string_ids = false;
+        root.string_watermark = 140;
+        let built = root.encode();
+        assert_ne!(raw(&built)[7] & IndexRoot::FLAG_EXT2_ORDERED_STRING_IDS, 0);
+        let decoded = IndexRoot::decode(&built).unwrap();
+        assert!(!decoded.lex_sorted_string_ids);
+        assert_eq!(decoded.ordered_string_ids(), 100);
+        fluree_db_core::LedgerSnapshot::from_root_bytes(&built)
+            .expect("the metadata decoder reads past the section");
+
+        root.import_ordered_string_ids = 0;
+        root.string_watermark = 99;
+        assert_eq!(root.encode(), never_imported);
     }
 
     #[test]

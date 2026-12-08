@@ -127,6 +127,8 @@ const STORAGE_FIELDS: &[&str] = &[
     "azure_client_id",
     "azure_client_secret",
     "azure_client_secret_env",
+    "azure_client_certificate",
+    "azure_client_certificate_env",
 ];
 
 /// A request's connection fields, without the other routes' own fields

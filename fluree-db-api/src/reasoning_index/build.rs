@@ -1298,8 +1298,7 @@ impl Fluree {
         let base = fluree_db_core::GraphDbRef::new(db_ref.snapshot, db_ref.g_id, overlay, db_ref.t);
         let outcome = compute_derived_facts_uncached(
             base,
-            &reasoning.modes,
-            reasoning.rules_source_g_id,
+            reasoning,
             db.binary_store.as_ref(),
             QueryRequest {
                 tracker: None,

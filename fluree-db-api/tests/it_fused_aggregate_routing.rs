@@ -60,8 +60,9 @@ fn rows_of(v: &serde_json::Value) -> Vec<String> {
     rows
 }
 
-/// The fused aggregate folds the key-only grouping and declines it with a
-/// SELECT expression; each answer is checked against the fixture's five names.
+/// The fused aggregate folds the key-only grouping, and declines it with a
+/// SELECT expression or with a filter that embeds an `EXISTS`; each answer is
+/// checked against the fixture's five names.
 #[tokio::test(flavor = "current_thread")]
 async fn fused_aggregate_declines_a_grouped_select_expression() {
     const SITE: &str = "fused_r2rml_aggregate";
@@ -94,6 +95,15 @@ async fn fused_aggregate_declines_a_grouped_select_expression() {
              WHERE { ?s <http://example.org/name> ?name } GROUP BY ?name",
             ["alice", "bob", "carol", "dave", "erin"]
                 .map(|name| format!("m=10 n=1 name={name}"))
+                .to_vec(),
+            false,
+        ),
+        (
+            "SELECT ?name (COUNT(?s) AS ?n) FROM <local-people-agg:main> \
+             WHERE { ?s <http://example.org/name> ?name \
+                     FILTER(!EXISTS { FILTER(?name = \"alice\") }) } GROUP BY ?name",
+            ["bob", "carol", "dave", "erin"]
+                .map(|name| format!("n=1 name={name}"))
                 .to_vec(),
             false,
         ),

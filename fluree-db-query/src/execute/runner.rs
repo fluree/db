@@ -145,6 +145,22 @@ pub struct PreparedExecution {
     /// read by the R2RML rewriter to refuse an exact-class wildcard fusion that
     /// could drop a subclass-entailed subject.
     pub reasoning_active: bool,
+    /// Where this request's stored datalog rules were read from, when not the
+    /// graph it reads (see [`fluree_db_core::ReasoningTally::rules_source`]).
+    /// Per request rather than in `reasoning_diagnostics`: those are cached by
+    /// rule content, which two sources can share.
+    pub rules_source: Option<fluree_db_core::RulesSourceTally>,
+    /// The commit that produced the queried `t`, for the tally's
+    /// [`data`](fluree_db_core::ReasoningTally::data) block. Preparation
+    /// leaves it unset: commits are the host's to resolve, and a host that
+    /// reports the tally sets it between preparing and executing, only when
+    /// a materialization ran.
+    pub data_commit_id: Option<String>,
+    /// A non-root view policy governs the request
+    /// ([`ReasoningConfig::under_view_policy`](crate::ir::ReasoningConfig::under_view_policy)):
+    /// the tally leaves out what names the rules that ran
+    /// ([`fluree_db_core::ReasoningTally::for_restricted_view`]).
+    pub under_view_policy: bool,
 }
 
 /// The request a query is prepared for. Preparing a query that reasons
@@ -393,8 +409,7 @@ pub async fn prepare_execution_with_config(
             // query's future would hold a second query's.
             let derived_outcome = Box::pin(compute_derived_facts(
                 GraphDbRef::new(db.snapshot, db.g_id, effective_overlay, db.t),
-                &reasoning,
-                query.reasoning.rules_source_g_id,
+                &query.reasoning,
                 binary_store,
                 config.request,
                 crate::datalog_rules::RuleInputScope {
@@ -418,6 +433,33 @@ pub async fn prepare_execution_with_config(
                          (reasoningFreshness \"exact\"); raise the reasoning budget, or \
                          register the program as a reasoning index",
                         diag.capped_reason.as_deref().unwrap_or("budget")
+                    )));
+                }
+            }
+
+            // Under a view policy, a partial closure is refused rather than
+            // answered from: a class or `f:query` policy reads derived facts,
+            // so a rule the budget stopped may be one that hides data. A
+            // cached closure is judged the same way.
+            if query.reasoning.under_view_policy {
+                // Reasoning went on without an OWL 2 RL pass that failed: its
+                // closure is partial too.
+                if let Some(reason) = &derived_outcome.failed {
+                    return Err(crate::error::QueryError::Internal(format!(
+                        "{reason}, and under a view policy a query is not answered from \
+                         incomplete reasoning: a policy can depend on what it would have \
+                         derived"
+                    )));
+                }
+                if let Some(diag) = derived_outcome.diagnostics.as_ref().filter(|d| d.capped) {
+                    return Err(crate::error::QueryError::ResourceLimit(format!(
+                        "the reasoning budget ({}) ran out before reasoning was complete, and \
+                         under a view policy a query is not answered from incomplete reasoning: \
+                         a policy can depend on what the rules that did not finish derive. Ask \
+                         an administrator to raise the ledger's budget \
+                         (f:reasoningMaxFacts / f:reasoningMaxSeconds / f:reasoningMaxMemoryMb), \
+                         or query without a policy",
+                        diag.capped_reason.as_deref().unwrap_or("a limit")
                     )));
                 }
             }
@@ -725,6 +767,9 @@ pub async fn prepare_execution_with_config(
             reasoning_diagnostics: derived_outcome.diagnostics,
             reasoning_memory_limit: derived_outcome.memory_limit_bytes,
             reasoning_active: reasoning.has_any_enabled(),
+            rules_source: super::reasoning_prep::rules_source_tally(&query.reasoning, db),
+            data_commit_id: None,
+            under_view_policy: query.reasoning.under_view_policy,
         })
     }
     .instrument(span)
@@ -1024,19 +1069,57 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     config: ContextConfig<'a, '_>,
     sink: &mut S,
 ) -> Result<()> {
-    // Surface the OWL2-RL materialization outcome in request tracking so a
-    // capped (incomplete) closure is visible to clients, not just in logs.
-    if let (Some(diag), Some(tracker)) = (&prepared.reasoning_diagnostics, config.tracker) {
-        tracker.record_reasoning(fluree_db_core::ReasoningTally {
+    // Surface the materialization outcome in request tracking so a capped
+    // (incomplete) closure is visible to clients, not just in logs, and so is
+    // what ran: the rule set by content, where its stored rules came from, and
+    // the data it ran over. An untracked query passes a disabled tracker,
+    // which would discard the tally: skip building it (a copy of every
+    // rule's name and hash).
+    let tracker = config.tracker.filter(|tracker| tracker.is_enabled());
+    if let (Some(diag), Some(tracker)) = (&prepared.reasoning_diagnostics, tracker) {
+        // A caller under a non-root view policy (the request's, as settled
+        // upstream, or the enforcer this execution runs under) is shown what
+        // does not name the administrator's rules.
+        let restricted = prepared.under_view_policy
+            || config
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|enforcer| !enforcer.is_root());
+        let tally = fluree_db_core::ReasoningTally {
             capped: diag.capped,
             capped_reason: diag.capped_reason.clone(),
-            derived_facts: diag.facts_derived as u64,
-            iterations: diag.iterations as u64,
+            derived_facts: Some(diag.facts_derived as u64),
+            iterations: Some(diag.iterations as u64),
             duration_ms: diag.duration.as_millis() as u64,
             capped_rules: diag.capped_rules.clone(),
             pending_rules: diag.pending_rules.clone(),
             evaluation_time: diag.evaluation_time.clone(),
+            rules_fired: diag
+                .rules_fired
+                .iter()
+                .map(|(rule, n)| (rule.clone(), *n as u64))
+                .collect(),
+            rule_set: diag.rule_set.clone(),
+            rules: diag
+                .rule_digests
+                .iter()
+                .map(|(id, hash)| fluree_db_core::RuleTally {
+                    id: id.clone(),
+                    hash: hash.clone(),
+                })
+                .collect(),
+            rules_source: prepared.rules_source.clone(),
+            data: Some(fluree_db_core::ReasoningDataTally {
+                ledger: db.snapshot.ledger_id.to_string(),
+                t: db.t,
+                commit_id: prepared.data_commit_id.clone(),
+            }),
             index: None,
+        };
+        tracker.record_reasoning(if restricted {
+            tally.for_restricted_view()
+        } else {
+            tally
         });
     }
 

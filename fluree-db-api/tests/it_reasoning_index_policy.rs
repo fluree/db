@@ -207,14 +207,12 @@ fn with(mut query: Value, key: &str, value: Value) -> Value {
     query
 }
 
-/// `query` such that only an index can answer it: any closure computed at
-/// query time is capped, and `exact` refuses a capped answer.
+/// `query` such that only an index can answer it: `strict` never reasons at
+/// query time. (A budget small enough to cap a query-time closure, beside
+/// `exact`, would pin the same, but a caller under a view policy may not send
+/// one.)
 fn index_only(query: &Value) -> Value {
-    with(
-        with(query.clone(), "reasoningBudget", json!({"maxFacts": 1})),
-        "reasoningFreshness",
-        json!("exact"),
-    )
+    with(query.clone(), "reasoningFreshness", json!("strict"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -556,7 +554,7 @@ async fn operators_cannot_reach_past_a_reasoned_deny() {
     // SPARQL reads the same served state.
     let sparql = |index_only: bool| {
         let pin = if index_only {
-            "# PRAGMA reasoning-max-facts: 1\n# PRAGMA reasoning-freshness: exact\n"
+            "# PRAGMA reasoning-freshness: strict\n"
         } else {
             ""
         };
@@ -995,9 +993,10 @@ async fn twins_head(twins: &Twins) -> i64 {
         .t()
 }
 
-/// A restricted caller's own rules are stripped before an index is chosen:
-/// a query bringing a rule is served by the stored-rule program and never
-/// sees the rule's conclusions.
+/// A restricted caller's own rules are refused before an index is chosen, on
+/// every entry: a query bringing a rule is neither served by the stored-rule
+/// program as if the rule had derived nothing nor sees the rule's
+/// conclusions.
 #[tokio::test]
 async fn a_restricted_callers_rules_never_reach_an_index() {
     let twins = twins("inline-rules", &["datalog"]).await;
@@ -1015,11 +1014,21 @@ async fn a_restricted_callers_rules_never_reach_an_index() {
         "rules",
         json!([rule]),
     );
-    let (rows, index) = twins
-        .answer(&index_only(&q), &deny_property("salary"))
-        .await;
-    assert_eq!(rows, Vec::<Value>::new());
-    assert!(index.is_some());
+    for entry in ENTRIES {
+        let refused = twins
+            .run(
+                &twins.served,
+                &index_only(&q),
+                &deny_property("salary"),
+                entry,
+            )
+            .await
+            .expect_err("a restricted caller's rules are refused");
+        assert!(
+            refused.contains("query-time datalog rules need an unrestricted view"),
+            "{entry:?}: {refused}"
+        );
+    }
 }
 
 /// A program no index materializes falls back to query time.
