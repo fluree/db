@@ -413,3 +413,29 @@ async fn cypher_answers_are_held_to_the_limit() {
     let err: JsonValue = serde_json::from_slice(&err).unwrap();
     assert_eq!(err["@type"], "err:db/ResponseTooLarge", "{err}");
 }
+
+/// `0` is no limit, for both settings.
+#[tokio::test]
+async fn zero_is_no_limit() {
+    let (_tmp, zero) = app(Some(0), Some(0)).await;
+    for (what, uri, ct, headers, body) in requests() {
+        let (status, _, text) = send(&zero, &uri, ct, &headers, body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{what}: {}",
+            String::from_utf8_lossy(&text)
+        );
+    }
+    let (status, _, text) = send(
+        &zero,
+        "/v1/fluree/multi-query",
+        "application/json",
+        &[],
+        envelope(&["a", "b"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&text));
+    let doc: JsonValue = serde_json::from_slice(&text).unwrap();
+    assert_eq!(doc["status"], "ok", "{doc}");
+}

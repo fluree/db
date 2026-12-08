@@ -434,3 +434,52 @@ async fn every_builder_holds_its_answer_to_the_limit() {
         serde_json::to_string(&value).unwrap()
     );
 }
+
+/// A limit of 0 is no limit, as the server's `--max-response-bytes 0` and
+/// `--multi-query-max-response-bytes 0` are: it does not refuse every answer.
+#[tokio::test]
+async fn a_limit_of_zero_is_no_limit() {
+    let (fluree, graph) = setup().await;
+    let full = graph
+        .query(&fluree)
+        .sparql(SPARQL)
+        .execute_formatted_json_bytes()
+        .await
+        .unwrap();
+
+    let zero = QueryExecutionOptions::new().with_max_response_bytes(0);
+    assert_eq!(zero.max_response_bytes(), None);
+    let answer = graph
+        .query(&fluree)
+        .sparql(SPARQL)
+        .execution_options(zero.clone())
+        .execute_formatted_json_bytes()
+        .await
+        .expect("a limit of 0 refuses nothing");
+    assert_eq!(answer, full);
+    let tracked = graph
+        .query(&fluree)
+        .sparql(SPARQL)
+        .track_all()
+        .execution_options(zero.clone())
+        .execute_tracked_json()
+        .await
+        .expect("tracked, under a limit of 0");
+    tracked.into_response_parts().expect("its envelope too");
+
+    // The multi-query bound, and the execution options' limit beside it.
+    let zero_bound = MultiQueryBounds {
+        max_response_size_bytes: 0,
+        ..MultiQueryBounds::DEFAULT
+    };
+    let response = fluree
+        .multi_query()
+        .envelope(envelope(&[("a", SPARQL), ("b", SPARQL)]))
+        .bounds(zero_bound)
+        .execution_options(zero)
+        .execute_json()
+        .await
+        .expect("a multi-query bound of 0 refuses nothing");
+    let body: JsonValue = serde_json::from_slice(&response.body.concat()).unwrap();
+    assert_eq!(body["status"], "ok", "{body}");
+}

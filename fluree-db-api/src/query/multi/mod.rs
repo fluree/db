@@ -94,6 +94,9 @@ pub struct MultiQueryBounds {
     /// once either passes the limit, the envelope fails with
     /// `ResponseSizeExceeded`. So no more than the limit is held in finished
     /// results, plus up to the limit for each sub-query still being written.
+    ///
+    /// `0` is no limit, as it is for
+    /// [`QueryExecutionOptions::with_max_response_bytes`](crate::QueryExecutionOptions::with_max_response_bytes).
     pub max_response_size_bytes: usize,
 }
 
@@ -108,6 +111,11 @@ impl MultiQueryBounds {
         max_envelope_timeout_ms: 60_000,
         max_response_size_bytes: 64 * 1024 * 1024,
     };
+
+    /// The response size limit these bounds set: `None` for `0`.
+    pub(crate) fn response_size_limit(&self) -> Option<usize> {
+        (self.max_response_size_bytes > 0).then_some(self.max_response_size_bytes)
+    }
 }
 
 impl Default for MultiQueryBounds {

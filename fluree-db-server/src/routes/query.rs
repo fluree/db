@@ -38,7 +38,8 @@ use tracing::Instrument;
 fn query_execution_options(state: &AppState) -> QueryExecutionOptions {
     let options =
         crate::query_control::current_query_execution_options(state.config.query_timeout_ms);
-    match state.config.max_response_bytes.filter(|&max| max > 0) {
+    // `0` is no limit, there as here.
+    match state.config.max_response_bytes {
         Some(max) => options.with_max_response_bytes(max),
         None => options,
     }
@@ -5261,11 +5262,10 @@ pub async fn multi_query(
 }
 
 /// The multi-query bounds this server applies: the defaults, with the
-/// response size limit from its configuration (0: none).
+/// response size limit from its configuration (`0`: none, there as here).
 fn multi_query_bounds(state: &AppState) -> MultiQueryBounds {
-    let max = state.config.multi_query_max_response_bytes;
     MultiQueryBounds {
-        max_response_size_bytes: if max == 0 { usize::MAX } else { max },
+        max_response_size_bytes: state.config.multi_query_max_response_bytes,
         ..MultiQueryBounds::DEFAULT
     }
 }

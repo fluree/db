@@ -227,8 +227,7 @@ impl DispatchConfig {
             .unwrap_or(bounds.max_envelope_timeout_ms);
 
         // A single alias may take the whole budget, but no more.
-        let limit =
-            ByteLimit::new(Some(bounds.max_response_size_bytes)).min(execution.byte_limit());
+        let limit = ByteLimit::new(bounds.response_size_limit()).min(execution.byte_limit());
 
         Self {
             max_concurrency,

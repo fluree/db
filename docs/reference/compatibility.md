@@ -1012,7 +1012,7 @@ Query answers in JSON are written as text as they are formatted instead of being
 
 #### A response-size limit for buffered answers (off by default)
 
-`--max-response-bytes` (`FLUREE_MAX_RESPONSE_BYTES`) refuses a buffered query answer as soon as its text passes the limit while it is written: `400` with `"@type": "err:db/ResponseTooLarge"`, and the advice to page or to use the streaming endpoint. It is unset by default, so nothing changes until it is set. Rust embedders set the same limit with `QueryExecutionOptions::with_max_response_bytes`. Terminals that write bytes or text honour it; `execute_formatted` and `execute_tracked` return a value, write no text, and do not. `FormatError` has the new variant `ResponseTooLarge`, which an exhaustive match must handle. See [Response Size Limit](../operations/configuration.md#response-size-limit) and [Errors](../api/errors.md).
+`--max-response-bytes` (`FLUREE_MAX_RESPONSE_BYTES`) refuses a buffered query answer as soon as its text passes the limit while it is written: `400` with `"@type": "err:db/ResponseTooLarge"`, and the advice to page or to use the streaming endpoint. It is unset by default, so nothing changes until it is set. Rust embedders set the same limit with `QueryExecutionOptions::with_max_response_bytes`, where `0` is no limit, as it is on the server. Terminals that write bytes or text honour it; `execute_formatted` and `execute_tracked` return a value, write no text, and do not. `FormatError` has the new variant `ResponseTooLarge`, which an exhaustive match must handle. See [Response Size Limit](../operations/configuration.md#response-size-limit) and [Errors](../api/errors.md).
 
 #### A multi-query envelope past its size limit answers 400
 

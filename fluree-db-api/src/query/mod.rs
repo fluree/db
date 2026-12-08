@@ -223,7 +223,8 @@ impl QueryExecutionOptions {
     /// passes the limit and the terminal fails with
     /// [`FormatError::ResponseTooLarge`](crate::format::FormatError::ResponseTooLarge)
     /// (HTTP 400, `err:db/ResponseTooLarge`), so an answer too big to send is
-    /// never held whole. No limit by default.
+    /// never held whole. No limit by default, and `0` is no limit, as the
+    /// server's `--max-response-bytes 0` is.
     ///
     /// Applies to the terminals that write bytes or text
     /// (`execute_formatted_json_bytes`, `execute_formatted_string`,
@@ -231,11 +232,12 @@ impl QueryExecutionOptions {
     /// returns a `serde_json::Value` writes no bytes and is not limited, and
     /// neither is a streamed answer, which is never held whole.
     pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_response_bytes = Some(max_bytes);
+        self.max_response_bytes = (max_bytes > 0).then_some(max_bytes);
         self
     }
 
-    /// The response-size limit set by [`Self::with_max_response_bytes`].
+    /// The response-size limit set by [`Self::with_max_response_bytes`];
+    /// `None` when there is none, `0` included.
     pub fn max_response_bytes(&self) -> Option<usize> {
         self.max_response_bytes
     }
