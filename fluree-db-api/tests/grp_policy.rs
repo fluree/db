@@ -31,6 +31,8 @@ mod it_policy_predicate_fast_lanes;
 mod it_policy_query_connection;
 #[path = "it_policy_sparql.rs"]
 mod it_policy_sparql;
+#[path = "it_policy_staged_namespace.rs"]
+mod it_policy_staged_namespace;
 #[path = "it_policy_time_travel.rs"]
 mod it_policy_time_travel;
 #[path = "it_policy_tracking.rs"]
