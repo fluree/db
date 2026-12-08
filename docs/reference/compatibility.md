@@ -1026,12 +1026,21 @@ The string terminal (and the server's ledger-scoped SPARQL Results XML responses
 
 A tracked query (`fluree-track-*` or `fluree-max-fuel` headers, a `# PRAGMA meta` or `max-fuel`, or a JSON-LD query's `opts.meta` or `opts.max-fuel`) that asked for CSV, TSV, SPARQL Results XML, Turtle, N-Triples, RDF/XML, TriG or N-Quads was refused with `406` ("… is not supported for tracked queries"), so a reasoning answer its budget capped could not be told from a complete one in those formats. It is now answered `200` with the body the untracked request gets, byte for byte, and the tally in the `x-fdb-time`, `x-fdb-fuel`, `x-fdb-policy`, `x-fdb-policy-enforcement` and `x-fdb-reasoning` headers. This holds on the ledger-scoped query route (SPARQL, its `FROM` and identity-scoped lanes, and JSON-LD), for JSON-LD on the connection route, for the SPARQL protocol `GET` and for the Graph Store `GET`. Formats a route does not serve untracked are refused as before, with the same `406` tracked or not. A client that relied on the `406` to retry untracked now gets the answer on the first request. See [Tracking and Fuel Limits](../query/tracking-and-fuel.md#text-formats).
 
-Two tracked requests that answered wrongly are fixed with it:
+Three tracked requests that answered wrongly are fixed with it:
 
+- The ledger route's graph-source lane (a ledger-route alias that names a mapped Iceberg, Delta or SQL source) answered a tracked SPARQL request untracked: the bare result, and no `x-fdb-*` headers. It now gets the tracked response and the headers, as the JSON-LD request already did.
 - The identity-scoped SPARQL lane of the ledger route (a policy selected by `fluree-identity`, `fluree-policy`, `fluree-policy-class` or `fluree-default-allow: false`, with no `FROM` clause and no time pin) ignored tracking: a tracked request got the untracked answer and no `x-fdb-*` headers. It now gets the tracked response, as every other lane does: a JSON answer comes in the tracked response body (`status`, `result`, `fuel`, …) and a graph text format with the tally in the headers. A client that sent tracking headers on this lane and read the bare result must read `result`.
 - A Graph Store `GET` of a named graph with tracking headers answered `500`: its existence probe carries the caller's headers, and its tracked answer was read as a missing boolean. It now answers.
 
-Rust: `ViewQueryBuilder`, `DatasetQueryBuilder` and `FromQueryBuilder` have `execute_tracked_string()`, which returns `TrackedText`: the text `execute_formatted_string()` writes, with the `TrackingTally` beside it. `execute_tracked()` and `execute_tracked_json()` are unchanged, a `CONSTRUCT` / `DESCRIBE` included (still written as JSON-LD).
+Rust: `ViewQueryBuilder`, `DatasetQueryBuilder` and `FromQueryBuilder` have `execute_tracked_string()`, which returns `TrackedText`: the text `execute_formatted_string()` writes, with the `TrackingTally` beside it. `GraphQueryBuilder` (`fluree.graph(id).query()`) has `execute_tracked_json()`. `execute_tracked()` and `execute_tracked_json()` are unchanged, a `CONSTRUCT` / `DESCRIBE` included (still written as JSON-LD).
+
+#### The streaming `end` record carries the reasoning outcome
+
+A streamed answer whose reasoning budget capped the run carried no sign of it. The `end` record of `/stream/query` now has a `reasoning` block whenever a reasoning mode ran, the block a tracked `/query` response carries: `"capped": true` means the rows streamed may be missing entailments, and a caller under a non-root view policy gets the trimmed block. The field is new; clients that ignore unknown fields are unaffected. Rust: `fluree_db_api::format::ndjson_stream::end_record` takes the reasoning tally as a new last argument. See [Streaming query](../api/streaming-query.md).
+
+#### The CLI tracks CSV and TSV output
+
+`fluree query --track` (and `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`) with `--format csv` or `tsv` was refused as incompatible. It now writes the CSV or TSV the untracked query writes and prints the tally on the stderr footer, locally and against a server (which it asks with the tracking headers and the text `Accept`, and whose `x-fdb-*` headers it reads). Every tracked footer, and the NDJSON stream footer, ends with `reasoning capped (<reason>): results may be incomplete` when a reasoning budget cut the run short. Against a server that answers a tracked text request `406`, the command fails with that error. See [CLI query](../cli/query.md).
 
 ## Supported Data Formats
 
