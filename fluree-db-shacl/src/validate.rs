@@ -90,11 +90,10 @@ struct ClassMembershipCtx<'a> {
     /// Current RDFS hierarchy for always-on entailment: property paths and
     /// pair constraints traverse `p` plus its subproperties.
     hierarchy: Option<&'a SchemaHierarchy>,
-    /// Lowering-time IRI resolver override for `sh:sparql` constraint
-    /// queries. Staging passes the staged namespace registry so a constraint
-    /// over a namespace the in-flight transaction introduced matches its
-    /// staged data; `None` falls back to the data snapshot's registry.
-    iri_encoder: Option<&'a (dyn fluree_db_query::parse::IriEncoder + Sync)>,
+    /// The table `sh:sparql` constraint queries name terms through, where a
+    /// write in flight staged on one that is not the snapshot's; `None` reads
+    /// the data snapshot's.
+    staged_terms: Option<&'a Arc<fluree_db_core::NamespaceTable>>,
     /// Cooperative cancellation for `sh:sparql` constraint queries. Carries
     /// the request deadline AND the per-query memory ceiling — the ceiling is
     /// only installed when a cancellation is present, so without one a
@@ -377,7 +376,7 @@ impl ShaclEngine {
         focus_node: &Sid,
         node_types: &[Sid],
         cross_ledger: Option<CrossLedgerMembership<'_>>,
-        iri_encoder: Option<&(dyn fluree_db_query::parse::IriEncoder + Sync)>,
+        staged_terms: Option<&Arc<fluree_db_core::NamespaceTable>>,
     ) -> Result<ValidationReport> {
         let mut results = Vec::new();
 
@@ -445,7 +444,7 @@ impl ShaclEngine {
             cache: &self.class_cache,
             cross_ledger,
             hierarchy: self.hierarchy.as_ref(),
-            iri_encoder,
+            staged_terms,
             cancellation: self.cancellation.as_ref(),
             failures: self.constraint_failures.as_deref(),
             failure_severity: None,
@@ -502,18 +501,18 @@ impl ShaclEngine {
         db: GraphDbRef<'_>,
         cross_ledger: Option<CrossLedgerMembership<'_>>,
     ) -> Result<ValidationReport> {
-        self.validate_all_with_membership_and_encoder(db, cross_ledger, None)
+        self.validate_all_with_membership_and_terms(db, cross_ledger, None)
             .await
     }
 
-    /// [`Self::validate_all_with_membership`] with an optional lowering-time
-    /// IRI resolver override for `sh:sparql` constraint queries (see
-    /// [`ClassMembershipCtx::iri_encoder`]).
-    pub async fn validate_all_with_membership_and_encoder(
+    /// [`Self::validate_all_with_membership`] with the table `sh:sparql`
+    /// constraint queries name terms through (see
+    /// [`ClassMembershipCtx::staged_terms`]).
+    pub async fn validate_all_with_membership_and_terms(
         &self,
         db: GraphDbRef<'_>,
         cross_ledger: Option<CrossLedgerMembership<'_>>,
-        iri_encoder: Option<&(dyn fluree_db_query::parse::IriEncoder + Sync)>,
+        staged_terms: Option<&Arc<fluree_db_core::NamespaceTable>>,
     ) -> Result<ValidationReport> {
         let mut all_results = Vec::new();
 
@@ -525,7 +524,7 @@ impl ShaclEngine {
             cache: &self.class_cache,
             cross_ledger,
             hierarchy: self.hierarchy.as_ref(),
-            iri_encoder,
+            staged_terms,
             cancellation: self.cancellation.as_ref(),
             failures: self.constraint_failures.as_deref(),
             failure_severity: None,
@@ -912,7 +911,7 @@ fn validate_shape<'a>(
                 shape.severity,
                 &shape.id,
                 crate::sparql::SparqlConstraintCtx {
-                    iri_encoder: class_ctx.and_then(|c| c.iri_encoder),
+                    staged_terms: class_ctx.and_then(|c| c.staged_terms),
                     cancellation: class_ctx.and_then(|c| c.cancellation),
                     failures: class_ctx.and_then(|c| c.failures),
                     failure_severity: class_ctx.and_then(|c| c.failure_severity),
@@ -1905,7 +1904,7 @@ async fn validate_property_shape<'a>(
                 prop_shape.severity,
                 &prop_shape.id,
                 crate::sparql::SparqlConstraintCtx {
-                    iri_encoder: class_ctx.and_then(|c| c.iri_encoder),
+                    staged_terms: class_ctx.and_then(|c| c.staged_terms),
                     cancellation: class_ctx.and_then(|c| c.cancellation),
                     failures: class_ctx.and_then(|c| c.failures),
                     failure_severity: class_ctx.and_then(|c| c.failure_severity),

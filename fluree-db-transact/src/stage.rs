@@ -3815,7 +3815,7 @@ pub async fn validate_view_with_shacl(
     per_graph_policy: &HashMap<GraphId, ShaclGraphPolicy>,
     membership_g_ids: &[GraphId],
     cross_ledger: Option<fluree_db_shacl::CrossLedgerMembership<'_>>,
-    sparql_iri_encoder: Option<&(dyn fluree_db_query::parse::IriEncoder + Sync)>,
+    staged_terms: Option<&Arc<fluree_db_core::NamespaceTable>>,
 ) -> Result<ShaclValidationOutcome> {
     // Fast path: no shapes or no participating graph, nothing to validate.
     if shacl_cache.is_empty() || per_graph_policy.is_empty() {
@@ -3848,7 +3848,7 @@ pub async fn validate_view_with_shacl(
         tracker,
         &enabled_graphs,
         cross_ledger,
-        sparql_iri_encoder,
+        staged_terms,
     )
     .await?;
 
@@ -3921,7 +3921,7 @@ async fn validate_staged_nodes(
     tracker: Option<&fluree_db_core::Tracker>,
     enabled_graphs: &HashSet<GraphId>,
     cross_ledger: Option<fluree_db_shacl::CrossLedgerMembership<'_>>,
-    sparql_iri_encoder: Option<&(dyn fluree_db_query::parse::IriEncoder + Sync)>,
+    staged_terms: Option<&Arc<fluree_db_core::NamespaceTable>>,
 ) -> Result<ValidationReport> {
     use fluree_vocab::namespaces::RDF;
     use fluree_vocab::rdf_names;
@@ -4022,7 +4022,7 @@ async fn validate_staged_nodes(
             // SubjectsOf/ObjectsOf handling there for why hints can't be
             // reliably built from staged flakes alone.
             let report = engine
-                .validate_node(db, subject, &node_types, cross_ledger, sparql_iri_encoder)
+                .validate_node(db, subject, &node_types, cross_ledger, staged_terms)
                 .await?;
             // Tag each result with the graph it was validated under so the
             // caller can route warn vs reject per-graph (see

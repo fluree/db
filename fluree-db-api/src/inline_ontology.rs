@@ -8,13 +8,11 @@
 //! `ReasoningConfig.schema_bundle` at query preparation time.
 //!
 //! Mirrors [`crate::inline_shapes::parse_inline_shapes_to_bundle`]
-//! but runs against the live snapshot's namespace registry instead
-//! of a staged-tx registry, because reasoning happens at query
-//! time. The registry is cloned for the parse so any ns-code
-//! allocations stay scoped to the request — the on-disk dictionary
-//! is untouched.
+//! but names its terms by the live snapshot's namespace table instead
+//! of a staged-tx registry, because reasoning happens at query time
+//! and the query names its own terms by that table.
 
-use fluree_db_core::{Flake, LedgerSnapshot};
+use fluree_db_core::{Flake, FlakeValue, LedgerSnapshot, NamespaceTable, Sid};
 use fluree_db_query::schema_bundle::SchemaBundleFlakes;
 use fluree_db_transact::flake_sink::FlakeSink;
 use fluree_db_transact::namespace::NamespaceRegistry;
@@ -23,11 +21,10 @@ use std::sync::Arc;
 
 /// Parse a JSON-LD ontology document into a `SchemaBundleFlakes`.
 ///
-/// Encoding runs against a `NamespaceRegistry` seeded from
-/// `snapshot`. IRIs the snapshot already knows reuse the existing
-/// codes (so reasoning joins line up); axioms naming previously
-/// unseen IRIs allocate fresh in-request codes that are discarded
-/// when the request returns.
+/// Each term is the snapshot's term for its IRI, as the query's are:
+/// an IRI in a namespace the snapshot has no code for is
+/// `Sid(EMPTY, iri)`, so an axiom and a pattern that name the same
+/// unregistered class name it alike.
 ///
 /// Returns `Ok(None)` for a no-triple document so callers can
 /// skip overlay construction. Parse / event errors return
@@ -53,16 +50,46 @@ pub(crate) fn parse_inline_ontology_to_bundle(
         ))
     })?;
 
-    let flakes: Vec<Flake> = sink
+    let mut flakes: Vec<Flake> = sink
         .into_flakes()
         .map_err(|e| crate::ApiError::config(format!("inline ontology flake build failed: {e}")))?;
     if flakes.is_empty() {
         return Ok(None);
     }
+    name_by_snapshot(&mut flakes, ns_registry.delta(), snapshot.namespaces());
     let bundle = SchemaBundleFlakes::from_collected_schema_triples(flakes).map_err(|e| {
         crate::ApiError::config(format!("inline ontology bundle construction failed: {e}"))
     })?;
     Ok(Some(Arc::new(bundle)))
+}
+
+/// Rename each term the parse registered a namespace for (`registered`,
+/// code → prefix) to `table`'s term for its IRI. The parse runs through a
+/// registry, which gives an unseen namespace a code only that parse knows.
+fn name_by_snapshot(
+    flakes: &mut [Flake],
+    registered: &std::collections::HashMap<u16, String>,
+    table: &NamespaceTable,
+) {
+    if registered.is_empty() {
+        return;
+    }
+    let rename = |sid: &mut Sid| {
+        if let Some(prefix) = registered.get(&sid.namespace_code) {
+            *sid = table.encode_iri(&format!("{prefix}{}", sid.name));
+        }
+    };
+    for flake in flakes {
+        rename(&mut flake.s);
+        rename(&mut flake.p);
+        rename(&mut flake.dt);
+        if let FlakeValue::Ref(o) = &mut flake.o {
+            rename(o);
+        }
+        if let Some(g) = &mut flake.g {
+            rename(g);
+        }
+    }
 }
 
 /// Build a single `SchemaBundleFlakes` by concatenating the flakes

@@ -200,26 +200,28 @@ fn inline_ops_need_t(ops: &[InlineOperator]) -> bool {
 /// The graphs a quad scan reads (see [`BinaryScanOperator::into_quad`]), with
 /// the IRI each binds the graph variable to.
 pub(crate) struct QuadGraphs {
-    iris: rustc_hash::FxHashMap<GraphId, Arc<str>>,
+    names: rustc_hash::FxHashMap<GraphId, Binding>,
 }
 
 impl QuadGraphs {
-    pub(crate) fn new(iris: impl IntoIterator<Item = (GraphId, Arc<str>)>) -> Self {
+    /// Each graph with the binding of its name
+    /// ([`ExecutionContext::iri_binding`]).
+    pub(crate) fn new(names: impl IntoIterator<Item = (GraphId, Binding)>) -> Self {
         Self {
-            iris: iris.into_iter().collect(),
+            names: names.into_iter().collect(),
         }
     }
 
-    pub(crate) fn iri(&self, g_id: GraphId) -> Option<&Arc<str>> {
-        self.iris.get(&g_id)
+    pub(crate) fn name(&self, g_id: GraphId) -> Option<&Binding> {
+        self.names.get(&g_id)
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.iris.len()
+        self.names.len()
     }
 
     pub(crate) fn contains(&self, g_id: GraphId) -> bool {
-        self.iris.contains_key(&g_id)
+        self.names.contains_key(&g_id)
     }
 }
 
@@ -1735,8 +1737,8 @@ impl BinaryScanOperator {
             let quad_graph = match &self.quad {
                 Some(quad) => {
                     let g_id = batch.g_id.get_or(row, 0);
-                    match quad.graphs.iri(g_id) {
-                        Some(iri) => Some((g_id, Arc::clone(iri))),
+                    match quad.graphs.name(g_id) {
+                        Some(name) => Some((g_id, name)),
                         None => continue,
                     }
                 }
@@ -1953,8 +1955,8 @@ impl BinaryScanOperator {
                 }
             }
 
-            if let Some((_, iri)) = quad_graph {
-                bindings.push(Binding::iri(iri));
+            if let Some((_, name)) = quad_graph {
+                bindings.push(name.clone());
             }
 
             // Apply inline operators.

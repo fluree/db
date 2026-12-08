@@ -763,3 +763,38 @@ async fn validate_reads_the_sources_too() {
         "only the listing whose commodity no graph types fails: {report:?}"
     );
 }
+
+/// A `sh:sparql` constraint reads the IRI of a term whose namespace the
+/// validated write registers.
+#[tokio::test]
+async fn a_sparql_constraint_reads_the_iri_of_a_term_the_write_registers() {
+    let shape = in_graph(
+        "http://example.org/shapes",
+        r#"ex:LinkedShape rdf:type sh:NodeShape ;
+               sh:targetClass ex:Linked ;
+               sh:sparql ex:linkedFresh .
+           ex:linkedFresh sh:message "link leaves the catalog" ;
+               sh:select "SELECT $this ?value WHERE { $this <http://example.org/link> ?value . FILTER(STRSTARTS(STR(?value), 'http://fresh.example/')) }" ."#,
+    );
+    let (fluree, ledger_id) = ledger("it/additional-data/fresh-namespace", &shape, &[], &[]).await;
+
+    write(
+        &fluree,
+        &ledger_id,
+        &in_graph(ORG_A, "ex:l0 a ex:Linked ; ex:link ex:coffee ."),
+    )
+    .await
+    .expect("a link inside the catalog conforms");
+    assert_violation(
+        write(
+            &fluree,
+            &ledger_id,
+            &in_graph(
+                ORG_A,
+                "ex:l1 a ex:Linked ; ex:link <http://fresh.example/tea> .",
+            ),
+        )
+        .await,
+        "a link into a namespace the write registers",
+    );
+}

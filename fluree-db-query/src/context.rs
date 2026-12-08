@@ -1353,9 +1353,26 @@ impl<'a> ExecutionContext<'a> {
         self.terms.drop_index();
     }
 
-    /// Encode an IRI to a SID using the database's namespace codes
+    /// The namespace table this context's `Sid`s are read through: the
+    /// active snapshot's, unless the context reads a write in flight
+    /// ([`Self::with_namespaces`]).
+    #[inline]
+    pub fn namespaces(&self) -> &fluree_db_core::NamespaceTable {
+        self.terms.namespaces()
+    }
+
+    /// Read `Sid`s through `namespaces`, the table a write in flight staged
+    /// on, instead of the active snapshot's.
+    pub fn with_namespaces(mut self, namespaces: Arc<fluree_db_core::NamespaceTable>) -> Self {
+        self.terms = self.terms.with_namespaces(namespaces);
+        self.term_view_once = TermViewMemo::default();
+        self
+    }
+
+    /// Encode an IRI to a SID using this context's namespace table
+    /// ([`LedgerSnapshot::encode_iri`]).
     pub fn encode_iri(&self, iri: &str) -> Option<Sid> {
-        self.active_snapshot.encode_iri(iri)
+        Some(self.namespaces().encode_iri(iri))
     }
 
     /// Encode an IRI to a SID, returning `None` if no registered namespace
@@ -1364,12 +1381,26 @@ impl<'a> ExecutionContext<'a> {
     /// Use this for runtime IRI resolution where unknown namespaces should
     /// remain as IRI strings rather than silently mapping to namespace 0.
     pub fn encode_iri_strict(&self, iri: &str) -> Option<Sid> {
-        self.active_snapshot.encode_iri_strict(iri)
+        self.namespaces().encode_iri_strict(iri)
     }
 
-    /// Decode a SID to an IRI using the database's namespace codes
+    /// Decode a SID to an IRI using this context's namespace table
     pub fn decode_sid(&self, sid: &Sid) -> Option<String> {
-        self.active_snapshot.decode_sid(sid)
+        self.namespaces().decode_sid(sid)
+    }
+
+    /// The binding of an IRI no scan read from a flake, such as a graph's
+    /// name. Where one ledger answers the query it is that ledger's `Sid`,
+    /// the form a triple binds the same IRI in, so the two meet at every
+    /// equality surface with or without an index. Across ledgers no one
+    /// table encodes it, and it stays the IRI.
+    pub fn iri_binding(&self, iri: &Arc<str>) -> crate::binding::Binding {
+        use crate::binding::Binding;
+        if self.is_multi_ledger() || self.dataset.is_some_and(DataSet::spans_multiple_ledgers) {
+            Binding::Iri(Arc::clone(iri))
+        } else {
+            Binding::sid(self.namespaces().encode_iri(iri))
+        }
     }
 
     /// Check if we're in multi-ledger (dataset) mode.
@@ -1429,7 +1460,7 @@ impl<'a> ExecutionContext<'a> {
             }
         }
         // Fallback to primary db
-        self.active_snapshot.decode_sid(sid)
+        self.decode_sid(sid)
     }
 
     /// Encode an IRI to a SID using a specific ledger's namespace table
@@ -1445,7 +1476,7 @@ impl<'a> ExecutionContext<'a> {
             }
         }
         // Fallback to primary db
-        self.active_snapshot.encode_iri(iri)
+        self.encode_iri(iri)
     }
 
     /// Get the ledger ID for the currently active graph (if in dataset mode)

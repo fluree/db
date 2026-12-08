@@ -208,7 +208,7 @@ impl QuadBlockOperator {
         let graphs = QuadGraphs::new(ctx.single_db_user_graph_iris().into_iter().filter_map(
             |iri| {
                 let g_id = ctx.single_db_user_graph_id(&iri)?;
-                (store.is_pooled(g_id) && clean(g_id)).then_some((g_id, iri))
+                (store.is_pooled(g_id) && clean(g_id)).then(|| (g_id, ctx.iri_binding(&iri)))
             },
         ));
         (graphs.len() > 0).then(|| Arc::new(graphs))
@@ -373,9 +373,11 @@ fn hash_join(
                 None => None,
                 // Every quad scan binds a graph through the one `Arc` its
                 // `QuadGraphs` holds, so the pointer names the graph.
-                Some(Binding::Iri(iri)) if *v == graph_var => Some(crate::hash_join::JoinKey::Ref(
-                    Arc::as_ptr(iri).cast::<u8>() as usize as u64,
-                )),
+                Some(Binding::Sid { sid, .. }) if *v == graph_var => {
+                    Some(crate::hash_join::JoinKey::Ref(
+                        Arc::as_ptr(&sid.name).cast::<u8>() as usize as u64,
+                    ))
+                }
                 Some(binding) => inner_join_key(binding, dicts, gv.as_ref())?,
             };
             match key {

@@ -54,6 +54,14 @@ impl TermSource {
         self
     }
 
+    /// This source spelling namespace codes from `namespaces` instead of the
+    /// snapshot's table: a write in flight reads terms through the table it
+    /// staged on, which holds the namespaces it registers.
+    pub fn with_namespaces(mut self, namespaces: Arc<NamespaceTable>) -> Self {
+        self.namespaces = namespaces;
+        self
+    }
+
     /// Read no index from here on.
     pub fn drop_index(&mut self) {
         self.store = None;

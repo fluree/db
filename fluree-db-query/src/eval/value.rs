@@ -799,7 +799,7 @@ impl ComparableValue {
                 // but fall back to Binding::Iri for constructed IRIs
                 // (UUID, IRI() function) that don't exist in the database.
                 if let Some(ctx) = ctx {
-                    if let Some(sid) = ctx.active_snapshot.encode_iri_strict(&iri) {
+                    if let Some(sid) = ctx.encode_iri_strict(&iri) {
                         return stamp_minted(Binding::sid(sid), Some(ctx));
                     }
                 }
@@ -914,7 +914,7 @@ fn stamp_minted(
     let Binding::Sid { sid, .. } = binding else {
         return Ok(binding);
     };
-    let iri = ctx.active_snapshot.decode_sid(&sid).ok_or_else(|| {
+    let iri = ctx.decode_sid(&sid).ok_or_else(|| {
         QueryError::Internal(format!(
             "failed to decode minted SID (ns={}, name={:?}) in ledger {:?}",
             sid.namespace_code, sid.name, ctx.active_snapshot.ledger_id

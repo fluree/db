@@ -212,11 +212,8 @@ fn fast_eq_iri_binding_directional<R: RowAccess>(
     ctx: &ExecutionContext<'_>,
     store: &fluree_db_binary_index::BinaryIndexStore,
 ) -> Result<Option<FastEqOutcome>> {
-    let sid_to_iri = |sid: &fluree_db_core::Sid| {
-        store
-            .sid_to_iri(sid)
-            .or_else(|| ctx.active_snapshot.decode_sid(sid))
-    };
+    let sid_to_iri =
+        |sid: &fluree_db_core::Sid| store.sid_to_iri(sid).or_else(|| ctx.decode_sid(sid));
     let comparable_to_subject_iri = |value: ComparableValue| -> Option<String> {
         match value {
             ComparableValue::Sid(sid) => sid_to_iri(&sid),

@@ -1840,13 +1840,15 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     let view: &StagedLedger = view;
 
     // 6. Validate each pass over its own graphs, in their own modes.
-    // sh:sparql constraint queries lower against the staged registry when
-    // the caller threads one — snapshot namespaces plus this transaction's
-    // allocations — so a constraint over a namespace the in-flight
-    // transaction introduced still matches its staged data.
-    let sparql_iri_encoder = ctx
+    // sh:sparql constraint queries name terms through the staged registry's
+    // table when the caller threads one — snapshot namespaces plus this
+    // transaction's allocations — so a constraint over a namespace the
+    // in-flight transaction introduced matches its staged data and reads
+    // its IRIs.
+    let staged_terms = ctx
         .staged_ns
-        .map(|r| r as &(dyn fluree_db_query::parse::IriEncoder + Sync));
+        .and_then(|r| r.table().staged_over(view.base().snapshot.namespaces()));
+    let staged_terms = staged_terms.as_ref();
     let mut warn_violations = Vec::new();
     let mut reject_violations = Vec::new();
     if let (Some(cache), Some(policy)) = (stored_cache, &stored_policy) {
@@ -1858,7 +1860,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &membership_g_ids,
             cross_ledger_membership,
-            sparql_iri_encoder,
+            staged_terms,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);
@@ -1883,7 +1885,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &[fluree_db_core::DEFAULT_GRAPH_ID],
             inline_membership,
-            sparql_iri_encoder,
+            staged_terms,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);

@@ -231,7 +231,7 @@ impl Operator for AggregateOperator {
             let num_cols = self.in_schema.len();
             let mut output_columns: Vec<Vec<Binding>> = Vec::with_capacity(num_cols);
             // Namespace table for expanding IRI-valued GROUP_CONCAT members.
-            let namespaces = ctx.active_snapshot.namespaces();
+            let namespaces = ctx.namespaces();
             ctx.check_cancelled()?;
 
             // Process child columns (regular aggregates and pass-through)

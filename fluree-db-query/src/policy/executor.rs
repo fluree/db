@@ -619,6 +619,12 @@ impl QueryPolicyExecutor<'_> {
         } else {
             ExecutionContext::with_time(snapshot, vars, to_t, None).with_graph_id(self.g_id)
         };
+        // A bound term may sit in a namespace the write registers, which
+        // neither state's snapshot spells.
+        let ctx = match self.staged_terms {
+            Some(terms) => ctx.with_namespaces(Arc::clone(terms)),
+            None => ctx,
+        };
 
         // Build the where clause operators (VALUES is now part of the patterns).
         //

@@ -9,7 +9,8 @@
 //! Key semantics:
 //! - GraphOperator is a **correlated operator** (like EXISTS/Subquery)
 //! - For each parent row, inner patterns are executed in the appropriate graph context
-//! - ?g is bound as an IRI term (`Binding::Iri`). Per the SPARQL algebra the
+//! - ?g is bound as an IRI term, in the form the context binds any IRI
+//!   (`ExecutionContext::iri_binding`). Per the SPARQL algebra the
 //!   `{?g → graph}` binding is JOINED with the inner solutions: an inner
 //!   occurrence of `?g` bound to a different term drops the row, and `?g` is
 //!   NOT in scope inside the group otherwise (`GRAPH ?g { FILTER(BOUND(?g)) }`
@@ -172,8 +173,9 @@ struct InnerStream {
     /// The parent row each output row starts with (the per-row path). `None`
     /// for the batched path, whose inner output carries the parent columns.
     parent_row: Option<Vec<Binding>>,
-    /// The graph variable bound to `graph_iri` (per-row path, `GRAPH ?g`).
-    bind_graph_var: Option<VarId>,
+    /// The graph variable and the name it binds, `graph_iri` as the outer
+    /// context binds an IRI (per-row path, `GRAPH ?g`).
+    bind_graph: Option<(VarId, Binding)>,
     /// How the bindings this scope produces leave it for the outer context,
     /// built once when the subplan opens.
     crossing: crate::object_binding::ScopeCrossing,
@@ -380,7 +382,7 @@ impl GraphOperator {
             return Ok(Some(Arc::clone(iri)));
         }
         Ok(match binding {
-            Binding::Sid { sid, .. } => ctx.active_snapshot.decode_sid(sid).map(Arc::from),
+            Binding::Sid { sid, .. } => ctx.decode_sid(sid).map(Arc::from),
             Binding::Lit {
                 val: FlakeValue::String(s),
                 ..
@@ -407,7 +409,7 @@ impl GraphOperator {
                     binding,
                     ctx.term_view().as_ref(),
                 )? {
-                    Binding::Sid { sid, .. } => ctx.active_snapshot.decode_sid(&sid).map(Arc::from),
+                    Binding::Sid { sid, .. } => ctx.decode_sid(&sid).map(Arc::from),
                     Binding::Lit {
                         val: FlakeValue::String(s),
                         ..
@@ -428,6 +430,7 @@ impl GraphOperator {
         graph_iri: Arc<str>,
         bind_graph_var: Option<VarId>,
     ) -> Result<()> {
+        let bind_graph = bind_graph_var.map(|var| (var, ctx.iri_binding(&graph_iri)));
         // Switch to the named graph context
         let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
         crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
@@ -540,11 +543,11 @@ impl GraphOperator {
             .expect("row_idx must be valid for batch")
             .to_vec();
         crossing.enter(&mut row)?;
-        let seed = match bind_graph_var {
-            Some(var) if self.seed_graph_var && !parent_batch.schema().contains(&var) => {
+        let seed = match &bind_graph {
+            Some((var, name)) if self.seed_graph_var && !parent_batch.schema().contains(var) => {
                 let mut schema_vec = parent_batch.schema().to_vec();
-                schema_vec.push(var);
-                row.push(Binding::iri(graph_iri.clone()));
+                schema_vec.push(*var);
+                row.push(name.clone());
                 if stamp_ledger_id.is_some() {
                     row = crate::dataset_operator::stamp_seed_row(row, ctx);
                 }
@@ -604,7 +607,7 @@ impl GraphOperator {
             arm_scan_provenance: stamp_ledger_id.is_some(),
             stamp_ledger_id,
             parent_row: Some(parent_row),
-            bind_graph_var,
+            bind_graph,
             crossing,
             charged,
         });
@@ -703,7 +706,7 @@ impl GraphOperator {
             stamp_ledger_id,
             arm_scan_provenance: false,
             parent_row: None,
-            bind_graph_var: None,
+            bind_graph: None,
             crossing,
             charged,
         });
@@ -769,7 +772,7 @@ impl GraphOperator {
                     // graph-variable-join). Runs only when the enumeration binds a
                     // graph var the inner body actually carries; when the value
                     // was seeded (`seed_graph_var`) it short-circuits on the
-                    // `Binding::Iri` fast path.
+                    // seeded binding itself.
                     //
                     // Two deliberate edges (PR-1454 review): (1) an inner `?g`
                     // whose binding fails extraction (`extract → None`: a
@@ -782,11 +785,17 @@ impl GraphOperator {
                     // (kept for pre-IRI-migration data).
                     let mut kept: Vec<usize> = Vec::with_capacity(batch.len());
                     for row in 0..batch.len() {
-                        let keep = match st.bind_graph_var.and_then(|gvar| batch.get(row, gvar)) {
-                            Some(Binding::Unbound | Binding::Poisoned) | None => true,
-                            Some(b) => {
-                                Self::extract_graph_iri_from_binding(&graph_ctx, b)?.as_deref()
-                                    == Some(st.graph_iri.as_ref())
+                        let inner_name = st
+                            .bind_graph
+                            .as_ref()
+                            .and_then(|(gvar, name)| Some((batch.get(row, *gvar)?, name)));
+                        let keep = match inner_name {
+                            Some((Binding::Unbound | Binding::Poisoned, _)) | None => true,
+                            Some((b, name)) => {
+                                b == name
+                                    || Self::extract_graph_iri_from_binding(&graph_ctx, b)?
+                                        .as_deref()
+                                        == Some(st.graph_iri.as_ref())
                             }
                         };
                         if keep {
@@ -807,13 +816,15 @@ impl GraphOperator {
                             Ok(if i < parent_len {
                                 // Copy the parent binding into every row.
                                 vec![parent_row[i].clone(); kept.len()]
-                            } else if st.bind_graph_var == Some(*var) {
+                            } else if let Some((_, name)) =
+                                st.bind_graph.as_ref().filter(|(gvar, _)| gvar == var)
+                            {
                                 // Bind ?g to the graph name as an IRI term (SPARQL
                                 // requires an IRI, not a string literal). The inner
                                 // subplan was seeded with the same value, so this is
                                 // consistent with — not an overwrite of — any inner
                                 // occurrence of the variable.
-                                vec![Binding::iri(st.graph_iri.clone()); kept.len()]
+                                vec![name.clone(); kept.len()]
                             } else {
                                 match batch.column(*var) {
                                     Some(col) => crossing.leave_column(col, Some(&kept))?,

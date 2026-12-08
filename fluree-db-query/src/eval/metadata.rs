@@ -62,7 +62,7 @@ pub(crate) fn binding_subject_sid(
                     }
                 }
             }
-            Ok(ctx.active_snapshot.encode_iri(iri.as_ref()))
+            Ok(ctx.encode_iri(iri.as_ref()))
         }
         // A relationship value's "node" for property lookup is its reifier (the
         // edge-annotation node). A plain path edge has none → no properties.
@@ -344,7 +344,7 @@ fn string_binding(s: String, dt: &Sid) -> Binding {
 fn xsd_string_sid(ctx: &ExecutionContext<'_>) -> Sid {
     ctx.binary_store()
         .map(|s| s.encode_iri(fluree_vocab::xsd::STRING))
-        .or_else(|| ctx.active_snapshot.encode_iri(fluree_vocab::xsd::STRING))
+        .or_else(|| ctx.encode_iri(fluree_vocab::xsd::STRING))
         .unwrap_or_else(|| Sid::new(2, "string"))
 }
 
@@ -383,7 +383,7 @@ fn rdf_type_sid(ctx: &ExecutionContext<'_>) -> Sid {
 /// system class, not a user label, and is hidden.
 fn labels_binding(class_sids: Vec<Sid>, ctx: &ExecutionContext<'_>) -> Result<Binding> {
     let dt = xsd_string_sid(ctx);
-    let node_marker = ctx.active_snapshot.encode_iri(fluree_vocab::fluree::NODE);
+    let node_marker = ctx.encode_iri(fluree_vocab::fluree::NODE);
     let mut labels = Vec::with_capacity(class_sids.len());
     for class_sid in class_sids {
         if node_marker.as_ref() == Some(&class_sid) {
@@ -669,7 +669,7 @@ fn node_property_subject(
     let pred_sid = ctx
         .binary_store()
         .map(|s| s.encode_iri(predicate_iri))
-        .or_else(|| ctx.active_snapshot.encode_iri(predicate_iri));
+        .or_else(|| ctx.encode_iri(predicate_iri));
     let Some(pred_sid) = pred_sid else {
         return Ok(None);
     };
