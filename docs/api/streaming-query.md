@@ -219,8 +219,12 @@ materialization short, so the rows streamed may be missing entailments:
 {"type":"end","rows":1,"t":2,"fuel":1.03,"time":"4.1ms","reasoning":{"capped":true,"capped_reason":"facts",...}}
 ```
 
+When a persisted reasoning index answered, the block names it in `index`
+(`indexId`, `generation`, `basisT`, `basisCommit`), as the tracked `/query`
+response does; see [Materialized reasoning](../query/materialized-reasoning.md).
+
 Under a non-root view policy the block holds only `capped`, `duration_ms`,
-`rule_set` and `data`; see
+`rule_set`, `data` and `index`; see
 [Reasoning — materialization budget](../query/reasoning.md#materialization-budget).
 
 ## Compression

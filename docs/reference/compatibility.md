@@ -1036,11 +1036,13 @@ Rust: `ViewQueryBuilder`, `DatasetQueryBuilder` and `FromQueryBuilder` have `exe
 
 #### The streaming `end` record carries the reasoning outcome
 
-A streamed answer whose reasoning budget capped the run carried no sign of it. The `end` record of `/stream/query` now has a `reasoning` block whenever a reasoning mode ran, the block a tracked `/query` response carries: `"capped": true` means the rows streamed may be missing entailments, and a caller under a non-root view policy gets the trimmed block. The field is new; clients that ignore unknown fields are unaffected. Rust: `fluree_db_api::format::ndjson_stream::end_record` takes the reasoning tally as a new last argument. See [Streaming query](../api/streaming-query.md).
+A streamed answer whose reasoning budget capped the run carried no sign of it. The `end` record of `/stream/query` now has a `reasoning` block whenever a reasoning mode ran, the block a tracked `/query` response carries: `"capped": true` means the rows streamed may be missing entailments, and a caller under a non-root view policy gets the trimmed block. The field is new; clients that ignore unknown fields are unaffected. When a persisted reasoning index answered the streamed query, the block names it (`reasoning.index`: `indexId`, `generation`, `basisT`, `basisCommit`) as the tracked `/query` response does. Rust: `fluree_db_api::format::ndjson_stream::end_record` takes the reasoning tally as a new last argument. See [Streaming query](../api/streaming-query.md).
 
 #### The CLI tracks CSV and TSV output
 
 `fluree query --track` (and `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`) with `--format csv` or `tsv` was refused as incompatible. It now writes the CSV or TSV the untracked query writes and prints the tally on the stderr footer, locally and against a server (which it asks with the tracking headers and the text `Accept`, and whose `x-fdb-*` headers it reads). Every tracked footer, and the NDJSON stream footer, ends with `reasoning capped (<reason>): results may be incomplete` when a reasoning budget cut the run short. Against a server that answers a tracked text request `406`, the command fails with that error. See [CLI query](../cli/query.md).
+
+Against a server, `--format csv` and `tsv` were refused for a JSON-LD query as SPARQL-only. The CLI now asks the ledger route for the text, tracked or not, as it does for SPARQL. A JSON-LD query with `--at` is still refused, since the server answers a JSON-LD query pinned to a time in JSON only.
 
 ## Supported Data Formats
 
