@@ -925,3 +925,233 @@ async fn removing_a_reifier_is_a_delete_despite_its_link() {
         "a delete grant must permit removing the reifier: {result:?}"
     );
 }
+
+/// Seed the owner-only fixture, store `policies` under it, and build the
+/// writer's policy context: `ex:writerIdentity` (bind-only) selecting
+/// `ex:CorpPolicy` under `default-allow: true`. The writer's identity record
+/// is their own profile, owned by their user `ex:u1`; `ex:mine` is theirs and
+/// `ex:theirs` belongs to `ex:u2`.
+async fn owner_only_fixture(
+    fluree: &support::MemoryFluree,
+    ledger_id: &str,
+    policies: JsonValue,
+) -> (LedgerState, fluree_db_policy::PolicyContext) {
+    let context = json!({"f": "https://ns.flur.ee/db#", "ex": "http://example.org/"});
+    let seed = json!({"@context": context, "@graph": [
+        {"@id": "ex:writerIdentity", "ex:user": {"@id": "ex:u1"}, "ex:owner": {"@id": "ex:u1"}},
+        {"@id": "ex:mine", "ex:owner": {"@id": "ex:u1"}, "ex:title": "mine"},
+        {"@id": "ex:theirs", "ex:owner": {"@id": "ex:u2"}, "ex:title": "theirs"}
+    ]});
+    let ledger = genesis_ledger(fluree, ledger_id).await;
+    let ledger = fluree.insert(ledger, &seed).await.expect("seed").ledger;
+    let stored = json!({"@context": context, "@graph": policies});
+    let ledger = fluree
+        .insert(ledger, &stored)
+        .await
+        .expect("store policies")
+        .ledger;
+    let opts = GovernanceOptions {
+        identity: Some("http://example.org/writerIdentity".to_string()),
+        policy_class: Some(vec!["http://example.org/CorpPolicy".to_string()]),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let ctx = policy_builder::build_policy_context_from_opts(
+        &ledger.snapshot,
+        ledger.novelty.as_ref(),
+        Some(ledger.novelty.as_ref()),
+        ledger.t(),
+        &opts,
+        &[0],
+    )
+    .await
+    .expect("build policy context");
+    (ledger, ctx)
+}
+
+/// Replace `subject`'s `property` value with `value`.
+fn owner_only_replace(subject: &str, property: &str, value: JsonValue) -> JsonValue {
+    json!({
+        "@context": {"ex": "http://example.org/"},
+        "where": {"@id": subject, property: "?old"},
+        "delete": {"@id": subject, property: "?old"},
+        "insert": {"@id": subject, property: value}
+    })
+}
+
+/// Create `ex:<id>` with `owner` (if any) and a title, plus `extra` nodes.
+fn owner_only_create(id: &str, owner: Option<&str>, extra: &[JsonValue]) -> JsonValue {
+    let mut node = json!({"@id": format!("ex:{id}"), "ex:title": "new"});
+    if let Some(owner) = owner {
+        node["ex:owner"] = json!({"@id": owner});
+    }
+    let mut graph = vec![node];
+    graph.extend_from_slice(extra);
+    json!({"@context": {"ex": "http://example.org/"}, "@graph": graph})
+}
+
+/// The "Owner-only edits" policies from
+/// `docs/security/policy-in-transactions.md`, stored exactly as the page
+/// gives them. Edits and deletes check the record's owner before the write,
+/// so a writer edits and removes their own records but cannot edit or take
+/// over another's. Creates check the owner after the write, so a create that
+/// names the writer's user as owner commits and one naming another user, or
+/// no owner, does not. The identity's `ex:user` link is write-protected, even
+/// on a profile the writer owns, so the writer cannot re-point it in the same
+/// transaction to create records in another user's name.
+#[tokio::test]
+async fn owner_only_edits_doc_example() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let policies = support::doc_json_after(
+        include_str!("../../docs/security/policy-in-transactions.md"),
+        "### Owner-only edits",
+    );
+    let (ledger, ctx) = owner_only_fixture(&fluree, "verbs_owner_only_doc", policies.clone()).await;
+
+    const OWNER_ONLY: &str = "Only the owner may change or remove a record.";
+    const CREATOR_OWNS: &str = "New records must name their creator as owner.";
+    const LINK_LOCKED: &str = "Identity links are managed by administrators.";
+    let forge_link = owner_only_create(
+        "new4",
+        Some("ex:u2"),
+        &[json!({"@id": "ex:writerIdentity", "ex:user": {"@id": "ex:u2"}})],
+    );
+    // (case, transaction type, transaction, None = commits, Some(message) =
+    // denied with that message)
+    let cases: Vec<(&str, TxnType, JsonValue, Option<&str>)> = vec![
+        (
+            "edit own record",
+            TxnType::Update,
+            owner_only_replace("ex:mine", "ex:title", json!("mine v2")),
+            None,
+        ),
+        (
+            "edit own profile",
+            TxnType::Insert,
+            json!({"@context": {"ex": "http://example.org/"},
+                   "@id": "ex:writerIdentity", "ex:title": "me"}),
+            None,
+        ),
+        (
+            "delete own record",
+            TxnType::Update,
+            json!({"@context": {"ex": "http://example.org/"},
+                   "where": {"@id": "ex:mine", "?p": "?o"},
+                   "delete": {"@id": "ex:mine", "?p": "?o"}}),
+            None,
+        ),
+        (
+            "create own record",
+            TxnType::Insert,
+            owner_only_create("new1", Some("ex:u1"), &[]),
+            None,
+        ),
+        (
+            "edit another's record",
+            TxnType::Update,
+            owner_only_replace("ex:theirs", "ex:title", json!("defaced")),
+            Some(OWNER_ONLY),
+        ),
+        (
+            "take over another's record",
+            TxnType::Update,
+            owner_only_replace("ex:theirs", "ex:owner", json!({"@id": "ex:u1"})),
+            Some(OWNER_ONLY),
+        ),
+        (
+            "create a record owned by another user",
+            TxnType::Insert,
+            owner_only_create("new2", Some("ex:u2"), &[]),
+            Some(CREATOR_OWNS),
+        ),
+        (
+            "create a record with no owner",
+            TxnType::Insert,
+            owner_only_create("new3", None, &[]),
+            Some(CREATOR_OWNS),
+        ),
+        (
+            "re-point the identity link and create in its name",
+            TxnType::Insert,
+            forge_link.clone(),
+            Some(LINK_LOCKED),
+        ),
+    ];
+    // Cases run in order; an allowed one commits and the next starts from it.
+    let mut ledger = ledger;
+    for (case, txn_type, txn, denied_with) in cases {
+        let result = try_txn(&fluree, ledger.clone(), txn_type, &txn, &ctx).await;
+        match (denied_with, &result) {
+            (None, Ok(next)) => ledger = next.clone(),
+            (Some(message), Err(e)) => {
+                assert!(
+                    e.contains(message),
+                    "{case}: denied, but not by {message:?}: {e}"
+                );
+            }
+            _ => panic!("{case}: expected denied_with {denied_with:?}, got {result:?}"),
+        }
+    }
+
+    // Without the lock, the post-state create condition accepts a link the
+    // same transaction writes: the forged create commits.
+    let unlocked = JsonValue::Array(
+        policies
+            .as_array()
+            .expect("the documented policies are an array")
+            .iter()
+            .filter(|p| p["@id"] != "ex:user-link-locked")
+            .cloned()
+            .collect(),
+    );
+    assert_eq!(unlocked.as_array().map(Vec::len), Some(2));
+    let (ledger, ctx) = owner_only_fixture(&fluree, "verbs_owner_only_unlocked", unlocked).await;
+    let result = try_txn(&fluree, ledger, TxnType::Insert, &forge_link, &ctx).await;
+    assert!(
+        result.is_ok(),
+        "without the lock a post-state condition is self-satisfiable: {result:?}"
+    );
+}
+
+/// The SPARQL post-state create condition from "Conditions on the subject
+/// being created" in `docs/security/policy-in-transactions.md`, stored
+/// exactly as the page gives it: a create naming the writer's user as owner
+/// commits, one naming another user does not. On its own it trusts the
+/// identity's `ex:user` link, so a create that re-points the link in the
+/// same transaction commits too, as the page warns.
+#[tokio::test]
+async fn create_condition_doc_example() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let policy = support::doc_json_after(
+        include_str!("../../docs/security/policy-in-transactions.md"),
+        "### Conditions on the subject being created",
+    );
+    assert_eq!(policy["f:queryState"], json!({"@id": "f:postState"}));
+    let (ledger, ctx) =
+        owner_only_fixture(&fluree, "verbs_create_condition_doc", json!([policy])).await;
+
+    let own = owner_only_create("new1", Some("ex:u1"), &[]);
+    let ledger = try_txn(&fluree, ledger, TxnType::Insert, &own, &ctx)
+        .await
+        .expect("a create naming the writer's user as owner commits");
+
+    let another = owner_only_create("new2", Some("ex:u2"), &[]);
+    let denied = try_txn(&fluree, ledger.clone(), TxnType::Insert, &another, &ctx).await;
+    assert!(
+        denied.is_err(),
+        "a create naming another user as owner is denied"
+    );
+
+    let forge_link = owner_only_create(
+        "new3",
+        Some("ex:u2"),
+        &[json!({"@id": "ex:writerIdentity", "ex:user": {"@id": "ex:u2"}})],
+    );
+    let forged = try_txn(&fluree, ledger, TxnType::Insert, &forge_link, &ctx).await;
+    assert!(
+        forged.is_ok(),
+        "an unprotected link satisfies the post-state condition: {forged:?}"
+    );
+}

@@ -599,6 +599,23 @@ pub fn assert_index_defaults() {
     );
 }
 
+/// The first ```` ```json ```` block after `heading` in a docs page
+/// (`include_str!`-ed), parsed. Lets a test store a documented example
+/// exactly as the page gives it, so the test fails if the page drifts.
+pub fn doc_json_after(doc: &str, heading: &str) -> JsonValue {
+    let section = doc
+        .split_once(heading)
+        .unwrap_or_else(|| panic!("docs heading {heading:?}"))
+        .1;
+    let block = section
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .unwrap_or_else(|| panic!("a json block after {heading:?}"))
+        .0;
+    serde_json::from_str(block)
+        .unwrap_or_else(|e| panic!("the json block after {heading:?} parses: {e}"))
+}
+
 // =============================================================================
 // Result normalization (for unordered comparisons)
 // =============================================================================

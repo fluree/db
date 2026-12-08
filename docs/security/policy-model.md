@@ -204,6 +204,17 @@ pre-state:
 }
 ```
 
+> **Warning.** A post-state condition can be satisfied by the
+> transaction's own writes. If it reads a fact the writer could assert in
+> the same transaction, such as the identity's role or its link to a user
+> account, the writer passes the check by writing that fact. The
+> facts a post-state condition relies on must be write-protected, for
+> example by a required `f:modify` policy on their properties that the
+> writer's policy class cannot satisfy. Keep edit and delete conditions in
+> pre-state, where the transaction cannot rewrite what they read. See
+> [Owner-only edits](policy-in-transactions.md#owner-only-edits) for a
+> worked set.
+
 Notes:
 
 - On the read path there is no transaction in flight, so `f:preState` and
