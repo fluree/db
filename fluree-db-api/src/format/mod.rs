@@ -264,6 +264,29 @@ fn coerce_bool_literal(binding: &Binding, compactor: &IriCompactor) -> Option<Bi
     }
 }
 
+/// The snapshot `result` was read from: its read view's
+/// ([`QueryResult::read_view`]) when it carries one, else `snapshot`. Every
+/// formatter renders from it, so a result formats the same whichever view
+/// the caller passes.
+pub(crate) fn read_snapshot<'a>(
+    result: &'a QueryResult,
+    snapshot: &'a LedgerSnapshot,
+) -> &'a LedgerSnapshot {
+    result
+        .read_view
+        .as_ref()
+        .map_or(snapshot, |v| v.snapshot.as_ref())
+}
+
+/// [`read_snapshot`] for a [`GraphDbRef`]: the state `result` was read from,
+/// else `db`.
+pub(crate) fn read_db<'a>(result: &'a QueryResult, db: GraphDbRef<'a>) -> GraphDbRef<'a> {
+    result
+        .read_view
+        .as_ref()
+        .map_or(db, crate::view::ReadView::as_graph_db_ref)
+}
+
 /// Error type for formatting operations
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
@@ -361,10 +384,7 @@ pub fn format_results(
     snapshot: &LedgerSnapshot,
     config: &FormatterConfig,
 ) -> Result<JsonValue> {
-    let snapshot = result
-        .read_view
-        .as_ref()
-        .map_or(snapshot, |v| v.snapshot.as_ref());
+    let snapshot = read_snapshot(result, snapshot);
     // Delimited-text formats produce bytes/String, not JsonValue. Reject early.
     if matches!(
         config.format,
@@ -492,10 +512,7 @@ pub fn format_results_string(
     config: &FormatterConfig,
 ) -> Result<String> {
     // The state the query read, as `format_results` reads it.
-    let snapshot = result
-        .read_view
-        .as_ref()
-        .map_or(snapshot, |v| v.snapshot.as_ref());
+    let snapshot = read_snapshot(result, snapshot);
     // Delimited, XML and graph text: no JSON DOM, no JSON serialization.
     if let Some(text) = format_text_without_tree(result, context, snapshot, config, ByteLimit::NONE)
     {
@@ -575,10 +592,7 @@ pub async fn format_results_async(
     policy: Option<&fluree_db_policy::PolicyContext>,
     tracker: Option<&Tracker>,
 ) -> Result<JsonValue> {
-    let db = result
-        .read_view
-        .as_ref()
-        .map_or(db, crate::view::ReadView::as_graph_db_ref);
+    let db = read_db(result, db);
     let policy = result
         .read_view
         .as_ref()
@@ -951,10 +965,7 @@ fn stream_json_as_dom_text(
     if !json_stream_eligible(result, config) {
         return None;
     }
-    let db = result
-        .read_view
-        .as_ref()
-        .map_or(db, crate::view::ReadView::as_graph_db_ref);
+    let db = read_db(result, db);
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
     if crate::residency::content_store(db.snapshot).is_some() {
         return None;
@@ -1033,12 +1044,8 @@ fn text_without_tree(
         return None;
     }
     if render == Render::Text {
-        let read = result
-            .read_view
-            .as_ref()
-            .map_or(db, crate::view::ReadView::as_graph_db_ref);
-        if let Some(text) = format_text_without_tree(result, context, read.snapshot, config, limit)
-        {
+        let snapshot = read_snapshot(result, db.snapshot);
+        if let Some(text) = format_text_without_tree(result, context, snapshot, config, limit) {
             return Some(text);
         }
     }
