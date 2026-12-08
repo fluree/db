@@ -151,11 +151,30 @@ impl TriplesMap {
         &self.subject_map.classes
     }
 
-    /// Find a predicate-object map by predicate IRI
-    pub fn find_predicate_object_map(&self, predicate_iri: &str) -> Option<&PredicateObjectMap> {
+    /// Every predicate-object map naming `predicate_iri` as a constant. A
+    /// predicate can have several (a label from one column and from another),
+    /// and the graph holds the objects of all of them.
+    pub fn predicate_object_maps_for<'a>(
+        &'a self,
+        predicate_iri: &'a str,
+    ) -> impl Iterator<Item = &'a PredicateObjectMap> + 'a {
         self.predicate_object_maps
             .iter()
-            .find(|pom| pom.predicate_map.as_constant() == Some(predicate_iri))
+            .filter(move |pom| pom.predicate_map.as_constant() == Some(predicate_iri))
+    }
+
+    /// The one predicate-object map naming `predicate_iri`, or `None` when
+    /// none or several do. For a reader that can only follow one map: with
+    /// several, a row can hold the predicate through any of them.
+    pub fn sole_predicate_object_map(&self, predicate_iri: &str) -> Option<&PredicateObjectMap> {
+        let mut poms = self
+            .predicate_object_maps
+            .iter()
+            .filter(|pom| pom.predicate_map.as_constant() == Some(predicate_iri));
+        match (poms.next(), poms.next()) {
+            (Some(pom), None) => Some(pom),
+            _ => None,
+        }
     }
 
     /// Get columns referenced for a specific predicate filter.
@@ -186,8 +205,13 @@ impl TriplesMap {
 
         match predicate_filter {
             Some(pred) => {
-                // Only include columns from the matching POM
-                if let Some(pom) = self.find_predicate_object_map(pred) {
+                // The columns of every POM naming the predicate: a row holds the
+                // predicate's objects from each of them.
+                for pom in self
+                    .predicate_object_maps
+                    .iter()
+                    .filter(|pom| pom.predicate_map.as_constant() == Some(pred))
+                {
                     columns.extend(pom.predicate_map.referenced_columns());
                     columns.extend(pom.object_map.referenced_columns());
                 }
@@ -228,26 +252,31 @@ impl TriplesMap {
             && a.term_type == b.term_type
     }
 
-    /// The object map of the first predicate-object map naming `predicate`
-    /// as a constant — the one the projection path materializes under a
-    /// predicate filter (`columns_for_predicate`); a second map for the same
-    /// predicate is not read there either.
+    /// The object map of the one predicate-object map naming `predicate` as a
+    /// constant, or `None` when none or several do.
     pub fn object_map_for(&self, predicate: &str) -> Option<&super::term_map::ObjectMap> {
-        self.predicate_object_maps
-            .iter()
-            .find(|pom| pom.predicate_map.as_constant() == Some(predicate))
+        self.sole_predicate_object_map(predicate)
             .map(|pom| &pom.object_map)
     }
 
-    /// Whether the two maps mint `predicate` alike — from the same rows,
-    /// the same subject and the same object map — and so the same triples,
-    /// which an RDF graph holds once.
+    /// Whether the two maps mint `predicate` alike — from the same rows, the
+    /// same subject and the same object maps (all of them, in any order) — and
+    /// so the same triples, which an RDF graph holds once.
     pub fn mints_alike(&self, other: &TriplesMap, predicate: &str) -> bool {
-        self.same_source_row(other)
-            && matches!(
-                (self.object_map_for(predicate), other.object_map_for(predicate)),
-                (Some(a), Some(b)) if a == b
-            )
+        if !self.same_source_row(other) {
+            return false;
+        }
+        let ours: Vec<_> = self
+            .predicate_object_maps_for(predicate)
+            .map(|pom| &pom.object_map)
+            .collect();
+        let theirs: Vec<_> = other
+            .predicate_object_maps_for(predicate)
+            .map(|pom| &pom.object_map)
+            .collect();
+        !ours.is_empty()
+            && ours.iter().all(|om| theirs.contains(om))
+            && theirs.iter().all(|om| ours.contains(om))
     }
 
     pub fn subject_columns(&self) -> Vec<&str> {
@@ -303,9 +332,11 @@ impl TriplesMap {
             columns.push(col.as_str());
         }
 
-        // Object/join columns only when we know the specific predicate
+        // Object/join columns only when we know the specific predicate, and
+        // only one map supplies it: with several, a row holds the predicate
+        // when any of them yields an object.
         if let Some(pred) = predicate_filter {
-            if let Some(pom) = self.find_predicate_object_map(pred) {
+            if let Some(pom) = self.sole_predicate_object_map(pred) {
                 match &pom.object_map {
                     super::ObjectMap::Column { column, .. } => {
                         columns.push(column.as_str());
@@ -772,6 +803,44 @@ mod tests {
         // Non-existent predicate: only subject columns
         let cols = tm.columns_for_predicate(Some("http://example.org/nonexistent"));
         assert_eq!(cols, vec!["id"]);
+    }
+
+    /// A predicate two object maps supply reads both maps' columns, and a NULL
+    /// in either one's column does not lose the other's object.
+    #[test]
+    fn every_object_map_of_a_predicate_is_read() {
+        use super::super::{ObjectMap, PredicateMap, PredicateObjectMap};
+        const LABEL: &str = "http://example.org/label";
+        let pom = |column: &str| PredicateObjectMap {
+            predicate_map: PredicateMap::constant(LABEL),
+            object_map: ObjectMap::column(column),
+        };
+        let tm = TriplesMap::new("<#T>", "t")
+            .with_subject_template("http://example.org/{id}")
+            .with_predicate_object(pom("name"))
+            .with_predicate_object(pom("city"));
+        assert_eq!(
+            tm.columns_for_predicate(Some(LABEL)),
+            vec!["city", "id", "name"]
+        );
+        assert_eq!(tm.required_not_null_columns(Some(LABEL)), vec!["id"]);
+        assert!(tm.sole_predicate_object_map(LABEL).is_none());
+        assert!(tm.object_map_for(LABEL).is_none());
+        assert_eq!(tm.predicate_object_maps_for(LABEL).count(), 2);
+
+        // Another map over the same rows minting one of the two is not alike;
+        // one minting both, in the other order, is.
+        let one = TriplesMap::new("<#U>", "t")
+            .with_subject_template("http://example.org/{id}")
+            .with_predicate_object(pom("name"));
+        assert!(!tm.mints_alike(&one, LABEL));
+        assert!(!one.mints_alike(&tm, LABEL));
+        let both = TriplesMap::new("<#V>", "t")
+            .with_subject_template("http://example.org/{id}")
+            .with_predicate_object(pom("city"))
+            .with_predicate_object(pom("name"));
+        assert!(tm.mints_alike(&both, LABEL));
+        assert!(both.mints_alike(&tm, LABEL));
     }
 
     #[test]
