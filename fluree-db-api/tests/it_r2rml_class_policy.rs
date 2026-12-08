@@ -457,6 +457,103 @@ async fn a_shared_predicate_is_decided_on_each_subjects_classes() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A view policy decides every triple of a predicate two object maps of one map
+/// supply, and shows the ones it allows from both.
+#[tokio::test]
+async fn both_object_maps_of_a_predicate_are_governed() {
+    let _serial = SERIAL.lock().await;
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let source = Source {
+        alias: "two-labels".to_string(),
+        namespace: "sets",
+        mapping: format!(
+            r#"{PREFIXES}
+            <http://example.org/mapping#Us> a rr:TriplesMap ;
+                rr:logicalTable [ rr:tableName "sets.customers_us" ; f:key ( "id" ) ] ;
+                rr:subjectMap [ rr:template "http://example.org/person/{{id}}" ] ;
+                rr:predicateObjectMap [
+                    rr:predicate rdf:type ;
+                    rr:objectMap [ rr:template "http://example.org/kind/{{city}}" ; rr:termType rr:IRI ]
+                ] ;
+                rr:predicateObjectMap [ rr:predicate ex:name ; rr:objectMap [ rr:column "name" ] ] ;
+                rr:predicateObjectMap [ rr:predicate ex:label ; rr:objectMap [ rr:column "name" ] ] ;
+                rr:predicateObjectMap [ rr:predicate ex:label ; rr:objectMap [ rr:column "city" ] ] .
+            "#
+        ),
+        graph: US
+            .iter()
+            .map(|(id, name, city)| {
+                json!({
+                    "@id": person(*id),
+                    "@type": kind(city),
+                    ex("name"): name,
+                    ex("label"): [name, city]
+                })
+            })
+            .collect(),
+        tables: vec![(
+            "sets.customers_us",
+            vec![("id", "bigint"), ("name", "varchar"), ("city", "varchar")],
+            US.iter()
+                .map(|(id, name, city)| vec![json!(id), json!(name), json!(city)])
+                .collect(),
+        )],
+    };
+    let lanes = register(&fluree, &source).await;
+    let label = || Shape {
+        label: "?s ex:label ?l",
+        sparql: ("?l ?s", "?s <http://example.org/label> ?l"),
+        jsonld: (
+            json!(["?l", "?s"]),
+            json!({ "@id": "?s", "http://example.org/label": "?l" }),
+        ),
+    };
+    let shapes = [
+        label(),
+        names(),
+        Shape {
+            label: "?s ex:name ?n ; ex:label ?l",
+            sparql: (
+                "?l ?n ?s",
+                "?s <http://example.org/name> ?n ; <http://example.org/label> ?l",
+            ),
+            jsonld: (
+                json!(["?l", "?n", "?s"]),
+                json!({ "@id": "?s", "http://example.org/name": "?n", "http://example.org/label": "?l" }),
+            ),
+        },
+        Shape {
+            label: "?s ex:label \"Austin\"",
+            sparql: ("?s", "?s <http://example.org/label> \"Austin\""),
+            jsonld: (
+                json!(["?s"]),
+                json!({ "@id": "?s", "http://example.org/label": "Austin" }),
+            ),
+        },
+    ];
+    // Ungoverned, both values of each of the two subjects.
+    let open = run(&fluree, &lanes[0], &label(), &[], true, false).await;
+    assert_eq!(open.len(), 4, "{open:?}");
+    for policies in [
+        vec![],
+        vec![policy("ex:p", false, on_class(&kind("Miami")))],
+        vec![policy(
+            "ex:p",
+            false,
+            on_class_property(&kind("Miami"), &ex("label")),
+        )],
+        vec![policy(
+            "ex:p",
+            false,
+            json!({ "https://ns.flur.ee/db#onProperty": [{ "@id": ex("name") }] }),
+        )],
+    ] {
+        let wrong = disagreements(&fluree, &source, &lanes, &shapes, &policies, true).await;
+        assert!(wrong.is_empty(), "{policies:?}:\n{}", wrong.join("\n"));
+    }
+}
+
 /// R5: a map declaring a schema class beside a data class decides each
 /// `rdf:type` triple on the class it states.
 #[tokio::test]
