@@ -17,6 +17,7 @@ use fluree_db_policy::{
 use fluree_vocab::namespaces::{EMPTY, RDF, XSD};
 use fluree_vocab::{rdf_names, xsd_names};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Policy query executor that runs queries against a database
 ///
@@ -47,7 +48,7 @@ pub struct QueryPolicyExecutor<'a> {
     /// The terms of the write being judged, when it registers namespaces
     /// `snapshot` has no code for. Conditions are lowered, and their
     /// bound values named, through these.
-    pub staged_terms: Option<&'a crate::parse::StagedTerms<'a>>,
+    pub staged_terms: Option<&'a Arc<fluree_db_core::NamespaceTable>>,
 }
 
 impl<'a> QueryPolicyExecutor<'a> {
@@ -108,7 +109,7 @@ impl<'a> QueryPolicyExecutor<'a> {
     }
 
     /// Name conditions' terms as the write being judged encodes them.
-    pub fn with_staged_terms(mut self, terms: &'a crate::parse::StagedTerms<'a>) -> Self {
+    pub fn with_staged_terms(mut self, terms: &'a Arc<fluree_db_core::NamespaceTable>) -> Self {
         self.staged_terms = Some(terms);
         self
     }
@@ -116,7 +117,7 @@ impl<'a> QueryPolicyExecutor<'a> {
     /// The encoder conditions are lowered with.
     fn terms(&self) -> &(dyn crate::parse::IriEncoder + Sync) {
         match self.staged_terms {
-            Some(terms) => terms,
+            Some(terms) => &**terms,
             None => self.snapshot,
         }
     }

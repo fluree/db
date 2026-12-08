@@ -289,7 +289,12 @@ impl LedgerSnapshot {
         let mut graph_registry = graph_registry;
         graph_registry.set_graph_drops(meta.graph_drops.iter().copied());
 
-        let namespaces = NamespaceTable::from_code_map(&meta.namespace_codes, meta.ns_split_mode);
+        let mut namespaces =
+            NamespaceTable::from_code_map(&meta.namespace_codes, meta.ns_split_mode);
+        // A root written before a built-in namespace was added lacks it.
+        // Held here, a registry over this table adds nothing of its own and
+        // so reads the table itself, under the identity its holders recorded.
+        namespaces.add_defaults();
         let mut snapshot = Self {
             ledger_id: meta.ledger_id,
             t: meta.t,
