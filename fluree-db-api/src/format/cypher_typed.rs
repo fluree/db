@@ -609,11 +609,12 @@ impl<'a> NodeHydrator<'a> {
                 fallback.push(subject.sid);
                 continue;
             }
-            // Under live novelty the executor emits materialized `Sid`
-            // bindings (no raw s_id); a clean subject still belongs on the
-            // batched lane — one reverse dict lookup is far cheaper than a
-            // fallback point read. Novelty-only subjects (no persisted
-            // s_id) genuinely need the merge path.
+            // A subject can arrive decoded, as a `Sid` with no raw s_id
+            // (an eager context, or a row the overlay could not translate);
+            // a clean one still belongs on the batched lane — one reverse
+            // dict lookup is far cheaper than a fallback point read.
+            // Novelty-only subjects (no persisted s_id) genuinely need the
+            // merge path.
             let s_id = subject.s_id.or_else(|| {
                 self.gv.and_then(|gv| {
                     gv.store()

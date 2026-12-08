@@ -825,6 +825,7 @@ async fn a_version_is_read_back_by_key() {
                 .map(|id| ScanValue::TemplateKey(id.to_string()))
                 .to_vec(),
         ),
+        datatype: None,
     };
     for (version, ids) in [(2, vec![1]), (5, vec![4, 6])] {
         let batches: Vec<_> = provider
@@ -1216,6 +1217,50 @@ async fn aggregates_apply_constraints_the_scan_does_not() {
     }
 }
 
+/// A query with no ORDER BY that takes a page returns the same page on every
+/// run, so pages neither repeat nor skip a row. `deletion_vectors` holds 4087
+/// live rows in two files of five row groups each, read several at a time.
+#[tokio::test]
+async fn an_unordered_page_is_the_same_on_every_run() {
+    let (fluree, alias) = source("delta-page").await;
+    let page = |slice: String| {
+        let fluree = fluree.clone();
+        let sparql = format!(
+            "SELECT ?v FROM <{alias}> WHERE {{ ?r <http://example.org/value> ?v }} {slice}"
+        );
+        async move {
+            let v = fluree
+                .query_from()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+            v["results"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .iter()
+                .map(|row| row["v"]["value"].as_str().unwrap().parse::<i64>().unwrap())
+                .collect::<Vec<i64>>()
+        }
+    };
+    let first = page("LIMIT 50 OFFSET 1000".to_string()).await;
+    assert_eq!(first.len(), 50);
+    for _ in 0..20 {
+        assert_eq!(page("LIMIT 50 OFFSET 1000".to_string()).await, first);
+    }
+    let mut paged = Vec::new();
+    for offset in (0..4087).step_by(500) {
+        paged.extend(page(format!("LIMIT 500 OFFSET {offset}")).await);
+    }
+    paged.sort_unstable();
+    let deleted = [0, 1, 1023, 1024, 2047, 2048, 3071, 4094, 4095];
+    let live: Vec<i64> = (0..4096)
+        .filter(|id| !deleted.contains(id))
+        .map(|id| id * 10)
+        .collect();
+    assert_eq!(paged, live);
+}
+
 /// A mapped boolean column compares equal to a boolean literal. The `flags`
 /// fixture (delta-rs) holds ids 1..6 with shipped = T, T, F, T, null, F.
 #[tokio::test]
@@ -1290,6 +1335,99 @@ async fn a_mapped_boolean_compares_equal_to_a_boolean_literal() {
     assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
 }
 
+/// A constant object is matched by its term's text, and a float prints as the
+/// shortest numeral that reads back as it: 100000000376832 as
+/// 100000000000000. A scan told to keep the cells equal to the constant would
+/// drop the row the match accepts. A predicate mapped twice is never pushed
+/// to the scan, so it shows what the match alone answers.
+#[tokio::test]
+async fn a_constant_object_matches_a_float_as_the_engine_alone_would() {
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let root = fixtures().canonicalize().expect("fixtures dir");
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        <http://example.org/mapping#Weight>
+            a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "float_text" ] ;
+            rr:subjectMap [ rr:template "http://example.org/weight/{id}" ] ;
+            rr:predicateObjectMap [ rr:predicate ex:float ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:floatTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:floatTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:float ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:double ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:doubleTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] ;
+            rr:predicateObjectMap [ rr:predicate ex:doubleTwice ; rr:objectMap [ rr:column "weight" ; rr:datatype xsd:double ] ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("delta-weights", root.to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("create");
+
+    let ids = |predicate: &'static str, constant: i64| {
+        let fluree = fluree.clone();
+        async move {
+            let sparql = format!(
+                "SELECT DISTINCT ?s FROM <delta-weights:main> WHERE {{ \
+                 ?s <http://example.org/{predicate}> {constant} }}"
+            );
+            let v = fluree
+                .query_from()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+            let mut out: Vec<String> = v["results"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .iter()
+                .map(|b| {
+                    let iri = b["s"]["value"].as_str().expect("iri");
+                    iri.rsplit('/').next().unwrap().to_string()
+                })
+                .collect();
+            out.sort();
+            out
+        }
+    };
+    // The weights are 100000000376832, 123456792 and 2.5.
+    assert_eq!(ids("float", 100_000_000_000_000).await, ["1"]);
+    assert_eq!(ids("float", 123_456_790).await, ["2"]);
+    for constant in [
+        100_000_000_000_000,
+        100_000_000_376_832,
+        123_456_790,
+        123_456_792,
+        2,
+        3,
+    ] {
+        for (pushed, alone) in [("float", "floatTwice"), ("double", "doubleTwice")] {
+            assert_eq!(
+                ids(pushed, constant).await,
+                ids(alone, constant).await,
+                "ex:{pushed} {constant}"
+            );
+        }
+    }
+
+    let jsonld = json!({
+        "@context": {"ex": "http://example.org/"},
+        "from": "delta-weights:main",
+        "select": ["?s"],
+        "where": [{"@id": "?s", "ex:float": 100_000_000_000_000_i64}],
+    });
+    let rows = fluree
+        .query_from()
+        .jsonld(&jsonld)
+        .execute_formatted()
+        .await
+        .expect("jsonld constant object");
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+}
+
 /// A table that needs a reader feature Kernel does not implement is flagged
 /// when it is mapped, not first discovered by a query, and never read.
 #[tokio::test]
@@ -1360,4 +1498,163 @@ async fn registration_warns_of_an_unsupported_reader_protocol() {
         .await
         .expect_err("an unsupported table is never read");
     assert!(err.to_string().contains("flureeUnknownFeature"), "{err}");
+}
+
+/// A Delta source's `info` has the shape a native ledger's has: classes and
+/// properties from the mapping, and each table's row count from its log, less
+/// the rows its deletion vectors remove. Its tables version independently, so
+/// only a one-table source has a version.
+#[tokio::test]
+async fn delta_source_info_describes_its_tables_and_classes() {
+    let (fluree, gs) = source("delta-info").await;
+    let record = fluree
+        .nameservice()
+        .lookup_graph_source(&gs)
+        .await
+        .expect("lookup")
+        .expect("record");
+    let info = fluree_db_api::ledger_info::build_graph_source_info(&fluree, &record)
+        .await
+        .expect("info");
+
+    let source = &info["source"];
+    assert_eq!(source["virtual"], true, "{info}");
+    assert_eq!(source["type"], "Delta");
+    assert_eq!(
+        source["tables"],
+        serde_json::json!([
+            "column_mapping",
+            "deletion_vectors",
+            "dim_store",
+            "fact_order",
+            "in_commit_time"
+        ])
+    );
+    let root = fixtures().canonicalize().expect("fixtures dir");
+    assert_eq!(
+        source["catalog"]["table_location"],
+        root.to_str().unwrap(),
+        "{info}"
+    );
+    assert_eq!(
+        source["table-row-counts"],
+        serde_json::json!({
+            "column_mapping": 2,
+            "deletion_vectors": 4087,
+            "dim_store": 3,
+            "fact_order": 6,
+            "in_commit_time": 1
+        })
+    );
+    assert!(source["mor-approximate-tables"].is_null(), "{info}");
+    assert!(source["snapshot"].is_null(), "{info}");
+    assert!(info["ledger"]["t"].is_null(), "{info}");
+
+    let classes = info["stats"]["classes"].as_object().expect("classes");
+    assert_eq!(
+        classes.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "http://example.org/Item",
+            "http://example.org/Mapped",
+            "http://example.org/Order",
+            "http://example.org/Reading",
+            "http://example.org/Store"
+        ]
+    );
+    // No key proves a row is one subject, so a count is a bound, never a guess.
+    let reading = &classes["http://example.org/Reading"];
+    assert!(reading["count"].is_null(), "{reading}");
+    assert_eq!(reading["count-upper-bound"], 4087);
+    assert_eq!(
+        classes["http://example.org/Order"]["properties"]["http://example.org/store"]
+            ["ref-classes-upper-bound"]["http://example.org/Store"],
+        6
+    );
+
+    // One table: its version is the source's.
+    let one = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        <http://example.org/mapping#Item>
+            a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "in_commit_time" ] ;
+            rr:subjectMap [ rr:template "http://example.org/item/{id}" ; rr:class ex:Item ] .
+    "#;
+    let mut config = DeltaCreateConfig::new("delta-info-one", root.to_str().unwrap(), one);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("create");
+    let record = fluree
+        .nameservice()
+        .lookup_graph_source("delta-info-one:main")
+        .await
+        .expect("lookup")
+        .expect("record");
+    let info = fluree_db_api::ledger_info::build_graph_source_info(&fluree, &record)
+        .await
+        .expect("info");
+    assert_eq!(info["source"]["snapshot"], 2, "{info}");
+    assert_eq!(info["ledger"]["t"], 2, "{info}");
+}
+
+/// A Spark or Hive warehouse keeps each database in a `<name>.db` folder. A
+/// table there is named with that folder in double quotes, and is mapped,
+/// queried and described by that name.
+#[tokio::test]
+async fn a_table_in_a_dotted_folder_is_named_in_double_quotes() {
+    allow_fixture_roots();
+    let warehouse = tempfile::TempDir::new().expect("warehouse");
+    copy_dir(
+        &fixtures().join("dim_store"),
+        &warehouse.path().join("sales.db/dim_store"),
+    );
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        <http://example.org/mapping#Store>
+            a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "\"sales.db\".dim_store" ] ;
+            rr:subjectMap [ rr:template "http://example.org/store/{store_id}" ; rr:class ex:Store ] ;
+            rr:predicateObjectMap [ rr:predicate ex:storeName ; rr:objectMap [ rr:column "name" ] ] .
+    "#;
+    let root = warehouse.path().canonicalize().expect("warehouse");
+    let mut config = DeltaCreateConfig::new("delta-warehouse", root.to_str().unwrap(), mapping);
+    config.mapping_media_type = Some("text/turtle".to_string());
+    let created = fluree
+        .create_delta_graph_source(config)
+        .await
+        .expect("create");
+    assert_eq!(created.table_warnings, Vec::<String>::new());
+
+    let names = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?name"],
+        "where": {"@id": "?s", "@type": "ex:Store", "ex:storeName": "?name"},
+    });
+    let rows = fluree
+        .graph("delta-warehouse:main")
+        .query()
+        .jsonld(&names)
+        .execute_formatted()
+        .await
+        .expect("query");
+    assert_eq!(rows.as_array().map(Vec::len), Some(3), "{rows}");
+
+    let record = fluree
+        .nameservice()
+        .lookup_graph_source("delta-warehouse:main")
+        .await
+        .expect("lookup")
+        .expect("record");
+    let info = fluree_db_api::ledger_info::build_graph_source_info(&fluree, &record)
+        .await
+        .expect("info");
+    assert_eq!(
+        info["source"]["table-row-counts"],
+        json!({ "\"sales.db\".dim_store": 3 }),
+        "{info}"
+    );
 }

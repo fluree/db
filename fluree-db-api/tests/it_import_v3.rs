@@ -1405,3 +1405,67 @@ ex:c ex:amount "1234567890123456789.5"^^xsd:decimal .
         );
     }
 }
+
+/// The row count of every leaflet in every leaf file under `dir`.
+fn leaflet_rows_under(dir: &Path) -> Vec<u32> {
+    use fluree_db_binary_index::format::leaf::{decode_leaf_dir_v3, decode_leaf_header_v3};
+    let mut rows = Vec::new();
+    for path in find_files_with_magic(dir, b"FLI3") {
+        let data = std::fs::read(path).expect("read leaf");
+        let header = decode_leaf_header_v3(&data).expect("leaf header");
+        let entries = decode_leaf_dir_v3(&data, &header).expect("leaflet directory");
+        rows.extend(entries.iter().map(|entry| entry.row_count));
+    }
+    rows
+}
+
+/// An import fills a leaflet to four fifths of what an incremental build lets
+/// one grow to, so a write into an imported leaflet lands in it: the build
+/// that indexes the write splits nothing.
+#[tokio::test]
+async fn an_imported_leaflet_takes_a_later_write_without_a_split() {
+    use fluree_db_indexer::config::{DEFAULT_LEAFLET_ROWS, IMPORT_LEAFLET_ROWS};
+
+    let db_dir = tempfile::tempdir().expect("db tmpdir");
+    let data_dir = tempfile::tempdir().expect("data tmpdir");
+    let subjects = IMPORT_LEAFLET_ROWS * 2 + IMPORT_LEAFLET_ROWS / 4;
+    let mut ttl = String::from("@prefix ex: <http://example.org/ns/> .\n");
+    for i in 0..subjects {
+        ttl.push_str(&format!("ex:s{i:06} ex:v {i} .\n"));
+    }
+    write_ttl(data_dir.path(), "values.ttl", &ttl);
+
+    let ledger_id = "test/import-leaflet-room:main";
+    let fluree = FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .build()
+        .expect("build");
+    fluree
+        .create(ledger_id)
+        .import(data_dir.path())
+        .threads(1)
+        .memory_budget_mb(128)
+        .execute()
+        .await
+        .expect("import");
+
+    let full = IMPORT_LEAFLET_ROWS as u32;
+    let imported = leaflet_rows_under(db_dir.path());
+    assert!(imported.iter().all(|&rows| rows <= full), "{imported:?}");
+    assert!(imported.contains(&full), "{imported:?}");
+
+    fluree
+        .graph(ledger_id)
+        .transact()
+        .sparql_update("PREFIX ex: <http://example.org/ns/> INSERT DATA { ex:s000010 ex:v -1 }")
+        .commit()
+        .await
+        .expect("write");
+    support::build_incrementally_and_publish_index(&fluree, ledger_id).await;
+
+    // The build's leaves stand beside the import's. The full leaflet took
+    // the row; a split would have cut it back to what a build fills one to.
+    assert!(full < DEFAULT_LEAFLET_ROWS as u32);
+    let built = leaflet_rows_under(db_dir.path());
+    assert!(built.contains(&(full + 1)), "{built:?}");
+}

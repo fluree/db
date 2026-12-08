@@ -1016,7 +1016,19 @@ fn holds(patterns: &[Pattern], is: &dyn Fn(&Pattern) -> bool) -> bool {
                     holds(&sq.patterns, is) || modifiers_hold(&sq.grouping, &sq.order_binds, is)
                 }
                 Pattern::EdgeAnnotation { body, .. } => holds(body, is),
-                _ => false,
+                // Runs at its endpoint, which the rewrite leaves as written.
+                Pattern::Service(_) => false,
+                Pattern::Triple(_)
+                | Pattern::ListView(_)
+                | Pattern::Values { .. }
+                | Pattern::PropertyPath(_)
+                | Pattern::TermComponents(_)
+                | Pattern::ShortestPath(_)
+                | Pattern::IndexSearch(_)
+                | Pattern::VectorSearch(_)
+                | Pattern::R2rml(_)
+                | Pattern::GeoSearch(_)
+                | Pattern::S2Search(_) => false,
             }
     })
 }

@@ -275,6 +275,15 @@ pub enum ApiError {
         control: &'static str,
     },
 
+    /// Reasoning a query asks for that its request may not have: a mode,
+    /// `rules` or a `rulesFrom` where the ledger's config or the application's
+    /// `Force` wrapper fixes the request's reasoning, or rules or another
+    /// reasoning input (`ontology`, `reasoningTime`, `reasoningBudget`) under a
+    /// view policy. The message names what was asked for, why it is refused
+    /// and the way past it.
+    #[error("Reasoning refused: {0}")]
+    ReasoningRefused(String),
+
     /// Faults in a ledger's stored config graph.
     ///
     /// Distinct from [`Config`](Self::Config), which covers configuration the
@@ -795,6 +804,7 @@ impl ApiError {
             | ApiError::Batch(_)
             | ApiError::Config(_)
             | ApiError::PolicyOverrideRefused { .. }
+            | ApiError::ReasoningRefused(_)
             | ApiError::Sparql { .. }
             | ApiError::SparqlLower(_)
             | ApiError::Cypher { .. }
@@ -1024,6 +1034,7 @@ impl ApiError {
 
             ApiError::AwaitTNotReached { .. } => errors::READ_AFTER_WRITE_TIMEOUT,
             ApiError::ReasoningIndexNotReady { .. } => errors::REASONING_INDEX_NOT_READY,
+            ApiError::ReasoningRefused(_) => errors::REASONING_REFUSED,
             ApiError::StorageAccessDenied { .. } => errors::STORAGE_ACCESS_DENIED,
             ApiError::CatalogCredentialsNotVended { .. } => errors::CATALOG_CREDENTIALS_NOT_VENDED,
             ApiError::Query(e) => match e {
@@ -1307,7 +1318,7 @@ mod tests {
     /// Distinct `ApiError` variants `every_variant` must cover. Adding a
     /// variant breaks the match in `every_variant`; give it a row there and
     /// count it here.
-    const VARIANTS: usize = 54
+    const VARIANTS: usize = 55
         + cfg!(feature = "vector") as usize
         + cfg!(feature = "credential") as usize
         + 2 * cfg!(feature = "iceberg") as usize;
@@ -1846,6 +1857,11 @@ mod tests {
                 BAD_REQUEST,
             ),
             (
+                ApiError::ReasoningRefused("rulesFrom under a view policy".into()),
+                400,
+                REASONING_REFUSED,
+            ),
+            (
                 ApiError::Query(QE::MemoryBudgetExceeded {
                     used_bytes: 2,
                     budget_bytes: 1,
@@ -1876,6 +1892,7 @@ mod tests {
                 | ApiError::Json(_)
                 | ApiError::Config(_)
                 | ApiError::PolicyOverrideRefused { .. }
+                | ApiError::ReasoningRefused(_)
                 | ApiError::LedgerConfig(_)
                 | ApiError::ConfigUnavailable(_)
                 | ApiError::MaterializeMemoryBudget { .. }

@@ -57,8 +57,8 @@ use crate::eval::PreparedBoolExpression;
 use crate::execute::build_where_operators_seeded;
 use crate::fast_path_common::{
     classify_predicates_under_policy, leaf_entries_for_predicate, policy_lane_for_predicate,
-    subject_probe_lane_plan, try_normalize_pred_sid, LaneOutput, PredicateFastPath, ProbeLanePlan,
-    ProbeOps, POLICY_PREDICATE_SCAN_SITE,
+    post_walk_lane_plan, subject_probe_lane_plan, try_normalize_pred_sid, LaneOutput,
+    PredicateFastPath, ProbeLanePlan, ProbeOps, SharedOverlayOps, POLICY_PREDICATE_SCAN_SITE,
 };
 use crate::group_aggregate::{binding_to_group_key_normalized, GroupKeyOwned};
 use crate::ir::triple::{Ref, Term, TriplePattern};
@@ -73,8 +73,10 @@ use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_binary_index::format::column_block::ColumnId;
+use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::read_ordered_key_v2;
 use fluree_db_binary_index::read::column_types::{ColumnData, ColumnProjection, ColumnSet};
+use fluree_db_binary_index::read::types::OverlayOp;
 use fluree_db_binary_index::{BinaryIndexStore, ColumnBatch, RunSortOrder};
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::{FlakeValue, GraphId, ObjKey, ObjKind, ObjectBounds};
@@ -401,6 +403,106 @@ fn key_bounds(envelope: &Envelope, kind: DecodeKind) -> Option<(u64, u64)> {
     }
 }
 
+/// One numeric type's novelty on the walked predicate: the resolved ops a
+/// walk reconciles its rows of that type against.
+struct WalkNovelty {
+    o_type: u16,
+    ops: SharedOverlayOps,
+    /// The type's ops within `ops`, in `(o_key, o_i, s_id)` order as the
+    /// walked rows are.
+    run: std::ops::Range<usize>,
+    /// The ops of the run a walked row stood in for.
+    consumed: Vec<bool>,
+    /// The ops, within the run, whose key the envelope can select: the most
+    /// the walk can add.
+    in_range: std::ops::Range<usize>,
+    /// The ops, within the run, of the last key asked about; walked rows
+    /// arrive in key runs.
+    window: Option<(u64, std::ops::Range<usize>)>,
+}
+
+impl WalkNovelty {
+    /// The predicate's novelty by numeric type, from its POST-ordered
+    /// resolved `ops`. `None` when the envelope has no key range for a type
+    /// the ops hold (a big number is not keyed inline), which the walk
+    /// leaves to the probes.
+    fn of(ops: &SharedOverlayOps, envelope: &Envelope) -> Option<Vec<Self>> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < ops.len() {
+            let ot = ops[start].o_type;
+            let run = start..start + ops[start..].partition_point(|o| o.o_type == ot);
+            start = run.end;
+            let o_type = OType::from_u16(ot);
+            if !walkable_numeric(o_type) {
+                continue;
+            }
+            // A float's key orders its stored double, so every key is asked
+            // and the filter decides, as for a walked float row.
+            let (lo, hi) = if o_type == OType::XSD_FLOAT {
+                (u64::MIN, u64::MAX)
+            } else {
+                key_bounds(envelope, o_type.decode_kind())?
+            };
+            let typed = &ops[run.clone()];
+            let first = typed.partition_point(|o| o.o_key < lo);
+            let in_range = first..first + typed[first..].partition_point(|o| o.o_key <= hi);
+            out.push(Self {
+                o_type: ot,
+                ops: Arc::clone(ops),
+                consumed: vec![false; run.len()],
+                run,
+                in_range,
+                window: None,
+            });
+        }
+        Some(out)
+    }
+
+    fn typed(&self) -> &[OverlayOp] {
+        &self.ops[self.run.clone()]
+    }
+
+    /// Whether novelty retracts the walked row `row` of `batch`, whose key
+    /// is `o_key`. An op on the row is not one to add afterwards.
+    fn drops(&mut self, batch: &ColumnBatch, row: usize, o_key: u64) -> bool {
+        let window = match &self.window {
+            Some((key, window)) if *key == o_key => window.clone(),
+            _ => {
+                let typed = self.typed();
+                let first = typed.partition_point(|o| o.o_key < o_key);
+                let window = first..first + typed[first..].partition_point(|o| o.o_key == o_key);
+                self.window = Some((o_key, window.clone()));
+                window
+            }
+        };
+        if window.is_empty() {
+            return false;
+        }
+        let fact = (batch.o_i.get_or(row, LIST_INDEX_NONE), batch.s_id.get(row));
+        let win = &self.typed()[window.clone()];
+        let pos = win.partition_point(|o| (o.o_i, o.s_id) < fact);
+        match win.get(pos) {
+            Some(op) if (op.o_i, op.s_id) == fact => {
+                let retracted = !op.op;
+                self.consumed[window.start + pos] = true;
+                retracted
+            }
+            _ => false,
+        }
+    }
+
+    /// The `(s_id, o_key)` novelty asserts in the envelope's key range that
+    /// no walked row stood in for.
+    fn added(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let typed = self.typed();
+        self.in_range
+            .clone()
+            .filter(move |i| typed[*i].op && !self.consumed[*i])
+            .map(move |i| (typed[i].s_id, typed[i].o_key))
+    }
+}
+
 /// A leaflet's in-range rows, located by the walk's first pass and collected
 /// by its second once the total is known to be within the cap.
 struct WalkedLeaflet {
@@ -651,7 +753,6 @@ impl RangeSemiJoinOperator {
         };
         if ctx.is_multi_ledger()
             || ctx.is_history_range()
-            || !ctx.overlay_free_single_graph()
             || ctx.to_t < store.max_t()
             || store.is_pooled(ctx.binary_g_id)
         {
@@ -676,8 +777,20 @@ impl RangeSemiJoinOperator {
             PredicateFastPath::Empty => return empty(),
             PredicateFastPath::Decline => return Ok(WalkOutcome::Declined),
         }
+        // With novelty on the predicate, the walk reconciles its rows against
+        // the predicate's resolved ops: a retracted row is skipped and an
+        // asserted one added.
+        let mut novelty = match post_walk_lane_plan(ctx, store, &pred_sid, LaneOutput::Encoded)? {
+            ProbeLanePlan::Clean => Vec::new(),
+            ProbeLanePlan::Merge(ops) => match WalkNovelty::of(&ops, envelope) {
+                Some(novelty) => novelty,
+                None => return Ok(WalkOutcome::Declined),
+            },
+            ProbeLanePlan::Decline => return Ok(WalkOutcome::Declined),
+        };
         let g_id = ctx.binary_g_id;
-        // Overlay-free and the predicate is not in the index: nothing can match.
+        // No novelty on the predicate and it is not in the index: nothing can
+        // match.
         let Some(p_id) = store.sid_to_p_id(&pred_sid) else {
             return empty();
         };
@@ -690,11 +803,13 @@ impl RangeSemiJoinOperator {
         let mixed = narrow
             .union(ColumnSet::single(ColumnId::OType))
             .union(ColumnSet::single(ColumnId::PId));
+        // A row is reconciled by its whole identity, list index included.
+        let reconciled = ColumnSet::single(ColumnId::OI);
         let cap = walk_row_floor().max(WALK_ROWS_PER_DRIVING_ROW * self.probed_rows);
 
         // Pass 1: locate the in-range rows per leaflet and count them.
         let mut leaflets: Vec<WalkedLeaflet> = Vec::new();
-        let mut total = 0usize;
+        let mut total: usize = novelty.iter().map(|n| n.in_range.len()).sum();
         for leaf_entry in leaf_entries_for_predicate(store, g_id, RunSortOrder::Post, p_id) {
             ctx.check_cancelled()?;
             let leaf = prepare_leaf_for_scan(store, leaf_entry, false)?;
@@ -738,8 +853,17 @@ impl RangeSemiJoinOperator {
                     }
                     _ => None,
                 };
+                let touched = match key_range {
+                    Some((ot, _, _)) => novelty.iter().any(|n| n.o_type == ot),
+                    None => !novelty.is_empty(),
+                };
+                let output = if key_range.is_some() { narrow } else { mixed };
                 let proj = ColumnProjection {
-                    output: if key_range.is_some() { narrow } else { mixed },
+                    output: if touched {
+                        output.union(reconciled)
+                    } else {
+                        output
+                    },
                     internal: ColumnSet::EMPTY,
                 };
                 let batch = leaf.load_leaflet(store, leaflet_idx, &proj, None, &ctx.tracker)?;
@@ -795,8 +919,14 @@ impl RangeSemiJoinOperator {
             match leaflet.keyed {
                 Some((ot, start, end)) => {
                     let kind = OType::from_u16(ot).decode_kind();
+                    let mut novelty = novelty.iter_mut().find(|n| n.o_type == ot);
                     for row in start..end {
                         let o_key = batch.o_key.get(row);
+                        if let Some(novelty) = novelty.as_deref_mut() {
+                            if novelty.drops(batch, row, o_key) {
+                                continue;
+                            }
+                        }
                         let value = match kind {
                             DecodeKind::I64 => WalkValue::Int(ObjKey::from_u64(o_key).decode_i64()),
                             DecodeKind::F64 => {
@@ -822,6 +952,11 @@ impl RangeSemiJoinOperator {
                             continue;
                         }
                         let o_key = batch.o_key.get(row);
+                        if let Some(novelty) = novelty.iter_mut().find(|n| n.o_type == ot) {
+                            if novelty.drops(batch, row, o_key) {
+                                continue;
+                            }
+                        }
                         let val = store.decode_value_v3(ot, o_key, p_id, g_id).map_err(|e| {
                             QueryError::Internal(format!("decode_value_v3 (range walk): {e}"))
                         })?;
@@ -841,6 +976,27 @@ impl RangeSemiJoinOperator {
                         rows += 1;
                     }
                 }
+            }
+        }
+        // The values novelty asserts and no walked row stood in for.
+        for novelty in &novelty {
+            let o_type = OType::from_u16(novelty.o_type);
+            for (s_id, o_key) in novelty.added() {
+                let value = match o_type.decode_kind() {
+                    DecodeKind::I64 => WalkValue::Int(ObjKey::from_u64(o_key).decode_i64()),
+                    DecodeKind::F64 if o_type != OType::XSD_FLOAT => {
+                        WalkValue::Float(ObjKey::from_u64(o_key).decode_f64())
+                    }
+                    _ => WalkValue::Other(Box::new(decoded_binding(
+                        store,
+                        g_id,
+                        p_id,
+                        novelty.o_type,
+                        o_key,
+                    )?)),
+                };
+                values.push(GroupKeyOwned::Sid(s_id), value);
+                rows += 1;
             }
         }
         tracing::debug!(

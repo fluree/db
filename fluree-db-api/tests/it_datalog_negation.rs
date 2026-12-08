@@ -463,7 +463,7 @@ async fn a_capped_owl_closure_fails_a_negating_program() {
         .expect_err("the negation would read an incomplete closure");
     let message = err.to_string();
     assert!(
-        message.contains("OWL 2 RL") && message.contains("ex:topRule"),
+        message.contains("OWL 2 RL") && message.contains("http://example.org/topRule"),
         "{message}"
     );
 }
@@ -566,7 +566,7 @@ fn staffing_query(reasoning: Value, rules: Vec<Value>, classes: &[&str]) -> Valu
 
 fn assert_refused_under(message: &str, mode: &str) {
     assert!(
-        message.contains("ex:contractorRule")
+        message.contains("http://example.org/contractorRule")
             && message.contains("negation")
             && message.contains(&format!("{mode} reasoning is on without owl2rl")),
         "{message}"

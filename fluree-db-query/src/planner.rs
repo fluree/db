@@ -2107,9 +2107,18 @@ pub(crate) fn must_bind_vars(pattern: &Pattern, bind_targets: BindTargets) -> Ha
             BindTargets::Bound => HashSet::from([*var]),
             BindTargets::MayBeUnbound => HashSet::new(),
         },
-        // Triples, property paths, UNWIND, search adapters: every solution
-        // they emit carries their produced vars.
-        other => other.produced_vars().into_iter().collect(),
+        // Every solution these emit carries their produced vars.
+        Pattern::Triple(_)
+        | Pattern::ListView(_)
+        | Pattern::Unwind { .. }
+        | Pattern::PropertyPath(_)
+        | Pattern::TermComponents(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_) => pattern.produced_vars().into_iter().collect(),
     }
 }
 
@@ -2158,7 +2167,22 @@ fn left_join_introduced_vars(pattern: &Pattern, out: &mut HashSet<VarId>) {
                 left_join_introduced_vars(p, out);
             }
         }
-        _ => {}
+        // These bind nothing in the enclosing pipeline, whatever they hold.
+        Pattern::Filter(_) | Pattern::Minus(_) | Pattern::Exists(_) | Pattern::NotExists(_) => {}
+        // No pattern list inside.
+        Pattern::Triple(_)
+        | Pattern::ListView(_)
+        | Pattern::Bind { .. }
+        | Pattern::Unwind { .. }
+        | Pattern::Values { .. }
+        | Pattern::PropertyPath(_)
+        | Pattern::TermComponents(_)
+        | Pattern::ShortestPath(_)
+        | Pattern::IndexSearch(_)
+        | Pattern::VectorSearch(_)
+        | Pattern::R2rml(_)
+        | Pattern::GeoSearch(_)
+        | Pattern::S2Search(_) => {}
     }
 }
 

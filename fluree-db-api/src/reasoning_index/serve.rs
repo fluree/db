@@ -430,6 +430,7 @@ pub(crate) fn generation_view(base: &GraphDb, generation: &LedgerState) -> Graph
     let mut view = base.clone();
     view.t = generation.t;
     view.commit_id = generation.commit_id;
+    view.commit_t = generation.commit_t;
     view.snapshot = generation.snapshot;
     view.overlay = generation.overlay;
     view.novelty = generation.novelty;

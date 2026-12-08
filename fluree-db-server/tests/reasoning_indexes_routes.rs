@@ -211,8 +211,9 @@ async fn a_restricted_query_is_served_from_an_index() {
         "select": "?n",
         "where": {"@id": "?s", "ex:name": "?n"},
         "reasoning": "datalog",
-        "reasoningBudget": {"maxFacts": 1},
-        "reasoningFreshness": "exact",
+        // Only an index answers: a caller under a view policy may not cap the
+        // query-time closure with a budget, and `strict` never computes one.
+        "reasoningFreshness": "strict",
         "opts": {
             "meta": true,
             "default-allow": true,

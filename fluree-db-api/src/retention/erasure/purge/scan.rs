@@ -7,18 +7,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
-use fluree_db_binary_index::format::stats_store::{StatsEntry, StoreObject};
 use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
-use fluree_db_core::value_counts::{ValueCounts, ValueState};
-use fluree_db_core::{
-    load_commit_by_id, range, ContentId, ContentStore, FlakeValue, IndexType, RangeMatch,
-    RangeOptions, RangeTest,
-};
+use fluree_db_core::{load_commit_by_id, ContentId, ContentStore, FlakeValue};
 use fluree_db_nameservice::NsRecord;
 use serde::{Deserialize, Serialize};
 
-use super::erase::{indexed_record, Indexed};
+use super::structures::{IndexStructure, Reading, Reported, Residue};
 use super::{Captured, PurgePlan};
 use crate::retention::state::{FactKey, Schedule};
 use crate::{ApiError, Fluree, Result};
@@ -187,98 +181,52 @@ impl Fluree {
             .map(|(address, _)| address)
             .collect();
 
-        // Each live holder's index: no erased occurrence, and in its
-        // dictionaries no captured value that nothing still uses.
+        // Each live holder's index, structure by structure.
+        let unused_strings: Vec<&str> = erased_strings
+            .difference(&strings_in_use)
+            .map(String::as_str)
+            .collect();
         let mut indexed = BTreeSet::new();
         let mut dictionary = BTreeSet::new();
         let mut statistics = BTreeSet::new();
         for (record, store, live) in &holders {
-            if !live || record.index_head_id.is_none() {
+            let (true, Some(root_id)) = (*live, record.index_head_id.as_ref()) else {
                 continue;
-            }
+            };
             let state = self
                 .load_queryable_state_with_store(store.clone(), record.clone())
                 .await?;
-            let snapshot = &state.snapshot;
             let own = self
                 .captured_on(store.as_ref(), record.commit_head_id.as_ref(), captured)
                 .await?;
-            // Each erased assertion, as of when it was made: an index holding
-            // its history replays it there.
-            for c in own.iter().filter(|c| c.flake.op) {
-                let g_id = match &c.flake.g {
-                    None => 0,
-                    Some(g) => match snapshot
-                        .decode_sid(g)
-                        .and_then(|iri| snapshot.graph_registry.assigned_graph_id(&iri))
-                    {
-                        Some(g_id) => g_id,
-                        None => continue,
-                    },
-                };
-                let found = range(
-                    snapshot,
-                    g_id,
-                    IndexType::Spot,
-                    RangeTest::Eq,
-                    RangeMatch::subject_predicate(c.flake.s.clone(), c.flake.p.clone()),
-                    RangeOptions {
-                        to_t: Some(c.flake.t),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                let key = FactKey::of(&c.flake);
-                if found.iter().any(|f| FactKey::of(f) == key) {
-                    indexed.insert(record.ledger_id.to_string());
-                }
-            }
-            let content = store;
-            let Some(store) = state
-                .binary_store
-                .as_ref()
-                .and_then(|te| te.0.downcast_ref::<BinaryIndexStore>())
-            else {
-                continue;
+            let root_bytes = store.get(root_id).await?;
+            let root = IndexRoot::decode(&root_bytes)
+                .map_err(|e| ApiError::internal(format!("index root {root_id}: {e}")))?;
+            let reading = Reading {
+                snapshot: &state.snapshot,
+                index: state
+                    .binary_store
+                    .as_ref()
+                    .and_then(|te| te.0.downcast_ref::<BinaryIndexStore>()),
+                content: store.as_ref(),
+                root: &root,
+                current_format: fluree_db_binary_index::format::index_root::is_current_format(
+                    &root_bytes,
+                ),
+                erased: &own,
+                in_use: &property_values_in_use,
+                unused_strings: &unused_strings,
             };
-            // Each erased value whose key is the value, and whether a
-            // surviving occurrence of its property still uses it.
-            let mut erased_keys: Vec<(RunRecordV2, bool)> = Vec::new();
-            for c in own.as_slice() {
-                if let Indexed::At(r) = indexed_record(snapshot, store, &c.flake)? {
-                    if ValueCounts::key_is_value(r.o_type) {
-                        let used = property_values_in_use
-                            .contains(&(c.flake.p.clone(), c.flake.o.clone()));
-                        erased_keys.push((r, used));
-                    }
+            for structure in IndexStructure::present_in(&root) {
+                if structure.residue(&reading).await? != Residue::Found {
+                    continue;
                 }
-            }
-            // Each class an erased type named that no surviving type names.
-            let erased_classes: Vec<fluree_db_core::Sid> = own
-                .iter()
-                .filter(|c| fluree_db_core::is_rdf_type(&c.flake.p))
-                .filter(|c| {
-                    !property_values_in_use.contains(&(c.flake.p.clone(), c.flake.o.clone()))
-                })
-                .filter_map(|c| match &c.flake.o {
-                    FlakeValue::Ref(class) => Some(class.clone()),
-                    _ => None,
-                })
-                .collect();
-            if let Some(root_id) = record.index_head_id.as_ref() {
-                if counts_an_erased_value(content.as_ref(), root_id, &erased_keys).await?
-                    || names_an_erased_class(content.as_ref(), root_id, &erased_classes).await?
-                {
-                    statistics.insert(record.ledger_id.to_string());
-                }
-            }
-            for string in erased_strings.difference(&strings_in_use) {
-                let held = store
-                    .find_string_id(string)
-                    .map_err(|e| ApiError::internal(format!("dictionary lookup: {e}")))?;
-                if held.is_some() {
-                    dictionary.insert(record.ledger_id.to_string());
-                }
+                let holders = match structure.reported_as() {
+                    Reported::Indexed => &mut indexed,
+                    Reported::Dictionary => &mut dictionary,
+                    Reported::Statistics => &mut statistics,
+                };
+                holders.insert(record.ledger_id.to_string());
             }
         }
         Ok(PurgeScan {
@@ -296,118 +244,4 @@ impl Fluree {
             in_use: in_use.len(),
         })
     }
-}
-
-/// Whether the class statistics of the index at `root_id` still name one of
-/// `erased`, as a class or a reference target: in the root's own class
-/// tables, or in any class object the root reaches, a tombstone included.
-async fn names_an_erased_class(
-    content: &dyn ContentStore,
-    root_id: &ContentId,
-    erased: &[fluree_db_core::Sid],
-) -> Result<bool> {
-    use fluree_db_binary_index::format::class_store::ClassObject;
-    use fluree_db_core::index_stats::ClassStatEntry;
-    if erased.is_empty() {
-        return Ok(false);
-    }
-    let bytes = content.get(root_id).await?;
-    if !fluree_db_binary_index::format::index_root::is_current_format(&bytes) {
-        return Ok(false);
-    }
-    let root = IndexRoot::decode(&bytes)
-        .map_err(|e| ApiError::internal(format!("index root {root_id}: {e}")))?;
-    let names = |entry: &ClassStatEntry| {
-        erased.contains(&entry.class_sid)
-            || entry
-                .properties
-                .iter()
-                .flat_map(|p| &p.ref_classes)
-                .any(|r| erased.contains(&r.class_sid))
-    };
-    if let Some(stats) = &root.stats {
-        let inline = stats
-            .classes
-            .iter()
-            .flatten()
-            .chain(stats.per_graph_classes().flat_map(|(_, c)| c));
-        if inline.into_iter().any(&names) {
-            return Ok(true);
-        }
-    }
-    for cid in root
-        .class_store
-        .iter()
-        .flat_map(fluree_db_binary_index::ClassStoreRefs::cids)
-    {
-        let object = ClassObject::decode(&content.get(cid).await?)
-            .map_err(|e| ApiError::internal(format!("class object {cid}: {e}")))?;
-        if object.records.iter().any(|r| names(&r.entry)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether the statistics store of the index at `root_id` may still count
-/// one of `erased`: a base segment's copy of its entry that the hot object
-/// shadows (a table or summary there may include it), or, when no surviving
-/// occurrence of its property uses the value (the `bool`), a table holding
-/// its key.
-async fn counts_an_erased_value(
-    content: &dyn ContentStore,
-    root_id: &ContentId,
-    erased: &[(RunRecordV2, bool)],
-) -> Result<bool> {
-    if erased.is_empty() {
-        return Ok(false);
-    }
-    let bytes = content.get(root_id).await?;
-    // A v4 index has no statistics store.
-    if !fluree_db_binary_index::format::index_root::is_current_format(&bytes) {
-        return Ok(false);
-    }
-    let root = IndexRoot::decode(&bytes)
-        .map_err(|e| ApiError::internal(format!("index root {root_id}: {e}")))?;
-    let Some(refs) = root.stats_store else {
-        return Ok(false);
-    };
-    let decode = |cid: &ContentId, bytes: &[u8]| {
-        StoreObject::decode(bytes)
-            .map_err(|e| ApiError::internal(format!("statistics object {cid}: {e}")))
-    };
-    let holds = |entry: &StatsEntry| {
-        let key = (entry.summary.key.g_id, entry.summary.key.p_id);
-        let ValueState::Exact(table) = &entry.summary.values else {
-            return false;
-        };
-        erased.iter().any(|(r, used)| {
-            !used && (r.g_id, r.p_id) == key && table.count_of(r.o_type, r.o_key) > 0
-        })
-    };
-    let keys: HashSet<(u32, u32)> = erased.iter().map(|(r, _)| (r.g_id, r.p_id)).collect();
-    let mut hot_keys = HashSet::new();
-    if let Some(hot) = &refs.hot {
-        for entry in decode(hot, &content.get(hot).await?)?.entries {
-            if holds(&entry) {
-                return Ok(true);
-            }
-            hot_keys.insert((entry.summary.key.g_id, entry.summary.key.p_id));
-        }
-    }
-    for segment in &refs.segments {
-        for entry in decode(&segment.cid, &content.get(&segment.cid).await?)?.entries {
-            let key = (entry.summary.key.g_id, entry.summary.key.p_id);
-            if !keys.contains(&key) {
-                continue;
-            }
-            let shadowed = hot_keys.contains(&key)
-                && (entry.summary.integers.is_some()
-                    || matches!(entry.summary.values, ValueState::Exact(_)));
-            if shadowed || holds(&entry) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }

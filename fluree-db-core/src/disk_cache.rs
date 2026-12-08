@@ -909,9 +909,12 @@ impl DiskArtifactCache {
         // Only a write that creates the entry (or replaces an empty one)
         // registers: a registered write keeps an eviction of its path away for
         // its whole run. One that races another to create it is still caught
-        // by `write_atomic`.
+        // by `write_atomic`. An entry larger than the whole budget is not
+        // kept: room for it would cost every other entry and still not be
+        // enough.
         if self.budget_bytes == 0
             || bytes.is_empty()
+            || bytes.len() as u64 > self.budget_bytes
             || fs::metadata(target).is_ok_and(|meta| meta.len() > 0)
         {
             return;
@@ -1456,6 +1459,18 @@ mod tests {
 
         cache.best_effort_write(&target, b"data");
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn an_entry_larger_than_the_budget_is_not_kept_and_evicts_nothing() {
+        let dir = temp_cache_dir("over-budget");
+        let cache = DiskArtifactCache::with_budget(dir.clone(), 500);
+        cache.best_effort_write(&dir.join("kept.leaf"), &[0u8; 300]);
+
+        cache.best_effort_write(&dir.join("too-large.leaf"), &[0u8; 501]);
+        assert!(!dir.join("too-large.leaf").exists());
+        assert!(dir.join("kept.leaf").exists());
+        assert_eq!(cache.current_bytes().unwrap(), 300);
     }
 
     #[test]

@@ -31,7 +31,7 @@
 //!   recreate of M.
 
 use super::types::{ResolutionKey, ResolvedGraph};
-use fluree_db_core::InstanceId;
+use fluree_db_core::{ContentId, InstanceId, LedgerId};
 // moka's eviction clock reads std::time::Instant at cache construction, which
 // aborts on wasm32-unknown-unknown; use core's clock-free LRU stand-in there.
 #[cfg(target_arch = "wasm32")]
@@ -59,7 +59,18 @@ pub(crate) type GovernanceKey = (Option<InstanceId>, ResolutionKey);
 #[derive(Debug)]
 pub struct GovernanceCache {
     inner: Cache<GovernanceKey, Arc<ResolvedGraph>>,
+    /// See [`ViewVerdictKey`].
+    view_verdicts: Cache<ViewVerdictKey, bool>,
 }
+
+/// Whether a request's policy gives an unrestricted view of a ledger at a
+/// commit: the ledger, the commit, and the policy inputs by content
+/// (`ViewGovernance::digest`). A commit's config and policies never change,
+/// so neither does the answer, and a request that reads the rules of a
+/// ledger at a past commit does not open the ledger there to ask again. A
+/// policy read from another ledger moves with that ledger, so an answer that
+/// read one is not kept.
+pub(crate) type ViewVerdictKey = (LedgerId, ContentId, [u8; 32]);
 
 impl GovernanceCache {
     /// Build a cache with the default capacity.
@@ -73,7 +84,18 @@ impl GovernanceCache {
     pub fn with_capacity(max_entries: u64) -> Self {
         Self {
             inner: Cache::builder().max_capacity(max_entries).build(),
+            view_verdicts: Cache::builder().max_capacity(max_entries).build(),
         }
+    }
+
+    /// Whether the keyed policy inputs give an unrestricted view, if known.
+    pub(crate) fn unrestricted_view(&self, key: &ViewVerdictKey) -> Option<bool> {
+        self.view_verdicts.get(key)
+    }
+
+    /// Record whether the keyed policy inputs give an unrestricted view.
+    pub(crate) fn record_view(&self, key: ViewVerdictKey, unrestricted: bool) {
+        self.view_verdicts.insert(key, unrestricted);
     }
 
     /// Look up a resolved artifact. Returns `Some(Arc)` on hit; the

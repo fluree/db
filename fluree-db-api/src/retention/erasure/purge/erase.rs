@@ -3,14 +3,14 @@
 
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 use fluree_db_binary_index::{BinaryIndexStore, IndexRoot};
-use fluree_db_core::o_type::{DecodeKind, OType};
-use fluree_db_core::{ContentStore as _, Flake, FlakeValue, LedgerSnapshot, SubjectId};
+use fluree_db_core::{ContentStore as _, Flake, FlakeValue, GraphId, LedgerSnapshot, SubjectId};
 use fluree_db_indexer::{
     erase_index_events, incremental_index_erasing, ErasedEvent, IndexErasure, IndexerConfig,
 };
 use fluree_db_nameservice::NsRecord;
 use fluree_db_query::binary_scan::encode_stored_object;
 
+use super::structures::IndexStructure;
 use super::Captured;
 use crate::{ApiError, Fluree, Result};
 
@@ -23,9 +23,9 @@ pub(crate) enum Erased {
     /// rewritten; a current row went as a retraction would take it, by an
     /// incremental build.
     Leafwise,
-    /// A value lives in a store leaf by leaf erasure does not rewrite: a
-    /// numeric, vector, geometry or full-text arena, a triple term, or the
-    /// pooled tree.
+    /// A structure erasing leaf by leaf does not rewrite keeps a copy of
+    /// an event (see [`IndexStructure`]), or the index is of an earlier
+    /// format.
     NeedsRebuild,
 }
 
@@ -127,14 +127,14 @@ impl Fluree {
         }
         let root = IndexRoot::decode(&root_bytes)
             .map_err(|e| ApiError::internal(format!("index root {root_id}: {e}")))?;
-        let records = erasure
+        let outlasting = erasure
             .events
             .iter()
             .map(|e| &e.record)
-            .chain(&erasure.current);
-        if records.into_iter().any(|r| {
-            !leafwise(&root, r) || counted_in_a_segment(&root, r) || named_in_class_family(&root, r)
-        }) {
+            .chain(&erasure.current)
+            .find_map(|r| IndexStructure::outlasting_leafwise(&root, r));
+        if let Some(structure) = outlasting {
+            tracing::debug!(ledger = %record.ledger_id, ?structure, "erasure: leaf by leaf would leave a copy, rebuilding");
             return Ok(Erased::NeedsRebuild);
         }
         let built = match erasure.current.is_empty() {
@@ -223,74 +223,6 @@ impl Fluree {
     }
 }
 
-/// Whether `event` lives only in leaves, their history and the string
-/// dictionary, which leaf by leaf erasure rewrites.
-fn leafwise(root: &IndexRoot, event: &RunRecordV2) -> bool {
-    // The pooled tree holds many graphs, and an erasure's history drop is
-    // per graph.
-    if root.pool.as_ref().is_some_and(|p| p.contains(event.g_id)) {
-        return false;
-    }
-    let o_type = OType::from_u16(event.o_type);
-    let full_text = o_type == OType::FULLTEXT
-        || root
-            .graph_arenas
-            .iter()
-            .any(|ga| ga.g_id == event.g_id && ga.fulltext.iter().any(|f| f.p_id == event.p_id));
-    let spatial = root
-        .graph_arenas
-        .iter()
-        .any(|ga| ga.g_id == event.g_id && ga.spatial.iter().any(|s| s.p_id == event.p_id));
-    match o_type.decode_kind() {
-        DecodeKind::NumBigArena
-        | DecodeKind::VectorArena
-        | DecodeKind::SpatialArena
-        | DecodeKind::TripleTermDict => false,
-        // A triple term may name the string, a full-text arena indexes it,
-        // and a spatial arena keeps a geometry's text.
-        _ if o_type.is_string_keyed() => root.term_dict.is_none() && !full_text && !spatial,
-        _ => true,
-    }
-}
-
-/// Whether a base segment of `root`'s statistics store may count `event`'s
-/// value: a value whose key is the value, in a table or an integer summary
-/// of its `(graph, property)` entry. A segment keeps an entry's earlier copy,
-/// shadowed by the hot object, until compaction rewrites it, and erasing
-/// leaf by leaf rewrites no segment; a rebuild writes the store afresh.
-fn counted_in_a_segment(root: &IndexRoot, event: &RunRecordV2) -> bool {
-    if !fluree_db_core::value_counts::ValueCounts::key_is_value(event.o_type) {
-        return false;
-    }
-    let Some(store) = &root.stats_store else {
-        return false;
-    };
-    let key = (event.g_id, event.p_id);
-    // The last segment starting at or before the key owns it, the first
-    // from the start of the key space, and holds it only up to its last.
-    let owner = store
-        .segments
-        .iter()
-        .rposition(|s| s.first <= key)
-        .or((!store.segments.is_empty()).then_some(0));
-    owner.is_some_and(|i| key <= store.segments[i].last)
-}
-
-/// Whether `event` types its subject while `root` keeps its class tables
-/// in the statistics store's class family. Erasing it leaf by leaf writes
-/// the class's changed record, or a tombstone, to the hot object, both
-/// naming the class, and leaves a base segment's earlier copy as it was; a
-/// rebuild writes the family afresh from what is left.
-fn named_in_class_family(root: &IndexRoot, event: &RunRecordV2) -> bool {
-    root.class_store.is_some()
-        && root
-            .predicate_sids
-            .get(event.p_id as usize)
-            .is_some_and(|(ns, name)| {
-                fluree_db_core::is_rdf_type(&fluree_db_core::Sid::new(*ns, name))
-            })
-}
-
 /// Where `flake` is in an index.
 pub(super) enum Indexed {
     At(RunRecordV2),
@@ -300,21 +232,54 @@ pub(super) enum Indexed {
     Unknown,
 }
 
+/// The id `snapshot`'s index gives `flake`'s graph, if it holds the graph.
+pub(super) fn graph_id(snapshot: &LedgerSnapshot, flake: &Flake) -> Option<GraphId> {
+    match &flake.g {
+        None => Some(0),
+        Some(g) => snapshot
+            .decode_sid(g)
+            .and_then(|iri| snapshot.graph_registry.assigned_graph_id(&iri)),
+    }
+}
+
+/// Whether `value` is kept where no key finds it, so that failing to encode
+/// it does not show the index holds none of it.
+fn kept_without_a_key(value: &FlakeValue) -> bool {
+    match value {
+        FlakeValue::Vector(_)
+        | FlakeValue::BigInt(_)
+        | FlakeValue::Decimal(_)
+        | FlakeValue::GeoPoint(_)
+        | FlakeValue::TripleTerm(_) => true,
+        FlakeValue::Ref(_)
+        | FlakeValue::Boolean(_)
+        | FlakeValue::Long(_)
+        | FlakeValue::Double(_)
+        | FlakeValue::DateTime(_)
+        | FlakeValue::Date(_)
+        | FlakeValue::Time(_)
+        | FlakeValue::GYear(_)
+        | FlakeValue::GYearMonth(_)
+        | FlakeValue::GMonth(_)
+        | FlakeValue::GDay(_)
+        | FlakeValue::GMonthDay(_)
+        | FlakeValue::YearMonthDuration(_)
+        | FlakeValue::DayTimeDuration(_)
+        | FlakeValue::Duration(_)
+        | FlakeValue::String(_)
+        | FlakeValue::Json(_)
+        | FlakeValue::Null => false,
+    }
+}
+
 /// `flake` in `index`'s ids.
 pub(super) fn indexed_record(
     snapshot: &LedgerSnapshot,
     index: &BinaryIndexStore,
     flake: &Flake,
 ) -> Result<Indexed> {
-    let g_id = match &flake.g {
-        None => 0,
-        Some(g) => match snapshot
-            .decode_sid(g)
-            .and_then(|iri| snapshot.graph_registry.assigned_graph_id(&iri))
-        {
-            Some(g_id) => g_id,
-            None => return Ok(Indexed::Absent),
-        },
+    let Some(g_id) = graph_id(snapshot, flake) else {
+        return Ok(Indexed::Absent);
     };
     let Some(s_id) = index
         .find_subject_id_by_parts(flake.s.namespace_code, &flake.s.name)
@@ -329,22 +294,11 @@ pub(super) fn indexed_record(
     let Ok((o_type, o_key)) =
         encode_stored_object(&flake.o, &flake.dt, lang, index, Some((g_id, p_id)))
     else {
-        // A dictionary value the dictionaries do not hold is in no leaf; an
-        // arena value has no key here at all.
-        return Ok(
-            if matches!(
-                flake.o,
-                FlakeValue::Vector(_)
-                    | FlakeValue::BigInt(_)
-                    | FlakeValue::Decimal(_)
-                    | FlakeValue::GeoPoint(_)
-                    | FlakeValue::TripleTerm(_)
-            ) {
-                Indexed::Unknown
-            } else {
-                Indexed::Absent
-            },
-        );
+        // A dictionary value the dictionaries do not hold is in no leaf.
+        return Ok(match kept_without_a_key(&flake.o) {
+            true => Indexed::Unknown,
+            false => Indexed::Absent,
+        });
     };
     let o_i = flake.m.as_ref().map_or(
         fluree_db_core::list_index::NONE,

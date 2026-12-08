@@ -276,11 +276,12 @@ async fn run_complete(
         .unwrap_or_else(|| panic!("{program}: no reasoning outcome was reported"));
     assert!(
         !reasoning.capped,
-        "{program}: materialization was capped ({:?}) after {} facts",
+        "{program}: materialization was capped ({:?}) after {:?} facts",
         reasoning.capped_reason, reasoning.derived_facts
     );
     assert_eq!(
-        reasoning.derived_facts, expected_facts,
+        reasoning.derived_facts,
+        Some(expected_facts),
         "{program}: derived-fact count changed"
     );
     response.result
