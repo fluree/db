@@ -222,6 +222,9 @@ async fn the_ledger_stream_route_reads_a_graph_source() {
         "default-allow": true,
         "policy-class": ["http://www.w3.org/2000/01/rdf-schema#Class"],
     });
+    let from = format!("SELECT ?name FROM <{GS}> WHERE {{ ?s <http://example.org/name> ?name }}");
+    let mut jsonld_from = name_jsonld();
+    jsonld_from["from"] = json!(GS);
     let cases = [
         ("SPARQL", vec![SQ], SPARQL.to_string()),
         (
@@ -229,7 +232,9 @@ async fn the_ledger_stream_route_reads_a_graph_source() {
             vec![SQ, POLICY_CLASS, DEFAULT_ALLOW],
             SPARQL.to_string(),
         ),
+        ("SPARQL FROM", vec![SQ], from),
         ("JSON-LD", vec![JL], name_jsonld().to_string()),
+        ("JSON-LD from", vec![JL], jsonld_from.to_string()),
         ("JSON-LD + opts policy", vec![JL], governed.to_string()),
     ];
     let mut wrong = Vec::new();
