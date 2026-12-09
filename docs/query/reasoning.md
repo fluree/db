@@ -483,8 +483,12 @@ run is otherwise surfaced, not just logged:
   The `x-fdb-reasoning` header carries the same block without `rules_fired`
   and `rules`, which grow with the program.
 
+- When a [reasoning index](materialized-reasoning.md) answered, the block
+  names it (`index`), and the rules and data are those it was computed from.
+
 - A caller under a non-root view policy is shown only `capped`,
-  `duration_ms`, `rule_set` and `data`, in the body and the header. The rules
+  `duration_ms`, `rule_set` and `data`, in the body and the header, and for an
+  answer read from a reasoning index its basis. The rules
   are the administrator's, stored in graphs and ledgers the policy may hide,
   so nothing names them (`rules`, `rules_fired`, `rules_source`,
   `capped_rules`, `pending_rules`) or says what their bodies do
