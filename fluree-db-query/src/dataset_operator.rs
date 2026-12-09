@@ -746,36 +746,113 @@ pub(crate) fn stamp_seed_row(row: Vec<Binding>, ctx: &ExecutionContext<'_>) -> V
 /// the primary's own readers encode it, so it meets no stored subject there:
 /// the primary holds no such IRI.
 pub(crate) fn into_primary_terms(binding: Binding, ctx: &ExecutionContext<'_>) -> Binding {
-    match binding {
-        Binding::IriMatch {
-            iri,
-            primary_sid,
-            ledger_alias,
-        } => {
-            let primary = ctx.original_snapshot;
-            // Coded in the primary's ledger already: its namespace codes are
-            // the primary's at any time.
-            if ledger_alias.as_ref() == primary.ledger_id.as_str() {
-                return Binding::sid(primary_sid);
-            }
-            match primary.encode_iri(&iri) {
-                Some(sid) => Binding::sid(sid),
-                None => Binding::Iri(iri),
-            }
-        }
-        other => other,
-    }
+    PrimaryCoding::default().recode(binding, ctx)
 }
 
-/// [`into_primary_terms`] for each binding of `column`.
+/// [`into_primary_terms`] for each binding of `column`, which re-codes
+/// nothing for a run of references in a namespace their ledger codes as the
+/// primary does ([`PrimaryCoding`]).
 pub(crate) fn column_into_primary_terms(
     column: Vec<Binding>,
     ctx: &ExecutionContext<'_>,
 ) -> Vec<Binding> {
-    column
-        .into_iter()
-        .map(|b| into_primary_terms(b, ctx))
-        .collect()
+    let mut coding = PrimaryCoding::default();
+    column.into_iter().map(|b| coding.recode(b, ctx)).collect()
+}
+
+/// [`into_primary_terms`], remembering for the namespace an `IriMatch` last
+/// came in whether its ledger codes it as the primary does.
+///
+/// An `IriMatch` carries the `Sid` its ledger codes its IRI as. That `Sid`
+/// is the primary's own when both ledgers give its namespace code the same
+/// prefix and split IRIs alike: the split depends on the IRI and the split
+/// mode alone ([`fluree_db_core::ns_encoding::canonical_split`]), so the
+/// primary splits the IRI at the same prefix and finds it under the same
+/// code. Such a reference keeps its `Sid` (the IRI is checked to be that
+/// prefix and local name); every other is encoded from its IRI. A full-IRI
+/// code (`EMPTY`, `OVERFLOW`) is never taken as alike: the primary may hold
+/// that IRI under a namespace.
+#[derive(Default)]
+struct PrimaryCoding {
+    /// The ledger and namespace code last looked up, and the prefix both
+    /// ledgers give that code when they code it alike.
+    last: Option<(Arc<str>, u16, Option<String>)>,
+}
+
+impl PrimaryCoding {
+    fn recode(&mut self, binding: Binding, ctx: &ExecutionContext<'_>) -> Binding {
+        match binding {
+            Binding::IriMatch {
+                iri,
+                primary_sid,
+                ledger_alias,
+            } => {
+                let primary = ctx.original_snapshot;
+                // Coded in the primary's ledger already: its namespace codes
+                // are the primary's at any time.
+                if ledger_alias.as_ref() == primary.ledger_id.as_str() {
+                    return Binding::sid(primary_sid);
+                }
+                if let Some(prefix) =
+                    self.shared_prefix(&ledger_alias, primary_sid.namespace_code, ctx)
+                {
+                    let name: &str = &primary_sid.name;
+                    if iri.len() == prefix.len() + name.len()
+                        && iri.starts_with(prefix)
+                        && iri.ends_with(name)
+                    {
+                        return Binding::sid(primary_sid);
+                    }
+                }
+                match primary.encode_iri(&iri) {
+                    Some(sid) => Binding::sid(sid),
+                    None => Binding::Iri(iri),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The prefix `ledger` and the primary both give `ns_code`, when they
+    /// code it alike (see the type's doc).
+    fn shared_prefix(
+        &mut self,
+        ledger: &Arc<str>,
+        ns_code: u16,
+        ctx: &ExecutionContext<'_>,
+    ) -> Option<&str> {
+        let hit = matches!(&self.last, Some((l, code, _))
+            if *code == ns_code && (Arc::ptr_eq(l, ledger) || l == ledger));
+        if !hit {
+            self.last = Some((
+                Arc::clone(ledger),
+                ns_code,
+                Self::look_up_shared_prefix(ledger, ns_code, ctx),
+            ));
+        }
+        self.last
+            .as_ref()
+            .and_then(|(_, _, prefix)| prefix.as_deref())
+    }
+
+    fn look_up_shared_prefix(
+        ledger: &str,
+        ns_code: u16,
+        ctx: &ExecutionContext<'_>,
+    ) -> Option<String> {
+        use fluree_vocab::namespaces::{EMPTY, OVERFLOW};
+        if ns_code == EMPTY || ns_code == OVERFLOW {
+            return None;
+        }
+        let primary = ctx.original_snapshot;
+        let source = ctx.dataset?.find_by_ledger_id(ledger)?.snapshot;
+        if source.ns_split_mode() != primary.ns_split_mode() {
+            return None;
+        }
+        let prefix = source.namespaces().get(&ns_code)?;
+        (!prefix.is_empty() && primary.namespaces().get(&ns_code) == Some(prefix))
+            .then(|| prefix.clone())
+    }
 }
 
 /// [`stamp_seed_row`] for every row of `batch`.

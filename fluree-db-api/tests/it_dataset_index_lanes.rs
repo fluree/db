@@ -679,3 +679,66 @@ async fn a_neutral_default_graph_reads_its_member_decoded() {
         .expect("a query over a neutral default graph");
     assert_eq!(result.row_count(), N / 20);
 }
+
+/// A VALUES joining the subjects a `GRAPH` block over another ledger binds
+/// keys them by their `Sid`s: they reach the default graph's scope as its
+/// own decoded terms, which the id lane keys through the store's
+/// dictionaries, one lookup per row. An `UNDEF` row (it matches every row)
+/// and an IRI neither ledger holds are answered as the scan answers them, for
+/// `GRAPH <labels>` and `GRAPH ?g`.
+///
+/// Only SPARQL's VALUES after the WHERE joins the block's output. JSON-LD has
+/// no such clause: its top-level `values` seeds the query, and the planner
+/// runs a VALUES in the `where` before the block, so the JSON-LD twin checks
+/// the answers alone.
+#[tokio::test]
+async fn a_values_join_keys_a_graph_blocks_subjects_by_sid() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let listed: Vec<usize> = (0..N).step_by(9).collect();
+    // Every subject once (the `UNDEF` row), the listed ones once more.
+    let mut expected: BTreeMap<String, usize> = BTreeMap::new();
+    for i in (0..N).chain(listed.iter().copied()) {
+        let row = row_key([("c", format!("{EX}c{i}")), ("x", label_of(i).0)]);
+        *expected.entry(row).or_default() += 1;
+    }
+    let constants: String = listed.iter().map(|i| format!("ex:c{i} ")).collect();
+    let mut objects: Vec<JsonValue> = listed
+        .iter()
+        .map(|i| json!({"@value": format!("ex:c{i}"), "@type": "@id"}))
+        .collect();
+    objects.push(json!({"@value": "ex:absent", "@type": "@id"}));
+    objects.push(JsonValue::Null);
+    let dataset = json!({"from": CASES, "fromNamed": [LABELS]});
+    for graph in [format!("<{LABELS}>"), "?g".to_string()] {
+        let queries = [
+            sparql(
+                &format!("FROM <{CASES}> FROM NAMED <{LABELS}>"),
+                "?c ?x",
+                &format!("GRAPH {graph} {{ ?c ex:labelClass ?x }}"),
+                &format!("VALUES ?c {{ {constants}ex:absent UNDEF }}"),
+            ),
+            jsonld(
+                &dataset,
+                json!({"select": ["?c", "?x"],
+                       "where": [["graph", graph.trim_start_matches('<').trim_end_matches('>'),
+                                  {"@id": "?c", "ex:labelClass": "?x"}],
+                                 ["values", ["?c", objects.clone()]]]}),
+            ),
+        ];
+        for (query, trails_the_block) in queries.into_iter().zip([true, false]) {
+            let (rows, report) = run(&fluree, &query).await;
+            assert_eq!(rows, expected, "{query:?}");
+            if !trails_the_block {
+                continue;
+            }
+            let roots: Vec<&JsonValue> = report["roots"].as_array().into_iter().flatten().collect();
+            let stamps = stamps_under(&roots);
+            assert!(
+                stamps.iter().any(|s| s == "values_sid_lane=proceed"),
+                "{query:?}: the VALUES must key the block's subjects by Sid: {stamps:?}\n{report:#}"
+            );
+        }
+    }
+}
