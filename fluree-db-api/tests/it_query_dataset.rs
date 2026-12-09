@@ -5812,3 +5812,171 @@ async fn a_tagged_constant_reads_only_its_tags_rows_across_ledgers() {
     assert_eq!(run("\"chat\"@ko").await, 1, "a tag only novelty holds");
     assert_eq!(run("\"chat\"@zz").await, 0, "a tag nothing holds");
 }
+
+const PINNED_JOIN_LEDGER: &str = "dataset/pinned-join:main";
+
+/// Two commits under one persisted index: at t=1 Alice (30) and Bob (25); at
+/// t=2 Alice is 31 and Dave (50) joins.
+async fn indexed_two_versions() -> MemoryFluree {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = genesis_ledger(&fluree, PINNED_JOIN_LEDGER).await;
+    let no_background = fluree_db_api::IndexConfig {
+        reindex_min_bytes: 1_000_000_000,
+        reindex_max_bytes: 1_000_000_000,
+    };
+    let ledger = fluree
+        .insert_with_opts(
+            ledger,
+            &json!({
+                "@context": {"ex": "http://example.org/ns/"},
+                "@graph": [
+                    {"@id": "ex:alice", "ex:name": "Alice", "ex:age": 30},
+                    {"@id": "ex:bob", "ex:name": "Bob", "ex:age": 25}
+                ]
+            }),
+            fluree_db_api::TxnOpts::default(),
+            fluree_db_api::CommitOpts::default(),
+            &no_background,
+        )
+        .await
+        .expect("t=1")
+        .ledger;
+    fluree
+        .upsert_with_opts(
+            ledger,
+            &json!({
+                "@context": {"ex": "http://example.org/ns/"},
+                "@graph": [
+                    {"@id": "ex:alice", "ex:age": 31},
+                    {"@id": "ex:dave", "ex:name": "Dave", "ex:age": 50}
+                ]
+            }),
+            fluree_db_api::TxnOpts::default(),
+            fluree_db_api::CommitOpts::default(),
+            &no_background,
+        )
+        .await
+        .expect("t=2");
+    fluree
+        .reindex(PINNED_JOIN_LEDGER, fluree_db_api::ReindexOptions::default())
+        .await
+        .expect("reindex");
+    fluree
+}
+
+/// `(name, age)` rows of a formatted SPARQL or JSON-LD result, sorted.
+fn name_age_rows(result: &JsonValue) -> Vec<(String, i64)> {
+    let mut rows: Vec<(String, i64)> = match result.pointer("/results/bindings") {
+        Some(bindings) => bindings
+            .as_array()
+            .expect("bindings")
+            .iter()
+            .map(|b| {
+                (
+                    b["n"]["value"].as_str().unwrap_or_default().to_string(),
+                    b["a"]["value"]
+                        .as_str()
+                        .and_then(|a| a.parse().ok())
+                        .unwrap_or(-1),
+                )
+            })
+            .collect(),
+        None => result
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| {
+                (
+                    row[0].as_str().unwrap_or_default().to_string(),
+                    row[1].as_i64().unwrap_or(-1),
+                )
+            })
+            .collect(),
+    };
+    rows.sort();
+    rows
+}
+
+/// A read inside a `GRAPH` scope reads the dataset member at the member's own
+/// `t`, whatever `t` the default graph is read at. A join inside the scope
+/// (the batched probe lanes' shape) answers as the member queried alone does,
+/// with the member pinned below the default graph's `t` and above it. SPARQL
+/// and JSON-LD twins.
+#[tokio::test(flavor = "current_thread")]
+async fn a_join_in_a_graph_scope_reads_the_member_at_its_own_t() {
+    let fluree = indexed_two_versions().await;
+    let (store, guard) = support::span_capture::init_test_tracing();
+    let ledger = PINNED_JOIN_LEDGER;
+    let pinned = format!("{ledger}@t:1");
+    let join = "?s <http://example.org/ns/name> ?n . ?s <http://example.org/ns/age> ?a";
+    let mut wrong = Vec::new();
+    for (label, default, member) in [
+        (
+            "member pinned below the default graph",
+            ledger,
+            pinned.as_str(),
+        ),
+        (
+            "default graph pinned below the member",
+            pinned.as_str(),
+            ledger,
+        ),
+    ] {
+        let alone = fluree
+            .query_from()
+            .sparql(&format!("SELECT ?n ?a FROM <{member}> WHERE {{ {join} }}"))
+            .execute_formatted()
+            .await
+            .unwrap_or_else(|e| panic!("{label} alone: {e}"));
+        let want = name_age_rows(&alone);
+        let sparql = format!(
+            "SELECT ?n ?a FROM <{default}> FROM NAMED <{member}> \
+             WHERE {{ GRAPH <{member}> {{ {join} }} }}"
+        );
+        let jsonld = json!({
+            "@context": {"ex": "http://example.org/ns/"},
+            "from": default,
+            "fromNamed": [member],
+            "select": ["?n", "?a"],
+            "where": [["graph", member, {"@id": "?s", "ex:name": "?n", "ex:age": "?a"}]]
+        });
+        for surface in ["SPARQL", "JSON-LD"] {
+            let before = store.find_events("fast-path outcome").len();
+            let result = match surface {
+                "SPARQL" => {
+                    fluree
+                        .query_from()
+                        .sparql(&sparql)
+                        .execute_formatted()
+                        .await
+                }
+                _ => {
+                    fluree
+                        .query_from()
+                        .jsonld(&jsonld)
+                        .execute_formatted()
+                        .await
+                }
+            }
+            .unwrap_or_else(|e| panic!("{label} {surface}: {e}"));
+            let got = name_age_rows(&result);
+            let lanes: Vec<String> = store.find_events("fast-path outcome")[before..]
+                .iter()
+                .filter_map(|e| {
+                    Some(format!(
+                        "{}={}",
+                        e.fields.get("site")?,
+                        e.fields.get("outcome")?
+                    ))
+                })
+                .collect();
+            if got != want {
+                wrong.push(format!(
+                    "{label} {surface}: {got:?}, the member alone {want:?}; lanes {lanes:?}"
+                ));
+            }
+        }
+    }
+    drop(guard);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
