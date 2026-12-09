@@ -644,12 +644,15 @@ fn pool_segments(max_bytes: u64, cores: usize) -> usize {
 /// (one envelope's sub-queries, contending the same cold dict/column key, burn
 /// the container). Running the wait inside `block_in_place` converts the
 /// waiting worker so tokio promotes a replacement that keeps the reactor live.
+/// It also moves the task in the waiter's LIFO slot, which no other worker can
+/// steal, to its stealable queue: when that task is one the leader's fetch
+/// needs, a waiter parked outright wedges even a runtime with idle workers.
 ///
 /// Callers MUST peek the cache first (non-blocking `get`) and only enter this
 /// region on a miss, so plain cache hits never pay the conversion cost (every
 /// scan flows through these methods).
 #[cfg(not(target_arch = "wasm32"))]
-fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
@@ -658,7 +661,7 @@ fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
 
 /// wasm32 is single-threaded: there is no worker to convert, run inline.
 #[cfg(target_arch = "wasm32")]
-fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 

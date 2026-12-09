@@ -3241,11 +3241,17 @@ impl BinaryIndexStore {
                 .entry((g_id, p_id))
                 .or_default(),
         );
-        let identity = cell.get_or_try_init(|| {
-            #[cfg(test)]
-            self.identity_builds
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            VectorIdentity::build(arena, cancellation).map(Arc::new)
+        // A caller waiting on another's build parks outside the worker, as
+        // `PackHandle::ensure_loaded` does: the build loads shards remotely,
+        // and a parked worker strands its LIFO task, which those loads may
+        // need. `built_vector_identity` above is the non-blocking peek.
+        let identity = crate::read::leaflet_cache::in_blocking_region(|| {
+            cell.get_or_try_init(|| {
+                #[cfg(test)]
+                self.identity_builds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                VectorIdentity::build(arena, cancellation).map(Arc::new)
+            })
         })?;
         Ok(Some(Arc::clone(identity)))
     }
