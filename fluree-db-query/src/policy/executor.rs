@@ -115,14 +115,33 @@ impl<'a> QueryPolicyExecutor<'a> {
     /// cannot name is an error (the condition fails closed), never a
     /// stand-in IRI the condition would judge in its place.
     fn term_iri(&self, sid: &fluree_db_core::Sid) -> PolicyResult<String> {
-        self.snapshot
-            .decode_sid(sid)
-            .ok_or_else(|| fluree_db_policy::PolicyError::QueryExecution {
-                message: format!(
-                    "policy condition binds {sid}, whose namespace code the ledger's \
-                     namespace table does not hold"
-                ),
-            })
+        self.snapshot.decode_sid(sid).ok_or_else(|| unnameable(sid))
+    }
+
+    /// `value`, when it is a term, as one the snapshot can name. A condition
+    /// seeded with the term itself (rather than its IRI, [`Self::term_iri`])
+    /// still reads its text through `STR()` against this snapshot, so a term
+    /// it cannot name fails the condition closed here, as `term_iri` does.
+    fn nameable<'v>(&self, value: &'v FlakeValue) -> PolicyResult<&'v FlakeValue> {
+        match value {
+            FlakeValue::Ref(sid)
+                if !fluree_vocab::namespaces::is_full_iri(sid.namespace_code)
+                    && !self.snapshot.namespaces().contains_key(&sid.namespace_code) =>
+            {
+                Err(unnameable(sid))
+            }
+            _ => Ok(value),
+        }
+    }
+}
+
+/// A condition binds `sid`, which the snapshot it reads cannot name.
+fn unnameable(sid: &fluree_db_core::Sid) -> fluree_db_policy::PolicyError {
+    fluree_db_policy::PolicyError::QueryExecution {
+        message: format!(
+            "policy condition binds {sid}, whose namespace code the ledger's \
+             namespace table does not hold"
+        ),
     }
 }
 
@@ -504,7 +523,7 @@ impl QueryPolicyExecutor<'_> {
                 continue;
             };
             extra_vars.push(vars.get_or_insert(name));
-            extra_row.push(binding_for_value(value));
+            extra_row.push(binding_for_value(self.nameable(value)?));
         }
         if !extra_vars.is_empty() {
             patterns.insert(
@@ -565,7 +584,7 @@ impl QueryPolicyExecutor<'_> {
             var_ids.push(var_id);
             // Unbound identity seeds as UNDEF, same as the JSON-LD path's
             // null VALUES cell.
-            row.push(binding_for_value(value));
+            row.push(binding_for_value(self.nameable(value)?));
         }
         patterns.insert(
             0,
