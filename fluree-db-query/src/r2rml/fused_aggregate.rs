@@ -3200,14 +3200,20 @@ impl FusedR2rmlAggregateOperator {
             }
             _ => None,
         };
-        // A source reached through this graph scope from outside the query's
-        // dataset is refused, as the scan's policy gate refuses it.
-        if mapping.is_some() {
-            crate::r2rml::policy::R2rmlPolicyGate::refuse_outside_dataset(
-                ctx,
-                &self.graph_iri,
-                true,
-            )?;
+        // The fold reads the source's columns without a scan, so it asks the
+        // scan's policy gate first, in the graph scope it replaces: a source
+        // reached from outside the query's dataset is refused, and a source
+        // whose own policy filters its rows (which can differ from the policy
+        // of the context the fold runs in) is left to the scan, which applies
+        // it.
+        if let Some(m) = mapping.as_deref() {
+            let graph_ctx = ctx.with_active_graph(Arc::clone(&self.graph_iri));
+            if crate::r2rml::policy::R2rmlPolicyGate::build(&graph_ctx, m, &self.graph_iri)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
         }
 
         // Rewrite the inner triples for this graph using the active snapshot.

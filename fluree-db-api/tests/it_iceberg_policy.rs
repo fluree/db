@@ -2880,3 +2880,269 @@ async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() 
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// An aggregate over a graph source answers over the rows the view policy in
+/// force shows, as the same pattern's rows do, whichever path reads the
+/// source and whichever lane computes the aggregate: a request policy that
+/// hides one row or all of them, and a source model that hides them all.
+#[tokio::test]
+async fn an_aggregate_over_a_source_counts_only_the_rows_its_policy_shows() {
+    let fluree = setup().await;
+    // Which lane each aggregate took: the fused fold proceeding, or declining
+    // to the generic pipeline. Reported with every wrong answer, and the fold
+    // must be reached at least once, so the test cannot pass on shapes that
+    // never offer it.
+    let (store, _guard) = span_capture::init_test_tracing();
+    let fused_since = |from: usize| {
+        store.find_events("fast-path outcome")[from..]
+            .iter()
+            .filter(|e| e.fields.get("site").map(String::as_str) == Some("fused_r2rml_aggregate"))
+            .filter_map(|e| e.fields.get("outcome").cloned())
+            .collect::<Vec<_>>()
+    };
+    let mut lanes = std::collections::BTreeMap::<String, usize>::new();
+    let f = "https://ns.flur.ee/db#";
+    let policy = |id: &str, target: (&str, &str)| {
+        json!({
+            "@id": format!("http://example.org/policy/{id}"),
+            "@type": format!("{f}AccessPolicy"),
+            format!("{f}action"): { "@id": format!("{f}view") },
+            format!("{f}allow"): false,
+            format!("{f}{}", target.0): [{ "@id": target.1 }],
+        })
+    };
+    let hide_bob = json!({
+        "policy": [policy("hideBob", ("onSubject", "http://example.org/person/2"))],
+        "default-allow": true,
+    });
+    let hide_all = json!({
+        "policy": [policy("hidePeople", ("onClass", "http://example.org/Person"))],
+        "default-allow": true,
+    });
+    let mut cases: Vec<(String, Option<Value>, usize)> = virtual_sources(GS)
+        .into_iter()
+        .flat_map(|s| {
+            [
+                // The control: no policy, so the fold may run and counts all.
+                (s.to_string(), None, 5),
+                (s.to_string(), Some(hide_bob.clone()), 4),
+                (s.to_string(), Some(hide_all.clone()), 0),
+            ]
+        })
+        .collect();
+    for s in graph_governed_sources(&fluree).await {
+        cases.push((s.to_string(), None, 0));
+    }
+
+    // The count a formatted result answers: SPARQL's first binding, or
+    // JSON-LD's first cell.
+    fn count_of(v: &Value) -> Option<u64> {
+        let cell = match v.pointer("/results/bindings/0") {
+            Some(b) => b.as_object()?.values().next()?.get("value")?.clone(),
+            None => {
+                let first = v.as_array()?.first()?.clone();
+                match first {
+                    Value::Array(row) => row.first()?.clone(),
+                    other => other,
+                }
+            }
+        };
+        match cell {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
+    let pattern = json!({ "@id": "?s", "ex:name": "?n" });
+    let mut wrong = Vec::new();
+    for (source, opts, want) in &cases {
+        let label = |path: &str| {
+            format!(
+                "{source} {} {path}",
+                opts.as_ref()
+                    .map_or("(no request policy)".to_string(), |o| o["policy"][0]["@id"]
+                        .to_string())
+            )
+        };
+        // The rows themselves: the oracle the counts must agree with.
+        let rows = direct_rows(&fluree, source, opts).await;
+        if rows != *want {
+            wrong.push(format!("{}: rows {rows}, want {want}", label("rows")));
+        }
+        let jsonld: Vec<(&str, Value, bool)> = vec![
+            (
+                "JSON-LD from",
+                json!({ "from": source, "where": pattern.clone() }),
+                false,
+            ),
+            (
+                "JSON-LD from-named + graph",
+                json!({ "from-named": [source], "where": [["graph", source, pattern.clone()]] }),
+                false,
+            ),
+            (
+                "JSON-LD from ledger + from-named + graph",
+                json!({ "from": NATIVE, "from-named": [source],
+                        "where": [["graph", source, pattern.clone()]] }),
+                false,
+            ),
+            (
+                "JSON-LD graph().query()",
+                json!({ "where": pattern.clone() }),
+                true,
+            ),
+        ];
+        for (path, mut q, scoped) in jsonld {
+            q["@context"] = context();
+            if let Some(o) = opts {
+                q["opts"] = o.clone();
+            }
+            for select in [json!(["(count ?s)"]), json!(["(count ?n)"])] {
+                q["select"] = select.clone();
+                let before = store.find_events("fast-path outcome").len();
+                let got = if scoped {
+                    fluree
+                        .graph(source)
+                        .query()
+                        .jsonld(&q)
+                        .execute_formatted()
+                        .await
+                } else {
+                    fluree.query_from().jsonld(&q).execute_formatted().await
+                };
+                let lane = fused_since(before);
+                for l in &lane {
+                    *lanes.entry(l.clone()).or_default() += 1;
+                }
+                match got.as_ref().map(count_of) {
+                    Ok(Some(n)) if n == *want as u64 => {}
+                    _ => wrong.push(format!("{} {select} [{lane:?}]: {got:?}", label(path))),
+                }
+            }
+        }
+        let gov = opts.as_ref().map(|o| {
+            fluree_db_api::GovernanceOptions::from_json(&json!({ "opts": o }))
+                .expect("governance options")
+        });
+        let name = "?s <http://example.org/name> ?n";
+        for (path, sparql) in [
+            (
+                "SPARQL FROM",
+                format!("SELECT (COUNT(*) AS ?c) FROM <{source}> WHERE {{ {name} }}"),
+            ),
+            (
+                "SPARQL FROM NAMED + GRAPH",
+                format!(
+                    "SELECT (COUNT(*) AS ?c) FROM NAMED <{source}> \
+                     WHERE {{ GRAPH <{source}> {{ {name} }} }}"
+                ),
+            ),
+            (
+                "SPARQL FROM + FROM NAMED + GRAPH",
+                format!(
+                    "SELECT (COUNT(*) AS ?c) FROM <{source}> FROM NAMED <{source}> \
+                     WHERE {{ GRAPH <{source}> {{ {name} }} }}"
+                ),
+            ),
+            (
+                "SPARQL FROM ledger + FROM NAMED + GRAPH",
+                format!(
+                    "SELECT (COUNT(*) AS ?c) FROM <{NATIVE}> FROM NAMED <{source}> \
+                     WHERE {{ GRAPH <{source}> {{ {name} }} }}"
+                ),
+            ),
+        ] {
+            let mut b = fluree.query_from().sparql(&sparql);
+            if let Some(g) = &gov {
+                b = b.connection_opts(g.clone());
+            }
+            let before = store.find_events("fast-path outcome").len();
+            let got = b.execute_formatted().await;
+            let lane = fused_since(before);
+            for l in &lane {
+                *lanes.entry(l.clone()).or_default() += 1;
+            }
+            match got.as_ref().map(count_of) {
+                Ok(Some(n)) if n == *want as u64 => {}
+                _ => wrong.push(format!("{} [{lane:?}]: {got:?}", label(path))),
+            }
+        }
+        // A graph scope over a source the dataset does not name, from a query
+        // over the native ledger: JSON-LD refuses it with the remedy, and a
+        // SPARQL dataset with no such named graph counts nothing in it.
+        let remedy = format!("Name it in from-named (SPARQL: FROM NAMED <{source}>)");
+        let mut outside = json!({
+            "@context": context(),
+            "from": NATIVE,
+            "select": ["(count ?s)"],
+            "where": [["graph", source, pattern.clone()]],
+        });
+        if let Some(o) = opts {
+            outside["opts"] = o.clone();
+        }
+        let before = store.find_events("fast-path outcome").len();
+        let got = fluree
+            .query_from()
+            .jsonld(&outside)
+            .execute_formatted()
+            .await;
+        let lane = fused_since(before);
+        for l in &lane {
+            *lanes.entry(l.clone()).or_default() += 1;
+        }
+        match &got {
+            Err(e) if e.status_code() == 400 && e.to_string().contains(&remedy) => {}
+            _ => wrong.push(format!(
+                "{} [{lane:?}]: {got:?}",
+                label("JSON-LD from ledger + graph outside the dataset")
+            )),
+        }
+        let sparql = format!(
+            "SELECT (COUNT(*) AS ?c) FROM <{NATIVE}> WHERE {{ GRAPH <{source}> {{ {name} }} }}"
+        );
+        let mut b = fluree.query_from().sparql(&sparql);
+        if let Some(g) = &gov {
+            b = b.connection_opts(g.clone());
+        }
+        let before = store.find_events("fast-path outcome").len();
+        let got = b.execute_formatted().await;
+        let lane = fused_since(before);
+        for l in &lane {
+            *lanes.entry(l.clone()).or_default() += 1;
+        }
+        match got.as_ref().map(count_of) {
+            Ok(Some(0)) => {}
+            _ => wrong.push(format!(
+                "{} [{lane:?}]: {got:?}",
+                label("SPARQL FROM ledger + GRAPH outside the dataset")
+            )),
+        }
+        if opts.is_none() {
+            let sparql = format!("SELECT (COUNT(*) AS ?c) WHERE {{ {name} }}");
+            let before = store.find_events("fast-path outcome").len();
+            let got = fluree
+                .graph(source)
+                .query()
+                .sparql(&sparql)
+                .execute_formatted()
+                .await;
+            let lane = fused_since(before);
+            for l in &lane {
+                *lanes.entry(l.clone()).or_default() += 1;
+            }
+            match got.as_ref().map(count_of) {
+                Ok(Some(n)) if n == *want as u64 => {}
+                _ => wrong.push(format!(
+                    "{} [{lane:?}]: {got:?}",
+                    label("SPARQL graph().query()")
+                )),
+            }
+        }
+    }
+    assert!(
+        lanes.get("proceed").is_some_and(|n| *n > 0),
+        "no aggregate took the fused fold, so none tested it: {lanes:?}"
+    );
+    assert!(wrong.is_empty(), "lanes {lanes:?}\n{}", wrong.join("\n"));
+    eprintln!("fused aggregate lanes: {lanes:?}");
+}

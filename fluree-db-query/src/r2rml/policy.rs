@@ -335,10 +335,10 @@ impl R2rmlPolicyGate {
     /// remedy. A source that is a named graph of the dataset is read under its
     /// own entry's policy, and passes.
     ///
-    /// Every reader of a source applies this before it reads. The scan and the
-    /// SQL lane do it through [`Self::build`]. The fused aggregate, which folds
-    /// a source without a scan, calls it directly, with `in_graph_scope` true.
-    pub(crate) fn refuse_outside_dataset(
+    /// Every reader of a source applies this through [`Self::build`] before it
+    /// reads, in the graph scope it reads: the scan, the SQL lane, and the
+    /// fused aggregate, which folds a source without a scan.
+    fn refuse_outside_dataset(
         ctx: &ExecutionContext<'_>,
         graph_source_id: &str,
         in_graph_scope: bool,
