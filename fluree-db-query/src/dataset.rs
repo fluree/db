@@ -223,9 +223,10 @@ pub struct DataSet<'a> {
 }
 
 /// Reads a `GRAPH` name no member is keyed by as the key of the member it
-/// names. An update's WHERE over a ledger's whole graph store reads `GRAPH
-/// <iri>` through the ledger's graph-position table this way, so every
-/// spelling of a graph's name reaches it without a key per spelling.
+/// names. An update's WHERE reads `GRAPH <iri>` through the ledger's
+/// graph-position table this way, and a query's dataset reads another
+/// spelling of a member's name (`L:main@t:2` for `L@t:2`), so every spelling of
+/// a graph's name reaches it without a key per spelling.
 #[derive(Clone)]
 pub struct GraphNameResolver<'a>(Arc<ResolveGraphName<'a>>);
 
@@ -320,6 +321,23 @@ impl<'a> DataSet<'a> {
         self.named_graphs
             .get(name)
             .or_else(|| self.named_graph_aliases.get(name))
+    }
+
+    /// The key [`Self::named_graph`] finds `name`'s graph under: `name`
+    /// itself when a member or an alias is keyed by it, else the key the name
+    /// resolver reads it as. A caller that reads the graph again and again
+    /// (the scans inside a `GRAPH ?g` whose `?g` a row binds) reads it by this
+    /// key, so the resolver runs once per name rather than once per read.
+    pub fn member_name(&self, name: &str) -> Option<Arc<str>> {
+        if let Some((key, _)) = self
+            .named_graphs
+            .get_key_value(name)
+            .or_else(|| self.named_graph_aliases.get_key_value(name))
+        {
+            return Some(Arc::clone(key));
+        }
+        let key = (self.name_resolver.as_ref()?.0)(name)?;
+        self.keyed_graph(&key).is_some().then_some(key)
     }
 
     /// Get all named graph IRIs (for GRAPH ?g iteration)
