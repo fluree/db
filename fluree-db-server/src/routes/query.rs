@@ -38,7 +38,8 @@ use tracing::Instrument;
 fn query_execution_options(state: &AppState) -> QueryExecutionOptions {
     let options =
         crate::query_control::current_query_execution_options(state.config.query_timeout_ms);
-    match state.config.max_response_bytes.filter(|&max| max > 0) {
+    // `0` is no limit, there as here.
+    match state.config.max_response_bytes {
         Some(max) => options.with_max_response_bytes(max),
         None => options,
     }
@@ -65,17 +66,44 @@ fn json_parts_body(parts: fluree_db_api::JsonParts) -> (HeaderMap, axum::body::B
 }
 
 /// A tracked query's response: the [`fluree_db_api::TrackedQueryResponse`]
-/// around its answer, with the tally's `x-fdb-*` headers and `extra`.
-fn tracked_json_response(answer: fluree_db_api::TrackedJson, extra: HeaderMap) -> Result<Response> {
-    let mut headers = answer.tally().map(tracking_headers).unwrap_or_default();
+/// around its answer, with the tally's `x-fdb-*` headers and `extra`, and
+/// the tally, for the caller to record and log once the response is built.
+///
+/// Build it before reporting success: the response around a result that fits
+/// the response-size limit can still pass it, and then the request fails,
+/// reported as such on `span`.
+fn tracked_json_response(
+    answer: fluree_db_api::TrackedJson,
+    extra: HeaderMap,
+    span: &tracing::Span,
+) -> Result<(Response, Option<TrackingTally>)> {
+    let tally = answer.tally().cloned();
+    let mut headers = tally.as_ref().map(tracking_headers).unwrap_or_default();
     headers.extend(extra);
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
     );
-    let (length, body) = json_parts_body(answer.into_response_parts()?);
+    let parts = answer
+        .into_response_parts()
+        .map_err(|e| response_build_failed(span, e))?;
+    let (length, body) = json_parts_body(parts);
     headers.extend(length);
-    Ok((headers, body).into_response())
+    Ok(((headers, body).into_response(), tally))
+}
+
+/// Report a response that could not be built around its answer (it passed
+/// the response-size limit) as the request's failure.
+fn response_build_failed(span: &tracing::Span, e: ApiError) -> ServerError {
+    let code = match &e {
+        ApiError::Format(fluree_db_api::FormatError::ResponseTooLarge { .. }) => {
+            "error:ResponseTooLarge"
+        }
+        _ => "error:Internal",
+    };
+    set_span_error_code(span, code);
+    tracing::error!(error = %e, "query response could not be written");
+    ServerError::Api(e)
 }
 
 async fn maybe_refresh_ledger_for_query(state: &AppState, ledger_id: &str) {
@@ -1113,14 +1141,15 @@ pub async fn query(
                     return Err(server_error);
                 }
             };
+            let (response, tally) = tracked_json_response(response, warn_headers, &span)?;
             tracing::info!(
                 status = "success",
                 query_kind = "sparql",
                 tracked = true,
-                time = ?response.tally().and_then(|t| t.time.as_deref()),
-                fuel = response.tally().and_then(|t| t.fuel)
+                time = ?tally.as_ref().and_then(|t| t.time.as_deref()),
+                fuel = tally.as_ref().and_then(|t| t.fuel)
             );
-            return tracked_json_response(response, warn_headers);
+            return Ok(response);
         }
 
         let (fmt_config, content_type) =
@@ -3366,15 +3395,16 @@ async fn execute_query(
                 }
             };
 
+            let (response, tally) = tracked_json_response(response, HeaderMap::new(), &span)?;
             // Record tracker fields on the execution span
-            record_tracker_fields(&span, response.tally());
+            record_tracker_fields(&span, tally.as_ref());
             tracing::info!(
                 status = "success",
                 tracked = true,
-                time = ?response.tally().and_then(|t| t.time.as_deref()),
-                fuel = response.tally().and_then(|t| t.fuel)
+                time = ?tally.as_ref().and_then(|t| t.time.as_deref()),
+                fuel = tally.as_ref().and_then(|t| t.fuel)
             );
-            return tracked_json_response(response, HeaderMap::new());
+            return Ok(response);
         }
 
         // Delimited fast path: execute raw query and format as TSV/CSV bytes
@@ -4002,14 +4032,15 @@ async fn execute_sparql_ledger(
                     tracing::error!(error = %server_error, "tracked identity-scoped SPARQL query failed");
                     server_error
                 })?;
-                record_tracker_fields(&span, response.tally());
+                let (response, tally) = tracked_json_response(response, HeaderMap::new(), &span)?;
+                record_tracker_fields(&span, tally.as_ref());
                 tracing::info!(
                     status = "success",
                     tracked = true,
-                    time = ?response.tally().and_then(|t| t.time.as_deref()),
-                    fuel = response.tally().and_then(|t| t.fuel)
+                    time = ?tally.as_ref().and_then(|t| t.time.as_deref()),
+                    fuel = tally.as_ref().and_then(|t| t.fuel)
                 );
-                return tracked_json_response(response, HeaderMap::new());
+                return Ok(response);
             }
             if let Some(fmt) = graph_format {
                 let body = view
@@ -4130,13 +4161,14 @@ async fn execute_sparql_ledger(
                     }
                 };
 
+                let (response, tally) = tracked_json_response(response, warn_headers, &span)?;
                 tracing::info!(
                     status = "success",
                     tracked = true,
-                    time = ?response.tally().and_then(|t| t.time.as_deref()),
-                    fuel = response.tally().and_then(|t| t.fuel)
+                    time = ?tally.as_ref().and_then(|t| t.time.as_deref()),
+                    fuel = tally.as_ref().and_then(|t| t.fuel)
                 );
-                return tracked_json_response(response, warn_headers);
+                return Ok(response);
             }
 
             // SPARQL Results XML: execute and format as XML string (SELECT/ASK
@@ -4285,15 +4317,17 @@ async fn execute_sparql_ledger(
                                 set_span_error_code(&span, "error:QueryFailed");
                                 ServerError::Api(e)
                             })?;
-                        record_tracker_fields(&span, response.tally());
+                        let (response, tally) =
+                            tracked_json_response(response, HeaderMap::new(), &span)?;
+                        record_tracker_fields(&span, tally.as_ref());
                         tracing::info!(
                             status = "success",
                             graph_source = true,
                             tracked = true,
-                            time = ?response.tally().and_then(|t| t.time.as_deref()),
-                            fuel = response.tally().and_then(|t| t.fuel)
+                            time = ?tally.as_ref().and_then(|t| t.time.as_deref()),
+                            fuel = tally.as_ref().and_then(|t| t.fuel)
                         );
-                        return tracked_json_response(response, HeaderMap::new());
+                        return Ok(response);
                     }
                     let body = state
                         .fluree
@@ -4369,15 +4403,16 @@ async fn execute_sparql_ledger(
                 }
             };
 
+            let (response, tally) = tracked_json_response(response, HeaderMap::new(), &span)?;
             // Record tracker fields on the execution span
-            record_tracker_fields(&span, response.tally());
+            record_tracker_fields(&span, tally.as_ref());
             tracing::info!(
                 status = "success",
                 tracked = true,
-                time = ?response.tally().and_then(|t| t.time.as_deref()),
-                fuel = response.tally().and_then(|t| t.fuel)
+                time = ?tally.as_ref().and_then(|t| t.time.as_deref()),
+                fuel = tally.as_ref().and_then(|t| t.fuel)
             );
-            return tracked_json_response(response, HeaderMap::new());
+            return Ok(response);
         }
 
         // Delimited fast path: execute raw query and format as TSV/CSV bytes
@@ -4967,16 +5002,17 @@ async fn execute_history_query(
             }
         };
 
+        let (response, tally) = tracked_json_response(response, HeaderMap::new(), span)?;
         // Record tracker fields on the execution span
-        record_tracker_fields(span, response.tally());
+        record_tracker_fields(span, tally.as_ref());
         tracing::info!(
             status = "success",
             tracked = true,
             query_kind = "history",
-            time = ?response.tally().and_then(|t| t.time.as_deref()),
-            fuel = response.tally().and_then(|t| t.fuel)
+            time = ?tally.as_ref().and_then(|t| t.time.as_deref()),
+            fuel = tally.as_ref().and_then(|t| t.fuel)
         );
-        tracked_json_response(response, HeaderMap::new())
+        Ok(response)
     } else {
         match state
             .fluree
@@ -5067,16 +5103,19 @@ async fn execute_dataset_query(
     })?;
 
     if let Some(tally) = outcome.tally.clone() {
-        // Record tracker fields on the execution span (parity with prior behavior).
-        record_tracker_fields(span, Some(&tally));
         let mut headers = tracking_headers(&tally);
         headers.extend(warn_headers);
         headers.insert(
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static("application/json"),
         );
-        let (length, body) = json_parts_body(outcome.into_tracked_response_parts()?);
+        let parts = outcome
+            .into_tracked_response_parts()
+            .map_err(|e| response_build_failed(span, e))?;
+        let (length, body) = json_parts_body(parts);
         headers.extend(length);
+        // Record tracker fields on the execution span (parity with prior behavior).
+        record_tracker_fields(span, Some(&tally));
         tracing::info!(
             status = "success",
             tracked = true,
@@ -5420,11 +5459,10 @@ pub async fn multi_query(
 }
 
 /// The multi-query bounds this server applies: the defaults, with the
-/// response size limit from its configuration (0: none).
+/// response size limit from its configuration (`0`: none, there as here).
 fn multi_query_bounds(state: &AppState) -> MultiQueryBounds {
-    let max = state.config.multi_query_max_response_bytes;
     MultiQueryBounds {
-        max_response_size_bytes: if max == 0 { usize::MAX } else { max },
+        max_response_size_bytes: state.config.multi_query_max_response_bytes,
         ..MultiQueryBounds::DEFAULT
     }
 }

@@ -65,36 +65,63 @@ macro_rules! build_dataset_view_from_spec {
                 }
             }
 
-            // Load named graphs, applying per-source policy
+            // Load named graphs, applying per-source policy. Two members that
+            // read one address at one time under one policy, however each
+            // spells it, are one member, named as the first is written
+            // (`GraphSource::same_member_as`).
+            let mut loaded: Vec<&dataset::GraphSource> =
+                Vec::with_capacity(spec.named_graphs.len());
+            // Each member's name, with the address it spells, paired with the
+            // name of the member it reaches (its own, or the first spelling's).
+            let mut named_by_address = Vec::with_capacity(spec.named_graphs.len());
             for source in &spec.named_graphs {
-                let view = $self.load_dataset_source(source, &mut loads).await?;
-                let view = ($apply_policy)(view, source).await?;
-                loads.keep_model_heads(&view);
-                // Register under exactly ONE enumerable key: the name the user
-                // gave the member (its alias, else its text as written, pin
-                // included). A second key onto the same view would make
-                // `GRAPH ?g` bind every solution twice (azure-chat#50).
-                dataset_db = dataset_db.with_named(source.name(), view);
-            }
-
-            // A pinned member written `L@t:2` was once known as `L`; that name
-            // still answers `GRAPH <L>` as a non-enumerated alias, when exactly
-            // one member claims it and no member is named it outright.
-            let mut claims: std::collections::HashMap<String, Vec<&str>> =
-                std::collections::HashMap::new();
-            for source in spec.named_graphs.iter().filter(|s| s.alias().is_none()) {
-                if let Some(unpinned) = source.unpinned_name() {
-                    claims.entry(unpinned).or_default().push(source.name());
-                }
-            }
-            for (alias, names) in claims {
-                if let [name] = names.as_slice() {
-                    if !dataset_db.named.contains_key(alias.as_str()) {
-                        dataset_db = dataset_db.with_named_alias(alias, *name);
+                let first = loaded
+                    .iter()
+                    .find(|first| first.same_member_as(source))
+                    .copied();
+                let member = match first {
+                    Some(first) => first.name(),
+                    None => {
+                        let view = $self.load_dataset_source(source, &mut loads).await?;
+                        let view = ($apply_policy)(view, source).await?;
+                        loads.keep_model_heads(&view);
+                        // Register under exactly ONE enumerable key: the name
+                        // the user gave the member (its alias, else its text as
+                        // written, pin included). A second key onto the same
+                        // view would make `GRAPH ?g` bind every solution twice
+                        // (azure-chat#50).
+                        dataset_db = dataset_db.with_named(source.name(), view);
+                        loaded.push(source);
+                        source.name()
                     }
+                };
+                if let Some(address) = source.name_address() {
+                    named_by_address.push((address, member));
                 }
             }
 
+            // Every spelling of the address a member's name spells reaches
+            // that member, not enumerated: `GRAPH <L:main@t:2>` and
+            // `GRAPH <urn:fluree:L:main@t:2>` read `FROM NAMED <L@t:2>`. A
+            // pinned member also answers to its address with no time (`L`,
+            // `L:main`), when no member is named it. An address several
+            // members claim reaches none, and `GRAPH` naming it is refused.
+            // A graph source in the default graph is named by its id.
+            let named_by_address =
+                named_by_address
+                    .into_iter()
+                    .chain(members.iter().flatten().filter_map(|gs_id| {
+                        Some((
+                            fluree_db_core::LedgerRef::parse(gs_id).ok()?,
+                            gs_id.as_ref(),
+                        ))
+                    }));
+            let dataset_db = dataset_db.named_by_address(named_by_address);
+            dataset_db.refuse_aliases_spelling_members(
+                spec.named_graphs
+                    .iter()
+                    .filter_map(dataset::GraphSource::alias),
+            )?;
             Ok(dataset_db.with_model_heads(loads.model_heads()))
         }
     }};
@@ -399,6 +426,54 @@ mod tests {
             assert_eq!(err.status_code(), 400, "{iri}: {err}");
             assert!(err.to_string().contains("no target"), "{iri}: {err}");
         }
+    }
+
+    /// A `fromNamed` alias spelling a default-graph graph source's id, in any
+    /// spelling, is refused: the graph source is a member named by its id,
+    /// which every spelling of that id reaches, so the alias would make two
+    /// spellings of one id read two members. Beside a `from` ledger that is
+    /// no graph source, an alias spelling its address names one member and is
+    /// kept, as before.
+    #[cfg(feature = "iceberg")]
+    #[tokio::test]
+    async fn an_alias_spelling_a_default_graph_sources_id_is_refused() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        fluree.create_ledger("plain").await.unwrap();
+        let config =
+            crate::R2rmlCreateConfig::new_direct("gs-a", "s3://bucket/wh/table", "mapping")
+                .to_iceberg_gs_config("mapping-address")
+                .to_json()
+                .unwrap();
+        fluree
+            .publisher()
+            .unwrap()
+            .publish_graph_source(
+                "gs-a",
+                "main",
+                fluree_db_nameservice::GraphSourceType::Iceberg,
+                &config,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        for alias in ["gs-a", "urn:fluree:gs-a:main"] {
+            let spec = DatasetSpec::new()
+                .with_default(source("gs-a:main"))
+                .with_named(source("plain:main").with_alias(alias));
+            let err = fluree.build_dataset_view(&spec).await.unwrap_err();
+            assert_eq!(err.status_code(), 400, "{alias}: {err}");
+            assert!(
+                err.to_string()
+                    .contains("spells an address member 'gs-a:main' answers to"),
+                "{alias}: {err}"
+            );
+        }
+
+        let spec = DatasetSpec::new()
+            .with_default(source("plain:main"))
+            .with_named(source("gs-a:main").with_alias("plain"));
+        fluree.build_dataset_view(&spec).await.unwrap();
     }
 
     /// [`Fluree::build_dataset_view`], with the model ledger's override control

@@ -229,7 +229,7 @@ fn format_delimited_bytes(
     reject_non_tabular(result, delimiter)?;
 
     let compactor = IriCompactor::new(
-        read_snapshot(result, snapshot).shared_namespaces(),
+        super::read_snapshot(result, snapshot).shared_namespaces(),
         &result.context,
     )
     .with_absolute_iris(absolute_iris);
@@ -290,7 +290,7 @@ fn format_delimited_bytes_limited(
     reject_non_tabular(result, delimiter)?;
 
     let compactor = IriCompactor::new(
-        read_snapshot(result, snapshot).shared_namespaces(),
+        super::read_snapshot(result, snapshot).shared_namespaces(),
         &result.context,
     )
     .with_absolute_iris(absolute_iris);
@@ -339,15 +339,6 @@ fn format_delimited_limited(
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
-
-/// The snapshot `result` was read from: its read view's, when it carries one,
-/// as every other formatter reads it.
-fn read_snapshot<'a>(result: &'a QueryResult, snapshot: &'a LedgerSnapshot) -> &'a LedgerSnapshot {
-    result
-        .read_view
-        .as_ref()
-        .map_or(snapshot, |v| v.snapshot.as_ref())
-}
 
 /// Reject non-tabular results (CONSTRUCT, hydration).
 fn reject_non_tabular(result: &QueryResult, delimiter: Delimiter) -> Result<()> {

@@ -37,6 +37,7 @@ pub(crate) mod cyclic_bgp;
 pub mod datalog_rules;
 pub mod dataset;
 pub mod dataset_operator;
+pub(crate) mod dataset_stats;
 pub mod default_graph_source;
 pub mod dict_overlay;
 pub mod distinct;
