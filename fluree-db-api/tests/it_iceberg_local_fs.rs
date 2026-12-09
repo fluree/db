@@ -6545,5 +6545,51 @@ async fn a_graph_scope_naming_a_source_outside_the_dataset_is_refused_on_a_ledge
     // The ledger's own data still answers through the same views.
     let own = fluree.query(&plain, NAME_SPARQL).await.expect("own data");
     assert_eq!(own.row_count(), 1, "the ledger's own data");
+
+    // A COUNT over a graph scope may be folded from the source's columns or
+    // its manifest without a scan; the fold keeps the scan's rules. Under an
+    // explicit dataset a graph scope reads only the dataset's named graphs:
+    // the source counts nothing until the dataset names it. The source's own
+    // view still counts its rows.
+    let count_of = |v: &serde_json::Value| {
+        v["results"]["bindings"][0]["n"]["value"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let counted = format!("{{ GRAPH <{gs}> {{ ?s <http://example.org/name> ?name }} }}");
+    for (label, q, want) in [
+        (
+            "FROM ledger, GRAPH source",
+            format!("SELECT (COUNT(*) AS ?n) FROM <scope-crm:main> WHERE {counted}"),
+            "0",
+        ),
+        (
+            "FROM ledger FROM NAMED source, GRAPH source",
+            format!(
+                "SELECT (COUNT(*) AS ?n) FROM <scope-crm:main> FROM NAMED <{gs}> WHERE {counted}"
+            ),
+            "5",
+        ),
+    ] {
+        let got = fluree
+            .query_from()
+            .sparql(&q)
+            .execute_formatted()
+            .await
+            .map(|v| count_of(&v));
+        if !matches!(&got, Ok(Some(n)) if n == want) {
+            wrong.push(format!("{label}: want {want}, got {got:?}"));
+        }
+    }
+    let source_view = fluree.db_or_graph_source(gs).await.expect("source view");
+    let own_count = source_view
+        .query(&fluree)
+        .sparql("SELECT (COUNT(*) AS ?n) WHERE { ?s <http://example.org/name> ?name }")
+        .execute_formatted()
+        .await
+        .map(|v| count_of(&v));
+    if !matches!(&own_count, Ok(Some(n)) if n == "5") {
+        wrong.push(format!("the source's own COUNT: {own_count:?}"));
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

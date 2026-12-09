@@ -325,6 +325,48 @@ fn derived_class_prefixes(
 }
 
 impl R2rmlPolicyGate {
+    /// Refuse a read of `graph_source_id` that a graph scope reached from
+    /// outside the query's dataset.
+    ///
+    /// Outside a dataset the context's policy is the source's own only where
+    /// the context was built for it. A source that a query over another graph
+    /// reaches through `GRAPH` (or a graph variable bound to its IRI) would be
+    /// read under that graph's policy, or under none, so it is refused with the
+    /// remedy. A source that is a named graph of the dataset is read under its
+    /// own entry's policy, and passes.
+    ///
+    /// Every reader of a source applies this before it reads. The scan and the
+    /// SQL lane do it through [`Self::build`]. The fused aggregate, which folds
+    /// a source without a scan, calls it directly, with `in_graph_scope` true.
+    pub(crate) fn refuse_outside_dataset(
+        ctx: &ExecutionContext<'_>,
+        graph_source_id: &str,
+        in_graph_scope: bool,
+    ) -> Result<()> {
+        if !in_graph_scope
+            || ctx
+                .dataset
+                .and_then(|ds| ds.named_graph(graph_source_id))
+                .is_some()
+        {
+            return Ok(());
+        }
+        let other_policy = ctx
+            .policy_source
+            .as_deref()
+            .is_some_and(|source| source != graph_source_id);
+        if other_policy {
+            return Err(QueryError::InvalidQuery(format!(
+                "Graph source '{graph_source_id}' is reached through a graph scope but \
+                 is not in the query's dataset, so the view policy in force is not the \
+                 source's own. Name it in from-named \
+                 (SPARQL: FROM NAMED <{graph_source_id}>) and use GRAPH \
+                 <{graph_source_id}> or VALUES ?g {{ <{graph_source_id}> }}."
+            )));
+        }
+        Ok(())
+    }
+
     /// Build the gate for this scan of `graph_source_id`, or `None` when no
     /// view policy governs the source and the scan may run unfiltered.
     ///
@@ -347,28 +389,11 @@ impl R2rmlPolicyGate {
         let (enforcer, encoder) = match ctx.dataset.and_then(|ds| ds.named_graph(graph_source_id)) {
             Some(graph) => (graph.policy_enforcer.clone(), Some(graph.snapshot.clone())),
             None => {
-                // Outside a dataset the context's policy is the source's own
-                // only where the context was built for it. A source a query
-                // over another graph reaches through `GRAPH` (a graph variable
-                // bound to its IRI) would be read under that graph's policy,
-                // or none: refuse it.
                 let in_graph_scope = matches!(
                     &ctx.active_graph,
                     crate::dataset::ActiveGraph::Named(iri) if iri.as_ref() == graph_source_id
                 );
-                let other_policy = ctx
-                    .policy_source
-                    .as_deref()
-                    .is_some_and(|source| source != graph_source_id);
-                if in_graph_scope && other_policy {
-                    return Err(QueryError::InvalidQuery(format!(
-                        "Graph source '{graph_source_id}' is reached through a graph scope but \
-                         is not in the query's dataset, so the view policy in force is not the \
-                         source's own. Name it in from-named \
-                         (SPARQL: FROM NAMED <{graph_source_id}>) and use GRAPH \
-                         <{graph_source_id}> or VALUES ?g {{ <{graph_source_id}> }}."
-                    )));
-                }
+                Self::refuse_outside_dataset(ctx, graph_source_id, in_graph_scope)?;
                 if ctx.allow_unfiltered() {
                     return Ok(None);
                 }

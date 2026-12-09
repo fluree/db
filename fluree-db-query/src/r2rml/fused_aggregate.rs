@@ -3165,6 +3165,16 @@ impl FusedR2rmlAggregateOperator {
         if !self.dataset_is_single_source(ctx) {
             return Ok(None);
         }
+        // The fold reads its graph without the graph operator or a scan, so it
+        // keeps their rules for what a graph scope may read. Under an explicit
+        // dataset, a graph that is not one of its named graphs reads as empty
+        // (the graph operator's rule); the generic pipeline answers that.
+        if ctx
+            .explicit_dataset()
+            .is_some_and(|ds| !ds.has_named_graph(&self.graph_iri))
+        {
+            return Ok(None);
+        }
         // Load the compiled mapping first so the rewrite can decide whether a
         // same-subject `rdf:type` is safe to fuse into the star (see
         // `rewrite::class_fusion_is_safe`); it is then reused as the resolved
@@ -3190,6 +3200,15 @@ impl FusedR2rmlAggregateOperator {
             }
             _ => None,
         };
+        // A source reached through this graph scope from outside the query's
+        // dataset is refused, as the scan's policy gate refuses it.
+        if mapping.is_some() {
+            crate::r2rml::policy::R2rmlPolicyGate::refuse_outside_dataset(
+                ctx,
+                &self.graph_iri,
+                true,
+            )?;
+        }
 
         // Rewrite the inner triples for this graph using the active snapshot.
         // A non-R2RML graph (or an unconvertible pattern) leaves triples
