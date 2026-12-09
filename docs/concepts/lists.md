@@ -65,7 +65,7 @@ A chain is stored as the `rdf:first` / `rdf:rest` triples it spells, and read as
 
 A JSON-LD crawl returns a chain stored as triples as a `@list` when each of its cells holds just its `rdf:first` and `rdf:rest`, and otherwise as its cells, nodes that keep every triple they hold.
 
-A bulk import (`fluree create --from`) stores a list written out as `rdf:first` / `rdf:rest` triples as a transaction does, by these rules, and a `( … )` compactly, its inner lists included. In a file large enough to be cut into chunks, a list whose cells are in different chunks is stored when every chunk is in, in one more commit at the end of the import.
+A bulk import (`fluree create --from`) stores a list written out as `rdf:first` / `rdf:rest` triples as a transaction does, by these rules, and a `( … )` compactly, its inner lists included. In a file large enough to be cut into chunks, a list written out with labeled blank nodes (as N-Triples always is) is decided once every chunk is in, since another chunk could name one of its cells; such lists are committed at the end of the import, after the chunks' own commits.
 
 Data written before nested lists were stored compactly holds an inner list as its triples, with its head a member of the outer list. A JSON-LD crawl reads such data as the nested list. To store lists an earlier release wrote as triples compactly, see [Lists stored as triples](../operations/upgrading-from-4.2.md#lists-stored-as-triples).
 

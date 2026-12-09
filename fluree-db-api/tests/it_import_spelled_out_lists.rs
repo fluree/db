@@ -165,21 +165,29 @@ async fn a_list_cut_across_chunks_is_stored_as_a_transaction_stores_it() {
             })
             .collect()
     };
-    let mut text = String::from(
+    // Edges whose cells are in later chunks; and ex:w's whole list, whose
+    // cell the last chunk names again.
+    let mut text = format!(
         "<http://example.org/s> <http://example.org/p> _:l0 .\n\
          <http://example.org/u> <http://example.org/p> _:n0 .\n\
-         <http://example.org/t> <http://example.org/p> _:m0 .\n",
+         <http://example.org/t> <http://example.org/p> _:m0 .\n\
+         <http://example.org/w> <http://example.org/p> _:d0 .\n\
+         _:d0 {FIRST} \"y\" .\n_:d0 {REST} {NIL} .\n"
     );
     text.push_str(&padding(0));
+    // The cells of those edges; and ex:v's whole list, no other chunk names.
     text.push_str(&format!(
         "_:l0 {FIRST} \"a\" .\n_:l0 {REST} _:l1 .\n_:l1 {FIRST} \"b\" .\n_:l1 {REST} {NIL} .\n\
          _:n0 {FIRST} _:i0 .\n_:n0 {REST} {NIL} .\n\
-         _:m0 {FIRST} \"x\" .\n_:m0 {REST} {NIL} .\n"
+         _:m0 {FIRST} \"x\" .\n_:m0 {REST} {NIL} .\n\
+         <http://example.org/v> <http://example.org/p> _:k0 .\n\
+         _:k0 {FIRST} \"c\" .\n_:k0 {REST} _:k1 .\n_:k1 {FIRST} \"d\" .\n_:k1 {REST} {NIL} .\n"
     ));
     text.push_str(&padding(11_000));
     text.push_str(&format!(
         "_:i0 {FIRST} \"1\" .\n_:i0 {REST} {NIL} .\n\
-         _:m0 <http://example.org/note> \"no cell\" .\n"
+         _:m0 <http://example.org/note> \"no cell\" .\n\
+         <http://example.org/w2> <http://example.org/q> _:d0 .\n"
     ));
     assert!(
         text.len() > 2 * 1024 * 1024,
@@ -189,7 +197,12 @@ async fn a_list_cut_across_chunks_is_stored_as_a_transaction_stores_it() {
 
     let copy = "it/import-spelled-lists/cut:main";
     let t = import(&fluree, copy, data_dir.path(), Some(1)).await;
-    assert!(t > 3, "test is vacuous unless the file was cut: t = {t}");
+    // Three chunks, the middle one's held-back list, and the lists decided
+    // at the end.
+    assert!(
+        t >= 5,
+        "test is vacuous unless the file was cut and a chunk held back a list: t = {t}"
+    );
 
     let reference = "it/import-spelled-lists/reference:main";
     insert_turtle(
@@ -197,10 +210,11 @@ async fn a_list_cut_across_chunks_is_stored_as_a_transaction_stores_it() {
         reference,
         "@prefix ex: <http://example.org/> .
          ex:s ex:p ( \"a\" \"b\" ) .
-         ex:u ex:p ( ( \"1\" ) ) .",
+         ex:u ex:p ( ( \"1\" ) ) .
+         ex:v ex:p ( \"c\" \"d\" ) .",
     )
     .await;
-    for subject in ["ex:s", "ex:u"] {
+    for subject in ["ex:s", "ex:u", "ex:v"] {
         assert_eq!(
             values(&fluree, copy, subject).await,
             values(&fluree, reference, subject).await,
@@ -235,5 +249,28 @@ async fn a_list_cut_across_chunks_is_stored_as_a_transaction_stores_it() {
         rows,
         json!([["x", "no cell"]]),
         "a node another chunk describes stays triples"
+    );
+
+    let rows = support::query_jsonld(
+        &fluree,
+        &ledger,
+        &json!({
+            "@context": ctx(),
+            "select": ["?first"],
+            "where": [
+                {"@id": "ex:w", "ex:p": "?d"},
+                {"@id": "ex:w2", "ex:q": "?d"},
+                {"@id": "?d", "http://www.w3.org/1999/02/22-rdf-syntax-ns#first": "?first"}
+            ]
+        }),
+    )
+    .await
+    .expect("query")
+    .to_jsonld(&ledger.snapshot)
+    .expect("to_jsonld");
+    assert_eq!(
+        rows,
+        json!([["y"]]),
+        "a list a chunk held back, whose cell another chunk names, stays triples"
     );
 }

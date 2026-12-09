@@ -136,10 +136,229 @@ mod inner {
     }
 
     impl ListCarry {
+        /// A chunk of the document `skolem_base` holding nothing back, whose
+        /// subject dictionary still rules out cells.
+        pub fn of_chunk(skolem_base: String, chunk_idx: usize) -> Self {
+            Self {
+                skolem_base,
+                chunk_idx,
+                flakes: Vec::new(),
+                lists: Vec::new(),
+            }
+        }
+
+        /// The triples of a held-back batch's lists, stored as triples after
+        /// all ([`rebuild_candidates`]), as chunk `chunk_idx` of the document
+        /// `skolem_base` holds them back.
+        pub fn rebuilt(skolem_base: String, chunk_idx: usize, flakes: Vec<Flake>) -> Self {
+            Self {
+                skolem_base,
+                chunk_idx,
+                flakes,
+                lists: Vec::new(),
+            }
+        }
+
         /// Whether the chunk held nothing back.
         pub fn is_empty(&self) -> bool {
             self.flakes.is_empty() && self.lists.is_empty()
         }
+    }
+
+    /// The lists a chunk of a split document folded from cells that include
+    /// labeled blank nodes: another chunk may still name one, so they are
+    /// stored ahead of the document's end in a batch of their own, kept back
+    /// until [`dirty_candidates`] finds no other part of the document names
+    /// their cells.
+    pub struct ListCandidates {
+        /// The document's skolem base.
+        pub skolem_base: String,
+        /// The chunk that folded them.
+        pub chunk_idx: usize,
+        pub lists: Vec<crate::lists::PendingList>,
+        pub cells: CandidateCells,
+    }
+
+    /// The cells candidate lists were folded from, by name without the
+    /// document's `fdb-{skolem_base}-`, each list's in the order
+    /// [`crate::lists::chain_with_cells`] takes them.
+    pub struct CandidateCells {
+        prefix: String,
+        names: Vec<u8>,
+        ends: Vec<u32>,
+        /// Each list's member count and cell count.
+        lists: Vec<(u32, u32)>,
+    }
+
+    impl CandidateCells {
+        fn new(skolem_base: &str) -> Self {
+            Self {
+                prefix: format!("{}-{skolem_base}-", crate::namespace::BLANK_NODE_ID_PREFIX),
+                names: Vec::new(),
+                ends: Vec::new(),
+                lists: Vec::new(),
+            }
+        }
+
+        /// Add a list of `members` members folded from `cells`. False, and
+        /// nothing added, when a cell is no blank node of the document.
+        fn push(&mut self, members: usize, cells: &[&Sid]) -> bool {
+            let ours = |c: &&Sid| {
+                c.namespace_code == fluree_vocab::namespaces::BLANK_NODE
+                    && c.name.starts_with(self.prefix.as_str())
+            };
+            if !cells.iter().all(ours) {
+                return false;
+            }
+            for cell in cells {
+                self.names
+                    .extend_from_slice(&cell.name.as_bytes()[self.prefix.len()..]);
+                self.ends.push(self.names.len() as u32);
+            }
+            self.lists.push((members as u32, cells.len() as u32));
+            true
+        }
+
+        /// The members the lists hold, together.
+        pub fn members(&self) -> usize {
+            self.lists.iter().map(|&(m, _)| m as usize).sum()
+        }
+
+        fn names(&self) -> impl Iterator<Item = &[u8]> {
+            let mut start = 0;
+            self.ends.iter().map(move |&end| {
+                let name = &self.names[start..end as usize];
+                start = end as usize;
+                name
+            })
+        }
+    }
+
+    fn name_hash(name: &[u8]) -> u64 {
+        xxhash_rust::xxh3::xxh3_64(name)
+    }
+
+    /// Call `named` with every blank node `flake` names: its subject, its
+    /// object, and those of the triple terms it holds.
+    fn blank_mentions(flake: &Flake, named: &mut impl FnMut(&Sid)) {
+        fn value(o: &FlakeValue, named: &mut impl FnMut(&Sid)) {
+            match o {
+                FlakeValue::Ref(o) => named(o),
+                FlakeValue::TripleTerm(term) => {
+                    named(&term.s);
+                    value(&term.o, named);
+                }
+                _ => {}
+            }
+        }
+        named(&flake.s);
+        value(&flake.o, named);
+    }
+
+    /// Which held-back batches another part of their document names a cell
+    /// of. `batches` gives each batch's document skolem base, cells, and
+    /// subject dictionary. The other parts are:
+    ///
+    /// - the document's chunks' subject dictionaries, which `written` reads
+    ///   out, calling back with each blank node's name in chunk `chunk_idx`'s;
+    /// - the triples and lists `carries` hold;
+    /// - the batches' own dictionaries;
+    /// - the other batches' cells.
+    ///
+    /// A list whose cell another part names is no list a transaction of the
+    /// whole document would store, so such a batch is stored as triples after
+    /// all ([`rebuild_candidates`]). Names are compared by hash, and a
+    /// collision only marks a batch too.
+    pub fn dirty_candidates<E>(
+        batches: &[(&str, &CandidateCells, Option<&ChunkSubjectDict>)],
+        carries: &[ListCarry],
+        mut written: impl FnMut(usize, &mut dyn FnMut(&[u8])) -> Result<(), E>,
+    ) -> Result<HashSet<usize>, E> {
+        use fluree_vocab::namespaces::BLANK_NODE;
+        let mut dirty = HashSet::new();
+        let mut bases: Vec<&str> = batches.iter().map(|b| b.0).collect();
+        bases.sort_unstable();
+        bases.dedup();
+        for base in bases {
+            let prefix = format!("{}-{base}-", crate::namespace::BLANK_NODE_ID_PREFIX);
+            let mut cells: FxHashMap<u64, usize> = FxHashMap::default();
+            for (i, (_, batch_cells, _)) in batches.iter().enumerate().filter(|(_, b)| b.0 == base)
+            {
+                for name in batch_cells.names() {
+                    if let Some(other) = cells.insert(name_hash(name), i) {
+                        dirty.extend([other, i]);
+                    }
+                }
+            }
+            let mut probe = |name: &[u8]| {
+                if let Some(suffix) = name.strip_prefix(prefix.as_bytes()) {
+                    if let Some(&i) = cells.get(&name_hash(suffix)) {
+                        dirty.insert(i);
+                    }
+                }
+            };
+            for carry in carries.iter().filter(|c| c.skolem_base == base) {
+                written(carry.chunk_idx, &mut probe)?;
+                let members = carry
+                    .lists
+                    .iter()
+                    .flat_map(crate::lists::PendingList::members);
+                for flake in carry.flakes.iter().chain(members) {
+                    blank_mentions(flake, &mut |sid| {
+                        if sid.namespace_code == BLANK_NODE {
+                            probe(sid.name.as_bytes());
+                        }
+                    });
+                }
+            }
+            for (_, _, dict) in batches.iter().filter(|b| b.0 == base) {
+                for (ns, name) in dict.iter().flat_map(|d| d.forward_entries()) {
+                    if *ns == BLANK_NODE {
+                        probe(name);
+                    }
+                }
+            }
+        }
+        Ok(dirty)
+    }
+
+    /// The triples a held-back batch's lists were folded from: `stored`, the
+    /// flakes the batch's commit holds, each list's members in turn, and
+    /// `cells`, the lists' cells.
+    pub fn rebuild_candidates(
+        stored: Vec<Flake>,
+        cells: &CandidateCells,
+    ) -> Result<Vec<Flake>, String> {
+        use fluree_db_core::list_index::NESTED;
+        let mut names = cells.names().map(|name| {
+            let name = String::from_utf8_lossy(name);
+            Sid::new(
+                fluree_vocab::namespaces::BLANK_NODE,
+                format!("{}{name}", cells.prefix),
+            )
+        });
+        let mut stored = stored.into_iter();
+        let mut out = Vec::new();
+        for &(members, cell_count) in &cells.lists {
+            let members: Vec<Flake> = stored.by_ref().take(members as usize).collect();
+            let list = |f: &Flake| {
+                let m = f.m.as_ref().filter(|m| m.i.is_some())?;
+                Some((f.g.clone(), f.s.clone(), f.p.clone(), m.list & !NESTED))
+            };
+            let first = members.first().and_then(list);
+            if first.is_none() || members.iter().any(|f| list(f) != first) {
+                return Err("a held-back list is not stored as one compact list".to_string());
+            }
+            let mut these = names.by_ref().take(cell_count as usize);
+            let triples = crate::lists::chain_with_cells(members, &mut these)
+                .filter(|_| these.next().is_none())
+                .ok_or_else(|| "a held-back list does not fit its cells".to_string())?;
+            out.extend(triples);
+        }
+        if stored.next().is_some() {
+            return Err("a held-back batch holds more than its lists".to_string());
+        }
+        Ok(out)
     }
 
     /// The flakes and lists that store what `carries` hold, the chunks of
@@ -157,10 +376,14 @@ mod inner {
     ) -> Result<(Vec<Flake>, Vec<crate::lists::PendingList>), E> {
         use fluree_vocab::namespaces::BLANK_NODE;
         let mut docs: Vec<(String, Vec<ListCarry>)> = Vec::new();
+        let mut doc_of: HashMap<String, usize> = HashMap::new();
         for carry in carries {
-            match docs.last_mut() {
-                Some((base, doc)) if *base == carry.skolem_base => doc.push(carry),
-                _ => docs.push((carry.skolem_base.clone(), vec![carry])),
+            match doc_of.get(&carry.skolem_base) {
+                Some(&doc) => docs[doc].1.push(carry),
+                None => {
+                    doc_of.insert(carry.skolem_base.clone(), docs.len());
+                    docs.push((carry.skolem_base.clone(), vec![carry]));
+                }
             }
         }
         let mut out_flakes = Vec::new();
@@ -1066,6 +1289,9 @@ mod inner {
         /// For a chunk of a split document, what it holds for lists until
         /// the whole document is in (see [`ImportSink::set_split_document`]).
         pub list_carry: Option<ListCarry>,
+        /// For a chunk of a split document, the lists it stores ahead of the
+        /// document's end in a batch of their own (see [`ListCandidates`]).
+        pub list_candidates: Option<ListCandidates>,
     }
 
     impl<'a> ImportSink<'a> {
@@ -1240,7 +1466,7 @@ mod inner {
             TransactError,
         > {
             let output = self.into_output()?;
-            if output.list_carry.is_some() {
+            if output.list_carry.is_some() || output.list_candidates.is_some() {
                 return Err(TransactError::CommitCodec(CommitCodecError::InvalidOp(
                     "a chunk of a split document hands on lists this import path cannot \
                      carry"
@@ -1275,7 +1501,7 @@ mod inner {
                 {
                     sink.write_flake(&flake);
                 }
-                return sink.finish_output(None);
+                return sink.finish_output(None, None);
             }
             if sink.split_document {
                 return sink.carry_output(begun);
@@ -1298,13 +1524,15 @@ mod inner {
                 sink.write_flake(flake);
             }
             sink.store_lists(lists);
-            sink.finish_output(None)
+            sink.finish_output(None, None)
         }
 
         /// [`Self::into_output`] for a chunk of a split document. A `( … )`
         /// is stored here, its inner lists folded, unless it names a labeled
-        /// blank node that may still head a list; that list, and every held
-        /// triple, goes on in the [`ListCarry`].
+        /// blank node that may still head a list; that list goes on in the
+        /// [`ListCarry`]. The chains among the held triples are folded as
+        /// [`Self::chain_held`] says, and every held triple left goes on in
+        /// the carry too.
         fn carry_output(
             mut self,
             begun: Vec<BegunList>,
@@ -1329,13 +1557,96 @@ mod inner {
             let anon_cell = |sid: &Sid| open.get(sid) == Some(&true);
             let (flakes, local) = crate::lists::nest_lists(local, flakes, anon_cell);
             self.store_lists(local);
+            let (flakes, candidates) = self.chain_held(flakes, &open, chunk_idx);
             let carry = ListCarry {
                 skolem_base: self.skolem_base.clone(),
                 chunk_idx,
                 flakes,
                 lists: carried,
             };
-            self.finish_output(Some(carry))
+            self.finish_output(Some(carry), candidates)
+        }
+
+        /// The chains among `flakes`, held triples of a chunk of a split
+        /// document whose blank nodes `open` may be cells, folded as a
+        /// transaction folds them, and the triples left.
+        ///
+        /// - A list folded from anonymous cells only is stored here.
+        /// - A list folded from cells that include labeled ones becomes a
+        ///   candidate ([`ListCandidates`]): it stands unless another chunk
+        ///   names one of its cells.
+        /// - A list holding a labeled node that may still head a list, whose
+        ///   cells another chunk may describe, goes back among the triples
+        ///   left, as the triples it was folded from.
+        fn chain_held(
+            &mut self,
+            flakes: Vec<Flake>,
+            open: &HashMap<Sid, bool>,
+            chunk_idx: usize,
+        ) -> (Vec<Flake>, Option<ListCandidates>) {
+            let is_cell = |sid: &Sid| open.contains_key(sid);
+            let (flakes, chained) = crate::lists::chain_lists_traced(flakes, is_cell);
+            if chained.is_empty() {
+                return (flakes, None);
+            }
+            let (lists, chains): (Vec<_>, Vec<_>) = chained
+                .into_iter()
+                .enumerate()
+                .map(|(i, chained)| {
+                    let cells = format!("{}--x{}-{i}-", self.skolem_base, self.sub_chunk);
+                    let list = crate::lists::PendingList::new(chained.members, cells);
+                    (list, chained.triples)
+                })
+                .unzip();
+            let (mut flakes, nested) = crate::lists::nest_lists_traced(lists, flakes, is_cell);
+            let labeled = |sid: &Sid| open.get(sid) == Some(&false);
+            let rdf_first = Sid::new(
+                fluree_vocab::namespaces::RDF,
+                fluree_vocab::predicates::RDF_FIRST,
+            );
+            let mut stored = Vec::new();
+            let mut candidates = Vec::new();
+            let mut cells = CandidateCells::new(&self.skolem_base);
+            for ((list, inner), chain) in nested.into_iter().zip(chains) {
+                // The edge, then each cell's two triples, each followed by
+                // those of the list its `rdf:first` heads.
+                let mut triples = Vec::with_capacity(chain.len());
+                let mut chain = chain.into_iter();
+                triples.extend(chain.next());
+                let mut inner = inner.into_iter();
+                while let (Some(first), Some(rest)) = (chain.next(), chain.next()) {
+                    triples.extend([first, rest]);
+                    triples.extend(inner.next().into_iter().flatten());
+                }
+                let reaches = list
+                    .members()
+                    .iter()
+                    .any(|m| matches!(&m.o, FlakeValue::Ref(o) if labeled(o)));
+                if reaches {
+                    flakes.extend(triples);
+                    continue;
+                }
+                let folded: Vec<&Sid> = triples
+                    .iter()
+                    .filter(|f| f.p == rdf_first)
+                    .map(|f| &f.s)
+                    .collect();
+                if !folded.iter().any(|cell| labeled(cell)) {
+                    stored.push(list);
+                } else if cells.push(list.members().len(), &folded) {
+                    candidates.push(list);
+                } else {
+                    flakes.extend(triples);
+                }
+            }
+            self.store_lists(stored);
+            let candidates = (!candidates.is_empty()).then(|| ListCandidates {
+                skolem_base: self.skolem_base.clone(),
+                chunk_idx,
+                lists: candidates,
+                cells,
+            });
+            (flakes, candidates)
         }
 
         /// For each list begun, whether it names a labeled blank node that
@@ -1457,6 +1768,7 @@ mod inner {
         fn finish_output(
             self,
             list_carry: Option<ListCarry>,
+            list_candidates: Option<ListCandidates>,
         ) -> Result<ImportSinkOutput, TransactError> {
             if let Some(err) = self.encode_error {
                 return Err(err);
@@ -1467,6 +1779,7 @@ mod inner {
                 spool_ctx: self.spool_ctx,
                 named_graphs: self.named_graphs.into_iter().map(|(_, g)| g).collect(),
                 list_carry,
+                list_candidates,
             })
         }
 
@@ -2961,6 +3274,26 @@ mod inner {
         /// What a bulk import of `lines` stores, the document cut into chunks
         /// after each statement index in `cuts`; with none, one whole chunk.
         fn imported(lines: &[&str], cuts: &[usize]) -> std::collections::BTreeSet<String> {
+            imported_by(lines, cuts).0
+        }
+
+        /// How many batches of lists the chunks held back, and how many of
+        /// those another chunk named a cell of.
+        #[derive(Debug, Default, PartialEq)]
+        struct HeldBack {
+            batches: usize,
+            dirty: usize,
+        }
+
+        /// [`imported`], and how the held-back batches went: as the import
+        /// does, each chunk's candidate lists are encoded in a batch of their
+        /// own, committed unless another chunk names a cell of theirs, and
+        /// stored as triples otherwise.
+        fn imported_by(
+            lines: &[&str],
+            cuts: &[usize],
+        ) -> (std::collections::BTreeSet<String>, HeldBack) {
+            use fluree_vocab::namespaces::BLANK_NODE;
             let ns = NamespaceRegistry::new();
             let config = make_spool_config(&ns);
             let dir = tempfile::tempdir().unwrap();
@@ -2970,6 +3303,7 @@ mod inner {
             let split = !cuts.is_empty();
             let mut stored = std::collections::BTreeSet::new();
             let mut carries = Vec::new();
+            let mut candidates = Vec::new();
             let mut dicts = Vec::new();
             for (k, range) in bounds.windows(2).enumerate() {
                 let ttl = format!("{PREFIXES}{}", lines[range[0]..range[1]].join("\n"));
@@ -2989,17 +3323,69 @@ mod inner {
                 let spool = output.spool_ctx.unwrap().finish_buffered();
                 dicts.push(spool.subjects.into_forward_entries());
                 carries.extend(output.list_carry);
+                candidates.extend(output.list_candidates);
             }
             assert_eq!(
                 split,
                 !carries.is_empty(),
                 "every chunk of a split document carries"
             );
+            // Each chunk's candidates, in a batch of their own.
+            let batches: Vec<_> = candidates
+                .into_iter()
+                .enumerate()
+                .map(|(i, candidates)| {
+                    let mut cache = WorkerCache::new(Arc::clone(&config.ns_alloc));
+                    let mut sink =
+                        ImportSink::new_cached(&mut cache, 1, String::new(), 0, false).unwrap();
+                    let path = dir.path().join(format!("batch_{i}.spool"));
+                    sink.set_spool_context(SpoolContext::new(path, 0, 0, &config).unwrap());
+                    sink.write_decided(Vec::new(), candidates.lists).unwrap();
+                    let output = sink.into_output().unwrap();
+                    let commit = output.writer.finish(&make_envelope(1)).unwrap();
+                    let flakes = read_commit(&commit.bytes).unwrap().flakes;
+                    let dict = output.spool_ctx.unwrap().finish_buffered().subjects;
+                    let ListCandidates {
+                        skolem_base,
+                        chunk_idx,
+                        cells,
+                        ..
+                    } = candidates;
+                    (skolem_base, chunk_idx, cells, flakes, dict)
+                })
+                .collect();
+            let parts: Vec<_> = batches
+                .iter()
+                .map(|(base, _, cells, _, dict)| (base.as_str(), cells, Some(dict)))
+                .collect();
+            let dirty = dirty_candidates(&parts, &carries, |chunk, named| {
+                for (ns, name) in &dicts[chunk] {
+                    if *ns == BLANK_NODE {
+                        named(name);
+                    }
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            let held_back = HeldBack {
+                batches: batches.len(),
+                dirty: dirty.len(),
+            };
+            for (i, (base, chunk, cells, flakes, dict)) in batches.into_iter().enumerate() {
+                if dirty.contains(&i) {
+                    let triples = rebuild_candidates(flakes, &cells).unwrap();
+                    carries.push(ListCarry::rebuilt(base, chunk, triples));
+                } else {
+                    stored.extend(flakes.iter().map(shown));
+                    carries.push(ListCarry::of_chunk(base, dicts.len()));
+                    dicts.push(dict.into_forward_entries());
+                }
+            }
             let (flakes, lists) = decide_carried_lists(carries, |chunk, names| {
                 Ok::<_, ()>(
                     dicts[chunk]
                         .iter()
-                        .filter(|(ns, _)| *ns == fluree_vocab::namespaces::BLANK_NODE)
+                        .filter(|(ns, _)| *ns == BLANK_NODE)
                         .filter_map(|(_, name)| names.get(std::str::from_utf8(name).unwrap()))
                         .cloned()
                         .collect(),
@@ -3009,7 +3395,7 @@ mod inner {
             stored.extend(flakes.iter().map(shown));
             let lists = crate::lists::store_lists_claiming(lists, &config.list_owners);
             stored.extend(lists.iter().map(shown));
-            stored
+            (stored, held_back)
         }
 
         /// A bulk import of `lines` stores what a transaction of them does,
@@ -3138,6 +3524,76 @@ mod inner {
             );
         }
 
+        /// `stored` with each list member's list id left out: a list takes
+        /// its owner's next id in the order the import's parts claim them
+        /// ([`crate::lists::store_lists_claiming`]).
+        fn unnumbered(stored: &std::collections::BTreeSet<String>) -> Vec<String> {
+            let mut out: Vec<String> = stored
+                .iter()
+                .map(|f| match f.rfind("Some((") {
+                    Some(at) => {
+                        let (head, meta) = f.split_at(at);
+                        let mut parts: Vec<&str> = meta.splitn(3, ", ").collect();
+                        if parts.len() == 3 {
+                            parts[1] = "_";
+                        }
+                        format!("{head}{}", parts.join(", "))
+                    }
+                    None => f.clone(),
+                })
+                .collect();
+            out.sort();
+            out
+        }
+
+        /// In a split document, a chunk stores the lists it folds from
+        /// labeled cells ahead of the document's end, unless another chunk
+        /// names a cell: then they are decided with the whole document, as a
+        /// transaction decides them.
+        #[test]
+        fn a_chunk_holds_back_its_lists_until_no_other_chunk_names_a_cell() {
+            let ends_apart = |extra: &str| {
+                let mut lines = CHAIN.to_vec();
+                lines.push(extra);
+                let (stored, held_back) = imported_by(&lines, &[CHAIN.len()]);
+                assert_eq!(
+                    unnumbered(&stored),
+                    unnumbered(&transacted(&lines)),
+                    "{extra}"
+                );
+                (stored, held_back)
+            };
+            let held = |batches, dirty| HeldBack { batches, dirty };
+            let pad = "ex:z ex:q \"pad\" .";
+            let (stored, held_back) = ends_apart(pad);
+            assert_eq!(held_back, held(1, 0));
+            let mut lines = CHAIN.to_vec();
+            lines.push(pad);
+            assert_eq!(stored, transacted(&lines), "a batch committed as it is");
+            for named in [
+                "ex:t ex:p _:l0 .",
+                "_:l1 ex:q \"x\" .",
+                "ex:t ex:p ( _:l1 ) .",
+                "ex:x ex:src <<( _:l1 rdf:first \"b\" )>> .",
+                "_:l0 rdf:first \"a\" .",
+            ] {
+                assert_eq!(ends_apart(named).1, held(1, 1), "{named}");
+            }
+            // A list holding a node whose cells another chunk holds waits
+            // for the document's end instead.
+            let lines = [
+                "ex:s ex:p _:l0 .",
+                "_:l0 rdf:first _:m0 .",
+                "_:l0 rdf:rest rdf:nil .",
+                "_:m0 rdf:first \"x\" .",
+                "_:m0 rdf:rest rdf:nil .",
+            ];
+            let (stored, held_back) = imported_by(&lines, &[3]);
+            assert_eq!(stored, transacted(&lines));
+            assert!(!holds_triples(&stored));
+            assert_eq!(held_back, held(0, 0));
+        }
+
         #[test]
         fn an_anonymous_spelled_out_list_is_stored_compactly() {
             let lines = [
@@ -3150,11 +3606,15 @@ mod inner {
 }
 
 pub use inner::decide_carried_lists;
+pub use inner::dirty_candidates;
 pub use inner::encode_failure;
+pub use inner::rebuild_candidates;
 pub use inner::BufferedSpoolResult;
+pub use inner::CandidateCells;
 pub use inner::FlakeRecord;
 pub use inner::ImportSink;
 pub use inner::ImportSinkOutput;
+pub use inner::ListCandidates;
 pub use inner::ListCarry;
 pub use inner::NamedGraphUse;
 pub use inner::SpoolConfig;

@@ -4278,32 +4278,45 @@ struct ChunkImportResult {
     seeded_dicts: Option<crate::graph_import::SeededDicts>,
 }
 
+/// Call `named` with the name of every blank node chunk `chunk_idx`'s
+/// subject dictionary holds: nodes a triple the chunk wrote names. The
+/// dictionary is sorted by namespace code, so the read stops past the
+/// blank-node one.
+fn for_each_blank_written(
+    vocab_dir: &Path,
+    chunk_idx: usize,
+    named: &mut dyn FnMut(&[u8]),
+) -> std::io::Result<()> {
+    use fluree_db_indexer::run_index::vocab::vocab_file::SubjectVocabReader;
+    use fluree_vocab::namespaces::BLANK_NODE;
+    let path = vocab_dir.join(format!("chunk_{chunk_idx:05}.subjects.voc"));
+    let mut reader = SubjectVocabReader::open(&path)?;
+    while let Some(entry) = reader.next_entry()? {
+        match entry.ns_code.cmp(&BLANK_NODE) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Greater => break,
+            std::cmp::Ordering::Equal => named(&entry.suffix),
+        }
+    }
+    Ok(())
+}
+
 /// Of the blank-node names `names`, those chunk `chunk_idx`'s subject
-/// dictionary holds: nodes a triple the chunk wrote names. The dictionary is
-/// sorted by namespace code, so the read stops past the blank-node one.
+/// dictionary holds (see [`for_each_blank_written`]).
 fn blank_nodes_written(
     vocab_dir: &Path,
     chunk_idx: usize,
     names: &std::collections::HashSet<Arc<str>>,
 ) -> std::io::Result<std::collections::HashSet<Arc<str>>> {
-    use fluree_db_indexer::run_index::vocab::vocab_file::SubjectVocabReader;
-    use fluree_vocab::namespaces::BLANK_NODE;
-    let path = vocab_dir.join(format!("chunk_{chunk_idx:05}.subjects.voc"));
-    let mut reader = SubjectVocabReader::open(&path)?;
     let mut written = std::collections::HashSet::new();
-    while let Some(entry) = reader.next_entry()? {
-        match entry.ns_code.cmp(&BLANK_NODE) {
-            std::cmp::Ordering::Less => continue,
-            std::cmp::Ordering::Greater => break,
-            std::cmp::Ordering::Equal => {}
-        }
-        if let Some(name) = std::str::from_utf8(&entry.suffix)
+    for_each_blank_written(vocab_dir, chunk_idx, &mut |suffix| {
+        if let Some(name) = std::str::from_utf8(suffix)
             .ok()
             .and_then(|suffix| names.get(suffix))
         {
             written.insert(Arc::clone(name));
         }
-    }
+    })?;
     Ok(written)
 }
 
@@ -5822,78 +5835,124 @@ where
     }
 
     // ---- Lists that split documents write out as triples ----
-    // A chunk of a document cut into several holds back the triples that may
-    // store a list, since its other chunks may name the cells. Once every
-    // chunk is in, each chunk's subject dictionary, written by its sort task,
-    // says which of those nodes it wrote something about; the lists left are
-    // stored in one more commit, of assertions only. When no chunk held
-    // anything back there is nothing to decide, and no sort task to wait for.
+    // A chunk of a document cut into several stores the lists it folds from
+    // labeled blank nodes in a batch of their own, encoded by its parse
+    // worker and kept back: another chunk may name one of their cells. Once
+    // every chunk is in, each chunk's subject dictionary, written by its sort
+    // task, says which blank nodes it wrote something about. A batch none of
+    // the document's other parts names a cell of is committed as it is; any
+    // other is stored as the triples it was folded from. Those, and what the
+    // chunks still hold back, are decided as a transaction of the whole
+    // document decides them, and stored in one more commit.
     let mut sorted_before_lists: Vec<SortedCommitInfo> = Vec::new();
-    if state.list_carries.iter().any(|c| !c.is_empty()) {
-        for handle in sort_write_handles.drain(..) {
-            let info = handle
-                .await
-                .map_err(|e| {
-                    ImportError::RunGeneration(TaskFailure::from(e).describe("sort/write task"))
-                })?
-                .map_err(ImportError::Io)?;
-            sorted_before_lists.push(info);
+    let side_batches = std::mem::take(&mut state.side_batches);
+    if !side_batches.is_empty() || state.list_carries.iter().any(|c| !c.is_empty()) {
+        macro_rules! await_sort_writes {
+            () => {
+                for handle in sort_write_handles.drain(..) {
+                    let info = handle
+                        .await
+                        .map_err(|e| {
+                            ImportError::RunGeneration(
+                                TaskFailure::from(e).describe("sort/write task"),
+                            )
+                        })?
+                        .map_err(ImportError::Io)?;
+                    sorted_before_lists.push(info);
+                }
+            };
         }
-        let carries = std::mem::take(&mut state.list_carries);
-        let (flakes, lists) =
-            fluree_db_transact::import_sink::decide_carried_lists(carries, |chunk, names| {
-                blank_nodes_written(&vocab_dir, chunk, names)
-            })
-            .map_err(ImportError::Io)?;
-        if !flakes.is_empty() || !lists.is_empty() {
-            let chunk_idx = sorted_before_lists.len();
-            let parsed = fluree_db_transact::import::list_batch_chunk(
-                flakes,
-                lists,
-                &shared_alloc,
-                state.t + 1,
-                compress,
-                &spool_dir,
-                &spool_config,
-                chunk_idx,
-            )
-            .map_err(ImportError::from)?;
-            let ns_delta = compute_ns_delta(&parsed.new_codes, &mut published_codes);
-            let previous_commit_hex = commit_metas
-                .last()
-                .map(|m| m.commit_hash_hex.clone())
-                .or_else(|| chain_parent_hex.clone());
-            let result =
-                finalize_parsed_chunk(&mut state, parsed, ns_delta, storage, alias, namespace)
-                    .await
-                    .map_err(ImportError::from)?;
-            charge_commit_fuel(&config.tracker, result.flake_count as u64)?;
-            commit_metas.push(CommitMeta {
-                commit_hash_hex: result.commit_id.address_digest(),
-                t: result.t,
-                blob_bytes: result.blob_bytes,
-                flake_count: result.flake_count,
-                time_epoch_ms: import_time_epoch_ms,
-                previous_commit_hex,
-            });
-            if let Some(sr) = result.spool_result {
-                spawn_sorted_commit_write(
-                    &mut sort_write_handles,
-                    &sort_write_semaphore,
-                    &vocab_dir,
-                    &spool_dir,
-                    rdf_type_p_id,
-                    &spool_config.datatype_alloc,
-                    sr,
-                )
-                .await;
-            }
-            total_commit_size += result.blob_bytes as u64;
+        macro_rules! commit_list_chunk {
+            ($parsed:expr, $what:literal) => {{
+                let parsed = $parsed;
+                let ns_delta = compute_ns_delta(&parsed.new_codes, &mut published_codes);
+                let previous_commit_hex = commit_metas
+                    .last()
+                    .map(|m| m.commit_hash_hex.clone())
+                    .or_else(|| chain_parent_hex.clone());
+                let result =
+                    finalize_parsed_chunk(&mut state, parsed, ns_delta, storage, alias, namespace)
+                        .await
+                        .map_err(ImportError::from)?;
+                charge_commit_fuel(&config.tracker, result.flake_count as u64)?;
+                commit_metas.push(CommitMeta {
+                    commit_hash_hex: result.commit_id.address_digest(),
+                    t: result.t,
+                    blob_bytes: result.blob_bytes,
+                    flake_count: result.flake_count,
+                    time_epoch_ms: import_time_epoch_ms,
+                    previous_commit_hex,
+                });
+                if let Some(sr) = result.spool_result {
+                    spawn_sorted_commit_write(
+                        &mut sort_write_handles,
+                        &sort_write_semaphore,
+                        &vocab_dir,
+                        &spool_dir,
+                        rdf_type_p_id,
+                        &spool_config.datatype_alloc,
+                        sr,
+                    )
+                    .await;
+                }
+                total_commit_size += result.blob_bytes as u64;
+                tracing::info!(t = result.t, flakes = result.flake_count, $what);
+            }};
+        }
+        await_sort_writes!();
+        let mut carries = std::mem::take(&mut state.list_carries);
+        let dirty = fluree_db_transact::import::dirty_side_batches(
+            &side_batches,
+            &carries,
+            |chunk, named| for_each_blank_written(&vocab_dir, chunk, named),
+        )
+        .map_err(ImportError::Io)?;
+        if !dirty.is_empty() {
             tracing::info!(
-                t = result.t,
-                flakes = result.flake_count,
-                "split documents' lists committed"
+                batches = dirty.len(),
+                "held-back lists named elsewhere in their documents"
             );
+        }
+        let mut committed = Vec::new();
+        for (i, batch) in side_batches.into_iter().enumerate() {
+            if dirty.contains(&i) {
+                carries.push(batch.rebuild().map_err(ImportError::from)?);
+                continue;
+            }
+            let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
+            let skolem_base = batch.skolem_base().to_string();
+            commit_list_chunk!(
+                batch.into_chunk(state.t + 1, chunk_idx),
+                "held-back lists committed"
+            );
+            committed.push((skolem_base, chunk_idx));
+        }
+        if carries.iter().any(|c| !c.is_empty()) {
+            // A committed batch's dictionary rules out cells as any chunk's.
+            await_sort_writes!();
+            carries.extend(committed.into_iter().map(|(base, idx)| {
+                fluree_db_transact::import_sink::ListCarry::of_chunk(base, idx)
+            }));
+            let (flakes, lists) =
+                fluree_db_transact::import_sink::decide_carried_lists(carries, |chunk, names| {
+                    blank_nodes_written(&vocab_dir, chunk, names)
+                })
+                .map_err(ImportError::Io)?;
+            if !flakes.is_empty() || !lists.is_empty() {
+                let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
+                let parsed = fluree_db_transact::import::list_batch_chunk(
+                    flakes,
+                    lists,
+                    &shared_alloc,
+                    state.t + 1,
+                    compress,
+                    &spool_dir,
+                    &spool_config,
+                    chunk_idx,
+                )
+                .map_err(ImportError::from)?;
+                commit_list_chunk!(parsed, "split documents' lists committed");
+            }
         }
     }
 

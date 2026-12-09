@@ -113,6 +113,33 @@ impl PendingList {
     }
 }
 
+/// The triples of a stored list with the cells it was folded from: `members`,
+/// one list's in compact form, and `cells`, its cells in the order
+/// [`chain_lists_traced`] and [`nest_lists_traced`] give their triples, each
+/// cell followed by those of the list its `rdf:first` heads. `None` when
+/// `cells` runs out.
+pub fn chain_with_cells(
+    mut members: Vec<Flake>,
+    cells: &mut dyn Iterator<Item = Sid>,
+) -> Option<Vec<Flake>> {
+    members.sort_by_key(|f| f.m.as_ref().and_then(|m| m.i));
+    let first = members.first()?;
+    let (s, p) = (first.s.clone(), first.p.clone());
+    let chain = Chain {
+        g: first.g.clone(),
+        t: first.t,
+        cells: String::new(),
+    };
+    let items = list_index::items(members.into_iter().map(|f| {
+        let leaf = f.m.as_ref().and_then(FlakeMeta::leaf);
+        (f, leaf.unwrap_or_default())
+    }));
+    let mut out = Vec::new();
+    let head = chain.write_named(items, cells, &mut out)?;
+    out.push(chain.flake(s, p, FlakeValue::Ref(head), id_datatype_sid(), None));
+    Some(out)
+}
+
 /// Where [`PendingList::into_chain`] writes a list's cells.
 struct Chain {
     g: Option<Sid>,
@@ -178,6 +205,55 @@ impl Chain {
             }
         }
     }
+
+    /// The cells of `items`, named from `cells` (see [`chain_with_cells`]),
+    /// and the first's name. `None` when `cells` runs out.
+    fn write_named(
+        &self,
+        items: Vec<Item<Flake>>,
+        cells: &mut dyn Iterator<Item = Sid>,
+        out: &mut Vec<Flake>,
+    ) -> Option<Sid> {
+        let mut named = Vec::with_capacity(items.len());
+        for item in items {
+            let cell = cells.next()?;
+            let first = match item {
+                Item::Value(member) => {
+                    let lang = member.m.as_ref().and_then(|m| m.lang.as_deref());
+                    let m = FlakeMeta::from_parts(lang, None);
+                    (member.o, member.dt, m)
+                }
+                Item::List(inner) => {
+                    let head = if inner.is_empty() {
+                        Sid::new(RDF, RDF_NIL)
+                    } else {
+                        self.write_named(inner, cells, out)?
+                    };
+                    (FlakeValue::Ref(head), id_datatype_sid(), None)
+                }
+            };
+            named.push((cell, first));
+        }
+        let (rdf_first, rdf_rest) = (Sid::new(RDF, RDF_FIRST), Sid::new(RDF, RDF_REST));
+        let head = named.first().map(|(cell, _)| cell.clone());
+        let nexts: Vec<Sid> = named
+            .iter()
+            .skip(1)
+            .map(|(cell, _)| cell.clone())
+            .chain([Sid::new(RDF, RDF_NIL)])
+            .collect();
+        for ((cell, (o, dt, m)), next) in named.into_iter().zip(nexts) {
+            out.push(self.flake(cell.clone(), rdf_first.clone(), o, dt, m));
+            out.push(self.flake(
+                cell,
+                rdf_rest.clone(),
+                FlakeValue::Ref(next),
+                id_datatype_sid(),
+                None,
+            ));
+        }
+        head
+    }
 }
 
 /// The lists among the assertions `flakes` written as explicit chains, each
@@ -191,6 +267,58 @@ pub fn chain_lists(
     flakes: Vec<Flake>,
     is_cell: impl Fn(&Sid) -> bool,
 ) -> (Vec<Flake>, Vec<Vec<Flake>>) {
+    let found = find_chains(&flakes, is_cell);
+    if found.is_empty() {
+        return (flakes, Vec::new());
+    }
+    let mut taken = vec![false; flakes.len()];
+    for &u in found.iter().flat_map(|(used, _)| used) {
+        taken[u] = true;
+    }
+    let left = flakes
+        .into_iter()
+        .zip(taken)
+        .filter(|(_, taken)| !taken)
+        .map(|(f, _)| f)
+        .collect();
+    (
+        left,
+        found.into_iter().map(|(_, members)| members).collect(),
+    )
+}
+
+/// A list [`chain_lists_traced`] found.
+pub struct Chained {
+    /// Its members in compact form.
+    pub members: Vec<Flake>,
+    /// The triples it was written as: the edge, then each cell's
+    /// `rdf:first` and `rdf:rest`.
+    pub triples: Vec<Flake>,
+}
+
+/// [`chain_lists`], each list with the triples it was written as.
+pub fn chain_lists_traced(
+    flakes: Vec<Flake>,
+    is_cell: impl Fn(&Sid) -> bool,
+) -> (Vec<Flake>, Vec<Chained>) {
+    let found = find_chains(&flakes, is_cell);
+    if found.is_empty() {
+        return (flakes, Vec::new());
+    }
+    let mut slots: Vec<Option<Flake>> = flakes.into_iter().map(Some).collect();
+    let chained = found
+        .into_iter()
+        .map(|(used, members)| Chained {
+            members,
+            triples: used.iter().filter_map(|&u| slots[u].take()).collect(),
+        })
+        .collect();
+    (slots.into_iter().flatten().collect(), chained)
+}
+
+/// The chains of [`chain_lists`]: for each, the indexes of its edge and of
+/// each cell's `rdf:first` and `rdf:rest`, in order, and its members.
+fn find_chains(flakes: &[Flake], is_cell: impl Fn(&Sid) -> bool) -> Vec<(Vec<usize>, Vec<Flake>)> {
     let (first, rest, nil) = (
         Sid::new(RDF, RDF_FIRST),
         Sid::new(RDF, RDF_REST),
@@ -198,13 +326,13 @@ pub fn chain_lists(
     );
     let mut of: HashMap<&Sid, Vec<usize>> = HashMap::new();
     let mut into: HashMap<&Sid, usize> = HashMap::new();
-    for f in &flakes {
+    for f in flakes {
         if f.p == first && is_cell(&f.s) {
             of.entry(&f.s).or_default();
         }
     }
     if of.is_empty() {
-        return (flakes, Vec::new());
+        return Vec::new();
     }
     for (i, f) in flakes.iter().enumerate() {
         if let Some(triples) = of.get_mut(&f.s) {
@@ -224,7 +352,6 @@ pub fn chain_lists(
             }
         }
     }
-    let mut taken = vec![false; flakes.len()];
     let mut lists = Vec::new();
     'edges: for (e, edge) in flakes.iter().enumerate() {
         let FlakeValue::Ref(head) = &edge.o else {
@@ -261,37 +388,27 @@ pub fn chain_lists(
             firsts.push(f);
             at = next;
         }
-        for &u in &used {
-            taken[u] = true;
-        }
-        lists.push(
-            firsts
-                .iter()
-                .enumerate()
-                .map(|(k, &f)| {
-                    let member = &flakes[f];
-                    let lang = member.m.as_ref().and_then(|m| m.lang.as_deref());
-                    Flake {
-                        g: edge.g.clone(),
-                        s: edge.s.clone(),
-                        p: edge.p.clone(),
-                        o: member.o.clone(),
-                        dt: member.dt.clone(),
-                        t: edge.t,
-                        op: true,
-                        m: FlakeMeta::from_parts(lang, Some(k as i32)),
-                    }
-                })
-                .collect(),
-        );
+        let members: Vec<Flake> = firsts
+            .iter()
+            .enumerate()
+            .map(|(k, &f)| {
+                let member = &flakes[f];
+                let lang = member.m.as_ref().and_then(|m| m.lang.as_deref());
+                Flake {
+                    g: edge.g.clone(),
+                    s: edge.s.clone(),
+                    p: edge.p.clone(),
+                    o: member.o.clone(),
+                    dt: member.dt.clone(),
+                    t: edge.t,
+                    op: true,
+                    m: FlakeMeta::from_parts(lang, Some(k as i32)),
+                }
+            })
+            .collect();
+        lists.push((used, members));
     }
-    let left = flakes
-        .into_iter()
-        .zip(taken)
-        .filter(|(_, taken)| !taken)
-        .map(|(f, _)| f)
-        .collect();
-    (left, lists)
+    lists
 }
 
 /// `lists` with each member that heads a list of the document's own cells
@@ -309,21 +426,81 @@ pub fn nest_lists(
     flakes: Vec<Flake>,
     is_cell: impl Fn(&Sid) -> bool,
 ) -> (Vec<Flake>, Vec<PendingList>) {
+    let (lists, inner) = nest_core(lists, &flakes, is_cell);
+    if inner.iter().all(Option::is_none) {
+        return (flakes, lists);
+    }
+    let mut taken = vec![false; flakes.len()];
+    for &u in inner.iter().flatten().flatten().flatten() {
+        taken[u] = true;
+    }
+    let left = flakes
+        .into_iter()
+        .zip(taken)
+        .filter(|(_, taken)| !taken)
+        .map(|(f, _)| f)
+        .collect();
+    (left, lists)
+}
+
+/// A list of [`nest_lists_traced`], and the triples of the lists it took
+/// in, by its members before.
+pub type TracedList = (PendingList, Vec<Vec<Flake>>);
+
+/// [`nest_lists`], each list with the triples of the lists it took in: for
+/// each of its members before, the cells' `rdf:first` and `rdf:rest` of the
+/// list that member heads, each cell's followed by those of the list its
+/// `rdf:first` heads. A list that took in none has no entries.
+pub fn nest_lists_traced(
+    lists: Vec<PendingList>,
+    flakes: Vec<Flake>,
+    is_cell: impl Fn(&Sid) -> bool,
+) -> (Vec<Flake>, Vec<TracedList>) {
+    let (lists, inner) = nest_core(lists, &flakes, is_cell);
+    let mut slots: Vec<Option<Flake>> = flakes.into_iter().map(Some).collect();
+    let lists = lists
+        .into_iter()
+        .zip(inner)
+        .map(|(list, inner)| {
+            let taken = inner
+                .unwrap_or_default()
+                .into_iter()
+                .map(|used| used.iter().filter_map(|&u| slots[u].take()).collect())
+                .collect();
+            (list, taken)
+        })
+        .collect();
+    (slots.into_iter().flatten().collect(), lists)
+}
+
+/// The lists of [`nest_lists`], and for each list that took in lists, for
+/// each of its members before, the indexes of the triples taken in, in the
+/// order [`nest_lists_traced`] gives them.
+#[allow(clippy::type_complexity)]
+fn nest_core(
+    lists: Vec<PendingList>,
+    flakes: &[Flake],
+    is_cell: impl Fn(&Sid) -> bool,
+) -> (Vec<PendingList>, Vec<Option<Vec<Vec<usize>>>>) {
+    let untouched = |lists: Vec<PendingList>| {
+        let n = lists.len();
+        (lists, vec![None; n])
+    };
     let heads_cell = |f: &Flake| matches!(&f.o, FlakeValue::Ref(o) if is_cell(o));
     if !lists.iter().any(|l| l.members.iter().any(heads_cell)) {
-        return (flakes, lists);
+        return untouched(lists);
     }
     let (first, rest) = (Sid::new(RDF, RDF_FIRST), Sid::new(RDF, RDF_REST));
     // Every triple about each cell that holds an `rdf:first`: a cell saying
     // anything more is no plain cell.
     let mut of: HashMap<&Sid, Vec<usize>> = HashMap::new();
-    for f in &flakes {
+    for f in flakes {
         if f.p == first && is_cell(&f.s) {
             of.entry(&f.s).or_default();
         }
     }
     if of.is_empty() {
-        return (flakes, lists);
+        return untouched(lists);
     }
     for (i, f) in flakes.iter().enumerate() {
         if let Some(triples) = of.get_mut(&f.s) {
@@ -353,27 +530,31 @@ pub fn nest_lists(
         }
     }
     let cells = Cells {
-        flakes: &flakes,
+        flakes,
         of: &of,
         into: &into,
         first: &first,
         rest: &rest,
     };
-    let mut taken = vec![false; flakes.len()];
-    let lists: Vec<PendingList> = lists
+    lists
         .into_iter()
         .map(|list| {
             if !list.members.iter().any(heads_cell) {
-                return list;
+                return (list, None);
             }
-            let mut used = Vec::new();
+            let mut used = Vec::with_capacity(list.members.len());
             let items: Option<Vec<Item<Flake>>> = list
                 .members
                 .iter()
-                .map(|m| cells.expand(m, m, 0, &mut used))
+                .map(|m| {
+                    let mut taken = Vec::new();
+                    let item = cells.expand(m, m, 0, &mut taken);
+                    used.push(taken);
+                    item
+                })
                 .collect();
             let Some(items) = items.filter(|items| list_index::holds_list(items)) else {
-                return list;
+                return (list, None);
             };
             let owner = &list.members[0];
             let nil = || Flake {
@@ -383,11 +564,8 @@ pub fn nest_lists(
                 ..owner.clone()
             };
             let Ok(leaves) = list_index::leaves(items, nil) else {
-                return list;
+                return (list, None);
             };
-            for i in used {
-                taken[i] = true;
-            }
             let members = leaves
                 .into_iter()
                 .map(|(mut f, leaf)| {
@@ -399,16 +577,9 @@ pub fn nest_lists(
                     f
                 })
                 .collect();
-            PendingList::new(members, list.cells)
+            (PendingList::new(members, list.cells), Some(used))
         })
-        .collect();
-    let left = flakes
-        .into_iter()
-        .zip(taken)
-        .filter(|(_, taken)| !taken)
-        .map(|(f, _)| f)
-        .collect();
-    (left, lists)
+        .unzip()
 }
 
 /// A document's cells, for [`nest_lists`].
