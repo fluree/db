@@ -2918,3 +2918,65 @@ async fn a_governed_source_keeps_its_policy_through_graph_on_the_raw_entry_point
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A graph variable bound from data to a source's name reaches the source
+/// outside the query's dataset on the raw graph-source entry points too: the
+/// query runs over the native ledger, under its policy, not the source's, so
+/// the read is refused with the remedy, governed source or not, as on the
+/// connection path. SPARQL and JSON-LD twins.
+#[tokio::test]
+async fn a_graph_variable_bound_from_data_is_refused_on_the_raw_entry_points() {
+    let fluree = setup().await;
+    let mut sources: Vec<String> = graph_governed_sources(&fluree)
+        .await
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    sources.push(GS.to_string());
+    let ledger = fluree.ledger(NATIVE).await.expect("native ledger");
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({ "@graph": sources.iter().enumerate().map(|(i, s)| json!({
+                "@id": format!("http://example.org/pointer/{i}"),
+                "http://example.org/graph": s,
+            })).collect::<Vec<_>>() }),
+        )
+        .await
+        .expect("seed pointers")
+        .ledger;
+    let mut wrong = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let pointer = format!("http://example.org/pointer/{i}");
+        let jsonld = json!({
+            "@context": context(),
+            "select": ["?s", "?n"],
+            "where": [
+                { "@id": pointer, "ex:graph": "?g" },
+                ["graph", "?g", { "@id": "?s", "ex:name": "?n" }]
+            ],
+        });
+        let sparql = format!(
+            "SELECT ?s ?n WHERE {{ <{pointer}> <http://example.org/graph> ?g . \
+             GRAPH ?g {{ ?s <http://example.org/name> ?n }} }}"
+        );
+        for (surface, got) in [
+            ("JSON-LD", fluree.query_graph_source(&ledger, &jsonld).await),
+            ("SPARQL", fluree.sparql_graph_source(&ledger, &sparql).await),
+        ] {
+            match got {
+                Err(e) => {
+                    let text = e.to_string();
+                    if !text.contains(source.as_str()) || e.status_code() != 400 {
+                        wrong.push(format!(
+                            "{source} {surface}: status {} for {text}",
+                            e.status_code()
+                        ));
+                    }
+                }
+                Ok(r) => wrong.push(format!("{source} {surface}: {} rows", r.row_count())),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
