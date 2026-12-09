@@ -6762,6 +6762,9 @@ mod tests {
 #[cfg(all(test, feature = "shacl"))]
 mod shacl_tests;
 
+#[cfg(all(test, feature = "shacl"))]
+mod shacl_staged_namespace_tests;
+
 #[cfg(all(test, feature = "native"))]
 mod storage_lock_tests {
     use super::*;

@@ -523,27 +523,10 @@ fn materialize_binding(
     }
 }
 
-/// Evaluate one `sh:sparql` constraint against one focus node.
-///
-/// Every solution row of the constraint's SELECT (with `$this` pre-bound to
-/// `focus`) becomes one violation. `fallback_path` is the owning property
-/// shape's predicate path, reported when the solution does not bind `?path`.
-///
-/// `iri_encoder`, when provided, overrides the lowering term resolver —
-/// staging passes the staged namespace registry (snapshot + this
-/// transaction's allocations) so a constraint over a namespace the in-flight
-/// transaction introduced matches its staged data. Either way, an IRI whose
-/// namespace the ledger has never seen lowers to a never-matching Sid: a
-/// constraint over vocabulary with no data is silently inert, never an error.
-/// The two per-request inputs a constraint query needs beyond the shape
-/// itself: how IRIs lower, and what bounds the query.
+/// What bounds a constraint query, and where one that cannot run goes: the
+/// per-request inputs it needs beyond the shape itself.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SparqlConstraintCtx<'a> {
-    /// Lowering-time IRI resolver override. Staging passes the staged
-    /// namespace registry so a constraint over a namespace the in-flight
-    /// transaction introduced matches its staged data; `None` falls back to
-    /// the data snapshot's registry.
-    pub iri_encoder: Option<&'a (dyn fluree_db_query::parse::IriEncoder + Sync)>,
     /// Request deadline and per-query memory ceiling. `None` leaves the
     /// constraint body unbounded — see [`crate::ShaclEngine::with_cancellation`].
     pub cancellation: Option<&'a fluree_db_core::QueryCancellation>,
@@ -662,6 +645,19 @@ pub(crate) async fn validate_sparql_constraint(
     }
 }
 
+/// Evaluate one `sh:sparql` constraint against one focus node.
+///
+/// Every solution row of the constraint's SELECT (with `$this` pre-bound to
+/// `focus`) becomes one violation. `fallback_path` is the owning property
+/// shape's predicate path, reported when the solution does not bind `?path`.
+///
+/// The query's IRIs lower, and its terms decode, through the data snapshot's
+/// namespace table, which on the write path holds the namespaces the write
+/// itself allocated: a constraint over a namespace the in-flight transaction
+/// introduced matches its staged data and reads its text through `STR()`. An
+/// IRI whose namespace the ledger has never seen lowers to a never-matching
+/// Sid: a constraint over vocabulary with no data is silently inert, never an
+/// error.
 async fn run_sparql_constraint(
     data: DataView<'_>,
     focus: &Sid,
@@ -692,17 +688,13 @@ async fn run_sparql_constraint(
         .as_ref()
         .map_err(|e| constraint_failure(e.clone()))?;
 
-    // Lower against the staged registry when one is provided, else the data
-    // snapshot — a fresh `VarRegistry` per call keeps compiled shapes
+    // Lower against the data snapshot, the write's own namespaces included —
+    // a fresh `VarRegistry` per call keeps compiled shapes
     // snapshot-independent (the shapes cache can outlive namespace
     // allocations on the data ledger).
     let mut vars = VarRegistry::new();
-    let lowered = match exec.iri_encoder {
-        Some(encoder) => fluree_db_sparql::lower_sparql(ast, &encoder, &mut vars),
-        None => fluree_db_sparql::lower_sparql(ast, db.snapshot, &mut vars),
-    };
-    let mut query =
-        lowered.map_err(|e| constraint_failure(format!("failed to lower sh:select query: {e}")))?;
+    let mut query = fluree_db_sparql::lower_sparql(ast, db.snapshot, &mut vars)
+        .map_err(|e| constraint_failure(format!("failed to lower sh:select query: {e}")))?;
 
     // Lowered variables register under their `?`-prefixed surface name.
     let this_var = vars.get_or_insert("?this");

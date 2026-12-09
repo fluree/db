@@ -543,6 +543,7 @@ impl Fluree {
                 index_config,
                 policy_ctx.as_ref(),
                 &routing.graph_ids,
+                &pushed_namespaces,
             )
             .await
             {
@@ -593,7 +594,7 @@ impl Fluree {
                         // snapshot until after validation, so a violation on a
                         // term they introduce resolves through here or not at
                         // all.
-                        uncommitted_namespaces: Some(&pushed_namespaces),
+                        uncommitted_namespaces: &pushed_namespaces,
                         // Replay carries no `opts` payload, so there is no
                         // authoring context to compact against — violations
                         // here name full IRIs.
@@ -1321,10 +1322,12 @@ async fn stage_commit_flakes(
     index_config: &IndexConfig,
     policy_ctx: Option<&PolicyContext>,
     graph_ids: &HashMap<Sid, GraphId>,
+    pushed_namespaces: &HashMap<u16, String>,
 ) -> std::result::Result<fluree_db_ledger::StagedLedger, fluree_db_transact::TransactError> {
     let mut options = fluree_db_transact::StageOptions::new()
         .with_index_config(index_config)
         .with_graph_ids(graph_ids)
+        .with_new_namespaces(pushed_namespaces)
         // Push applies commits that were authored and written elsewhere, so
         // authoring invariants are advisory here. See
         // `StageOptions::replaying_commit`.
