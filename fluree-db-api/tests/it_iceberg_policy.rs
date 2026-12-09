@@ -2880,3 +2880,41 @@ async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() 
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A source governed by its model keeps its policy on every entry point that
+/// reaches it through a graph scope. The raw graph-source query entry points
+/// run over a native ledger with no request policy; a governed source reached
+/// there through `GRAPH` is read under its own policy (which hides every row
+/// here) or refused, never read unfiltered. Its own query is the oracle.
+#[tokio::test]
+async fn a_governed_source_keeps_its_policy_through_graph_on_the_raw_entry_points() {
+    let fluree = setup().await;
+    let ledger = fluree.ledger(NATIVE).await.expect("native ledger");
+    let mut wrong = Vec::new();
+    for source in graph_governed_sources(&fluree).await {
+        let own = direct_rows(&fluree, source, &None).await;
+        if own != 0 {
+            wrong.push(format!("{source}: its own query shows {own} rows, want 0"));
+        }
+        let jsonld = json!({
+            "@context": context(),
+            "select": ["?s", "?n"],
+            "where": [["graph", source, { "@id": "?s", "ex:name": "?n" }]],
+        });
+        let sparql = format!(
+            "SELECT ?s ?n WHERE {{ GRAPH <{source}> {{ ?s <http://example.org/name> ?n }} }}"
+        );
+        for (surface, got) in [
+            ("JSON-LD", fluree.query_graph_source(&ledger, &jsonld).await),
+            ("SPARQL", fluree.sparql_graph_source(&ledger, &sparql).await),
+        ] {
+            match got {
+                Ok(r) if r.row_count() == 0 => {}
+                Ok(r) => wrong.push(format!("{source} {surface}: {} rows", r.row_count())),
+                Err(e) if e.status_code() < 500 => {}
+                Err(e) => wrong.push(format!("{source} {surface}: {e}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
