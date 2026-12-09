@@ -247,7 +247,10 @@ impl DatasetSpec {
 ///
 /// A named member is known by its [`GraphSource::name`]: its alias when it has
 /// one, else the text as written, pin included, so `FROM NAMED <L@t:2>` is
-/// `GRAPH <L@t:2>` and two pins of one ledger are two members.
+/// `GRAPH <L@t:2>` and two pins of one ledger are two members. A member with no
+/// alias also answers to every other spelling of the address its name spells
+/// ([`GraphSource::name_address`]): `GRAPH <L:main@t:2>` and
+/// `GRAPH <urn:fluree:L:main@t:2>` are `GRAPH <L@t:2>`.
 ///
 /// Two fields stay public for callers that read which ledgers a query names
 /// before running it (an authorizer, for one): [`GraphSource::identifier`] and
@@ -404,15 +407,38 @@ impl GraphSource {
         self
     }
 
-    /// The written text minus its `@` pin (`L@t:2#g` → `L#g`): the name a
-    /// pinned member was known by before members were named as written, kept
-    /// as a non-enumerated alias so a `GRAPH <L>` over `FROM NAMED <L@t:2>`
-    /// still matches. `None` for a member with no pin in its text.
-    pub(crate) fn unpinned_name(&self) -> Option<String> {
-        self.address()?;
-        let text = AddressText::split(self.written());
-        text.pin()?;
-        Some(text.unpinned().into_owned())
+    /// The address a named member answers to besides its name, when it is
+    /// known by an address (it has no alias): the address it reads, graph and
+    /// time included, however they were given. `L@t:2`, `L:main@t:2`,
+    /// `urn:fluree:L:main@t:2` and `{"@id": "L", "t": 2}` are one address,
+    /// and so are `L#<g>` and `{"@id": "L", "graph": "<g>"}`. Another spelling
+    /// of that address names the same member. These are the fields
+    /// [`GraphSource::same_member_as`] compares, so two members are one
+    /// member exactly when they answer to one address under one policy.
+    pub(crate) fn name_address(&self) -> Option<LedgerRef> {
+        if self.alias.is_some() {
+            return None;
+        }
+        let address = self.address()?.clone();
+        Some(match &self.at {
+            Some(at) => address.with_at(at.clone()),
+            None => address,
+        })
+    }
+
+    /// Whether this member and `other` are one member: neither has an alias,
+    /// and both read one address at one time under one per-source policy,
+    /// however each spells it (`FROM NAMED <L@t:2> FROM NAMED <L:main@t:2>`,
+    /// or `{"@id": "L", "t": 2}` and `"L@t:2"`). A dataset keeps the first and
+    /// names it as the first is written, so `GRAPH ?g` binds each solution
+    /// once, as it does for one member written twice alike.
+    pub(crate) fn same_member_as(&self, other: &GraphSource) -> bool {
+        self.alias.is_none()
+            && other.alias.is_none()
+            && self.address().is_some()
+            && self.address() == other.address()
+            && self.at == other.at
+            && self.policy_override == other.policy_override
     }
 }
 
@@ -435,7 +461,7 @@ impl std::str::FromStr for GraphSource {
 /// A subset of `GovernanceOptions` that can be applied per-source.
 /// When present on a `GraphSource`, this policy takes precedence over any
 /// global policy specified in `GovernanceOptions`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourcePolicyOverride {
     pub identity: Option<String>,
     pub policy_class: Option<Vec<String>>,
@@ -1276,7 +1302,10 @@ fn parse_source_policy_override(
 /// (across both 'from' and 'fromNamed'), return an error."
 ///
 /// Also validates that an alias does not collide with another member's text as
-/// written, since a member without an alias is known by that text.
+/// written, since a member without an alias is known by that text. An alias
+/// spelling another member's address some other way is refused when the
+/// dataset is built ([`crate::view::DataSetDb::refuse_aliases_spelling_members`]),
+/// where the address each member answers to is known.
 fn validate_alias_uniqueness(spec: &DatasetSpec) -> Result<(), DatasetParseError> {
     use std::collections::HashSet;
 

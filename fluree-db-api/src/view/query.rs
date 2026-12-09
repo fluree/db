@@ -1577,11 +1577,19 @@ impl Fluree {
                 dataset = dataset.with_default(graph);
             }
         }
+        // Two names of one graph (`FROM NAMED <g> FROM NAMED <L#g>`) are one
+        // member, named as the first is written, so `GRAPH ?g` binds each
+        // solution once, as for one IRI written twice.
+        let mut seen_named_g_ids = std::collections::HashSet::new();
         for iri in &clause.named_graphs {
             let graph = self.resolve_within_ledger_graph(db, iri)?;
-            dataset = dataset.with_named(std::sync::Arc::clone(iri), graph);
+            if seen_named_g_ids.insert(graph.graph_id) {
+                dataset = dataset.with_named(std::sync::Arc::clone(iri), graph);
+            }
         }
-        Ok(Some(dataset))
+        // A member is named as written; any other name of its graph in this
+        // ledger (`L#<g>` for `<g>`, `L` for `L:main`) reaches it too.
+        Ok(Some(dataset.named_in_ledger()))
     }
 
     /// Resolve one `FROM` / `FROM NAMED` IRI to a graph *within this ledger*
