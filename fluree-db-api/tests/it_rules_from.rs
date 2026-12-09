@@ -1405,6 +1405,91 @@ async fn a_rules_ledgers_policy_is_read_again_where_another_ledger_holds_it() {
     );
 }
 
+/// Whether the caller sees the rules ledger unrestricted at a pin is asked
+/// again after a graph of R is dropped, though R's commit at the pin has not
+/// changed: a drop takes what the graph held as of every earlier `t`. A drop
+/// of a graph the policy does not read leaves the answer as it was; a drop of
+/// the graph the caller's identity is bound from (R's default graph) refuses
+/// the pin, as it refuses a request whose answer was never kept.
+#[tokio::test]
+async fn a_rules_ledgers_policy_is_read_again_after_a_later_drop() {
+    use fluree_db_api::GovernanceOptions;
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/verdict-drop-rules:main",
+        "test/rules-from/verdict-drop-model:main",
+        "test/rules-from/verdict-drop-data:main",
+    );
+    ledgers(&fluree, rules_id, model_id, data_id).await;
+    let other_graph = "http://example.org/other";
+    let pin = fluree
+        .update(
+            fluree.ledger(rules_id).await.expect("load R"),
+            &json!({"@context": {"ex": EX}, "insert": [
+                {"@id": "ex:doc", "ex:note": "in the default graph"},
+                ["graph", other_graph, {"@id": "ex:doc", "ex:note": "in another graph"}]
+            ]}),
+        )
+        .await
+        .expect("notes in R's default graph and another")
+        .receipt;
+    let rules_from = format!("{rules_id}@t:{}#{RULES_GRAPH}", pin.t);
+    let governed = |identity: &str| {
+        let (fluree, rules_from) = (&fluree, rules_from.clone());
+        let identity = format!("{EX}{identity}");
+        async move {
+            let opts = GovernanceOptions {
+                identity: Some(identity),
+                default_allow: Some(true),
+                ..Default::default()
+            };
+            let view = fluree.db(data_id).await.expect("load D");
+            let view = fluree.wrap_policy(view, &opts).await.expect("wrap");
+            assert!(view.is_root(), "an identity no policy names, allowed");
+            let query = json!({
+                "@context": {"ex": EX},
+                "select": "?a",
+                "where": {"@id": "?a", "@type": "ex:Candidate"},
+                "rulesFrom": rules_from
+            });
+            fluree.query(&view, &query).await
+        }
+    };
+    for what in ["unrestricted on R at the pin", "and kept"] {
+        let rows = governed("nobody").await.expect(what);
+        assert_eq!(rows.row_count(), 1, "{what}");
+    }
+
+    fluree
+        .graph(rules_id)
+        .transact()
+        .sparql_update(&format!("DROP GRAPH <{other_graph}>"))
+        .commit()
+        .await
+        .expect("drop a graph the policy does not read");
+    let rows = governed("nobody")
+        .await
+        .expect("a graph the policy does not read was dropped");
+    assert_eq!(rows.row_count(), 1);
+
+    fluree
+        .graph(rules_id)
+        .transact()
+        .sparql_update("DROP DEFAULT")
+        .commit()
+        .await
+        .expect("drop R's default graph");
+    let never_kept = governed("somebody")
+        .await
+        .expect_err("the identity's graph was dropped since the pin");
+    assert_eq!(never_kept.status_code(), 404, "{never_kept}");
+    let kept = governed("nobody")
+        .await
+        .expect_err("the identity's graph was dropped since the pin");
+    assert_eq!(kept.to_string(), never_kept.to_string());
+}
+
 /// A pin before a removal took a rule out of R's history is refused as any
 /// read of that rule as of then is, though this instance read (and cached)
 /// those rules before the removal. R's head and a pin at or after it answer,

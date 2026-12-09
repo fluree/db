@@ -2458,7 +2458,10 @@ impl Fluree {
             return Ok(());
         };
         let commit = at.head.commit_id.as_ref();
-        let key = commit.map(|c| (at.ledger_id.clone(), c.clone(), governance.digest()));
+        let key = commit.map(|c| {
+            let drops = at.later_drops.clone();
+            (at.ledger_id.clone(), c.clone(), governance.digest(), drops)
+        });
         let known = key
             .as_ref()
             .and_then(|key| self.governance_cache().unrestricted_view(key));

@@ -15,7 +15,7 @@ use super::types::{
 };
 use super::CrossLedgerError;
 use fluree_db_core::ledger_config::GraphSourceRef;
-use fluree_db_core::{InstanceId, LedgerId, TimeSpec};
+use fluree_db_core::{GraphId, InstanceId, LedgerId, TimeSpec};
 use std::sync::Arc;
 
 /// Resolve a cross-ledger `GraphSourceRef` to a term-neutral artifact.
@@ -166,6 +166,11 @@ pub(crate) struct RulesFromHead {
     /// The pin resolved to a commit before the ledger's head, so what is read
     /// is its history.
     pub(crate) before_head: bool,
+    /// The graphs of the ledger dropped since the head read, each with the
+    /// `t` of its latest drop: a drop takes what a graph held as of every
+    /// earlier `t`, so what anything read there as of the head may have
+    /// changed, though the commit did not. Empty for the request's head.
+    pub(crate) later_drops: Vec<(GraphId, i64)>,
     cacheable: bool,
 }
 
@@ -178,13 +183,13 @@ pub(crate) async fn rules_from_head(
 ) -> crate::error::Result<RulesFromHead> {
     let model = rules_from.ledger().as_str();
     let graph_iri = rules_from.graph_iri();
-    let (ledger_id, head, instance, before_head, cacheable) = match rules_from.at() {
+    let (ledger_id, head, instance, before_head, later_drops, cacheable) = match rules_from.at() {
         None | Some(TimeSpec::Latest) => {
             let (id, head, instance) = capture_model_head(model, graph_iri, ctx)
                 .await
                 .map_err(rules_from_error)?;
             reject_if_reserved_graph(&id, graph_iri).map_err(rules_from_error)?;
-            (id, head, instance, false, true)
+            (id, head, instance, false, Vec::new(), true)
         }
         Some(spec) => {
             let published = live_model_head(model, graph_iri, ctx)
@@ -192,8 +197,11 @@ pub(crate) async fn rules_from_head(
                 .map_err(rules_from_error)?;
             // Before the pin reads the ledger's storage.
             reject_if_reserved_graph(&published.ledger_id, graph_iri).map_err(rules_from_error)?;
-            let PinnedHead { head, drops_after } =
-                pinned_head(ctx, &published, graph_iri, spec).await?;
+            let PinnedHead {
+                head,
+                drops_after,
+                later_drops,
+            } = pinned_head(ctx, &published, graph_iri, spec).await?;
             // Without a commit the key names a `t` alone, which a later
             // rebase can give other contents: read it, but don't keep it
             // past this request. The graph dropped since the pin holds
@@ -206,6 +214,7 @@ pub(crate) async fn rules_from_head(
                 head,
                 published.instance,
                 before_head,
+                later_drops,
                 cacheable,
             )
         }
@@ -215,6 +224,7 @@ pub(crate) async fn rules_from_head(
         head,
         instance,
         before_head,
+        later_drops,
         cacheable,
     })
 }
@@ -275,6 +285,8 @@ struct PinnedHead {
     /// The graph the pin names has been dropped since: what it held as of the
     /// pin is gone.
     drops_after: bool,
+    /// See [`RulesFromHead::later_drops`].
+    later_drops: Vec<(GraphId, i64)>,
 }
 
 /// The head a pin names on a model ledger: the `t` it resolves to (`@t:` as
@@ -391,9 +403,15 @@ async fn head_at(
              is t=1"
         )));
     }
+    let registry = &state.snapshot.graph_registry;
     let pinned = |commit_id| PinnedHead {
         head: ModelHead { t, commit_id },
-        drops_after: dropped_since(&state.snapshot.graph_registry, graph_iri, t),
+        drops_after: dropped_since(registry, graph_iri, t),
+        later_drops: registry
+            .graph_drops()
+            .filter(|(_, drop)| drop.floor > t)
+            .map(|(g_id, drop)| (g_id, drop.floor))
+            .collect(),
     };
     if t == head_t {
         return Ok(pinned(state.head_commit_id.clone()));
