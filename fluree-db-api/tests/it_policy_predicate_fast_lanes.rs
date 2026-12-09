@@ -890,7 +890,7 @@ async fn a_named_graph_policy_decides_probe_lanes_in_its_graph_scope() {
             .unwrap_or_else(|e| panic!("{label} {surface}: {e}"));
             let rows = result
                 .pointer("/results/bindings")
-                .map_or_else(|| row_count(&result), |b| row_count(b));
+                .map_or_else(|| row_count(&result), row_count);
             let probe = outcomes(&store, before, PROBE_SITE);
             if probe.is_empty() {
                 wrong.push(format!(
