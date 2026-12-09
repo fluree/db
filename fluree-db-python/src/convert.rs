@@ -353,7 +353,7 @@ fn lang_tag(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     let language: String = obj.getattr("language")?.extract()?;
     let direction: Option<String> = obj.getattr("direction")?.extract()?;
     Ok(match direction {
-        Some(direction) => format!("{language}--{direction}"),
+        Some(direction) => fluree_vocab::rdf::with_base_direction(&language, &direction),
         None => language,
     })
 }

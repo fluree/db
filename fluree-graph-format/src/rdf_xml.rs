@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use fluree_graph_ir::datatype::iri as dt_iri;
 use fluree_graph_ir::syntax::{is_lang_tag, is_ncname, ncname_suffix_start};
 use fluree_graph_ir::{push_canonical_xsd_double, Graph, LiteralValue, Term, Triple};
+use fluree_vocab::rdf;
 
 use crate::collections::Collections;
 use crate::xml_escape::{escape_attr_into, escape_text_into};
@@ -171,7 +172,10 @@ impl<'g> Names<'g> {
             .filter(|(p, ns)| {
                 is_ncname(p) && !p.to_ascii_lowercase().starts_with("xml") && !ns.is_empty()
             })
-            .filter(|(p, ns)| *p != "rdf" || *ns == RDF_NS)
+            // `rdf` names only its own namespace, and `its` is the writer's
+            // for a directional literal's `its:dir`: a predicate under a
+            // declared `its` would add a second `xmlns:its` to the root.
+            .filter(|(p, ns)| (*p != "rdf" || *ns == RDF_NS) && *p != "its")
             .collect();
         let taken: HashSet<&str> = usable.iter().map(|(p, _)| *p).collect();
         let mut names = Names {
@@ -196,7 +200,7 @@ impl<'g> Names<'g> {
                 if !is_lang_tag(lang) {
                     return unwritable(format!("language tag {lang:?} cannot be written"));
                 }
-                names.directional |= lang.contains("--");
+                names.directional |= rdf::split_base_direction(lang).1.is_some();
             }
             let Some(iri) = t.predicate().as_iri() else {
                 return unwritable("RDF/XML requires IRI predicates");
@@ -223,7 +227,7 @@ impl<'g> Names<'g> {
                 language: Some(lang),
                 ..
             } => {
-                self.directional |= lang.contains("--");
+                self.directional |= rdf::split_base_direction(lang).1.is_some();
                 Ok(())
             }
             _ => Ok(()),
@@ -442,10 +446,7 @@ fn write_predicate_object(
             language,
         } => {
             if let Some(lang) = language {
-                let (lang, dir) = match lang.split_once("--") {
-                    Some((lang, dir)) => (lang, Some(dir)),
-                    None => (lang.as_ref(), None),
-                };
+                let (lang, dir) = rdf::split_base_direction(lang);
                 out.push_str(" xml:lang=\"");
                 escape_attr_into(lang, out);
                 out.push('"');
@@ -542,6 +543,25 @@ mod tests {
         assert!(xml.contains(":näme>"), "{xml}");
         // RDF 1.1 content announces no version.
         assert!(!xml.contains("rdf:version"), "{xml}");
+        assert!(isomorphic(&g, &read(&xml)), "{xml}");
+    }
+
+    /// `its` is the writer's, for `its:dir`: a declared `its` prefix is not
+    /// used, so the root declares `xmlns:its` once.
+    #[test]
+    fn a_declared_its_prefix_leaves_its_to_base_direction() {
+        let mut g = Graph::new();
+        g.add(Triple::new(
+            ex("s"),
+            Term::iri("http://other.example/its/p"),
+            Term::lang_string("مرحبا", "ar--rtl"),
+        ));
+        let prefixes = PrefixMap::from_context(&serde_json::json!({
+            "its": "http://other.example/its/"
+        }));
+        let xml = format_rdf_xml(&g, &prefixes).unwrap();
+        assert_eq!(xml.matches("xmlns:its=").count(), 1, "{xml}");
+        assert!(xml.contains("xml:lang=\"ar\" its:dir=\"rtl\""), "{xml}");
         assert!(isomorphic(&g, &read(&xml)), "{xml}");
     }
 

@@ -96,9 +96,22 @@ pub mod rdf {
     /// `--ltr` or `--rtl` is all language.
     pub fn split_base_direction(tag: &str) -> (&str, Option<&str>) {
         match tag.rsplit_once("--") {
-            Some((language, direction @ ("ltr" | "rtl"))) => (language, Some(direction)),
+            Some((language, direction)) if is_base_direction(direction) => {
+                (language, Some(direction))
+            }
             _ => (tag, None),
         }
+    }
+
+    /// Whether `direction` is an RDF 1.2 base direction: `ltr` or `rtl`.
+    pub fn is_base_direction(direction: &str) -> bool {
+        matches!(direction, "ltr" | "rtl")
+    }
+
+    /// The language tag a directional string is held under:
+    /// [`split_base_direction`]'s inverse. `("ar", "rtl")` is `ar--rtl`.
+    pub fn with_base_direction(language: &str, direction: &str) -> String {
+        format!("{language}--{direction}")
     }
 }
 

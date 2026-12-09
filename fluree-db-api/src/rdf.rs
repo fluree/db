@@ -1,8 +1,9 @@
 //! RDF documents to and from [`Dataset`]s, with no ledger involved.
 //!
 //! [`parse`] reads a document with the standalone readers (the Turtle
-//! parser's conformant shape, the strict N-Triples / N-Quads reader, and
-//! JSON-LD expansion); [`serialize`] writes a dataset with the RDF writers. Nothing is stored,
+//! parser's conformant shape, the strict N-Triples / N-Quads reader,
+//! JSON-LD expansion, and the RDF/XML reader); [`serialize`] writes a
+//! dataset with the RDF writers. Nothing is stored,
 //! and no ledger's namespaces or context take part, so a parse followed by a
 //! serialize keeps every IRI and literal as the document wrote it, apart
 //! from the writer's own spelling of numbers and strings.
@@ -167,9 +168,10 @@ pub enum RdfError {
     Unwritable(String),
 }
 
-/// The dataset `text` holds, read as `format`. Turtle, TriG and JSON-LD
-/// resolve relative IRIs against `base`, and refuse one that stays relative;
-/// N-Triples and N-Quads have none.
+/// The dataset `text` holds, read as `format`. Turtle, TriG, JSON-LD and
+/// RDF/XML resolve relative IRIs against `base` (RDF/XML after any
+/// `xml:base`), and refuse one that stays relative; N-Triples and N-Quads
+/// have none.
 ///
 /// Literals keep the document's lexical form; a JSON-LD number or boolean
 /// is its JSON value, with the datatype JSON-LD gives it: a number is an
@@ -206,8 +208,9 @@ pub struct Document {
     pub dataset: Dataset,
     order: Vec<StatementPosition>,
     /// The prefixes a Turtle or TriG document declares, in order: a prefix
-    /// declared again appears again, with its new IRI. Other formats declare
-    /// none.
+    /// declared again appears again, with its new IRI. An RDF/XML document's
+    /// are the `xmlns:` prefixes its root element declares. Other formats
+    /// declare none.
     pub prefixes: Vec<(String, String)>,
 }
 
@@ -767,7 +770,6 @@ fn jsonld_document(
         .map_err(|e| RdfError::Unwritable(e.to_string()))
 }
 
-/// A reader error with its line and column rather than a byte offset.
 fn write_rdf_xml(graph: &Graph, prefixes: &PrefixMap) -> Result<String, RdfError> {
     fluree_graph_format::format_rdf_xml(graph, prefixes).map_err(|e| RdfError::Unwritable(e.0))
 }
@@ -786,6 +788,7 @@ fn rdfxml_error(error: fluree_graph_rdfxml::RdfXmlError) -> RdfError {
     }
 }
 
+/// A reader error with its line and column rather than a byte offset.
 fn located(text: &str, error: TurtleError) -> RdfError {
     let (TurtleError::Parse { position, message } | TurtleError::Lexer { position, message }) =
         error
@@ -1216,6 +1219,24 @@ mod tests {
                 ("dc".to_string(), "http://purl.org/dc/terms/".to_string()),
                 ("ex".to_string(), "http://b.example/".to_string()),
             ]
+        );
+    }
+
+    /// An RDF/XML document's prefixes are its root's `xmlns:` declarations,
+    /// with entity references expanded.
+    #[test]
+    fn an_rdf_xml_document_keeps_its_root_prefixes() {
+        let doc = "<!DOCTYPE rdf:RDF [<!ENTITY ex \"http://a.example/\">]>\n\
+                   <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                   xmlns:ex=\"&ex;\"><rdf:Description rdf:about=\"&ex;s\">\
+                   <ex:p>x</ex:p></rdf:Description></rdf:RDF>";
+        let document = parse_document(doc, RdfFormat::RdfXml, None).unwrap();
+        assert!(
+            document
+                .prefixes
+                .contains(&("ex".to_string(), "http://a.example/".to_string())),
+            "{:?}",
+            document.prefixes
         );
     }
 

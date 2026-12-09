@@ -305,3 +305,68 @@ fn a_truncated_document_is_an_error() {
         &Term::string("v")
     ));
 }
+
+/// A namespace declared through an entity, as the OWL Guide's wine and food
+/// ontologies write theirs, binds the entity's value, not the reference.
+#[test]
+fn namespace_declarations_expand_entities() {
+    let doc = r#"<?xml version="1.0"?>
+<!DOCTYPE rdf:RDF [
+  <!ENTITY vin "http://example.org/wine#">
+  <!ENTITY rdf "http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+]>
+<rdf:RDF xmlns="&vin;" xmlns:vin="&vin;" xmlns:rdf="&rdf;">
+  <Wine rdf:about="&vin;Merlot"><vin:color>red</vin:color></Wine>
+</rdf:RDF>"#;
+    let g = read(doc);
+    let merlot = "http://example.org/wine#Merlot";
+    assert!(
+        has(
+            &g,
+            merlot,
+            &format!("{RDF}type"),
+            &Term::iri("http://example.org/wine#Wine")
+        ),
+        "{g:?}"
+    );
+    assert!(
+        has(
+            &g,
+            merlot,
+            "http://example.org/wine#color",
+            &Term::string("red")
+        ),
+        "{g:?}"
+    );
+    assert_eq!(g.len(), 2, "{g:?}");
+
+    // An entity the document never declares is an error, as in any value.
+    let err = read_err(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+         xmlns:ex=\"&nope;\"/>",
+    );
+    assert!(err.to_string().contains("nope"), "{err}");
+}
+
+/// `xml:lang` must be a language tag: a graph holding anything else could
+/// not be written back out as Turtle, N-Quads, JSON-LD or RDF/XML.
+#[test]
+fn an_xml_lang_that_is_no_language_tag_is_an_error() {
+    let doc = |lang: &str| {
+        format!(
+            "<rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:ex=\"http://example.org/\">\n\
+             <rdf:Description rdf:about=\"http://example.org/s\">\n\
+             <ex:p xml:lang=\"{lang}\">v</ex:p></rdf:Description></rdf:RDF>"
+        )
+    };
+    let err = read_err(&doc("en_US"));
+    assert!(err.to_string().contains("en_US"), "{err}");
+    assert_eq!(err.line(), 3, "{err}");
+    let g = read(&doc("en-US"));
+    assert!(has(
+        &g,
+        "http://example.org/s",
+        "http://example.org/p",
+        &Term::lang_string("v", "en-US")
+    ));
+}

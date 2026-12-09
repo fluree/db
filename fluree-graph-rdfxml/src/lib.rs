@@ -31,6 +31,7 @@
 
 mod entities;
 mod error;
+mod namespaces;
 mod parser;
 mod xml_literal;
 
