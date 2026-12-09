@@ -7,6 +7,10 @@ mod it_arena_literal_keys;
 mod it_bounded_overlay_translation;
 #[path = "it_buffered_json_bytes.rs"]
 mod it_buffered_json_bytes;
+#[path = "it_cross_ledger_term_encoding.rs"]
+mod it_cross_ledger_term_encoding;
+#[path = "it_dataset_scope_statistics.rs"]
+mod it_dataset_scope_statistics;
 #[path = "it_differential_fastpath.rs"]
 mod it_differential_fastpath;
 #[path = "it_filter_pushdown_operators.rs"]

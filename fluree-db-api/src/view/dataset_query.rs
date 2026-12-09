@@ -122,11 +122,12 @@ impl Fluree {
         // - The primary db is used for:
         //   - parsing / namespace resolution
         //   - reasoning defaults
-        //   - query planning / optimization stats (HLL/NDV)
+        //   - query planning / optimization stats (HLL/NDV), and when the
+        //     dataset spans ledgers, the encoding the other members' stats are
+        //     keyed in: each scope is then estimated from the stats of the
+        //     ledgers it reads (`fluree_db_query`'s `dataset_stats`).
         //
-        // Execution still scans *all* default graphs in the dataset (union semantics),
-        // but optimization is driven by the primary graph under the assumption that
-        // default graphs in a dataset represent similarly-shaped data.
+        // Execution still scans *all* default graphs in the dataset (union semantics).
         let primary = dataset
             .primary()
             .ok_or_else(|| ApiError::query("Dataset has no graphs for query execution"))?;
@@ -653,6 +654,10 @@ impl Fluree {
         server_identity: Option<&VerifiedIdentity>,
     ) -> Result<ExecutableQuery> {
         let mut executable = prepare_for_execution(parsed);
+        // Each `GRAPH <name>` that spells a member's name another way reads
+        // that member by its own name from here on; one that could mean
+        // several members is refused here, before anything runs.
+        dataset.rename_graphs(&mut executable.query)?;
 
         // A history/changes dataset takes no config reasoning defaults: a
         // from–to range has no single state to derive entailments against,
@@ -1232,6 +1237,57 @@ mod tests {
     use crate::view::DataSetDb;
     use crate::FlureeBuilder;
     use serde_json::json;
+
+    /// A `GRAPH` name that spells a member's address another way is the
+    /// member's own name by the time the query is planned: nothing after this
+    /// parses it again, and every reader of the plan (an R2RML lane asking its
+    /// provider, `r2rml_graph_ids`) sees the member's name, not the query's
+    /// spelling. Results alone can't show this, since the runtime name
+    /// resolver reaches the same member.
+    #[tokio::test]
+    async fn a_dataset_query_names_each_graph_by_its_member_before_planning() {
+        use fluree_db_query::ir::{GraphName, Pattern};
+
+        let fluree = FlureeBuilder::memory().build_memory();
+        let ledger = fluree.create_ledger("spelled").await.unwrap();
+        let txn = json!({
+            "insert": [{"@id": "http://example.org/a", "http://example.org/p": "x"}]
+        });
+        fluree.update(ledger, &txn).await.unwrap();
+        let spec =
+            crate::DatasetSpec::new().with_named(crate::GraphSource::parse("spelled@t:1").unwrap());
+        let dataset = fluree.build_dataset_view(&spec).await.unwrap();
+        let primary = dataset.primary().unwrap();
+
+        for (graph, planned) in [
+            ("urn:fluree:spelled:main@t:1", "spelled@t:1"),
+            ("spelled@t:1", "spelled@t:1"),
+            ("spelled:main@t:2", "spelled:main@t:2"),
+        ] {
+            let sparql = format!("SELECT ?o WHERE {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}");
+            let (_vars, parsed) = crate::query::helpers::parse_sparql_to_ir(
+                None,
+                &sparql,
+                &primary.snapshot,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            let executable = fluree
+                .build_executable_for_dataset(&dataset, &parsed, None)
+                .await
+                .unwrap();
+            let [Pattern::Graph {
+                name: GraphName::Iri(name),
+                ..
+            }] = executable.query.patterns.as_slice()
+            else {
+                panic!("{sparql}: {:?}", executable.query.patterns);
+            };
+            assert_eq!(name.as_ref(), planned, "GRAPH <{graph}>");
+        }
+    }
 
     #[tokio::test]
     async fn test_query_dataset_single_ledger() {
