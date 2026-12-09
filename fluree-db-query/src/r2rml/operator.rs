@@ -1676,10 +1676,10 @@ impl R2rmlScanOperator {
                     // subject_constant prune: a bound subject IRI can only come
                     // from a TriplesMap whose template subject can PRODUCE it, and
                     // every IRI a template yields starts with the template's
-                    // constant prefix (the text before the first `{`, emitted
-                    // verbatim by `expand_template`). So a subject IRI that does
-                    // not start with this TM's constant prefix provably cannot be
-                    // produced here — skip it. This turns a bound-subject inspect
+                    // constant prefix (the text before its first brace or
+                    // backslash, emitted verbatim by `expand_template`). So a
+                    // subject IRI that does not start with this TM's constant
+                    // prefix provably cannot be produced here — skip it. This turns a bound-subject inspect
                     // (`<iri> ?p ?o`) from a fan-out over every table into a scan
                     // of just the subject's own table (the per-row match at
                     // `subject_term_matches_iri` already enforces equality, so

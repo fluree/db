@@ -24,6 +24,7 @@ use crate::emit::ir::{
 };
 use crate::emit::naming;
 use crate::emit::{EmitOptions, SubjectStrategy};
+use crate::mapping::push_template_escaped;
 use crate::vocab::R2RML;
 
 /// The XSD namespace IRI (for the `xsd:` prefix declaration).
@@ -173,18 +174,15 @@ fn build_table_draft(
     let subject_template = if subject_key.columns.is_empty() {
         String::new()
     } else {
-        let placeholders: String = subject_key
-            .columns
-            .iter()
-            .map(|c| format!("{{{c}}}"))
-            .collect::<Vec<_>>()
-            .join("/");
-        format!(
-            "{}{}/{}",
-            naming::subject_base(&opts.base_namespace),
-            subject_slug,
-            placeholders
-        )
+        let mut template = String::new();
+        push_template_escaped(&mut template, &naming::subject_base(&opts.base_namespace));
+        push_template_escaped(&mut template, &subject_slug);
+        for column in &subject_key.columns {
+            template.push_str("/{");
+            push_template_escaped(&mut template, column);
+            template.push('}');
+        }
+        template
     };
 
     // Index a single-column, join-eligible PK for the FK pass. A synthesized

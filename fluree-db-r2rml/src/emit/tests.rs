@@ -402,6 +402,27 @@ fn composite_subject_key_uses_multi_placeholder_template() {
         .ends_with("/{LEFT_KEY}/{RIGHT_KEY}"));
 }
 
+#[test]
+fn a_key_column_named_with_braces_is_escaped_in_the_template() {
+    let t = tbl(
+        "ODD",
+        vec![1],
+        vec![
+            ik(1, r"K{1}\x", 1, 100, true),
+            sc(2, "V", FieldType::String),
+        ],
+    );
+    let out = emit_r2rml(&[t], &EmitOptions::default());
+    let template = &out.structured.table_mappings[0].subject_template;
+    assert!(template.ends_with(r"/{K\{1\}\\x}"), "{template}");
+    assert_eq!(
+        crate::mapping::extract_template_columns(template),
+        vec![r"K{1}\x"]
+    );
+    #[cfg(feature = "turtle")]
+    crate::emit::roundtrip_check(&out).unwrap();
+}
+
 // =============================================================================
 // Subject-key strategy — Auto fallback (always emit) vs Identifier (strict)
 // =============================================================================
