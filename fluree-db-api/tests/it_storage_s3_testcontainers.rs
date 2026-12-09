@@ -1178,7 +1178,9 @@ async fn reasoned_people(fluree: &Fluree, id: &str) -> (Vec<serde_json::Value>, 
         .expect("query");
     (
         support::normalize_rows(&resp.result),
-        resp.reasoning.and_then(|r| r.index).map(|h| h.generation),
+        resp.reasoning
+            .and_then(|r| r.index)
+            .and_then(|h| h.generation),
     )
 }
 

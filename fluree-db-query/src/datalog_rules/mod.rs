@@ -32,8 +32,9 @@ pub use dependency::{
     Access, GraphScope, PredicateFootprint, RuleComponent, RuleDependencies, RuleFootprint,
 };
 pub use execute::{
-    derived_fact_graph, execute_datalog_rules, execute_datalog_rules_with_query_rules,
-    load_rule_set, run_fixpoint, run_fixpoint_with_schedule, RuleExecutionEnv, RuleSchedule,
+    completed_rule_digests, derived_fact_graph, execute_datalog_rules,
+    execute_datalog_rules_with_query_rules, load_rule_set, run_fixpoint,
+    run_fixpoint_with_schedule, stored_rule_set, RuleExecutionEnv, RuleSchedule,
 };
 pub(crate) use explain::{explain_facts, materialized_facts};
 pub use explain::{
@@ -261,24 +262,36 @@ impl DatalogRuleSet {
     /// with the toolchain's hasher, it is stable across releases, so a
     /// recorded run can be compared with a later one.
     pub fn digest(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        for (name, digest) in self.rule_digests() {
-            h.update(name.as_bytes());
-            h.update(b"\0");
-            h.update(digest.as_bytes());
-            h.update(b"\n");
-        }
-        format!("{:x}", h.finalize())
+        rule_set_digest(&self.rule_digests())
     }
+}
+
+/// [`DatalogRuleSet::digest`] of the rules whose
+/// [`rule_digests`](DatalogRuleSet::rule_digests) are `digests`, in name
+/// order.
+pub fn rule_set_digest(digests: &[(String, String)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (name, digest) in digests {
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update(digest.as_bytes());
+        h.update(b"\n");
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// SHA-256 (hex) of a rule's source text.
+fn source_digest(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(source.as_bytes()))
 }
 
 impl DatalogRule {
     /// SHA-256 (hex) of the rule's source text, as stored or supplied: the
     /// same text has the same digest in every ledger and release.
     pub fn digest(&self) -> String {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(self.source.as_bytes()))
+        source_digest(&self.source)
     }
 }
 
@@ -431,6 +444,13 @@ pub struct ImportedRule {
     pub id: String,
     pub language: RuleLanguage,
     pub source: String,
+}
+
+impl ImportedRule {
+    /// The [`DatalogRule::digest`] of the rule this parses to.
+    pub fn digest(&self) -> String {
+        source_digest(&self.source)
+    }
 }
 
 impl ImportedRules {

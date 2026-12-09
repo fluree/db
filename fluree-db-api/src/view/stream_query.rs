@@ -155,8 +155,10 @@ impl Fluree {
         let mut executable = self
             .build_executable_for_view(db, &parsed, options.server_identity.as_ref())
             .await?;
-        // Planned before the run has a tracker: the run reports the index.
-        let (view, served_reasoning) = match self.index_answer(db, &mut executable).await? {
+        // Planned before the run has a tracker: the run reports the index. A
+        // streamed run is tracked (its `end` record carries the tally), so the
+        // answer names the rules too.
+        let (view, served_reasoning) = match self.index_answer(db, &mut executable, true).await? {
             Some(answer) => (answer.view, Some(answer.reasoning)),
             None => (db.clone(), None),
         };
@@ -465,8 +467,11 @@ impl Fluree {
         let mut executable = self
             .build_executable_for_dataset(dataset, &parsed, options.server_identity.as_ref())
             .await?;
-        // Planned before the run has a tracker: the run reports the index.
-        let served = self.dataset_index_answer(dataset, &mut executable).await?;
+        // Planned before the run has a tracker: the run reports the index,
+        // with its rules, as for a single view.
+        let served = self
+            .dataset_index_answer(dataset, &mut executable, true)
+            .await?;
         Ok(StreamDatasetPlan {
             vars,
             parsed,

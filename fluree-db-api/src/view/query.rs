@@ -1794,8 +1794,9 @@ impl Fluree {
         executable: &mut ExecutableQuery,
         tracker: Option<&Tracker>,
     ) -> Result<Option<crate::view::DataSetDb>> {
+        let tracked = tracker.is_some_and(Tracker::is_enabled);
         Ok(self
-            .dataset_index_answer(dataset, executable)
+            .dataset_index_answer(dataset, executable, tracked)
             .await?
             .map(|answer| answer.report(tracker)))
     }
@@ -1807,6 +1808,7 @@ impl Fluree {
         &self,
         dataset: &crate::view::DataSetDb,
         executable: &mut ExecutableQuery,
+        tracked: bool,
     ) -> Result<Option<IndexAnswer<crate::view::DataSetDb>>> {
         let Some(primary) = dataset.primary() else {
             return Ok(None);
@@ -1857,11 +1859,41 @@ impl Fluree {
         let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
         let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
-        let reasoning = served_tally(&served.view, &settled, restricted, served.tally);
+        let rules = self
+            .served_rule_tally(tracked, primary, &settled, &served)
+            .await;
+        let reasoning = served_tally(&served.view, &settled, restricted, rules, served.tally);
         Ok(Some(IndexAnswer {
             view: swapped,
             reasoning,
         }))
+    }
+
+    /// The rules a served generation of a program over `db` was computed
+    /// with, for a tracked query's tally: `None` when the answer is not
+    /// `tracked` or no datalog ran. A failure to name them leaves them out of
+    /// the tally rather than failing the answer.
+    async fn served_rule_tally(
+        &self,
+        tracked: bool,
+        db: &GraphDb,
+        settled: &fluree_db_query::ir::ReasoningConfig,
+        served: &crate::reasoning_index::serve::ServedGeneration,
+    ) -> Option<Vec<(String, String)>> {
+        if !tracked || !settled.modes.datalog {
+            return None;
+        }
+        match self.served_rules(db, settled, &served.generation).await {
+            Ok(rules) => Some(rules),
+            Err(error) => {
+                tracing::debug!(
+                    ledger = %db.ledger_id,
+                    %error,
+                    "the rules of a served reasoning index could not be named"
+                );
+                None
+            }
+        }
     }
 
     /// Swap in a reasoning index when one can answer `executable` against
@@ -1873,21 +1905,24 @@ impl Fluree {
         executable: &mut ExecutableQuery,
         tracker: Option<&Tracker>,
     ) -> Result<Option<GraphDb>> {
+        let tracked = tracker.is_some_and(Tracker::is_enabled);
         Ok(self
-            .index_answer(db, executable)
+            .index_answer(db, executable, tracked)
             .await?
             .map(|answer| answer.report(tracker)))
     }
 
     /// The reasoning index that can answer `executable` against `db`, if one
     /// can: the generation's view to run it against, with reasoning turned
-    /// off in `executable`, and the reasoning outcome that names the index.
+    /// off in `executable`, and the reasoning outcome that names the index
+    /// (and, when the answer is `tracked`, the rules it was computed with).
     /// A caller with no tracker at hand yet (a streamed query is planned
     /// before its run is given one) reports it when it has one.
     pub(crate) async fn index_answer(
         &self,
         db: &GraphDb,
         executable: &mut ExecutableQuery,
+        tracked: bool,
     ) -> Result<Option<IndexAnswer<GraphDb>>> {
         if executable.reasoning.modes.datalog {
             let union = super::union_default_dataset(db, executable);
@@ -1905,7 +1940,8 @@ impl Fluree {
         let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
         let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
-        let reasoning = served_tally(&served.view, &settled, restricted, served.tally);
+        let rules = self.served_rule_tally(tracked, db, &settled, &served).await;
+        let reasoning = served_tally(&served.view, &settled, restricted, rules, served.tally);
         Ok(Some(IndexAnswer {
             view: served.view,
             reasoning,
@@ -2356,7 +2392,9 @@ impl Fluree {
     /// instance, or a graph it does not hold at that `t`, is reported as the
     /// same mistake in a query's own `from` is (404 `NotFound` /
     /// `GraphNotFound`), and a pin raises the time-travel errors a query's
-    /// own pin does. A rule value of another datatype stays a cross-ledger
+    /// own pin does. So does a pin that needs a rule a removal took out of
+    /// the rules ledger's history (410, [`ApiError::HistoryUnavailable`]). A
+    /// rule value of another datatype stays a cross-ledger
     /// failure (`ApiError::CrossLedger`, 502), as for a configured source.
     ///
     /// The rules are read on the caller's behalf, so the caller's view
@@ -2375,6 +2413,24 @@ impl Fluree {
         }
         let at = crate::cross_ledger::rules_from_head(rules_from, ctx).await?;
         self.require_unrestricted_rules_ledger(db, &at).await?;
+        // A read as of a past commit, like any other: refused when it needs a
+        // rule whose occurrence a removal took out. Before the rules are read,
+        // since ones read there earlier may still be cached.
+        if at.before_head {
+            self.refuse_suppressed_history(
+                at.ledger_id.as_str(),
+                crate::retention::suppression::HistoricalRead {
+                    to_t: at.head.t,
+                    from_t: None,
+                    reads: || {
+                        use crate::retention::suppression::{Fact, Reads};
+                        let rule = fluree_vocab::fluree::RULE.to_string();
+                        Reads::Facts(vec![Fact::Of(None, rule)])
+                    },
+                },
+            )
+            .await?;
+        }
         let resolved = crate::cross_ledger::read_rules_from(rules_from, at, ctx).await?;
         let crate::cross_ledger::GovernanceArtifact::Rules(wire) = &resolved.artifact else {
             return Err(crate::error::ApiError::CrossLedger(
@@ -2421,7 +2477,10 @@ impl Fluree {
             return Ok(());
         };
         let commit = at.head.commit_id.as_ref();
-        let key = commit.map(|c| (at.ledger_id.clone(), c.clone(), governance.digest()));
+        let key = commit.map(|c| {
+            let drops = at.later_drops.clone();
+            (at.ledger_id.clone(), c.clone(), governance.digest(), drops)
+        });
         let known = key
             .as_ref()
             .and_then(|key| self.governance_cache().unrestricted_view(key));
@@ -3765,10 +3824,10 @@ pub(crate) struct IndexAnswer<T> {
 }
 
 impl<T> IndexAnswer<T> {
-    /// Report the index in `tracker`'s reasoning slot, and hand back what to
-    /// run the query against.
+    /// Report the index in `tracker`'s reasoning slot, when it tracks, and
+    /// hand back what to run the query against.
     pub(crate) fn report(self, tracker: Option<&Tracker>) -> T {
-        if let Some(tracker) = tracker {
+        if let Some(tracker) = tracker.filter(|tracker| tracker.is_enabled()) {
             tracker.record_reasoning(self.reasoning);
         }
         self.view
@@ -3777,14 +3836,16 @@ impl<T> IndexAnswer<T> {
 
 /// What a tracked answer reports when a reasoning index answered: the index,
 /// the data its generation was computed from (`view`, the generation's
-/// view), and where the `settled` reasoning's stored rules come from when not
-/// the graph it reads. Not the rule set or its rules: naming them means
-/// loading the rules, which an index answers without. A caller under a view
-/// policy (`restricted`) is shown what a query-time run shows it.
+/// view), where the `settled` reasoning's stored rules come from when not
+/// the graph it reads, and the rules themselves by name and text digest
+/// (`rules`, from [`Fluree::served_rules`]), with the rule set they make up.
+/// A caller under a view policy (`restricted`) is shown what a query-time
+/// run shows it.
 fn served_tally(
     view: &GraphDb,
     settled: &fluree_db_query::ir::ReasoningConfig,
     restricted: bool,
+    rules: Option<Vec<(String, String)>>,
     tally: fluree_db_core::ReasoningIndexTally,
 ) -> fluree_db_core::ReasoningTally {
     let reasoning = fluree_db_core::ReasoningTally {
@@ -3797,8 +3858,14 @@ fn served_tally(
         pending_rules: Vec::new(),
         evaluation_time: None,
         rules_fired: Default::default(),
-        rule_set: None,
-        rules: Vec::new(),
+        rule_set: rules
+            .as_deref()
+            .map(fluree_db_query::datalog_rules::rule_set_digest),
+        rules: rules
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, hash)| fluree_db_core::RuleTally { id, hash })
+            .collect(),
         rules_source: fluree_db_query::execute::rules_source_tally(settled, view.as_graph_db_ref()),
         data: Some(fluree_db_core::ReasoningDataTally {
             ledger: view.snapshot.ledger_id.to_string(),
