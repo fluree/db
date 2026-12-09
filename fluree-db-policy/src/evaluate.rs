@@ -126,6 +126,10 @@ pub struct PolicyContext {
     pub wrapper: PolicyWrapper,
     /// The grounded identity (always has a value, even if random)
     pub identity: Sid,
+    /// Whether the request named no identity, so `identity` is the
+    /// never-match term [`PolicyContext::new`] grounded it to. Recorded here
+    /// rather than read back from the term, since a request may name any IRI.
+    anonymous: bool,
     /// Whether this context judges a query that reads reasoned facts, which
     /// selects [`PolicyWrapper::reasoned_view`].
     reasoned: bool,
@@ -162,18 +166,37 @@ pub struct PolicyContext {
 }
 
 impl PolicyContext {
-    /// Create a new policy context with optional identity
+    /// Create a policy context for a request.
     ///
-    /// If identity is None, a random never-match IRI is generated.
+    /// `identity` is the identity the request names. Without one, the context
+    /// takes the `?$identity` the wrapper's policy values bind, so the two
+    /// never disagree. With neither, the request is anonymous and a random
+    /// never-match IRI stands in.
     pub fn new(wrapper: PolicyWrapper, identity: Option<Sid>) -> Self {
+        let identity = identity.or_else(|| wrapper.policy_values().get("?$identity").cloned());
+        let anonymous = identity.is_none();
         let grounded_identity = ensure_ground_identity(identity);
         Self {
             wrapper,
             identity: grounded_identity,
+            anonymous,
             reasoned: false,
             class_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             model_heads: Arc::default(),
         }
+    }
+
+    /// A new context judging by `wrapper` for the same requester as this
+    /// one: the same `?$identity`, or the same absence of one.
+    pub fn for_same_requester(&self, wrapper: PolicyWrapper) -> Self {
+        let mut context = Self::new(wrapper, Some(self.identity.clone()));
+        context.anonymous = self.anonymous;
+        context
+    }
+
+    /// Whether the request named no identity.
+    pub fn is_anonymous(&self) -> bool {
+        self.anonymous
     }
 
     /// This context, recording the model ledger versions it was read from.
@@ -230,12 +253,11 @@ impl PolicyContext {
             return true;
         }
         wrapper.default_allow().hash(h);
-        // Every unbound identity is a fresh random IRI that matches nothing,
-        // so they are all one input.
-        let unbound = self.identity.namespace_code == 0
-            && self.identity.name.starts_with(UNBOUND_IDENTITY_PREFIX);
-        unbound.hash(h);
-        if !unbound {
+        // Each named identity is its own input, whatever the ledger holds
+        // about it. Every anonymous request grounds to a fresh never-match
+        // term, so those are all one input.
+        self.anonymous.hash(h);
+        if !self.anonymous {
             self.identity.hash(h);
         }
         let mut values: Vec<_> = wrapper.policy_values().iter().collect();
@@ -1421,6 +1443,63 @@ mod tests {
         // Should have namespace code 0 and random UUID-based name
         assert_eq!(result.namespace_code, 0);
         assert!(result.name.as_ref().starts_with(UNBOUND_IDENTITY_PREFIX));
+    }
+
+    /// The result-cache key tells a named identity from an anonymous request
+    /// by how the context was built, not by the identity's IRI, and keeps the
+    /// anonymity of a context rebuilt for the same requester.
+    #[test]
+    fn view_policy_key_separates_named_identities() {
+        use std::hash::Hasher;
+        let key = |ctx: &PolicyContext| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            assert!(ctx.hash_view_policy(&mut h));
+            h.finish()
+        };
+        let property = make_sid(100, "name");
+        let base = view_ctx(
+            vec![make_allow_restriction("r1", property.clone())],
+            property,
+        );
+        let with = |identity: Option<Sid>| PolicyContext::new(base.wrapper.clone(), identity);
+
+        let anonymous = key(&with(None));
+        assert_eq!(anonymous, key(&with(None)));
+        let lookalike = make_sid(0, &format!("{UNBOUND_IDENTITY_PREFIX}chosen-by-caller"));
+        assert_ne!(anonymous, key(&with(Some(lookalike.clone()))));
+        assert_ne!(
+            key(&with(Some(make_sid(0, "urn:a")))),
+            key(&with(Some(make_sid(0, "urn:b"))))
+        );
+
+        let anon_ctx = with(None);
+        let rebuilt = anon_ctx.for_same_requester(base.wrapper.clone());
+        assert!(rebuilt.is_anonymous());
+        assert_eq!(rebuilt.identity, anon_ctx.identity);
+        assert_eq!(key(&rebuilt), anonymous);
+        let named = with(Some(lookalike));
+        let rebuilt = named.for_same_requester(base.wrapper.clone());
+        assert!(!rebuilt.is_anonymous());
+        assert_eq!(key(&rebuilt), key(&named));
+    }
+
+    /// A context built without a named identity takes the one the policy
+    /// values bind; a named identity takes precedence over it.
+    #[test]
+    fn values_bound_identity_is_the_requester() {
+        let alice = make_sid(100, "alice");
+        let wrapper = PolicyWrapper::new(
+            PolicySet::new(),
+            PolicySet::new(),
+            false,
+            false,
+            std::collections::HashMap::from([("?$identity".to_string(), alice.clone())]),
+        );
+        let ctx = PolicyContext::new(wrapper.clone(), None);
+        assert!(!ctx.is_anonymous());
+        assert_eq!(ctx.identity, alice);
+        let bob = make_sid(100, "bob");
+        assert_eq!(PolicyContext::new(wrapper, Some(bob.clone())).identity, bob);
     }
 
     #[test]
