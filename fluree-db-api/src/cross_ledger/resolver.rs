@@ -192,11 +192,13 @@ pub(crate) async fn rules_from_head(
                 .map_err(rules_from_error)?;
             // Before the pin reads the ledger's storage.
             reject_if_reserved_graph(&published.ledger_id, graph_iri).map_err(rules_from_error)?;
-            let PinnedHead { head, drops_after } = pinned_head(ctx, &published, spec).await?;
+            let PinnedHead { head, drops_after } =
+                pinned_head(ctx, &published, graph_iri, spec).await?;
             // Without a commit the key names a `t` alone, which a later
             // rebase can give other contents: read it, but don't keep it
-            // past this request. A graph dropped since the pin holds nothing
-            // as of it any more, whatever was read there (and kept) before.
+            // past this request. The graph dropped since the pin holds
+            // nothing as of it any more, whatever was read there (and kept)
+            // before.
             let cacheable = head.commit_id.is_some() && !drops_after;
             let before_head = head.t < published.commit.t;
             (
@@ -270,21 +272,21 @@ fn rules_from_error(e: CrossLedgerError) -> crate::error::ApiError {
 /// What a pin resolved to ([`pinned_head`]).
 struct PinnedHead {
     head: ModelHead,
-    /// A graph of the ledger has been dropped since: what it held as of the
+    /// The graph the pin names has been dropped since: what it held as of the
     /// pin is gone.
     drops_after: bool,
 }
 
 /// The head a pin names on a model ledger: the `t` it resolves to (`@t:` as
 /// given, `@commit:` its commit's `t`, `@time:` / `@recorded:` the last
-/// commit at or before that time), the commit at that `t`, and whether a
-/// graph of the ledger has been dropped since.
+/// commit at or before that time), the commit at that `t`, and whether the
+/// graph the pin names (`graph_iri`) has been dropped since.
 ///
 /// The pin resolves against this instance's cached copy of the ledger while
 /// that copy is at `published`, the head the nameservice holds. Once another
 /// instance sharing the storage commits to the ledger, the copy is behind,
 /// and answers no pin: a later commit can name a `t`, commit or time the copy
-/// cannot, and it can drop a graph of the ledger, which takes what that
+/// cannot, and it can drop the graph the pin names, which takes what that
 /// graph held as of every earlier `t`, though the copy still holds it. Such a
 /// pin is resolved against the ledger as published, and refused only when
 /// that does not hold it either. `published` is the head the caller read to
@@ -302,6 +304,7 @@ struct PinnedHead {
 async fn pinned_head(
     ctx: &ResolveCtx<'_>,
     published: &fluree_db_nameservice::LiveHead,
+    graph_iri: &str,
     spec: &TimeSpec,
 ) -> crate::error::Result<PinnedHead> {
     let id = &published.ledger_id;
@@ -309,7 +312,7 @@ async fn pinned_head(
     let cached = handle.snapshot().await.to_ledger_state();
     if same_instance(&cached, published) && published.commit.t <= cached.t() {
         let t = crate::time_resolve::resolve_time_spec(&cached, spec).await?;
-        return head_at(&cached, id, t).await;
+        return head_at(&cached, id, graph_iri, t).await;
     }
     tracing::debug!(
         ledger = %id,
@@ -322,7 +325,7 @@ async fn pinned_head(
         None => ctx.fluree.load_ledger_uncached(id.as_str()).await?,
     };
     let t = crate::time_resolve::resolve_time_spec(&state, spec).await?;
-    head_at(&state, id, t).await
+    head_at(&state, id, graph_iri, t).await
 }
 
 /// The cached copy of the ledger `published` is the head of, brought up to
@@ -368,10 +371,12 @@ fn same_instance(state: &crate::LedgerState, published: &fluree_db_nameservice::
 /// The head at `t` of the ledger `state` holds at its head: a `t` past that
 /// head is refused, as reading a ledger there is. The commit is left out,
 /// rather than guessed, where the history does not name one commit at that
-/// `t` (a rebased ledger can hold two).
+/// `t` (a rebased ledger can hold two). Whether the graph `graph_iri` names
+/// was dropped since is read from `state` ([`dropped_since`]).
 async fn head_at(
     state: &crate::LedgerState,
     canonical_ledger_id: &LedgerId,
+    graph_iri: &str,
     t: i64,
 ) -> crate::error::Result<PinnedHead> {
     let head_t = state.t();
@@ -388,7 +393,7 @@ async fn head_at(
     }
     let pinned = |commit_id| PinnedHead {
         head: ModelHead { t, commit_id },
-        drops_after: !state.snapshot.graph_registry.dropped_after(t).is_empty(),
+        drops_after: dropped_since(&state.snapshot.graph_registry, graph_iri, t),
     };
     if t == head_t {
         return Ok(pinned(state.head_commit_id.clone()));
@@ -399,6 +404,24 @@ async fn head_at(
             .map_err(|e| tracing::debug!(t, error = %e, "rulesFrom pin names no single commit"))
             .ok();
     Ok(pinned(commit_id))
+}
+
+/// Whether a drop after `t` took what the graph `graph_iri` names (a graph
+/// selector: the `f:defaultGraph` IRI names the default graph) held as of
+/// `t`. Only that graph's drops count: a drop of another graph of the ledger
+/// leaves what this one held, and what was read of it at `t` stands. An IRI
+/// the registry does not number names no graph of the ledger, and a read of
+/// it finds none; for it, any drop after `t` counts.
+fn dropped_since(registry: &fluree_db_core::GraphRegistry, graph_iri: &str, t: i64) -> bool {
+    let g_id = if graph_iri == fluree_vocab::config_iris::DEFAULT_GRAPH {
+        Some(fluree_db_core::DEFAULT_GRAPH_ID)
+    } else {
+        registry.assigned_graph_id(graph_iri)
+    };
+    match g_id {
+        Some(g_id) => registry.drop_after(g_id, t).is_some(),
+        None => !registry.dropped_after(t).is_empty(),
+    }
 }
 
 /// Resolve `graph_iri` of the canonical model ledger at `head` to a `kind`
@@ -879,5 +902,102 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.status_code(), 404, "{missing}: {err}");
         }
+    }
+
+    /// A pin read in a request of its own, as a later request reads it.
+    async fn read_pin(
+        fluree: &crate::Fluree,
+        pin: &fluree_db_query::ir::RulesFrom,
+    ) -> crate::error::Result<Arc<ResolvedGraph>> {
+        let data = id("d:main");
+        let mut ctx = ResolveCtx::new(&data, fluree);
+        resolve_rules_from(pin, &mut ctx).await
+    }
+
+    /// Drop `graph` (`DEFAULT` for the default graph) of `ledger`.
+    async fn drop_graph(fluree: &crate::Fluree, ledger: &str, graph: &str) {
+        let target = match graph {
+            "DEFAULT" => "DEFAULT".to_string(),
+            iri => format!("GRAPH <{iri}>"),
+        };
+        fluree
+            .graph(ledger)
+            .transact()
+            .sparql_update(&format!("DROP {target}"))
+            .commit()
+            .await
+            .unwrap_or_else(|e| panic!("drop {graph}: {e}"));
+    }
+
+    /// A pin's rules are kept for later requests unless the graph it names
+    /// was dropped since, which takes what the graph held as of the pin. A
+    /// drop of another graph of the rules ledger takes nothing the pin read:
+    /// a later request is answered from what was kept, for a named graph and
+    /// for the default graph. A drop of the graph the pin names keeps it out:
+    /// that graph is read again, and is not found.
+    #[tokio::test]
+    async fn a_pin_is_kept_unless_its_own_graph_was_dropped() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        let ledger = fluree.create_ledger("rules").await.unwrap();
+        let (ledger, _) = commit_rule(&fluree, ledger, "r1").await;
+        let other = "http://example.org/other";
+        let at = fluree
+            .update(
+                ledger,
+                &serde_json::json!({
+                    "@context": {"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"},
+                    "insert": [
+                        {"@id": "ex:inDefault", "f:rule": {"@type": "@json", "@value": {
+                            "@context": {"ex": "http://example.org/"},
+                            "where": {"@id": "?a", "ex:score": "?s"},
+                            "insert": {"@id": "?a", "@type": "ex:Scored"}
+                        }}},
+                        ["graph", other, {"@id": "ex:doc", "ex:note": "n"}]
+                    ]
+                }),
+            )
+            .await
+            .expect("a rule in the default graph and a note in another")
+            .receipt
+            .t;
+        let named = rules_from(&format!("rules:main@t:{at}#{RULES_GRAPH}"));
+        let default = rules_from(&format!("rules:main@t:{at}"));
+        let mut kept = Vec::new();
+        for pin in [&named, &default] {
+            let first = read_pin(&fluree, pin).await.expect("the pin");
+            let again = read_pin(&fluree, pin).await.expect("the pin again");
+            assert!(Arc::ptr_eq(&first, &again), "kept: {}", pin.as_str());
+            assert_eq!(first.resolved_t, at);
+            kept.push(first);
+        }
+
+        drop_graph(&fluree, "rules:main", other).await;
+        for (pin, kept) in [&named, &default].into_iter().zip(&kept) {
+            let read = read_pin(&fluree, pin).await.expect("another graph dropped");
+            assert!(
+                Arc::ptr_eq(kept, &read),
+                "a drop of another graph keeps {}",
+                pin.as_str()
+            );
+        }
+
+        drop_graph(&fluree, "rules:main", RULES_GRAPH).await;
+        let err = read_pin(&fluree, &named)
+            .await
+            .expect_err("the pin's own graph was dropped");
+        assert_eq!(err.status_code(), 404, "{err}");
+        let read = read_pin(&fluree, &default)
+            .await
+            .expect("the default graph");
+        assert!(
+            Arc::ptr_eq(&kept[1], &read),
+            "a named graph's drop keeps it"
+        );
+
+        drop_graph(&fluree, "rules:main", "DEFAULT").await;
+        let data = id("d:main");
+        let mut ctx = ResolveCtx::new(&data, &fluree);
+        let head = rules_from_head(&default, &mut ctx).await.expect("the pin");
+        assert!(!head.cacheable, "the default graph's own drop");
     }
 }
