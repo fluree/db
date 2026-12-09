@@ -1017,6 +1017,25 @@ The server authorizes the ledger a `rulesFrom` names as it authorizes a ledger i
 
 Rust API: `ReasoningModes` gains `rules_from: Option<RulesFrom>`, and `ImportedRules` gains `origin: ImportOrigin` (`RulesSource`, beside the ledger's own stored rules, or `RulesFrom`, in place of them); `load_rule_set` reads no stored rules of the queried ledger for the latter. `fluree_db_query::parse::options::REASONING_KEYS` includes `rulesFrom`. `fluree_db_api::jsonld_read_ledgers`, `sparql_read_ledgers` and `parsed_sparql_read_ledgers` return every ledger a request reads (its dataset's and the `rulesFrom` ledger), and the `*_ledgers_beyond_dataset` functions those outside its dataset, for a host that authorizes them before running it; `EnvelopeLedgers` gains `beyond_datasets` and `read()`. `fluree_db_query::parse::options::parse_rules_from` and `fluree_db_sparql::pragma_rules_from` read a request's `rulesFrom` as the query does.
 
+#### Buffered JSON answers are written as text
+
+Query answers in JSON are written as text as they are formatted instead of being built as a JSON value and then serialized, wherever the two produce the same bytes: non-pretty `SELECT` answers in JSON-LD, SPARQL Results JSON, typed JSON and agent JSON, on every query route, tracked or not, and each sub-query of a [multi-query](../api/multi-query.md). Ask, `CONSTRUCT` / `DESCRIBE`, `selectOne`, hydration and Cypher JSON answers are still built as a value first. Response bodies are byte-identical, but:
+
+- A tracked response and a multi-query envelope are sent in several pieces, with the same `Content-Length` as before.
+- The server's success log lines for JSON-LD, SPARQL, history and dataset queries report `response_bytes`, the size of the body, where they reported `result_count`. Log pipelines that read that field need the new one. TSV and CSV lines keep `row_count`.
+
+#### A response-size limit for buffered answers (off by default)
+
+`--max-response-bytes` (`FLUREE_MAX_RESPONSE_BYTES`) refuses a buffered query answer as soon as its text passes the limit while it is written: `400` with `"@type": "err:db/ResponseTooLarge"`, and the advice to page or to use the streaming endpoint. It is unset by default, so nothing changes until it is set. Rust embedders set the same limit with `QueryExecutionOptions::with_max_response_bytes`, where `0` is no limit, as it is on the server. Terminals that write bytes or text honour it; `execute_formatted` and `execute_tracked` return a value, write no text, and do not. `FormatError` has the new variant `ResponseTooLarge`, which an exhaustive match must handle. See [Response Size Limit](../operations/configuration.md#response-size-limit) and [Errors](../api/errors.md).
+
+#### A multi-query envelope past its size limit answers 400
+
+A multi-query response larger than its 64 MiB limit was answered `500`. It is now `400` with `"@type": "err:db/ResponseTooLarge"`, the same code and status as a single answer past the response-size limit. The limit is configurable with `--multi-query-max-response-bytes`, and is held exactly, against the response as it is written; it was approximate, and did not count the `tracking` and `meta` members. A sub-query whose own result is past the limit is still reported in `errors` with the code `response_too_large`, with a message that names the limit. Once the finished results pass the limit, the sub-queries still running are stopped rather than run to completion. Rust: `ResponseAssemblyError` has the new variant `Json`.
+
+#### `execute_formatted_string` writes the W3C result profile (fix)
+
+The string terminal (and the server's ledger-scoped SPARQL Results XML responses, which use it) wrote two things the value path does not: in SPARQL Results JSON it wrote the query's compact IRIs (`ex:a`) where the format calls for absolute ones, and in SPARQL Results XML it omitted the datatype of integers, decimals, doubles, booleans and other inferable values, so `42` came back as `<literal>42</literal>`, which reads as a plain string. Both now match the value path and the synchronous formatter: absolute IRIs, and `datatype` on every literal but `xsd:string` (`with_compact_iris` still opts the JSON format back into compaction). Every string form is also written from the state the query read, as the value path is, whichever view the caller passes. Clients of `Accept: application/sparql-results+xml` see the added `datatype` attributes.
+
 ## Supported Data Formats
 
 ### JSON-LD

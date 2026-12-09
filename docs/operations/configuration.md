@@ -51,6 +51,8 @@ storage_path = "/var/lib/fluree"
 log_level = "info"
 query_timeout_ms = 900000  # 15 minutes; set to 0 to disable
 query_min_t_timeout_ms = 5000
+# max_response_bytes = 104857600  # largest buffered query answer, in bytes; unset or 0: no limit
+# multi_query_max_response_bytes = 67108864  # largest multi-query response, in bytes; 0: no limit
 graphql_max_depth = 15         # GraphQL nesting depth; 0 disables
 graphql_max_complexity = 1000  # GraphQL fields per document; 0 disables
 # cache_max_mb = 4096  # global in-memory cache budget (MB); default: tiered by RAM (<4GB: 30%, 4-8GB: 40%, >=8GB: 35%)
@@ -425,6 +427,45 @@ The [GraphQL endpoint](../query/graphql.md) runs inside the same timeout and
 cancellation scope, and one document's root fields share a single handle — so a
 timeout or a client disconnect stops all of them, not whichever field checks
 next.
+
+### Response Size Limit
+
+A buffered query answer (every `/query` response, whether it is JSON, TSV, CSV, SPARQL XML, a
+tracked response or a graph format, and a Graph Store `GET`) is held whole in memory before it is sent, so its size is
+memory the server spends on it. `max_response_bytes` caps it. Off by default.
+
+| Flag                               | Env Var                                  | Default |
+| ---------------------------------- | ---------------------------------------- | ------- |
+| `--max-response-bytes`             | `FLUREE_MAX_RESPONSE_BYTES`              | Unset (no limit); `0` disables |
+| `--multi-query-max-response-bytes` | `FLUREE_MULTI_QUERY_MAX_RESPONSE_BYTES`  | `67108864` (64 MiB); `0` disables |
+
+The limit is checked while the answer is written, not after it: the answer is refused with
+`400 Bad Request` and `"@type": "err:db/ResponseTooLarge"` as soon as its text passes the limit,
+and nothing of it is sent. The error says how to proceed: page through the answer with `LIMIT` and
+`OFFSET`, or read it from the [streaming query endpoint](../api/streaming-query.md), which this
+limit does not apply to (it writes rows as they are found and never holds the answer whole).
+
+What the limit measures is the response body: for a tracked response or a
+[multi-query envelope](../api/multi-query.md) the envelope is included. `--multi-query-max-response-bytes`
+is the multi-query envelope's own limit; `--max-response-bytes` applies to it as well when it is
+the tighter. A sub-query whose result alone passes the limit is reported in the envelope's
+`errors` as `response_too_large`; the envelope as a whole fails with the 400 above once the
+results it holds pass it.
+
+The limit counts the answer's text. The rows the query collected are held beside it while it is
+written and are not counted, so size the limit below the memory you can spare. Some answers are
+also built in memory before they are written, and the limit does not bound that build: graph results
+(CONSTRUCT / DESCRIBE), JSON-LD hydration (`{"?s": ["*"]}`), Cypher answers, and pretty or
+single-row output. The graph text formats (Turtle, N-Triples, RDF/XML, TriG, N-Quads) are the one
+exception to the check being made while writing: their text is measured when it is complete.
+
+**Memory-tight deployments.** The server's allocator keeps some of a large answer's memory after
+it is sent, for reuse, so a server that serves several large answers in a row rests higher than its
+working set. Measured with a 4M-row SPARQL-JSON answer in a 6 GiB container: 1.2 GiB resident
+after the first answer, 3.3 GiB after the fifth (anonymous memory, one run). `MIMALLOC_PURGE_DELAY=0` in the server's
+environment makes the allocator return memory at once, which brought that rest down to 0.7–1.8 GiB
+and let repeated 16M-row JSON-LD answers fit, at 5–10% more time per large answer. Leave it unset
+where memory is plentiful.
 
 ### GraphQL Document Limits
 
@@ -1085,6 +1126,9 @@ fluree server run \
 | `FLUREE_QUERY_TIMEOUT_MS`               | Max query execution time in milliseconds (`0` disables) | `900000`                                                     |
 | `FLUREE_QUERY_MIN_T_TIMEOUT_MS`         | Max read-after-write min-t wait in milliseconds | `5000`                                                                  |
 | `FLUREE_STREAM_HEARTBEAT_MS`            | Streaming-query heartbeat interval in ms (`0` disables) | `15000`                                                         |
+| `FLUREE_MAX_RESPONSE_BYTES`             | Largest buffered query answer, in bytes; unset or `0`: no limit — see [Response Size Limit](#response-size-limit) | None |
+| `FLUREE_MULTI_QUERY_MAX_RESPONSE_BYTES` | Largest multi-query response, in bytes (`0` disables) | `67108864` |
+| `MIMALLOC_PURGE_DELAY`                  | Allocator setting (mimalloc): milliseconds freed memory is kept for reuse before it is returned to the system. `0` returns it at once, trading 5–10% time per large answer for memory headroom — see [Response Size Limit](#response-size-limit) | mimalloc's default |
 | `FLUREE_QUERY_REFRESH_ENABLED`          | Enable TTL-gated nameservice refresh before current-head queries | `false`                                                       |
 | `FLUREE_QUERY_REFRESH_TTL_MS`           | Query-time refresh interval per ledger per process (`0` checks every request) | `1000`                                           |
 | `FLUREE_LOG_LEVEL`                      | Log level                                       | `info`                                                                  |
