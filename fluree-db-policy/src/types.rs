@@ -368,6 +368,55 @@ impl PolicySet {
         Self::default()
     }
 
+    /// This set with every term `term` gives a replacement for: in each
+    /// restriction's targets and classes, and in the index keys. `None` when
+    /// it replaces none.
+    pub fn with_terms(&self, term: &dyn Fn(&Sid) -> Option<Sid>) -> Option<PolicySet> {
+        let held = self
+            .restrictions
+            .iter()
+            .flat_map(|r| r.targets.iter().chain(&r.for_classes))
+            .chain(self.by_subject.keys())
+            .chain(self.by_property.keys())
+            .chain(self.by_class.keys());
+        if !held.into_iter().any(|sid| term(sid).is_some()) {
+            return None;
+        }
+        let of = |sid: &Sid| term(sid).unwrap_or_else(|| sid.clone());
+        // Two keys that become one keep their entries in restriction order.
+        fn rekey<V: Clone>(
+            index: &HashMap<Sid, Vec<V>>,
+            of: impl Fn(&Sid) -> Sid,
+            idx: impl Fn(&V) -> usize,
+        ) -> HashMap<Sid, Vec<V>> {
+            let mut out: HashMap<Sid, Vec<V>> = HashMap::with_capacity(index.len());
+            for (sid, entries) in index {
+                let slot = out.entry(of(sid)).or_default();
+                let merged = !slot.is_empty();
+                slot.extend(entries.iter().cloned());
+                if merged {
+                    slot.sort_by_key(&idx);
+                }
+            }
+            out
+        }
+        Some(PolicySet {
+            restrictions: self
+                .restrictions
+                .iter()
+                .map(|r| PolicyRestriction {
+                    targets: r.targets.iter().map(of).collect(),
+                    for_classes: r.for_classes.iter().map(of).collect(),
+                    ..r.clone()
+                })
+                .collect(),
+            by_subject: rekey(&self.by_subject, of, |idx| *idx),
+            by_property: rekey(&self.by_property, of, |entry| entry.idx),
+            by_class: rekey(&self.by_class, of, |idx| *idx),
+            defaults: self.defaults.clone(),
+        })
+    }
+
     /// This set with its `f:onClass` policies selected by the subject's
     /// classes, as modify sets select them, rather than by the properties
     /// class statistics list. `None` when it has none.
@@ -597,6 +646,22 @@ impl PolicyWrapper {
                 policy_values,
             }),
         }
+    }
+
+    /// This wrapper with its modify set's terms replaced as `term` gives
+    /// ([`PolicySet::with_terms`]). `None` when no term is replaced.
+    pub fn with_modify_terms(&self, term: &dyn Fn(&Sid) -> Option<Sid>) -> Option<Self> {
+        let modify = self.inner.modify.with_terms(term)?;
+        Some(Self {
+            inner: Arc::new(PolicyWrapperInner {
+                view: self.inner.view.clone(),
+                reasoned_view: std::sync::OnceLock::new(),
+                modify,
+                root: self.inner.root,
+                default_allow: self.inner.default_allow,
+                policy_values: self.inner.policy_values.clone(),
+            }),
+        })
     }
 
     /// Create a root policy wrapper (bypasses all policies)

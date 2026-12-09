@@ -2746,6 +2746,40 @@ async fn hidden_restatements(
     Ok(hidden)
 }
 
+/// `policy` with its modify rules' terms as the staged flakes carry them, or
+/// `None` when they already are.
+///
+/// A context is built on a ledger's snapshot before the write is staged, so
+/// a rule term in a namespace that snapshot lacks is held whole, as
+/// `Sid(EMPTY, iri)`. The write may register the namespace itself, or stage
+/// on a snapshot that already holds it: an operation after the first in a
+/// multi-operation request stages on a state holding the namespaces earlier
+/// operations registered, while its context was built before any of them.
+///
+/// `terms` is the snapshot as the write reads it (its own namespaces added,
+/// [`LedgerSnapshot::with_uncommitted_namespaces`]); `registers_namespaces`
+/// says whether the write added any.
+///
+/// [`LedgerSnapshot::with_uncommitted_namespaces`]: fluree_db_core::LedgerSnapshot::with_uncommitted_namespaces
+fn policy_in_staged_terms(
+    policy: &PolicyContext,
+    terms: &fluree_db_core::LedgerSnapshot,
+    registers_namespaces: bool,
+    snapshot_namespaces: usize,
+) -> Option<PolicyContext> {
+    let table_grew = policy
+        .terms_table()
+        .is_some_and(|built| snapshot_namespaces > built);
+    if !registers_namespaces && !table_grew {
+        return None;
+    }
+    policy.with_modify_terms(&|sid| {
+        (sid.namespace_code == fluree_vocab::namespaces::EMPTY)
+            .then(|| terms.encode_iri_strict(&sid.name))
+            .flatten()
+    })
+}
+
 /// A list's cells hold its owner's members, so a change to a stored cell's
 /// `rdf:first` or `rdf:rest` among `flakes` is judged also as a change to
 /// the owner's edge to the list, `owner p head`, as the pre-state holds it:
@@ -2838,7 +2872,8 @@ async fn list_owner_checks(
 /// pre-built flakes were encoded with. Conditions read the pre- and
 /// post-state through the snapshot with them added, so a condition lowers,
 /// binds and reads (`STR()`) a term the write introduces as it does any
-/// other.
+/// other, and a rule whose target is such a term applies to it
+/// ([`policy_in_staged_terms`]).
 async fn enforce_modify_policies(
     staged: &[Flake],
     policy: &PolicyContext,
@@ -2850,6 +2885,13 @@ async fn enforce_modify_policies(
     let pre_state = ledger
         .snapshot
         .with_uncommitted_namespaces(new_namespaces)?;
+    let in_staged_terms = policy_in_staged_terms(
+        policy,
+        &pre_state,
+        !new_namespaces.is_empty(),
+        ledger.snapshot.namespaces().len(),
+    );
+    let policy = in_staged_terms.as_ref().unwrap_or(policy);
     let owner_checks = list_owner_checks(ledger, staged, reverse_graph).await?;
     let flakes: std::borrow::Cow<'_, [Flake]> = if owner_checks.is_empty() {
         std::borrow::Cow::Borrowed(staged)
