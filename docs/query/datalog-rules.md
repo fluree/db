@@ -341,7 +341,9 @@ SELECT ?a FROM <data:main@commit:bafy…> WHERE { ?a a ex:Candidate }
   (410) when it needs a rule a
   [targeted removal](../transactions/history-retention.md#targeted-removal)
   took out, as any read as of then is, and finds no graph (404) when the graph
-  it names has been dropped since.
+  it names has been dropped since, by this server or by another sharing its
+  storage. A drop of another graph of the rules ledger leaves the pin's rules
+  as they were.
 - **What it names has to exist.** A ledger that is not on this instance, or a
   graph it does not hold at that state, is the request's mistake, reported as
   the same mistake in the query's own `from` is: 404, with error type

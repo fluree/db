@@ -277,19 +277,19 @@ struct PinnedHead {
 
 /// The head a pin names on a model ledger: the `t` it resolves to (`@t:` as
 /// given, `@commit:` its commit's `t`, `@time:` / `@recorded:` the last
-/// commit at or before that time), and the commit at that `t`.
+/// commit at or before that time), the commit at that `t`, and whether a
+/// graph of the ledger has been dropped since.
 ///
-/// The pin resolves against this instance's cached copy of the ledger. That
-/// copy is behind `published`, the head the nameservice holds, once another
-/// instance sharing the storage commits to the ledger. A pin the copy
-/// answers for good (a `t` it holds, a commit it holds, a time before its
-/// last commit) is answered from it. One later commits can change (a `t`
-/// past its head, a commit it does not hold, a time at or after its last
-/// commit) is resolved against the ledger as published when that is past the
-/// copy: such a pin is refused only when the published ledger does not hold
-/// it either. `published` is the head the caller read to find the ledger, so
-/// this reads no more of the nameservice to decide, and nothing at all for a
-/// pin the copy answers.
+/// The pin resolves against this instance's cached copy of the ledger while
+/// that copy is at `published`, the head the nameservice holds. Once another
+/// instance sharing the storage commits to the ledger, the copy is behind,
+/// and answers no pin: a later commit can name a `t`, commit or time the copy
+/// cannot, and it can drop a graph of the ledger, which takes what that
+/// graph held as of every earlier `t`, though the copy still holds it. Such a
+/// pin is resolved against the ledger as published, and refused only when
+/// that does not hold it either. `published` is the head the caller read to
+/// find the ledger, so this reads no more of the nameservice to decide, and
+/// nothing at all while the copy is current.
 ///
 /// To read it as published, the copy is brought up to the published record
 /// ([`LedgerManager::catch_up_to`](crate::ledger_manager::LedgerManager::catch_up_to):
@@ -307,25 +307,22 @@ async fn pinned_head(
     let id = &published.ledger_id;
     let handle = ctx.fluree.ledger_cached(id.as_str()).await?;
     let cached = handle.snapshot().await.to_ledger_state();
-    let t = crate::time_resolve::resolve_time_spec(&cached, spec).await;
-    if !same_instance(&cached, published)
-        || (published.commit.t > cached.t()
-            && crate::time_resolve::later_commits_can_change(spec, &t, cached.t()))
-    {
-        tracing::debug!(
-            ledger = %id,
-            cached_t = cached.t(),
-            published_t = published.commit.t,
-            "rulesFrom pin past the cached copy; resolving it against the published ledger"
-        );
-        let state = match caught_up(ctx, published).await? {
-            Some(state) => state,
-            None => ctx.fluree.load_ledger_uncached(id.as_str()).await?,
-        };
-        let t = crate::time_resolve::resolve_time_spec(&state, spec).await?;
-        return head_at(&state, id, t).await;
+    if same_instance(&cached, published) && published.commit.t <= cached.t() {
+        let t = crate::time_resolve::resolve_time_spec(&cached, spec).await?;
+        return head_at(&cached, id, t).await;
     }
-    head_at(&cached, id, t?).await
+    tracing::debug!(
+        ledger = %id,
+        cached_t = cached.t(),
+        published_t = published.commit.t,
+        "rulesFrom pin on a cached copy behind the published ledger; resolving it there"
+    );
+    let state = match caught_up(ctx, published).await? {
+        Some(state) => state,
+        None => ctx.fluree.load_ledger_uncached(id.as_str()).await?,
+    };
+    let t = crate::time_resolve::resolve_time_spec(&state, spec).await?;
+    head_at(&state, id, t).await
 }
 
 /// The cached copy of the ledger `published` is the head of, brought up to

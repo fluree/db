@@ -1577,6 +1577,75 @@ async fn a_pin_reads_the_ledger_created_again_under_the_name() {
     );
 }
 
+/// When several instances share a storage root, another can drop R's rules
+/// graph while this one holds R, and its rules as of a pin, from before the
+/// drop. A pin this instance's copy holds, by `t` or by commit, then finds no
+/// such graph, on both surfaces, as the instance that dropped it does: a
+/// later drop changes every earlier pin, not only one past the copy.
+#[tokio::test]
+async fn a_pin_the_copy_holds_finds_a_graph_another_instance_dropped() {
+    let (rules_id, model_id, data_id) = (
+        "test/rules-from/dropped-elsewhere-rules:main",
+        "test/rules-from/dropped-elsewhere-model:main",
+        "test/rules-from/dropped-elsewhere-data:main",
+    );
+    async fn ask(
+        fluree: &Fluree,
+        surface: &str,
+        data_id: &str,
+        rules_from: &str,
+    ) -> Result<(Vec<Value>, ReasoningTally), TrackedErrorResponse> {
+        match surface {
+            "JSON-LD" => classes(fluree, data_id, json!({"rulesFrom": rules_from})).await,
+            _ => sparql_classes(fluree, data_id, rules_from).await,
+        }
+    }
+    for surface in ["JSON-LD", "SPARQL"] {
+        for pin in ["t", "commit"] {
+            let what = format!("{surface}, pinned by {pin}");
+            let (writer, reader) = crate::support::instances_sharing_storage();
+            let first = ledgers(&writer, rules_id, model_id, data_id).await;
+            let rules_from = match pin {
+                "t" => format!("{rules_id}@t:{}#{RULES_GRAPH}", first.t),
+                _ => format!("{rules_id}@commit:{}#{RULES_GRAPH}", first.commit_id),
+            };
+            for read in ["the rules as of the pin", "and cached"] {
+                let (rows, _) = ask(&reader, surface, data_id, &rules_from)
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}, {read}: {} {}", e.status, e.error));
+                assert_ran_pinned_rules(&rows, &format!("{what}, {read}"));
+            }
+
+            writer
+                .graph(rules_id)
+                .transact()
+                .sparql_update(&format!("DROP GRAPH <{RULES_GRAPH}>"))
+                .commit()
+                .await
+                .expect("drop the rules graph");
+            assert_eq!(
+                cached_t(&reader, rules_id).await,
+                first.t,
+                "{what}: the reader's copy of R holds the pin and not the drop"
+            );
+
+            let here = ask(&writer, surface, data_id, &rules_from)
+                .await
+                .expect_err("dropped, where it was dropped");
+            assert_eq!(here.status, 404, "{what}: {}", here.error);
+            let err = ask(&reader, surface, data_id, &rules_from)
+                .await
+                .expect_err("dropped, on the other instance");
+            assert_eq!(
+                (err.status, &err.error),
+                (here.status, &here.error),
+                "{what}"
+            );
+            assert!(err.error.contains(RULES_GRAPH), "{what}: {}", err.error);
+        }
+    }
+}
+
 /// `rulesFrom` lets a caller choose the rules a run reasons with, so it is
 /// admin-only exactly where query-time `rules` are: refused, naming it,
 /// under a non-root view policy and where the ledger's config denies
