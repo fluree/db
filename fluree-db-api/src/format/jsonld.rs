@@ -13,7 +13,7 @@ use super::config::FormatterConfig;
 use super::datatype::{ill_typed_json_literal, json_document, may_print_bare};
 use super::iri::{IriCompactor, NodeRef};
 use super::json_write::{push_bool, push_f64, push_i64, push_json_string, push_value};
-use super::{materialize, FormatError, Result};
+use super::{materialize, ByteLimit, FormatError, Result};
 use crate::QueryResult;
 use fluree_db_core::FlakeValue;
 use fluree_db_query::binding::Binding;
@@ -79,6 +79,7 @@ pub fn format_string(
     result: &QueryResult,
     compactor: &IriCompactor,
     _config: &FormatterConfig,
+    limit: ByteLimit,
 ) -> Result<String> {
     debug_assert!(
         !result.output.is_select_one(),
@@ -101,7 +102,7 @@ pub fn format_string(
         .saturating_mul(cols_hint.max(1))
         .saturating_mul(40)
         .saturating_add(16);
-    let mut out = String::with_capacity(est);
+    let mut out = String::with_capacity(limit.capacity(est));
 
     out.push('[');
     let mut first_row = true;
@@ -171,9 +172,11 @@ pub fn format_string(
                 }
                 out.push(']');
             }
+            limit.check(out.len())?;
         }
     }
     out.push(']');
+    limit.check(out.len())?;
     Ok(out)
 }
 
@@ -908,7 +911,7 @@ mod tests {
             ]],
         );
         assert_eq!(
-            format_string(&r, &compactor, &FormatterConfig::jsonld()).unwrap(),
+            format_string(&r, &compactor, &FormatterConfig::jsonld(), ByteLimit::NONE).unwrap(),
             r#"[["c:x","http://elsewhere.example/y","_:b0"]]"#,
             "JSON-LD"
         );
@@ -918,7 +921,13 @@ mod tests {
     fn assert_parity(result: &QueryResult, compactor: &IriCompactor) {
         let dom = format(result, compactor, &FormatterConfig::jsonld()).unwrap();
         let want = serde_json::to_string(&dom).unwrap();
-        let got = format_string(result, compactor, &FormatterConfig::jsonld()).unwrap();
+        let got = format_string(
+            result,
+            compactor,
+            &FormatterConfig::jsonld(),
+            ByteLimit::NONE,
+        )
+        .unwrap();
         assert_eq!(got, want, "streaming JSON-LD diverged from DOM");
     }
 

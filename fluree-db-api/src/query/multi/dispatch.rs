@@ -69,13 +69,13 @@ use tokio::task::JoinSet;
 #[cfg(not(target_arch = "wasm32"))]
 use tracing::Instrument;
 
-use super::response::{assemble_response, ResponseAssemblyError};
-use super::run::{run_jsonld_subquery, run_sparql_subquery, SubqueryOutput};
+use super::response::{assemble_response, AssembledEnvelope, ResponseAssemblyError};
+use super::run::{run_jsonld_subquery_json, run_sparql_subquery_json, SubqueryJson};
 use super::snapshot::resolve_envelope_snapshot;
-use crate::format::{FormatterConfig, OutputFormat};
+use crate::format::{ByteLimit, FormatError, FormatterConfig, JsonParts, OutputFormat};
 use crate::query::multi::{
     effective_jsonld_body, merged_context, merged_opts, sparql_subquery_text, validate_envelope,
-    MultiQueryBounds, MultiQueryRequest, MultiQueryResponse, MultiQuerySubquery,
+    MultiQueryBounds, MultiQueryRequest, MultiQueryResponse, MultiQueryStatus, MultiQuerySubquery,
     MultiQueryValidationError, SubqueryLanguage,
 };
 use crate::{
@@ -102,8 +102,9 @@ pub enum MultiQueryError {
     /// response when surfaced over HTTP.
     #[error(transparent)]
     Snapshot(#[from] ApiError),
-    /// Response assembly exceeded the configured size cap. Maps to a
-    /// 5xx HTTP response when surfaced over HTTP.
+    /// The response passed its size limit. Maps to a 400 HTTP response
+    /// (`err:db/ResponseTooLarge`) when surfaced over HTTP, as a single
+    /// answer past the response-size limit does.
     #[error(transparent)]
     ResponseAssembly(#[from] ResponseAssemblyError),
     /// Programmer error — `.envelope(…)` was not called on the builder
@@ -158,7 +159,8 @@ pub(crate) struct AliasOutcome {
 #[derive(Debug)]
 pub(crate) enum AliasOutcomeKind {
     Success {
-        data: JsonValue,
+        /// The result's JSON text, as its formatter wrote it.
+        text: String,
         /// Boxed: a tally is several optional maps and lists, far larger than
         /// the other variants.
         tally: Option<Box<TrackingTally>>,
@@ -195,17 +197,21 @@ pub(crate) enum AliasOutcomeKind {
 pub(crate) struct DispatchConfig {
     pub max_concurrency: usize,
     pub envelope_timeout_ms: u64,
-    /// Per-sub-query result-size ceiling in bytes, derived from
-    /// [`MultiQueryBounds::max_response_size_bytes`]. Defensive
-    /// belt-and-suspenders check that catches a single runaway
-    /// sub-query before it contributes to envelope-wide memory
-    /// pressure — the assembly-time envelope cap is the strict
-    /// guarantee, this one is the per-task early-exit.
-    pub max_subquery_response_bytes: usize,
+    /// The envelope's response-size limit: the tighter of
+    /// [`MultiQueryBounds::max_response_size_bytes`] and the execution
+    /// options' response-size limit. Each sub-query's result is held to it
+    /// as it is written (a result past it alone is reported in `errors` as
+    /// `response_too_large`); the results held so far are held to it as each
+    /// sub-query completes; the response is held to it as it is written.
+    pub limit: ByteLimit,
 }
 
 impl DispatchConfig {
-    pub(crate) fn from_envelope(envelope: &MultiQueryRequest, bounds: &MultiQueryBounds) -> Self {
+    pub(crate) fn from_envelope(
+        envelope: &MultiQueryRequest,
+        bounds: &MultiQueryBounds,
+        execution: &QueryExecutionOptions,
+    ) -> Self {
         let opts = envelope.opts.as_ref().and_then(JsonValue::as_object);
 
         let max_concurrency = opts
@@ -220,14 +226,13 @@ impl DispatchConfig {
             .map(|v| v.min(bounds.max_envelope_timeout_ms))
             .unwrap_or(bounds.max_envelope_timeout_ms);
 
-        // Per-sub-query cap defaults to the envelope cap — a single
-        // alias is allowed to consume the whole budget, but no more.
-        let max_subquery_response_bytes = bounds.max_response_size_bytes;
+        // A single alias may take the whole budget, but no more.
+        let limit = ByteLimit::new(bounds.response_size_limit()).min(execution.byte_limit());
 
         Self {
             max_concurrency,
             envelope_timeout_ms,
-            max_subquery_response_bytes,
+            limit,
         }
     }
 }
@@ -329,7 +334,27 @@ impl MultiQueryBuilder {
     /// inside [`MultiQueryResponse::errors`]; only envelope-level
     /// failures (validation, snapshot resolution, size cap) surface as
     /// `Err(MultiQueryError)`.
+    ///
+    /// Each result is written as JSON text under the envelope's size limit
+    /// and parsed into its value once the envelope is known to fit; see
+    /// [`Self::execute_json`] for the response as text.
     pub async fn execute(self) -> Result<MultiQueryResponse, MultiQueryError> {
+        let (envelope, limit) = self.run().await?;
+        Ok(envelope.into_response(limit)?)
+    }
+
+    /// [`Self::execute`], with the response written as the JSON text
+    /// `serde_json` writes for [`MultiQueryResponse`], in pieces so no
+    /// sub-query's result is copied or serialized again. The text is held to
+    /// the envelope's size limit as it is written.
+    pub async fn execute_json(self) -> Result<MultiQueryJson, MultiQueryError> {
+        let (envelope, limit) = self.run().await?;
+        let status = envelope.status();
+        let body = envelope.into_parts(limit)?;
+        Ok(MultiQueryJson { status, body })
+    }
+
+    async fn run(self) -> Result<(AssembledEnvelope, ByteLimit), MultiQueryError> {
         let envelope = self.envelope.ok_or(MultiQueryError::EnvelopeRequired)?;
         if let Some(cfg) = self.format.as_ref() {
             if !is_json_output_format(cfg.format) {
@@ -345,6 +370,17 @@ impl MultiQueryBuilder {
         )
         .await
     }
+}
+
+/// A multi-query response as JSON text: what
+/// [`MultiQueryBuilder::execute_json`] returns.
+#[derive(Debug)]
+pub struct MultiQueryJson {
+    /// The aggregate status the response reports.
+    pub status: MultiQueryStatus,
+    /// The response: what `serde_json` writes for the
+    /// [`MultiQueryResponse`] [`MultiQueryBuilder::execute`] returns.
+    pub body: JsonParts,
 }
 
 // =============================================================================
@@ -393,7 +429,7 @@ pub(crate) async fn run_envelope(
     bounds: &MultiQueryBounds,
     default_format: Option<FormatterConfig>,
     execution: QueryExecutionOptions,
-) -> Result<MultiQueryResponse, MultiQueryError> {
+) -> Result<(AssembledEnvelope, ByteLimit), MultiQueryError> {
     // Envelope wall-clock starts here so meta.elapsed_ms reflects the
     // full pipeline the client observes: validation, snapshot
     // resolution, dispatch, and assembly. Validation failure surfaces
@@ -430,25 +466,111 @@ pub(crate) async fn run_envelope(
     let execution = execution.reading_ledgers_at(Arc::new(times));
 
     let include_meta = envelope_meta_enabled(envelope.opts.as_ref());
-    let config = DispatchConfig::from_envelope(&envelope, bounds);
+    let config = DispatchConfig::from_envelope(&envelope, bounds, &execution);
+    // Each sub-query's result is held to the envelope's limit as it is
+    // written.
+    let execution = match config.limit.get() {
+        Some(limit) => execution.with_max_response_bytes(limit),
+        None => execution,
+    };
     tracing::debug!(
         max_concurrency = config.max_concurrency,
         envelope_timeout_ms = config.envelope_timeout_ms,
         "mq.dispatch.config"
     );
 
-    let outcomes = dispatch_subqueries(fluree, envelope, config, default_format, execution).await;
+    let outcomes = dispatch_subqueries(fluree, envelope, config, default_format, execution).await?;
     tracing::debug!(
         outcomes = outcomes.len(),
         "mq.dispatch.complete; assembling"
     );
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
-    let response = assemble_response(outcomes, &snapshot, bounds, include_meta, elapsed_ms)
-        .map_err(MultiQueryError::ResponseAssembly)?;
+    let response = assemble_response(outcomes, &snapshot, include_meta, elapsed_ms);
     tracing::debug!("mq.assemble.ok");
 
-    Ok(response)
+    Ok((response, config.limit))
+}
+
+/// The bytes of the finished results held, against the envelope's limit.
+///
+/// Each sub-query counts its result before it gives its concurrency permit
+/// back, so no more than the limit is held in finished results, plus the one
+/// that passed it: a sub-query that starts after that is not run, and the
+/// rest are stopped. The count and the alias whose result passed the limit
+/// are kept together, so the envelope's error names that alias whichever
+/// task the dispatcher hears from first.
+struct HeldResults {
+    state: std::sync::Mutex<Held>,
+    limit: ByteLimit,
+}
+
+#[derive(Default)]
+struct Held {
+    bytes: usize,
+    /// The alias whose result took the total past the limit, and the total.
+    crossed: Option<(String, usize)>,
+}
+
+/// How a sub-query task ends.
+#[cfg(not(target_arch = "wasm32"))]
+enum TaskEnd {
+    /// It ran to an outcome, and its result (if any) fits the envelope.
+    Done(AliasOutcomeKind),
+    /// The results held passed the envelope's limit: by its own result, or
+    /// before it ran.
+    OverLimit,
+}
+
+impl HeldResults {
+    fn new(limit: ByteLimit) -> Self {
+        Self {
+            state: std::sync::Mutex::new(Held::default()),
+            limit,
+        }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        // A panic while holding the lock leaves the count consistent.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count `alias`'s finished outcome: `false` once the results held have
+    /// passed the limit. The result that takes the total past the limit is
+    /// recorded as the one that did.
+    fn add(&self, alias: &str, kind: &AliasOutcomeKind) -> bool {
+        let AliasOutcomeKind::Success { text, .. } = kind else {
+            return self.held().crossed.is_none();
+        };
+        let mut held = self.held();
+        held.bytes = held.bytes.saturating_add(text.len());
+        if self.limit.check(held.bytes).is_ok() {
+            return true;
+        }
+        if held.crossed.is_none() {
+            held.crossed = Some((alias.to_string(), held.bytes));
+        }
+        false
+    }
+
+    /// Whether the results held have passed the limit.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exceeded(&self) -> bool {
+        self.held().crossed.is_some()
+    }
+
+    /// The envelope's error: the alias whose result passed the limit, and the
+    /// total it took the results to.
+    fn error(&self) -> ResponseAssemblyError {
+        let (alias, actual) = self.held().crossed.clone().unwrap_or_default();
+        ResponseAssemblyError::ResponseSizeExceeded {
+            alias,
+            actual,
+            limit: self.limit.get().unwrap_or(usize::MAX),
+        }
+    }
 }
 
 // =============================================================================
@@ -467,7 +589,7 @@ async fn dispatch_subqueries(
     config: DispatchConfig,
     default_format: Option<FormatterConfig>,
     execution: QueryExecutionOptions,
-) -> Vec<AliasOutcome> {
+) -> Result<Vec<AliasOutcome>, ResponseAssemblyError> {
     let envelope_context = Arc::new(envelope.context.clone());
     let envelope_opts = Arc::new(envelope.opts.clone());
     let envelope_format = Arc::new(default_format);
@@ -476,7 +598,8 @@ async fn dispatch_subqueries(
     let deadline = Instant::now() + Duration::from_millis(config.envelope_timeout_ms);
 
     let aliases: Vec<String> = envelope.queries.keys().cloned().collect();
-    let mut set: JoinSet<(usize, AliasOutcomeKind)> = JoinSet::new();
+    let mut set: JoinSet<(usize, TaskEnd)> = JoinSet::new();
+    let held = Arc::new(HeldResults::new(config.limit));
 
     for (idx, (alias, sub)) in envelope.queries.into_iter().enumerate() {
         let fluree = Arc::clone(&fluree);
@@ -485,6 +608,7 @@ async fn dispatch_subqueries(
         let envelope_format = Arc::clone(&envelope_format);
         let execution = execution.clone();
         let semaphore = Arc::clone(&semaphore);
+        let held = Arc::clone(&held);
 
         let span = tracing::debug_span!(
             "sub_query",
@@ -509,14 +633,17 @@ async fn dispatch_subqueries(
                     Err(_) => {
                         return (
                             idx,
-                            AliasOutcomeKind::Error {
+                            TaskEnd::Done(AliasOutcomeKind::Error {
                                 code: "internal".into(),
                                 message: "dispatcher semaphore closed".into(),
-                            },
+                            }),
                         );
                     }
                 };
                 tracing::debug!(alias = %log_alias, "mq.sub.permit.acquired");
+                if held.exceeded() {
+                    return (idx, TaskEnd::OverLimit);
+                }
 
                 // Effective timeout = min(opts.timeoutMs, remaining envelope budget),
                 // computed at permit acquisition, not envelope entry.
@@ -538,13 +665,7 @@ async fn dispatch_subqueries(
                     execution,
                 );
                 let kind = match tokio::time::timeout(effective, exec).await {
-                    Ok(Ok(output)) => {
-                        success_or_size_error(output, config.max_subquery_response_bytes)
-                    }
-                    Ok(Err(api_err)) => AliasOutcomeKind::Error {
-                        code: classify_error(&api_err),
-                        message: api_err.to_string(),
-                    },
+                    Ok(result) => outcome_kind(result),
                     Err(_) => AliasOutcomeKind::Timeout {
                         effective_timeout_ms: effective_ms,
                     },
@@ -558,7 +679,12 @@ async fn dispatch_subqueries(
                 span.record("result_status", status);
                 tracing::debug!(alias = %log_alias, status, "mq.sub.done");
 
-                (idx, kind)
+                // Counted while this sub-query still holds its permit.
+                if held.add(&log_alias, &kind) {
+                    (idx, TaskEnd::Done(kind))
+                } else {
+                    (idx, TaskEnd::OverLimit)
+                }
             }
             .instrument(span),
         );
@@ -576,9 +702,16 @@ async fn dispatch_subqueries(
             biased;
             joined = set.join_next() => {
                 match joined {
-                    Some(Ok((idx, kind))) => {
+                    Some(Ok((idx, outcome))) => {
                         if idx < results.len() {
-                            results[idx] = Some(kind);
+                            match outcome {
+                                TaskEnd::Done(kind) => results[idx] = Some(kind),
+                                TaskEnd::OverLimit => {
+                                    tracing::debug!("mq.drain.size_exceeded");
+                                    set.abort_all();
+                                    return Err(held.error());
+                                }
+                            }
                         }
                     }
                     Some(Err(join_err)) => {
@@ -595,9 +728,12 @@ async fn dispatch_subqueries(
                 tracing::warn!(remaining = set.len(), "mq.drain.deadline_fired");
                 set.abort_all();
                 while let Some(joined) = set.join_next().await {
-                    if let Ok((idx, kind)) = joined {
+                    if let Ok((idx, outcome)) = joined {
                         if idx < results.len() {
-                            results[idx] = Some(kind);
+                            match outcome {
+                                TaskEnd::Done(kind) => results[idx] = Some(kind),
+                                TaskEnd::OverLimit => return Err(held.error()),
+                            }
                         }
                     }
                 }
@@ -609,7 +745,7 @@ async fn dispatch_subqueries(
 
     // Slots still None either timed out before completion or panicked.
     // Mark with the envelope budget since that's the closest signal.
-    aliases
+    Ok(aliases
         .into_iter()
         .enumerate()
         .map(|(idx, alias)| AliasOutcome {
@@ -618,29 +754,23 @@ async fn dispatch_subqueries(
                 effective_timeout_ms: config.envelope_timeout_ms,
             }),
         })
-        .collect()
+        .collect())
 }
 
-/// Per-sub-query post-format size check, shared by the native (parallel)
-/// and wasm32 (sequential) dispatchers. If a single sub-query already
-/// exceeds the cap we mark it as an error and drop the data, so a runaway
-/// query doesn't sit in memory waiting for envelope assembly to reject it.
-fn success_or_size_error(output: SubqueryOutput, max_bytes: usize) -> AliasOutcomeKind {
-    let bytes = serde_json::to_vec(&output.data)
-        .map(|v| v.len())
-        .unwrap_or(0);
-    if bytes > max_bytes {
-        AliasOutcomeKind::Error {
-            code: "response_too_large".into(),
-            message: format!(
-                "sub-query result is {bytes} bytes, exceeds per-sub-query cap of {max_bytes} bytes"
-            ),
-        }
-    } else {
-        AliasOutcomeKind::Success {
-            data: output.data,
+/// A finished sub-query's outcome, shared by the native (parallel) and
+/// wasm32 (sequential) dispatchers. Its result was written as text under the
+/// envelope's limit, so a result too large on its own stopped as soon as it
+/// passed the limit and is reported as `response_too_large`.
+fn outcome_kind(result: crate::Result<SubqueryJson>) -> AliasOutcomeKind {
+    match result {
+        Ok(output) => AliasOutcomeKind::Success {
+            text: output.text,
             tally: output.tally.map(Box::new),
-        }
+        },
+        Err(api_err) => AliasOutcomeKind::Error {
+            code: classify_error(&api_err),
+            message: api_err.to_string(),
+        },
     }
 }
 
@@ -657,32 +787,31 @@ async fn dispatch_subqueries(
     config: DispatchConfig,
     default_format: Option<FormatterConfig>,
     execution: QueryExecutionOptions,
-) -> Vec<AliasOutcome> {
+) -> Result<Vec<AliasOutcome>, ResponseAssemblyError> {
     let envelope_context = envelope.context.clone();
     let envelope_opts = envelope.opts.clone();
 
+    let held = HeldResults::new(config.limit);
     let mut outcomes = Vec::with_capacity(envelope.queries.len());
     for (alias, sub) in envelope.queries {
         tracing::debug!(alias = %alias, "mq.sub.sequential");
-        let kind = match execute_subquery(
-            fluree.as_ref(),
-            sub,
-            envelope_context.as_ref(),
-            envelope_opts.as_ref(),
-            default_format.as_ref(),
-            execution.clone(),
-        )
-        .await
-        {
-            Ok(output) => success_or_size_error(output, config.max_subquery_response_bytes),
-            Err(api_err) => AliasOutcomeKind::Error {
-                code: classify_error(&api_err),
-                message: api_err.to_string(),
-            },
-        };
+        let kind = outcome_kind(
+            execute_subquery(
+                fluree.as_ref(),
+                sub,
+                envelope_context.as_ref(),
+                envelope_opts.as_ref(),
+                default_format.as_ref(),
+                execution.clone(),
+            )
+            .await,
+        );
+        if !held.add(&alias, &kind) {
+            return Err(held.error());
+        }
         outcomes.push(AliasOutcome { alias, kind });
     }
-    outcomes
+    Ok(outcomes)
 }
 
 /// Build the sub-query body (merged @context/opts), then dispatch to the language-specific helper and return
@@ -701,7 +830,7 @@ async fn execute_subquery(
     envelope_opts: Option<&JsonValue>,
     envelope_format: Option<&FormatterConfig>,
     execution: QueryExecutionOptions,
-) -> crate::Result<SubqueryOutput> {
+) -> crate::Result<SubqueryJson> {
     // Three-layer opts merge with body opts winning. The body layer is
     // pulled out **before** any merge so callers that pre-injected
     // identity / policy-class into the body (e.g. the server handler
@@ -739,7 +868,7 @@ async fn execute_subquery(
                 }
             }
 
-            run_jsonld_subquery(fluree, &query_body, envelope_format.cloned(), execution).await
+            run_jsonld_subquery_json(fluree, &query_body, envelope_format.cloned(), execution).await
         }
         SubqueryLanguage::Sparql => {
             let sparql = sub.query.as_str().unwrap_or_default();
@@ -800,7 +929,7 @@ async fn execute_subquery(
             // The verified identity for `f:overrideControl` never comes from
             // the envelope; it rides the execution options from the auth layer.
             policy_opts.server_identity = execution.server_identity.clone();
-            run_sparql_subquery(
+            run_sparql_subquery_json(
                 fluree,
                 &text,
                 Some(policy_opts),
@@ -851,10 +980,13 @@ fn sub_query_timeout_ms(
         .and_then(JsonValue::as_u64)
 }
 
-fn classify_error(_err: &ApiError) -> String {
+fn classify_error(err: &ApiError) -> String {
     // Coarse classification — finer categorisation can come later if
     // the response shape requires it.
-    "api_error".into()
+    match err {
+        ApiError::Format(FormatError::ResponseTooLarge { .. }) => "response_too_large".into(),
+        _ => "api_error".into(),
+    }
 }
 
 fn envelope_meta_enabled(opts: Option<&JsonValue>) -> bool {
@@ -901,7 +1033,7 @@ mod tests {
     fn dispatch_config_uses_envelope_opts_when_below_limit() {
         let env = envelope_with_opts(json!({ "maxConcurrency": 4, "timeoutMs": 5000 }), 1);
         let bounds = MultiQueryBounds::DEFAULT;
-        let cfg = DispatchConfig::from_envelope(&env, &bounds);
+        let cfg = DispatchConfig::from_envelope(&env, &bounds, &QueryExecutionOptions::default());
         assert_eq!(cfg.max_concurrency, 4);
         assert_eq!(cfg.envelope_timeout_ms, 5000);
     }
@@ -914,7 +1046,7 @@ mod tests {
             max_envelope_timeout_ms: 30_000,
             ..MultiQueryBounds::DEFAULT
         };
-        let cfg = DispatchConfig::from_envelope(&env, &bounds);
+        let cfg = DispatchConfig::from_envelope(&env, &bounds, &QueryExecutionOptions::default());
         assert_eq!(cfg.max_concurrency, 8);
         assert_eq!(cfg.envelope_timeout_ms, 30_000);
     }
@@ -928,7 +1060,7 @@ mod tests {
             queries: indexmap::IndexMap::new(),
         };
         let bounds = MultiQueryBounds::DEFAULT;
-        let cfg = DispatchConfig::from_envelope(&env, &bounds);
+        let cfg = DispatchConfig::from_envelope(&env, &bounds, &QueryExecutionOptions::default());
         assert_eq!(cfg.max_concurrency, bounds.max_concurrency);
         assert_eq!(cfg.envelope_timeout_ms, bounds.max_envelope_timeout_ms);
     }
@@ -955,6 +1087,45 @@ mod tests {
         let env_opts = json!({ "timeoutMs": 5000 });
         let t = sub_query_timeout_ms(&sub, Some(&env_opts));
         assert_eq!(t, Some(5000));
+    }
+
+    /// Finished results count against the envelope's limit as each finishes,
+    /// and the envelope's error names the alias whose result passed it, not
+    /// one that came after: a sub-query skipped because the limit had been
+    /// passed, or one counted later, which the dispatcher may hear from
+    /// first.
+    #[test]
+    fn held_results_name_the_alias_that_passed_the_limit() {
+        let done = |len: usize| AliasOutcomeKind::Success {
+            text: "x".repeat(len),
+            tally: None,
+        };
+        let held = HeldResults::new(ByteLimit::new(Some(100)));
+        assert!(held.add("a", &done(60)));
+        assert!(held.add("b", &done(40)), "exactly the limit fits");
+        assert!(!held.exceeded());
+        let failed = AliasOutcomeKind::Error {
+            code: "api_error".into(),
+            message: "y".repeat(1_000),
+        };
+        assert!(held.add("e", &failed), "an error holds no result");
+        assert!(!held.add("c", &done(1)), "c passes the limit");
+        assert!(held.exceeded(), "a sub-query starting now is not run");
+        // Another result counted after c, before the dispatcher hears of c.
+        assert!(!held.add("d", &done(5)));
+        let ResponseAssemblyError::ResponseSizeExceeded {
+            alias,
+            actual,
+            limit,
+        } = held.error()
+        else {
+            panic!("a size error");
+        };
+        assert_eq!((alias.as_str(), actual, limit), ("c", 101, 100));
+
+        let unlimited = HeldResults::new(ByteLimit::NONE);
+        assert!(unlimited.add("a", &done(1_000)));
+        assert!(!unlimited.exceeded());
     }
 
     #[test]

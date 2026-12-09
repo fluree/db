@@ -228,8 +228,8 @@ impl Fluree {
             return Ok(Some(ServedGeneration {
                 view: generation_view(db, &generation.state),
                 tally: ReasoningIndexTally {
-                    index_id: index_id.to_string(),
-                    generation: generation.manifest.generation,
+                    index_id: Some(index_id.to_string()),
+                    generation: Some(generation.manifest.generation),
                     basis_t: generation.manifest.basis.t,
                     basis_commit: generation.manifest.basis.commit.to_string(),
                 },
@@ -346,10 +346,60 @@ impl Fluree {
             manifest_id: manifest_id.clone(),
             manifest,
             state,
+            stored_rules: tokio::sync::OnceCell::new(),
         });
         self.reasoning_index_state
             .keep(ledger_id, index_id, Arc::clone(&loaded));
         Ok(loaded)
+    }
+
+    /// The rules `generation` was computed with, by name and text digest, as
+    /// the query over `db` that settled to `settled` would have run them at
+    /// its basis. The ledger's own stored rules are read there once per
+    /// loaded generation; the rest come from `settled`.
+    pub(crate) async fn served_rules(
+        &self,
+        db: &GraphDb,
+        settled: &ReasoningConfig,
+        generation: &LoadedGeneration,
+    ) -> Result<Vec<(String, String)>> {
+        let basis = &generation.manifest.basis;
+        let stored = generation
+            .stored_rules
+            .get_or_try_init(|| async {
+                // The asserted state at the basis, not the generation's: that
+                // holds derived facts too, and no derived rule runs.
+                let at_basis;
+                let base = if db.t == basis.t && db.commit_id.as_ref() == Some(&basis.commit) {
+                    db
+                } else {
+                    at_basis = Box::pin(self.load_graph_db_at_commit(
+                        &db.ledger_id,
+                        basis.t,
+                        Some(&basis.commit),
+                    ))
+                    .await?;
+                    &at_basis
+                };
+                let base_ref = fluree_db_core::GraphDbRef::new(
+                    &base.snapshot,
+                    db.graph_id,
+                    &*base.overlay,
+                    base.t,
+                );
+                let rules = fluree_db_query::datalog_rules::stored_rule_set(
+                    base_ref,
+                    settled.rules_source_g_id,
+                )
+                .await?;
+                Ok::<_, ApiError>(rules.rule_digests())
+            })
+            .await?;
+        Ok(fluree_db_query::datalog_rules::completed_rule_digests(
+            stored,
+            settled,
+            &db.snapshot,
+        )?)
     }
 
     /// An index's store: its own namespace, falling back to the branch's for
