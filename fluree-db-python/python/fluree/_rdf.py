@@ -34,7 +34,8 @@ class Quads(list):  # type: ignore[type-arg]
     prefixes: dict[str, str]
     """The prefixes a Turtle or TriG document declares, ``{"ex":
     "http://example.org/"}``, in the order declared; a prefix declared again
-    holds its last IRI. Other formats declare none."""
+    holds its last IRI. An RDF/XML document's are the ``xmlns:`` prefixes its
+    root element declares. Other formats declare none."""
 
     def __init__(self, quads: Iterable[Quad] = (), prefixes: dict[str, str] | None = None) -> None:
         super().__init__(quads)
@@ -50,18 +51,19 @@ def parse(
     blank_prefix: str | None = None,
     reject_unmapped_terms: bool = False,
 ) -> Quads:
-    """The quads of an RDF document: Turtle, TriG, N-Triples, N-Quads or
-    JSON-LD, in the order the document writes them, as a :class:`Quads`
-    list whose ``prefixes`` are the prefixes a Turtle or TriG document
-    declares. A JSON-LD node's statement comes before those of a node
+    """The quads of an RDF document: Turtle, TriG, N-Triples, N-Quads,
+    JSON-LD or RDF/XML, in the order the document writes them, as a
+    :class:`Quads` list whose ``prefixes`` are the prefixes the document
+    declares (see :attr:`Quads.prefixes`). A JSON-LD node's statement comes before those of a node
     nested in it, and a list's cells stand where the list does.
 
     ``data`` is the document's text (a ``str``, or UTF-8 ``bytes`` such as
     a request body), with its ``format`` given; a path,
     whose extension (``.ttl``, ``.trig``, ``.nt``, ``.nq``, ``.jsonld``,
-    ``.json``) gives the format when ``format`` does not; or a JSON-LD
-    document as a dict or list. Turtle, TriG and JSON-LD resolve relative
-    IRIs against ``base``.
+    ``.json``, ``.rdf``, ``.owl``) gives the format when ``format`` does not;
+    or a JSON-LD document as a dict or list. Turtle, TriG, JSON-LD and
+    RDF/XML resolve relative IRIs against ``base`` (RDF/XML after any
+    ``xml:base``).
 
     With ``reject_unmapped_terms=True``, a JSON-LD property or class must
     resolve during expansion, even if the property holds an empty array.
@@ -133,15 +135,16 @@ def serialize(
     prefixes: dict[str, str] | None = None,
     expanded: bool = False,
 ) -> str:
-    """Write quads as an RDF document: Turtle, TriG, N-Triples, N-Quads or
-    JSON-LD.
+    """Write quads as an RDF document: Turtle, TriG, N-Triples, N-Quads,
+    JSON-LD or RDF/XML.
 
     Each item is a :class:`Quad`, or a ``(subject, predicate, object)`` or
-    ``(subject, predicate, object, graph)`` tuple. Turtle and N-Triples hold
-    the default graph only; a quad in a named graph needs TriG, N-Quads or
-    JSON-LD. Turtle and TriG declare ``prefixes``
-    (``{"ex": "http://example.org/"}``) and write IRIs with them, and JSON-LD
-    makes them its ``@context``. A quad ``(r, rdf:reifies, Triple(...))`` is
+    ``(subject, predicate, object, graph)`` tuple. Turtle, N-Triples and
+    RDF/XML hold the default graph only; a quad in a named graph needs TriG,
+    N-Quads or JSON-LD. Turtle and TriG declare ``prefixes``
+    (``{"ex": "http://example.org/"}``) and write IRIs with them, RDF/XML
+    declares them as the root's ``xmlns:`` namespaces, and JSON-LD makes them
+    its ``@context``. A quad ``(r, rdf:reifies, Triple(...))`` is
     written as an annotation where the format has one.
 
     The quads' order is kept. N-Triples and N-Quads write one line per quad,

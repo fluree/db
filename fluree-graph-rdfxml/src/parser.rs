@@ -15,19 +15,21 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use fluree_graph_ir::syntax::is_ncname;
+use fluree_graph_ir::syntax::{is_lang_tag_body, is_ncname};
 use fluree_graph_ir::{CollectionStyle, Datatype, GraphSink, SinkError, TermId};
 use fluree_vocab::iri::{is_absolute_iri, resolve_iri};
+use fluree_vocab::rdf;
 use quick_xml::events::{BytesRef, BytesStart, Event};
-use quick_xml::name::{PrefixDeclaration, QName, ResolveResult};
-use quick_xml::{NsReader, XmlVersion};
+use quick_xml::name::QName;
+use quick_xml::{Reader, XmlVersion};
 
 use crate::entities::{Entities, MAX_ENTITY_DEPTH};
 use crate::error::{line_column, RdfXmlError, Result};
+use crate::namespaces::{Namespaces, Resolved, XML_NS};
 use crate::xml_literal::{Binding, CapturedAttr, XmlLiteral};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-const XML: &str = "http://www.w3.org/XML/1998/namespace";
+const XML: &str = XML_NS;
 const ITS: &str = "http://www.w3.org/2005/11/its";
 
 /// Replacement text a document may expand its entities to: generous for
@@ -83,7 +85,8 @@ pub fn parse_with_options<S: GraphSink + ?Sized>(
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut parser = Parser {
         input,
-        reader: NsReader::from_str(input),
+        reader: Reader::from_str(input),
+        namespaces: Namespaces::default(),
         sink,
         collections: options.collections,
         entities: Entities::new(entity_budget(input.len())),
@@ -230,7 +233,9 @@ enum Attr {
 
 struct Parser<'i, 's, S: GraphSink + ?Sized> {
     input: &'i str,
-    reader: NsReader<&'i [u8]>,
+    reader: Reader<&'i [u8]>,
+    /// The namespace bindings in force, with declared values expanded.
+    namespaces: Namespaces,
     sink: &'s mut S,
     collections: CollectionStyle,
     entities: Entities,
@@ -258,9 +263,19 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
                 }
             };
             match event {
-                Event::Start(e) => self.open(&e, false)?,
-                Event::Empty(e) => self.open(&e, true)?,
-                Event::End(_) => self.close()?,
+                Event::Start(e) => {
+                    self.declare_namespaces(&e)?;
+                    self.open(&e, false)?;
+                }
+                Event::Empty(e) => {
+                    self.declare_namespaces(&e)?;
+                    self.open(&e, true)?;
+                    self.namespaces.close();
+                }
+                Event::End(_) => {
+                    self.close()?;
+                    self.namespaces.close();
+                }
                 Event::Text(t) => self.text(&t.xml10_content())?,
                 Event::CData(c) => self.text(&c.xml10_content())?,
                 Event::GeneralRef(r) => self.reference(&r)?,
@@ -334,17 +349,56 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
 
     /// The IRI an element's qualified name stands for.
     fn element_iri(&self, name: QName<'_>) -> Result<String> {
-        let (ns, local) = self.reader.resolver().resolve_element(name);
+        let (ns, local) = self.namespaces.element(name.as_ref());
         match ns {
-            ResolveResult::Bound(ns) => Ok(format!("{}{}", ns.0, local.as_ref())),
-            ResolveResult::Unbound => Err(self.syntax(format!(
+            Resolved::Bound(ns) => Ok(format!("{ns}{local}")),
+            Resolved::Unbound => Err(self.syntax(format!(
                 "element <{}> has no namespace; RDF/XML names every node and property with one",
                 name.as_ref()
             ))),
-            ResolveResult::Unknown(prefix) => {
+            Resolved::Unknown(prefix) => {
                 Err(self.syntax(format!("undeclared namespace prefix '{prefix}'")))
             }
         }
+    }
+
+    /// Bind the namespaces an element declares, for it and its descendants.
+    /// A declared value is an attribute value: its entity and character
+    /// references are expanded before it binds.
+    fn declare_namespaces(&mut self, e: &BytesStart<'_>) -> Result<()> {
+        let mut decls = Vec::new();
+        for attr in e.attributes() {
+            let attr = attr.map_err(|err| self.syntax(format!("malformed attribute: {err}")))?;
+            let key = attr.key.as_ref();
+            let prefix = if key == "xmlns" {
+                ""
+            } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+                prefix
+            } else {
+                continue;
+            };
+            let ns = self.attr_value(&attr)?;
+            match prefix {
+                "xmlns" => {
+                    return Err(self.syntax("the prefix 'xmlns' cannot be declared".to_string()))
+                }
+                "xml" if ns != XML_NS => {
+                    return Err(
+                        self.syntax(format!("the prefix 'xml' is bound to {XML_NS}, not '{ns}'"))
+                    )
+                }
+                "" => {}
+                _ if ns.is_empty() => {
+                    return Err(self.syntax(format!(
+                        "the prefix '{prefix}' cannot be bound to an empty namespace"
+                    )))
+                }
+                _ => {}
+            }
+            decls.push((prefix.to_string(), ns));
+        }
+        self.namespaces.open(decls);
+        Ok(())
     }
 
     fn classify(&self, key: QName<'_>) -> Result<Attr> {
@@ -352,24 +406,23 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
         if raw == "xmlns" || raw.starts_with("xmlns:") {
             return Ok(Attr::Ignored);
         }
-        let (ns, local) = self.reader.resolver().resolve_attribute(key);
-        let local = local.as_ref();
+        let (ns, local) = self.namespaces.attribute(raw);
         match ns {
-            ResolveResult::Bound(ns) if ns.0 == RDF => Ok(Attr::Rdf(local.to_string())),
-            ResolveResult::Bound(ns) if ns.0 == XML => match local {
+            Resolved::Bound(ns) if ns == RDF => Ok(Attr::Rdf(local.to_string())),
+            Resolved::Bound(ns) if ns == XML => match local {
                 "lang" | "base" => Ok(Attr::Xml(local.to_string())),
                 _ => Ok(Attr::Ignored),
             },
-            ResolveResult::Bound(ns) if ns.0 == ITS => Ok(Attr::Its(local.to_string())),
-            ResolveResult::Bound(ns) => {
+            Resolved::Bound(ns) if ns == ITS => Ok(Attr::Its(local.to_string())),
+            Resolved::Bound(ns) => {
                 let prefix = key.prefix().map(|p| p.as_ref().to_ascii_lowercase());
                 if prefix.is_some_and(|p| p.starts_with("xml")) {
                     Ok(Attr::Ignored)
                 } else {
-                    Ok(Attr::Property(format!("{}{local}", ns.0)))
+                    Ok(Attr::Property(format!("{ns}{local}")))
                 }
             }
-            ResolveResult::Unbound => {
+            Resolved::Unbound => {
                 if local.to_ascii_lowercase().starts_with("xml") {
                     return Ok(Attr::Ignored);
                 }
@@ -384,7 +437,7 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
                     ))),
                 }
             }
-            ResolveResult::Unknown(prefix) => {
+            Resolved::Unknown(prefix) => {
                 Err(self.syntax(format!("undeclared namespace prefix '{prefix}'")))
             }
         }
@@ -453,7 +506,7 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
             (Some(dt), _) => self.sink.term_literal(value, Datatype::from_iri(dt), None),
             (None, Some(lang)) => {
                 let tag = match (&scope.dir, &scope.version) {
-                    (Some(dir), Some(_)) => format!("{lang}--{dir}"),
+                    (Some(dir), Some(_)) => rdf::with_base_direction(lang, dir),
                     _ => lang.to_string(),
                 };
                 self.sink
@@ -559,7 +612,7 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
                 return Err(self.syntax("a second document element".to_string()));
             }
             self.seen_root = true;
-            self.declare_prefixes(e, &scope);
+            self.declare_prefixes(&scope);
             if iri == format!("{RDF}RDF") {
                 self.check_rdf_element(e)?;
                 self.stack.push(Frame {
@@ -588,10 +641,10 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
 
     /// Hand the document element's namespace declarations to the sink, as a
     /// Turtle document's `@prefix` lines are, and its base.
-    fn declare_prefixes(&mut self, e: &BytesStart<'_>, scope: &Scope) {
-        for attr in e.attributes().flatten() {
-            if let Some(prefix) = attr.key.as_ref().strip_prefix("xmlns:") {
-                self.sink.on_prefix(prefix, &attr.value);
+    fn declare_prefixes(&mut self, scope: &Scope) {
+        for (prefix, ns) in self.namespaces.in_scope() {
+            if !prefix.is_empty() {
+                self.sink.on_prefix(&prefix, &ns);
             }
         }
         if let Some(base) = &scope.base {
@@ -614,8 +667,15 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
                         scope.base = Some(Arc::from(base));
                     } else if value.is_empty() {
                         scope.lang = None;
-                    } else {
+                    } else if is_lang_tag_body(&value) {
                         scope.lang = Some(Arc::from(value.as_str()));
+                    } else {
+                        // Turtle, N-Quads and JSON-LD refuse such a tag, so a
+                        // graph holding one could not be written back out.
+                        return Err(self.syntax(format!(
+                            "xml:lang '{value}' is not a language tag (letters, then \
+                             '-'-separated letters and digits)"
+                        )));
                     }
                 }
                 Attr::Rdf(local) if local == "version" => {
@@ -623,14 +683,12 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
                 }
                 Attr::Its(local) if local == "dir" => {
                     let value = self.attr_value(&attr)?;
-                    match value.as_str() {
-                        "ltr" | "rtl" => scope.dir = Some(Arc::from(value.as_str())),
-                        _ => {
-                            return Err(
-                                self.syntax(format!("its:dir must be ltr or rtl, not '{value}'"))
-                            )
-                        }
+                    if !rdf::is_base_direction(&value) {
+                        return Err(
+                            self.syntax(format!("its:dir must be ltr or rtl, not '{value}'"))
+                        );
                     }
+                    scope.dir = Some(Arc::from(value.as_str()));
                 }
                 _ => {}
             }
@@ -1113,32 +1171,22 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
     // ----- parseType="Literal" content -----
 
     fn literal_start(&mut self, e: &BytesStart<'_>) -> Result<()> {
-        let resolver = self.reader.resolver();
         let name = e.name();
         let prefix = name
             .prefix()
             .map(|p| p.as_ref().to_string())
             .unwrap_or_default();
-        let element_ns = match resolver.resolve_element(name).0 {
-            ResolveResult::Bound(ns) => ns.0.to_string(),
-            ResolveResult::Unbound => String::new(),
-            ResolveResult::Unknown(p) => {
+        let element_ns = match self.namespaces.element(name.as_ref()).0 {
+            Resolved::Bound(ns) => ns.to_string(),
+            Resolved::Unbound => String::new(),
+            Resolved::Unknown(p) => {
                 return Err(self.syntax(format!("undeclared namespace prefix '{p}'")))
             }
         };
         // Every binding in force, in document order; then the element's own
         // name's, which carries an unbound default (`xmlns=""`) the list
         // leaves out.
-        let mut in_scope: Vec<Binding> = resolver
-            .bindings()
-            .map(|(prefix, ns)| {
-                let prefix = match prefix {
-                    PrefixDeclaration::Default => String::new(),
-                    PrefixDeclaration::Named(p) => p.to_string(),
-                };
-                (prefix, ns.0.to_string())
-            })
-            .collect();
+        let mut in_scope: Vec<Binding> = self.namespaces.in_scope();
         in_scope.push((prefix, element_ns));
         let mut attrs = Vec::new();
         for attr in e.attributes() {
@@ -1147,7 +1195,7 @@ impl<S: GraphSink + ?Sized> Parser<'_, '_, S> {
             if qname == "xmlns" || qname.starts_with("xmlns:") {
                 continue;
             }
-            if let (ResolveResult::Unknown(p), _) = resolver.resolve_attribute(attr.key) {
+            if let (Resolved::Unknown(p), _) = self.namespaces.attribute(qname) {
                 return Err(self.syntax(format!("undeclared namespace prefix '{p}'")));
             }
             attrs.push(CapturedAttr {
