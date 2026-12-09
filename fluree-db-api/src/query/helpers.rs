@@ -517,6 +517,10 @@ pub(crate) fn build_query_result(
 /// in an `iceberg` build answers a graph source's patterns with no rows and no
 /// error. Do not construct `NoOpR2rmlProvider` on an execution path.
 ///
+/// Building the provider costs nothing until the query first asks it
+/// something: its per-query state is built on first use, so a query that
+/// names no graph source pays for none.
+///
 /// # Usage
 ///
 /// ```ignore

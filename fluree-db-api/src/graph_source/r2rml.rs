@@ -2009,6 +2009,16 @@ impl RegisteredMapping {
 /// ```
 pub struct FlureeR2rmlProvider<'a> {
     fluree: &'a crate::Fluree,
+    /// This query's graph-source state, built at the provider's first use.
+    /// Every query carries a provider and most never read a graph source, so
+    /// a query that reads none never builds it.
+    state: std::sync::OnceLock<QueryState>,
+}
+
+/// One query's graph-source state: what [`FlureeR2rmlProvider`] pins, caches
+/// and memoizes for the query it serves.
+#[derive(Default)]
+struct QueryState {
     /// Query-scoped catalog state. The provider is constructed once per query, so
     /// this caches the REST client (OAuth token) and `loadTable` responses for
     /// the lifetime of one query — collapsing the per-scan REST round-trip storm
@@ -2021,10 +2031,10 @@ pub struct FlureeR2rmlProvider<'a> {
     /// Tables this provider resolved moments ago, by `(graph source, table)`:
     /// the next touch of a table in the same query (a scan after its key
     /// check, a count after its plan) reuses the resolution instead of
-    /// repeating it. See [`Self::load_table_context`].
+    /// repeating it. See [`FlureeR2rmlProvider::load_table_context`].
     recent_contexts: std::sync::Mutex<std::collections::HashMap<(String, String), RecentContext>>,
     /// Each `(graph source, logical table name)` this query has resolved to the
-    /// table it scans and the rows it keeps; see [`Self::logical_scan`].
+    /// table it scans and the rows it keeps; see [`FlureeR2rmlProvider::logical_scan`].
     logical_scans: std::sync::Mutex<
         std::collections::HashMap<(String, String), super::row_filter::LogicalScan>,
     >,
@@ -2232,12 +2242,13 @@ impl<'a> FlureeR2rmlProvider<'a> {
     pub fn new(fluree: &'a crate::Fluree) -> Self {
         Self {
             fluree,
-            session: std::sync::Arc::new(super::catalog_session::IcebergCatalogSession::default()),
-            source_times: std::sync::Mutex::new(std::collections::HashMap::new()),
-            recent_contexts: std::sync::Mutex::new(std::collections::HashMap::new()),
-            logical_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
-            mapped: std::sync::Mutex::new(std::collections::HashMap::new()),
+            state: std::sync::OnceLock::new(),
         }
+    }
+
+    /// This query's state, built on first use.
+    fn state(&self) -> &QueryState {
+        self.state.get_or_init(QueryState::default)
     }
 
     /// The table a triples map's logical table scans, and the rows of it the
@@ -2258,6 +2269,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
         }
         let key = (graph_source_id.to_string(), table_name.to_string());
         let memoized = self
+            .state()
             .logical_scans
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2270,7 +2282,8 @@ impl<'a> FlureeR2rmlProvider<'a> {
         let scan = LogicalScan::resolve(&mapping, table_name).map_err(|e| {
             QueryError::InvalidQuery(format!("Graph source '{graph_source_id}': {e}"))
         })?;
-        self.logical_scans
+        self.state()
+            .logical_scans
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, scan.clone());
@@ -2287,7 +2300,8 @@ impl<'a> FlureeR2rmlProvider<'a> {
 
     /// This query's pin for `graph_source_id`, if any.
     fn source_time(&self, graph_source_id: &str) -> Option<SourceTime> {
-        self.source_times
+        self.state()
+            .source_times
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&Self::pin_key(graph_source_id))
@@ -2383,7 +2397,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
         &self,
         graph_source_id: &str,
     ) -> QueryResult<Option<Arc<super::sql::SqlSource>>> {
-        if let Some(decision) = self.session.sql_dispatch(graph_source_id) {
+        if let Some(decision) = self.state().session.sql_dispatch(graph_source_id) {
             return Ok(decision);
         }
         let decision = match self.dispatch_record(graph_source_id).await? {
@@ -2392,7 +2406,8 @@ impl<'a> FlureeR2rmlProvider<'a> {
             )),
             _ => None,
         };
-        self.session
+        self.state()
+            .session
             .memo_sql_dispatch(graph_source_id, decision.clone());
         Ok(decision)
     }
@@ -2405,7 +2420,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
         &self,
         graph_source_id: &str,
     ) -> QueryResult<Option<Arc<super::delta::DeltaSource>>> {
-        if let Some(decision) = self.session.delta_dispatch(graph_source_id) {
+        if let Some(decision) = self.state().session.delta_dispatch(graph_source_id) {
             return Ok(decision);
         }
         let decision = match self.dispatch_record(graph_source_id).await? {
@@ -2414,7 +2429,8 @@ impl<'a> FlureeR2rmlProvider<'a> {
             }
             _ => None,
         };
-        self.session
+        self.state()
+            .session
             .memo_delta_dispatch(graph_source_id, decision.clone());
         Ok(decision)
     }
@@ -2560,8 +2576,13 @@ impl<'a> FlureeR2rmlProvider<'a> {
                 // client here means the warehouse-root branch above — which
                 // already built one to LIST the root — hands its client over
                 // instead of having it constructed and discarded.
-                let storage =
-                    session_storage(&self.session, &lt_key, &plan, &CatalogGrant::direct()).await?;
+                let storage = session_storage(
+                    &self.state().session,
+                    &lt_key,
+                    &plan,
+                    &CatalogGrant::direct(),
+                )
+                .await?;
                 let scope = plan.scope();
                 let cache = self.fluree.r2rml_cache();
                 let load_response = if let Some(metadata_location) = cache
@@ -3398,6 +3419,7 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
     /// for the same reason ([`served_mapping_of`]).
     async fn has_r2rml_mapping(&self, graph_source_id: &str) -> QueryResult<bool> {
         if let Some(known) = self
+            .state()
             .mapped
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3419,7 +3441,8 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
             Some(record) if !record.retracted => served_mapping_of(&record)?.is_some(),
             _ => false,
         };
-        self.mapped
+        self.state()
+            .mapped
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(graph_source_id.to_string(), mapped);
@@ -3437,7 +3460,7 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
         _as_of_t: Option<i64>,
     ) -> QueryResult<Arc<CompiledR2rmlMapping>> {
-        if let Some(mapping) = self.session.mapping(graph_source_id) {
+        if let Some(mapping) = self.state().session.mapping(graph_source_id) {
             return Ok(mapping);
         }
         // Look up the graph source record
@@ -3485,7 +3508,8 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
                 cache_key = %cache_key,
                 "R2RML mapping cache hit"
             );
-            self.session
+            self.state()
+                .session
                 .memo_mapping(graph_source_id, Arc::clone(&cached));
             return Ok(cached);
         }
@@ -3581,14 +3605,15 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
             "Loaded, compiled, and cached R2RML mapping"
         );
 
-        self.session
+        self.state()
+            .session
             .memo_mapping(graph_source_id, Arc::clone(&compiled));
         Ok(compiled)
     }
 
     /// Report the per-table build watermark from this provider's catalog session
     /// (DEC-003). Every scan of a table this build touches records its pinned
-    /// snapshot into `self.session` (see `scan_table_inner`); this surfaces those
+    /// snapshot into `self.state().session` (see `scan_table_inner`); this surfaces those
     /// captures as `{table → snapshot}` for `graph_source_id`. The bulk builder
     /// fails loud if this is empty for a non-empty table set, so a provider that
     /// never scanned (or a session that lost its pins) cannot publish an unstamped
@@ -3597,7 +3622,7 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         &self,
         graph_source_id: &str,
     ) -> std::collections::HashMap<String, fluree_db_query::r2rml::TableWatermark> {
-        self.session.pinned_tables(graph_source_id)
+        self.state().session.pinned_tables(graph_source_id)
     }
 
     /// MAJOR-2 (#1529 review): refuse a materialize build whose stamped watermark
@@ -3616,7 +3641,8 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         // the loadTable-cache precondition is meaningless for it. Known only
         // once a scan has run, which is fine: the up-front check at build start
         // still applies to a mixed session's Iceberg sources.
-        if !super::catalog_session::cache_enabled() && !self.session.is_sql_source(graph_source_id)
+        if !super::catalog_session::cache_enabled()
+            && !self.state().session.is_sql_source(graph_source_id)
         {
             return Err(R2rmlError::BuildSnapshotIntegrity(
                 "the loadTable metadata cache is disabled (FLUREE_ICEBERG_LOADTABLE_CACHE=0), so \
@@ -3625,7 +3651,10 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
                     .to_string(),
             ));
         }
-        let conflicts = self.session.observed_snapshot_conflicts(graph_source_id);
+        let conflicts = self
+            .state()
+            .session
+            .observed_snapshot_conflicts(graph_source_id);
         if let Some((table, first, second)) = conflicts.first() {
             return Err(R2rmlError::BuildSnapshotIntegrity(format!(
                 "table '{table}' moved snapshots during the build (read metadata_location \
@@ -3722,7 +3751,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
     /// when it provably equals a full-scan `COUNT(*)`** (see the trait contract).
     ///
     /// Resolves the SAME per-query pinned table context the scan uses (via
-    /// [`Self::load_table_context`], sharing `self.session`), so a `COUNT` and a
+    /// [`Self::load_table_context`], sharing `self.state().session`), so a `COUNT` and a
     /// scan in one query read one Iceberg snapshot. It then reads that snapshot's
     /// manifest-list + manifest Avro (never a Parquet/data file), and returns the
     /// `record_count` sum only if [`sound_manifest_row_count`] proves it equals a
@@ -3749,7 +3778,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         if let Some(sql) = self.sql_source(graph_source_id).await? {
             let mapping = self.compiled_mapping(graph_source_id, None).await?;
             return sql
-                .source_schema(&self.session, &mapping, source)
+                .source_schema(&self.state().session, &mapping, source)
                 .await
                 .map(Some);
         }
@@ -3765,7 +3794,9 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         #[cfg(feature = "sql")]
         if let Some(sql) = self.sql_source(graph_source_id).await? {
             let mapping = self.compiled_mapping(graph_source_id, None).await?;
-            return sql.execute_plan(&self.session, &mapping, plan).await;
+            return sql
+                .execute_plan(&self.state().session, &mapping, plan)
+                .await;
         }
         let _ = plan;
         Err(QueryError::Internal(format!(
@@ -3815,7 +3846,9 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         #[cfg(feature = "sql")]
         if let Some(sql) = self.sql_source(graph_source_id).await? {
             let mapping = self.compiled_mapping(graph_source_id, as_of_t).await?;
-            return sql.table_keys(&self.session, &mapping, table_name).await;
+            return sql
+                .table_keys(&self.state().session, &mapping, table_name)
+                .await;
         }
         #[cfg(feature = "delta")]
         if self.delta_source(graph_source_id).await?.is_some() {
@@ -3965,6 +3998,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
 
     fn pin_source_time(&self, graph_source_id: &str, time: SourceTime) -> QueryResult<()> {
         let mut pins = self
+            .state()
             .source_times
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3981,7 +4015,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
 
     /// Warm the per-query catalog session pin + cross-query caches for a set of
     /// tables concurrently (PR-8 slice 1). Best-effort and side-effect-only: each
-    /// `load_table_context` populates `self.session` + the moka caches, so the
+    /// `load_table_context` populates `self.state().session` + the moka caches, so the
     /// query's following *serial* scans resolve from the pin and skip the
     /// `loadTable` GET. Resolution errors are intentionally swallowed — the real
     /// scan re-resolves and surfaces them — so a warm failure degrades to today's
@@ -3992,7 +4026,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
             delta
                 .prefetch(
                     self.fluree,
-                    &self.session,
+                    &self.state().session,
                     table_names,
                     self.source_time(graph_source_id),
                 )
@@ -4382,7 +4416,7 @@ impl FlureeR2rmlProvider<'_> {
             return delta
                 .row_count(
                     self.fluree,
-                    &self.session,
+                    &self.state().session,
                     table_name,
                     non_null_cols,
                     equal,
@@ -4400,7 +4434,7 @@ impl FlureeR2rmlProvider<'_> {
             self.refuse_pin_on_sql_source(graph_source_id)?;
             let mapping = self.compiled_mapping(graph_source_id, None).await?;
             return sql
-                .row_count(&self.session, &mapping, table_name, non_null_cols)
+                .row_count(&self.state().session, &mapping, table_name, non_null_cols)
                 .await;
         }
         // A filtered map counts the rows its filter keeps, which no manifest
@@ -4416,7 +4450,7 @@ impl FlureeR2rmlProvider<'_> {
         }
         let table_name = logical.table.as_str();
         // Same pinned context as the scan: one Iceberg snapshot per query (the
-        // shared `self.session` pin), so a count and a scan cannot disagree.
+        // shared `self.state().session` pin), so a count and a scan cannot disagree.
         // GREP: r2rml-as-of-t — `as_of_t` is a Fluree `t` and is ignored here as in
         // `scan_table_inner`; a time pin is resolved by the same `select_snapshot`
         // the scan uses, so a COUNT and a scan in one query read the same snapshot.
@@ -4517,7 +4551,7 @@ impl FlureeR2rmlProvider<'_> {
             &id.namespace,
             &id.table,
         );
-        self.session.is_pinned(&key)
+        self.state().session.is_pinned(&key)
     }
 
     /// The persistent on-disk catalog cache (PR-8 slice 2), rooted in a dedicated
@@ -4538,7 +4572,7 @@ impl FlureeR2rmlProvider<'_> {
     /// query read ONE Iceberg snapshot — the whole `loadTable` resolution (the
     /// per-query snapshot pin in [`super::catalog_session::IcebergCatalogSession`]
     /// plus the cross-query / metadata caches) runs here, through the shared
-    /// `self.session`, exactly as the scan did before this was extracted. It
+    /// `self.state().session`, exactly as the scan did before this was extracted. It
     /// excludes the scan-only concerns — the "Starting Iceberg table scan" log and
     /// the Parquet disk cache — which stay in `scan_table_inner`.
     /// Warm the in-memory + disk metadata caches for `metadata_location` WITHOUT
@@ -4681,10 +4715,11 @@ impl FlureeR2rmlProvider<'_> {
         lt_key: &str,
         plan: &StoragePlan,
     ) -> QueryResult<Arc<Vec<String>>> {
-        if let Some(listing) = self.session.cached_warehouse_listing(dir) {
+        if let Some(listing) = self.state().session.cached_warehouse_listing(dir) {
             return Ok(listing);
         }
-        let storage = session_storage(&self.session, lt_key, plan, &CatalogGrant::direct()).await?;
+        let storage =
+            session_storage(&self.state().session, lt_key, plan, &CatalogGrant::direct()).await?;
         let dirs = storage
             .list_dir(dir)
             .await
@@ -4694,7 +4729,10 @@ impl FlureeR2rmlProvider<'_> {
             tables_found = dirs.len(),
             "Listed catalog-less warehouse root (direct mode)"
         );
-        Ok(self.session.store_warehouse_listing(dir.to_string(), dirs))
+        Ok(self
+            .state()
+            .session
+            .store_warehouse_listing(dir.to_string(), dirs))
     }
 
     /// The directory under `root` for `namespace`, descending one directory per
@@ -4828,6 +4866,7 @@ impl FlureeR2rmlProvider<'_> {
         let pin = self.source_time(graph_source_id);
         {
             let recent = self
+                .state()
                 .recent_contexts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4848,7 +4887,8 @@ impl FlureeR2rmlProvider<'_> {
     /// for [`Self::load_table_context`] to serve within
     /// [`RECENT_CONTEXT_REUSE`].
     fn remember_context(&self, graph_source_id: &str, table_name: &str, context: &TableContext) {
-        self.recent_contexts
+        self.state()
+            .recent_contexts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
@@ -4967,7 +5007,7 @@ impl FlureeR2rmlProvider<'_> {
             // when its metadata can answer the pin, so bounded staleness never
             // downgrades a time-travel request; otherwise it falls through to a
             // fresh `loadTable`.
-            let session_loc = self.session.pinned_metadata_location(&lt_key);
+            let session_loc = self.state().session.pinned_metadata_location(&lt_key);
             let from_session = session_loc.is_some();
             let candidate = session_loc
                 .or_else(|| disk.get_metadata_location(&xq_key, pin_min_snapshot_ms(source_time)));
@@ -4987,7 +5027,8 @@ impl FlureeR2rmlProvider<'_> {
                     // eager path reloads only credentials and re-pins here. Without
                     // this, the never-forced metadata path could read two snapshots
                     // in one query (the pin contract, `catalog_session.rs`).
-                    self.session
+                    self.state()
+                        .session
                         .pin_metadata_location(lt_key.clone(), loc.clone());
                     // Build/get the process-wide catalog client. Client construction
                     // does NO network; the REST OAuth token exchange rides the first
@@ -5009,7 +5050,7 @@ impl FlureeR2rmlProvider<'_> {
                         catalog,
                         catalog_vends,
                         Arc::clone(self.fluree.r2rml_cache()),
-                        Arc::clone(&self.session),
+                        Arc::clone(&self.state().session),
                         table_id.clone(),
                         lt_key.clone(),
                         xq_key.clone(),
@@ -5061,12 +5102,14 @@ impl FlureeR2rmlProvider<'_> {
                 // snapshot for the whole query); (2) the cross-query cache (skips
                 // the ~1.3–3s catalog GET, TTL + creds gated); (3) a real catalog
                 // load, which populates both caches.
-                let load_response = if let Some(cached) = self.session.cached_load_table(&lt_key) {
+                let load_response = if let Some(cached) =
+                    self.state().session.cached_load_table(&lt_key)
+                {
                     debug!(namespace = %table_id.namespace, table = %table_id.table,
                         "loadTable pin hit (query-scoped)");
                     cached
                 } else {
-                    let pinned = self.session.pinned_metadata_location(&lt_key);
+                    let pinned = self.state().session.pinned_metadata_location(&lt_key);
                     // A cross-query hit applies only on the FIRST resolution of
                     // this table in the query. Once pinned, a reload is a creds
                     // refresh that must keep the pinned snapshot. A time-pinned
@@ -5128,7 +5171,7 @@ impl FlureeR2rmlProvider<'_> {
                             has_credentials = r.credentials.is_some(), "Loaded table metadata location");
                         r
                     };
-                    self.session.store_load_table(lt_key.clone(), &resp);
+                    self.state().session.store_load_table(lt_key.clone(), &resp);
                     // Converge on the pinned snapshot. `store_load_table` keeps the
                     // first writer's `metadata_location`, so if a concurrent first
                     // load of this table pinned a different location between our
@@ -5137,7 +5180,8 @@ impl FlureeR2rmlProvider<'_> {
                     // scans in one query could read different snapshots
                     // (fluree/db#1406 review). Sequential execution makes this a
                     // no-op; it holds the invariant unconditionally.
-                    if let Some(pinned_loc) = self.session.pinned_metadata_location(&lt_key) {
+                    if let Some(pinned_loc) = self.state().session.pinned_metadata_location(&lt_key)
+                    {
                         resp.metadata_location = pinned_loc;
                     }
                     resp
@@ -5155,7 +5199,8 @@ impl FlureeR2rmlProvider<'_> {
                 )
                 .await?;
                 let grant = CatalogGrant::from_load(&load_response, Some((&catalog, &table_id)));
-                let storage = session_storage(&self.session, &lt_key, &plan, &grant).await?;
+                let storage =
+                    session_storage(&self.state().session, &lt_key, &plan, &grant).await?;
 
                 (load_response, storage, plan)
             }
@@ -5208,9 +5253,13 @@ impl FlureeR2rmlProvider<'_> {
                         metadata_location = %metadata_location,
                         "Direct metadata-location cache hit"
                     );
-                    let storage =
-                        session_storage(&self.session, &lt_key, &plan, &CatalogGrant::direct())
-                            .await?;
+                    let storage = session_storage(
+                        &self.state().session,
+                        &lt_key,
+                        &plan,
+                        &CatalogGrant::direct(),
+                    )
+                    .await?;
                     let load_response = fluree_db_iceberg::catalog::LoadTableResponse {
                         metadata_location,
                         config: std::collections::HashMap::default(),
@@ -5223,9 +5272,13 @@ impl FlureeR2rmlProvider<'_> {
 
                     // The direct catalog reads version-hint.text + metadata from
                     // storage, so it needs the storage client up front.
-                    let storage =
-                        session_storage(&self.session, &lt_key, &plan, &CatalogGrant::direct())
-                            .await?;
+                    let storage = session_storage(
+                        &self.state().session,
+                        &lt_key,
+                        &plan,
+                        &CatalogGrant::direct(),
+                    )
+                    .await?;
 
                     let direct_catalog =
                         SendDirectCatalogClient::new(table_location.clone(), Arc::clone(&storage));
@@ -5334,7 +5387,13 @@ impl FlureeR2rmlProvider<'_> {
             self.refuse_pin_on_sql_source(graph_source_id)?;
             let mapping = self.compiled_mapping(graph_source_id, None).await?;
             return sql
-                .scan(&self.session, &mapping, table_name, projection, filters)
+                .scan(
+                    &self.state().session,
+                    &mapping,
+                    table_name,
+                    projection,
+                    filters,
+                )
                 .await;
         }
         // `filters` are applied where the reader can state them exactly, and
@@ -5345,7 +5404,7 @@ impl FlureeR2rmlProvider<'_> {
             return delta
                 .scan(
                     self.fluree,
-                    &self.session,
+                    &self.state().session,
                     table_name,
                     projection,
                     filters,
@@ -5388,7 +5447,7 @@ impl FlureeR2rmlProvider<'_> {
         // avoiding the multiple resolution paths inside it; the ids come straight off
         // the already-parsed metadata (no extra I/O). Harmless for ordinary queries —
         // `build_watermark` only reads it during a materialize build.
-        self.session.record_snapshot(
+        self.state().session.record_snapshot(
             super::catalog_session::IcebergCatalogSession::snapshot_key(
                 graph_source_id,
                 table_name,
