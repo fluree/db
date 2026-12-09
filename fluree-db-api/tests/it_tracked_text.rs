@@ -451,7 +451,7 @@ async fn tracked_json_writes_a_construct_as_jsonld() {
 }
 
 /// A tracked text answer is held to the response-size limit as the untracked
-/// one is, and reports it with its own type.
+/// one is, and reports it with its own type. A limit of 0 is no limit.
 #[tokio::test]
 async fn a_tracked_text_answer_is_held_to_the_response_size_limit() {
     let fluree = seeded().await;
@@ -464,7 +464,7 @@ async fn a_tracked_text_answer_is_held_to_the_response_size_limit() {
             .execute_formatted_string()
             .await
             .expect(name);
-        for (max, passes) in [(fits.len(), true), (fits.len() - 1, false)] {
+        for (max, passes) in [(fits.len(), true), (fits.len() - 1, false), (0, true)] {
             let tracked = view
                 .query(&fluree)
                 .sparql(&sparql)

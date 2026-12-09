@@ -3180,6 +3180,12 @@ fn refuse_table_format_for_graph_query(
 /// A tracked query's answer in a text format: the text the untracked request
 /// gets, with the tally in the `x-fdb-*` headers (a text format has no
 /// envelope to carry it) and `extra`.
+///
+/// Success is reported once the response is built, as for
+/// [`tracked_json_response`]. The text is held to the response-size limit
+/// as it is written, so an answer past the limit is the response failing:
+/// reported as [`response_build_failed`] reports it, not as `error_code`,
+/// which names the query failing.
 fn tracked_text_response(
     answer: fluree_db_api::Result<fluree_db_api::TrackedText>,
     format: TextFormat,
@@ -3187,27 +3193,35 @@ fn tracked_text_response(
     span: &tracing::Span,
     error_code: &'static str,
 ) -> Result<Response> {
-    let answer = answer.map_err(|e| {
-        let server_error = ServerError::Api(e);
-        set_span_error_code(span, error_code);
-        tracing::error!(error = %server_error, format = format.label(), "tracked query failed");
-        server_error
-    })?;
-    record_tracker_fields(span, answer.tally());
-    tracing::info!(
-        status = "success",
-        tracked = true,
-        format = format.label(),
-        time = ?answer.tally().and_then(|t| t.time.as_deref()),
-        fuel = answer.tally().and_then(|t| t.fuel)
-    );
-    let mut headers = answer.tally().map(tracking_headers).unwrap_or_default();
+    let (text, tally) = answer
+        .map_err(|e| match e {
+            ApiError::Format(fluree_db_api::FormatError::ResponseTooLarge { .. }) => {
+                response_build_failed(span, e)
+            }
+            e => {
+                let server_error = ServerError::Api(e);
+                set_span_error_code(span, error_code);
+                tracing::error!(error = %server_error, format = format.label(), "tracked query failed");
+                server_error
+            }
+        })?
+        .into_parts();
+    let mut headers = tally.as_ref().map(tracking_headers).unwrap_or_default();
     headers.extend(extra);
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static(format.content_type()),
     );
-    Ok((headers, answer.into_text().into_bytes()).into_response())
+    let response = (headers, text.into_bytes()).into_response();
+    record_tracker_fields(span, tally.as_ref());
+    tracing::info!(
+        status = "success",
+        tracked = true,
+        format = format.label(),
+        time = ?tally.as_ref().and_then(|t| t.time.as_deref()),
+        fuel = tally.as_ref().and_then(|t| t.fuel)
+    );
+    Ok(response)
 }
 
 /// Record a tracked query's time and fuel on its execution span.
