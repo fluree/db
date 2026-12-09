@@ -446,3 +446,105 @@ async fn modify_rule_targets_in_a_namespace_the_write_introduces() {
         misses.join("\n")
     );
 }
+
+/// A condition reads a bound term's text through `STR()`. A term whose
+/// namespace code the condition's snapshot does not hold has no text there:
+/// the condition is an error, which fails it closed, in every condition
+/// language and for every bound variable; never a judgment over text that
+/// stands in for the term. A known term is the control.
+#[tokio::test]
+async fn condition_on_a_term_its_snapshot_cannot_name_fails_closed() {
+    use fluree_db_core::{FlakeValue, Sid};
+    use fluree_db_policy::{ConditionState, PolicyQuery, PolicyQueryExecutor, PolicyQueryLanguage};
+    use std::collections::HashMap;
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "policy-staged-ns/unnameable:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    fluree
+        .insert(
+            ledger,
+            &json!({"@id": "http://example.org/ns/bm1", "http://example.org/ns/note": "a"}),
+        )
+        .await
+        .expect("seed");
+    let ledger = fluree.ledger(ledger_id).await.expect("ledger");
+    let snapshot = &ledger.snapshot;
+    let unnameable = (1..u16::MAX)
+        .rev()
+        .find(|code| {
+            !fluree_vocab::namespaces::is_full_iri(*code)
+                && !snapshot.namespaces().contains_key(code)
+        })
+        .expect("a code the table does not hold");
+    let known = snapshot
+        .encode_iri_strict("http://example.org/ns/bm1")
+        .expect("a known term");
+    let executor = fluree_db_query::QueryPolicyExecutor::new(snapshot);
+    let blocked = "http://blocked.example/";
+    // (label, language, condition, bound variable): each holds for any term
+    // whose text does not start with `blocked`.
+    let cases = [
+        (
+            "sparql, $this",
+            PolicyQueryLanguage::Sparql,
+            format!("ASK {{ FILTER(!STRSTARTS(STR($this), \"{blocked}\")) }}"),
+            "?$this",
+        ),
+        (
+            "sparql, $value",
+            PolicyQueryLanguage::Sparql,
+            format!("ASK {{ FILTER(!STRSTARTS(STR($value), \"{blocked}\")) }}"),
+            "?$value",
+        ),
+        (
+            "json-ld, $this",
+            PolicyQueryLanguage::JsonLd,
+            json!({"where": [["filter", format!("(not (strStarts (str ?$this) \"{blocked}\"))")]]})
+                .to_string(),
+            "?$this",
+        ),
+        (
+            "json-ld, $value",
+            PolicyQueryLanguage::JsonLd,
+            json!({"where": [["filter", format!("(not (strStarts (str ?$value) \"{blocked}\"))")]]})
+                .to_string(),
+            "?$value",
+        ),
+    ];
+    let mut misses = Vec::new();
+    for (label, language, source, var) in &cases {
+        let query = PolicyQuery {
+            source: source.clone(),
+            language: *language,
+            state: ConditionState::Pre,
+        };
+        for (term, nameable) in [(Sid::new(unnameable, "page"), false), (known.clone(), true)] {
+            let mut bindings: HashMap<String, FlakeValue> = HashMap::new();
+            bindings.insert("?$this".to_string(), FlakeValue::Ref(known.clone()));
+            bindings.insert((*var).to_string(), FlakeValue::Ref(term));
+            let outcome = executor.evaluate_policy_query(&query, &bindings).await;
+            let as_expected = match &outcome {
+                Ok(holds) => nameable && *holds,
+                Err(_) => !nameable,
+            };
+            if !as_expected {
+                misses.push(format!(
+                    "{label} / {}: expected {}, got {outcome:?}",
+                    if nameable {
+                        "known term"
+                    } else {
+                        "unnameable term"
+                    },
+                    if nameable { "Ok(true)" } else { "an error" },
+                ));
+            }
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "{} miss(es):\n{}",
+        misses.len(),
+        misses.join("\n")
+    );
+}
