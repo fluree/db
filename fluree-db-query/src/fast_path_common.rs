@@ -5782,6 +5782,103 @@ mod tests {
         );
     }
 
+    /// Inside a `GRAPH` scope over a dataset member the predicate is
+    /// classified by the member's own policy, the one the generic scan of that
+    /// member applies, whatever the enclosing context carries; and a scope no
+    /// one policy governs declines rather than reading raw rows.
+    #[test]
+    fn a_graph_scope_classifies_by_its_own_graphs_policy() {
+        use crate::dataset::{DataSet, GraphRef};
+        use crate::policy::QueryPolicyEnforcer;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::{LedgerSnapshot, NoOverlay};
+        use fluree_db_policy::{PolicyContext, PolicySet, PolicyWrapper, PropertyPolicyEntry};
+        use std::collections::HashMap;
+
+        const MEMBER: &str = "http://example.org/member";
+        const ELSEWHERE: &str = "http://example.org/elsewhere";
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ssn = Sid::new(100, "ssn");
+        let name = Sid::new(100, "name");
+        // A view policy covering `ssn` only, default allow.
+        let mut view = PolicySet::default();
+        view.by_property
+            .entry(ssn.clone())
+            .or_default()
+            .push(PropertyPolicyEntry {
+                idx: 0,
+                class_check_needed: false,
+            });
+        let enforcer = Arc::new(QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(
+            PolicyWrapper::new(view, PolicySet::default(), false, true, HashMap::new()),
+            None,
+        ))));
+        let open = |ledger: &str| GraphRef::new(&snapshot, 0, &NoOverlay, 0, Arc::from(ledger));
+        let governed = |ledger: &str| {
+            GraphRef::with_policy(
+                &snapshot,
+                0,
+                &NoOverlay,
+                0,
+                Arc::from(ledger),
+                Arc::clone(&enforcer),
+            )
+        };
+
+        // The member's policy governs its scope; the default graph has none.
+        let one_ledger = DataSet::new()
+            .with_default_graph(open("test:main"))
+            .with_named_graph(MEMBER, governed("test:main"));
+        let ctx = ExecutionContext::new(&snapshot, &vars).with_dataset(&one_ledger);
+        let scope = ctx.with_active_graph(Arc::from(MEMBER));
+        assert!(
+            scope
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &enforcer)),
+            "the scope carries the member's enforcer"
+        );
+        let member = one_ledger.named_graph(MEMBER).expect("member");
+        let per_member = ctx.with_graph_ref(member);
+        assert_eq!(
+            per_member.policy_source.as_deref(),
+            scope.policy_source.as_deref(),
+            "the scope and the per-member scan resolve the same policy"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &ssn),
+            PredicateFastPath::Decline,
+            "a predicate the member's policy covers"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &name),
+            PredicateFastPath::Allow,
+            "a predicate it does not cover"
+        );
+
+        // A graph the dataset does not hold: no one policy governs it.
+        let elsewhere = ctx.with_active_graph(Arc::from(ELSEWHERE));
+        assert_eq!(
+            cursor_fast_path_for_predicate(&elsewhere, &name),
+            PredicateFastPath::Decline,
+            "a scope over no member"
+        );
+
+        // Members of two ledgers: their policies are keyed in their own
+        // ledgers' namespace codes, which this scope's cannot be compared to.
+        let two_ledgers = DataSet::new()
+            .with_default_graph(open("test:main"))
+            .with_named_graph(MEMBER, governed("other:main"));
+        let ctx = ExecutionContext::new(&snapshot, &vars).with_dataset(&two_ledgers);
+        let scope = ctx.with_active_graph(Arc::from(MEMBER));
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &name),
+            PredicateFastPath::Decline,
+            "a dataset spanning ledgers"
+        );
+    }
+
     /// `predicate_walk_bounds` must bracket every possible flake of the
     /// predicate in both predicate-leading orders: `first` strictly below all
     /// of them (it is an exclusive bound), `rhs` at-or-above all of them
