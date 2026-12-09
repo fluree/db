@@ -842,11 +842,6 @@ pub(crate) fn input_fuel_limit(
     }
 }
 
-pub(crate) fn tracker_for_limits(query_json: &JsonValue) -> Tracker {
-    let opts = query_json.as_object().and_then(|o| o.get("opts"));
-    limits_tracker(TrackingOptions::from_opts_value(opts).max_fuel)
-}
-
 pub(crate) fn limits_tracker(max_fuel: Option<u64>) -> Tracker {
     match max_fuel.filter(|limit| *limit > 0) {
         Some(limit) => Tracker::new(TrackingOptions {
