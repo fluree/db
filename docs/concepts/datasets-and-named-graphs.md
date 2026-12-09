@@ -298,6 +298,12 @@ WHERE {
 
 This enables **federated queries** across different data sources.
 
+`GRAPH` reads a member by any spelling of the address its `FROM NAMED` (or `fromNamed`) gives: `GRAPH <pricing>` and `GRAPH <urn:fluree:pricing:main>` read `FROM NAMED <pricing:main>` above, and `GRAPH <pricing:main@t:5>` reads `FROM NAMED <pricing@t:5>`. `GRAPH ?g` binds each member once, under its name as the dataset clause wrote it.
+
+Two members that read one address at one time, under one per-source policy, are one member however each is spelled: `FROM NAMED <pricing@t:5> FROM NAMED <pricing:main@t:5>` holds one member, named `pricing@t:5`, and `GRAPH ?g` binds each solution once.
+
+A `GRAPH` name that could mean two or more members is refused with a 400 that names them, rather than read as an empty graph. With `FROM NAMED <pricing@t:5> FROM NAMED <pricing@t:7>`, `GRAPH <pricing>` could mean either pin, so name one as the dataset clause wrote it: `GRAPH <pricing@t:5>`. A name that reaches no member reads an empty graph, as SPARQL specifies, and so does a `?g` that a row binds to a contested name, since that can't be checked before the query runs.
+
 ## Time-Aware Datasets
 
 Named graphs can represent different time periods:
