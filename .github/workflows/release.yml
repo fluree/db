@@ -149,6 +149,27 @@ jobs:
       - name: The macOS binary targets macOS 14
         if: runner.os == 'macOS'
         run: vtool -show-build target/aarch64-apple-darwin/dist/fluree | grep 'minos 14.0'
+      # The manylinux_2_28 build image's glibc (dist-workspace.toml), and the
+      # GCC 8 libstdc++ that RHEL 8 and its peers ship. The build machine sets
+      # both with no error: on Ubuntu 24.04 the binaries needed glibc 2.39.
+      - name: The Linux binaries need at most glibc 2.28
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          at_most() { [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n1)" = "$2" ]; }
+          found=0
+          for bin in target/*-unknown-linux-gnu/dist/fluree; do
+            [ -f "$bin" ] || continue
+            found=1
+            refs=$(objdump -p "$bin")
+            glibc=$({ grep -o 'GLIBC_2\.[0-9.]*' <<<"$refs" || true; } | sed 's/^GLIBC_//' | sort -uV | tail -n1)
+            cxx=$({ grep -o 'GLIBCXX_3\.4[0-9.]*' <<<"$refs" || true; } | sed 's/^GLIBCXX_//' | sort -uV | tail -n1)
+            echo "$bin: glibc ${glibc:-?}, libstdc++ ${cxx:-not linked}"
+            [ -n "$glibc" ] || { echo "::error::$bin has no glibc version references"; exit 1; }
+            at_most "$glibc" 2.28 || { echo "::error::$bin needs glibc $glibc, above 2.28"; exit 1; }
+            [ -z "$cxx" ] || at_most "$cxx" 3.4.25 || { echo "::error::$bin needs GLIBCXX_$cxx, above 3.4.25"; exit 1; }
+          done
+          [ "$found" = 1 ] || { echo "::error::no Linux binary under target/*/dist"; exit 1; }
       - id: cargo-dist
         name: Post-build
         # We force bash here just because github makes it really hard to get values up
