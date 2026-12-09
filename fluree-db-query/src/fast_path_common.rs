@@ -5,7 +5,7 @@
 //! This module consolidates them to avoid ~1,100 lines of duplication across 9 files.
 
 use crate::binding::{Batch, Binding};
-use crate::context::ExecutionContext;
+use crate::context::{ExecutionContext, ScopePolicy};
 use crate::error::{QueryError, Result};
 use crate::index_scope::{overlay_carries_novelty, IndexScope};
 use crate::ir::triple::Ref;
@@ -5017,6 +5017,11 @@ pub enum PredicateFastPath {
 ///   reads more than one graph ([`ExecutionContext::reads_exactly_one_graph`])
 ///   or is historical: take the filtered fallback.
 ///
+/// The predicate is classified against the policy that governs the one graph
+/// the scope reads ([`ExecutionContext::scope_policy`]), which is what the
+/// generic scan of that graph filters by; where none can be named the lane
+/// declines.
+///
 /// Only valid for an operator that scans exactly one ground predicate; multi- or
 /// wildcard-predicate fast paths must keep using [`allow_cursor_fast_path`]
 /// (they would have to clear *every* touched predicate).
@@ -5032,10 +5037,14 @@ pub fn cursor_fast_path_for_predicate(
     if ctx.allow_unfiltered() {
         return PredicateFastPath::Allow;
     }
-    // allow_unfiltered() == false implies a Some(non-root) enforcer; the None arm
-    // is unreachable but kept total.
-    match ctx.policy_enforcer.as_ref() {
-        Some(enforcer) => match enforcer.classify_view_predicate(pred_sid) {
+    // A policy filters some graph of this query. Classify by the one that
+    // governs the graph this scope reads, as the generic scan of that graph
+    // applies it: in a dataset that is the member's own, not the primary's or
+    // another member's, and a scope no one policy governs declines.
+    match ctx.scope_policy() {
+        ScopePolicy::Unresolved => PredicateFastPath::Decline,
+        ScopePolicy::Unrestricted => PredicateFastPath::Allow,
+        ScopePolicy::Enforced(enforcer) => match enforcer.classify_view_predicate(pred_sid) {
             PredicateCoverage::Covered => PredicateFastPath::Decline,
             // A triple-term object is checked as the triple it names, whose
             // predicate the view may cover even when this one is not.
@@ -5048,7 +5057,6 @@ pub fn cursor_fast_path_for_predicate(
             PredicateCoverage::UncoveredAllow => PredicateFastPath::Allow,
             PredicateCoverage::UncoveredDeny => PredicateFastPath::Empty,
         },
-        None => PredicateFastPath::Allow,
     }
 }
 

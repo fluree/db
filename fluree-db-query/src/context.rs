@@ -4,7 +4,7 @@
 //! needed by operators during execution.
 
 use crate::bm25::{Bm25IndexProvider, Bm25SearchProvider};
-use crate::dataset::{ActiveGraph, ActiveGraphs, DataSet, MemberKind};
+use crate::dataset::{ActiveGraph, ActiveGraphs, DataSet, GraphRef, MemberKind};
 use crate::error::QueryError;
 use crate::index_scope::{IndexMember, IndexScope, MemberSet, ScopeKind};
 use crate::policy::QueryPolicyEnforcer;
@@ -611,6 +611,20 @@ pub struct PathGraph<'a> {
     pub g_id: GraphId,
     /// The view policy that filters this graph's edges.
     pub policy_enforcer: Option<Arc<QueryPolicyEnforcer>>,
+}
+
+/// The view policy that governs the one graph a scope reads; see
+/// [`ExecutionContext::scope_policy`].
+#[derive(Clone, Copy)]
+pub enum ScopePolicy<'c> {
+    /// The graph is read unfiltered: no policy governs it, or the root one.
+    Unrestricted,
+    /// The graph is read under this non-root enforcer.
+    Enforced(&'c Arc<QueryPolicyEnforcer>),
+    /// No one policy can be named: the scope reads no graph or several, or a
+    /// dataset spanning ledgers, whose members' policies are keyed in their
+    /// own ledgers' namespace codes. A reader that does not filter declines.
+    Unresolved,
 }
 
 /// Re-encode a `Sid` from the primary/lowering snapshot into `target`'s
@@ -1314,10 +1328,12 @@ impl<'a> ExecutionContext<'a> {
     ///
     /// Accounts for dataset mode: the top-level context may carry no enforcer
     /// while a constituent graph does (the enforcer lives on the `GraphRef`,
-    /// applied via [`with_graph_ref`](Self::with_graph_ref)). Reporting policy
-    /// here whenever *any* active graph is filtered keeps `allow_unfiltered`
-    /// sound as the single canonical view-policy gate, even for callers that do
-    /// not also fold to a per-graph context first.
+    /// applied via `member_policy` when a context for
+    /// that graph is entered). Reporting policy here whenever *any* graph of
+    /// the dataset is filtered keeps `allow_unfiltered` sound as the single
+    /// canonical view-policy gate, even for callers that do not also fold to a
+    /// per-graph context first. Which policy governs the one graph a scope
+    /// reads is [`scope_policy`](Self::scope_policy).
     pub fn has_policy(&self) -> bool {
         let top_level = self
             .policy_enforcer
@@ -1347,6 +1363,67 @@ impl<'a> ExecutionContext<'a> {
     #[inline]
     pub fn allow_unfiltered(&self) -> bool {
         !self.has_policy()
+    }
+
+    /// The view policy that governs a read of `graph`, a member of this
+    /// context's dataset, with the graph that policy belongs to: the member's
+    /// own enforcer, else this context's.
+    ///
+    /// The one resolver for every context that reads a single dataset member:
+    /// a `GRAPH` scope ([`Self::with_active_graph`]), a per-member context
+    /// ([`Self::with_graph_ref`]) and a path traversal ([`Self::path_graphs`]).
+    /// A lane that reads the member's index from the scope's context and the
+    /// generic scan that reads it from a per-member context therefore filter
+    /// by the same policy.
+    fn member_policy(
+        &self,
+        graph: &GraphRef<'a>,
+    ) -> (Option<Arc<QueryPolicyEnforcer>>, Option<Arc<str>>) {
+        match &graph.policy_enforcer {
+            // A graph's own enforcer is built for that graph.
+            Some(enforcer) => (
+                Some(Arc::clone(enforcer)),
+                Some(Arc::clone(&graph.ledger_id)),
+            ),
+            None => (self.policy_enforcer.clone(), self.policy_source.clone()),
+        }
+    }
+
+    /// The view policy that governs the one graph this scope reads, for a
+    /// reader that emits that graph's index rows without filtering them and
+    /// so must clear the policy itself.
+    ///
+    /// Outside a dataset that is this context's own. In a dataset it is the
+    /// active member's (`member_policy`): the named graph a `GRAPH`
+    /// scope reads, or a default graph of one. A policy elsewhere in the
+    /// dataset, or the primary's, does not decide what this graph shows.
+    /// [`ScopePolicy::Unresolved`] where no one policy governs the scope (no
+    /// member, several, or a dataset spanning ledgers).
+    pub fn scope_policy(&self) -> ScopePolicy<'_> {
+        let enforcer = match self.dataset {
+            None => self.policy_enforcer.as_ref(),
+            Some(ds) if ds.spans_multiple_ledgers() => return ScopePolicy::Unresolved,
+            Some(ds) => {
+                let member = match &self.active_graph {
+                    ActiveGraph::Named(iri) => ds.named_graph(iri),
+                    ActiveGraph::Default => match ds.default_graphs() {
+                        [graph] => Some(graph),
+                        _ => None,
+                    },
+                };
+                let Some(graph) = member else {
+                    return ScopePolicy::Unresolved;
+                };
+                graph
+                    .policy_enforcer
+                    .as_ref()
+                    .or(self.policy_enforcer.as_ref())
+            }
+        };
+        match enforcer {
+            Some(enforcer) if !enforcer.is_root() => ScopePolicy::Enforced(enforcer),
+            _ => ScopePolicy::Unrestricted,
+        }
     }
 
     /// Get the effective overlay (NoOverlay if none set)
@@ -1533,10 +1610,7 @@ impl<'a> ExecutionContext<'a> {
                     overlay: g.overlay,
                     to_t: g.to_t,
                     g_id: g.g_id,
-                    policy_enforcer: g
-                        .policy_enforcer
-                        .clone()
-                        .or_else(|| self.policy_enforcer.clone()),
+                    policy_enforcer: self.member_policy(g).0,
                 })
                 .collect()),
         }
@@ -1986,15 +2060,26 @@ impl<'a> ExecutionContext<'a> {
     ///
     /// This is cheap: just creates a new context with a different `active_graph` enum.
     /// Used by `GraphOperator` to switch graph context during GRAPH pattern execution.
+    ///
+    /// A read inside the scope applies the policy that governs the graph it
+    /// names. A dataset member's is resolved here, once, by the resolver the
+    /// generic per-member scan uses (`member_policy`), so every reader
+    /// of this context sees it. Any other graph keeps this context's: the
+    /// view's own outside a dataset, and in a dataset a graph that is not a
+    /// member, which no single-graph reader reads ([`ScopeKind::None`]).
     pub fn with_active_graph(&self, iri: Arc<str>) -> Self {
+        let member = self.dataset.and_then(|ds| ds.named_graph(&iri));
         // Route binary scans to the active graph's g_id: an explicit FROM NAMED
         // entry, else a registered user graph (single-db), else inherit (the
         // ledger alias addresses the default graph).
-        let binary_g_id = self
-            .dataset
-            .and_then(|ds| ds.named_graph(&iri).map(|g| g.g_id))
+        let binary_g_id = member
+            .map(|g| g.g_id)
             .or_else(|| self.single_db_user_graph_id(&iri))
             .unwrap_or(self.binary_g_id);
+        let (policy_enforcer, policy_source) = match member {
+            Some(graph) => self.member_policy(graph),
+            None => (self.policy_enforcer.clone(), self.policy_source.clone()),
+        };
         let active_graph = ActiveGraph::Named(iri);
         let multi_ledger = Self::compute_multi_ledger(self.dataset, &active_graph);
         Self {
@@ -2004,8 +2089,8 @@ impl<'a> ExecutionContext<'a> {
             from_t: self.from_t,
             overlay: self.overlay,
             batch_size: self.batch_size,
-            policy_enforcer: self.policy_enforcer.clone(),
-            policy_source: self.policy_source.clone(),
+            policy_enforcer,
+            policy_source,
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
             vector_provider: self.vector_provider,
@@ -2126,7 +2211,7 @@ impl<'a> ExecutionContext<'a> {
     ///
     /// Used by SERVICE operator to execute patterns against a specific ledger.
     /// The new context uses the graph's db, overlay, and to_t settings.
-    pub fn with_graph_ref(&self, graph: &crate::dataset::GraphRef<'a>) -> Self {
+    pub fn with_graph_ref(&self, graph: &GraphRef<'a>) -> Self {
         let binary_store = Self::extract_binary_store(graph.snapshot);
         let dict_novelty = Self::extract_dict_novelty(graph.snapshot);
         let binary_store_namespaces = binary_store
@@ -2146,6 +2231,7 @@ impl<'a> ExecutionContext<'a> {
         let foreign_terms = binary_store.is_some()
             && !(same(binary_store.as_ref(), self.binary_store.as_ref())
                 && same(dict_novelty.as_ref(), self.dict_novelty.as_ref()));
+        let (policy_enforcer, policy_source) = self.member_policy(graph);
         // A per-graph context represents a single specific graph — NOT a
         // dataset. Clear the dataset and multi_ledger flag so inner operators
         // (BinaryScanOperator, etc.) take the single-graph path. Provenance
@@ -2158,16 +2244,8 @@ impl<'a> ExecutionContext<'a> {
             from_t: self.from_t,
             overlay: Some(graph.overlay),
             batch_size: self.batch_size,
-            policy_enforcer: graph
-                .policy_enforcer
-                .clone()
-                .or_else(|| self.policy_enforcer.clone()),
-            // A graph's own enforcer is built for that graph.
-            policy_source: if graph.policy_enforcer.is_some() {
-                Some(Arc::clone(&graph.ledger_id))
-            } else {
-                self.policy_source.clone()
-            },
+            policy_enforcer,
+            policy_source,
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
             vector_provider: self.vector_provider,
@@ -2652,7 +2730,6 @@ mod budget_tests {
 #[cfg(test)]
 mod dataset_scope_tests {
     use super::*;
-    use crate::dataset::GraphRef;
     use fluree_db_core::NoOverlay;
 
     const G1: &str = "http://example.org/g1";
