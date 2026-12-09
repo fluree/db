@@ -479,7 +479,7 @@ ledger included: any out-of-scope
 ledger triggers a 404 on the whole envelope (existence-leak avoidance
 matching `/query`'s behavior), *not* a per-alias error.
 
-**Envelope-resident knobs replace some single-query CLI flags.** Multi-query doesn't take `--at` (use envelope-level `asOf`) or `--track-*` / `--max-fuel` (use envelope-level `opts.meta` and per-sub-query `opts.max-fuel`). It **does** accept the full `--policy*` flag bundle (`--as`, `--policy-class`, `--policy`, `--policy-file`, `--policy-values`, `--policy-values-file`, `--default-allow`) — the same surface `fluree query` exposes. The headers ride through the transport identically; each sub-query carries its own `from`, so policy applies per-ledger via the standard server-side policy path. See [Multi-query envelope](../api/multi-query.md) for the full envelope contract, response shape, merge rules, bounds, and current limitations (history queries rejected, envelope `max-fuel` rejected, response cap enforced at assembly, SPARQL policy parity gap).
+**Envelope-resident knobs replace some single-query CLI flags.** Multi-query doesn't take `--at` (use envelope-level `asOf`) or `--track-*` / `--max-fuel` (use envelope-level `opts.meta` and per-sub-query `opts.max-fuel`). It **does** accept the full `--policy*` flag bundle (`--as`, `--policy-class`, `--policy`, `--policy-file`, `--policy-values`, `--policy-values-file`, `--default-allow`) — the same surface `fluree query` exposes. The headers ride through the transport identically; each sub-query carries its own `from`, so policy applies per-ledger via the standard server-side policy path. See [Multi-query envelope](../api/multi-query.md) for the full envelope contract, response shape, merge rules, bounds, and current limitations (history queries rejected, envelope `max-fuel` rejected, response size limit, SPARQL policy parity gap).
 
 **Output formatting** uses two independent CLI flags:
 
@@ -756,6 +756,17 @@ across JSON-LD and SPARQL. Servers should accept either.
    | `x-fdb-time` | tracker.time | duration string, e.g. `"12.34ms"` |
    | `x-fdb-policy` | tracker.policy | base64-encoded JSON object |
    | `x-fdb-policy-enforcement` | tracker.policy_enforcement | JSON object (omitted when unenforced) |
+   | `x-fdb-reasoning` | tracker.reasoning | JSON object (only when a reasoning mode ran); `"capped": true` means the answer may be incomplete |
+
+5. **A tracked request for a text format** (`--format csv` / `tsv`, sent as
+   `Accept: text/csv` / `text/tab-separated-values` with a SPARQL or JSON-LD
+   query to `POST /query/{ledger}`) gets the body an
+   untracked request gets, with the tally in the headers above alone. The
+   CLI writes the body to stdout as it is and prints the tally on its
+   stderr footer, e.g. `(csv, 12.3ms, time 9.81ms, fuel 1.016)`, adding
+   `reasoning capped (facts): results may be incomplete` when
+   `x-fdb-reasoning` says the run was capped. A server that answers `406`
+   instead makes `--track` with `--format csv` / `tsv` fail.
 
 ### Reference behavior
 

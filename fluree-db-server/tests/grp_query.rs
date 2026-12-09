@@ -19,6 +19,8 @@ mod multi_query_auth_integration;
 mod multi_query_integration;
 #[path = "query_path_time_pin.rs"]
 mod query_path_time_pin;
+#[path = "response_size_limit_http.rs"]
+mod response_size_limit_http;
 #[path = "result_cache_http.rs"]
 mod result_cache_http;
 #[path = "sparql_construct_jsonld_accept.rs"]
@@ -35,5 +37,7 @@ mod sparql_protocol_query_params;
 mod sparql_service_description;
 #[path = "stream_query_integration.rs"]
 mod stream_query_integration;
+#[path = "tracked_text_formats_http.rs"]
+mod tracked_text_formats_http;
 #[path = "union_default_graph.rs"]
 mod union_default_graph;

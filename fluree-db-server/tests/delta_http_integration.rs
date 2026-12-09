@@ -172,6 +172,73 @@ async fn a_mapped_delta_source_is_queried_over_http_latest_and_pinned() {
     );
 }
 
+/// A tracked query on a mapped source through its own ledger route gets the
+/// tracked response and the `x-fdb-*` headers, in SPARQL as in JSON-LD. The
+/// SPARQL lane answered it untracked: the bare result, and no tally anywhere.
+#[tokio::test]
+async fn a_tracked_query_on_a_mapped_source_reports_its_tally() {
+    let (_tmp, state) = server().await;
+    let (status, text) = map(
+        &state,
+        json!({"name": "tracked", "root": fixtures(), "r2rml": MAPPING_TTL}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+
+    let tracked = |content_type: &'static str, body: String| {
+        let state = state.clone();
+        async move {
+            let resp = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/fluree/query/tracked:main")
+                        .header("content-type", content_type)
+                        .header("fluree-track-meta", "true")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            (
+                status,
+                headers,
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        }
+    };
+    let sparql = "SELECT ?a WHERE { ?s <http://example.org/amount> ?a }".to_string();
+    let jsonld = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?a"],
+        "where": {"@id": "?s", "ex:amount": "?a"},
+    })
+    .to_string();
+    for (surface, content_type, body) in [
+        ("sparql", "application/sparql-query", sparql),
+        ("jsonld", "application/json", jsonld),
+    ] {
+        let (status, headers, text) = tracked(content_type, body).await;
+        assert_eq!(status, StatusCode::OK, "{surface}: {text}");
+        let response: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(response["status"], 200, "{surface}: {text}");
+        assert!(
+            response["fuel"].as_f64().is_some_and(|f| f >= 1.0),
+            "{surface}: {text}"
+        );
+        assert!(
+            text.contains("30000"),
+            "{surface}: the result is in the response: {text}"
+        );
+        for header in ["x-fdb-fuel", "x-fdb-time"] {
+            assert!(headers.contains_key(header), "{surface}: {header}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_map_request_the_server_cannot_honour_is_refused() {
     let (_tmp, state) = server().await;

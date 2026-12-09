@@ -93,6 +93,7 @@ The request is malformed or contains invalid data.
 - A search index (BM25, vector, geo) named where a graph is read, as the query target or in `FROM`, `FROM NAMED` or `GRAPH` (`err:db/GraphSourceNotAGraph`). Query a BM25 or vector index with an `f:graphSource` pattern, with its source ledger as the dataset
 - A graph source's connection, auth or storage identity refused before anything is built (`err:api/InvalidGraphSourceConfig`): an unknown field, flat and structured fields mixed, auth given two ways or only partly, or an environment variable the server does not list. The message names the field, never its value. See [Iceberg connection](endpoints.md#iceberg-connection)
 - A graph source's Google credential configuration refused (`err:auth/GoogleCredentialsInvalid`): a Workload Identity Federation configuration with a field outside the accepted subset, a malformed service-account key, or a `quota_project` that is not a project id. Names the field, never its value
+- A buffered answer larger than the server's [response-size limit](../operations/configuration.md#response-size-limit) (`err:db/ResponseTooLarge`). Nothing was sent: page through the answer with `LIMIT` and `OFFSET`, or read it from the [streaming query endpoint](streaming-query.md), which the limit does not apply to. Retrying unchanged fails the same way. A [multi-query](multi-query.md) envelope past its limit answers the same
 - A path the source's storage identity does not serve (`err:storage/SchemeNotServed`): a `gs://` file on an AWS identity with no GCS interoperability endpoint, an `s3://` file on a Google identity, or a local path a catalog returned. The identity is chosen by the source's `io.storage_auth`, never by the path
 
 **Error typing:**
@@ -222,6 +223,34 @@ prefix that matches several commits) is a 400.
 A reference that names another ledger where only the target ledger can be
 read (a ledger route's dataset, a view's JSON-LD `from`, an update's `USING`)
 is a 400, as is one whose grammar is wrong.
+
+#### 406 Not Acceptable
+
+The route cannot write the answer in any format the `Accept` header admits.
+
+**Common Causes:**
+- A graph format (Turtle, N-Triples, RDF/XML, TriG, N-Quads) asked of a `SELECT` / `ASK`, or a
+  solution-table format (CSV, TSV, SPARQL Results XML, AgentJson) asked of a `CONSTRUCT` / `DESCRIBE`
+- A format the route does not serve: text formats on connection-scoped SPARQL, CSV/TSV for a SPARQL
+  dataset clause, an identity-scoped query, a history query or a graph source
+
+Tracking does not make a format unavailable: a tracked request for a text format gets the same
+body as an untracked one, with the tally in the
+[tracking headers](headers.md#tracking-headers).
+
+**Example:**
+```json
+{
+  "error": "CSV is only available for SPARQL SELECT/ASK queries; CONSTRUCT/DESCRIBE return a graph (use the default JSON-LD, Turtle, N-Triples or RDF/XML)",
+  "status": 406,
+  "@type": "err:api/NotAcceptable"
+}
+```
+
+**How to Fix:**
+- Ask for a format the query form has (see the
+  [SPARQL output negotiation](endpoints.md#post-queryledger) table)
+- For text formats from SPARQL, use the ledger-scoped route `POST /query/{ledger}`
 
 #### 408 Request Timeout
 

@@ -36,7 +36,46 @@ use std::time::{Duration, Instant};
 use tracing::Instrument;
 
 fn query_execution_options(state: &AppState) -> QueryExecutionOptions {
-    crate::query_control::current_query_execution_options(state.config.query_timeout_ms)
+    let options =
+        crate::query_control::current_query_execution_options(state.config.query_timeout_ms);
+    match state.config.max_response_bytes.filter(|&max| max > 0) {
+        Some(max) => options.with_max_response_bytes(max),
+        None => options,
+    }
+}
+
+/// A response body that sends a JSON document in the pieces it was written
+/// in (a tracked response or a multi-query envelope around its answers), so
+/// no answer is copied into one buffer to send it. The length is known, so
+/// the response carries `Content-Length` as a single buffer's would.
+fn json_parts_body(parts: fluree_db_api::JsonParts) -> (HeaderMap, axum::body::Body) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from(parts.len()),
+    );
+    let chunks = parts
+        .into_parts()
+        .into_iter()
+        .map(|part| Ok::<_, std::convert::Infallible>(bytes::Bytes::from(part)));
+    (
+        headers,
+        axum::body::Body::from_stream(futures::stream::iter(chunks)),
+    )
+}
+
+/// A tracked query's response: the [`fluree_db_api::TrackedQueryResponse`]
+/// around its answer, with the tally's `x-fdb-*` headers and `extra`.
+fn tracked_json_response(answer: fluree_db_api::TrackedJson, extra: HeaderMap) -> Result<Response> {
+    let mut headers = answer.tally().map(tracking_headers).unwrap_or_default();
+    headers.extend(extra);
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    let (length, body) = json_parts_body(answer.into_response_parts()?);
+    headers.extend(length);
+    Ok((headers, body).into_response())
 }
 
 async fn maybe_refresh_ledger_for_query(state: &AppState, ledger_id: &str) {
@@ -984,20 +1023,12 @@ pub async fn query(
                     .execution_options(&state)
                     .with_sparql_parse(std::sync::Arc::clone(&parsed)),
             )
-                    .execute_tracked()
+                    .execute_tracked_json()
                     .await;
                 return match response {
                     Ok(r) => {
-                        let tally = TrackingTally {
-                            time: r.time.clone(),
-                            fuel: r.fuel,
-                            policy: r.policy.clone(),
-                            policy_enforcement: r.policy_enforcement.clone(),
-                            reasoning: r.reasoning.clone().map(Box::new),
-                            sql: r.sql.clone(),
-                            sql_elided: r.sql_elided,
-                        };
-                        let mut resp_headers = tracking_headers(&tally);
+                        let mut resp_headers =
+                            r.tally().map(tracking_headers).unwrap_or_default();
                         resp_headers.extend(warn_headers);
                         resp_headers.insert(
                             axum::http::header::CONTENT_TYPE,
@@ -1008,14 +1039,15 @@ pub async fn query(
                             query_kind = "sparql",
                             format = "agent-json",
                             tracked = true,
-                            time = ?r.time,
-                            fuel = r.fuel,
+                            time = ?r.tally().and_then(|t| t.time.as_deref()),
+                            fuel = r.tally().and_then(|t| t.fuel),
                         );
-                        Ok((resp_headers, Json(r.result)).into_response())
+                        // The agent envelope is the body; the tally rides the
+                        // headers.
+                        Ok((resp_headers, r.into_result()).into_response())
                     }
                     Err(e) => {
-                        let server_error =
-                            ServerError::Api(fluree_db_api::ApiError::http(e.status, e.error));
+                        let server_error = ServerError::Api(e);
                         set_span_error_code(&span, "error:QueryFailed");
                         tracing::error!(error = %server_error, query_kind = "sparql", "tracked agent-json SPARQL connection query failed");
                         Err(server_error)
@@ -1034,12 +1066,17 @@ pub async fn query(
                     .execution_options(&state)
                     .with_sparql_parse(std::sync::Arc::clone(&parsed)),
             )
-                .execute_formatted()
+                .execute_formatted_json_bytes()
                 .await;
             return match result {
-                Ok(json) => {
-                    tracing::info!(status = "success", query_kind = "sparql", format = "agent-json");
-                    Ok((warn_headers, [(axum::http::header::CONTENT_TYPE, content_type)], Json(json)).into_response())
+                Ok(body) => {
+                    tracing::info!(
+                        status = "success",
+                        query_kind = "sparql",
+                        format = "agent-json",
+                        response_bytes = body.len()
+                    );
+                    Ok((warn_headers, [(axum::http::header::CONTENT_TYPE, content_type)], body).into_response())
                 }
                 Err(e) => {
                     let server_error = ServerError::Api(e);
@@ -1065,37 +1102,25 @@ pub async fn query(
                     .execution_options(&state)
                     .with_sparql_parse(std::sync::Arc::clone(&parsed)),
             )
-                .execute_tracked()
+                .execute_tracked_json()
                 .await;
             let response = match response {
                 Ok(r) => r,
                 Err(e) => {
-                    let server_error =
-                        ServerError::Api(fluree_db_api::ApiError::http(e.status, e.error));
+                    let server_error = ServerError::Api(e);
                     set_span_error_code(&span, "error:QueryFailed");
                     tracing::error!(error = %server_error, query_kind = "sparql", "tracked SPARQL connection query failed");
                     return Err(server_error);
                 }
             };
-            let tally = TrackingTally {
-                time: response.time.clone(),
-                fuel: response.fuel,
-                policy: response.policy.clone(),
-                policy_enforcement: response.policy_enforcement.clone(),
-                reasoning: response.reasoning.clone().map(Box::new),
-                sql: response.sql.clone(),
-                sql_elided: response.sql_elided,
-            };
-            let mut resp_headers = tracking_headers(&tally);
-            resp_headers.extend(warn_headers);
             tracing::info!(
                 status = "success",
                 query_kind = "sparql",
                 tracked = true,
-                time = ?response.time,
-                fuel = response.fuel
+                time = ?response.tally().and_then(|t| t.time.as_deref()),
+                fuel = response.tally().and_then(|t| t.fuel)
             );
-            return Ok((resp_headers, Json(response)).into_response());
+            return tracked_json_response(response, warn_headers);
         }
 
         let (fmt_config, content_type) =
@@ -1111,16 +1136,16 @@ pub async fn query(
                     .execution_options(&state)
                     .with_sparql_parse(std::sync::Arc::clone(&parsed)),
             )
-            .execute_formatted()
+            .execute_formatted_json_bytes()
             .await
         {
-            Ok(result) => {
+            Ok(body) => {
                 tracing::info!(
                     status = "success",
                     query_kind = "sparql",
-                    result_count = result.as_array().map(std::vec::Vec::len).unwrap_or(0)
+                    response_bytes = body.len()
                 );
-                Ok((warn_headers, [(axum::http::header::CONTENT_TYPE, content_type)], Json(result)).into_response())
+                Ok((warn_headers, [(axum::http::header::CONTENT_TYPE, content_type)], body).into_response())
             }
             Err(e) => {
                 let server_error = ServerError::Api(e);
@@ -3025,6 +3050,146 @@ impl DelimitedFormat {
             DelimitedFormat::Csv => "csv",
         }
     }
+
+    /// The format's W3C-profile formatter config.
+    fn formatter(self) -> fluree_db_api::FormatterConfig {
+        match self {
+            DelimitedFormat::Tsv => fluree_db_api::FormatterConfig::tsv(),
+            DelimitedFormat::Csv => fluree_db_api::FormatterConfig::csv(),
+        }
+    }
+
+    /// The response `Content-Type`.
+    fn content_type(self) -> &'static str {
+        match self {
+            DelimitedFormat::Tsv => "text/tab-separated-values; charset=utf-8",
+            DelimitedFormat::Csv => "text/csv; charset=utf-8",
+        }
+    }
+}
+
+/// The `Content-Type` of a SPARQL Results XML answer.
+const SPARQL_RESULTS_XML: &str = "application/sparql-results+xml; charset=utf-8";
+
+/// A text answer format: one with no JSON body to carry a tracking tally, so
+/// a tracked request for one is answered with the text the untracked request
+/// gets and the tally in the `x-fdb-*` headers alone.
+#[derive(Debug, Clone, Copy)]
+enum TextFormat {
+    /// CSV or TSV (a solution table).
+    Delimited(DelimitedFormat),
+    /// SPARQL Results XML (a solution table).
+    SparqlXml,
+    /// Turtle, N-Triples, RDF/XML, TriG or N-Quads (a CONSTRUCT/DESCRIBE
+    /// graph).
+    Graph(GraphFormat),
+}
+
+impl TextFormat {
+    /// The text format a SPARQL request negotiated, if any, in the order the
+    /// routes answer them: a graph format, CSV/TSV, SPARQL Results XML.
+    fn negotiated(
+        graph: Option<GraphFormat>,
+        delimited: Option<DelimitedFormat>,
+        sparql_xml: bool,
+    ) -> Option<Self> {
+        graph
+            .map(Self::Graph)
+            .or(delimited.map(Self::Delimited))
+            .or(sparql_xml.then_some(Self::SparqlXml))
+    }
+
+    fn formatter(self) -> fluree_db_api::FormatterConfig {
+        match self {
+            Self::Delimited(fmt) => fmt.formatter(),
+            Self::SparqlXml => fluree_db_api::FormatterConfig::sparql_xml(),
+            Self::Graph(fmt) => fmt.formatter(),
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Delimited(fmt) => fmt.content_type(),
+            Self::SparqlXml => SPARQL_RESULTS_XML,
+            Self::Graph(fmt) => fmt.content_type(),
+        }
+    }
+
+    /// The format's name, for logs.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Delimited(fmt) => fmt.name(),
+            Self::SparqlXml => "sparql-xml",
+            Self::Graph(fmt) => fmt.name(),
+        }
+    }
+}
+
+/// A solution-table format (CSV/TSV, SPARQL Results XML) asked of a SPARQL
+/// CONSTRUCT/DESCRIBE, whose graph has no such form: a `406`, before the
+/// query runs, rather than malformed rows or the formatter's `400` (issue
+/// #1274). Tracked or not.
+fn refuse_table_format_for_graph_query(
+    ast: Option<&fluree_db_sparql::ast::SparqlAst>,
+    format: Option<TextFormat>,
+) -> Result<()> {
+    if !is_graph_query(ast) {
+        return Ok(());
+    }
+    let name = match format {
+        Some(TextFormat::Delimited(fmt)) => fmt.name().to_uppercase(),
+        Some(TextFormat::SparqlXml) => "SPARQL Results XML".to_string(),
+        Some(TextFormat::Graph(_)) | None => return Ok(()),
+    };
+    Err(ServerError::not_acceptable(format!(
+        "{name} is only available for SPARQL SELECT/ASK queries; \
+         CONSTRUCT/DESCRIBE return a graph (use the default JSON-LD, \
+         Turtle, N-Triples or RDF/XML)"
+    )))
+}
+
+/// A tracked query's answer in a text format: the text the untracked request
+/// gets, with the tally in the `x-fdb-*` headers (a text format has no
+/// envelope to carry it) and `extra`.
+fn tracked_text_response(
+    answer: fluree_db_api::Result<fluree_db_api::TrackedText>,
+    format: TextFormat,
+    extra: HeaderMap,
+    span: &tracing::Span,
+    error_code: &'static str,
+) -> Result<Response> {
+    let answer = answer.map_err(|e| {
+        let server_error = ServerError::Api(e);
+        set_span_error_code(span, error_code);
+        tracing::error!(error = %server_error, format = format.label(), "tracked query failed");
+        server_error
+    })?;
+    record_tracker_fields(span, answer.tally());
+    tracing::info!(
+        status = "success",
+        tracked = true,
+        format = format.label(),
+        time = ?answer.tally().and_then(|t| t.time.as_deref()),
+        fuel = answer.tally().and_then(|t| t.fuel)
+    );
+    let mut headers = answer.tally().map(tracking_headers).unwrap_or_default();
+    headers.extend(extra);
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(format.content_type()),
+    );
+    Ok((headers, answer.into_text().into_bytes()).into_response())
+}
+
+/// Record a tracked query's time and fuel on its execution span.
+fn record_tracker_fields(span: &tracing::Span, tally: Option<&TrackingTally>) {
+    let Some(tally) = tally else { return };
+    if let Some(ref time) = tally.time {
+        span.record("tracker_time", time.as_str());
+    }
+    if let Some(fuel) = tally.fuel {
+        span.record("tracker_fuel", fuel);
+    }
 }
 
 /// Check if the client requested a delimited format (TSV or CSV).
@@ -3038,13 +3203,34 @@ fn wants_delimited(headers: &FlureeHeaders) -> Option<DelimitedFormat> {
     }
 }
 
+/// `result` as TSV/CSV bytes, held to the response-size limit.
+fn delimited_bytes(
+    result: &fluree_db_api::QueryResult,
+    graph: &GraphDb,
+    format: DelimitedFormat,
+    options: &QueryExecutionOptions,
+) -> Result<Vec<u8>> {
+    result
+        .to_delimited_bytes_within(&graph.snapshot, &format.formatter(), options)
+        .map_err(|e| match e {
+            fluree_db_api::FormatError::ResponseTooLarge { .. } => {
+                ServerError::Api(ApiError::Format(e))
+            }
+            e => ServerError::internal(format!(
+                "{} formatting error: {}",
+                format.name().to_uppercase(),
+                e
+            )),
+        })
+}
+
 /// Build an HTTP response with delimited body and appropriate Content-Type.
 fn delimited_response(bytes: Vec<u8>, format: DelimitedFormat) -> Response {
-    let content_type = match format {
-        DelimitedFormat::Tsv => "text/tab-separated-values; charset=utf-8",
-        DelimitedFormat::Csv => "text/csv; charset=utf-8",
-    };
-    ([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response()
+    (
+        [(axum::http::header::CONTENT_TYPE, format.content_type())],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn execute_query(
@@ -3062,215 +3248,210 @@ async fn execute_query(
         tracker_fuel = tracing::field::Empty,
     );
     async move {
-    let span = tracing::Span::current();
+        let span = tracing::Span::current();
 
-    // Check for history query: explicit "to" key indicates history mode
-    // History queries must go through the dataset/connection path for correct index selection
-    if query_json.get("to").is_some() {
-        if let Some(fmt) = delimited {
-            return Err(ServerError::not_acceptable(format!(
-                "{} format not supported for history queries",
-                fmt.name().to_uppercase()
-            )));
-        }
-        return execute_history_query(state, ledger_id, query_json, &span).await;
-    }
-
-    // Check for dataset features (fromNamed, from array, from object with graph/alias/time)
-    // These require the connection execution path for proper dataset handling
-    if requires_dataset_features(query_json) {
-        if let Some(fmt) = delimited {
-            return Err(ServerError::not_acceptable(format!(
-                "{} format not supported for dataset queries",
-                fmt.name().to_uppercase()
-            )));
-        }
-        return execute_dataset_query(state, ledger_id, query_json, &span).await;
-    }
-
-    // If identity-based policy enforcement is requested (opts.identity or opts.policy-class),
-    // route through the connection path which performs policy lookup and enforcement.
-    // The simple GraphDb path does not read opts.identity.
-    if has_policy_opts(query_json) {
-        if let Some(fmt) = delimited {
-            return Err(ServerError::not_acceptable(format!(
-                "{} format not supported for identity-scoped queries",
-                fmt.name().to_uppercase()
-            )));
-        }
-        return execute_dataset_query(state, ledger_id, query_json, &span)
-            .await
-            .map(IntoResponse::into_response);
-    }
-
-    // Load the cached ledger, refreshed against a peer's watermark.
-    // The alias may name a mapped graph source (Iceberg, R2RML, SQL, Delta)
-    // rather than a ledger; that resolves through the connection/dataset path,
-    // which queries it via its source engine instead of loading a ledger
-    // (#1369). Resolving a source no query reads as a graph (an index, an
-    // unmapped one, one this build has no reader for) is refused with its
-    // typed error.
-    let ledger = match load_ledger_or_missing(state, ledger_id, &span).await {
-        Ok(l) => l,
-        Err(e) => {
-            // Non-not-found errors (real load failures) propagate unchanged.
-            if !matches!(&e, ServerError::Api(api) if api.is_not_found()) {
-                return Err(e);
+        // Check for history query: explicit "to" key indicates history mode
+        // History queries must go through the dataset/connection path for correct index selection
+        if query_json.get("to").is_some() {
+            if let Some(fmt) = delimited {
+                return Err(ServerError::not_acceptable(format!(
+                    "{} format not supported for history queries",
+                    fmt.name().to_uppercase()
+                )));
             }
-            // The alias may name a mapped graph source rather than a ledger. A
-            // registered one runs through the dataset path (queried via its
-            // source engine), and resolving one no query reads as a graph is
-            // refused with its typed error; a delimited format on a real
-            // source gets the explicit format error (matching the SPARQL
-            // handler). A genuinely-missing ledger returns a clean NotFound
-            // (404 + NotFound span) instead of being misreported by that path.
-            if state.fluree.is_graph_source(ledger_id).await? {
-                if let Some(fmt) = delimited {
-                    return Err(ServerError::not_acceptable(format!(
-                        "{} format not supported for graph source queries",
-                        fmt.name().to_uppercase()
-                    )));
+            return execute_history_query(state, ledger_id, query_json, &span).await;
+        }
+
+        // Check for dataset features (fromNamed, from array, from object with graph/alias/time)
+        // These require the connection execution path for proper dataset handling
+        if requires_dataset_features(query_json) {
+            if let Some(fmt) = delimited {
+                return Err(ServerError::not_acceptable(format!(
+                    "{} format not supported for dataset queries",
+                    fmt.name().to_uppercase()
+                )));
+            }
+            return execute_dataset_query(state, ledger_id, query_json, &span).await;
+        }
+
+        // If identity-based policy enforcement is requested (opts.identity or opts.policy-class),
+        // route through the connection path which performs policy lookup and enforcement.
+        // The simple GraphDb path does not read opts.identity.
+        if has_policy_opts(query_json) {
+            if let Some(fmt) = delimited {
+                return Err(ServerError::not_acceptable(format!(
+                    "{} format not supported for identity-scoped queries",
+                    fmt.name().to_uppercase()
+                )));
+            }
+            return execute_dataset_query(state, ledger_id, query_json, &span)
+                .await
+                .map(IntoResponse::into_response);
+        }
+
+        // Load the cached ledger, refreshed against a peer's watermark.
+        // The alias may name a mapped graph source (Iceberg, R2RML, SQL, Delta)
+        // rather than a ledger; that resolves through the connection/dataset path,
+        // which queries it via its source engine instead of loading a ledger
+        // (#1369). Resolving a source no query reads as a graph (an index, an
+        // unmapped one, one this build has no reader for) is refused with its
+        // typed error.
+        let ledger = match load_ledger_or_missing(state, ledger_id, &span).await {
+            Ok(l) => l,
+            Err(e) => {
+                // Non-not-found errors (real load failures) propagate unchanged.
+                if !matches!(&e, ServerError::Api(api) if api.is_not_found()) {
+                    return Err(e);
                 }
-                return execute_dataset_query(state, ledger_id, query_json, &span).await;
+                // The alias may name a mapped graph source rather than a ledger. A
+                // registered one runs through the dataset path (queried via its
+                // source engine), and resolving one no query reads as a graph is
+                // refused with its typed error; a delimited format on a real
+                // source gets the explicit format error (matching the SPARQL
+                // handler). A genuinely-missing ledger returns a clean NotFound
+                // (404 + NotFound span) instead of being misreported by that path.
+                if state.fluree.is_graph_source(ledger_id).await? {
+                    if let Some(fmt) = delimited {
+                        return Err(ServerError::not_acceptable(format!(
+                            "{} format not supported for graph source queries",
+                            fmt.name().to_uppercase()
+                        )));
+                    }
+                    return execute_dataset_query(state, ledger_id, query_json, &span).await;
+                }
+                report_missing_ledger(&span, &e);
+                return Err(ServerError::Api(ApiError::NotFound(ledger_id.to_string())));
             }
-            report_missing_ledger(&span, &e);
-            return Err(ServerError::Api(ApiError::NotFound(ledger_id.to_string())));
-        }
-    };
-    let graph = state.fluree.wrap_policy_defaults(GraphDb::from_ledger_state(&ledger)).await?;
-    let fluree = &state.fluree;
+        };
+        let graph = state
+            .fluree
+            .wrap_policy_defaults(GraphDb::from_ledger_state(&ledger))
+            .await?;
+        let fluree = &state.fluree;
 
-    // Check if tracking is requested
-    if has_tracking_opts(query_json) {
-        if let Some(fmt) = delimited {
-            return Err(ServerError::not_acceptable(format!(
-                "{} format not supported for tracked queries",
-                fmt.name().to_uppercase()
-            )));
+        // Check if tracking is requested
+        if has_tracking_opts(query_json) {
+            // CSV/TSV: the text an untracked request gets, with the tally in
+            // the headers.
+            if let Some(fmt) = delimited {
+                let answer = graph
+                    .query(fluree.as_ref())
+                    .jsonld(query_json)
+                    .format(fmt.formatter())
+                    .execution_options(query_execution_options(state))
+                    .execute_tracked_string()
+                    .await;
+                return tracked_text_response(
+                    answer,
+                    TextFormat::Delimited(fmt),
+                    HeaderMap::new(),
+                    &span,
+                    "error:InvalidQuery",
+                );
+            }
+            // Execute tracked query via builder
+            let response = match graph
+                .query(fluree.as_ref())
+                .jsonld(query_json)
+                .execution_options(query_execution_options(state))
+                .execute_tracked_json()
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => {
+                    let server_error = ServerError::Api(e);
+                    set_span_error_code(&span, "error:InvalidQuery");
+                    tracing::error!(error = %server_error, "tracked query failed");
+                    return Err(server_error);
+                }
+            };
+
+            // Record tracker fields on the execution span
+            record_tracker_fields(&span, response.tally());
+            tracing::info!(
+                status = "success",
+                tracked = true,
+                time = ?response.tally().and_then(|t| t.time.as_deref()),
+                fuel = response.tally().and_then(|t| t.fuel)
+            );
+            return tracked_json_response(response, HeaderMap::new());
         }
-        // Execute tracked query via builder
-        let response = match graph
+
+        // Delimited fast path: execute raw query and format as TSV/CSV bytes
+        if let Some(fmt) = delimited {
+            let options = query_execution_options(state);
+            let result = graph
+                .query(fluree.as_ref())
+                .jsonld(query_json)
+                .execution_options(options.clone())
+                .execute()
+                .await
+                .map_err(|e| {
+                    let server_error = ServerError::Api(e);
+                    set_span_error_code(&span, "error:InvalidQuery");
+                    tracing::error!(error = %server_error, "query execution failed");
+                    server_error
+                })?;
+
+            let row_count = result.row_count();
+            let bytes = delimited_bytes(&result, &graph, fmt, &options)?;
+
+            tracing::info!(status = "success", format = fmt.name(), row_count);
+            return Ok(delimited_response(bytes, fmt));
+        }
+
+        if fluree_db_api::jsonld_requests_result_cache(query_json) {
+            let outcome = fluree_db_api::ResultCacheOutcome::new();
+            let body = graph
+                .query(fluree.as_ref())
+                .jsonld(query_json)
+                .execution_options(query_execution_options(state))
+                .result_cache(&outcome)
+                .execute_formatted_json_bytes()
+                .await
+                .map_err(|e| {
+                    let server_error = ServerError::Api(e);
+                    set_span_error_code(&span, "error:InvalidQuery");
+                    tracing::error!(error = %server_error, "query execution failed");
+                    server_error
+                })?;
+            tracing::info!(status = "success", tracked = false, cache = ?outcome.status());
+            let response = (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response();
+            return Ok(with_result_cache_header(response, Some(&outcome)));
+        }
+
+        // Execute query via builder - formatted JSON-LD output
+        let body = match graph
             .query(fluree.as_ref())
             .jsonld(query_json)
             .execution_options(query_execution_options(state))
-            .execute_tracked()
+            .execute_formatted_json_bytes()
             .await
         {
-            Ok(response) => response,
+            Ok(body) => {
+                tracing::info!(
+                    status = "success",
+                    tracked = false,
+                    response_bytes = body.len()
+                );
+                body
+            }
             Err(e) => {
-                // TrackedErrorResponse has status and error fields
-                let server_error =
-                    ServerError::Api(fluree_db_api::ApiError::http(e.status, e.error));
+                let server_error = ServerError::Api(e);
                 set_span_error_code(&span, "error:InvalidQuery");
-                tracing::error!(error = %server_error, "tracked query failed");
+                tracing::error!(error = %server_error, "query execution failed");
                 return Err(server_error);
             }
         };
-
-        // Record tracker fields on the execution span
-        if let Some(ref time) = response.time {
-            span.record("tracker_time", time.as_str());
-        }
-        if let Some(fuel) = response.fuel {
-            span.record("tracker_fuel", fuel);
-        }
-
-        // Extract tracking info for headers
-        let tally = TrackingTally {
-            time: response.time.clone(),
-            fuel: response.fuel,
-            policy: response.policy.clone(),
-            policy_enforcement: response.policy_enforcement.clone(),
-            reasoning: response.reasoning.clone().map(Box::new),
-            sql: response.sql.clone(),
-            sql_elided: response.sql_elided,
-        };
-        let headers = tracking_headers(&tally);
-
-        tracing::info!(status = "success", tracked = true, time = ?response.time, fuel = response.fuel);
-        return Ok((headers, Json(response)).into_response());
-    }
-
-    // Delimited fast path: execute raw query and format as TSV/CSV bytes
-    if let Some(fmt) = delimited {
-        let result = graph
-            .query(fluree.as_ref())
-            .jsonld(query_json)
-            .execution_options(query_execution_options(state))
-            .execute()
-            .await
-            .map_err(|e| {
-                let server_error = ServerError::Api(e);
-                set_span_error_code(&span, "error:InvalidQuery");
-                tracing::error!(error = %server_error, "query execution failed");
-                server_error
-            })?;
-
-        let row_count = result.row_count();
-        let bytes = match fmt {
-            DelimitedFormat::Tsv => result.to_tsv_bytes(&graph.snapshot),
-            DelimitedFormat::Csv => result.to_csv_bytes(&graph.snapshot),
-        }
-        .map_err(|e| {
-            ServerError::internal(format!(
-                "{} formatting error: {}",
-                fmt.name().to_uppercase(),
-                e
-            ))
-        })?;
-
-        tracing::info!(status = "success", format = fmt.name(), row_count);
-        return Ok(delimited_response(bytes, fmt));
-    }
-
-    if fluree_db_api::jsonld_requests_result_cache(query_json) {
-        let outcome = fluree_db_api::ResultCacheOutcome::new();
-        let body = graph
-            .query(fluree.as_ref())
-            .jsonld(query_json)
-            .execution_options(query_execution_options(state))
-            .result_cache(&outcome)
-            .execute_formatted_json_bytes()
-            .await
-            .map_err(|e| {
-                let server_error = ServerError::Api(e);
-                set_span_error_code(&span, "error:InvalidQuery");
-                tracing::error!(error = %server_error, "query execution failed");
-                server_error
-            })?;
-        tracing::info!(status = "success", tracked = false, cache = ?outcome.status());
-        let response = (
+        Ok((
             [(axum::http::header::CONTENT_TYPE, "application/json")],
             body,
         )
-            .into_response();
-        return Ok(with_result_cache_header(response, Some(&outcome)));
-    }
-
-    // Execute query via builder - formatted JSON-LD output
-    let result = match graph
-        .query(fluree.as_ref())
-        .jsonld(query_json)
-        .execution_options(query_execution_options(state))
-        .execute_formatted()
-        .await
-    {
-        Ok(result) => {
-            tracing::info!(
-                status = "success",
-                tracked = false,
-                result_count = result.as_array().map(std::vec::Vec::len).unwrap_or(0)
-            );
-            result
-        }
-        Err(e) => {
-            let server_error = ServerError::Api(e);
-            set_span_error_code(&span, "error:InvalidQuery");
-            tracing::error!(error = %server_error, "query execution failed");
-            return Err(server_error);
-        }
-    };
-    Ok((HeaderMap::new(), Json(result)).into_response())
+            .into_response())
     }
     .instrument(span)
     .await
@@ -3639,14 +3820,10 @@ async fn execute_cypher_ledger(
         state.fluree.wrap_policy_defaults(view).await?
     };
 
+    let options = query_execution_options(state);
     let result = state
         .fluree
-        .query_cypher_with_options(
-            &view,
-            &cypher,
-            params.as_ref(),
-            &query_execution_options(state),
-        )
+        .query_cypher_with_options(&view, &cypher, params.as_ref(), &options)
         .await
         .map_err(|e| {
             set_span_error_code(span, "error:InvalidQuery");
@@ -3671,12 +3848,13 @@ async fn execute_cypher_ledger(
             "application/vnd.fluree.cypher+json; charset=utf-8",
         )
     };
-    tracing::info!(status = "success", query_kind = "cypher");
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, content_type)],
-        Json(json),
-    )
-        .into_response())
+    let body = options.json_text(&json).map_err(ServerError::Api)?;
+    tracing::info!(
+        status = "success",
+        query_kind = "cypher",
+        response_bytes = body.len()
+    );
+    Ok(([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response())
 }
 
 /// The ledger endpoint's SPARQL dataset, policy-wrapped when the request
@@ -3800,6 +3978,39 @@ async fn execute_sparql_ledger(
                 .inspect_err(|_| { set_span_error_code(&span, "error:QueryFailed"); })?;
             let view = attach_default_context_to_graph(state, ledger_id, view, use_default_context)
                 .await?;
+            // Tracked: the tally in the headers of a graph text format, the
+            // tracked response around a JSON answer, as on the other lanes.
+            if headers.has_tracking() {
+                let builder = view
+                    .query(state.fluree.as_ref())
+                    .sparql(sparql)
+                    .tracking(headers.to_tracking_options())
+                    .execution_options(execution());
+                if let Some(fmt) = graph_format {
+                    let answer = builder.format(fmt.formatter()).execute_tracked_string().await;
+                    return tracked_text_response(
+                        answer,
+                        TextFormat::Graph(fmt),
+                        HeaderMap::new(),
+                        &span,
+                        "error:QueryFailed",
+                    );
+                }
+                let response = builder.execute_tracked_json().await.map_err(|e| {
+                    let server_error = ServerError::Api(e);
+                    set_span_error_code(&span, "error:QueryFailed");
+                    tracing::error!(error = %server_error, "tracked identity-scoped SPARQL query failed");
+                    server_error
+                })?;
+                record_tracker_fields(&span, response.tally());
+                tracing::info!(
+                    status = "success",
+                    tracked = true,
+                    time = ?response.tally().and_then(|t| t.time.as_deref()),
+                    fuel = response.tally().and_then(|t| t.fuel)
+                );
+                return tracked_json_response(response, HeaderMap::new());
+            }
             if let Some(fmt) = graph_format {
                 let body = view
                     .query(state.fluree.as_ref())
@@ -3817,20 +4028,16 @@ async fn execute_sparql_ledger(
                 )
                     .into_response());
             }
-            let result = view.query(state.fluree.as_ref())
+            let body = view.query(state.fluree.as_ref())
                 .sparql(sparql)
                 .format(json_fmt_config.clone())
                 .execution_options(execution())
-                .execute_formatted()
+                .execute_formatted_json_bytes()
                 .await
                 .inspect_err(|_| {
                     set_span_error_code(&span, "error:QueryFailed");
                 })?;
-            return Ok((
-                [(axum::http::header::CONTENT_TYPE, json_content_type)],
-                Json(result),
-            )
-                .into_response());
+            return Ok(([(axum::http::header::CONTENT_TYPE, json_content_type)], body).into_response());
         }
 
         // Ledger-scoped SPARQL with dataset clauses (FROM/FROM NAMED) or a pinned
@@ -3887,69 +4094,54 @@ async fn execute_sparql_ledger(
             let default_context_ledger =
                 (use_default_context && dc.is_none()).then_some(ledger_id);
 
+            let text_format = TextFormat::negotiated(graph_format, None, wants_sparql_xml);
+            refuse_table_format_for_graph_query(parsed.ast(), text_format)?;
+
             // Tracked dataset query: if tracking headers are present, use tracked path
             if headers.has_tracking() {
-                if wants_sparql_xml {
-                    return Err(ServerError::not_acceptable(
-                        "SPARQL Results XML is not supported for tracked queries".to_string(),
-                    ));
-                }
-                if let Some(fmt) = graph_format {
-                    return Err(ServerError::not_acceptable(format!(
-                        "{} is not supported for tracked queries",
-                        fmt.name()
-                    )));
-                }
                 let tracking_opts = headers.to_tracking_options();
                 let dataset =
                     ledger_dataset_view(state, &spec, &qc_opts, default_context_ledger).await?;
-                let response = dataset
+                let builder = dataset
                     .query(state.fluree.as_ref())
                     .sparql(sparql)
                     .tracking(tracking_opts)
-                    .execution_options(execution())
-                    .execute_tracked()
-                    .await;
+                    .execution_options(execution());
+                // SPARQL Results XML, Turtle, N-Triples, ...: the text an
+                // untracked request gets, with the tally in the headers.
+                if let Some(text) = text_format {
+                    let answer = builder.format(text.formatter()).execute_tracked_string().await;
+                    return tracked_text_response(
+                        answer,
+                        text,
+                        warn_headers,
+                        &span,
+                        "error:QueryFailed",
+                    );
+                }
+                let response = builder.execute_tracked_json().await;
                 let response = match response {
                     Ok(r) => r,
                     Err(e) => {
-                        let server_error =
-                            ServerError::Api(fluree_db_api::ApiError::http(e.status, e.error));
+                        let server_error = ServerError::Api(e);
                         set_span_error_code(&span, "error:QueryFailed");
                         tracing::error!(error = %server_error, "tracked SPARQL dataset query failed");
                         return Err(server_error);
                     }
                 };
 
-                let tally = TrackingTally {
-                    time: response.time.clone(),
-                    fuel: response.fuel,
-                    policy: response.policy.clone(),
-                    policy_enforcement: response.policy_enforcement.clone(),
-                    reasoning: response.reasoning.clone().map(Box::new),
-                    sql: response.sql.clone(),
-                    sql_elided: response.sql_elided,
-                };
-                let mut headers = tracking_headers(&tally);
-                headers.extend(warn_headers);
-
-                tracing::info!(status = "success", tracked = true, time = ?response.time, fuel = response.fuel);
-                return Ok((headers, Json(response)).into_response());
+                tracing::info!(
+                    status = "success",
+                    tracked = true,
+                    time = ?response.tally().and_then(|t| t.time.as_deref()),
+                    fuel = response.tally().and_then(|t| t.fuel)
+                );
+                return tracked_json_response(response, warn_headers);
             }
 
-            // SPARQL Results XML: execute and format as XML string (SELECT/ASK only)
+            // SPARQL Results XML: execute and format as XML string (SELECT/ASK
+            // only; a CONSTRUCT/DESCRIBE was refused above).
             if wants_sparql_xml {
-                // SPARQL Results XML serializes a solution table, not a graph;
-                // reject CONSTRUCT/DESCRIBE here (406) instead of executing and
-                // surfacing the formatter's 400 (issue #1274).
-                if is_graph_query(parsed.ast()) {
-                    return Err(ServerError::not_acceptable(
-                        "SPARQL Results XML is only available for SPARQL SELECT/ASK queries; \
-                         CONSTRUCT/DESCRIBE return a graph (use the default JSON-LD, \
-                         Turtle, N-Triples or RDF/XML)"
-                            .to_string(),
-                    ));
-                }
                 let dataset =
                     ledger_dataset_view(state, &spec, &qc_opts, default_context_ledger).await?;
                 let xml = dataset
@@ -3960,10 +4152,9 @@ async fn execute_sparql_ledger(
                     .execute_formatted_string()
                     .await
                     .map_err(ServerError::Api)?;
-                let content_type = "application/sparql-results+xml; charset=utf-8";
                 return Ok((
                     warn_headers,
-                    [(axum::http::header::CONTENT_TYPE, content_type)],
+                    [(axum::http::header::CONTENT_TYPE, SPARQL_RESULTS_XML)],
                     xml.into_bytes(),
                 )
                     .into_response());
@@ -4013,38 +4204,38 @@ async fn execute_sparql_ledger(
                 }
                 let dataset =
                     ledger_dataset_view(state, &spec, &qc_opts, default_context_ledger).await?;
-                let result = dataset
+                let body = dataset
                     .query(state.fluree.as_ref())
                     .sparql(sparql)
                     .format(config)
                     .execution_options(execution())
-                    .execute_formatted()
+                    .execute_formatted_json_bytes()
                     .await
                     .map_err(ServerError::Api)?;
                 let content_type = "application/vnd.fluree.agent+json; charset=utf-8";
                 return Ok((
                     warn_headers,
                     [(axum::http::header::CONTENT_TYPE, content_type)],
-                    Json(result),
+                    body,
                 )
                     .into_response());
             }
 
             let dataset =
                 ledger_dataset_view(state, &spec, &qc_opts, default_context_ledger).await?;
-            let result = dataset
+            let body = dataset
                 .query(state.fluree.as_ref())
                 .sparql(sparql)
                 .format(json_fmt_config.clone())
                 .execution_options(execution())
-                .execute_formatted()
+                .execute_formatted_json_bytes()
                 .await
                 .map_err(ServerError::Api)?;
 
             return Ok((
                 warn_headers,
                 [(axum::http::header::CONTENT_TYPE, json_content_type)],
-                Json(result),
+                body,
             )
                 .into_response());
         }
@@ -4078,23 +4269,53 @@ async fn execute_sparql_ledger(
                             fmt.name().to_uppercase()
                         )));
                     }
-                    let result = state
+                    // Tracked: the tracked response and its `x-fdb-*` headers,
+                    // as on a ledger's lanes.
+                    if headers.has_tracking() {
+                        let response = state
+                            .fluree
+                            .graph(ledger_id)
+                            .query()
+                            .sparql(sparql)
+                            .tracking(headers.to_tracking_options())
+                            .execution_options(execution())
+                            .execute_tracked_json()
+                            .await
+                            .map_err(|e| {
+                                set_span_error_code(&span, "error:QueryFailed");
+                                ServerError::Api(e)
+                            })?;
+                        record_tracker_fields(&span, response.tally());
+                        tracing::info!(
+                            status = "success",
+                            graph_source = true,
+                            tracked = true,
+                            time = ?response.tally().and_then(|t| t.time.as_deref()),
+                            fuel = response.tally().and_then(|t| t.fuel)
+                        );
+                        return tracked_json_response(response, HeaderMap::new());
+                    }
+                    let body = state
                         .fluree
                         .graph(ledger_id)
                         .query()
                         .sparql(sparql)
                         .format(json_fmt_config.clone())
                         .execution_options(execution())
-                        .execute_formatted()
+                        .execute_formatted_json_bytes()
                         .await
                         .map_err(|e| {
                             set_span_error_code(&span, "error:QueryFailed");
                             ServerError::Api(e)
                         })?;
-                    tracing::info!(status = "success", graph_source = true);
+                    tracing::info!(
+                        status = "success",
+                        graph_source = true,
+                        response_bytes = body.len()
+                    );
                     return Ok((
                         [(axum::http::header::CONTENT_TYPE, json_content_type)],
-                        Json(result),
+                        body,
                     )
                         .into_response());
                 }
@@ -4115,39 +4336,33 @@ async fn execute_sparql_ledger(
             .wants_result_cache()
             .then(fluree_db_api::ResultCacheOutcome::new);
 
+        let text_format = TextFormat::negotiated(graph_format, delimited, wants_sparql_xml);
+        refuse_table_format_for_graph_query(parsed.ast(), text_format)?;
+
         // Tracked SPARQL: if tracking headers are present, use tracked execution path
         if headers.has_tracking() {
-            if wants_sparql_xml {
-                return Err(ServerError::not_acceptable(
-                    "SPARQL Results XML is not supported for tracked queries".to_string(),
-                ));
-            }
-            if let Some(fmt) = graph_format {
-                return Err(ServerError::not_acceptable(format!(
-                    "{} is not supported for tracked queries",
-                    fmt.name()
-                )));
-            }
-            if let Some(fmt) = delimited {
-                return Err(ServerError::not_acceptable(format!(
-                    "{} format not supported for tracked queries",
-                    fmt.name().to_uppercase()
-                )));
-            }
-
             let tracking_opts = headers.to_tracking_options();
-            let response = match graph
+            let builder = graph
                 .query(fluree.as_ref())
                 .sparql(sparql)
                 .tracking(tracking_opts)
-                .execution_options(execution())
-                .execute_tracked()
-                .await
-            {
+                .execution_options(execution());
+            // CSV/TSV, SPARQL Results XML, Turtle, N-Triples, ...: the text an
+            // untracked request gets, with the tally in the headers.
+            if let Some(text) = text_format {
+                let answer = builder.format(text.formatter()).execute_tracked_string().await;
+                return tracked_text_response(
+                    answer,
+                    text,
+                    HeaderMap::new(),
+                    &span,
+                    "error:InvalidQuery",
+                );
+            }
+            let response = match builder.execute_tracked_json().await {
                 Ok(response) => response,
                 Err(e) => {
-                    let server_error =
-                        ServerError::Api(fluree_db_api::ApiError::http(e.status, e.error));
+                    let server_error = ServerError::Api(e);
                     set_span_error_code(&span, "error:InvalidQuery");
                     tracing::error!(error = %server_error, "tracked SPARQL query failed");
                     return Err(server_error);
@@ -4155,45 +4370,24 @@ async fn execute_sparql_ledger(
             };
 
             // Record tracker fields on the execution span
-            if let Some(ref time) = response.time {
-                span.record("tracker_time", time.as_str());
-            }
-            if let Some(fuel) = response.fuel {
-                span.record("tracker_fuel", fuel);
-            }
-
-            let tally = TrackingTally {
-                time: response.time.clone(),
-                fuel: response.fuel,
-                policy: response.policy.clone(),
-                policy_enforcement: response.policy_enforcement.clone(),
-                reasoning: response.reasoning.clone().map(Box::new),
-                sql: response.sql.clone(),
-                sql_elided: response.sql_elided,
-            };
-            let resp_headers = tracking_headers(&tally);
-
-            tracing::info!(status = "success", tracked = true, time = ?response.time, fuel = response.fuel);
-            return Ok((resp_headers, Json(response)).into_response());
+            record_tracker_fields(&span, response.tally());
+            tracing::info!(
+                status = "success",
+                tracked = true,
+                time = ?response.tally().and_then(|t| t.time.as_deref()),
+                fuel = response.tally().and_then(|t| t.fuel)
+            );
+            return tracked_json_response(response, HeaderMap::new());
         }
 
         // Delimited fast path: execute raw query and format as TSV/CSV bytes
+        // (a CONSTRUCT/DESCRIBE was refused above).
         if let Some(fmt) = delimited {
-            // CSV/TSV serialize a solution table; a CONSTRUCT/DESCRIBE graph has
-            // no such form, so reject with 406 rather than producing malformed
-            // rows or a 500 (issue #1274).
-            if is_graph_query(parsed.ast()) {
-                return Err(ServerError::not_acceptable(format!(
-                    "{} is only available for SPARQL SELECT/ASK queries; \
-                     CONSTRUCT/DESCRIBE return a graph (use the default JSON-LD, \
-                     Turtle, N-Triples or RDF/XML)",
-                    fmt.name().to_uppercase()
-                )));
-            }
+            let options = execution();
             let result = graph
                 .query(fluree.as_ref())
                 .sparql(sparql)
-                .execution_options(execution())
+                .execution_options(options.clone())
                 .execute()
                 .await
                 .map_err(|e| {
@@ -4203,34 +4397,15 @@ async fn execute_sparql_ledger(
                 })?;
 
             let row_count = result.row_count();
-            let bytes = match fmt {
-                DelimitedFormat::Tsv => result.to_tsv_bytes(&graph.snapshot),
-                DelimitedFormat::Csv => result.to_csv_bytes(&graph.snapshot),
-            }
-            .map_err(|e| {
-                ServerError::internal(format!(
-                    "{} formatting error: {}",
-                    fmt.name().to_uppercase(),
-                    e
-                ))
-            })?;
+            let bytes = delimited_bytes(&result, &graph, fmt, &options)?;
 
             tracing::info!(status = "success", format = fmt.name(), row_count);
             return Ok(delimited_response(bytes, fmt));
         }
 
-        // SPARQL Results XML: execute and format as XML string (SELECT/ASK only)
+        // SPARQL Results XML: execute and format as XML string (SELECT/ASK
+        // only; a CONSTRUCT/DESCRIBE was refused above).
         if wants_sparql_xml {
-            // Graph queries have no solution-table XML form — reject with 406
-            // rather than executing into the formatter's 400 (issue #1274).
-            if is_graph_query(parsed.ast()) {
-                return Err(ServerError::not_acceptable(
-                    "SPARQL Results XML is only available for SPARQL SELECT/ASK queries; \
-                     CONSTRUCT/DESCRIBE return a graph (use the default JSON-LD, \
-                     Turtle, N-Triples or RDF/XML)"
-                        .to_string(),
-                ));
-            }
             let builder = graph
                 .query(fluree.as_ref())
                 .sparql(sparql)
@@ -4247,9 +4422,8 @@ async fn execute_sparql_ledger(
                     set_span_error_code(&span, "error:QueryFailed");
                 })
                 .map_err(ServerError::Api)?;
-            let content_type = "application/sparql-results+xml; charset=utf-8";
             let response = (
-                [(axum::http::header::CONTENT_TYPE, content_type)],
+                [(axum::http::header::CONTENT_TYPE, SPARQL_RESULTS_XML)],
                 xml.into_bytes(),
             )
                 .into_response();
@@ -4316,13 +4490,13 @@ async fn execute_sparql_ledger(
                 Some(outcome) => builder.result_cache(outcome),
                 None => builder,
             };
-            let result = builder.execute_formatted().await.inspect_err(|_| {
+            let body = builder.execute_formatted_json_bytes().await.inspect_err(|_| {
                 set_span_error_code(&span, "error:QueryFailed");
             })?;
             let content_type = "application/vnd.fluree.agent+json; charset=utf-8";
             let response = (
                 [(axum::http::header::CONTENT_TYPE, content_type)],
-                Json(result),
+                body,
             )
                 .into_response();
             return Ok(with_result_cache_header(response, result_cache.as_ref()));
@@ -4346,21 +4520,17 @@ async fn execute_sparql_ledger(
         }
 
         // Execute SPARQL query via builder - formatted JSON output
-        let result = graph
+        let body = graph
             .query(fluree.as_ref())
             .sparql(sparql)
             .format(json_fmt_config)
             .execution_options(execution())
-            .execute_formatted()
+            .execute_formatted_json_bytes()
             .await
             .inspect_err(|_| {
                 set_span_error_code(&span, "error:QueryFailed");
             })?;
-        Ok((
-            [(axum::http::header::CONTENT_TYPE, json_content_type)],
-            Json(result),
-        )
-            .into_response())
+        Ok(([(axum::http::header::CONTENT_TYPE, json_content_type)], body).into_response())
     }
     .instrument(span)
     .await
@@ -4781,13 +4951,12 @@ async fn execute_history_query(
             .query_from()
             .jsonld(&query)
             .execution_options(query_execution_options(state))
-            .execute_tracked()
+            .execute_tracked_json()
             .await
         {
             Ok(response) => response,
             Err(e) => {
-                let server_error =
-                    ServerError::Api(fluree_db_api::ApiError::http(e.status, e.error));
+                let server_error = ServerError::Api(e);
                 set_span_error_code(span, "error:InvalidQuery");
                 tracing::error!(
                     error = %server_error,
@@ -4799,48 +4968,35 @@ async fn execute_history_query(
         };
 
         // Record tracker fields on the execution span
-        if let Some(ref time) = response.time {
-            span.record("tracker_time", time.as_str());
-        }
-        if let Some(fuel) = response.fuel {
-            span.record("tracker_fuel", fuel);
-        }
-
-        let tally = TrackingTally {
-            time: response.time.clone(),
-            fuel: response.fuel,
-            policy: response.policy.clone(),
-            policy_enforcement: response.policy_enforcement.clone(),
-            reasoning: response.reasoning.clone().map(Box::new),
-            sql: response.sql.clone(),
-            sql_elided: response.sql_elided,
-        };
-        let headers = tracking_headers(&tally);
-
+        record_tracker_fields(span, response.tally());
         tracing::info!(
             status = "success",
             tracked = true,
             query_kind = "history",
-            time = ?response.time,
-            fuel = response.fuel
+            time = ?response.tally().and_then(|t| t.time.as_deref()),
+            fuel = response.tally().and_then(|t| t.fuel)
         );
-        Ok((headers, Json(response)).into_response())
+        tracked_json_response(response, HeaderMap::new())
     } else {
         match state
             .fluree
             .query_from()
             .jsonld(&query)
             .execution_options(query_execution_options(state))
-            .execute_formatted()
+            .execute_formatted_json_bytes()
             .await
         {
-            Ok(result) => {
+            Ok(body) => {
                 tracing::info!(
                     status = "success",
                     query_kind = "history",
-                    result_count = result.as_array().map(std::vec::Vec::len).unwrap_or(0)
+                    response_bytes = body.len()
                 );
-                Ok((HeaderMap::new(), Json(result)).into_response())
+                Ok((
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+                    .into_response())
             }
             Err(e) => {
                 let server_error = ServerError::Api(e);
@@ -4891,7 +5047,7 @@ async fn execute_dataset_query(
     // Delegate the actual execution to the connection-scoped sub-query helper —
     // the same path the multi-query dispatcher uses for each sub-query alias.
     let tracked = has_tracking_opts(&query);
-    let outcome = fluree_db_api::query::multi::run_jsonld_subquery(
+    let outcome = fluree_db_api::query::multi::run_jsonld_subquery_json(
         state.fluree.as_ref(),
         &query,
         None,
@@ -4910,18 +5066,17 @@ async fn execute_dataset_query(
         server_error
     })?;
 
-    if let Some(tally) = outcome.tally {
+    if let Some(tally) = outcome.tally.clone() {
         // Record tracker fields on the execution span (parity with prior behavior).
-        if let Some(ref time) = tally.time {
-            span.record("tracker_time", time.as_str());
-        }
-        if let Some(fuel) = tally.fuel {
-            span.record("tracker_fuel", fuel);
-        }
+        record_tracker_fields(span, Some(&tally));
         let mut headers = tracking_headers(&tally);
         headers.extend(warn_headers);
-        let response =
-            fluree_db_api::TrackedQueryResponse::success(outcome.data, Some(tally.clone()));
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        let (length, body) = json_parts_body(outcome.into_tracked_response_parts()?);
+        headers.extend(length);
         tracing::info!(
             status = "success",
             tracked = true,
@@ -4929,14 +5084,19 @@ async fn execute_dataset_query(
             time = ?tally.time,
             fuel = tally.fuel
         );
-        Ok((headers, Json(response)).into_response())
+        Ok((headers, body).into_response())
     } else {
         tracing::info!(
             status = "success",
             query_kind = "dataset",
-            result_count = outcome.data.as_array().map(std::vec::Vec::len).unwrap_or(0)
+            response_bytes = outcome.text.len()
         );
-        Ok((warn_headers, Json(outcome.data)).into_response())
+        Ok((
+            warn_headers,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            outcome.text,
+        )
+            .into_response())
     }
 }
 
@@ -4944,6 +5104,7 @@ async fn execute_dataset_query(
 // Multi-query envelope handler
 // =============================================================================
 
+use fluree_db_api::query::multi::response::ResponseAssemblyError;
 use fluree_db_api::query::multi::MultiQueryError;
 use fluree_db_api::query::multi::{
     AsOf, EnvelopeLedgers, MultiQueryBounds, MultiQueryRequest, MultiQuerySubquery,
@@ -5027,8 +5188,9 @@ fn collect_multi_query_min_t_requirements(
 /// HTTP status mapping:
 /// - **4xx** — envelope validation failed (bounds violation, asOf
 ///   collision, malformed entry, etc.). No `results` / `errors` keys.
-/// - **5xx** — envelope infra failed (snapshot resolution dies; response
-///   exceeds the size cap during assembly).
+/// - **400** — the response passed its size limit
+///   (`err:db/ResponseTooLarge`).
+/// - **5xx** — envelope infra failed (snapshot resolution dies).
 /// - **200** — anything else, including all-sub-queries-failed. Clients
 ///   branch on `body.status` (`"ok"` | `"partial"` | `"all_failed"`)
 ///   rather than HTTP code for per-alias outcomes.
@@ -5111,7 +5273,7 @@ pub async fn multi_query(
             // with single-query `inject_headers_into_query`.
             envelope = inject_headers_into_envelope(envelope, &headers);
 
-            let bounds = MultiQueryBounds::DEFAULT;
+            let bounds = multi_query_bounds(&state);
 
             // Validation — we re-run it inside the api crate's dispatcher,
             // but pre-validating here gives us the ledgers the envelope reads
@@ -5202,7 +5364,7 @@ pub async fn multi_query(
             if let Some(cfg) = envelope_format {
                 builder = builder.format(cfg);
             }
-            let response = match builder.execute().await {
+            let response = match builder.execute_json().await {
                 Ok(r) => r,
                 Err(MultiQueryError::Validation(err)) => {
                     set_span_error_code(&span, "error:BadRequest");
@@ -5213,8 +5375,14 @@ pub async fn multi_query(
                     tracing::error!(error = %api_err, "multi-query snapshot resolution failed");
                     return Err(ServerError::Api(api_err));
                 }
-                Err(MultiQueryError::ResponseAssembly(err)) => {
+                Err(MultiQueryError::ResponseAssembly(
+                    err @ ResponseAssemblyError::ResponseSizeExceeded { .. },
+                )) => {
                     set_span_error_code(&span, "error:ResponseTooLarge");
+                    return Err(ServerError::ResponseTooLarge(err.to_string()));
+                }
+                Err(MultiQueryError::ResponseAssembly(err)) => {
+                    set_span_error_code(&span, "error:Internal");
                     return Err(ServerError::internal(err.to_string()));
                 }
                 Err(MultiQueryError::EnvelopeRequired) => {
@@ -5236,13 +5404,29 @@ pub async fn multi_query(
                 status = "success",
                 query_kind = "multi",
                 response_status = ?response.status,
+                response_bytes = response.body.len(),
             );
-            Ok((HeaderMap::new(), Json(response)).into_response())
+            let (mut headers, body) = json_parts_body(response.body);
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            Ok((headers, body).into_response())
         }
         .instrument(span)
         .await
     })
     .await
+}
+
+/// The multi-query bounds this server applies: the defaults, with the
+/// response size limit from its configuration (0: none).
+fn multi_query_bounds(state: &AppState) -> MultiQueryBounds {
+    let max = state.config.multi_query_max_response_bytes;
+    MultiQueryBounds {
+        max_response_size_bytes: if max == 0 { usize::MAX } else { max },
+        ..MultiQueryBounds::DEFAULT
+    }
 }
 
 /// Map a validation error to the appropriate `ServerError`, preserving the

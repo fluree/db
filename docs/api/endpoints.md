@@ -1385,6 +1385,12 @@ defaults to SPARQL-results JSON and only switches to JSON-LD when `application/l
 is requested explicitly — a bare `application/json` keeps the SPARQL-results-JSON
 shape — and an `Accept` that admits only graph formats is rejected with `406`.
 
+Tracking (`fluree-track-*`, `fluree-max-fuel`, or the `meta` / `max-fuel` pragmas) does not
+change the negotiation. A tracked request for a JSON format gets the tracked response body; one
+for a text format (Turtle, N-Triples, RDF/XML, TriG, N-Quads, SPARQL-results XML, CSV/TSV) gets
+the same body as an untracked request, with the tally in the
+[tracking headers](headers.md#tracking-headers) alone.
+
 <a name="connection-scoped-sparql-output"></a>
 > **Connection-scoped `POST /query` (SPARQL):** this route returns pre-formatted
 > JSON only. The JSON-family columns above apply (CONSTRUCT/DESCRIBE → JSON-LD;

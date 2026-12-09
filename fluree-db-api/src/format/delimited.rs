@@ -27,7 +27,7 @@
 
 use super::config::{FormatterConfig, OutputFormat};
 use super::iri::{IriCompactor, NodeRef};
-use super::{FormatError, Result};
+use super::{ByteLimit, FormatError, Result};
 use crate::QueryResult;
 use fluree_db_binary_index::BinaryGraphView;
 use fluree_db_core::value_id::ObjKind;
@@ -84,12 +84,12 @@ const ABSOLUTE: bool = true;
 
 /// Format query results as TSV bytes.
 pub fn format_tsv_bytes(result: &QueryResult, snapshot: &LedgerSnapshot) -> Result<Vec<u8>> {
-    format_delimited_bytes(result, snapshot, Delimiter::Tab, ABSOLUTE)
+    format_delimited_bytes(result, snapshot, Delimiter::Tab, ABSOLUTE, ByteLimit::NONE)
 }
 
 /// Format query results as a TSV string.
 pub fn format_tsv(result: &QueryResult, snapshot: &LedgerSnapshot) -> Result<String> {
-    format_delimited(result, snapshot, Delimiter::Tab, ABSOLUTE)
+    format_delimited(result, snapshot, Delimiter::Tab, ABSOLUTE, ByteLimit::NONE)
 }
 
 /// Format TSV with a row limit. Returns `(tsv_bytes, total_row_count)`.
@@ -116,12 +116,24 @@ pub fn format_tsv_limited(
 
 /// Format query results as CSV bytes.
 pub fn format_csv_bytes(result: &QueryResult, snapshot: &LedgerSnapshot) -> Result<Vec<u8>> {
-    format_delimited_bytes(result, snapshot, Delimiter::Comma, ABSOLUTE)
+    format_delimited_bytes(
+        result,
+        snapshot,
+        Delimiter::Comma,
+        ABSOLUTE,
+        ByteLimit::NONE,
+    )
 }
 
 /// Format query results as a CSV string.
 pub fn format_csv(result: &QueryResult, snapshot: &LedgerSnapshot) -> Result<String> {
-    format_delimited(result, snapshot, Delimiter::Comma, ABSOLUTE)
+    format_delimited(
+        result,
+        snapshot,
+        Delimiter::Comma,
+        ABSOLUTE,
+        ByteLimit::NONE,
+    )
 }
 
 /// Format CSV with a row limit. Returns `(csv_bytes, total_row_count)`.
@@ -157,7 +169,13 @@ pub fn format_bytes(
     delimiter: Delimiter,
     config: &FormatterConfig,
 ) -> Result<Vec<u8>> {
-    format_delimited_bytes(result, snapshot, delimiter, config.absolute_iris)
+    format_delimited_bytes(
+        result,
+        snapshot,
+        delimiter,
+        config.absolute_iris,
+        ByteLimit::NONE,
+    )
 }
 
 /// Format query results as a delimited string, taking both the delimiter and
@@ -168,12 +186,22 @@ pub fn format_string_for(
     snapshot: &LedgerSnapshot,
     config: &FormatterConfig,
 ) -> Result<String> {
+    format_string_capped(result, snapshot, config, ByteLimit::NONE)
+}
+
+/// [`format_string_for`], stopping as soon as the text passes `limit`.
+pub(crate) fn format_string_capped(
+    result: &QueryResult,
+    snapshot: &LedgerSnapshot,
+    config: &FormatterConfig,
+    limit: ByteLimit,
+) -> Result<String> {
     // Rows reach the dictionaries in order; reuse the units they land in.
     let _units = fluree_db_binary_index::UnitMemoScope::enter();
     let delimiter = Delimiter::from_format(config.format).ok_or_else(|| {
         FormatError::InvalidBinding(format!("{:?} is not a delimited format", config.format))
     })?;
-    format_delimited(result, snapshot, delimiter, config.absolute_iris)
+    format_delimited(result, snapshot, delimiter, config.absolute_iris, limit)
 }
 
 /// Row-limited [`format_bytes`], as a string. Returns `(text, total_row_count)`.
@@ -196,18 +224,22 @@ fn format_delimited_bytes(
     snapshot: &LedgerSnapshot,
     delimiter: Delimiter,
     absolute_iris: bool,
+    bytes: ByteLimit,
 ) -> Result<Vec<u8>> {
     reject_non_tabular(result, delimiter)?;
 
-    let compactor = IriCompactor::new(snapshot.shared_namespaces(), &result.context)
-        .with_absolute_iris(absolute_iris);
+    let compactor = IriCompactor::new(
+        read_snapshot(result, snapshot).shared_namespaces(),
+        &result.context,
+    )
+    .with_absolute_iris(absolute_iris);
     let gv = result.binary_graph.as_ref();
     let select_vars = resolve_select_vars(result);
 
     let est_size = (result.row_count() + 1)
         .saturating_mul(select_vars.len())
         .saturating_mul(80);
-    let mut out = Vec::with_capacity(est_size);
+    let mut out = Vec::with_capacity(bytes.capacity(est_size));
 
     write_header(&mut out, result, &select_vars, delimiter);
     out.push(b'\n');
@@ -220,6 +252,7 @@ fn format_delimited_bytes(
         gv,
         delimiter,
         None,
+        bytes,
     )?;
 
     Ok(out)
@@ -230,8 +263,9 @@ fn format_delimited(
     snapshot: &LedgerSnapshot,
     delimiter: Delimiter,
     absolute_iris: bool,
+    limit: ByteLimit,
 ) -> Result<String> {
-    let bytes = format_delimited_bytes(result, snapshot, delimiter, absolute_iris)?;
+    let bytes = format_delimited_bytes(result, snapshot, delimiter, absolute_iris, limit)?;
     #[cfg(debug_assertions)]
     {
         Ok(String::from_utf8(bytes).expect("delimited output should always be valid UTF-8"))
@@ -255,8 +289,11 @@ fn format_delimited_bytes_limited(
 ) -> Result<(Vec<u8>, usize)> {
     reject_non_tabular(result, delimiter)?;
 
-    let compactor = IriCompactor::new(snapshot.shared_namespaces(), &result.context)
-        .with_absolute_iris(absolute_iris);
+    let compactor = IriCompactor::new(
+        read_snapshot(result, snapshot).shared_namespaces(),
+        &result.context,
+    )
+    .with_absolute_iris(absolute_iris);
     let gv = result.binary_graph.as_ref();
     let select_vars = resolve_select_vars(result);
     let total = result.row_count();
@@ -277,6 +314,7 @@ fn format_delimited_bytes_limited(
         gv,
         delimiter,
         Some(limit),
+        ByteLimit::NONE,
     )?;
 
     Ok((out, total))
@@ -301,6 +339,15 @@ fn format_delimited_limited(
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
+
+/// The snapshot `result` was read from: its read view's, when it carries one,
+/// as every other formatter reads it.
+fn read_snapshot<'a>(result: &'a QueryResult, snapshot: &'a LedgerSnapshot) -> &'a LedgerSnapshot {
+    result
+        .read_view
+        .as_ref()
+        .map_or(snapshot, |v| v.snapshot.as_ref())
+}
 
 /// Reject non-tabular results (CONSTRUCT, hydration).
 fn reject_non_tabular(result: &QueryResult, delimiter: Delimiter) -> Result<()> {
@@ -350,6 +397,7 @@ fn write_data_rows(
     gv: Option<&BinaryGraphView>,
     delimiter: Delimiter,
     limit: Option<usize>,
+    bytes: ByteLimit,
 ) -> Result<()> {
     let max_rows = limit.unwrap_or(usize::MAX);
     let mut emitted = 0usize;
@@ -383,6 +431,7 @@ fn write_data_rows(
                 flush_cell(out, &cell_buf, delimiter);
             }
             out.push(b'\n');
+            bytes.check(out.len())?;
 
             emitted += 1;
             if emitted >= max_rows || select_one {

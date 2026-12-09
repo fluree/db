@@ -1003,6 +1003,47 @@ The server authorizes the ledger a `rulesFrom` names as it authorizes a ledger i
 
 Rust API: `ReasoningModes` gains `rules_from: Option<RulesFrom>`, and `ImportedRules` gains `origin: ImportOrigin` (`RulesSource`, beside the ledger's own stored rules, or `RulesFrom`, in place of them); `load_rule_set` reads no stored rules of the queried ledger for the latter. `fluree_db_query::parse::options::REASONING_KEYS` includes `rulesFrom`. `fluree_db_api::jsonld_read_ledgers`, `sparql_read_ledgers` and `parsed_sparql_read_ledgers` return every ledger a request reads (its dataset's and the `rulesFrom` ledger), and the `*_ledgers_beyond_dataset` functions those outside its dataset, for a host that authorizes them before running it; `EnvelopeLedgers` gains `beyond_datasets` and `read()`. `fluree_db_query::parse::options::parse_rules_from` and `fluree_db_sparql::pragma_rules_from` read a request's `rulesFrom` as the query does.
 
+#### Buffered JSON answers are written as text
+
+Query answers in JSON are written as text as they are formatted instead of being built as a JSON value and then serialized, wherever the two produce the same bytes: non-pretty `SELECT` answers in JSON-LD, SPARQL Results JSON, typed JSON and agent JSON, on every query route, tracked or not, and each sub-query of a [multi-query](../api/multi-query.md). Ask, `CONSTRUCT` / `DESCRIBE`, `selectOne`, hydration and Cypher JSON answers are still built as a value first. Response bodies are byte-identical, but:
+
+- A tracked response and a multi-query envelope are sent in several pieces, with the same `Content-Length` as before.
+- The server's success log lines for JSON-LD, SPARQL, history and dataset queries report `response_bytes`, the size of the body, where they reported `result_count`. Log pipelines that read that field need the new one. TSV and CSV lines keep `row_count`.
+
+#### A response-size limit for buffered answers (off by default)
+
+`--max-response-bytes` (`FLUREE_MAX_RESPONSE_BYTES`) refuses a buffered query answer as soon as its text passes the limit while it is written: `400` with `"@type": "err:db/ResponseTooLarge"`, and the advice to page or to use the streaming endpoint. It is unset by default, so nothing changes until it is set. Rust embedders set the same limit with `QueryExecutionOptions::with_max_response_bytes`. Terminals that write bytes or text honour it; `execute_formatted` and `execute_tracked` return a value, write no text, and do not. `FormatError` has the new variant `ResponseTooLarge`, which an exhaustive match must handle. See [Response Size Limit](../operations/configuration.md#response-size-limit) and [Errors](../api/errors.md).
+
+#### A multi-query envelope past its size limit answers 400
+
+A multi-query response larger than its 64 MiB limit was answered `500`. It is now `400` with `"@type": "err:db/ResponseTooLarge"`, the same code and status as a single answer past the response-size limit. The limit is configurable with `--multi-query-max-response-bytes`, and is held exactly, against the response as it is written; it was approximate, and did not count the `tracking` and `meta` members. A sub-query whose own result is past the limit is still reported in `errors` with the code `response_too_large`, with a message that names the limit. Once the finished results pass the limit, the sub-queries still running are stopped rather than run to completion. Rust: `ResponseAssemblyError` has the new variant `Json`.
+
+#### `execute_formatted_string` writes the W3C result profile (fix)
+
+The string terminal (and the server's ledger-scoped SPARQL Results XML responses, which use it) wrote two things the value path does not: in SPARQL Results JSON it wrote the query's compact IRIs (`ex:a`) where the format calls for absolute ones, and in SPARQL Results XML it omitted the datatype of integers, decimals, doubles, booleans and other inferable values, so `42` came back as `<literal>42</literal>`, which reads as a plain string. Both now match the value path and the synchronous formatter: absolute IRIs, and `datatype` on every literal but `xsd:string` (`with_compact_iris` still opts the JSON format back into compaction). Every string form is also written from the state the query read, as the value path is, whichever view the caller passes. Clients of `Accept: application/sparql-results+xml` see the added `datatype` attributes.
+
+#### A tracked request for a text format answers 200, with the tally in headers
+
+A tracked query (`fluree-track-*` or `fluree-max-fuel` headers, a `# PRAGMA meta` or `max-fuel`, or a JSON-LD query's `opts.meta` or `opts.max-fuel`) that asked for CSV, TSV, SPARQL Results XML, Turtle, N-Triples, RDF/XML, TriG or N-Quads was refused with `406` ("… is not supported for tracked queries"), so a reasoning answer its budget capped could not be told from a complete one in those formats. It is now answered `200` with the body the untracked request gets, byte for byte, and the tally in the `x-fdb-time`, `x-fdb-fuel`, `x-fdb-policy`, `x-fdb-policy-enforcement` and `x-fdb-reasoning` headers. This holds on the ledger-scoped query route (SPARQL, its `FROM` and identity-scoped lanes, and JSON-LD), for JSON-LD on the connection route, for the SPARQL protocol `GET` and for the Graph Store `GET`. Formats a route does not serve untracked are refused as before, with the same `406` tracked or not. A client that relied on the `406` to retry untracked now gets the answer on the first request. See [Tracking and Fuel Limits](../query/tracking-and-fuel.md#text-formats).
+
+Three tracked requests that answered wrongly are fixed with it:
+
+- The ledger route's graph-source lane (a ledger-route alias that names a mapped Iceberg, Delta or SQL source) answered a tracked SPARQL request untracked: the bare result, and no `x-fdb-*` headers. It now gets the tracked response and the headers, as the JSON-LD request already did.
+- The identity-scoped SPARQL lane of the ledger route (a policy selected by `fluree-identity`, `fluree-policy`, `fluree-policy-class` or `fluree-default-allow: false`, with no `FROM` clause and no time pin) ignored tracking: a tracked request got the untracked answer and no `x-fdb-*` headers. It now gets the tracked response, as every other lane does: a JSON answer comes in the tracked response body (`status`, `result`, `fuel`, …) and a graph text format with the tally in the headers. A client that sent tracking headers on this lane and read the bare result must read `result`.
+- A Graph Store `GET` of a named graph with tracking headers answered `500`: its existence probe carries the caller's headers, and its tracked answer was read as a missing boolean. It now answers.
+
+Rust: `ViewQueryBuilder`, `DatasetQueryBuilder` and `FromQueryBuilder` have `execute_tracked_string()`, which returns `TrackedText`: the text `execute_formatted_string()` writes, with the `TrackingTally` beside it. `GraphQueryBuilder` (`fluree.graph(id).query()`) has `execute_tracked_json()`. `execute_tracked()` and `execute_tracked_json()` are unchanged, a `CONSTRUCT` / `DESCRIBE` included (still written as JSON-LD).
+
+#### The streaming `end` record carries the reasoning outcome
+
+A streamed answer whose reasoning budget capped the run carried no sign of it. The `end` record of `/stream/query` now has a `reasoning` block whenever a reasoning mode ran, the block a tracked `/query` response carries: `"capped": true` means the rows streamed may be missing entailments, and a caller under a non-root view policy gets the trimmed block. The field is new; clients that ignore unknown fields are unaffected. When a persisted reasoning index answered the streamed query, the block names it (`reasoning.index`: `indexId`, `generation`, `basisT`, `basisCommit`) as the tracked `/query` response does. Rust: `fluree_db_api::format::ndjson_stream::end_record` takes the reasoning tally as a new last argument. See [Streaming query](../api/streaming-query.md).
+
+#### The CLI tracks CSV and TSV output
+
+`fluree query --track` (and `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`) with `--format csv` or `tsv` was refused as incompatible. It now writes the CSV or TSV the untracked query writes and prints the tally on the stderr footer, locally and against a server (which it asks with the tracking headers and the text `Accept`, and whose `x-fdb-*` headers it reads). Every tracked footer, and the NDJSON stream footer, ends with `reasoning capped (<reason>): results may be incomplete` when a reasoning budget cut the run short. Against a server that answers a tracked text request `406`, the command fails with that error. See [CLI query](../cli/query.md).
+
+Against a server, `--format csv` and `tsv` were refused for a JSON-LD query as SPARQL-only. The CLI now asks the ledger route for the text, tracked or not, as it does for SPARQL. A JSON-LD query with `--at` is still refused, since the server answers a JSON-LD query pinned to a time in JSON only.
+
 ## Supported Data Formats
 
 ### JSON-LD

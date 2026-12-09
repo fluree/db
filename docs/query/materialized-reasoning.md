@@ -208,7 +208,8 @@ answering that instance's queries within that time; one registered through the
 same instance answers at once.
 
 Tracked queries report the index and generation that answered in the
-`reasoning` block (and the `x-fdb-reasoning` header):
+`reasoning` block (and the `x-fdb-reasoning` header), and a streamed query in
+its `end` record's `reasoning` block:
 
 ```json
 "reasoning": {"index": {"indexId": "01JC...", "generation": 4, "basisT": 12, "basisCommit": "bafy..."}}

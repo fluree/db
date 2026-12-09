@@ -375,14 +375,20 @@ async fn query_as_caller(
     .await
 }
 
-/// The boolean of a SPARQL JSON `ASK` result.
+/// The boolean of a SPARQL JSON `ASK` result. The probe carries the caller's
+/// headers, so a request with tracking headers gets it inside a tracked
+/// response, as its `result`.
 async fn ask_answer(response: Response) -> Result<bool> {
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .map_err(|e| ServerError::internal(format!("reading ASK result: {e}")))?;
     serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
-        .and_then(|v| v.get("boolean").and_then(serde_json::Value::as_bool))
+        .and_then(|v| {
+            v.get("boolean")
+                .or_else(|| v.get("result")?.get("boolean"))
+                .and_then(serde_json::Value::as_bool)
+        })
         .ok_or_else(|| ServerError::internal("ASK result has no boolean"))
 }
 
