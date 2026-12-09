@@ -4301,25 +4301,6 @@ fn for_each_blank_written(
     Ok(())
 }
 
-/// Of the blank-node names `names`, those chunk `chunk_idx`'s subject
-/// dictionary holds (see [`for_each_blank_written`]).
-fn blank_nodes_written(
-    vocab_dir: &Path,
-    chunk_idx: usize,
-    names: &std::collections::HashSet<Arc<str>>,
-) -> std::io::Result<std::collections::HashSet<Arc<str>>> {
-    let mut written = std::collections::HashSet::new();
-    for_each_blank_written(vocab_dir, chunk_idx, &mut |suffix| {
-        if let Some(name) = std::str::from_utf8(suffix)
-            .ok()
-            .and_then(|suffix| names.get(suffix))
-        {
-            written.insert(Arc::clone(name));
-        }
-    })?;
-    Ok(written)
-}
-
 /// Import all TTL chunks: parallel parse + serial commit + streaming runs.
 #[allow(clippy::too_many_arguments)]
 async fn run_import_chunks<S>(
@@ -5934,8 +5915,8 @@ where
                 fluree_db_transact::import_sink::ListCarry::of_chunk(base, idx)
             }));
             let (flakes, lists) =
-                fluree_db_transact::import_sink::decide_carried_lists(carries, |chunk, names| {
-                    blank_nodes_written(&vocab_dir, chunk, names)
+                fluree_db_transact::import_sink::decide_carried_lists(carries, |chunk, named| {
+                    for_each_blank_written(&vocab_dir, chunk, named)
                 })
                 .map_err(ImportError::Io)?;
             if !flakes.is_empty() || !lists.is_empty() {

@@ -44,6 +44,7 @@ mod inner {
     use fluree_db_indexer::run_index::spool::{SpoolFileInfo, SpoolWriter};
     use fluree_graph_ir::syntax::reserved_blank_label;
     use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, SinkError, SinkResult, TermId};
+    use rayon::prelude::*;
     use rustc_hash::FxHashMap;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -238,6 +239,52 @@ mod inner {
         xxhash_rust::xxh3::xxh3_64(name)
     }
 
+    /// The blank nodes held triples are about that no chunk of their document
+    /// has ruled out as cells ([`decide_carried_lists`]).
+    struct OpenNodes {
+        names: crate::dense_ids::DenseIds<Arc<str>>,
+        open: Vec<bool>,
+    }
+
+    impl OpenNodes {
+        fn of(flakes: &[Flake]) -> Self {
+            use fluree_vocab::namespaces::BLANK_NODE;
+            let held = crate::dense_ids::for_ranges(flakes.len(), |range| {
+                flakes[range]
+                    .iter()
+                    .filter(|f| f.s.namespace_code == BLANK_NODE)
+                    .map(|f| (name_hash(f.s.name.as_bytes()), &f.s.name))
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+            let names = crate::dense_ids::DenseIds::new(
+                held,
+                |k: &Arc<str>, t: &&Arc<str>| k == *t,
+                |t| Arc::clone(t),
+            );
+            let open = vec![true; names.len()];
+            Self { names, open }
+        }
+
+        fn is_empty(&self) -> bool {
+            self.open.is_empty()
+        }
+
+        fn close(&mut self, name: &[u8]) {
+            if let Some(id) = self.names.get(name_hash(name), |k| k.as_bytes() == name) {
+                self.open[id as usize] = false;
+            }
+        }
+
+        fn holds(&self, name: &str) -> bool {
+            self.names
+                .get(name_hash(name.as_bytes()), |k| **k == *name)
+                .is_some_and(|id| self.open[id as usize])
+        }
+    }
+
     /// Call `named` with every blank node `flake` names: its subject, its
     /// object, and those of the triple terms it holds.
     fn blank_mentions(flake: &Flake, named: &mut impl FnMut(&Sid)) {
@@ -367,12 +414,12 @@ mod inner {
     ///
     /// A chunk holds back a blank node's triples only while nothing it writes
     /// names the node, so a chunk whose subject dictionary holds the node
-    /// wrote something that rules it out as a cell. `written` returns, of the
-    /// names asked about, those in chunk `chunk_idx`'s subject dictionary
-    /// under the blank-node namespace.
+    /// wrote something that rules it out as a cell. `written` calls its
+    /// second argument with the name of every blank node in chunk
+    /// `chunk_idx`'s subject dictionary.
     pub fn decide_carried_lists<E>(
         carries: Vec<ListCarry>,
-        mut written: impl FnMut(usize, &HashSet<Arc<str>>) -> Result<HashSet<Arc<str>>, E>,
+        mut written: impl FnMut(usize, &mut dyn FnMut(&[u8])) -> Result<(), E>,
     ) -> Result<(Vec<Flake>, Vec<crate::lists::PendingList>), E> {
         use fluree_vocab::namespaces::BLANK_NODE;
         let mut docs: Vec<(String, Vec<ListCarry>)> = Vec::new();
@@ -390,27 +437,21 @@ mod inner {
         let mut out_lists = Vec::new();
         for (base, doc) in docs {
             let chunks: Vec<usize> = doc.iter().map(|c| c.chunk_idx).collect();
-            let mut flakes = Vec::new();
+            let mut flakes = Vec::with_capacity(doc.iter().map(|c| c.flakes.len()).sum());
             let mut lists = Vec::new();
             for carry in doc {
                 flakes.extend(carry.flakes);
                 lists.extend(carry.lists);
             }
-            let mut open: HashSet<Arc<str>> = flakes
-                .iter()
-                .filter(|f| f.s.namespace_code == BLANK_NODE)
-                .map(|f| Arc::clone(&f.s.name))
-                .collect();
+            let mut open = OpenNodes::of(&flakes);
             if !open.is_empty() {
                 for chunk in chunks {
-                    for name in written(chunk, &open)? {
-                        open.remove(&name);
-                    }
+                    written(chunk, &mut |name| open.close(name))?;
                 }
             }
-            let is_cell = |sid: &Sid| sid.namespace_code == BLANK_NODE && open.contains(&sid.name);
+            let is_cell = |sid: &Sid| sid.namespace_code == BLANK_NODE && open.holds(&sid.name);
             let (flakes, chained) = crate::lists::chain_lists(flakes, is_cell);
-            lists.extend(chained.into_iter().enumerate().map(|(i, members)| {
+            lists.par_extend(chained.into_par_iter().enumerate().map(|(i, members)| {
                 crate::lists::PendingList::new(members, format!("{base}--y{i}-"))
             }));
             let (flakes, lists) = crate::lists::nest_lists(lists, flakes, is_cell);
@@ -3381,15 +3422,13 @@ mod inner {
                     dicts.push(dict.into_forward_entries());
                 }
             }
-            let (flakes, lists) = decide_carried_lists(carries, |chunk, names| {
-                Ok::<_, ()>(
-                    dicts[chunk]
-                        .iter()
-                        .filter(|(ns, _)| *ns == BLANK_NODE)
-                        .filter_map(|(_, name)| names.get(std::str::from_utf8(name).unwrap()))
-                        .cloned()
-                        .collect(),
-                )
+            let (flakes, lists) = decide_carried_lists(carries, |chunk, named| {
+                for (ns, name) in &dicts[chunk] {
+                    if *ns == BLANK_NODE {
+                        named(name);
+                    }
+                }
+                Ok::<_, ()>(())
             })
             .unwrap();
             stored.extend(flakes.iter().map(shown));

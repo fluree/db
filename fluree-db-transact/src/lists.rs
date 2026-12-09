@@ -265,7 +265,7 @@ impl Chain {
 /// nothing outside the assertions can name.
 pub fn chain_lists(
     flakes: Vec<Flake>,
-    is_cell: impl Fn(&Sid) -> bool,
+    is_cell: impl Fn(&Sid) -> bool + Sync,
 ) -> (Vec<Flake>, Vec<Vec<Flake>>) {
     let found = find_chains(&flakes, is_cell);
     if found.is_empty() {
@@ -299,7 +299,7 @@ pub struct Chained {
 /// [`chain_lists`], each list with the triples it was written as.
 pub fn chain_lists_traced(
     flakes: Vec<Flake>,
-    is_cell: impl Fn(&Sid) -> bool,
+    is_cell: impl Fn(&Sid) -> bool + Sync,
 ) -> (Vec<Flake>, Vec<Chained>) {
     let found = find_chains(&flakes, is_cell);
     if found.is_empty() {
@@ -318,97 +318,142 @@ pub fn chain_lists_traced(
 
 /// The chains of [`chain_lists`]: for each, the indexes of its edge and of
 /// each cell's `rdf:first` and `rdf:rest`, in order, and its members.
-fn find_chains(flakes: &[Flake], is_cell: impl Fn(&Sid) -> bool) -> Vec<(Vec<usize>, Vec<Flake>)> {
+///
+/// Cells are numbered, and what each pass learns about them is kept in
+/// arrays by number, so a bulk import's millions of held triples are
+/// passed over in parallel ([`crate::dense_ids`]).
+fn find_chains(
+    flakes: &[Flake],
+    is_cell: impl Fn(&Sid) -> bool + Sync,
+) -> Vec<(Vec<usize>, Vec<Flake>)> {
+    use crate::dense_ids::{for_ranges, DenseIds};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+    const NONE: u32 = u32::MAX;
     let (first, rest, nil) = (
         Sid::new(RDF, RDF_FIRST),
         Sid::new(RDF, RDF_REST),
         Sid::new(RDF, RDF_NIL),
     );
-    let mut of: HashMap<&Sid, Vec<usize>> = HashMap::new();
-    let mut into: HashMap<&Sid, usize> = HashMap::new();
-    for f in flakes {
-        if f.p == first && is_cell(&f.s) {
-            of.entry(&f.s).or_default();
-        }
-    }
-    if of.is_empty() {
+    // The cells: nodes holding an `rdf:first` that `is_cell` admits.
+    let cell_sids: Vec<(u64, &Sid)> = for_ranges(flakes.len(), |range| {
+        flakes[range]
+            .iter()
+            .filter(|f| f.p == first && f.s != nil && is_cell(&f.s))
+            .map(|f| (sid_hash(&f.s), &f.s))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    if cell_sids.is_empty() {
         return Vec::new();
     }
-    for (i, f) in flakes.iter().enumerate() {
-        if let Some(triples) = of.get_mut(&f.s) {
-            triples.push(i);
-        }
-        // A triple term about a cell names it too: an annotated cell's.
-        let (term_s, o) = match &f.o {
-            FlakeValue::TripleTerm(term) => (Some(&term.s), &term.o),
-            o => (None, o),
-        };
-        for named in term_s.into_iter().chain(match o {
-            FlakeValue::Ref(o) => Some(o),
-            _ => None,
-        }) {
-            if of.contains_key(named) {
-                *into.entry(named).or_default() += 1;
-            }
-        }
-    }
-    let mut lists = Vec::new();
-    'edges: for (e, edge) in flakes.iter().enumerate() {
-        let FlakeValue::Ref(head) = &edge.o else {
-            continue;
-        };
-        if !of.contains_key(head) || is_cell(&edge.s) || edge.p == first || edge.p == rest {
-            continue;
-        }
-        let mut used = vec![e];
-        let mut firsts = Vec::new();
-        let mut at = head;
-        while *at != nil {
-            let Some(triples) = of.get(at) else {
-                continue 'edges;
-            };
-            let [a, b] = triples[..] else {
-                continue 'edges;
-            };
-            let (f, r) = if flakes[a].p == first { (a, b) } else { (b, a) };
-            let (fl, rl) = (&flakes[f], &flakes[r]);
-            let plain = fl.p == first
-                && rl.p == rest
-                && fl.g == edge.g
-                && rl.g == edge.g
-                && into.get(at) == Some(&1)
-                && !used.contains(&f);
-            let FlakeValue::Ref(next) = &rl.o else {
-                continue 'edges;
-            };
-            if !plain {
-                continue 'edges;
-            }
-            used.extend([f, r]);
-            firsts.push(f);
-            at = next;
-        }
-        let members: Vec<Flake> = firsts
-            .iter()
-            .enumerate()
-            .map(|(k, &f)| {
-                let member = &flakes[f];
-                let lang = member.m.as_ref().and_then(|m| m.lang.as_deref());
-                Flake {
-                    g: edge.g.clone(),
-                    s: edge.s.clone(),
-                    p: edge.p.clone(),
-                    o: member.o.clone(),
-                    dt: member.dt.clone(),
-                    t: edge.t,
-                    op: true,
-                    m: FlakeMeta::from_parts(lang, Some(k as i32)),
+    let cells = DenseIds::new(cell_sids, |k: &&Sid, t: &&Sid| k == t, |t| *t);
+    let cell = |sid: &Sid| cells.get(sid_hash(sid), |k| *k == sid).map(|c| c as usize);
+    let n = cells.len();
+    // About each cell: how many triples it is the subject of, the first two
+    // of them, and how many triples name it (a triple term about an
+    // annotated cell too).
+    let about: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    let pair: Vec<[AtomicUsize; 2]> = (0..n).map(|_| Default::default()).collect();
+    let named: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    // The cell each triple's object is, if it is one.
+    let object_cell: Vec<u32> = for_ranges(flakes.len(), |range| {
+        let mut out = Vec::with_capacity(range.len());
+        for i in range {
+            let f = &flakes[i];
+            if let Some(c) = cell(&f.s) {
+                let k = about[c].fetch_add(1, Relaxed) as usize;
+                if k < 2 {
+                    pair[c][k].store(i, Relaxed);
                 }
-            })
-            .collect();
-        lists.push((used, members));
-    }
-    lists
+            }
+            let mut object = NONE;
+            match &f.o {
+                FlakeValue::Ref(o) => {
+                    if let Some(c) = cell(o) {
+                        named[c].fetch_add(1, Relaxed);
+                        object = c as u32;
+                    }
+                }
+                FlakeValue::TripleTerm(term) => {
+                    let o = match &term.o {
+                        FlakeValue::Ref(o) => Some(o),
+                        _ => None,
+                    };
+                    for c in std::iter::once(&term.s).chain(o).filter_map(cell) {
+                        named[c].fetch_add(1, Relaxed);
+                    }
+                }
+                _ => {}
+            }
+            out.push(object);
+        }
+        out
+    })
+    .concat();
+    for_ranges(flakes.len(), |range| {
+        let mut lists = Vec::new();
+        'edges: for e in range {
+            let edge = &flakes[e];
+            let head = object_cell[e];
+            if head == NONE || edge.p == first || edge.p == rest || is_cell(&edge.s) {
+                continue;
+            }
+            let mut used = vec![e];
+            let mut firsts = Vec::new();
+            let mut at = head as usize;
+            loop {
+                // A cell named once is passed once; the bound only guards
+                // the walk.
+                if about[at].load(Relaxed) != 2 || named[at].load(Relaxed) != 1 || firsts.len() == n
+                {
+                    continue 'edges;
+                }
+                let (a, b) = (pair[at][0].load(Relaxed), pair[at][1].load(Relaxed));
+                let (f, r) = if flakes[a].p == first { (a, b) } else { (b, a) };
+                let (fl, rl) = (&flakes[f], &flakes[r]);
+                if fl.p != first || rl.p != rest || fl.g != edge.g || rl.g != edge.g {
+                    continue 'edges;
+                }
+                used.extend([f, r]);
+                firsts.push(f);
+                match object_cell[r] {
+                    NONE if matches!(&rl.o, FlakeValue::Ref(o) if *o == nil) => break,
+                    NONE => continue 'edges,
+                    next => at = next as usize,
+                }
+            }
+            let members: Vec<Flake> = firsts
+                .iter()
+                .enumerate()
+                .map(|(k, &f)| {
+                    let member = &flakes[f];
+                    let lang = member.m.as_ref().and_then(|m| m.lang.as_deref());
+                    Flake {
+                        g: edge.g.clone(),
+                        s: edge.s.clone(),
+                        p: edge.p.clone(),
+                        o: member.o.clone(),
+                        dt: member.dt.clone(),
+                        t: edge.t,
+                        op: true,
+                        m: FlakeMeta::from_parts(lang, Some(k as i32)),
+                    }
+                })
+                .collect();
+            lists.push((used, members));
+        }
+        lists
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// A node's hash for [`crate::dense_ids::DenseIds`].
+fn sid_hash(sid: &Sid) -> u64 {
+    xxhash_rust::xxh3::xxh3_64_with_seed(sid.name.as_bytes(), u64::from(sid.namespace_code))
 }
 
 /// `lists` with each member that heads a list of the document's own cells
@@ -1151,5 +1196,66 @@ mod tests {
         assert!(flakes
             .iter()
             .all(|f| f.m.as_ref().and_then(FlakeMeta::place).is_none()));
+    }
+
+    /// Enough triples to be passed over across threads are folded as a few
+    /// are: every plain chain becomes its list, and a chain with a cell
+    /// named twice, or saying more than `rdf:first` and `rdf:rest`, stays.
+    #[test]
+    fn chains_found_across_threads_fold_as_on_one() {
+        let (p, q) = (Sid::new(100, "p"), Sid::new(100, "q"));
+        let fact =
+            |s: Sid, p: Sid, o: FlakeValue| Flake::new(s, p, o, id_datatype_sid(), 1, true, None);
+        let (first, rest) = (Sid::new(RDF, RDF_FIRST), Sid::new(RDF, RDF_REST));
+        let nil = FlakeValue::Ref(Sid::new(RDF, RDF_NIL));
+        let mut flakes = Vec::new();
+        let mut expected = BTreeMap::new();
+        let mut kept = 0;
+        for i in 0..10_000i64 {
+            let owner = Sid::new(100, format!("s{i}"));
+            let at = |k: i64| cell(&format!("l{i}-{k}"));
+            flakes.push(fact(owner.clone(), p.clone(), FlakeValue::Ref(at(0))));
+            for k in 0..3 {
+                let next = if k == 2 {
+                    nil.clone()
+                } else {
+                    FlakeValue::Ref(at(k + 1))
+                };
+                flakes.push(fact(at(k), first.clone(), FlakeValue::Long(i * 10 + k)));
+                flakes.push(fact(at(k), rest.clone(), next));
+            }
+            match i % 1000 {
+                1 => flakes.push(fact(Sid::new(100, "x"), q.clone(), FlakeValue::Ref(at(1)))),
+                2 => flakes.push(fact(at(2), q.clone(), FlakeValue::Long(0))),
+                _ => {
+                    expected.insert(owner.name.to_string(), vec![i * 10, i * 10 + 1, i * 10 + 2]);
+                    continue;
+                }
+            }
+            kept += 8;
+        }
+        flakes.sort_by_key(|f| xxhash_rust::xxh3::xxh3_64(format!("{f:?}").as_bytes()));
+        assert!(flakes.len() >= crate::dense_ids::PARALLEL_FROM);
+        let (left, lists) = chain_lists(flakes, |sid| sid.namespace_code == BLANK_NODE);
+        assert_eq!(left.len(), kept);
+        let found: BTreeMap<String, Vec<i64>> = lists
+            .iter()
+            .map(|members| {
+                let values = members
+                    .iter()
+                    .enumerate()
+                    .map(|(k, m)| {
+                        assert_eq!(m.m.as_ref().and_then(|m| m.i), Some(k as i32));
+                        match m.o {
+                            FlakeValue::Long(v) => v,
+                            ref o => panic!("member {o:?}"),
+                        }
+                    })
+                    .collect();
+                (members[0].s.name.to_string(), values)
+            })
+            .collect();
+        assert_eq!(found.len(), lists.len(), "one list per owner");
+        assert_eq!(found, expected);
     }
 }
