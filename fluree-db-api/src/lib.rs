@@ -529,6 +529,19 @@ pub(crate) struct R2rmlProviders<'a> {
     pub(crate) table_provider: &'a dyn fluree_db_query::r2rml::R2rmlTableProvider,
 }
 
+impl<'a> R2rmlProviders<'a> {
+    /// Both roles served by one provider, as [`r2rml_provider!`] builds it.
+    pub(crate) fn of<P>(provider: &'a P) -> Self
+    where
+        P: fluree_db_query::r2rml::R2rmlProvider + fluree_db_query::r2rml::R2rmlTableProvider,
+    {
+        Self {
+            provider,
+            table_provider: provider,
+        }
+    }
+}
+
 use async_trait::async_trait;
 use fluree_db_core::{ContentStore, StorageBackend};
 #[cfg(feature = "native")]

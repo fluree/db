@@ -6372,3 +6372,178 @@ async fn unordered_pages_over_a_referencing_map_are_the_same_on_every_execution(
         }
     }
 }
+
+/// A dataset whose default graph is a graph source reads the source's rows
+/// through `DataSetDb::query`, with and without policy, on SPARQL and JSON-LD.
+/// The dataset builder ran without the R2RML provider, so the source read as
+/// an empty graph: no rows and no error.
+#[tokio::test]
+async fn a_dataset_over_a_graph_source_reads_its_rows_through_its_builder() {
+    use fluree_db_api::{DatasetSpec, GovernanceOptions, GraphSource, LedgerRef};
+    let location = table_location();
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    fluree
+        .create_r2rml_graph_source(
+            R2rmlCreateConfig::new_direct("dataset-people", &location, PEOPLE_R2RML)
+                .with_mapping_media_type("text/turtle"),
+        )
+        .await
+        .expect("create graph source");
+    let spec = DatasetSpec::new().with_default(GraphSource::ledger(
+        LedgerRef::parse("dataset-people:main").expect("ledger ref"),
+    ));
+    let jsonld = serde_json::json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?name"],
+        "where": {"@id": "?s", "ex:name": "?name"},
+    });
+    let root = GovernanceOptions {
+        policy_class: Some(vec![]),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let plain = fluree.build_dataset_view(&spec).await.expect("dataset");
+    let governed = fluree
+        .build_dataset_view_with_policy(&spec, &root)
+        .await
+        .expect("governed dataset");
+    let mut wrong = Vec::new();
+    for (label, dataset) in [("no policy", &plain), ("policy", &governed)] {
+        let sparql = dataset
+            .query(&fluree)
+            .sparql(NAME_SPARQL)
+            .execute()
+            .await
+            .map(|r| r.row_count());
+        if !matches!(sparql, Ok(5)) {
+            wrong.push(format!("{label} SPARQL: {sparql:?}"));
+        }
+        let tracked = dataset
+            .query(&fluree)
+            .sparql(NAME_SPARQL)
+            .execute_tracked()
+            .await
+            .map(|t| t.result["results"]["bindings"].as_array().map(Vec::len))
+            .map_err(|t| t.error);
+        if !matches!(tracked, Ok(Some(5))) {
+            wrong.push(format!("{label} SPARQL tracked: {tracked:?}"));
+        }
+        let formatted = dataset
+            .query(&fluree)
+            .jsonld(&jsonld)
+            .execute_formatted()
+            .await
+            .map(|v| v.as_array().map(Vec::len));
+        if !matches!(formatted, Ok(Some(5))) {
+            wrong.push(format!("{label} JSON-LD: {formatted:?}"));
+        }
+        // The BM25-capable dataset entry builds its own execution context.
+        let bm25 = fluree
+            .query_dataset_with_bm25(dataset, &jsonld)
+            .await
+            .map(|r| r.row_count());
+        if !matches!(bm25, Ok(5)) {
+            wrong.push(format!("{label} query_dataset_with_bm25: {bm25:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A graph scope inside a query on a native ledger that names a graph source
+/// the query's dataset does not hold is refused with the remedy, however the
+/// ledger's view is reached and whether or not a policy wraps it. Every view
+/// query ran without the R2RML provider, so the source read as an empty graph
+/// and the query answered no rows; a provider alone would read it, and a
+/// source outside the dataset is never read through a graph scope.
+#[tokio::test]
+async fn a_graph_scope_naming_a_source_outside_the_dataset_is_refused_on_a_ledger_view() {
+    use fluree_db_api::GovernanceOptions;
+    let location = table_location();
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    fluree
+        .create_r2rml_graph_source(
+            R2rmlCreateConfig::new_direct("scope-people", &location, PEOPLE_R2RML)
+                .with_mapping_media_type("text/turtle"),
+        )
+        .await
+        .expect("create graph source");
+    let gs = "scope-people:main";
+    let ledger = fluree
+        .create_ledger("scope-crm:main")
+        .await
+        .expect("ledger");
+    fluree
+        .insert(
+            ledger,
+            &serde_json::json!({
+                "@id": "http://example.org/crm/1", "http://example.org/name": "zed"
+            }),
+        )
+        .await
+        .expect("insert");
+    let remedy = format!("Name it in from-named (SPARQL: FROM NAMED <{gs}>)");
+    let sparql =
+        format!("SELECT ?name WHERE {{ GRAPH <{gs}> {{ ?s <http://example.org/name> ?name }} }}");
+    let count = format!(
+        "SELECT (COUNT(*) AS ?n) WHERE {{ GRAPH <{gs}> {{ ?s <http://example.org/name> ?name }} }}"
+    );
+    let bound = format!(
+        "SELECT ?name WHERE {{ VALUES ?g {{ <{gs}> }} GRAPH ?g {{ ?s <http://example.org/name> ?name }} }}"
+    );
+    let jsonld = serde_json::json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": ["?name"],
+        "where": [["graph", gs, {"@id": "?s", "ex:name": "?name"}]],
+    });
+    let refused = |label: &str, result: std::result::Result<usize, (u16, String)>| match result {
+        Err((400, msg)) if msg.contains(&remedy) => None,
+        other => Some(format!("{label}: {other:?}")),
+    };
+    let api = |r: std::result::Result<fluree_db_api::QueryResult, ApiError>| {
+        r.map(|r| r.row_count())
+            .map_err(|e| (e.status_code(), e.to_string()))
+    };
+
+    let plain = fluree.db("scope-crm:main").await.expect("ledger view");
+    let root = GovernanceOptions {
+        policy_class: Some(vec![]),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let governed = fluree
+        .db_with_policy("scope-crm:main", &root)
+        .await
+        .expect("governed ledger view");
+    let mut wrong = Vec::new();
+    for (view_label, view) in [("no policy", &plain), ("policy", &governed)] {
+        for (query_label, q) in [("GRAPH", &sparql), ("COUNT", &count), ("VALUES ?g", &bound)] {
+            let label = format!("{view_label} {query_label}");
+            wrong.extend(refused(
+                &format!("{label} Fluree::query"),
+                api(fluree.query(view, q.as_str()).await),
+            ));
+            wrong.extend(refused(
+                &format!("{label} builder"),
+                api(view.query(&fluree).sparql(q).execute().await),
+            ));
+            let tracked = view
+                .query(&fluree)
+                .sparql(q)
+                .execute_tracked()
+                .await
+                .map(|_| usize::MAX)
+                .map_err(|t| (t.status, t.error));
+            wrong.extend(refused(&format!("{label} tracked"), tracked));
+        }
+        wrong.extend(refused(
+            &format!("{view_label} JSON-LD graph"),
+            api(fluree.query(view, &jsonld).await),
+        ));
+    }
+    // The ledger's own data still answers through the same views.
+    let own = fluree.query(&plain, NAME_SPARQL).await.expect("own data");
+    assert_eq!(own.row_count(), 1, "the ledger's own data");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

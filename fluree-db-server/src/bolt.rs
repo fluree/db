@@ -691,9 +691,11 @@ async fn execute_read(
     version: BoltVersion,
     auth: Option<&SessionAuth>,
 ) -> Result<ResultStream, RunFailure> {
+    // The database may name a graph source: Cypher reads one as it does a
+    // ledger, as on the HTTP Cypher route.
     let view = state
         .fluree
-        .db_with_default_context(ledger_id)
+        .db_with_default_context_or_graph_source(ledger_id, fluree_db_api::TimeSpec::Latest)
         .await
         .map_err(|e| RunFailure::new(CODE_DB_NOT_FOUND, e.to_string()))?;
     // Same policy wrap as the HTTP Cypher route (`execute_cypher_ledger`):

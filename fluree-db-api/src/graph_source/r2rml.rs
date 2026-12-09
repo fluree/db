@@ -2028,6 +2028,11 @@ pub struct FlureeR2rmlProvider<'a> {
     logical_scans: std::sync::Mutex<
         std::collections::HashMap<(String, String), super::row_filter::LogicalScan>,
     >,
+    /// Each graph name this query asked about, and whether it names a mapped
+    /// graph source: every query path carries this provider, and a `GRAPH`
+    /// over names bound from data asks once per row, so each name costs one
+    /// nameservice lookup per query, not one per row.
+    mapped: std::sync::Mutex<std::collections::HashMap<String, bool>>,
 }
 
 /// A [`TableContext`] a provider resolved, when, and under which pin.
@@ -2231,6 +2236,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
             source_times: std::sync::Mutex::new(std::collections::HashMap::new()),
             recent_contexts: std::sync::Mutex::new(std::collections::HashMap::new()),
             logical_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
+            mapped: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -3391,6 +3397,14 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
     /// can read as a graph (a mapped one with no mapping, an index) fails it
     /// for the same reason ([`served_mapping_of`]).
     async fn has_r2rml_mapping(&self, graph_source_id: &str) -> QueryResult<bool> {
+        if let Some(known) = self
+            .mapped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(graph_source_id)
+        {
+            return Ok(*known);
+        }
         let Ok(id) = fluree_db_core::LedgerId::parse(graph_source_id) else {
             return Ok(false);
         };
@@ -3400,11 +3414,16 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
             .lookup_graph_source(&id)
             .await
             .map_err(|e| QueryError::Nameservice(e.to_string()))?;
-        match record {
+        let mapped = match record {
             // A drop leaves the record as a tombstone.
-            Some(record) if !record.retracted => Ok(served_mapping_of(&record)?.is_some()),
-            _ => Ok(false),
-        }
+            Some(record) if !record.retracted => served_mapping_of(&record)?.is_some(),
+            _ => false,
+        };
+        self.mapped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(graph_source_id.to_string(), mapped);
+        Ok(mapped)
     }
 
     /// Get the compiled R2RML mapping for a graph source.

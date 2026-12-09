@@ -868,28 +868,16 @@ impl Fluree {
         let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
 
         let exec_start = fluree_db_core::clock::Instant::now();
-        let noop = crate::NoOpR2rmlProvider::new();
-        #[allow(unused_mut)]
-        let mut r2rml = crate::R2rmlProviders {
-            provider: &noop,
-            table_provider: &noop,
-        };
-        // A graph source's view was wrapped onto the provider's path above; it
-        // reads through the real provider, or its patterns match nothing.
-        #[cfg(feature = "iceberg")]
-        let source = db
-            .graph_source_id
-            .is_some()
-            .then(|| crate::graph_source::FlureeR2rmlProvider::new(self));
-        #[cfg(feature = "iceberg")]
-        if let Some(source) = &source {
-            r2rml = crate::R2rmlProviders {
-                provider: source,
-                table_provider: source,
-            };
-        }
+        let graph_sources = crate::r2rml_provider!(self);
         let (batches, reasoned_overlay) = self
-            .execute_view_read(db, &vars, &executable, tracker, r2rml, options)
+            .execute_view_read(
+                db,
+                &vars,
+                &executable,
+                tracker,
+                crate::R2rmlProviders::of(&graph_sources),
+                options,
+            )
             .await?;
         let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1811,17 +1799,14 @@ impl Fluree {
 
         let exec_start = fluree_db_core::clock::Instant::now();
         let db = served.as_ref().unwrap_or(db);
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         let (batches, read) = self
             .execute_view_read(
                 db,
                 vars,
                 &executable,
                 tracker,
-                crate::R2rmlProviders {
-                    provider: &noop,
-                    table_provider: &noop,
-                },
+                crate::R2rmlProviders::of(&graph_sources),
                 options,
             )
             .await?;
@@ -2680,16 +2665,13 @@ impl Fluree {
         tracker: &Tracker,
         options: &QueryExecutionOptions,
     ) -> Result<Vec<crate::Batch>> {
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         self.execute_view_internal_with_r2rml(
             db,
             vars,
             executable,
             tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
+            crate::R2rmlProviders::of(&graph_sources),
             options,
         )
         .await
@@ -2793,16 +2775,13 @@ impl Fluree {
         ),
         fluree_db_query::QueryError,
     > {
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         self.execute_view_tracked_with_r2rml(
             db,
             vars,
             executable,
             tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
+            crate::R2rmlProviders::of(&graph_sources),
             options,
         )
         .await

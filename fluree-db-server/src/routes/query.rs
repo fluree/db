@@ -4687,6 +4687,28 @@ pub(crate) async fn load_ledger_for_query(
         .inspect_err(|e| report_missing_ledger(span, e))
 }
 
+/// [`load_ledger_for_query`] for a path that also serves graph sources: the
+/// ledger's state, or `None` when no ledger has the id and a graph source
+/// does. A name that is neither keeps the ledger's not-found.
+pub(crate) async fn load_ledger_or_graph_source(
+    state: &AppState,
+    ledger_id: &str,
+    span: &tracing::Span,
+) -> Result<Option<LedgerState>> {
+    match load_ledger_or_missing(state, ledger_id, span).await {
+        Ok(ledger) => Ok(Some(ledger)),
+        Err(ServerError::Api(e))
+            if e.is_not_found() && state.fluree.is_graph_source(ledger_id).await? =>
+        {
+            Ok(None)
+        }
+        Err(e) => {
+            report_missing_ledger(span, &e);
+            Err(e)
+        }
+    }
+}
+
 /// Marks the request failed for want of a ledger. Does nothing for any other
 /// error.
 pub(crate) fn report_missing_ledger(span: &tracing::Span, error: &ServerError) {

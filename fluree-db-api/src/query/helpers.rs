@@ -511,6 +511,12 @@ pub(crate) fn build_query_result(
 /// When the `iceberg` feature is enabled, creates a `FlureeR2rmlProvider` using the given
 /// Fluree instance. Otherwise, creates a `NoOpR2rmlProvider`.
 ///
+/// This is the one place a query that was handed no provider gets one: every
+/// view and dataset execution path builds its provider here. A graph source
+/// is read only through the real provider, so a query run with the no-op one
+/// in an `iceberg` build answers a graph source's patterns with no rows and no
+/// error. Do not construct `NoOpR2rmlProvider` on an execution path.
+///
 /// # Usage
 ///
 /// ```ignore

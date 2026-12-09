@@ -732,16 +732,13 @@ impl Fluree {
         Vec<crate::Batch>,
         Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
     )> {
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         self.execute_dataset_internal_with_r2rml(
             dataset,
             vars,
             executable,
             tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
+            crate::R2rmlProviders::of(&graph_sources),
             options,
         )
         .await
@@ -975,16 +972,13 @@ impl Fluree {
         ),
         fluree_db_query::QueryError,
     > {
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         self.execute_dataset_tracked_with_r2rml(
             dataset,
             vars,
             executable,
             tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
+            crate::R2rmlProviders::of(&graph_sources),
             options,
         )
         .await

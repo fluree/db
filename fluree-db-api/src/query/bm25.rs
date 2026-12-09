@@ -66,6 +66,9 @@ impl Fluree {
         } else {
             None
         };
+        // A dataset member or `GRAPH` naming a graph source reads through the
+        // R2RML provider, as on every other query path.
+        let graph_sources = crate::r2rml_provider!(self);
         #[allow(
             unused_mut,
             reason = "vector_provider is set inside cfg(feature = \"vector\")"
@@ -74,6 +77,7 @@ impl Fluree {
             tracker: tracker_ref,
             dataset: Some(&runtime_dataset),
             bm25_provider: Some(&provider),
+            r2rml: Some((&graph_sources, &graph_sources)),
             ..Default::default()
         };
         #[cfg(feature = "vector")]
