@@ -104,8 +104,8 @@ async fn an_index_answers_owl2rl_queries_at_its_commit_and_follows_the_branch() 
     assert_eq!(served, expected);
     let index = index.expect("the index answers at its basis");
     assert_eq!(
-        (index.index_id.as_str(), index.generation),
-        (index_id.as_str(), 1)
+        (index.index_id.as_deref(), index.generation),
+        (Some(index_id.as_str()), Some(1))
     );
 
     // Without reasoning nothing is derived, and the index is not consulted.
@@ -137,7 +137,7 @@ async fn an_index_answers_owl2rl_queries_at_its_commit_and_follows_the_branch() 
     assert_eq!((generation, kind), (2, GenerationKind::Logical));
     let (served, index) = rows(&fluree, id, &people_query()).await;
     assert_eq!(served, fallback);
-    assert_eq!(index.map(|h| h.generation), Some(2));
+    assert_eq!(index.and_then(|h| h.generation), Some(2));
 
     // Retracting the support removes the derived fact.
     let _ledger = fluree
@@ -163,7 +163,7 @@ async fn an_index_answers_owl2rl_queries_at_its_commit_and_follows_the_branch() 
         other => panic!("expected a published generation, got {other:?}"),
     }
     let (served, index) = rows(&fluree, id, &people_query()).await;
-    assert_eq!(index.map(|h| h.generation), Some(3));
+    assert_eq!(index.and_then(|h| h.generation), Some(3));
     assert_eq!(served, vec![json!("ex:bob"), json!("ex:carol")]);
 
     assert_eq!(
@@ -465,7 +465,10 @@ async fn a_sparql_reasoning_query_is_served_from_the_index() {
         .await
         .unwrap();
     let index_tally = resp.reasoning.and_then(|r| r.index);
-    assert_eq!(index_tally.map(|h| h.index_id), Some(index.to_string()));
+    assert_eq!(
+        index_tally.and_then(|h| h.index_id),
+        Some(index.to_string())
+    );
     let text = resp.result.to_string();
     assert!(text.contains("alice"), "{text}");
 }
@@ -741,7 +744,7 @@ async fn superseded_generations_are_released_after_the_guard() {
     }
     assert_eq!(chain_len(&fluree, id, &index).await, 1);
     let (people, served) = rows(&fluree, id, &people_query()).await;
-    assert_eq!(served.map(|h| h.generation), Some(3));
+    assert_eq!(served.and_then(|h| h.generation), Some(3));
     assert_eq!(
         people,
         vec![json!("ex:alice"), json!("ex:bob"), json!("ex:carol")]
@@ -900,7 +903,7 @@ async fn an_index_serves_only_its_own_evaluation_time() {
         .unwrap();
     published(fluree.refresh_reasoning_index(id, &fixed).await.unwrap());
     let (got, served, _) = rows_at(&fluree, id, &overdue(Some(EARLY))).await;
-    assert_eq!(served.map(|h| h.index_id), Some(fixed.to_string()));
+    assert_eq!(served.and_then(|h| h.index_id), Some(fixed.to_string()));
     assert_eq!(got, vec![json!("ex:early")]);
     let (got, served, _) = rows_at(&fluree, id, &overdue(Some(LATE))).await;
     assert!(served.is_none(), "a fixed-time index serves a later time");
@@ -922,7 +925,7 @@ async fn an_index_serves_only_its_own_evaluation_time() {
             .unwrap(),
     );
     let (at_commit_rows, served, _) = rows_at(&fluree, id, &overdue(None)).await;
-    assert_eq!(served.map(|h| h.index_id), Some(at_commit.to_string()));
+    assert_eq!(served.and_then(|h| h.index_id), Some(at_commit.to_string()));
     // Matching compares the requested time, not the resolved one: naming the
     // commit's time is another request, answered at query time alike.
     let (got, served, _) = rows_at(&fluree, id, &overdue(Some(&commit_time))).await;
@@ -967,7 +970,7 @@ async fn the_worker_follows_commits() {
         async move {
             for _ in 0..200 {
                 if let (people, Some(index)) = rows(&fluree, id, &people_query()).await {
-                    if index.generation >= generation {
+                    if index.generation >= Some(generation) {
                         return people;
                     }
                 }
@@ -1366,7 +1369,7 @@ async fn a_sweep_keeps_what_the_indexes_reach() {
     // older one through its manifest.
     assert_eq!(chain_len(&reader, id, &index).await, 2);
     let (people, served) = rows(&reader, id, &people_query()).await;
-    assert_eq!(served.map(|h| h.generation), Some(2));
+    assert_eq!(served.and_then(|h| h.generation), Some(2));
     assert_eq!(
         people,
         vec![json!("ex:alice"), json!("ex:bob"), json!("ex:carol")]
@@ -1376,7 +1379,7 @@ async fn a_sweep_keeps_what_the_indexes_reach() {
     let (_, kind) = published(writer.refresh_reasoning_index(id, &index).await.unwrap());
     assert_eq!(kind, GenerationKind::Logical);
     let (people, served) = rows(&writer, id, &people_query()).await;
-    assert_eq!(served.map(|h| h.generation), Some(3));
+    assert_eq!(served.and_then(|h| h.generation), Some(3));
     assert_eq!(people.len(), 4);
 }
 
@@ -1523,7 +1526,7 @@ async fn a_rebase_under_an_index_selects_the_rebuild_path() {
     );
     assert_eq!((generation, kind), (2, GenerationKind::Rebuild));
     let (people, served) = rows(&fluree, dev_id, &people_query()).await;
-    assert_eq!(served.map(|h| h.generation), Some(2));
+    assert_eq!(served.and_then(|h| h.generation), Some(2));
     assert_eq!(people, expected);
 }
 
@@ -1770,7 +1773,7 @@ async fn two_indexes_of_a_branch_publish_concurrently() {
     assert!(doc.indexes[&owl].head.is_some());
     assert!(doc.indexes[&datalog].head.is_some());
     let (people, served) = rows(&fluree, id, &people_query()).await;
-    assert_eq!(served.map(|h| h.index_id), Some(owl.to_string()));
+    assert_eq!(served.and_then(|h| h.index_id), Some(owl.to_string()));
     assert_eq!(people, vec![json!("ex:alice"), json!("ex:bob")]);
 }
 
@@ -2237,7 +2240,7 @@ async fn a_refresh_rebuilds_when_an_external_schema_changes() {
             .unwrap(),
     );
     let (employees, served) = rows(&fluree, data_id, &typed("ex:Employee")).await;
-    assert_eq!(served.map(|h| h.generation), Some(1));
+    assert_eq!(served.and_then(|h| h.generation), Some(1));
     assert_eq!(employees, vec![json!("ex:anita")]);
 
     fluree
@@ -2261,8 +2264,183 @@ async fn a_refresh_rebuilds_when_an_external_schema_changes() {
     );
     assert_eq!((generation, kind), (2, GenerationKind::Rebuild));
     let (people, served) = rows(&fluree, data_id, &typed("ex:Person")).await;
-    assert_eq!(served.map(|h| h.generation), Some(2));
+    assert_eq!(served.and_then(|h| h.generation), Some(2));
     assert_eq!(people, vec![json!("ex:anita")]);
+}
+
+/// `ex:<name>`: everything with an `ex:score` is an instance of `class`.
+fn scored_rule(name: &str, class: &str) -> JsonValue {
+    json!({"@id": format!("ex:{name}"), "f:rule": {"@type": "@json", "@value": {
+        "@context": {"ex": "http://example.org/"},
+        "where": {"@id": "?x", "ex:score": "?s"},
+        "insert": {"@id": "?x", "@type": class}
+    }}})
+}
+
+async fn store_rule(fluree: &Fluree, ledger_id: &str, rule: JsonValue) {
+    let mut doc = rule;
+    doc["@context"] = json!({"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"});
+    let ledger = fluree.ledger(ledger_id).await.unwrap();
+    fluree.insert(ledger, &doc).await.unwrap();
+}
+
+fn classes_of_anita() -> JsonValue {
+    json!({
+        "@context": ctx(),
+        "select": "?c",
+        "where": {"@id": "ex:anita", "@type": "?c"},
+        "reasoning": "datalog"
+    })
+}
+
+/// A tracked query's whole reasoning block.
+async fn reasoning_block(
+    fluree: &Fluree,
+    ledger_id: &str,
+    query: &JsonValue,
+) -> fluree_db_core::ReasoningTally {
+    let response = fluree
+        .graph(ledger_id)
+        .query()
+        .jsonld(query)
+        .track_all()
+        .execute_tracked()
+        .await
+        .unwrap_or_else(|e| panic!("query failed: {e:?}"));
+    response.reasoning.expect("a reasoning block")
+}
+
+/// A rules ledger holding `ex:one`, and a data ledger that stores `ex:own`
+/// and reads its other rules from the rules ledger (a cross-ledger
+/// `f:rulesSource`). `ex:anita` is scored.
+async fn data_over_a_rules_ledger(fluree: &Fluree, rules_id: &str, data_id: &str) {
+    fluree.create_ledger(rules_id).await.unwrap();
+    store_rule(fluree, rules_id, scored_rule("one", "ex:One")).await;
+    let data = fluree.create_ledger(data_id).await.unwrap();
+    let config = format!(
+        r"
+        @prefix f:   <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        GRAPH <urn:fluree:{data_id}#config> {{
+            <urn:cfg:main>      rdf:type          f:LedgerConfig ;
+                                f:datalogDefaults <urn:cfg:datalog> .
+            <urn:cfg:datalog>   f:rulesSource     <urn:cfg:rules-ref> .
+            <urn:cfg:rules-ref> rdf:type          f:GraphRef ;
+                                f:graphSource     <urn:cfg:rules-src> .
+            <urn:cfg:rules-src> f:ledger          <{rules_id}> ;
+                                f:graphSelector   f:defaultGraph .
+        }}"
+    );
+    let data = fluree
+        .stage_owned(data)
+        .upsert_turtle(&config)
+        .execute()
+        .await
+        .unwrap()
+        .ledger;
+    fluree
+        .insert(
+            data,
+            &json!({"@context": ctx(), "@id": "ex:anita", "ex:score": 7}),
+        )
+        .await
+        .unwrap();
+    store_rule(fluree, data_id, scored_rule("own", "ex:Own")).await;
+}
+
+/// An index-served answer's block names the rules a query-time run over the
+/// same commit names, by set and one by one (stored, read from another ledger
+/// and the query's own), beside the index that answered, whose basis is its
+/// `data`. A second query, and the connection path, name them alike.
+#[tokio::test]
+async fn a_served_answers_block_names_the_rules_of_a_query_time_run() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let rules_id = "reasoning-indexes/served-rules-model:main";
+    let data_id = "reasoning-indexes/served-rules-data:main";
+    data_over_a_rules_ledger(&fluree, rules_id, data_id).await;
+    let asked = json!({
+        "@id": "http://example.org/asked",
+        "@context": {"ex": "http://example.org/"},
+        "where": {"@id": "?x", "ex:score": "?s"},
+        "insert": {"@id": "?x", "@type": "ex:Asked"}
+    });
+    let program = json!({"reasoning": "datalog", "rules": [asked]});
+    let query = with(classes_of_anita(), "rules", program["rules"].clone());
+
+    let at_query_time = reasoning_block(&fluree, data_id, &query).await;
+    assert!(at_query_time.index.is_none());
+    assert_eq!(at_query_time.rules.len(), 3);
+    let index = fluree
+        .register_reasoning_index(data_id, &program)
+        .await
+        .unwrap();
+    published(
+        fluree
+            .refresh_reasoning_index(data_id, &index)
+            .await
+            .unwrap(),
+    );
+
+    let mut connection = query.clone();
+    connection["from"] = json!(data_id);
+    connection["opts"] = json!({"meta": true});
+    for (served, what) in [
+        (reasoning_block(&fluree, data_id, &query).await, "first"),
+        (reasoning_block(&fluree, data_id, &query).await, "again"),
+        (
+            fluree
+                .query_connection_tracked(&connection)
+                .await
+                .unwrap()
+                .reasoning
+                .unwrap(),
+            "connection",
+        ),
+    ] {
+        assert!(served.index.is_some(), "{what}");
+        assert_eq!(served.rule_set, at_query_time.rule_set, "{what}");
+        assert!(served.rule_set.is_some(), "{what}");
+        assert_eq!(served.rules, at_query_time.rules, "{what}");
+        assert_eq!(served.rules_source, at_query_time.rules_source, "{what}");
+        assert_eq!(served.data, at_query_time.data, "{what}");
+    }
+}
+
+/// Under `asOf`, an older generation answers with the rules stored at its
+/// basis, not the ones stored since; an instance that never read the ledger
+/// there names the same ones.
+#[tokio::test]
+async fn an_as_of_answers_block_names_the_rules_at_its_basis() {
+    let (writer, reader) = crate::support::instances_sharing_storage();
+    let id = "reasoning-indexes/served-rules-as-of:main";
+    let ledger = writer.create_ledger(id).await.unwrap();
+    writer
+        .insert(
+            ledger,
+            &json!({"@context": ctx(), "@id": "ex:anita", "ex:score": 7}),
+        )
+        .await
+        .unwrap();
+    store_rule(&writer, id, scored_rule("one", "ex:One")).await;
+    let index = writer
+        .register_reasoning_index(id, &json!({"reasoning": "datalog"}))
+        .await
+        .unwrap();
+    published(writer.refresh_reasoning_index(id, &index).await.unwrap());
+    let at_basis = reasoning_block(&writer, id, &classes_of_anita()).await;
+    assert!(at_basis.index.is_some());
+    store_rule(&writer, id, scored_rule("two", "ex:Two")).await;
+
+    let as_of = with(classes_of_anita(), "reasoningFreshness", json!("asOf"));
+    for (fluree, what) in [(&reader, "a fresh instance"), (&writer, "this one")] {
+        let (classes, _) = rows(fluree, id, &as_of).await;
+        assert_eq!(classes, vec![json!("ex:One")], "{what}");
+        let served = reasoning_block(fluree, id, &as_of).await;
+        assert_eq!(served.data, at_basis.data, "{what}");
+        assert_eq!(served.rules, at_basis.rules, "{what}");
+        assert_eq!(served.rules.len(), 1, "{what}");
+        assert_eq!(served.rule_set, at_basis.rule_set, "{what}");
+    }
 }
 
 fn closure_of(outcome: RefreshOutcome) -> fluree_db_core::reasoning_index::ClosureMode {
@@ -2389,8 +2567,8 @@ async fn as_of_takes_the_newest_generation_across_indexes() {
     let (people, served) = rows(&fluree, id, &as_of).await;
     let served = served.expect("an index answers");
     assert_eq!(
-        (served.index_id.as_str(), served.basis_t),
-        (second.as_str(), 2)
+        (served.index_id.as_deref(), served.basis_t),
+        (Some(second.as_str()), 2)
     );
     assert_eq!(
         people,
