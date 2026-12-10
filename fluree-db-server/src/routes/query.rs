@@ -4179,7 +4179,7 @@ async fn execute_sparql_ledger(
                 .into_response());
         }
 
-        // Shared storage mode: use load_ledger_for_query with freshness checking.
+        // Shared storage mode: use load_ledger_or_missing with freshness checking.
         // The alias may name a graph source (Iceberg/R2RML) rather than a ledger;
         // on a clean not-found, resolve it through the graph-source-aware single
         // target path (`graph().query()` auto-enables R2RML), which queries it via
@@ -4751,22 +4751,7 @@ pub async fn explain(
 
 // ===== Peer mode support =====
 
-/// Load a ledger for query execution.
-///
-/// In transaction mode, simply loads the ledger via ledger_cached().
-/// In peer mode, either storage access mode, checks if the local ledger is stale vs SSE
-/// watermarks and reloads if needed using LedgerManager::reload() for coalesced reloading.
-pub(crate) async fn load_ledger_for_query(
-    state: &AppState,
-    ledger_id: &str,
-    span: &tracing::Span,
-) -> Result<LedgerState> {
-    load_ledger_or_missing(state, ledger_id, span)
-        .await
-        .inspect_err(|e| report_missing_ledger(span, e))
-}
-
-/// [`load_ledger_for_query`] for a path that also serves graph sources: the
+/// [`load_ledger_or_missing`] for a path that also serves graph sources: the
 /// ledger's state, or `None` when no ledger has the id and a graph source
 /// does. A name that is neither keeps the ledger's not-found.
 pub(crate) async fn load_ledger_or_graph_source(
@@ -4799,10 +4784,16 @@ pub(crate) fn report_missing_ledger(span: &tracing::Span, error: &ServerError) {
     }
 }
 
-/// [`load_ledger_for_query`] for a caller that, finding no such ledger, goes
-/// on to try the name as a graph source. A clean not-found is returned
-/// unreported; the caller reports it with [`report_missing_ledger`] only if
-/// the name turns out to be nothing at all.
+/// Load a ledger for query execution.
+///
+/// In transaction mode, simply loads the ledger via ledger_cached().
+/// In peer mode, either storage access mode, checks if the local ledger is stale vs SSE
+/// watermarks and reloads if needed using LedgerManager::reload() for coalesced reloading.
+///
+/// Every query path can name a graph source as well as a ledger, so a clean
+/// not-found is returned unreported: the caller tries the name as a graph
+/// source and reports it with [`report_missing_ledger`] only if the name turns
+/// out to be nothing at all.
 pub(crate) async fn load_ledger_or_missing(
     state: &AppState,
     ledger_id: &str,
