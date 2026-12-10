@@ -21,7 +21,7 @@ use fluree_db_api::{
     QueryExecutionOptions, ReindexOptions, Tracker,
 };
 use fluree_db_core::reasoning_index::ReasoningIndexId;
-use fluree_db_core::ReasoningIndexTally;
+use fluree_db_core::{ReasoningIndexTally, ReasoningTally};
 use serde_json::{json, Value};
 
 const EX: &str = "http://example.org/";
@@ -300,6 +300,18 @@ impl Twins {
         policy: &Policy,
         entry: Entry,
     ) -> Result<Answer, String> {
+        let (rows, reasoning) = self.run_with_tally(ledger, query, policy, entry).await?;
+        Ok((rows, reasoning.and_then(|r| r.index).map(|h| *h)))
+    }
+
+    /// [`Self::run`], with the whole reasoning block.
+    async fn run_with_tally(
+        &self,
+        ledger: &str,
+        query: &Value,
+        policy: &Policy,
+        entry: Entry,
+    ) -> Result<(Vec<Value>, Option<ReasoningTally>), String> {
         let response = match entry {
             Entry::View => {
                 let view = self.view(ledger, policy).await;
@@ -324,10 +336,7 @@ impl Twins {
                     .map_err(|e| format!("{e:?}"))?
             }
         };
-        Ok((
-            normalize_rows(&response.result),
-            response.reasoning.and_then(|r| r.index).map(|h| *h),
-        ))
+        Ok((normalize_rows(&response.result), response.reasoning))
     }
 
     /// `query` under `policy` answers `expected` at query time and from the
@@ -1029,6 +1038,69 @@ async fn a_restricted_callers_rules_never_reach_an_index() {
             "{entry:?}: {refused}"
         );
     }
+}
+
+/// A restricted caller answered from an index is told an index answered and
+/// at which basis, the state its `data` names, and nothing that names the
+/// administrator's index or counts its builds: no `indexId`, no `generation`.
+/// Its block is otherwise the one a query-time run shows it. A root caller is
+/// told both. Through a view, the connection path and a dataset with one
+/// restricted member.
+#[tokio::test]
+async fn a_restricted_callers_index_block_names_no_index() {
+    let twins = twins("index-identity", &["datalog"]).await;
+    let names = query(json!(["?s", "?n"]), names(), "datalog");
+    let head = twins.fluree.ledger(&twins.served).await.expect("ledger");
+    let commit = head
+        .head_commit_id
+        .as_ref()
+        .expect("a head commit")
+        .to_string();
+    let block = |tally: Option<ReasoningTally>| {
+        serde_json::to_value(tally.expect("a reasoning block")).expect("json")
+    };
+
+    let root_view = GraphDb::from_ledger_state(&head);
+    let response = root_view
+        .query(&twins.fluree)
+        .jsonld(&names)
+        .execute_tracked()
+        .await
+        .expect("root");
+    let root = block(response.reasoning);
+    assert_eq!(root["index"]["indexId"], json!(twins.indexes[0].as_str()));
+    assert_eq!(root["index"]["generation"], json!(1));
+
+    let basis_only = json!({"basisT": head.t(), "basisCommit": commit});
+    let assert_trimmed = |restricted: &Value, what: &str| {
+        assert_eq!(restricted["index"], basis_only, "{what}: {restricted}");
+        assert_eq!(restricted["data"], root["data"], "{what}");
+        assert_eq!(restricted["rule_set"], root["rule_set"], "{what}");
+        for hidden in ["rules", "rules_source", "derived_facts", "iterations"] {
+            assert!(
+                restricted.get(hidden).is_none(),
+                "{what}, {hidden}: {restricted}"
+            );
+        }
+    };
+    let policy = deny_property("salary");
+    for entry in ENTRIES {
+        let (_, tally) = twins
+            .run_with_tally(&twins.served, &names, &policy, entry)
+            .await
+            .expect("restricted");
+        assert_trimmed(&block(tally), &format!("{entry:?}"));
+    }
+    let dataset = DataSetDb::new()
+        .with_default(root_view)
+        .with_named("urn:restricted", twins.view(&twins.served, &policy).await);
+    let response = dataset
+        .query(&twins.fluree)
+        .jsonld(&names)
+        .execute_tracked()
+        .await
+        .expect("dataset");
+    assert_trimmed(&block(response.reasoning), "dataset");
 }
 
 /// A program no index materializes falls back to query time.

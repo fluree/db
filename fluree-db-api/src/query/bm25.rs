@@ -40,7 +40,8 @@ impl Fluree {
             .await?;
 
         // Build executable query
-        let executable = ExecutableQuery::simple(parsed.clone());
+        let mut executable = ExecutableQuery::simple(parsed.clone());
+        dataset.rename_graphs(&mut executable.query)?;
         for view in dataset.views() {
             self.refuse_suppressed_view_history(
                 view,

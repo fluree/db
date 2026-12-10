@@ -1,0 +1,34 @@
+name: README benchmark check
+
+# Checks the README blocks between <!-- BENCH:START --> / <!-- BENCH:END --> and
+# <!-- BENCH-BSBM:START --> / <!-- BENCH-BSBM:END --> (and the charts in
+# docs/assets/readme/: dblp-core-geomean-*.svg, bsbm-explore-peak-*.svg) against fluree/benchmark-db.
+# It fails when a number would change, or when the data no longer supports a sentence
+# the block writes as a Fluree result. A maintainer then runs
+#
+#   python3 scripts/readme/sync-bench.py --bench-repo ../benchmark-db
+#
+# and opens the pull request. It writes nothing, so it needs no write token.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 9 * * 1' # Mondays 09:17 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: fluree/benchmark-db
+          path: .bench/benchmark-db
+
+      - name: Check benchmark block
+        run: python3 scripts/readme/sync-bench.py --bench-repo .bench/benchmark-db --check

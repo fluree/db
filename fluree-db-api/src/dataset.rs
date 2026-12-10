@@ -134,8 +134,17 @@ impl DatasetSpec {
     }
 
     /// The ledgers (or graph sources) this dataset names by address, each
-    /// once, in first-mention order: what a connection surface authorizes and
-    /// refreshes. A bare graph IRI or a graph keyword names no ledger.
+    /// once, in first-mention order: what a connection surface refreshes, and
+    /// part of what it authorizes. A bare graph IRI or a graph keyword names
+    /// no ledger.
+    ///
+    /// These are not every ledger the request reads: a query's `rulesFrom`
+    /// reads another beyond its dataset. To authorize a request, ask
+    /// [`jsonld_read_ledgers`] or [`sparql_read_ledgers`] /
+    /// [`parsed_sparql_read_ledgers`]; on a surface whose dataset resolves
+    /// inside one ledger it has authorized, [`jsonld_ledgers_beyond_dataset`]
+    /// or [`sparql_ledgers_beyond_dataset`] /
+    /// [`parsed_sparql_ledgers_beyond_dataset`].
     pub fn ledgers(&self) -> Vec<LedgerId> {
         let mut out: Vec<LedgerId> = Vec::new();
         let ids = self
@@ -238,7 +247,10 @@ impl DatasetSpec {
 ///
 /// A named member is known by its [`GraphSource::name`]: its alias when it has
 /// one, else the text as written, pin included, so `FROM NAMED <L@t:2>` is
-/// `GRAPH <L@t:2>` and two pins of one ledger are two members.
+/// `GRAPH <L@t:2>` and two pins of one ledger are two members. A member with no
+/// alias also answers to every other spelling of the address its name spells
+/// ([`GraphSource::name_address`]): `GRAPH <L:main@t:2>` and
+/// `GRAPH <urn:fluree:L:main@t:2>` are `GRAPH <L@t:2>`.
 ///
 /// Two fields stay public for callers that read which ledgers a query names
 /// before running it (an authorizer, for one): [`GraphSource::identifier`] and
@@ -395,15 +407,38 @@ impl GraphSource {
         self
     }
 
-    /// The written text minus its `@` pin (`L@t:2#g` → `L#g`): the name a
-    /// pinned member was known by before members were named as written, kept
-    /// as a non-enumerated alias so a `GRAPH <L>` over `FROM NAMED <L@t:2>`
-    /// still matches. `None` for a member with no pin in its text.
-    pub(crate) fn unpinned_name(&self) -> Option<String> {
-        self.address()?;
-        let text = AddressText::split(self.written());
-        text.pin()?;
-        Some(text.unpinned().into_owned())
+    /// The address a named member answers to besides its name, when it is
+    /// known by an address (it has no alias): the address it reads, graph and
+    /// time included, however they were given. `L@t:2`, `L:main@t:2`,
+    /// `urn:fluree:L:main@t:2` and `{"@id": "L", "t": 2}` are one address,
+    /// and so are `L#<g>` and `{"@id": "L", "graph": "<g>"}`. Another spelling
+    /// of that address names the same member. These are the fields
+    /// [`GraphSource::same_member_as`] compares, so two members are one
+    /// member exactly when they answer to one address under one policy.
+    pub(crate) fn name_address(&self) -> Option<LedgerRef> {
+        if self.alias.is_some() {
+            return None;
+        }
+        let address = self.address()?.clone();
+        Some(match &self.at {
+            Some(at) => address.with_at(at.clone()),
+            None => address,
+        })
+    }
+
+    /// Whether this member and `other` are one member: neither has an alias,
+    /// and both read one address at one time under one per-source policy,
+    /// however each spells it (`FROM NAMED <L@t:2> FROM NAMED <L:main@t:2>`,
+    /// or `{"@id": "L", "t": 2}` and `"L@t:2"`). A dataset keeps the first and
+    /// names it as the first is written, so `GRAPH ?g` binds each solution
+    /// once, as it does for one member written twice alike.
+    pub(crate) fn same_member_as(&self, other: &GraphSource) -> bool {
+        self.alias.is_none()
+            && other.alias.is_none()
+            && self.address().is_some()
+            && self.address() == other.address()
+            && self.at == other.at
+            && self.policy_override == other.policy_override
     }
 }
 
@@ -426,7 +461,7 @@ impl std::str::FromStr for GraphSource {
 /// A subset of `GovernanceOptions` that can be applied per-source.
 /// When present on a `GraphSource`, this policy takes precedence over any
 /// global policy specified in `GovernanceOptions`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourcePolicyOverride {
     pub identity: Option<String>,
     pub policy_class: Option<Vec<String>>,
@@ -695,6 +730,11 @@ impl DatasetSpec {
 
     /// [`DatasetSpec::from_json`] plus the query's connection options
     /// (identity and policy inputs from `opts`).
+    ///
+    /// The dataset alone: [`DatasetSpec::ledgers`] of it leaves out a ledger
+    /// the query's `rulesFrom` reads. To authorize every ledger a query reads,
+    /// ask [`jsonld_read_ledgers`] (or, beyond a dataset that resolves inside
+    /// one authorized ledger, [`jsonld_ledgers_beyond_dataset`]).
     pub fn from_query_json(
         json: &JsonValue,
     ) -> Result<(Self, GovernanceOptions), DatasetParseError> {
@@ -1289,7 +1329,10 @@ fn parse_source_policy_override(
 /// (across both 'from' and 'fromNamed'), return an error."
 ///
 /// Also validates that an alias does not collide with another member's text as
-/// written, since a member without an alias is known by that text.
+/// written, since a member without an alias is known by that text. An alias
+/// spelling another member's address some other way is refused when the
+/// dataset is built ([`crate::view::DataSetDb::refuse_aliases_spelling_members`]),
+/// where the address each member answers to is known.
 fn validate_alias_uniqueness(spec: &DatasetSpec) -> Result<(), DatasetParseError> {
     use std::collections::HashSet;
 
@@ -1304,15 +1347,20 @@ fn validate_alias_uniqueness(spec: &DatasetSpec) -> Result<(), DatasetParseError
     Ok(())
 }
 
-/// The ledgers a SPARQL query's dataset clause names, for a caller that
-/// authorizes them before execution: each member's
+/// The ledgers a SPARQL query's dataset clause names: each member's
 /// [`GraphSource::identifier`] with any `#graph` removed, and the history
 /// range's ledger, in order and deduplicated. Members are parsed once, by the
 /// grammar execution uses. A reference whose reading depends on a ledger's
 /// graph registry (a graph IRI that may be a graph or a ledger) is reported
-/// too: reporting too much can only deny a read, reporting too little would
-/// allow one unchecked. [`sparql_dataset_ledgers`] gives the typed ids of the
-/// ledgers the connection path loads.
+/// too. [`sparql_dataset_ledgers`] gives the typed ids of the ledgers the
+/// connection path loads.
+///
+/// Not enough to authorize a request: a `# PRAGMA rules-from:` reads a ledger
+/// the dataset clause does not name. [`sparql_read_ledgers`] (or
+/// [`parsed_sparql_read_ledgers`], from a request's own parse) returns every
+/// ledger a query reads, and [`sparql_ledgers_beyond_dataset`] /
+/// [`parsed_sparql_ledgers_beyond_dataset`] those beyond its dataset, for a
+/// route whose dataset resolves inside a ledger it authorizes itself.
 pub fn sparql_dataset_ledger_ids(sparql: &str) -> Result<Vec<String>, DatasetParseError> {
     let spec = DatasetSpec::from_sparql_ast(&parse_sparql_for_dataset(sparql)?)?;
     let mut out: Vec<String> = Vec::new();
@@ -1338,6 +1386,10 @@ pub fn sparql_dataset_ledger_ids(sparql: &str) -> Result<Vec<String>, DatasetPar
 /// The typed ids of the ledgers the connection path loads for a SPARQL query's
 /// dataset clause: every member with an address reading, and the history
 /// range's ledger ([`DatasetSpec::ledgers`]).
+///
+/// Not enough to authorize a request, which reads the ledger its
+/// `# PRAGMA rules-from:` names too: ask [`sparql_read_ledgers`], or
+/// [`sparql_ledgers_beyond_dataset`] for the ledgers beyond the dataset.
 pub fn sparql_dataset_ledgers(sparql: &str) -> Result<Vec<LedgerId>, DatasetParseError> {
     Ok(DatasetSpec::from_sparql_ast(&parse_sparql_for_dataset(sparql)?)?.ledgers())
 }
@@ -1345,6 +1397,11 @@ pub fn sparql_dataset_ledgers(sparql: &str) -> Result<Vec<LedgerId>, DatasetPars
 /// [`sparql_dataset_ledgers`], read from a request's own parse of its text
 /// rather than parsing it again. The answer, and the error for a text that
 /// does not parse, are the same.
+///
+/// Not enough to authorize a request, which reads the ledger its
+/// `# PRAGMA rules-from:` names too: ask [`parsed_sparql_read_ledgers`], or
+/// [`parsed_sparql_ledgers_beyond_dataset`] for the ledgers beyond the
+/// dataset.
 pub fn parsed_sparql_dataset_ledgers(
     parsed: &crate::SparqlParse,
 ) -> Result<Vec<LedgerId>, DatasetParseError> {
@@ -1373,8 +1430,9 @@ pub fn parsed_sparql_dataset_ledgers(
 /// Every ledger a JSON-LD query reads, each once: its dataset's
 /// ([`DatasetSpec::ledgers`], the engine's own parse of `from` / `fromNamed`
 /// with its `opts` precedence) and those it reads beyond it
-/// ([`jsonld_ledgers_beyond_dataset`]). A body that does not parse is refused
-/// rather than read as naming fewer ledgers.
+/// ([`jsonld_ledgers_beyond_dataset`]). A dataset, `opts` or `rulesFrom` that
+/// does not parse is refused rather than read as naming fewer ledgers. A body
+/// that is not an object names none.
 pub fn jsonld_read_ledgers(query: &JsonValue) -> Result<Vec<LedgerId>, DatasetParseError> {
     let (spec, _) = DatasetSpec::from_query_json(query)?;
     Ok(with_beyond(
@@ -1387,6 +1445,11 @@ pub fn jsonld_read_ledgers(query: &JsonValue) -> Result<Vec<LedgerId>, DatasetPa
 /// `rulesFrom` names (read at the top level or in `opts`, as the query
 /// parser reads it). A route that resolves the dataset inside its own ledger
 /// authorizes these on top of that ledger.
+///
+/// A body that is not an object names none, and is not refused here: the
+/// answer is empty, as [`DatasetSpec::from_json`]'s dataset is. Such a body is
+/// no query, and the query parser refuses it. A `rulesFrom` that does not
+/// parse is refused.
 pub fn jsonld_ledgers_beyond_dataset(
     query: &JsonValue,
 ) -> Result<Vec<LedgerId>, DatasetParseError> {
