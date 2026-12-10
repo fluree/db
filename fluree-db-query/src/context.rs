@@ -316,6 +316,33 @@ pub type TranslatedOverlayCache = Arc<
 /// The store and dictionary novelty a [`TermView`] was built from, by address.
 type TermViewKey = (Option<usize>, Option<usize>);
 
+/// The memo caches of a context over one graph, which an operator keeps across
+/// the contexts it derives for that graph per call
+/// ([`ExecutionContext::keeping_caches`]). Each memo is keyed by what it
+/// resolves within its store, so it is shared only between contexts over the
+/// same snapshot, overlay, store, graph and `t`.
+pub(crate) struct MemberCaches {
+    key: (usize, Option<usize>, Option<usize>, GraphId, i64),
+    const_sid: ConstSidCache,
+    lang_tag: LangTagCache,
+    subject_iri: SubjectIriCache,
+    overlay_ops: SharedOverlayOpsCache,
+    translated_overlay: TranslatedOverlayCache,
+}
+
+impl MemberCaches {
+    fn key_of(ctx: &ExecutionContext<'_>) -> (usize, Option<usize>, Option<usize>, GraphId, i64) {
+        (
+            std::ptr::from_ref(ctx.active_snapshot) as usize,
+            ctx.overlay
+                .map(|overlay| std::ptr::from_ref(overlay).cast::<()>() as usize),
+            ctx.binary_store.as_ref().map(|s| Arc::as_ptr(s) as usize),
+            ctx.binary_g_id,
+            ctx.to_t,
+        )
+    }
+}
+
 /// The memo behind [`ExecutionContext::term_view_once`]. A clone starts it
 /// empty, as a builder that changes the view's inputs does: a clone whose
 /// graph or dataset is then set directly must not read its source's view.
@@ -1699,6 +1726,37 @@ impl<'a> ExecutionContext<'a> {
         let mut member = self.with_graph_ref(graph);
         member.eager_materialization = true;
         Some(member)
+    }
+
+    /// `self` reading through the memo caches `kept` holds, when they were
+    /// filled through a context over the same graph at the same `t`
+    /// ([`MemberCaches`]); otherwise `kept` takes `self`'s, empty as
+    /// [`Self::with_graph_ref`] starts them. An operator that derives a
+    /// member's context per call ([`Self::neutral_member_ctx`]) keeps them,
+    /// so the member's constants resolve, and its overlay translates, once
+    /// rather than once per call.
+    pub(crate) fn keeping_caches(mut self, kept: &mut Option<MemberCaches>) -> Self {
+        let key = MemberCaches::key_of(&self);
+        match kept {
+            Some(caches) if caches.key == key => {
+                self.const_sid_cache = Arc::clone(&caches.const_sid);
+                self.lang_tag_cache = Arc::clone(&caches.lang_tag);
+                self.subject_iri_cache = Arc::clone(&caches.subject_iri);
+                self.overlay_ops_cache = Arc::clone(&caches.overlay_ops);
+                self.translated_overlay_cache = Arc::clone(&caches.translated_overlay);
+            }
+            _ => {
+                *kept = Some(MemberCaches {
+                    key,
+                    const_sid: Arc::clone(&self.const_sid_cache),
+                    lang_tag: Arc::clone(&self.lang_tag_cache),
+                    subject_iri: Arc::clone(&self.subject_iri_cache),
+                    overlay_ops: Arc::clone(&self.overlay_ops_cache),
+                    translated_overlay: Arc::clone(&self.translated_overlay_cache),
+                });
+            }
+        }
+        self
     }
 
     /// Whether this scope's bindings are the primary ledger's own terms: its

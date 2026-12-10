@@ -1181,6 +1181,10 @@ pub struct NestedLoopJoinOperator {
     batched_accumulator: Vec<(usize, usize, LaneKey)>,
     /// The overlay plan waits for the first flush ([`Self::defers_batched_overlay`]).
     batched_overlay_deferred: bool,
+    /// The memo caches of the member context the lanes of a neutral scope
+    /// read through, derived per `next_batch` (`neutral_member_ctx`), kept
+    /// from one call to the next so they fill once per open.
+    member_caches: Option<crate::context::MemberCaches>,
     /// `(stored batch, row)` left rows a flush handed to the per-row path;
     /// drained before any further left row is read.
     per_row_backlog: VecDeque<(usize, usize)>,
@@ -1474,6 +1478,7 @@ impl NestedLoopJoinOperator {
             batched_overlay_mode: ProbeLanePlan::Clean,
             batched_accumulator: Vec::new(),
             batched_overlay_deferred: false,
+            member_caches: None,
             per_row_backlog: VecDeque::new(),
             batched_key_memo: FxHashMap::default(),
             batched_keys_unresolved: false,
@@ -1782,6 +1787,7 @@ impl Operator for NestedLoopJoinOperator {
 
         // Reset state for fresh execution
         self.pending_output.clear();
+        self.member_caches = None;
         self.count_only = None;
         self.grouped_count = None;
         self.pending_right_row = 0;
@@ -1865,16 +1871,19 @@ impl Operator for NestedLoopJoinOperator {
         // terms by IRI and stamping what they bind (`stamp_lane_rows`).
         // Only for a pattern the member codes as the query does, and with no
         // FILTER or BIND evaluated on the lane's rows before they are stamped.
-        let member_ctx = ctx.neutral_member_ctx().filter(|member| {
-            self.inline_ops.is_empty()
-                && self.right_scan_inline_ops.is_empty()
-                && crate::context::constants_coded_alike(
-                    ctx,
-                    member.active_snapshot,
-                    &self.right_pattern,
-                    self.object_bounds.as_ref(),
-                )
-        });
+        let member_ctx = ctx
+            .neutral_member_ctx()
+            .filter(|member| {
+                self.inline_ops.is_empty()
+                    && self.right_scan_inline_ops.is_empty()
+                    && crate::context::constants_coded_alike(
+                        ctx,
+                        member.active_snapshot,
+                        &self.right_pattern,
+                        self.object_bounds.as_ref(),
+                    )
+            })
+            .map(|member| member.keeping_caches(&mut self.member_caches));
         let lane_ctx = member_ctx.as_ref().unwrap_or(ctx);
         self.batched_overlay_deferred = self.defers_batched_overlay(lane_ctx);
         if !self.batched_overlay_deferred {
@@ -2352,6 +2361,7 @@ impl Operator for NestedLoopJoinOperator {
 
     fn close(&mut self) {
         self.left.close();
+        self.member_caches = None;
         self.right_replay = None;
         self.active_replay_batch = None;
         self.wildcard_stream = None;
