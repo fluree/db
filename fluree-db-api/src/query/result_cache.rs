@@ -303,6 +303,7 @@ impl Fluree {
 
         let lowered = match self.lower_view_query(db, input, &options)? {
             LoweredViewQuery::Dataset { dataset, ast } => {
+                let dataset = self.govern_ledger_graphs(db, *dataset).await?;
                 let result = self
                     .query_dataset_with_prepared_ast(&dataset, input, options, *ast)
                     .await?;

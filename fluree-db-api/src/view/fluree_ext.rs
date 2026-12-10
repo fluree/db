@@ -232,11 +232,7 @@ impl Fluree {
         };
 
         // Resolve effective config for this view's graph
-        let graph_iri = if view.graph_id == DEFAULT_GRAPH_ID {
-            None
-        } else {
-            view.snapshot.graph_registry.iri_for_graph_id(view.graph_id)
-        };
+        let graph_iri = super::graph_policy::config_graph_iri(&view.snapshot, view.graph_id);
         let resolved = config_resolver::resolve_effective_config(&config, graph_iri);
 
         // Pre-resolve `f:rulesSource` to a local graph id so the

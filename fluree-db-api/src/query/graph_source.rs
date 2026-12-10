@@ -158,10 +158,7 @@ impl Fluree {
             }
             let member = match single_ledger_graph(&ledger.snapshot, ledger.t(), name) {
                 SingleLedgerGraph::Default => native.clone(),
-                SingleLedgerGraph::User(g_id) => {
-                    let view = Self::select_graph_id(GraphDb::from_ledger_state(ledger), g_id)?;
-                    self.wrap_policy_defaults(view).await?
-                }
+                SingleLedgerGraph::User(g_id) => self.ledger_graph_view(&native, g_id).await?,
                 _ => continue,
             };
             dataset = dataset.with_named(name.as_ref(), member);

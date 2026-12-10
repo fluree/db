@@ -118,6 +118,7 @@ macro_rules! view_context_config {
                     .clone()
                     .unwrap_or_else(|| ::std::sync::Arc::clone(&__db.ledger_id)),
             ),
+            graph_policies: $executable.graph_policies.clone(),
             r2rml: $r2rml,
             bm25_provider: Some(&__index_provider),
             binary_store: __db.binary_store.clone(),
@@ -153,6 +154,7 @@ mod dataset_builder;
 mod dataset_query;
 mod explain;
 mod fluree_ext;
+mod graph_policy;
 pub(crate) mod query;
 mod query_builder;
 mod query_input;
@@ -161,6 +163,7 @@ mod types;
 mod union_graph;
 
 pub use dataset::DataSetDb;
+pub(crate) use graph_policy::{policy_enforcement, LedgerGraphs};
 pub use query_input::QueryInput;
 pub use stream_query::{OwnedStreamQuery, StreamDatasetPlan, StreamQueryPlan};
 pub(crate) use types::ViewGovernance;
