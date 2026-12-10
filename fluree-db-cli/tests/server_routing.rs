@@ -406,4 +406,57 @@ async fn policy_and_tracking_flags_reach_the_server_on_every_query_route() {
     // Tracking on the connection route reports its tally.
     let (_, tracked) = run(&both, "--sparql", &["--track-fuel"]);
     assert!(tracked.contains(", fuel "), "{tracked}");
+
+    // A body whose `opts` is null cannot shed the flags. The transport could
+    // put nothing into it and the server reads it as "no options", so the
+    // query ran with none and read the secret; a write committed past
+    // `--no-default-allow`.
+    let nulled = r#"{"@context":{"ex":"http://example.org/"},"select":["?name","?secret"],
+        "where":[{"@id":"?s","ex:name":"?name"},["optional",{"@id":"?s","ex:secret":"?secret"}]],
+        "opts":null}"#;
+    let out = fluree(dir.path())
+        .args([
+            "query",
+            "bug-repro",
+            "--jsonld",
+            "--format",
+            "json",
+            "-e",
+            nulled,
+        ])
+        .args(AS_USER)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && !stdout.contains("ssn-"),
+        "a null opts shed --as: {stdout}"
+    );
+    assert!(
+        stderr.contains("--as") && stderr.contains("null"),
+        "{stderr}"
+    );
+
+    let out = fluree(dir.path())
+        .args([
+            "insert",
+            "-l",
+            "people",
+            "--no-default-allow",
+            "-e",
+            r#"{"@context":{"ex":"http://example.org/"},"@graph":[{"@id":"ex:Mallory","ex:name":"Mallory"}],"opts":null}"#,
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a null opts shed --no-default-allow on a write: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("--no-default-allow") && stderr.contains("null"),
+        "{stderr}"
+    );
 }

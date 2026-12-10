@@ -9366,6 +9366,67 @@ fn a_flag_disagreeing_with_the_query_is_refused() {
         .stderr(predicate::str::contains("the transaction's opts.identity"));
 }
 
+/// A `null` in a multi-query cannot clear a policy flag. The dispatcher lays a
+/// sub-query's `opts`, and then its body's, over the envelope's, where the flags
+/// go, so a null there replaced the flag: with `--no-default-allow`, a sub-query
+/// naming `"default-allow": null` ran under no policy and read every row.
+#[test]
+fn a_null_in_a_multi_query_cannot_clear_a_policy_flag() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+
+    let envelope = |sub_opts: &str, body_opts: &str| {
+        format!(
+            r#"{{"queries":{{"q":{{"language":"jsonld"{sub_opts},"query":{{"@context":{{"ex":"http://example.org/"}},"from":"people:main","select":["?n"],"where":{{"@id":"?s","ex:name":"?n"}}{body_opts}}}}}}}}}"#
+        )
+    };
+    let run = |envelope: &str, flags: &[&str]| {
+        fluree_cmd(&tmp)
+            .args([
+                "--direct",
+                "multi-query",
+                "--output",
+                "json",
+                "-e",
+                envelope,
+            ])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    for (layer, envelope) in [
+        (
+            "sub-query opts",
+            envelope(r#","opts":{"default-allow":null}"#, ""),
+        ),
+        (
+            "body opts",
+            envelope("", r#","opts":{"default-allow":null}"#),
+        ),
+        ("body opts null", envelope("", r#","opts":null"#)),
+    ] {
+        let control = run(&envelope, &[]);
+        let stdout = String::from_utf8_lossy(&control.stdout);
+        assert!(
+            control.status.success() && stdout.contains("Alice") && stdout.contains("Bob"),
+            "{layer}: control: {stdout}\n{}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+
+        let denied = run(&envelope, &["--no-default-allow"]);
+        let stdout = String::from_utf8_lossy(&denied.stdout);
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            !denied.status.success() && !stdout.contains("Alice"),
+            "{layer}: a null cleared --no-default-allow: {stdout}"
+        );
+        assert!(
+            stderr.contains("--no-default-allow") && stderr.contains("null"),
+            "{layer}: {stderr}"
+        );
+    }
+}
+
 /// A policy flag that cannot be read or parsed fails the command on every
 /// route. The remote transport parsed `--policy` and `--policy-values` per
 /// request and dropped a failure, so the request went out without them: here

@@ -84,6 +84,11 @@ pub(crate) fn inject_policy_into_json_opts(body: &mut serde_json::Value, policy:
     let opts = obj
         .entry("opts")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    // A null `opts` would keep the flags out, and a server reads it as naming
+    // no options at all, so its headers would not apply either.
+    if opts.is_null() {
+        *opts = serde_json::Value::Object(serde_json::Map::new());
+    }
     let Some(opts_obj) = opts.as_object_mut() else {
         return;
     };
@@ -3322,6 +3327,22 @@ mod tests {
             }),
         );
         assert!(body["opts"].get("default-allow").is_none());
+    }
+
+    /// A null `opts` cannot keep the flags out of the body: a server reads it
+    /// as naming no options, so its headers would not apply either. (Commands
+    /// refuse a null `opts` before sending; this holds for any body none did.)
+    #[test]
+    fn a_null_body_opts_still_carries_the_flags() {
+        let mut body = serde_json::json!({ "opts": null });
+        inject_policy_into_json_opts(
+            &mut body,
+            &resolved(crate::cli::PolicyArgs {
+                no_default_allow: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(body["opts"], serde_json::json!({ "default-allow": false }));
     }
 
     /// `put_upload_file` must send a fixed `Content-Length` and NOT

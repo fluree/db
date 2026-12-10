@@ -364,7 +364,7 @@ Available on `fluree query` and `fluree multi-query` (and on `fluree insert`, `u
 | `--policy-values <JSON>` / `--policy-values-file <PATH>` | Bindings for parameterized policies, as a JSON object whose keys begin with `?$`. |
 | `--default-allow` / `--no-default-allow` | Allow, or deny, when no matching policy exists for the operation. With neither, the ledger's `f:defaultAllow` governs. |
 
-The flags apply to every query the command can run: one that reads a single ledger, one whose `FROM` / `FROM NAMED` or JSON-LD `from` names other ledgers (or uses `--connection`), a history range, and a query of a graph source. A query or transaction can also select policy itself, in its JSON-LD `opts` or SPARQL `# PRAGMA` lines; a flag that names the same option with a different value is refused with an error naming both, and agreeing or separate options combine. A malformed `--policy` / `--policy-values`, or a file that cannot be read, fails the command before it runs.
+The flags apply to every query the command can run: one that reads a single ledger, one whose `FROM` / `FROM NAMED` or JSON-LD `from` names other ledgers (or uses `--connection`), a history range, and a query of a graph source. A query or transaction can also select policy itself, in its JSON-LD `opts` or SPARQL `# PRAGMA` lines; a flag that names the same option with a different value is refused with an error naming both (a `null` for that option, or a null `opts`, counts as a different value), and agreeing or separate options combine. A malformed `--policy` / `--policy-values`, or a file that cannot be read, fails the command before it runs.
 
 ### Workflow
 

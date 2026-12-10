@@ -505,6 +505,66 @@ mod tests {
         check_policy_against_envelope(&envelope, &RequestPolicy::default()).unwrap();
     }
 
+    /// A `null` below the envelope cannot clear a flag. The dispatcher lays a
+    /// sub-query's `opts`, and then its JSON-LD body's, over the envelope's
+    /// (where the flags go), key by key, so a null there replaced the flag; a
+    /// body `"opts": null` replaced all of them. The check read either as
+    /// "unset" and let it through.
+    #[test]
+    fn a_null_below_the_envelope_cannot_clear_a_flag() {
+        let policy = resolved(PolicyArgs {
+            no_default_allow: true,
+            ..Default::default()
+        });
+        let body = serde_json::json!({"from": "x", "select": ["?s"], "where": {"@id": "?s"}});
+        let with_opts = |opts: JsonValue| {
+            let mut body = body.clone();
+            body["opts"] = opts;
+            body
+        };
+        for (layer, sub) in [
+            (
+                "sub-query opts",
+                serde_json::json!({"language": "jsonld", "query": body,
+                    "opts": {"default-allow": null}}),
+            ),
+            (
+                "sub-query opts, another spelling",
+                serde_json::json!({"language": "jsonld", "query": body,
+                    "opts": {"defaultAllow": null}}),
+            ),
+            (
+                "SPARQL sub-query opts",
+                serde_json::json!({"language": "sparql",
+                    "query": "SELECT ?s FROM <x> WHERE { ?s ?p ?o }",
+                    "opts": {"default-allow": null}}),
+            ),
+            (
+                "body opts",
+                serde_json::json!({"language": "jsonld",
+                    "query": with_opts(serde_json::json!({"default-allow": null}))}),
+            ),
+            (
+                "body opts null",
+                serde_json::json!({"language": "jsonld",
+                    "query": with_opts(JsonValue::Null)}),
+            ),
+        ] {
+            let envelope = serde_json::json!({"queries": {"q": sub}});
+            let err = check_policy_against_envelope(&envelope, &policy)
+                .expect_err(layer)
+                .to_string();
+            assert!(err.contains("--no-default-allow"), "{layer}: {err}");
+            assert!(err.contains("sub-query 'q''s opts"), "{layer}: {err}");
+            assert!(err.contains("null"), "{layer}: {err}");
+        }
+
+        // A null for an option no flag sets is the envelope's own business.
+        let envelope = serde_json::json!({"queries": {"q": {"language": "jsonld",
+            "query": body, "opts": {"identity": null}}}});
+        check_policy_against_envelope(&envelope, &policy).unwrap();
+    }
+
     #[test]
     fn inject_policy_single_policy_class_still_array() {
         // Single --policy-class value also emits an array (matches the
