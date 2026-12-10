@@ -179,29 +179,6 @@ pub async fn build_policy_context_from_opts(
     .await
 }
 
-/// Cross-ledger variant of [`build_policy_context_from_opts`].
-///
-/// `cross_ledger_restrictions` is a pre-materialized list produced
-/// against a model ledger by the cross-ledger resolver and
-/// translated into D's term space via
-/// `fluree_db_policy::wire_to_restrictions` (with the policy-class
-/// filter chain already applied). When supplied, the local
-/// same-ledger policy load (`load_policies_by_identity` /
-/// `load_policies_by_class` / `parse_inline_policy`) is bypassed
-/// for rule selection — those restrictions are used as-is, plus any
-/// inline `opts.policy` merge.
-///
-/// Identity contract: `opts.identity` is **bind-only** under
-/// cross-ledger. It resolves against D to populate `?$identity` for
-/// f:query rules; it never selects rules (same-ledger identity-mode
-/// consults the identity's D-local `f:policyClass` triples — those
-/// are intentionally ignored here because a cross-ledger
-/// `f:policySource` declares M the policy authority).
-///
-/// `policy_graphs` is still consulted for the identity binding's
-/// subject-existence check because identity binding always resolves
-/// against the data ledger; cross-ledger never contributes identity
-/// records.
 /// [`build_policy_context_from_opts`] plus a pre-resolved cross-ledger
 /// ontology bundle (`f:reasoningDefaults` / `f:schemaSource` with
 /// `f:ledger`): the model ledger's subclass/subproperty edges merge into the
@@ -229,6 +206,25 @@ pub async fn build_policy_context_from_opts_with_schema(
     .await
 }
 
+/// Cross-ledger variant of [`build_policy_context_from_opts`].
+///
+/// `cross_ledger_restrictions` is a pre-materialized list produced
+/// against a model ledger by the cross-ledger resolver and
+/// translated into D's term space via
+/// `fluree_db_policy::wire_to_restrictions` (with the policy-class
+/// filter chain already applied). When supplied, the local
+/// same-ledger policy load (`load_policies_by_identity` /
+/// `load_policies_by_class` / `parse_inline_policy`) is bypassed
+/// for rule selection — those restrictions are used as-is, plus any
+/// inline `opts.policy` merge.
+///
+/// Identity contract: `opts.identity` is **bind-only** under
+/// cross-ledger. It binds `?$identity` for f:query rules, encoded against
+/// D like any other term, whether or not D holds facts about it; it never
+/// selects rules (same-ledger identity-mode consults the identity's
+/// D-local `f:policyClass` triples — those are intentionally ignored here
+/// because a cross-ledger `f:policySource` declares M the policy
+/// authority).
 #[allow(clippy::too_many_arguments)]
 pub async fn build_policy_context_from_opts_with_cross_ledger(
     snapshot: &LedgerSnapshot,
@@ -271,8 +267,9 @@ async fn build_policy_context_from_opts_inner(
     // root (unrestricted) context; `default_allow` governs instead.
     let has_cross_ledger_source = cross_ledger_restrictions.is_some();
 
-    // An identity binds, and a same-ledger policy class selects, from
-    // `policy_graphs`; an inline policy alone reads none of them.
+    // An identity's records (its `f:policyClass` triples) and a same-ledger
+    // policy class's rules live in `policy_graphs`; an inline policy alone
+    // reads none of them.
     if opts.identity.is_some() || (!has_cross_ledger_source && opts.policy_class.is_some()) {
         refuse_dropped_policy_graphs(snapshot, policy_graphs, to_t)?;
     }
@@ -303,70 +300,46 @@ async fn build_policy_context_from_opts_inner(
     // Build policy values map first (SID mappings for policy variables)
     let mut policy_values = build_policy_values(snapshot, &opts.policy_values)?;
 
-    // Load policies and resolve identity SID.
+    // `?$identity` binds to the identity the request names, encoded the way
+    // every other policy term is, so it binds whether or not this ledger holds
+    // facts about the identity and whether or not its namespace has a code.
+    // A request that names none binds the identity its `policy-values` give.
+    // Only a request with neither is anonymous: `PolicyContext` grounds it to
+    // a term that matches nothing. The context and the values map the
+    // conditions read take this one binding, so the two cannot disagree.
+    let identity_sid = match &opts.identity {
+        Some(identity_iri) => Some(named_identity_sid(snapshot, identity_iri)),
+        None => policy_values.get("?$identity").cloned(),
+    };
+    if let Some(sid) = &identity_sid {
+        policy_values.insert("?$identity".to_string(), sid.clone());
+    }
+
+    // Select the stored policies.
     //
-    // When opts.identity is set (same-ledger), load_policies_by_identity returns a
-    // three-state enum distinguishing identity-not-in-ledger,
-    // identity-exists-with-no-policies, and identity-exists-with-policies. The
-    // distinction matters for binding `?$identity` in policy_values (only possible
-    // when we have a concrete SID), not for gating access — `opts.default_allow`
-    // governs in all three cases.
-    //
-    // Stored-policy selection priority: cross-ledger restrictions >
-    // identity + policy_class (classes select, identity binds) > identity >
-    // policy_class. Inline `opts.policy` is not part of the chain — it merges
-    // additively after selection.
-    // `?$identity` binding priority: identity > policy_values["?$identity"].
-    let (identity_sid, mut restrictions) = if let Some(merged) = cross_ledger_restrictions {
+    // Priority: cross-ledger restrictions > identity + policy_class (classes
+    // select) > identity (its `f:policyClass` triples select) > policy_class.
+    // Inline `opts.policy` is not part of the chain — it merges additively
+    // after selection. Only identity-mode selection reads the ledger's facts
+    // about the identity; binding never does (above).
+    let mut restrictions = if let Some(merged) = cross_ledger_restrictions {
         // Cross-ledger short-circuit: the resolver already materialized
         // restrictions from the model ledger, filtered by the policy-class
-        // chain. Rule selection is complete before this function runs.
+        // chain. Rule selection is complete before this function runs. The
+        // identity never selects rules here: a cross-ledger f:policySource
+        // declares M the policy authority, so the identity's D-local
+        // `f:policyClass` triples are not consulted.
         //
-        // Identity contract: an identity on the request is BIND-ONLY here.
-        // It resolves against the data ledger to populate `?$identity` for
-        // f:query rules — it never selects rules the way same-ledger
-        // identity-mode does (via the identity's f:policyClass triples in
-        // D). Those D-local triples are intentionally not consulted: a
-        // cross-ledger f:policySource declares M the policy authority.
-        // An identity with no subject node in D yields an unbound
-        // `?$identity` (f:query rules referencing it won't match), same as
-        // identity-mode's NotFound.
-        //
-        // opts.policy (inline JSON-LD) still applies — it merges after the
-        // selection chain. Moving — not cloning — the owned input keeps
-        // model-ledger policy sets (which can be large: each
-        // `PolicyRestriction` carries strings + hash sets) from paying a
-        // per-request copy.
-        let identity_sid = if let Some(identity_iri) = &opts.identity {
-            let resolved =
-                resolve_identity_binding_sid(snapshot, overlay, to_t, identity_iri, policy_graphs)
-                    .await?;
-            if let Some(sid) = &resolved {
-                policy_values.insert("?$identity".to_string(), sid.clone());
-            }
-            resolved
-        } else if let Some(sid) = policy_values.get("?$identity") {
-            Some(sid.clone())
-        } else if let Some(pv) = &opts.policy_values {
-            if pv.contains_key("?$identity") {
-                return Err(ApiError::query(
-                    "?$identity provided in policy-values but could not be encoded",
-                ));
-            }
-            None
-        } else {
-            None
-        };
-
-        (identity_sid, merged)
-    } else if let (Some(identity_iri), Some(classes)) = (&opts.identity, opts.policy_class.as_ref())
-    {
+        // Moving — not cloning — the owned input keeps model-ledger policy
+        // sets (which can be large: each `PolicyRestriction` carries strings
+        // + hash sets) from paying a per-request copy.
+        merged
+    } else if let (Some(_), Some(classes)) = (&opts.identity, opts.policy_class.as_ref()) {
         // Same-ledger identity + explicit `policy-class`: the request's
-        // classes select the policy set; the identity is BIND-ONLY — it
-        // resolves to populate `?$identity` for f:query rules and never
-        // drives rule selection. This mirrors the cross-ledger identity
-        // contract above. An explicitly empty class list selects no stored
-        // policies; it must not fall back to this identity's wider assignments.
+        // classes select the policy set and the identity only binds. This
+        // mirrors the cross-ledger identity contract above. An explicitly
+        // empty class list selects no stored policies; it must not fall back
+        // to this identity's wider assignments.
         //
         // Without this arm, a request carrying both fields silently ignored
         // `policy-class` and fell through to identity-mode selection below —
@@ -377,59 +350,16 @@ async fn build_policy_context_from_opts_inner(
         // systems). Gateways that resolve grant-derived classes per request
         // and forward them alongside the authenticated identity depend on
         // the classes being honored.
-        let identity_sid =
-            resolve_identity_binding_sid(snapshot, overlay, to_t, identity_iri, policy_graphs)
-                .await?;
-        if let Some(sid) = &identity_sid {
-            policy_values.insert("?$identity".to_string(), sid.clone());
-        }
-        let restrictions =
-            load_policies_by_class(snapshot, overlay, to_t, classes, policy_graphs).await?;
-        (identity_sid, restrictions)
+        load_policies_by_class(snapshot, overlay, to_t, classes, policy_graphs).await?
     } else if let Some(identity_iri) = &opts.identity {
-        match load_policies_by_identity(snapshot, overlay, to_t, identity_iri, policy_graphs)
-            .await?
-        {
-            IdentityLookupResult::NotFound => {
-                // IRI unresolvable or no subject node in this ledger. No SID to bind
-                // and no restrictions to apply; default_allow governs as configured.
-                (None, vec![])
-            }
-            IdentityLookupResult::FoundNoPolicies { identity_sid } => {
-                policy_values.insert("?$identity".to_string(), identity_sid.clone());
-                (Some(identity_sid), vec![])
-            }
-            IdentityLookupResult::FoundWithPolicies {
-                identity_sid,
-                restrictions,
-            } => {
-                policy_values.insert("?$identity".to_string(), identity_sid.clone());
-                (Some(identity_sid), restrictions)
-            }
-        }
+        // Identity mode: the identity's `f:policyClass` triples select its
+        // stored policies. An identity with none (or none in this ledger at
+        // all) selects none, and `default_allow` governs as configured.
+        load_policies_by_identity(snapshot, overlay, to_t, identity_iri, policy_graphs).await?
+    } else if let Some(classes) = &opts.policy_class {
+        load_policies_by_class(snapshot, overlay, to_t, classes, policy_graphs).await?
     } else {
-        // Non-identity paths: resolve ?$identity from policy_values if present,
-        // then load restrictions from policy_class / inline policy / none.
-        let identity_sid = if let Some(sid) = policy_values.get("?$identity") {
-            Some(sid.clone())
-        } else if let Some(pv) = &opts.policy_values {
-            if pv.contains_key("?$identity") {
-                return Err(ApiError::query(
-                    "?$identity provided in policy-values but could not be encoded",
-                ));
-            }
-            None
-        } else {
-            None
-        };
-
-        let restrictions = if let Some(classes) = &opts.policy_class {
-            load_policies_by_class(snapshot, overlay, to_t, classes, policy_graphs).await?
-        } else {
-            vec![]
-        };
-
-        (identity_sid, restrictions)
+        vec![]
     };
 
     // Inline `opts.policy` merges additively in every selection mode: the
@@ -589,85 +519,26 @@ pub async fn identity_has_no_policies(
     to_t: i64,
     identity_iri: &str,
 ) -> Result<bool> {
-    match load_policies_by_identity(
-        snapshot,
-        overlay,
-        to_t,
-        identity_iri,
-        &DEFAULT_POLICY_GRAPHS,
+    let Ok(identity_sid) = resolve_identity_iri_to_sid(snapshot, identity_iri) else {
+        return Ok(false);
+    };
+    let graphs = &DEFAULT_POLICY_GRAPHS;
+    Ok(
+        identity_policy_classes(snapshot, overlay, to_t, &identity_sid, graphs)
+            .await?
+            .is_empty()
+            && subject_exists_in_graphs(snapshot, overlay, to_t, &identity_sid, graphs).await?,
     )
-    .await?
-    {
-        IdentityLookupResult::FoundNoPolicies { .. } => Ok(true),
-        IdentityLookupResult::FoundWithPolicies { .. } | IdentityLookupResult::NotFound => {
-            Ok(false)
-        }
-    }
 }
 
 // ============================================================================
 // Identity-based policy loading
 // ============================================================================
 
-/// Outcome of looking up an identity's policies in the ledger.
-///
-/// The three-way split lets callers distinguish whether a concrete identity SID is
-/// available for binding `?$identity` in `policy_values`, and whether the identity
-/// carries restrictions. `default_allow` governs access in all three cases — the
-/// "not found" / "found-no-policies" distinction is about SID availability, not gating.
-///
-/// [`identity_has_no_policies`] exposes the local-assignment distinction for
-/// inspection. It is not an authorization or delegation check.
-enum IdentityLookupResult {
-    /// The identity IRI is not one this ledger can hold (its prefix has no code while
-    /// the namespace table has room), or has no subject node in this ledger. No
-    /// identity SID is available to bind `?$identity`.
-    NotFound,
-    /// The identity IRI exists as a subject in the ledger but has no `f:policyClass`
-    /// property. No restrictions apply; `default_allow` governs access.
-    FoundNoPolicies { identity_sid: Sid },
-    /// The identity IRI exists and has associated policy restrictions.
-    FoundWithPolicies {
-        identity_sid: Sid,
-        restrictions: Vec<PolicyRestriction>,
-    },
-}
-
-/// Resolve an identity IRI to a bindable SID **without loading its policies**.
-///
-/// Used under cross-ledger `f:policySource`, where rule selection is
-/// exclusively the wire's policy-class filter and the identity contributes
-/// only the `?$identity` binding. Mirrors identity-mode's three-state
-/// contract for the binding decision: `None` when the IRI is unresolvable or
-/// has no subject node in the searched graphs (identity-mode's `NotFound` —
-/// no binding), `Some(sid)` when the subject exists (with or without
-/// D-local policies, which are intentionally not consulted here).
-async fn resolve_identity_binding_sid(
-    snapshot: &LedgerSnapshot,
-    overlay: &dyn fluree_db_core::OverlayProvider,
-    to_t: i64,
-    identity_iri: &str,
-    graphs: &[fluree_db_core::GraphId],
-) -> Result<Option<Sid>> {
-    let identity_sid = match resolve_identity_iri_to_sid(snapshot, identity_iri) {
-        Ok(sid) => sid,
-        Err(_) => return Ok(None),
-    };
-
-    if subject_exists_in_graphs(snapshot, overlay, to_t, &identity_sid, graphs).await? {
-        Ok(Some(identity_sid))
-    } else {
-        Ok(None)
-    }
-}
-
 /// True if `subject` appears as the subject of at least one flake in any of
 /// `graphs`. A `SPOT` range capped at one flake — the cheapest existence probe.
 ///
-/// Shared by identity binding under cross-ledger policy
-/// ([`resolve_identity_binding_sid`]) and same-ledger identity-mode's
-/// found-no-policies check ([`load_policies_by_identity`]) so the two agree on
-/// what "the identity exists" means (same index, same graph set).
+/// [`identity_has_no_policies`]'s check that the identity is in the ledger.
 async fn subject_exists_in_graphs(
     snapshot: &LedgerSnapshot,
     overlay: &dyn fluree_db_core::OverlayProvider,
@@ -696,8 +567,9 @@ async fn subject_exists_in_graphs(
 
 /// Look up the policies for `identity_iri` via its `f:policyClass` property.
 ///
-/// Returns an [`IdentityLookupResult`] that distinguishes whether the identity
-/// subject exists in the ledger and whether it carries any restrictions.
+/// Selection only. An identity with no `f:policyClass` in `policy_graphs`, or
+/// one this ledger cannot hold, selects no policies, and `default_allow`
+/// governs; either way `?$identity` binds to it ([`named_identity_sid`]).
 ///
 /// Legacy equivalent: `wrap-identity-policy`
 ///
@@ -714,14 +586,27 @@ async fn load_policies_by_identity(
     to_t: i64,
     identity_iri: &str,
     policy_graphs: &[fluree_db_core::GraphId],
-) -> Result<IdentityLookupResult> {
-    // Encode the identity IRI strictly — unregistered namespaces (including CURIEs
-    // passed as opts.identity) produce NotFound rather than a silent empty result.
-    let identity_sid = match resolve_identity_iri_to_sid(snapshot, identity_iri) {
-        Ok(sid) => sid,
-        Err(_) => return Ok(IdentityLookupResult::NotFound),
+) -> Result<Vec<PolicyRestriction>> {
+    // Strict: an IRI this ledger cannot hold has no `f:policyClass` here.
+    let Ok(identity_sid) = resolve_identity_iri_to_sid(snapshot, identity_iri) else {
+        return Ok(vec![]);
     };
+    let class_sids =
+        identity_policy_classes(snapshot, overlay, to_t, &identity_sid, policy_graphs).await?;
+    if class_sids.is_empty() {
+        return Ok(vec![]);
+    }
+    load_policies_of_classes(snapshot, overlay, to_t, &class_sids, policy_graphs).await
+}
 
+/// The classes `<identity> f:policyClass ?class` names in `policy_graphs`.
+async fn identity_policy_classes(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn fluree_db_core::OverlayProvider,
+    to_t: i64,
+    identity_sid: &Sid,
+    policy_graphs: &[fluree_db_core::GraphId],
+) -> Result<Vec<Sid>> {
     // `https://ns.flur.ee/db#` is in default_namespace_codes() and is pre-registered in
     // every ledger from genesis, so this encoding cannot fail in practice. Propagate as an
     // internal error rather than silently absorbing an invariant violation.
@@ -756,24 +641,7 @@ async fn load_policies_by_identity(
         }
     }
 
-    if class_sids.is_empty() {
-        // No f:policyClass found. Determine whether the identity subject itself exists
-        // in any of the configured policy graphs. Both the policyClass lookup and this
-        // existence check must cover the same set of graphs so that named-graph
-        // policy configurations work consistently.
-        if subject_exists_in_graphs(snapshot, overlay, to_t, &identity_sid, policy_graphs).await? {
-            return Ok(IdentityLookupResult::FoundNoPolicies { identity_sid });
-        }
-        return Ok(IdentityLookupResult::NotFound);
-    }
-
-    // Step 2: Load policies of those classes
-    let restrictions =
-        load_policies_of_classes(snapshot, overlay, to_t, &class_sids, policy_graphs).await?;
-    Ok(IdentityLookupResult::FoundWithPolicies {
-        identity_sid,
-        restrictions,
-    })
+    Ok(class_sids)
 }
 
 // ============================================================================
@@ -1610,7 +1478,18 @@ fn resolve_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Result<Sid> {
     Ok(snapshot.encode_iri(iri).unwrap_or_else(|| Sid::new(0, iri)))
 }
 
-/// Resolve an identity IRI to a SID **strictly**.
+/// The Sid `?$identity` binds for a request that names `iri`.
+///
+/// Lenient, like every other policy term ([`resolve_iri_to_sid`]): binding is
+/// the request's identity as a term, so it never depends on what this ledger
+/// holds about the identity. An IRI whose namespace has no code binds as
+/// `Sid(EMPTY, iri)`, which is also how a policy condition naming that IRI
+/// encodes it.
+fn named_identity_sid(snapshot: &LedgerSnapshot, iri: &str) -> Sid {
+    snapshot.encode_iri(iri).unwrap_or_else(|| Sid::new(0, iri))
+}
+
+/// Resolve an identity IRI to a SID **strictly**, for selection.
 ///
 /// Connection `opts.identity` is used to look up policies via `f:policyClass`.
 /// An IRI this ledger cannot hold (its prefix has no code while the namespace
