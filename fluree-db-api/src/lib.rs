@@ -226,9 +226,10 @@ pub use graph_source::{
 pub use graph_transact_builder::{GraphTransactBuilder, StagedGraph};
 #[cfg(not(target_arch = "wasm32"))]
 pub use import::{
-    is_bulk_import_file, scan_directory_format, CreateBuilder, DirectoryFormat,
-    EffectiveImportSettings, GraphImportTarget, ImportBuilder, ImportConfig, ImportError,
-    ImportPhase, ImportResult, ImportSummary, ImportedGraph, RemoteSource,
+    bulk_import_extensions, bulk_import_suffix, is_bulk_import_file, scan_directory_format,
+    CreateBuilder, DirectoryFormat, EffectiveImportSettings, GraphImportTarget, ImportBuilder,
+    ImportConfig, ImportError, ImportPhase, ImportResult, ImportSummary, ImportedGraph,
+    RemoteSource,
 };
 pub use ledger::CreateLedgerOptions;
 pub use ledger_info::{

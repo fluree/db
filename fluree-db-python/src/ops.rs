@@ -50,7 +50,7 @@ pub(crate) fn validate<'py>(
         )?),
         "rdfxml" => {
             return Err(invalid_request(
-                "inline shapes are Turtle or JSON-LD; RDF/XML shapes are inserted into a graph and named with graph=",
+                "inline shapes are Turtle or JSON-LD; RDF/XML shapes are inserted into a graph and named with shapes_graph=",
             ))
         }
         other => return Err(invalid_request(format!("unknown shapes source {other:?}"))),

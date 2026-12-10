@@ -903,7 +903,7 @@ This is the transport behind `fluree create … --remote … --from big.flpack` 
 
 #### Source uploads (server-side bulk import)
 
-The same handshake also accepts **raw source data** — the formats `fluree create --from` takes locally — and runs the chunked bulk-import pipeline server-side instead of a `.flpack` restore. Servers that support it advertise `"source-upload"` in `import.modes` plus an `import.source_formats` list (`ttl`, `nt`, `nq`, `trig`, `jsonld`, `json`, `jsonl`, `ndjson` — optionally `.gz`/`.zst` — and `csv`, `cypher`/`cyp`/`cql`, which are converted to JSON-LD shards on the server before import).
+The same handshake also accepts **raw source data** — the formats `fluree create --from` takes locally — and runs the chunked bulk-import pipeline server-side instead of a `.flpack` restore. Servers that support it advertise `"source-upload"` in `import.modes` plus an `import.source_formats` list (`ttl`, `trig`, `nt`, `nq`, `jsonld`, `json`, `rdf`, `owl`, `jsonl`, `ndjson` — optionally `.gz`/`.zst` — and `csv`, `cypher`/`cyp`/`cql`, which are converted to JSON-LD shards on the server before import).
 
 Mint with two extra fields:
 

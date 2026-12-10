@@ -914,7 +914,7 @@ impl FileFormat {
     fn of(path: &Path) -> Option<Self> {
         use crate::rdf::RdfFormat;
         let ext = effective_extension(path).0?;
-        if matches!(ext.as_str(), "jsonl" | "ndjson") {
+        if NDJSON_EXTENSIONS.contains(&ext.as_str()) {
             return Some(Self::Ndjson);
         }
         Some(match RdfFormat::from_extension(&ext)? {
@@ -1474,6 +1474,36 @@ pub(crate) fn effective_extension(path: &Path) -> (Option<String>, Compression) 
 /// [`RdfFormat::from_extension`]: crate::rdf::RdfFormat::from_extension
 pub fn is_bulk_import_file(path: &Path) -> bool {
     FileFormat::of(path).is_some()
+}
+
+/// The newline-delimited JSON-LD extensions: the one family only the import
+/// reads, beside every [`RdfFormat`](crate::rdf::RdfFormat)'s.
+const NDJSON_EXTENSIONS: [&str; 2] = ["jsonl", "ndjson"];
+
+/// Every extension [`is_bulk_import_file`] accepts, lowercase and without the
+/// dot, before any `.gz`/`.zst` suffix: for a caller that lists what it takes
+/// (a server's discovery document, an error naming the alternatives).
+pub fn bulk_import_extensions() -> impl Iterator<Item = &'static str> {
+    crate::rdf::RdfFormat::ALL
+        .into_iter()
+        .flat_map(crate::rdf::RdfFormat::extensions)
+        .copied()
+        .chain(NDJSON_EXTENSIONS)
+}
+
+/// The suffix of `path` the import reads its format and compression from,
+/// lowercase (`ttl`, `owl.gz`, `nq.zst`), or `None` when the import does not
+/// read the file. A caller that stores the file under another name keeps
+/// this suffix, so the stored copy reads exactly as the original would.
+pub fn bulk_import_suffix(path: &Path) -> Option<String> {
+    FileFormat::of(path)?;
+    let (ext, compression) = effective_extension(path);
+    let ext = ext?;
+    Some(match compression {
+        Compression::None => ext,
+        Compression::Gzip => format!("{ext}.gz"),
+        Compression::Zstd => format!("{ext}.zst"),
+    })
 }
 
 /// Buffer size for decoded input streams, sized to match the splitter's scan
@@ -8175,6 +8205,44 @@ mod session_tests {
     fn a_rebuild_session_names_no_import_process() {
         let rebuild = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
         assert_eq!(super::session_pid(&rebuild), None);
+    }
+}
+
+#[cfg(test)]
+mod file_name_tests {
+    use super::{bulk_import_extensions, bulk_import_suffix, is_bulk_import_file};
+    use std::path::Path;
+
+    /// The listed extensions are the ones read: each is accepted plain and
+    /// under every compression, and its suffix is the name's, lowercased.
+    #[test]
+    fn every_listed_extension_is_read() {
+        let listed: Vec<_> = bulk_import_extensions().collect();
+        for ext in ["ttl", "nt", "nq", "trig", "jsonld", "json", "rdf", "owl"] {
+            assert!(listed.contains(&ext), "{ext} missing from {listed:?}");
+        }
+        for ext in listed {
+            for (name, suffix) in [
+                (format!("data.{ext}"), ext.to_string()),
+                (
+                    format!("DATA.{}.GZ", ext.to_uppercase()),
+                    format!("{ext}.gz"),
+                ),
+                (format!("data.{ext}.zstd"), format!("{ext}.zst")),
+            ] {
+                assert!(is_bulk_import_file(Path::new(&name)), "{name}");
+                assert_eq!(bulk_import_suffix(Path::new(&name)), Some(suffix));
+            }
+        }
+    }
+
+    /// A name the import does not read has no suffix.
+    #[test]
+    fn an_unread_name_has_no_suffix() {
+        for name in ["data.csv", "data.gz", "data", "data.xml.gz"] {
+            assert!(!is_bulk_import_file(Path::new(name)), "{name}");
+            assert_eq!(bulk_import_suffix(Path::new(name)), None, "{name}");
+        }
     }
 }
 
