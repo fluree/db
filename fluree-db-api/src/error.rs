@@ -1421,12 +1421,14 @@ mod tests {
     use fluree_vocab::errors::*;
 
     /// An error handed on to another caller answers as the original does:
-    /// the same status, `@type`, message, and the same answer to every
-    /// question callers branch on. Its variant is the original's wherever the
-    /// payload can be rebuilt.
+    /// the same status, message, and the same answer to every question
+    /// callers branch on, and the same `@type` wherever it keeps its variant.
+    /// Run over every variant (and the forms the predicates split on), so a
+    /// variant a predicate matches cannot fall into the flattening arm
+    /// unnoticed.
     #[test]
     fn an_error_handed_on_answers_as_the_original() {
-        let originals = [
+        let forms = [
             ApiError::NotFound("ledger a:main".into()),
             ApiError::NotFound("Graph source g:main".into()),
             ApiError::Ledger(LE::NotFound("a:main".into())),
@@ -1464,11 +1466,19 @@ mod tests {
             }),
             ApiError::http(409, "taken"),
         ];
+        let originals = every_variant()
+            .into_iter()
+            .map(|(error, _, _)| error)
+            .chain(forms);
         for original in originals {
             let handed = original.handed_on();
             assert_eq!(handed.status_code(), original.status_code(), "{original:?}");
-            assert_eq!(handed.error_type(), original.error_type(), "{original:?}");
             assert_eq!(handed.to_string(), original.to_string(), "{original:?}");
+            let flattened = matches!(handed, ApiError::Http { .. })
+                && !matches!(original, ApiError::Http { .. });
+            if !flattened {
+                assert_eq!(handed.error_type(), original.error_type(), "{original:?}");
+            }
             assert_eq!(
                 handed.is_not_found(),
                 original.is_not_found(),
