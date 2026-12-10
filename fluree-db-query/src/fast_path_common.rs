@@ -5925,10 +5925,12 @@ mod tests {
             .with_named_graph(A, graph(MemberPolicy::Own(Arc::clone(&a_policy))))
             .with_named_graph(INHERITS, graph(MemberPolicy::Inherit))
             .with_named_graph(OPEN, graph(MemberPolicy::Unrestricted));
-        let ctx = ExecutionContext::new(&snapshot, &vars)
-            .with_policy_enforcer(Arc::clone(&query_policy))
-            .with_policy_source(Some(Arc::from("test:main")))
-            .with_dataset(&dataset);
+        // The dataset attached before the policy: the query's policy is
+        // recorded whichever comes first.
+        let mut ctx = ExecutionContext::new(&snapshot, &vars)
+            .with_dataset(&dataset)
+            .with_policy_enforcer(Arc::clone(&query_policy));
+        ctx.set_policy_source(Some(Arc::from("test:main")));
         let in_a = ctx.with_active_graph(Arc::from(A));
         let is = |ctx: &ExecutionContext<'_>, enforcer: &Arc<QueryPolicyEnforcer>| {
             ctx.policy_enforcer

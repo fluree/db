@@ -368,12 +368,16 @@ pub struct ExecutionContext<'a> {
     /// graph, `None` when it does not. A graph-source scan outside a dataset
     /// reads this context's policy only when it is that source's own.
     pub policy_source: Option<Arc<str>>,
-    /// The view policy the query itself runs under, and the graph it is:
-    /// what a dataset member that inherits its policy
-    /// ([`MemberPolicy::Inherit`]) reads under, at any scope depth. Set with
-    /// the query's context; a `GRAPH` scope sets `policy_enforcer` and
-    /// `policy_source` for the graph it reads, never this.
-    query_policy: QueryPolicy,
+    /// In a dataset, the view policy the query itself runs under, and the
+    /// graph it is: what a member that inherits its policy
+    /// ([`MemberPolicy::Inherit`]) reads under, at any scope depth. Taken
+    /// from this context's own when the query's context is built (its
+    /// policy and dataset builders); a `GRAPH` scope sets `policy_enforcer`
+    /// and `policy_source` for the graph it reads, never this. `None` outside
+    /// a dataset, where nothing inherits and a context's policy is the
+    /// query's, so a single-graph context carries one word and no reference
+    /// count for it.
+    query_policy: Option<Arc<QueryPolicy>>,
     /// Optional BM25 index provider for `Pattern::IndexSearch` (legacy, returns raw index)
     pub bm25_provider: Option<&'a dyn Bm25IndexProvider>,
     /// Optional BM25 search provider for `Pattern::IndexSearch` (preferred, returns search results)
@@ -636,7 +640,6 @@ pub enum ScopePolicy<'c> {
 
 /// The view policy a query runs under and the graph it is, as the query was
 /// built ([`ExecutionContext`]'s `query_policy`).
-#[derive(Clone, Default)]
 struct QueryPolicy {
     enforcer: Option<Arc<QueryPolicyEnforcer>>,
     source: Option<Arc<str>>,
@@ -768,7 +771,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000, // Default batch size
             policy_enforcer: None,
             policy_source: None,
-            query_policy: QueryPolicy::default(),
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -837,7 +840,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
-            query_policy: QueryPolicy::default(),
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -910,7 +913,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
-            query_policy: QueryPolicy::default(),
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -972,7 +975,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
-            query_policy: QueryPolicy::default(),
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -1033,7 +1036,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
-            query_policy: QueryPolicy::default(),
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -1096,7 +1099,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
-            query_policy: QueryPolicy::default(),
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -1208,17 +1211,30 @@ impl<'a> ExecutionContext<'a> {
     /// The enforcer wraps a PolicyContext and provides async evaluation.
     /// Access the raw PolicyContext via `enforcer.policy()` if needed.
     pub fn with_policy_enforcer(mut self, enforcer: Arc<QueryPolicyEnforcer>) -> Self {
-        self.query_policy.enforcer = Some(Arc::clone(&enforcer));
         self.policy_enforcer = Some(enforcer);
+        self.capture_query_policy();
         self
     }
 
     /// Name the graph whose view policy this query's enforcer is (see
-    /// [`Self::policy_source`]).
-    pub fn with_policy_source(mut self, source: Option<Arc<str>>) -> Self {
-        self.query_policy.source.clone_from(&source);
+    /// [`Self::policy_source`]). Set in place: a by-value builder would move
+    /// the whole context for one field.
+    pub fn set_policy_source(&mut self, source: Option<Arc<str>>) {
         self.policy_source = source;
-        self
+        self.capture_query_policy();
+    }
+
+    /// Record this context's policy as the query's own (`query_policy`), for
+    /// the members of its dataset that inherit it. Each builder of the
+    /// query's context that sets its policy or its dataset calls this, so the
+    /// order they run in does not matter.
+    fn capture_query_policy(&mut self) {
+        if self.dataset.is_some() {
+            self.query_policy = Some(Arc::new(QueryPolicy {
+                enforcer: self.policy_enforcer.clone(),
+                source: self.policy_source.clone(),
+            }));
+        }
     }
 
     /// Attach an execution tracker to this context.
@@ -1370,7 +1386,10 @@ impl<'a> ExecutionContext<'a> {
         };
         restricts(self.policy_enforcer.as_ref())
             || self.dataset.is_some_and(|ds| {
-                restricts(self.query_policy.enforcer.as_ref()) || ds.has_any_policy()
+                self.query_policy
+                    .as_ref()
+                    .is_some_and(|query| restricts(query.enforcer.as_ref()))
+                    || ds.has_any_policy()
             })
     }
 
@@ -1420,10 +1439,12 @@ impl<'a> ExecutionContext<'a> {
             // A graph's own enforcer is built for that graph.
             MemberPolicy::Own(enforcer) => (Some(enforcer), Some(&graph.ledger_id)),
             MemberPolicy::Unrestricted => (None, Some(&graph.ledger_id)),
-            MemberPolicy::Inherit => (
-                self.query_policy.enforcer.as_ref(),
-                self.query_policy.source.as_ref(),
-            ),
+            MemberPolicy::Inherit => match &self.query_policy {
+                Some(query) => (query.enforcer.as_ref(), query.source.as_ref()),
+                // No dataset was ever attached: this context's policy is the
+                // query's.
+                None => (self.policy_enforcer.as_ref(), self.policy_source.as_ref()),
+            },
         }
     }
 
@@ -1602,6 +1623,7 @@ impl<'a> ExecutionContext<'a> {
         self.multi_ledger = Self::compute_multi_ledger(Some(dataset), &self.active_graph);
         self.dataset = Some(dataset);
         self.term_view_once = TermViewMemo::default();
+        self.capture_query_policy();
         self
     }
 
@@ -2190,12 +2212,9 @@ impl<'a> ExecutionContext<'a> {
     /// graph scope it leaves; a per-member context (no dataset) keeps its
     /// member's.
     pub fn with_default_graph(&self) -> Self {
-        let (policy_enforcer, policy_source) = match self.dataset {
-            Some(_) => (
-                self.query_policy.enforcer.clone(),
-                self.query_policy.source.clone(),
-            ),
-            None => (self.policy_enforcer.clone(), self.policy_source.clone()),
+        let (policy_enforcer, policy_source) = match (&self.query_policy, self.dataset) {
+            (Some(query), Some(_)) => (query.enforcer.clone(), query.source.clone()),
+            _ => (self.policy_enforcer.clone(), self.policy_source.clone()),
         };
         // In dataset mode, ensure binary scans route back to the default graph's g_id.
         // When multiple default graphs are active, binary scans can't represent a union;

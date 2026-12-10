@@ -1229,7 +1229,7 @@ async fn execute_prepared_into<'a, S: BatchSink>(
         };
         ctx = ctx.with_policy_enforcer(enforcer);
     }
-    ctx = ctx.with_policy_source(config.policy_source);
+    ctx.set_policy_source(config.policy_source);
     if let Some(dataset) = patched_dataset.as_ref().or(config.dataset) {
         ctx = ctx.with_dataset(dataset);
     }
