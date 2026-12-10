@@ -396,6 +396,7 @@ impl<'a> MappingExtractor<'a> {
         // Extract rr:template
         if let Some(template_obj) = self.find_object_optional(&sm_triples, R2RML::TEMPLATE) {
             if let Some(template) = self.term_to_string(&template_obj) {
+                let template = valid_template(template)?;
                 subject_map.template_columns = crate::mapping::extract_template_columns(&template);
                 subject_map.template = Some(template);
             }
@@ -553,7 +554,7 @@ impl<'a> MappingExtractor<'a> {
             return Ok(constant_graph(iri));
         }
         if let Some(template) = template {
-            return Ok(Some(GraphMap::template(template)));
+            return Ok(Some(GraphMap::template(valid_template(template)?)));
         }
         Ok(column.map(GraphMap::column))
     }
@@ -635,6 +636,7 @@ impl<'a> MappingExtractor<'a> {
             // Check for rr:template
             if let Some(template_obj) = self.find_object_optional(&pm_triples, R2RML::TEMPLATE) {
                 if let Some(template) = self.term_to_string(&template_obj) {
+                    let template = valid_template(template)?;
                     let columns = crate::mapping::extract_template_columns(&template);
                     return Ok(PredicateMap::Template { template, columns });
                 }
@@ -729,6 +731,7 @@ impl<'a> MappingExtractor<'a> {
         // Check for rr:template
         if let Some(template_obj) = self.find_object_optional(&om_triples, R2RML::TEMPLATE) {
             if let Some(template) = self.term_to_string(&template_obj) {
+                let template = valid_template(template)?;
                 let columns = crate::mapping::extract_template_columns(&template);
                 return Ok(ObjectMap::Template {
                     template,
@@ -850,6 +853,15 @@ impl<'a> MappingExtractor<'a> {
                 },
             },
         }
+    }
+}
+
+/// `template`, refused unless it is valid R2RML template syntax: a template
+/// read any other way would mint terms the mapping does not describe.
+fn valid_template(template: String) -> R2rmlResult<String> {
+    match crate::mapping::validate_template(&template) {
+        Ok(()) => Ok(template),
+        Err(e) => Err(R2rmlError::InvalidTemplate(format!("{template:?}: {e}"))),
     }
 }
 
@@ -1732,5 +1744,49 @@ mod tests {
                 && msg.contains("not the logical table"),
             "{msg}"
         );
+    }
+
+    /// Every term map that takes an `rr:template` refuses one that is not
+    /// valid template syntax, naming it; an escaped brace loads as text.
+    #[test]
+    fn an_invalid_template_is_refused_wherever_a_term_map_takes_one() {
+        let mapping = |subject: &str, graph: &str, predicate: &str, object: &str| {
+            format!(
+                r#"
+                @prefix rr: <http://www.w3.org/ns/r2rml#> .
+                <http://example.org/mapping#M> a rr:TriplesMap ;
+                    rr:logicalTable [ rr:tableName "t" ] ;
+                    rr:subjectMap [
+                        rr:template "{subject}" ;
+                        rr:graphMap [ rr:template "{graph}" ]
+                    ] ;
+                    rr:predicateObjectMap [
+                        rr:predicateMap [ rr:template "{predicate}" ] ;
+                        rr:objectMap [ rr:template "{object}" ]
+                    ] .
+                "#
+            )
+        };
+        // Turtle writes the template's backslashes doubled.
+        let escaped = r"http://example.org/\\{v\\}/{id}";
+        let maps = extract(&mapping(escaped, escaped, escaped, escaped)).unwrap();
+        assert_eq!(
+            maps[0].subject_map.template.as_deref(),
+            Some(r"http://example.org/\{v\}/{id}")
+        );
+        assert_eq!(maps[0].subject_map.template_columns, vec!["id"]);
+
+        let bad = "http://example.org/{id";
+        for slot in 0..4 {
+            let mut templates = [escaped; 4];
+            templates[slot] = bad;
+            let [s, g, p, o] = templates;
+            match extract(&mapping(s, g, p, o)) {
+                Err(R2rmlError::InvalidTemplate(msg)) => {
+                    assert!(msg.contains(bad) && msg.contains("never closed"), "{msg}");
+                }
+                other => panic!("slot {slot}: expected InvalidTemplate, got {other:?}"),
+            }
+        }
     }
 }
