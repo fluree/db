@@ -424,21 +424,23 @@ impl ListView {
         let subject = match subject {
             Binding::Unbound => return Ok(true),
             Binding::EncodedSid { s_id, .. } => Subject::Id(*s_id),
-            Binding::Sid { sid, .. }
-            | Binding::IriMatch {
-                primary_sid: sid, ..
-            } => {
-                if self.decode_in(l, sid).is_some() {
-                    return Ok(true);
+            Binding::Sid { sid, .. } => Subject::Node(sid.clone()),
+            // By its IRI, in the ledger the graphs are of, as `node_want`
+            // reads it: an `IriMatch`'s `primary_sid` is coded in the ledger
+            // it came from, and names another subject here, or none.
+            Binding::IriMatch { iri, .. } | Binding::Iri(iri) => {
+                match path.snapshot.encode_iri(iri) {
+                    Some(sid) => Subject::Node(sid),
+                    None => return Ok(false),
                 }
-                Subject::Node(sid.clone())
             }
-            Binding::Iri(iri) => match path.snapshot.encode_iri(iri) {
-                Some(sid) => Subject::Node(sid),
-                None => return Ok(false),
-            },
             _ => return Ok(false),
         };
+        if let Subject::Node(sid) = &subject {
+            if self.decode_in(l, sid).is_some() {
+                return Ok(true);
+            }
+        }
         let known = || {
             self.subjects
                 .lock()

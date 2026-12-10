@@ -12,7 +12,7 @@
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
 use crate::error::Result;
-use crate::group_aggregate::{binding_to_group_key_normalized, CompositeGroupKey};
+use crate::group_aggregate::{binding_to_group_key_normalized, CompositeGroupKey, GroupKeyOwned};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::var_registry::VarId;
 use async_trait::async_trait;
@@ -55,6 +55,20 @@ pub struct ValuesOperator {
     /// binding is a wildcard; Iri/IriMatch compare through SID decoding) —
     /// always scanned per input row alongside any hash bucket.
     fallback_value_rows: Vec<usize>,
+    /// The hash lane for input rows the id lane cannot key: those with an
+    /// `Iri`/`IriMatch` overlap binding, which every row of a dataset
+    /// spanning ledgers carries. Built on the first such row, so a plan that
+    /// never meets one pays nothing; reset at each open.
+    iri_lane: std::sync::OnceLock<IriLane>,
+}
+
+/// [`ValuesOperator::iri_lane`]: the value rows keyed by [`iri_lane_key`], an
+/// entity by its IRI. A prefilter like the id lane: every candidate still
+/// passes `is_compatible`.
+struct IriLane {
+    index: FxHashMap<CompositeGroupKey, Vec<usize>>,
+    /// Value rows [`iri_lane_key`] cannot key, scanned beside each bucket.
+    fallback: Vec<usize>,
 }
 
 /// Binding classes whose VALUES compatibility goes through decode-based
@@ -62,6 +76,35 @@ pub struct ValuesOperator {
 /// cannot reproduce — such rows keep the scan path.
 fn hash_fragile(b: &Binding) -> bool {
     matches!(b, Binding::Iri(_) | Binding::IriMatch { .. })
+}
+
+/// `b`'s key in the IRI lane, or `None` when the lane cannot key it exactly
+/// (unbound, an encoded id, a path, ...), which leaves its row to the scan.
+///
+/// An entity keys by its IRI: an `Iri`/`IriMatch` by the one it carries, a
+/// `Sid` by the one the active snapshot decodes it to — the decode
+/// [`bindings_compatible_for_values`] compares a `Sid` with an IRI through —
+/// so every pair of entities that compares equal shares a key. A literal keys
+/// as the id lane keys it, and never equals an entity.
+fn iri_lane_key(
+    b: &Binding,
+    ctx: &ExecutionContext<'_>,
+    dicts: Option<crate::object_binding::TermDicts<'_>>,
+    gv: Option<&fluree_db_binary_index::TermView>,
+) -> Result<Option<GroupKeyOwned>> {
+    Ok(match b {
+        Binding::Iri(iri) | Binding::IriMatch { iri, .. } => {
+            Some(GroupKeyOwned::MaterializedSid(0, Arc::clone(iri)))
+        }
+        Binding::Sid { sid, .. } => ctx
+            .active_snapshot
+            .decode_sid(sid)
+            .map(|iri| GroupKeyOwned::MaterializedSid(0, Arc::from(iri))),
+        Binding::Lit { .. } | Binding::EncodedLit { .. } => {
+            Some(binding_to_group_key_normalized(b, dicts, gv)?)
+        }
+        _ => None,
+    })
 }
 
 impl ValuesOperator {
@@ -114,6 +157,7 @@ impl ValuesOperator {
             child_col_to_val_idx,
             value_index: None,
             fallback_value_rows: Vec::new(),
+            iri_lane: std::sync::OnceLock::new(),
         }
     }
 
@@ -201,6 +245,68 @@ impl ValuesOperator {
         Ok(())
     }
 
+    /// Build the IRI lane (see [`Self::iri_lane`]). A value row whose key
+    /// cannot be read is left to the scan, which compares it exactly.
+    #[inline(never)]
+    fn build_iri_index(&self, ctx: &ExecutionContext<'_>) -> IriLane {
+        let norm = crate::object_binding::equality_norm(ctx);
+        let (dicts, gv) = crate::object_binding::EqualityNorm::parts(&norm);
+        let mut index: FxHashMap<CompositeGroupKey, Vec<usize>> = FxHashMap::default();
+        let mut fallback: Vec<usize> = Vec::new();
+        'rows: for (i, row) in self.value_rows.iter().enumerate() {
+            let mut keys = Vec::new();
+            for (val_idx, overlap_pos) in self.overlap_positions.iter().enumerate() {
+                if overlap_pos.is_none() {
+                    continue;
+                }
+                match iri_lane_key(&row[val_idx], ctx, dicts, gv) {
+                    Ok(Some(key)) => keys.push(key),
+                    Ok(None) | Err(_) => {
+                        fallback.push(i);
+                        continue 'rows;
+                    }
+                }
+            }
+            index.entry(CompositeGroupKey(keys)).or_default().push(i);
+        }
+        IriLane { index, fallback }
+    }
+
+    /// The candidates the IRI lane gives `input_row` (its bucket and the
+    /// lane's fallback), or `None` when one of the row's overlap bindings has
+    /// no IRI-lane key, so the row scans every value row. Out of line: it runs
+    /// only for rows the id lane cannot key, and the join's loop over the
+    /// value rows stays compact without it.
+    #[inline(never)]
+    fn iri_lane_bucket<'s>(
+        &'s self,
+        ctx: &ExecutionContext<'_>,
+        input_row: &[&Binding],
+        dicts: Option<crate::object_binding::TermDicts<'_>>,
+        gv: Option<&fluree_db_binary_index::TermView>,
+    ) -> Result<Option<(&'s [usize], &'s [usize])>> {
+        let mut keys = Vec::new();
+        for overlap_pos in self.overlap_positions.iter().flatten() {
+            match iri_lane_key(input_row[*overlap_pos], ctx, dicts, gv)? {
+                Some(key) => keys.push(key),
+                None => return Ok(None),
+            }
+        }
+        let lane = self.iri_lane.get_or_init(|| {
+            crate::fast_path_outcome::stamp_fast_path(
+                "values_iri_lane",
+                crate::fast_path_outcome::FastPathOutcome::Proceed,
+            );
+            self.build_iri_index(ctx)
+        });
+        Ok(Some((
+            lane.index
+                .get(&CompositeGroupKey(keys))
+                .map_or(&[][..], Vec::as_slice),
+            lane.fallback.as_slice(),
+        )))
+    }
+
     /// Merge an input row with a compatible value row
     ///
     /// Produces an output row with all child columns plus new value columns.
@@ -253,6 +359,7 @@ impl Operator for ValuesOperator {
         self.state = OperatorState::Open;
         self.value_index = None;
         self.fallback_value_rows.clear();
+        self.iri_lane = std::sync::OnceLock::new();
         if ctx.scan_provenance_ledger.is_some() {
             self.stamp_value_rows(ctx);
         }
@@ -319,14 +426,17 @@ impl Operator for ValuesOperator {
             // normalized overlap key (plus the wildcard/fragile fallback
             // set). A hash hit still passes through `is_compatible`, so
             // this only ever removes provably-mismatching candidates. A
-            // row whose own overlap bindings are unbound or fragile keys
-            // nothing exactly — it scans the full set like before.
-            let mut bucket: Option<&Vec<usize>> = None;
+            // row whose own overlap bindings are unbound keys nothing
+            // exactly — it scans the full set like before — and one with an
+            // `Iri`/`IriMatch` binding takes the IRI lane.
+            let mut bucket: Option<(&[usize], &[usize])> = None;
             if let Some(index) = self.value_index.as_ref() {
                 let mut keys = Some(Vec::new());
+                let mut iri_lane = false;
                 for overlap_pos in self.overlap_positions.iter().flatten() {
                     let b = input_row[*overlap_pos];
                     if b.is_unbound_or_poisoned() || hash_fragile(b) {
+                        iri_lane = hash_fragile(b);
                         keys = None;
                         break;
                     }
@@ -335,10 +445,16 @@ impl Operator for ValuesOperator {
                     }
                 }
                 bucket = keys.map(|keys| {
-                    index
-                        .get(&CompositeGroupKey(keys))
-                        .unwrap_or(const { &Vec::new() })
+                    (
+                        index
+                            .get(&CompositeGroupKey(keys))
+                            .map_or(&[][..], Vec::as_slice),
+                        self.fallback_value_rows.as_slice(),
+                    )
                 });
+                if iri_lane {
+                    bucket = self.iri_lane_bucket(ctx, &input_row, dicts, gv)?;
+                }
             }
 
             let check_and_merge =
@@ -352,15 +468,11 @@ impl Operator for ValuesOperator {
                     Ok(())
                 };
 
-            if let Some(bucket) = bucket {
+            if let Some((bucket, fallback)) = bucket {
                 // Emit candidates in original value-row order (bucket and
                 // fallback are each ascending; merging them keeps the scan
                 // path's output order byte-identical).
-                let mut idxs: Vec<usize> = bucket
-                    .iter()
-                    .chain(self.fallback_value_rows.iter())
-                    .copied()
-                    .collect();
+                let mut idxs: Vec<usize> = bucket.iter().chain(fallback).copied().collect();
                 idxs.sort_unstable();
                 for i in idxs {
                     check_and_merge(&self.value_rows[i], &mut columns)?;

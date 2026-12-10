@@ -424,6 +424,12 @@ impl LeafHandle for RangeReadLeafHandle {
         if eff.contains(ColumnId::T) {
             needed_fetches.push((ColumnId::T, 4));
         }
+        // Pooled-tree leaflets carry a graph column (a graph filter projects
+        // it). `plan_fetches` skips it for a leaflet without one, and the
+        // decode below reads its width from the block ref.
+        if eff.contains(ColumnId::GId) {
+            needed_fetches.push((ColumnId::GId, 4));
+        }
 
         // Plan and execute coalesced fetches.
         let fetch_plan = self.plan_fetches(entry, &needed_fetches);
@@ -1138,5 +1144,102 @@ mod tests {
         }
         // directory + SCAN_WHOLE_LEAF_AFTER range reads + one whole-leaf read
         assert_eq!(fetcher.request_count(), 1 + SCAN_WHOLE_LEAF_AFTER + 1);
+    }
+
+    /// A pooled-tree leaf: rows from several graphs, a graph column per
+    /// leaflet (2 bytes wide for graph ids that fit 16 bits, 4 past them).
+    fn build_pooled_leaf(order: RunSortOrder, base_g: u32) -> (Vec<u8>, ContentId) {
+        use crate::format::run_record_v2::cmp_v2_for_order;
+        let ot = OType::XSD_INTEGER.as_u16();
+        let mut recs: Vec<RunRecordV2> = (0..300u64)
+            .map(|i| RunRecordV2 {
+                g_id: base_g + (i % 5) as u32,
+                ..make_rec(i % 7, 1, ot, i % 11, 1)
+            })
+            .collect();
+        recs.sort_by(cmp_v2_for_order(order));
+        recs.dedup_by(|a, b| cmp_v2_for_order(order)(a, b).is_eq());
+        let mut writer = LeafWriter::new(order, 64, 10_000, 1);
+        writer.set_skip_history(true);
+        for rec in &recs {
+            writer.push_record(*rec).unwrap();
+        }
+        let infos = writer.finish().unwrap();
+        assert_eq!(infos.len(), 1);
+        (infos[0].leaf_bytes.clone(), infos[0].leaf_cid.clone())
+    }
+
+    /// Regression: a range read of a pooled-tree leaflet with the graph
+    /// column projected (a cursor filtered by graph) must fetch that column.
+    /// It once failed with "missing column block for GId" on both range
+    /// paths: a local store whose reads decrypt, and a remote range read.
+    #[test]
+    fn range_read_pooled_leaflet_loads_graph_column() {
+        let with_graph = ColumnProjection {
+            output: ColumnSet::single(ColumnId::SId).union(ColumnSet::single(ColumnId::GId)),
+            internal: ColumnSet::EMPTY,
+        };
+        let all = ColumnProjection::all();
+        for (order, base_g, width) in [
+            (RunSortOrder::Gspo, 3, 2),
+            (RunSortOrder::PostG, 3, 2),
+            (RunSortOrder::Gspo, 70_000, 4),
+            (RunSortOrder::PostG, 70_000, 4),
+        ] {
+            let (leaf_bytes, leaf_cid) = build_pooled_leaf(order, base_g);
+            let leaf_id = xxhash_rust::xxh3::xxh3_128(leaf_cid.to_bytes().as_ref());
+            let whole = FullBlobLeafHandle::new(leaf_bytes.clone(), None, leaf_id).unwrap();
+
+            let mut fetcher = MockFetcher::new();
+            fetcher.insert(&leaf_cid, leaf_bytes);
+            let fetcher = Arc::new(fetcher);
+            let (dir, payload_base, _) =
+                fetch_header_and_directory(fetcher.as_ref(), &leaf_cid).unwrap();
+            assert!(
+                dir.entries.len() > 1,
+                "{order:?}: expected several leaflets"
+            );
+            for entry in &dir.entries {
+                let g_ref = entry
+                    .column_refs
+                    .iter()
+                    .find(|r| r.col_id == ColumnId::GId.to_u16())
+                    .expect("pooled leaflet has a graph column");
+                assert_eq!(g_ref.elem_width, width, "{order:?}");
+            }
+            let remote = RangeReadLeafHandle::new(
+                leaf_cid.clone(),
+                dir.clone(),
+                payload_base,
+                leaf_id,
+                Arc::clone(&fetcher) as Arc<dyn RangeReadFetcher>,
+                None,
+            );
+            let local = RangeReadLeafHandle::over_local_source(
+                leaf_cid.clone(),
+                Arc::new(dir.clone()),
+                leaf_id,
+                Arc::clone(&fetcher) as Arc<dyn RangeReadFetcher>,
+                None,
+                4096,
+            );
+
+            for proj in [&with_graph, &all] {
+                for idx in 0..dir.entries.len() {
+                    let expect = whole.load_columns(idx, proj, order).unwrap();
+                    for (path, handle) in [("remote", &remote), ("local", &local)] {
+                        let got = handle.load_columns(idx, proj, order).unwrap_or_else(|e| {
+                            panic!("{order:?} width {width} {path} leaflet {idx}: {e}")
+                        });
+                        assert_eq!(got.row_count, expect.row_count);
+                        assert!(matches!(got.g_id, ColumnData::Block(_)));
+                        for i in 0..expect.row_count {
+                            assert_eq!(got.g_id.get(i), expect.g_id.get(i), "{order:?} {path}");
+                            assert_eq!(got.s_id.get(i), expect.s_id.get(i), "{order:?} {path}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
