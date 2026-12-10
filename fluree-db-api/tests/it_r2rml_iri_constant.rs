@@ -268,8 +268,9 @@ async fn unpushed(
 }
 
 /// Ask every predicate for its constants (every `step`th), alone and in a star
-/// with `ex:label`, and describe each answer that differs from the one computed
-/// from the unpushed plan. Returns `(checked, matched, wrong)`.
+/// with `ex:label`, in JSON-LD and in SPARQL (where the constant can be written
+/// there), and describe each answer that differs from the one computed from the
+/// unpushed plan. Returns `(checked, matched, wrong)`.
 async fn check(fluree: &Fluree, policies: &Policies, step: usize) -> (usize, usize, Vec<String>) {
     let pairs = unpushed(fluree, policies).await;
     let labels = run_sparql(fluree, policies, "?s ?l", &format!("?s <{EX}label> ?l")).await;
@@ -302,19 +303,41 @@ async fn check(fluree: &Fluree, policies: &Policies, step: usize) -> (usize, usi
             checked += 1;
             matched += usize::from(!want.is_empty());
 
-            let mut got = vec![(
-                "JSON-LD",
-                run_jsonld(
-                    fluree,
-                    policies,
-                    &["?s"],
-                    json!({ "@id": "?s", &p: { "@id": c } }),
-                )
-                .await,
-                &want,
-            )];
+            // Both shapes on both surfaces: they share the IR, and a lowering
+            // that differs would show here.
+            let label = format!("{EX}label");
+            let mut got = vec![
+                (
+                    "JSON-LD",
+                    run_jsonld(
+                        fluree,
+                        policies,
+                        &["?s"],
+                        json!({ "@id": "?s", &p: { "@id": c } }),
+                    )
+                    .await,
+                    &want,
+                ),
+                (
+                    "JSON-LD star",
+                    run_jsonld(
+                        fluree,
+                        policies,
+                        &["?s", "?l"],
+                        json!({ "@id": "?s", &label: "?l", &p: { "@id": c } }),
+                    )
+                    .await,
+                    &want_star,
+                ),
+            ];
             if is_sparql_iriref(&c) {
-                let body = format!("?s <{EX}label> ?l ; <{p}> <{c}>");
+                let body = format!("?s <{p}> <{c}>");
+                got.push((
+                    "SPARQL",
+                    run_sparql(fluree, policies, "?s", &body).await,
+                    &want,
+                ));
+                let body = format!("?s <{label}> ?l ; <{p}> <{c}>");
                 got.push((
                     "SPARQL star",
                     run_sparql(fluree, policies, "?s ?l", &body).await,
