@@ -36,6 +36,15 @@ the positional auto-detection (e.g. `fluree query --ledger mydb:main 'SELECT …
 | `--bench` | Benchmark mode: time execution only and print the first 5 rows as a table (no full-result JSON formatting) |
 | `--explain` | Print the query plan without executing it |
 | `--remote <NAME>` | Execute against a remote server (by remote name, e.g., `origin`) |
+| `--connection[=<REMOTE>]` | Run on the connection path (`/query`), with the dataset named by the query's own `FROM` / `from`, instead of the ledger's route. With `=<REMOTE>`, on that remote's connection; bare, on the local connection or a local server. Queries whose dataset names another ledger or a graph source take this path on their own. See [Which route a query takes](#which-route-a-query-takes) |
+| `--as <IRI>` | Run as this identity: its `f:policyClass` selects the policies that apply, and it binds `?$identity` |
+| `--policy-class <IRI>` | Apply the stored policies of this class. Repeatable. Narrows the identity's policies, or applies the classes directly without `--as` |
+| `--policy <JSON>` / `--policy-file <PATH>` | Inline JSON-LD policy document(s) for this request only |
+| `--policy-values <JSON>` / `--policy-values-file <PATH>` | Bindings for parameterized policies, as a JSON object (`{"?$dept": "eng"}`) |
+| `--default-allow` / `--no-default-allow` | Allow, or deny, when no policy rule matches. With neither, the ledger's `f:defaultAllow` governs |
+| `--track` | Report fuel, time and policy counts on stderr after the results (shorthand for the three flags below) |
+| `--track-fuel` / `--track-time` / `--track-policy` | Report one of those |
+| `--max-fuel <N>` | Stop the query once it spends more than `N` fuel. Implies `--track-fuel` |
 
 ## Description
 
@@ -159,10 +168,11 @@ cleanly with exit 0.
 Scope (mirrors the server [streaming endpoint](../api/streaming-query.md)):
 NDJSON streaming applies to **SELECT** queries only. `ASK`, `CONSTRUCT`/`DESCRIBE`,
 `selectOne`, hydration, and history-range queries are rejected — use a buffered
-`--format`. On **local** ledgers, `--at` (time travel) and per-request `--policy`
-are not supported with `--format ndjson`; use `--remote` (where they route
-through the server's dataset path) or a buffered format instead. `--bench` and
-`--explain` are not compatible with `--format ndjson`.
+`--format`. `--at` and the [policy flags](#policy-flags) work with
+`--format ndjson`, on a local ledger and through a server. A query that runs on
+the connection path or targets a graph source ([Which route a query
+takes](#which-route-a-query-takes)) cannot stream; use a buffered format.
+`--bench` and `--explain` are not compatible with `--format ndjson`.
 
 ## Time Travel
 
@@ -206,7 +216,42 @@ fluree query warehouse-orders --at snapshot:5648190075564901028 'SELECT * WHERE 
 
 Tracked/remote ledgers also support `--at`. The CLI sends the query as written to the ledger's route pinned to that time (`/query/{ledger}@t:N`), so a query's own `FROM` / `FROM NAMED` (or `from`) keeps what it names and is read at that time. NDJSON, TSV and CSV output, and a server older than v4.2.2, take the older form instead, which carries the time in an injected `FROM` (SPARQL) or in the body's `from` (JSON-LD); with that form, `--at` is refused for a SPARQL query that has its own `FROM` / `FROM NAMED`, so encode the time in the IRI instead (e.g., `FROM <myledger:main@t:5>`). See [Remote time travel](server-integration.md).
 
-A query whose dataset names another ledger runs on the connection path (`/query`); one that names only the ledger and its graphs runs on the ledger's own route. Against a remote server the CLI cannot read the ledger's graph registry, so text that reads both as a graph IRI and as another ledger's address (`other:main`, `urn:x`) is taken as that ledger and goes to the connection path. To name a graph of the ledger that is spelled that way, name it through the ledger: `FROM <myledger:main#urn:x>`.
+## Which route a query takes
+
+A query runs on one of three routes:
+
+- **The ledger's route**, for a query that reads only the ledger it names and that ledger's graphs: in-process, or `POST /query/{ledger}` through a server.
+- **The connection path** (`fluree.query_from()` in-process, `POST /query` through a server), for a query whose dataset names another ledger (SPARQL `FROM` / `FROM NAMED`, a JSON-LD `from` list, a history range), for one that federates into a graph source, and for any query given `--connection`. The query's own `FROM` / `from` selects the dataset.
+- **A graph source's route**, when the target itself is an Iceberg, Delta or SQL graph source.
+
+Against a remote server the CLI cannot read the ledger's graph registry, so text that reads both as a graph IRI and as another ledger's address (`other:main`, `urn:x`) is taken as that ledger and goes to the connection path. To name a graph of the ledger that is spelled that way, name it through the ledger: `FROM <myledger:main#urn:x>`.
+
+The connection path does not take `--at` (put the time in the `FROM` IRI: `FROM <ledger@t:1>`), `--explain`, or `--format ndjson|csv|tsv`, and refuses them. Every route takes the policy flags and the tracking flags.
+
+## Policy flags
+
+`--as`, `--policy-class`, `--policy` / `--policy-file`, `--policy-values` / `--policy-values-file` and `--default-allow` / `--no-default-allow` apply on every route above, locally and through a server, so a query that also reads another ledger is filtered exactly as the same query on one ledger is:
+
+```bash
+# Preview what a restricted identity sees, across two ledgers.
+fluree query hr --as ex:engineerIdentity --policy-class ex:CorpPolicy \
+  'SELECT ?name ?salary FROM <hr:main> FROM <people:main> WHERE { ?p ex:name ?name . OPTIONAL { ?p ex:salary ?salary } }'
+
+# Nothing is readable without a policy that grants it.
+fluree query hr --no-default-allow -e '{"from": ["hr:main", "people:main"], "select": ["?s"], "where": {"@id": "?s"}}'
+```
+
+Locally, the CLI applies the policy in-process. Through a server, it sends the flags as `fluree-*` headers and, for a JSON-LD body, in `opts` as well; see the [Policy Enforcement Contract](server-integration.md#policy-enforcement-contract).
+
+A query can select policy for itself too, in a JSON-LD `opts` block or SPARQL [`# PRAGMA` lines](../query/sparql.md#request-options--pragma). Those apply on every route as well. When a flag and the query name the same option, they must agree: a flag and the query naming different values is refused with an error naming both, and the query does not run. A `null` for an option a flag sets counts as a different value, and so does `"opts": null`. Where they agree, or only one of them names an option, that value applies. The same holds for `fluree insert`, `upsert` and `update` and their body `opts` or `# PRAGMA` lines, and for every level of a [`fluree multi-query`](multi-query.md) envelope.
+
+A malformed `--policy` or `--policy-values`, or a `--policy-file` or `--policy-values-file` that cannot be read, fails the command before it runs, on every route.
+
+See [Testing policies from the CLI](../security/policy-in-queries.md#testing-policies-from-the-cli) for a worked example.
+
+## Tracking
+
+`--track` (or `--track-fuel`, `--track-time`, `--track-policy`) prints a tally after the row count on stderr, such as `(3 rows, 91.9ms, time 86.85ms, fuel 3.003)` for `--track`. `--max-fuel <N>` stops a query that spends more than `N` fuel. Both work on every route, locally and through a server. They are not compatible with `--bench`, `--explain` or `--format csv|tsv`, and Cypher queries do not take them yet.
 
 ## Examples
 

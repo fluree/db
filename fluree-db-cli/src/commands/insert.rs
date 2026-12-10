@@ -1,4 +1,4 @@
-use crate::cli::PolicyArgs;
+use crate::cli::RequestPolicy;
 use crate::context::{self, LedgerMode};
 use crate::detect;
 use crate::error::{CliError, CliResult};
@@ -155,7 +155,7 @@ pub async fn run(
     format_flag: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     let (explicit_ledger, positional_inline, positional_file) = resolve_inputs(ledger_flag, args)?;
 
@@ -171,6 +171,8 @@ pub async fn run(
     // For format detection, prefer the -f path, then positional file
     let detect_path = file_flag.or(positional_file.as_deref());
     let data_format = detect::detect_data_format(detect_path, &content, format_flag)?;
+    let body = WriteBody::read(data_format, content)?;
+    let write_policy = body.policy(policy)?;
 
     // Resolve ledger mode: --remote flag, local, tracked, or auto-route to local server
     let mode = if let Some(remote_name) = remote_flag {
@@ -189,14 +191,9 @@ pub async fn run(
             ..
         } => {
             let client = client.with_policy(policy.clone());
-            let result = match data_format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
-                    client.insert_turtle(&remote_alias, &content).await?
-                }
-                detect::DataFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    client.insert_jsonld(&remote_alias, &json).await?
-                }
+            let result = match &body {
+                WriteBody::Rdf(text) => client.insert_turtle(&remote_alias, text).await?,
+                WriteBody::JsonLd(json) => client.insert_jsonld(&remote_alias, json).await?,
             };
 
             context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
@@ -207,23 +204,22 @@ pub async fn run(
         LedgerMode::Local { fluree, alias } => {
             let commit_opts = CommitOpts::default();
 
-            let policy_ctx = build_policy_ctx(&fluree, &alias, policy).await?;
+            let policy_ctx = build_policy_ctx(&fluree, &alias, &write_policy).await?;
             let graph = fluree.graph(&alias);
 
-            let result = match data_format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
+            let result = match &body {
+                WriteBody::Rdf(text) => {
                     let mut b = graph
                         .transact()
-                        .insert_turtle(&content)
+                        .insert_turtle(text)
                         .commit_opts(commit_opts);
                     if let Some(ctx) = policy_ctx {
                         b = b.policy(ctx);
                     }
                     b.commit().await?
                 }
-                detect::DataFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    let mut b = graph.transact().insert(&json).commit_opts(commit_opts);
+                WriteBody::JsonLd(json) => {
+                    let mut b = graph.transact().insert(json).commit_opts(commit_opts);
                     if let Some(ctx) = policy_ctx {
                         b = b.policy(ctx);
                     }
@@ -242,23 +238,59 @@ pub async fn run(
     Ok(())
 }
 
-/// Build a `PolicyContext` from `PolicyArgs` against a freshly-loaded ledger state.
+/// An RDF write's body, read once. A JSON-LD document is parsed here, settles
+/// the write's policy ([`Self::policy`]) and is then sent or committed as it
+/// is; its text is not kept. Turtle and TriG stay text, which the write's own
+/// entry points parse.
+pub(crate) enum WriteBody {
+    JsonLd(serde_json::Value),
+    Rdf(String),
+}
+
+impl WriteBody {
+    pub(crate) fn read(format: detect::DataFormat, content: String) -> CliResult<Self> {
+        Ok(match format {
+            detect::DataFormat::JsonLd => Self::JsonLd(serde_json::from_str(&content)?),
+            detect::DataFormat::Turtle | detect::DataFormat::Trig => Self::Rdf(content),
+        })
+    }
+
+    /// The policy the write runs under, settled before any route is chosen: the
+    /// flags reconciled with what a JSON-LD body names in its own `opts`. A flag
+    /// that disagrees with the body is refused, locally and remotely alike, and
+    /// a body's own options apply locally as the server applies them. Turtle
+    /// and TriG name no options of their own.
+    pub(crate) fn policy(
+        &self,
+        policy: &RequestPolicy,
+    ) -> CliResult<fluree_db_api::GovernanceOptions> {
+        match self {
+            Self::JsonLd(json) => policy
+                .reconcile_jsonld(json, "the transaction")
+                .map_err(CliError::Usage),
+            Self::Rdf(_) => Ok(policy.to_options()),
+        }
+    }
+}
+
+/// Build a `PolicyContext` from a write's policy options against a
+/// freshly-loaded ledger state.
 ///
 /// The CLI has no auth layer, so the transact builders that take this context
 /// never get a `server_identity`: an `f:IdentityRestricted` override control
 /// (policy defaults, SHACL `validationMode`) denies CLI writes by design.
 ///
-/// Returns `None` when no policy flags are set.
+/// Returns `None` when the options engage no policy, on the test a server's
+/// write routes apply (`has_any_policy_inputs`).
 pub async fn build_policy_ctx(
     fluree: &fluree_db_api::Fluree,
     alias: &str,
-    policy: &PolicyArgs,
+    opts: &fluree_db_api::GovernanceOptions,
 ) -> CliResult<Option<fluree_db_api::PolicyContext>> {
-    if !policy.is_set() {
+    if !opts.has_any_policy_inputs() {
         return Ok(None);
     }
     let ledger = fluree.ledger(alias).await?;
-    let opts = policy.to_options().map_err(CliError::Usage)?;
     // Config-aware: honors f:policySource (same-ledger named graphs and
     // cross-ledger model references) and merges config policy defaults,
     // matching server-side transact enforcement.
@@ -268,7 +300,7 @@ pub async fn build_policy_ctx(
         ledger.novelty.as_ref(),
         Some(ledger.novelty.as_ref()),
         ledger.t(),
-        &opts,
+        opts,
     )
     .await?;
     Ok(ctx)

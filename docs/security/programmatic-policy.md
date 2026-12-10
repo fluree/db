@@ -214,6 +214,32 @@ materialized with `graph(<ledger>).load()` carries configured defaults but not a
 query's own `opts` or pragmas, because it is loaded before any query is attached
 and then serves many of them.
 
+To choose the selection in code instead, for a request (such as SPARQL) with no
+`opts` to carry it, pass `GovernanceOptions` to `.policy_options(...)` on the
+graph-scoped builder, or to `.connection_opts(...)` on `query_from()`. The two
+differ on JSON-LD:
+
+- `.policy_options(...)` replaces what the request would select for itself,
+  whether a JSON-LD body's `opts` or a SPARQL request's pragmas.
+- `.connection_opts(...)` replaces only a SPARQL request's pragmas. On a JSON-LD
+  request it does nothing, and the body's `opts` select; put the options in
+  `opts` instead.
+
+Either way, reconcile the two first if both should count.
+
+```rust
+let opts = GovernanceOptions {
+    identity: Some("http://example.org/aliceIdentity".into()),
+    ..Default::default()
+};
+let result = fluree.graph("mydb:main")
+    .query()
+    .sparql("SELECT ?s WHERE { ?s <http://example.org/ssn> ?v }")
+    .policy_options(opts)
+    .execute_formatted()
+    .await?;
+```
+
 ## Policy Options Precedence
 
 When multiple policy options are provided, they follow this precedence:

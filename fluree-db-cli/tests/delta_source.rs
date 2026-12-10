@@ -217,3 +217,50 @@ fn doc_ingest_reads_a_catalog_from_a_mapped_table() {
         .stdout(predicate::str::contains("http://example.org/store/1"))
         .stdout(predicate::str::contains("http://example.org/store/2"));
 }
+
+/// #2534: the policy and tracking flags apply to a query of a graph source as
+/// to a ledger. That route used to take none of them, so `--no-default-allow`
+/// read every row and `--track-fuel` printed no tally. With no policy to grant
+/// anything, a deny default reads nothing; JSON-LD carries it in `opts`, and
+/// SPARQL, which has none, hands it to the query builder.
+#[test]
+fn policy_and_tracking_flags_apply_to_a_graph_source_query() {
+    let tmp = mapped_source();
+    let rows = |format: &str, query: &str, flags: &[&str]| -> usize {
+        let out = fluree_cmd(&tmp)
+            .args(["query", "items", "--format", "json", format, query])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{query} {flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        match json.pointer("/results/bindings") {
+            Some(bindings) => bindings.as_array().map_or(0, Vec::len),
+            None => json.as_array().map_or(0, Vec::len),
+        }
+    };
+    let jsonld = r#"{"select":["?a"],"where":{"@id":"?s","http://example.org/amount":"?a"}}"#;
+
+    assert!(rows("--sparql", AMOUNTS, &[]) > 0, "SPARQL control");
+    assert_eq!(
+        rows("--sparql", AMOUNTS, &["--no-default-allow"]),
+        0,
+        "SPARQL"
+    );
+    assert!(rows("--jsonld", jsonld, &[]) > 0, "JSON-LD control");
+    assert_eq!(
+        rows("--jsonld", jsonld, &["--no-default-allow"]),
+        0,
+        "JSON-LD"
+    );
+
+    fluree_cmd(&tmp)
+        .args(["query", "items", "--sparql", AMOUNTS, "--track-fuel"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(", fuel "));
+}
