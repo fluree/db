@@ -1155,8 +1155,17 @@ impl GraphOperator {
                         .enumerate()
                         .map(|(i, var)| {
                             Ok(if i < parent_len {
-                                // Copy the parent binding into every row.
-                                vec![parent_row[i].clone(); kept.len()]
+                                match (&parent_row[i], batch.column(*var)) {
+                                    // What the parent row left unbound, the
+                                    // block may bind: the join takes the
+                                    // block's term, which leaves as its own
+                                    // columns do.
+                                    (Binding::Unbound, Some(col)) => {
+                                        leave(crossing.leave_column(col, Some(&kept))?)
+                                    }
+                                    // Copy the parent binding into every row.
+                                    (parent, _) => vec![parent.clone(); kept.len()],
+                                }
                             } else if st.bind_graph_var == Some(*var) {
                                 // Bind ?g to the graph name as an IRI term (SPARQL
                                 // requires an IRI, not a string literal). The inner

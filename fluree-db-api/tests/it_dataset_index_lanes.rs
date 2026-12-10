@@ -742,3 +742,59 @@ async fn a_values_join_keys_a_graph_blocks_subjects_by_sid() {
         }
     }
 }
+
+/// What a parent row leaves unbound (a VALUES `UNDEF`), the `GRAPH` block it
+/// seeds may bind, and the join keeps the block's term while every bound
+/// parent column leaves as it came in. The block over one ledger runs per
+/// parent row, and over a dataset spanning ledgers once per parent batch;
+/// both answer alike, on both surfaces.
+#[tokio::test]
+async fn a_graph_block_binds_what_its_parent_row_left_unbound() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let listed: Vec<usize> = (0..N).step_by(9).collect();
+    // Every subject once (the `UNDEF` row), the listed ones once more.
+    let mut expected: BTreeMap<String, usize> = BTreeMap::new();
+    for i in (0..N).chain(listed.iter().copied()) {
+        let row = row_key([("c", format!("{EX}c{i}")), ("x", label_of(i).0)]);
+        *expected.entry(row).or_default() += 1;
+    }
+    let constants: String = listed.iter().map(|i| format!("ex:c{i} ")).collect();
+    let mut objects: Vec<JsonValue> = listed
+        .iter()
+        .map(|i| json!({"@value": format!("ex:c{i}"), "@type": "@id"}))
+        .collect();
+    objects.push(JsonValue::Null);
+    for (from, dataset) in [
+        (
+            format!("FROM <{CASES}> FROM NAMED <{LABELS}>"),
+            json!({"from": CASES, "fromNamed": [LABELS]}),
+        ),
+        (
+            format!("FROM <{LABELS}> FROM NAMED <{LABELS}>"),
+            json!({"from": LABELS, "fromNamed": [LABELS]}),
+        ),
+    ] {
+        let queries = [
+            sparql(
+                &from,
+                "?c ?x",
+                &format!(
+                    "VALUES ?c {{ {constants}UNDEF }} GRAPH <{LABELS}> {{ ?c ex:labelClass ?x }}"
+                ),
+                "",
+            ),
+            jsonld(
+                &dataset,
+                json!({"select": ["?c", "?x"],
+                       "where": [["values", ["?c", objects.clone()]],
+                                 ["graph", LABELS, {"@id": "?c", "ex:labelClass": "?x"}]]}),
+            ),
+        ];
+        for query in queries {
+            let (rows, _) = run(&fluree, &query).await;
+            assert_eq!(rows, expected, "{query:?}");
+        }
+    }
+}
