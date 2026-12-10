@@ -1063,7 +1063,16 @@ impl Fluree {
     /// Explain may show query structure, but a scoped caller must not learn
     /// unrestricted cardinalities.
     /// Keep the normal snapshot on the root path; only governed explains clone.
+    ///
+    /// A graph source's view is refused: its snapshot is an empty genesis
+    /// standing in for a source read in its own engine, so a plan over it
+    /// would describe an empty graph. Every plan-only explain prepares its
+    /// view here, however the view was resolved (a ledger route, a `FROM`, a
+    /// JSON-LD `from`).
     async fn prepare_explain_view(&self, db: &GraphDb) -> Result<GraphDb> {
+        if let Some(gs_id) = db.graph_source_id.as_deref() {
+            return Err(ApiError::explain_graph_source(gs_id));
+        }
         let mut view = self.wrap_policy_defaults(db.clone()).await?;
         if !view.is_root() {
             let snapshot = std::sync::Arc::make_mut(&mut view.snapshot);

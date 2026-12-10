@@ -818,6 +818,22 @@ impl ApiError {
         ApiError::Query(fluree_db_query::QueryError::InvalidQuery(msg.into()))
     }
 
+    /// The refusal of an explain whose target is the graph source `id`.
+    /// Explain plans against a ledger's own indexes; a graph source runs a
+    /// query in its own engine, and a plan over its view would show an empty
+    /// graph. One answer on every route an explain can name one by.
+    pub fn explain_graph_source(id: impl std::fmt::Display) -> Self {
+        Self::invalid_query(format!(
+            "explain is not supported for graph sources: '{id}' is a graph source"
+        ))
+    }
+
+    /// The refusal of a transaction time on a graph source, which has none:
+    /// an `@t:` or `@commit:` pin, or a minimum `t` to wait for.
+    pub fn graph_source_ledger_time() -> Self {
+        Self::invalid_query(crate::graph_source::GRAPH_SOURCE_LEDGER_TIME_UNSUPPORTED)
+    }
+
     /// Create a not-implemented error
     pub fn not_implemented(feature: impl Into<String>) -> Self {
         ApiError::Internal(format!("Not implemented: {}", feature.into()))

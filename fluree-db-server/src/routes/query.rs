@@ -167,6 +167,26 @@ fn merge_min_t_requirement(requirements: &mut BTreeMap<String, i64>, ledger_id: 
     }
 }
 
+/// `error`, from loading `ledger_id` to wait for a minimum `t` on it, as the
+/// client gets it. A graph source has no `t` to wait for (the requirement
+/// came from an `@t:` pin or a `Fluree-Min-T` header): an id that names one
+/// is refused by that reason, as its view refuses an `@t:` pin, rather than
+/// answered as a missing ledger.
+async fn min_t_refuses_graph_source(
+    state: &AppState,
+    ledger_id: &str,
+    error: ApiError,
+) -> ServerError {
+    if error.is_not_found() {
+        match state.fluree.is_graph_source(ledger_id).await {
+            Ok(true) => return ServerError::Api(ApiError::graph_source_ledger_time()),
+            Ok(false) => {}
+            Err(e) => return ServerError::Api(e),
+        }
+    }
+    ServerError::Api(error)
+}
+
 pub(crate) async fn await_query_min_t_requirements(
     state: &AppState,
     requirements: BTreeMap<String, i64>,
@@ -186,11 +206,9 @@ pub(crate) async fn await_query_min_t_requirements(
     for (ledger_id, min_t) in requirements {
         // `refresh()` does not cold-load. Ensure a cache entry exists before
         // enforcing min_t so first request on a warm process can still wait.
-        state
-            .fluree
-            .ledger_cached(&ledger_id)
-            .await
-            .map_err(ServerError::Api)?;
+        if let Err(e) = state.fluree.ledger_cached(&ledger_id).await {
+            return Err(min_t_refuses_graph_source(state, &ledger_id, e).await);
+        }
 
         let mut delay = Duration::from_millis(25);
         loop {
@@ -1634,24 +1652,31 @@ pub async fn query_ledger_tail(
     .await
 }
 
-/// `error`, from loading `ledger` to explain a query against it, as the
-/// client gets it. Explain plans against a ledger's own indexes and has no
-/// plan for a graph source, which runs a query in its source engine; a
-/// not-found for an id that names one is refused by that reason rather than
-/// reported as a missing ledger.
+/// `error`, from loading `ledger` to explain a query against it (unreported:
+/// [`load_ledger_or_missing`]), as the client gets it. Explain plans against
+/// a ledger's own indexes and has no plan for a graph source, which runs a
+/// query in its source engine; a not-found for an id that names one is
+/// refused by that reason ([`ApiError::explain_graph_source`], as the API's
+/// explain refuses a graph source's view), and only a name that is neither
+/// is reported as a missing ledger.
 async fn explain_refuses_graph_source(
     state: &AppState,
     ledger: &str,
     error: ServerError,
+    span: &tracing::Span,
 ) -> ServerError {
     if !matches!(&error, ServerError::Api(e) if e.is_not_found()) {
         return error;
     }
     match state.fluree.is_graph_source(ledger).await {
-        Ok(true) => ServerError::bad_request(format!(
-            "explain is not supported for graph sources: '{ledger}' is a graph source"
-        )),
-        Ok(false) => error,
+        Ok(true) => {
+            set_span_error_code(span, "error:BadRequest");
+            ServerError::Api(ApiError::explain_graph_source(ledger))
+        }
+        Ok(false) => {
+            report_missing_ledger(span, &error);
+            error
+        }
         Err(e) => ServerError::Api(e),
     }
 }
@@ -1827,9 +1852,11 @@ pub async fn explain_ledger(
             await_query_min_t_requirements(state.as_ref(), min_t_requirements).await?;
 
             let ledger_id = ledger.clone();
-            let loaded = match load_ledger_for_query(&state, &ledger_id, &span).await {
+            let loaded = match load_ledger_or_missing(&state, &ledger_id, &span).await {
                 Ok(loaded) => loaded,
-                Err(e) => return Err(explain_refuses_graph_source(&state, &ledger_id, e).await),
+                Err(e) => {
+                    return Err(explain_refuses_graph_source(&state, &ledger_id, e, &span).await)
+                }
             };
             let db = match &path.pin {
                 None => fluree_db_api::GraphDb::from_ledger_state(&loaded),
@@ -1897,7 +1924,10 @@ pub async fn explain_ledger(
             let view = match view {
                 Ok(view) => view,
                 Err(e) => {
-                    return Err(explain_refuses_graph_source(&state, &ledger, ServerError::Api(e)).await)
+                    return Err(
+                        explain_refuses_graph_source(&state, &ledger, ServerError::Api(e), &span)
+                            .await,
+                    )
                 }
             };
             let view = crate::routes::policy_auth::wrap_authorized_view(&state, view, &headers).await?;
@@ -1996,9 +2026,11 @@ pub async fn explain_ledger(
             return Ok(Json(result));
         }
 
-        let loaded = match load_ledger_for_query(&state, &ledger_id, &span).await {
+        let loaded = match load_ledger_or_missing(&state, &ledger_id, &span).await {
             Ok(loaded) => loaded,
-            Err(e) => return Err(explain_refuses_graph_source(&state, &ledger_id, e).await),
+            Err(e) => {
+                return Err(explain_refuses_graph_source(&state, &ledger_id, e, &span).await)
+            }
         };
         let db = fluree_db_api::GraphDb::from_ledger_state(&loaded);
         let db = crate::routes::policy_auth::wrap_jsonld_view(&state, db, &query_json, &headers).await?;
@@ -4587,9 +4619,11 @@ pub async fn explain(
                 return Ok(Json(result));
             }
 
-            let loaded = match load_ledger_for_query(&state, &ledger_id, &span).await {
+            let loaded = match load_ledger_or_missing(&state, &ledger_id, &span).await {
                 Ok(loaded) => loaded,
-                Err(e) => return Err(explain_refuses_graph_source(&state, &ledger_id, e).await),
+                Err(e) => {
+                    return Err(explain_refuses_graph_source(&state, &ledger_id, e, &span).await)
+                }
             };
             let db = fluree_db_api::GraphDb::from_ledger_state(&loaded);
             let db = crate::routes::policy_auth::wrap_authorized_view(&state, db, &headers).await?;
@@ -4688,9 +4722,11 @@ pub async fn explain(
         }
 
         // Execute explain (HEAD fast path)
-        let loaded = match load_ledger_for_query(&state, &ledger_id, &span).await {
+        let loaded = match load_ledger_or_missing(&state, &ledger_id, &span).await {
             Ok(loaded) => loaded,
-            Err(e) => return Err(explain_refuses_graph_source(&state, &ledger_id, e).await),
+            Err(e) => {
+                return Err(explain_refuses_graph_source(&state, &ledger_id, e, &span).await)
+            }
         };
         let db = fluree_db_api::GraphDb::from_ledger_state(&loaded);
         let db = crate::routes::policy_auth::wrap_jsonld_view(&state, db, &query_json, &headers).await?;

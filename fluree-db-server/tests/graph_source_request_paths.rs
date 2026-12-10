@@ -229,7 +229,9 @@ async fn graphql_names_a_graph_source_as_unsupported() {
 }
 
 /// Explain plans against a ledger's own indexes and has no plan for a graph
-/// source: it says so, on the ledger route and the connection route alike.
+/// source: it says so, on the ledger route and the connection route alike,
+/// with the dataset in the path or in the body. A `FROM` on the ledger route
+/// planned the source's empty genesis snapshot.
 #[tokio::test]
 async fn explain_names_a_graph_source_as_unsupported() {
     let (_tmp, state) = state_with_graph_source().await;
@@ -252,7 +254,13 @@ async fn explain_names_a_graph_source_as_unsupported() {
                 cypher,
                 "MATCH (n:`http://example.org/Airline`) RETURN n LIMIT 1".to_string(),
             ),
-            (on_ledger, jsonld, jsonld_query(None)),
+            (on_ledger.clone(), jsonld, jsonld_query(None)),
+            (
+                on_ledger.clone(),
+                sparql,
+                format!("SELECT ?s FROM <{id}> WHERE {{ ?s ?p ?o }} LIMIT 1"),
+            ),
+            (on_ledger, jsonld, jsonld_query(Some(id))),
             (
                 "/v1/fluree/explain".to_string(),
                 sparql,
@@ -274,6 +282,42 @@ async fn explain_names_a_graph_source_as_unsupported() {
                 );
             } else {
                 assert_eq!(status, StatusCode::NOT_FOUND, "{uri} {ct:?}: {body}");
+            }
+        }
+    }
+}
+
+/// A graph source has no transaction time. An `@t:` pin on one, or a
+/// `fluree-min-t` to wait for, is refused by that reason on query and explain
+/// alike; the wait for the `t` answered it as a missing ledger.
+#[tokio::test]
+async fn a_transaction_time_on_a_graph_source_is_refused_by_its_reason() {
+    let (_tmp, state) = state_with_graph_source().await;
+    let sparql = ("content-type", "application/sparql-query");
+    let min_t = ("fluree-min-t", "1");
+    for id in ["gs:main", "nope:main"] {
+        let pinned = format!("SELECT ?s FROM <{id}@t:1> WHERE {{ ?s ?p ?o }} LIMIT 1");
+        let on_ledger = format!("/v1/fluree/query/{id}");
+        let requests = [
+            ("/v1/fluree/query".to_string(), vec![sparql], pinned.clone()),
+            (format!("/v1/fluree/explain/{id}"), vec![sparql], pinned),
+            (on_ledger.clone(), vec![sparql, min_t], SPARQL.to_string()),
+            (
+                format!("/v1/fluree/explain/{id}"),
+                vec![sparql, min_t],
+                SPARQL.to_string(),
+            ),
+        ];
+        for (uri, headers, body) in requests {
+            let (status, body) = post(&state, &uri, &headers, body).await;
+            if id == "gs:main" {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {headers:?}: {body}");
+                assert!(
+                    body.contains("Graph sources have no transaction numbers"),
+                    "{uri} {headers:?}: {body}"
+                );
+            } else {
+                ledger_not_found(&(status, body));
             }
         }
     }
