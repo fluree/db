@@ -2193,7 +2193,10 @@ mod tests {
             .execute_tracked()
             .await
             .unwrap();
-        let served = resp.reasoning.and_then(|r| r.index).map(|i| i.generation);
+        let served = resp
+            .reasoning
+            .and_then(|r| r.index)
+            .and_then(|i| i.generation);
         let mut classes: Vec<String> = resp
             .result
             .as_array()
@@ -3246,7 +3249,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            resp.reasoning.and_then(|r| r.index).map(|i| i.generation),
+            resp.reasoning
+                .and_then(|r| r.index)
+                .and_then(|i| i.generation),
             Some(2)
         );
         assert_eq!(resp.result, json!([["ex:a", "ex:c"]]));
@@ -3283,7 +3288,9 @@ mod tests {
                     .unwrap();
                 (
                     resp.result,
-                    resp.reasoning.and_then(|r| r.index).map(|i| i.generation),
+                    resp.reasoning
+                        .and_then(|r| r.index)
+                        .and_then(|i| i.generation),
                 )
             }
         };

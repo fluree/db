@@ -45,8 +45,11 @@ pub mod response;
 pub mod run;
 pub mod snapshot;
 
-pub use dispatch::{MultiQueryBuilder, MultiQueryError};
-pub use run::{run_jsonld_subquery, run_sparql_subquery, SubqueryOutput};
+pub use dispatch::{MultiQueryBuilder, MultiQueryError, MultiQueryJson};
+pub use run::{
+    run_jsonld_subquery, run_jsonld_subquery_json, run_sparql_subquery, run_sparql_subquery_json,
+    SubqueryJson, SubqueryOutput,
+};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -57,10 +60,10 @@ use std::collections::BTreeSet;
 // Bounds configuration
 // =============================================================================
 
-/// Server-configured limits applied to every multi-query envelope.
+/// Limits applied to every multi-query envelope.
 ///
-/// Constructed once at server startup from configuration; the dispatcher and
-/// validator both consult this struct rather than reading globals.
+/// A server builds them from its configuration; the dispatcher and validator
+/// both consult this struct rather than reading globals.
 #[derive(Debug, Clone, Copy)]
 pub struct MultiQueryBounds {
     /// Maximum number of sub-queries permitted in a single envelope.
@@ -81,10 +84,19 @@ pub struct MultiQueryBounds {
     ///
     /// `opts.timeoutMs` is clamped to this value.
     pub max_envelope_timeout_ms: u64,
-    /// Server-wide ceiling on total assembled response size in bytes.
+    /// Ceiling on the response's size in bytes (the tighter of this and the
+    /// execution options' response-size limit applies).
     ///
-    /// Enforced during streaming serialization; the envelope errors with
-    /// `ResponseSizeExceeded` once total bytes written crosses this threshold.
+    /// Each sub-query's result is written as JSON text and stops as soon as
+    /// it passes this limit, which reports that sub-query in `errors` as
+    /// `response_too_large`. The results held so far are measured as each
+    /// sub-query completes, and the response as it is written around them:
+    /// once either passes the limit, the envelope fails with
+    /// `ResponseSizeExceeded`. So no more than the limit is held in finished
+    /// results, plus up to the limit for each sub-query still being written.
+    ///
+    /// `0` is no limit, as it is for
+    /// [`QueryExecutionOptions::with_max_response_bytes`](crate::QueryExecutionOptions::with_max_response_bytes).
     pub max_response_size_bytes: usize,
 }
 
@@ -99,6 +111,11 @@ impl MultiQueryBounds {
         max_envelope_timeout_ms: 60_000,
         max_response_size_bytes: 64 * 1024 * 1024,
     };
+
+    /// The response size limit these bounds set: `None` for `0`.
+    pub(crate) fn response_size_limit(&self) -> Option<usize> {
+        (self.max_response_size_bytes > 0).then_some(self.max_response_size_bytes)
+    }
 }
 
 impl Default for MultiQueryBounds {

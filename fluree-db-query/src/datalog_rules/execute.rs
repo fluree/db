@@ -82,14 +82,10 @@ pub async fn load_rule_set(
     rules_source_g_id: Option<GraphId>,
     imported: Option<&super::ImportedRules>,
 ) -> Result<DatalogRuleSet> {
-    let rules_db = match rules_source_g_id {
-        Some(rg) if rg != db.g_id => GraphDbRef::new(db.snapshot, rg, db.overlay, db.t),
-        _ => db,
-    };
     let mut rule_set = if imported.is_some_and(super::ImportedRules::replace_stored_rules) {
         DatalogRuleSet::new()
     } else {
-        extract_datalog_rules(rules_db).await?
+        stored_rule_set(db, rules_source_g_id).await?
     };
     if let Some(imported) = imported {
         imported.add_to(&mut rule_set, db.snapshot)?;
@@ -100,6 +96,44 @@ pub async fn load_rule_set(
             .add_query_time_rule(parse_query_time_rule(rule_json, db.snapshot, idx)?, stored)?;
     }
     Ok(rule_set)
+}
+
+/// The ledger's own stored rules a query over `db` runs: those of
+/// `rules_source_g_id`, or of the graph it reads.
+pub async fn stored_rule_set(
+    db: GraphDbRef<'_>,
+    rules_source_g_id: Option<GraphId>,
+) -> Result<DatalogRuleSet> {
+    let rules_db = match rules_source_g_id {
+        Some(rg) if rg != db.g_id => GraphDbRef::new(db.snapshot, rg, db.overlay, db.t),
+        _ => db,
+    };
+    extract_datalog_rules(rules_db).await
+}
+
+/// The [`DatalogRuleSet::rule_digests`] of the rule set [`load_rule_set`]
+/// loads for `reasoning`, from those of the ledger's own stored rules: what
+/// a run record names when the rules were not loaded to run, as when a
+/// reasoning index answers.
+pub fn completed_rule_digests(
+    stored: &[(String, String)],
+    reasoning: &ReasoningConfig,
+    snapshot: &LedgerSnapshot,
+) -> Result<Vec<(String, String)>> {
+    let imported = reasoning.imported_rules.as_deref();
+    let mut digests = match imported {
+        Some(imported) if imported.replace_stored_rules() => Vec::new(),
+        _ => stored.to_vec(),
+    };
+    for rule in imported.map_or(&[][..], |i| &i.rules) {
+        digests.push((rule.id.clone(), rule.digest()));
+    }
+    for (idx, rule_json) in reasoning.modes.rules.iter().enumerate() {
+        let rule = parse_query_time_rule(rule_json, snapshot, idx)?;
+        digests.push((rule.name.clone(), rule.digest()));
+    }
+    digests.sort();
+    Ok(digests)
 }
 
 /// Execute stored plus query-time rules to a fixpoint under `budget`.

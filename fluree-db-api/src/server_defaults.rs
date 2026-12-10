@@ -16,6 +16,10 @@ pub const DEFAULT_CORS_ENABLED: bool = true;
 pub const DEFAULT_BODY_LIMIT: usize = 52_428_800; // 50 MB
 pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 15 * 60 * 1000; // 15 minutes
 pub const DEFAULT_QUERY_MIN_T_TIMEOUT_MS: u64 = 5_000; // 5 seconds
+/// Largest multi-query response, in bytes: the
+/// [`MultiQueryBounds`](crate::query::multi::MultiQueryBounds) default.
+pub const DEFAULT_MULTI_QUERY_MAX_RESPONSE_BYTES: usize =
+    crate::query::multi::MultiQueryBounds::DEFAULT.max_response_size_bytes;
 /// Nesting depth a GraphQL document may reach. A derived schema is cyclic
 /// wherever one class references another, so without a ceiling the caller
 /// chooses the recursion depth.
@@ -428,6 +432,8 @@ pub fn generate_config_template(storage_path_override: Option<&str>) -> String {
 # body_limit = {body_limit}              # 50 MB
 # query_timeout_ms = {query_timeout_ms}  # 15 minutes; set 0 to disable
 # query_min_t_timeout_ms = {query_min_t_timeout_ms}  # read-after-write min-t wait cap
+# max_response_bytes = 104857600     # largest buffered query answer, in bytes; unset or 0: no limit
+# multi_query_max_response_bytes = {multi_query_max_response_bytes}  # largest multi-query response, in bytes; 0 disables the limit
 # graphql_max_depth = {graphql_max_depth}                 # GraphQL nesting depth; 0 disables the limit
 # graphql_max_complexity = {graphql_max_complexity}         # GraphQL fields per document; 0 disables the limit
 # cache_max_mb = 4096                    # global cache budget (MB); default: tiered by RAM (<4GB: 30%, 4-8GB: 40%, >=8GB: 35%)
@@ -519,6 +525,7 @@ pub fn generate_config_template(storage_path_override: Option<&str>) -> String {
         body_limit = DEFAULT_BODY_LIMIT,
         query_timeout_ms = DEFAULT_QUERY_TIMEOUT_MS,
         query_min_t_timeout_ms = DEFAULT_QUERY_MIN_T_TIMEOUT_MS,
+        multi_query_max_response_bytes = DEFAULT_MULTI_QUERY_MAX_RESPONSE_BYTES,
         graphql_max_depth = DEFAULT_GRAPHQL_MAX_DEPTH,
         graphql_max_complexity = DEFAULT_GRAPHQL_MAX_COMPLEXITY,
         query_refresh_enabled = DEFAULT_QUERY_REFRESH_ENABLED,

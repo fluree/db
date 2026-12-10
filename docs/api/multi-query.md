@@ -256,7 +256,8 @@ A sub-query whose opts didn't enable tracking will not appear in the `tracking` 
 | `400` | Envelope validation failed (bounds violation, `asOf` collision, missing `from`, malformed body, a SPARQL dataset clause or a JSON-LD dataset the parser cannot read, outer `opts` that would change the dataset a body names, history query, envelope `max-fuel`, `maxConcurrency: 0`, etc.), or an ISO `asOf` is malformed or falls before a referenced ledger's first commit. No `results` / `errors` keys — the body is the standard error shape. |
 | `401` | Authentication required and missing. |
 | `404` | A referenced ledger does not exist. |
-| `500` | Envelope infrastructure failed: snapshot resolution couldn't load a ledger that exists, response would exceed the configured size cap during assembly, server-side panic. |
+| `400` | The response passed its size limit (`"@type": "err:db/ResponseTooLarge"`): the results held, or the response written around them, are larger than the [response size limit](../operations/configuration.md#response-size-limit). |
+| `500` | Envelope infrastructure failed: snapshot resolution couldn't load a ledger that exists, server-side panic. |
 
 ---
 
@@ -264,7 +265,7 @@ A sub-query whose opts didn't enable tracking will not appear in the `tracking` 
 
 The server enforces several limits per envelope.
 
-> The "Override surface" column below lists the request-side knobs that already work (`opts.maxConcurrency`, `opts.timeoutMs`). The other limits are compile-time defaults (`MultiQueryBounds::DEFAULT`) and not server-tunable today.
+> The "Override surface" column below lists the request-side knobs that already work (`opts.maxConcurrency`, `opts.timeoutMs`) and the server setting. The other limits are compile-time defaults (`MultiQueryBounds::DEFAULT`) and not server-tunable today.
 
 | Bound | Value | Override surface |
 |-------|-------|------------------|
@@ -273,7 +274,7 @@ The server enforces several limits per envelope.
 | Max concurrent sub-queries | 16 | `opts.maxConcurrency` (clamped to 16) |
 | Envelope wall deadline | 60_000 ms | `opts.timeoutMs` (clamped to 60_000) |
 | Per-sub-query timeout | `min(opts.timeoutMs, remaining envelope budget)` | `opts.timeoutMs` per-sub-query or per-envelope |
-| Response size | 64 MiB | request cannot override |
+| Response size | 64 MiB | `--multi-query-max-response-bytes` (server); `--max-response-bytes` when tighter |
 
 **Per-sub-query effective timeout** is computed when the sub-query
 acquires its concurrency permit, not at envelope entry. A sub-query that
@@ -557,7 +558,7 @@ The following are not supported and produce documented behaviour rather than sil
 - **Envelope-level fuel budget is rejected.** `opts.max-fuel` / `max_fuel` / `maxFuel` at the envelope level is rejected with `400 Bad Request` because the dispatcher does not currently share a fuel budget across parallel sub-queries. Per-sub-query `opts.max-fuel` works unchanged.
 - **Cancellation latency is bounded by in-flight storage reads.** When the envelope deadline fires, the dispatcher aborts the `JoinSet`; in-flight blocking storage reads still complete before the dropped future is observed (cache hit: under 5 ms; remote S3 range read: up to a few hundred ms). No new work starts after cancellation.
 - **`opts.t` is rejected at every level inside the envelope.** Pin time via `from` (e.g., `from: "ledger@t:42"`) or envelope `asOf`.
-- **Response size cap is enforced at assembly, not throughout dispatch.** Each sub-query result is checked against the per-sub-query cap once after it returns, and the assembler enforces the envelope-level cap as it stitches the response. Peak memory during dispatch is bounded by `max_concurrency × max_subquery_response_bytes`, which can exceed the envelope cap while individual sub-queries are running.
+- **The response size limit bounds what is held, not each running sub-query together.** A sub-query's result is JSON text written under the response-size limit, so it stops as soon as it passes the limit and that sub-query is reported in `errors` as `response_too_large`. The results held so far are measured as each sub-query completes and the response as it is written around them; once either passes the limit the envelope fails with `400` (`err:db/ResponseTooLarge`) and the sub-queries still running are stopped. Finished results are therefore held to the limit, and each sub-query still being written to the limit again: peak memory for results is at most `(max_concurrency + 1) × limit`, not counting the rows and values each running sub-query holds. A result whose answer is built as a value before it is written (hydration, `CONSTRUCT`) costs that value as well.
 - **SPARQL sub-queries do not consume merged policy opts (identity, policy-class, policy, policy-values, default-allow).** The headers ride through the transport, the server folds them into the envelope's top-level `opts`, and the envelope → sub-query opts merge carries them into each sub-query's opts — but the connection-scoped SPARQL dispatch path (`query_from().sparql()`) does not read body opts. JSON-LD sub-queries get full policy threading via `apply_auth_identity_to_opts`; SPARQL sub-queries observe bearer ledger-scope only. This is the same gap that exists for single-query connection-scoped SPARQL (`POST /query` with `Content-Type: application/sparql-query` and an inline `FROM`).
 - **Output formats are limited to JSON-producing shapes.** The envelope always assembles a JSON response body, so TSV, CSV, SPARQL Results XML, Turtle, N-Triples, RDF/XML, TriG, and N-Quads are not available per-alias. Use single queries against `/query` when you need a byte/string payload.
 

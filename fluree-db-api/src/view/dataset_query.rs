@@ -353,8 +353,7 @@ impl Fluree {
         format_config: Option<crate::format::FormatterConfig>,
         tracking_override: Option<TrackingOptions>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         self.query_dataset_tracked_with_options_impl(
             dataset,
             q.into(),
@@ -380,8 +379,7 @@ impl Fluree {
         tracking_override: Option<TrackingOptions>,
         options: QueryExecutionOptions,
         parsed_ast: Option<fluree_db_sparql::SparqlAst>,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         // Tracker: caller-provided options if given, else per-input defaults.
         let tracker = tracked_query_tracker(&input, &tracking_override, parsed_ast.as_ref());
         let params = options
@@ -492,15 +490,20 @@ impl Fluree {
         }
 
         // Format with tracking
-        let result_json = query_result
-            .format_async_for_view_tracked(primary, &format_config, &tracker)
-            .await
-            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let result = query_result
+            .render_for_view_tracked(
+                primary,
+                &format_config,
+                &tracker,
+                options.render,
+                options.byte_limit(),
+            )
+            .await;
 
-        Ok(crate::query::TrackedQueryResponse::success(
-            result_json,
-            tracker.tally(),
-        ))
+        Ok(crate::query::TrackedAnswer {
+            result,
+            tally: tracker.tally(),
+        })
     }
 
     pub(crate) async fn query_dataset_tracked_with_r2rml_options(
@@ -511,8 +514,7 @@ impl Fluree {
         tracking_override: Option<TrackingOptions>,
         r2rml: crate::R2rmlProviders<'_>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         let input = q.into();
 
         let tracker = tracked_query_tracker(&input, &tracking_override, None);
@@ -611,15 +613,20 @@ impl Fluree {
             format_config = crate::format::FormatterConfig::jsonld();
         }
 
-        let result_json = query_result
-            .format_async_for_view_tracked(primary, &format_config, &tracker)
-            .await
-            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let result = query_result
+            .render_for_view_tracked(
+                primary,
+                &format_config,
+                &tracker,
+                options.render,
+                options.byte_limit(),
+            )
+            .await;
 
-        Ok(crate::query::TrackedQueryResponse::success(
-            result_json,
-            tracker.tally(),
-        ))
+        Ok(crate::query::TrackedAnswer {
+            result,
+            tally: tracker.tally(),
+        })
     }
 
     // ========================================================================

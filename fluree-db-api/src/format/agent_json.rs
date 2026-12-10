@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value as JsonValue};
 
 use super::iri::IriCompactor;
 use super::json_write::{push_bool, push_i64, push_json_string, push_value};
-use super::Result;
+use super::{ByteLimit, Result};
 use crate::QueryResult;
 use fluree_db_query::binding::Binding;
 use fluree_db_query::VarId;
@@ -202,6 +202,7 @@ pub fn format_string(
     result: &QueryResult,
     compactor: &IriCompactor,
     config: &super::config::FormatterConfig,
+    limit: ByteLimit,
 ) -> Result<String> {
     let select_vars = if result.output.is_wildcard() {
         None
@@ -236,7 +237,7 @@ pub fn format_string(
         Some(budget) => budget.saturating_add(64).min(full_est),
         None => full_est,
     };
-    let mut rows_buf = String::with_capacity(est_rows);
+    let mut rows_buf = String::with_capacity(limit.capacity(est_rows));
 
     'outer: for batch in &result.batches {
         let vars_to_scan = select_vars.unwrap_or_else(|| batch.schema());
@@ -272,6 +273,7 @@ pub fn format_string(
             }
 
             row_count += 1;
+            limit.check(rows_buf.len())?;
         }
     }
 
@@ -323,6 +325,7 @@ pub fn format_string(
     }
 
     out.push('}');
+    limit.check(out.len())?;
     Ok(out)
 }
 
@@ -643,7 +646,7 @@ mod tests {
         let c = make_test_compactor();
         let dom = format(result, &c, config).unwrap();
         let want = serde_json::to_string(&dom).unwrap();
-        let got = format_string(result, &c, config).unwrap();
+        let got = format_string(result, &c, config, ByteLimit::NONE).unwrap();
         assert_eq!(got, want, "streaming AgentJson diverged from DOM");
     }
 

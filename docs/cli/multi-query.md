@@ -189,7 +189,7 @@ The full list lives in the [envelope reference](../api/multi-query.md#limitation
 
 - History queries (`to` field / `FROM <…> TO <…>`) are rejected with 400.
 - Envelope-level `opts.max-fuel` is rejected with 400 (per-sub-query `opts.max-fuel` still works).
-- Response size cap is enforced at assembly, not throughout dispatch; peak memory during dispatch can exceed the envelope cap.
+- The response size limit stops each sub-query's result as it is written, and stops the envelope once the results it holds pass the limit; see [Multi-query envelope → Limitations](../api/multi-query.md#limitations).
 - `opts.t` at any level inside the envelope is rejected — use `from` or envelope `asOf`.
 - SPARQL sub-queries do not consume merged policy opts — same gap as single-query connection-scoped SPARQL.
 
