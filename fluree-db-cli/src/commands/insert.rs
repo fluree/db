@@ -171,7 +171,8 @@ pub async fn run(
     // For format detection, prefer the -f path, then positional file
     let detect_path = file_flag.or(positional_file.as_deref());
     let data_format = detect::detect_data_format(detect_path, &content, format_flag)?;
-    let write_policy = write_policy(policy, data_format, &content)?;
+    let body = WriteBody::read(data_format, content)?;
+    let write_policy = body.policy(policy)?;
 
     // Resolve ledger mode: --remote flag, local, tracked, or auto-route to local server
     let mode = if let Some(remote_name) = remote_flag {
@@ -190,14 +191,9 @@ pub async fn run(
             ..
         } => {
             let client = client.with_policy(policy.clone());
-            let result = match data_format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
-                    client.insert_turtle(&remote_alias, &content).await?
-                }
-                detect::DataFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    client.insert_jsonld(&remote_alias, &json).await?
-                }
+            let result = match &body {
+                WriteBody::Rdf(text) => client.insert_turtle(&remote_alias, text).await?,
+                WriteBody::JsonLd(json) => client.insert_jsonld(&remote_alias, json).await?,
             };
 
             context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
@@ -211,20 +207,19 @@ pub async fn run(
             let policy_ctx = build_policy_ctx(&fluree, &alias, &write_policy).await?;
             let graph = fluree.graph(&alias);
 
-            let result = match data_format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
+            let result = match &body {
+                WriteBody::Rdf(text) => {
                     let mut b = graph
                         .transact()
-                        .insert_turtle(&content)
+                        .insert_turtle(text)
                         .commit_opts(commit_opts);
                     if let Some(ctx) = policy_ctx {
                         b = b.policy(ctx);
                     }
                     b.commit().await?
                 }
-                detect::DataFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    let mut b = graph.transact().insert(&json).commit_opts(commit_opts);
+                WriteBody::JsonLd(json) => {
+                    let mut b = graph.transact().insert(json).commit_opts(commit_opts);
                     if let Some(ctx) = policy_ctx {
                         b = b.policy(ctx);
                     }
@@ -243,24 +238,38 @@ pub async fn run(
     Ok(())
 }
 
-/// The policy an RDF write runs under, settled before any route is chosen: the
-/// flags reconciled with what a JSON-LD body names in its own `opts`. A flag
-/// that disagrees with the body is refused, locally and remotely alike, and a
-/// body's own options apply locally as the server applies them. Turtle and
-/// TriG name no options of their own.
-pub(crate) fn write_policy(
-    policy: &RequestPolicy,
-    data_format: detect::DataFormat,
-    content: &str,
-) -> CliResult<fluree_db_api::GovernanceOptions> {
-    match data_format {
-        detect::DataFormat::JsonLd => {
-            let json: serde_json::Value = serde_json::from_str(content)?;
-            policy
-                .reconcile_jsonld(&json, "the transaction")
-                .map_err(CliError::Usage)
+/// An RDF write's body, read once. A JSON-LD document is parsed here, settles
+/// the write's policy ([`Self::policy`]) and is then sent or committed as it
+/// is; its text is not kept. Turtle and TriG stay text, which the write's own
+/// entry points parse.
+pub(crate) enum WriteBody {
+    JsonLd(serde_json::Value),
+    Rdf(String),
+}
+
+impl WriteBody {
+    pub(crate) fn read(format: detect::DataFormat, content: String) -> CliResult<Self> {
+        Ok(match format {
+            detect::DataFormat::JsonLd => Self::JsonLd(serde_json::from_str(&content)?),
+            detect::DataFormat::Turtle | detect::DataFormat::Trig => Self::Rdf(content),
+        })
+    }
+
+    /// The policy the write runs under, settled before any route is chosen: the
+    /// flags reconciled with what a JSON-LD body names in its own `opts`. A flag
+    /// that disagrees with the body is refused, locally and remotely alike, and
+    /// a body's own options apply locally as the server applies them. Turtle
+    /// and TriG name no options of their own.
+    pub(crate) fn policy(
+        &self,
+        policy: &RequestPolicy,
+    ) -> CliResult<fluree_db_api::GovernanceOptions> {
+        match self {
+            Self::JsonLd(json) => policy
+                .reconcile_jsonld(json, "the transaction")
+                .map_err(CliError::Usage),
+            Self::Rdf(_) => Ok(policy.to_options()),
         }
-        detect::DataFormat::Turtle | detect::DataFormat::Trig => Ok(policy.to_options()),
     }
 }
 

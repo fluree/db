@@ -1,6 +1,6 @@
 use crate::cli::RequestPolicy;
 use crate::commands::insert::{
-    build_policy_ctx, print_txn_result, resolve_inputs, warn_novelty_if_needed, write_policy,
+    build_policy_ctx, print_txn_result, resolve_inputs, warn_novelty_if_needed, WriteBody,
 };
 use crate::context::{self, LedgerMode};
 use crate::detect;
@@ -35,7 +35,8 @@ pub async fn run(
     // For format detection, prefer the -f path, then positional file
     let detect_path = file_flag.or(positional_file.as_deref());
     let data_format = detect::detect_data_format(detect_path, &content, format_flag)?;
-    let write_policy = write_policy(policy, data_format, &content)?;
+    let body = WriteBody::read(data_format, content)?;
+    let write_policy = body.policy(policy)?;
 
     // Resolve ledger mode: --remote flag, local, tracked, or auto-route to local server
     let mode = if let Some(remote_name) = remote_flag {
@@ -54,14 +55,9 @@ pub async fn run(
             ..
         } => {
             let client = client.with_policy(policy.clone());
-            let result = match data_format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
-                    client.upsert_turtle(&remote_alias, &content).await?
-                }
-                detect::DataFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    client.upsert_jsonld(&remote_alias, &json).await?
-                }
+            let result = match &body {
+                WriteBody::Rdf(text) => client.upsert_turtle(&remote_alias, text).await?,
+                WriteBody::JsonLd(json) => client.upsert_jsonld(&remote_alias, json).await?,
             };
 
             context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
@@ -74,20 +70,19 @@ pub async fn run(
             let policy_ctx = build_policy_ctx(&fluree, &alias, &write_policy).await?;
             let graph = fluree.graph(&alias);
 
-            let result = match data_format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
+            let result = match &body {
+                WriteBody::Rdf(text) => {
                     let mut b = graph
                         .transact()
-                        .upsert_turtle(&content)
+                        .upsert_turtle(text)
                         .commit_opts(commit_opts);
                     if let Some(ctx) = policy_ctx {
                         b = b.policy(ctx);
                     }
                     b.commit().await?
                 }
-                detect::DataFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    let mut b = graph.transact().upsert(&json).commit_opts(commit_opts);
+                WriteBody::JsonLd(json) => {
+                    let mut b = graph.transact().upsert(json).commit_opts(commit_opts);
                     if let Some(ctx) = policy_ctx {
                         b = b.policy(ctx);
                     }
