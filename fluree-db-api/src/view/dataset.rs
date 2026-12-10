@@ -512,7 +512,7 @@ impl DataSetDb {
                 t,
                 Arc::clone(&view.ledger_id),
             );
-            graph.policy_enforcer = view.policy_enforcer().cloned();
+            graph.policy = view.member_policy();
             graph.kind = view.member_kind();
             graph
         }

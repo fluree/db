@@ -5,7 +5,7 @@
 //! This module consolidates them to avoid ~1,100 lines of duplication across 9 files.
 
 use crate::binding::{Batch, Binding};
-use crate::context::ExecutionContext;
+use crate::context::{ExecutionContext, ScopePolicy};
 use crate::error::{QueryError, Result};
 use crate::index_scope::{overlay_carries_novelty, IndexScope};
 use crate::ir::triple::Ref;
@@ -5017,6 +5017,11 @@ pub enum PredicateFastPath {
 ///   reads more than one graph ([`ExecutionContext::reads_exactly_one_graph`])
 ///   or is historical: take the filtered fallback.
 ///
+/// The predicate is classified against the policy that governs the one graph
+/// the scope reads ([`ExecutionContext::scope_policy`]), which is what the
+/// generic scan of that graph filters by; where none can be named the lane
+/// declines.
+///
 /// Only valid for an operator that scans exactly one ground predicate; multi- or
 /// wildcard-predicate fast paths must keep using [`allow_cursor_fast_path`]
 /// (they would have to clear *every* touched predicate).
@@ -5032,10 +5037,14 @@ pub fn cursor_fast_path_for_predicate(
     if ctx.allow_unfiltered() {
         return PredicateFastPath::Allow;
     }
-    // allow_unfiltered() == false implies a Some(non-root) enforcer; the None arm
-    // is unreachable but kept total.
-    match ctx.policy_enforcer.as_ref() {
-        Some(enforcer) => match enforcer.classify_view_predicate(pred_sid) {
+    // A policy filters some graph of this query. Classify by the one that
+    // governs the graph this scope reads, as the generic scan of that graph
+    // applies it: in a dataset that is the member's own, not the primary's or
+    // another member's, and a scope no one policy governs declines.
+    match ctx.scope_policy() {
+        ScopePolicy::Unresolved => PredicateFastPath::Decline,
+        ScopePolicy::Unrestricted => PredicateFastPath::Allow,
+        ScopePolicy::Enforced(enforcer) => match enforcer.classify_view_predicate(pred_sid) {
             PredicateCoverage::Covered => PredicateFastPath::Decline,
             // A triple-term object is checked as the triple it names, whose
             // predicate the view may cover even when this one is not.
@@ -5048,7 +5057,6 @@ pub fn cursor_fast_path_for_predicate(
             PredicateCoverage::UncoveredAllow => PredicateFastPath::Allow,
             PredicateCoverage::UncoveredDeny => PredicateFastPath::Empty,
         },
-        None => PredicateFastPath::Allow,
     }
 }
 
@@ -5772,6 +5780,220 @@ mod tests {
             cursor_fast_path_for_predicate(&ctx_deny, &name),
             PredicateFastPath::Empty
         );
+    }
+
+    /// Inside a `GRAPH` scope over a dataset member the predicate is
+    /// classified by the member's own policy, the one the generic scan of that
+    /// member applies, whatever the enclosing context carries; and a scope no
+    /// one policy governs declines rather than reading raw rows.
+    #[test]
+    fn a_graph_scope_classifies_by_its_own_graphs_policy() {
+        use crate::dataset::{DataSet, GraphRef};
+        use crate::policy::QueryPolicyEnforcer;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::{LedgerSnapshot, NoOverlay};
+        use fluree_db_policy::{PolicyContext, PolicySet, PolicyWrapper, PropertyPolicyEntry};
+        use std::collections::HashMap;
+
+        const MEMBER: &str = "http://example.org/member";
+        const ELSEWHERE: &str = "http://example.org/elsewhere";
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ssn = Sid::new(100, "ssn");
+        let name = Sid::new(100, "name");
+        // A view policy covering `ssn` only, default allow.
+        let mut view = PolicySet::default();
+        view.by_property
+            .entry(ssn.clone())
+            .or_default()
+            .push(PropertyPolicyEntry {
+                idx: 0,
+                class_check_needed: false,
+            });
+        let enforcer = Arc::new(QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(
+            PolicyWrapper::new(view, PolicySet::default(), false, true, HashMap::new()),
+            None,
+        ))));
+        let open = |ledger: &str| GraphRef::new(&snapshot, 0, &NoOverlay, 0, Arc::from(ledger));
+        let governed = |ledger: &str| {
+            GraphRef::with_policy(
+                &snapshot,
+                0,
+                &NoOverlay,
+                0,
+                Arc::from(ledger),
+                Arc::clone(&enforcer),
+            )
+        };
+
+        // The member's policy governs its scope; the default graph has none.
+        let one_ledger = DataSet::new()
+            .with_default_graph(open("test:main"))
+            .with_named_graph(MEMBER, governed("test:main"));
+        let ctx = ExecutionContext::new(&snapshot, &vars).with_dataset(&one_ledger);
+        let scope = ctx.with_active_graph(Arc::from(MEMBER));
+        assert!(
+            scope
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &enforcer)),
+            "the scope carries the member's enforcer"
+        );
+        let member = one_ledger.named_graph(MEMBER).expect("member");
+        let per_member = ctx.with_graph_ref(member);
+        assert_eq!(
+            per_member.policy_source.as_deref(),
+            scope.policy_source.as_deref(),
+            "the scope and the per-member scan resolve the same policy"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &ssn),
+            PredicateFastPath::Decline,
+            "a predicate the member's policy covers"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &name),
+            PredicateFastPath::Allow,
+            "a predicate it does not cover"
+        );
+
+        // A graph the dataset does not hold: no one policy governs it.
+        let elsewhere = ctx.with_active_graph(Arc::from(ELSEWHERE));
+        assert_eq!(
+            cursor_fast_path_for_predicate(&elsewhere, &name),
+            PredicateFastPath::Decline,
+            "a scope over no member"
+        );
+
+        // Members of two ledgers: their policies are keyed in their own
+        // ledgers' namespace codes, which this scope's cannot be compared to.
+        let two_ledgers = DataSet::new()
+            .with_default_graph(open("test:main"))
+            .with_named_graph(MEMBER, governed("other:main"));
+        let ctx = ExecutionContext::new(&snapshot, &vars).with_dataset(&two_ledgers);
+        let scope = ctx.with_active_graph(Arc::from(MEMBER));
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &name),
+            PredicateFastPath::Decline,
+            "a dataset spanning ledgers"
+        );
+    }
+
+    /// A member reads under the same policy at any `GRAPH` depth. Inside
+    /// `GRAPH <a> { GRAPH <b> { … } }` a member that inherits reads under the
+    /// query's policy, not `a`'s, and so does the per-member scan built
+    /// inside it; an unrestricted member reads unfiltered under both; and
+    /// leaving the scopes restores the query's policy.
+    #[test]
+    fn a_member_reads_under_the_same_policy_at_any_scope_depth() {
+        use crate::dataset::{DataSet, GraphRef, MemberPolicy};
+        use crate::policy::QueryPolicyEnforcer;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::{LedgerSnapshot, NoOverlay};
+        use fluree_db_policy::{PolicyContext, PolicySet, PolicyWrapper, PropertyPolicyEntry};
+        use std::collections::HashMap;
+
+        const A: &str = "http://example.org/a";
+        const INHERITS: &str = "http://example.org/inherits";
+        const OPEN: &str = "http://example.org/open";
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ssn = Sid::new(100, "ssn");
+        let name = Sid::new(100, "name");
+        // A default-allow view policy that covers `pred` only.
+        let covering = |pred: &Sid| {
+            let mut view = PolicySet::default();
+            view.by_property
+                .entry(pred.clone())
+                .or_default()
+                .push(PropertyPolicyEntry {
+                    idx: 0,
+                    class_check_needed: false,
+                });
+            Arc::new(QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(
+                PolicyWrapper::new(view, PolicySet::default(), false, true, HashMap::new()),
+                None,
+            ))))
+        };
+        let query_policy = covering(&ssn);
+        let a_policy = covering(&name);
+        let graph = |policy: MemberPolicy| {
+            GraphRef::new(&snapshot, 0, &NoOverlay, 0, "test:main").with_member_policy(policy)
+        };
+        let dataset = DataSet::new()
+            .with_default_graph(graph(MemberPolicy::Inherit))
+            .with_named_graph(A, graph(MemberPolicy::Own(Arc::clone(&a_policy))))
+            .with_named_graph(INHERITS, graph(MemberPolicy::Inherit))
+            .with_named_graph(OPEN, graph(MemberPolicy::Unrestricted));
+        // The dataset attached before the policy: the query's policy is
+        // recorded whichever comes first.
+        let mut ctx = ExecutionContext::new(&snapshot, &vars)
+            .with_dataset(&dataset)
+            .with_policy_enforcer(Arc::clone(&query_policy));
+        ctx.set_policy_source(Some(Arc::from("test:main")));
+        let in_a = ctx.with_active_graph(Arc::from(A));
+        let is = |ctx: &ExecutionContext<'_>, enforcer: &Arc<QueryPolicyEnforcer>| {
+            ctx.policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, enforcer))
+        };
+        assert!(is(&in_a, &a_policy), "`a` reads under its own policy");
+
+        let nested = in_a.with_active_graph(Arc::from(INHERITS));
+        assert!(
+            is(&nested, &query_policy),
+            "a member that inherits reads under the query's policy inside `a`"
+        );
+        let member = dataset.named_graph(INHERITS).expect("member");
+        assert!(
+            is(&nested.with_graph_ref(member), &query_policy),
+            "and so does the per-member scan built inside `a`"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&nested, &ssn),
+            PredicateFastPath::Decline,
+            "the query's policy covers ssn"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&nested, &name),
+            PredicateFastPath::Allow,
+            "`a`'s policy does not decide this graph"
+        );
+
+        let open = in_a.with_active_graph(Arc::from(OPEN));
+        assert!(
+            open.policy_enforcer.is_none(),
+            "an unrestricted member reads unfiltered inside `a`"
+        );
+        let member = dataset.named_graph(OPEN).expect("member");
+        assert!(open.with_graph_ref(member).policy_enforcer.is_none());
+        assert_eq!(
+            cursor_fast_path_for_predicate(&open, &ssn),
+            PredicateFastPath::Allow,
+            "neither the query's nor `a`'s policy decides it"
+        );
+
+        assert!(
+            is(&nested.with_default_graph(), &query_policy),
+            "leaving the scopes restores the query's policy"
+        );
+
+        // An unrestricted member of a dataset spanning ledgers has no policy
+        // whose namespace codes could disagree: it is unrestricted there too.
+        let two_ledgers = DataSet::new()
+            .with_default_graph(graph(MemberPolicy::Inherit))
+            .with_named_graph(
+                OPEN,
+                GraphRef::new(&snapshot, 0, &NoOverlay, 0, "other:main")
+                    .with_member_policy(MemberPolicy::Unrestricted),
+            );
+        let ctx = ExecutionContext::new(&snapshot, &vars)
+            .with_policy_enforcer(Arc::clone(&query_policy))
+            .with_dataset(&two_ledgers);
+        assert!(matches!(
+            ctx.with_active_graph(Arc::from(OPEN)).scope_policy(),
+            crate::context::ScopePolicy::Unrestricted
+        ));
     }
 
     /// `predicate_walk_bounds` must bracket every possible flake of the
