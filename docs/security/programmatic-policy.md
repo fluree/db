@@ -216,9 +216,16 @@ and then serves many of them.
 
 To choose the selection in code instead, for a request (such as SPARQL) with no
 `opts` to carry it, pass `GovernanceOptions` to `.policy_options(...)` on the
-graph-scoped builder, or to `.connection_opts(...)` on `query_from()`. Either
-replaces what the request's own `opts` or pragmas would select; reconcile the two
-first if both should count.
+graph-scoped builder, or to `.connection_opts(...)` on `query_from()`. The two
+differ on JSON-LD:
+
+- `.policy_options(...)` replaces what the request would select for itself,
+  whether a JSON-LD body's `opts` or a SPARQL request's pragmas.
+- `.connection_opts(...)` replaces only a SPARQL request's pragmas. On a JSON-LD
+  request it does nothing, and the body's `opts` select; put the options in
+  `opts` instead.
+
+Either way, reconcile the two first if both should count.
 
 ```rust
 let opts = GovernanceOptions {
