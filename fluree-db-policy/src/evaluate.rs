@@ -16,7 +16,7 @@ use crate::types::{
 use crate::Result;
 use fluree_db_core::{FlakeValue, GraphDbRef, ReadState, Sid, Tracker};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use uuid::Uuid;
 
 /// Parameters for flake policy evaluation.
@@ -1108,21 +1108,34 @@ impl PolicyContext {
     }
 
     /// Cache subject classes for repeated lookups, within one state.
+    ///
+    /// Every accessor of the cache reads through a poisoned lock. A class
+    /// restriction finds its subject's classes here, so a cache that answered
+    /// nothing once poisoned would read every subject as classless, and a
+    /// class-targeted deny would stop applying.
+    ///
+    /// Recovering is sound because nothing done under the write lock can
+    /// panic: hashing or comparing a `ClassState` or a `Sid` cannot, and an
+    /// allocation failure aborts rather than unwinding. An insert by itself is
+    /// not all-or-nothing (a hash that panicked during an in-place rehash would
+    /// drop entries already in the map), so anything added under this lock
+    /// must keep that property.
     pub fn cache_subject_classes(&self, state: &ClassState, subject: Sid, classes: Vec<Sid>) {
-        if let Ok(mut cache) = self.class_cache.write() {
-            cache
-                .entry(state.clone())
-                .or_default()
-                .insert(subject, classes);
-        }
+        self.class_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(state.clone())
+            .or_default()
+            .insert(subject, classes);
     }
 
     /// Whether this context already resolved classes for `subject` in `state`.
     pub fn has_cached_subject_classes(&self, state: &ClassState, subject: &Sid) -> bool {
         self.class_cache
             .read()
-            .map(|c| c.get(state).is_some_and(|s| s.contains_key(subject)))
-            .unwrap_or(false)
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(state)
+            .is_some_and(|s| s.contains_key(subject))
     }
 
     /// Filter `subjects` down to those this context has not resolved in
@@ -1137,16 +1150,16 @@ impl PolicyContext {
         state: &ClassState,
         subjects: impl Iterator<Item = &'a Sid>,
     ) -> Vec<Sid> {
-        match self.class_cache.read() {
-            Ok(cache) => match cache.get(state) {
-                Some(resolved) => subjects
-                    .filter(|s| !resolved.contains_key(*s))
-                    .cloned()
-                    .collect(),
-                None => subjects.cloned().collect(),
-            },
-            // Poisoned: resolve everything, same as a miss.
-            Err(_) => subjects.cloned().collect(),
+        let cache = self
+            .class_cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        match cache.get(state) {
+            Some(resolved) => subjects
+                .filter(|s| !resolved.contains_key(*s))
+                .cloned()
+                .collect(),
+            None => subjects.cloned().collect(),
         }
     }
 
@@ -1158,8 +1171,10 @@ impl PolicyContext {
     ) -> Option<Vec<Sid>> {
         self.class_cache
             .read()
-            .ok()
-            .and_then(|cache| cache.get(state)?.get(subject).cloned())
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(state)?
+            .get(subject)
+            .cloned()
     }
 }
 
@@ -1771,6 +1786,68 @@ mod tests {
             "alice is cached in graph 3 and must be skipped; bob is cached only in graph 4"
         );
         assert!(ctx.retain_uncached(&at(3), &[alice]).is_empty());
+    }
+
+    #[test]
+    fn a_poisoned_class_cache_still_applies_class_restrictions() {
+        // A class-targeted restriction finds its subject's classes in the
+        // context's cache. Once a holder of the cache's lock panics, the lock
+        // is poisoned; the cache must keep answering through it, or every
+        // subject reads as classless and a class-targeted deny stops applying.
+        let person = make_sid(100, "Person");
+        let name = make_sid(100, "name");
+        let alice = make_sid(100, "alice");
+
+        let mut deny = make_deny_restriction("hide-people", name.clone());
+        deny.target_mode = TargetMode::OnClass;
+        deny.targets = [person.clone()].into_iter().collect();
+        deny.class_policy = true;
+        deny.for_classes = [person.clone()].into_iter().collect();
+        let mut set = PolicySet::new();
+        set.restrictions.push(deny);
+        set.by_property
+            .entry(name.clone())
+            .or_default()
+            .push(PropertyPolicyEntry {
+                idx: 0,
+                class_check_needed: true,
+            });
+        let wrapper = PolicyWrapper::new(
+            set,
+            PolicySet::new(),
+            false,
+            true, // default allow: only the class deny can hide alice
+            std::collections::HashMap::new(),
+        );
+        let ctx = PolicyContext::new(wrapper, None);
+
+        let cache = Arc::clone(&ctx.class_cache);
+        let poisoner = std::thread::spawn(move || {
+            let _held = cache.write().expect("unpoisoned");
+            panic!("a holder of the class cache panics");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(ctx.class_cache.is_poisoned());
+
+        // As the query enforcer reads it: a miss is "no classes".
+        let state = at(0);
+        ctx.cache_subject_classes(&state, alice.clone(), vec![person.clone()]);
+        let classes = ctx
+            .get_cached_subject_classes(&state, &alice)
+            .unwrap_or_default();
+        let visible = ctx
+            .allow_view_flake(
+                &alice,
+                &name,
+                &FlakeValue::String("Alice".to_string()),
+                &classes,
+            )
+            .unwrap();
+        assert!(!visible, "the class-targeted deny must still hide alice");
+
+        assert_eq!(classes, vec![person]);
+        assert!(ctx.has_cached_subject_classes(&state, &alice));
+        assert!(ctx.retain_uncached(&state, &[alice]).is_empty());
     }
 
     #[test]
