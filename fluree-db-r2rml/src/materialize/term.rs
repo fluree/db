@@ -16,8 +16,6 @@ use std::fmt::Write;
 
 use fluree_db_tabular::{Column, ColumnBatch};
 use fluree_vocab::UnresolvedDatatypeConstraint;
-use once_cell::sync::Lazy;
-use regex::Regex;
 
 use crate::error::{R2rmlError, R2rmlResult};
 use crate::mapping::{ConstantValue, GraphMap, ObjectMap, PredicateMap, SubjectMap, TermType};
@@ -130,50 +128,26 @@ pub fn expand_template(
     template: &str,
     values: &HashMap<String, Option<String>>,
 ) -> R2rmlResult<String> {
-    static PLACEHOLDER_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-
-    let mut result = template.to_string();
-    let mut error: Option<R2rmlError> = None;
-
-    // Find all placeholders and replace them
-    for cap in PLACEHOLDER_RE.captures_iter(template) {
-        let full_match = cap.get(0).unwrap().as_str();
-        let column = &cap[1];
-
-        match values.get(column) {
-            Some(Some(value)) => {
-                // IRI-escape the value
-                let escaped = iri_escape(value);
-                result = result.replace(full_match, &escaped);
-            }
-            Some(None) | None => {
+    let mut out = String::with_capacity(template.len() + 16);
+    for part in TemplateParts::new(template) {
+        match part {
+            TemplatePart::Literal(text) => out.push_str(text),
+            TemplatePart::Column(column) => match values.get(column) {
+                Some(Some(value)) => push_iri_escaped(&mut out, value),
                 // Column is null or not present - this produces no term
-                error = Some(R2rmlError::Materialization(format!(
-                    "Column '{column}' is null, cannot expand template"
-                )));
-                break;
-            }
+                Some(None) | None => {
+                    return Err(R2rmlError::Materialization(format!(
+                        "Column '{column}' is null, cannot expand template"
+                    )));
+                }
+            },
         }
     }
-
-    if let Some(e) = error {
-        return Err(e);
-    }
-
-    Ok(result)
+    Ok(out)
 }
 
-/// IRI-escape a string value for use in templates
-///
-/// Escapes characters that are not allowed in IRIs according to RFC 3987.
-fn iri_escape(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    push_iri_escaped(&mut result, value);
-    result
-}
-
-/// Append `value`, [`iri_escape`]d, to `out`.
+/// Append `value` to `out`, IRI-escaped for use in a template: characters
+/// not allowed in IRIs according to RFC 3987 are percent-encoded.
 fn push_iri_escaped(out: &mut String, value: &str) {
     for c in value.chars() {
         match c {
@@ -200,9 +174,9 @@ fn push_iri_escaped(out: &mut String, value: &str) {
     }
 }
 
-/// Whether `iri_escape` always percent-encodes `c` (i.e. `c` can never appear
-/// literally inside an escaped template value). This is exactly the complement of
-/// the "safe" set in [`iri_escape`] — keep the two in sync.
+/// Whether [`push_iri_escaped`] always percent-encodes `c` (i.e. `c` can never
+/// appear literally inside an escaped template value). This is exactly the
+/// complement of its "safe" set — keep the two in sync.
 ///
 /// A "hard" delimiter (every char always-escaped) between placeholders is what
 /// makes [`reverse_subject_template`] unambiguous.
@@ -214,7 +188,7 @@ fn is_always_escaped(c: char) -> bool {
         | ':' | '@')
 }
 
-/// Whether `c` never appears in the output of [`iri_escape`]: it is always
+/// Whether `c` never appears in the output of [`push_iri_escaped`]: it is always
 /// percent-encoded, and it is not `%`, which starts every encoding the escape
 /// writes. A template's literal text holding one between two placeholders
 /// marks exactly where the first value's encoding ends.
@@ -236,18 +210,29 @@ fn is_hard_separator(c: char) -> bool {
 /// `("x", "y-z")` alike. A template with at most one placeholder is
 /// injective.
 pub fn template_is_injective(template: &str) -> bool {
-    static PLACEHOLDER_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-    let spans: Vec<(usize, usize)> = PLACEHOLDER_RE
-        .find_iter(template)
-        .map(|m| (m.start(), m.end()))
-        .collect();
-    spans
-        .windows(2)
-        .all(|w| template[w[0].1..w[1].0].chars().any(is_hard_separator))
+    // The literal text since the last placeholder, once there is one. A
+    // template's literal pieces are maximal, so the text between two
+    // placeholders is one piece, or none when they are adjacent.
+    let mut since_placeholder: Option<&str> = None;
+    for part in TemplateParts::new(template) {
+        match part {
+            TemplatePart::Literal(text) => {
+                if since_placeholder.is_some() {
+                    since_placeholder = Some(text);
+                }
+            }
+            TemplatePart::Column(_) => {
+                if since_placeholder.is_some_and(|sep| !sep.chars().any(is_hard_separator)) {
+                    return false;
+                }
+                since_placeholder = Some("");
+            }
+        }
+    }
+    true
 }
 
-/// Percent-decode a value produced by [`iri_escape`] back to its raw bytes.
+/// Percent-decode a value produced by [`push_iri_escaped`] back to its raw bytes.
 /// Inverse of the `%XX` encoding; returns `None` on a malformed escape or on
 /// bytes that are not valid UTF-8.
 fn percent_decode(s: &str) -> Option<String> {
@@ -273,7 +258,7 @@ fn percent_decode(s: &str) -> Option<String> {
 
 /// Reverse a subject template against a concrete IRI, recovering the raw column
 /// value for each `{placeholder}`. This is the inverse of [`expand_template`] +
-/// [`iri_escape`]: `("http://ex/store/{store_key}", "http://ex/store/5")` yields
+/// [`push_iri_escaped`]: `("http://ex/store/{store_key}", "http://ex/store/5")` yields
 /// `[("store_key", "5")]`.
 ///
 /// Returns `None` — and the caller falls back to a full scan, which is always
@@ -285,12 +270,12 @@ pub fn reverse_subject_template(template: &str, iri: &str) -> Option<Vec<(String
 }
 
 /// The inverse of a template's expansion ([`expand_template`] +
-/// [`iri_escape`]), for a template whose shape is *unambiguously* reversible.
+/// [`push_iri_escaped`]), for a template whose shape is *unambiguously* reversible.
 ///
 /// Reversal is unambiguous only when every placeholder is either the final
 /// token at end-of-template, or is followed by a literal separator whose first
-/// character is always percent-encoded by `iri_escape` (a "hard" delimiter that
-/// can never appear literally inside an encoded value). This admits the common
+/// character is always percent-encoded by `push_iri_escaped` (a "hard"
+/// delimiter that can never appear literally inside an encoded value). This admits the common
 /// `.../{key}` and `.../{a}/{b}` shapes and rejects ambiguous ones like
 /// `.../{a};{b}` (`;` is not escaped) or `.../{a}{b}` (adjacent placeholders).
 ///
@@ -314,34 +299,29 @@ impl TemplateReverser {
     /// The reverser of `template`, or `None` when it has no placeholder or its
     /// shape is not unambiguously reversible.
     pub fn new(template: &str) -> Option<Self> {
-        static PLACEHOLDER_RE: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-
-        // Placeholder columns with their byte spans in the template.
-        let cols: Vec<(String, usize, usize)> = PLACEHOLDER_RE
-            .captures_iter(template)
-            .map(|cap| {
-                let m = cap.get(0).unwrap();
-                (cap[1].to_string(), m.start(), m.end())
-            })
-            .collect();
-        if cols.is_empty() {
+        // The literal text before the first placeholder, and each placeholder's
+        // column with the literal text after it. A template's literal pieces are
+        // maximal, so a placeholder is followed by one piece, or by none when
+        // another placeholder or the end follows it.
+        let mut prefix = "";
+        let mut pieces: Vec<(&str, &str)> = Vec::new();
+        for part in TemplateParts::new(template) {
+            match (part, pieces.last_mut()) {
+                (TemplatePart::Literal(text), Some((_, sep))) => *sep = text,
+                (TemplatePart::Literal(text), None) => prefix = text,
+                (TemplatePart::Column(col), _) => pieces.push((col, "")),
+            }
+        }
+        if pieces.is_empty() {
             return None; // constant subject — nothing to reverse
         }
 
-        let mut parts = Vec::with_capacity(cols.len());
-        for i in 0..cols.len() {
-            let (col, _start, end) = &cols[i];
-            let sep_end = if i + 1 < cols.len() {
-                cols[i + 1].1
-            } else {
-                template.len()
-            };
-            let sep = &template[*end..sep_end];
+        let mut parts = Vec::with_capacity(pieces.len());
+        for (i, (col, sep)) in pieces.iter().enumerate() {
             if sep.is_empty() {
                 // Only the final placeholder may run to end-of-string; two
                 // adjacent placeholders have no boundary and are ambiguous.
-                if i + 1 < cols.len() {
+                if i + 1 < pieces.len() {
                     return None;
                 }
             } else if !sep
@@ -354,15 +334,15 @@ impl TemplateReverser {
                 // is always-escaped yet also introduces every `%XX` byte
                 // *inside* an encoded value, so a `%`-led separator (e.g. `%20`)
                 // can match a false boundary within a value. `%` is the only
-                // always-escaped char in `iri_escape`'s output, so excluding it
-                // fully closes the hole (such templates fall back to a full
-                // scan — correct, just unpruned).
+                // always-escaped char in `push_iri_escaped`'s output, so
+                // excluding it fully closes the hole (such templates fall back
+                // to a full scan — correct, just unpruned).
                 return None;
             }
-            parts.push((col.clone(), sep.to_string()));
+            parts.push((col.to_string(), sep.to_string()));
         }
         Some(Self {
-            prefix: template[..cols[0].1].to_string(),
+            prefix: prefix.to_string(),
             parts,
         })
     }
@@ -858,8 +838,8 @@ pub fn expand_template_from_batch(
 }
 
 /// Append a column's value at `row_idx`, as [`column_value_as_string`] reads it
-/// and [`iri_escape`]d, to `out`. Returns `false`, appending nothing, when the
-/// column is not found or the value is null.
+/// and escaped ([`push_iri_escaped`]), to `out`. Returns `false`, appending
+/// nothing, when the column is not found or the value is null.
 fn push_column_escaped(
     out: &mut String,
     batch: &ColumnBatch,
@@ -891,7 +871,7 @@ fn push_column_escaped(
 
 /// One piece of a template, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TemplatePart<'t> {
+pub(crate) enum TemplatePart<'t> {
     /// Text copied as is.
     Literal(&'t str),
     /// A `{column}` placeholder's column.
@@ -901,12 +881,19 @@ enum TemplatePart<'t> {
 /// A template's pieces: the placeholders the pattern `\{([^}]+)\}` matches, and
 /// the literal text around them. Exactly the regex's leftmost matches: `{` not
 /// followed by a column (`{}`), and a `{` no `}` follows, are literal text.
-struct TemplateParts<'t> {
+/// Literal pieces are maximal: two are never adjacent.
+///
+/// The one reading of a template's placeholders. The expanders
+/// ([`expand_template`], [`expand_template_from_batch`]), the reverser
+/// ([`TemplateReverser`]), [`template_is_injective`] and the column list
+/// ([`crate::mapping::extract_template_columns`]) all split a template here, so
+/// they cannot disagree on what a placeholder is.
+pub(crate) struct TemplateParts<'t> {
     rest: &'t str,
 }
 
 impl<'t> TemplateParts<'t> {
-    fn new(template: &'t str) -> Self {
+    pub(crate) fn new(template: &'t str) -> Self {
         Self { rest: template }
     }
 }
@@ -1188,6 +1175,13 @@ pub fn fill_join_key_from_batch(
 mod tests {
     use super::*;
 
+    /// [`push_iri_escaped`] into a new string.
+    fn iri_escape(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        push_iri_escaped(&mut out, value);
+        out
+    }
+
     /// A timestamp renders on its own day, before 1970 too, and keeps the
     /// sign of its fraction: the microsecond a nanosecond reader rounds
     /// -500 ns down to is the last one of 1969. Later instants render as
@@ -1451,10 +1445,11 @@ mod tests {
 
     /// The hand-written splitter finds exactly the pieces the regex
     /// `\{([^}]+)\}` does, over every string of up to seven of the characters
-    /// that matter to it.
+    /// that matter to it. Every reader of a template's placeholders splits it
+    /// with [`TemplateParts`], so this pins all of them to the regex they used.
     #[test]
     fn template_parts_split_where_the_regex_matches() {
-        let re = Regex::new(r"\{([^}]+)\}").unwrap();
+        let re = regex::Regex::new(r"\{([^}]+)\}").unwrap();
         let by_regex = |template: &str| -> Vec<(String, bool)> {
             let mut parts = Vec::new();
             let mut last = 0;

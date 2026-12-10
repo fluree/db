@@ -598,15 +598,13 @@ impl SubjectMap {
 /// Finds all `{column_name}` placeholders and returns the column names.
 /// For example, `"http://example.org/{namespace}/{id}"` returns `["namespace", "id"]`.
 pub fn extract_template_columns(template: &str) -> Vec<String> {
-    use once_cell::sync::Lazy;
-    use regex::Regex;
+    use crate::materialize::{TemplatePart, TemplateParts};
 
-    static PLACEHOLDER_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-
-    PLACEHOLDER_RE
-        .captures_iter(template)
-        .map(|cap| cap[1].to_string())
+    TemplateParts::new(template)
+        .filter_map(|part| match part {
+            TemplatePart::Column(column) => Some(column.to_string()),
+            TemplatePart::Literal(_) => None,
+        })
         .collect()
 }
 
