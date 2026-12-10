@@ -1638,28 +1638,40 @@ fn resolve_identity_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Result<S
     })
 }
 
-/// Resolve a policy class IRI to the Sid the write path stores it under.
+/// Resolve a policy class IRI to the Sid the write path stores it under, or
+/// refuse it.
 ///
 /// The class lookup is a query, so the class encodes as queries encode IRIs
-/// ([`resolve_iri_to_sid`]): an IRI whose prefix has no code while the
-/// namespace table has room falls back to the EMPTY namespace with the full
-/// IRI as its name. No stored subject has that Sid unless the write path
-/// stored the same IRI there (a bare name, which has the empty prefix), so a
-/// class in a namespace this snapshot has not seen, whether its namespace
-/// arrives in a later commit (a read pinned before it) or never, has no
-/// members and selects no policies. That is what a class under a known prefix
-/// that no policy has selects, and what every unknown class selects once the
-/// table is full. `default-allow` then decides; a request that names a class
-/// still carries explicit policy input, so an unset default denies.
+/// ([`resolve_iri_to_sid`]), surrounding whitespace aside. A bare name has the
+/// empty prefix, under which the write path stores it, so it selects the
+/// policies typed with it. A class under a known prefix that no policy has
+/// selects none.
 ///
-/// A blank IRI names no class at all, which is the caller's error.
+/// A class whose namespace this snapshot has no record of is refused: no
+/// policy can have it, so selecting nothing would hand the request to
+/// `default-allow` on the strength of a class it could not read. That covers a
+/// compact IRI whose prefix was never expanded, a namespace the ledger never
+/// saw, and a read pinned before the class's namespace was first written.
+/// Once the namespace table is full every IRI encodes as the write path stores
+/// it, under its prefix's code or `OVERFLOW`, so there is nothing to refuse.
+///
+/// A blank IRI names no class at all, which is the caller's error too.
 fn resolve_policy_class_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Result<Sid> {
-    if iri.trim().is_empty() {
+    let iri = iri.trim();
+    if iri.is_empty() {
         return Err(ApiError::invalid_query(
             "policy-class must be a non-empty IRI",
         ));
     }
-    resolve_iri_to_sid(snapshot, iri)
+    let sid = resolve_iri_to_sid(snapshot, iri)?;
+    let (prefix, _) = fluree_db_core::canonical_split(iri, snapshot.ns_split_mode());
+    if sid.namespace_code == fluree_vocab::namespaces::EMPTY && !prefix.is_empty() {
+        return Err(ApiError::invalid_query(format!(
+            "policy-class '{iri}' is in a namespace this ledger has no record of at the \
+             time read, so no policy can have it"
+        )));
+    }
+    Ok(sid)
 }
 
 /// Resolve a system vocabulary IRI **strictly**.
