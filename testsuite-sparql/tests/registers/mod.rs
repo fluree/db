@@ -182,9 +182,11 @@ pub const SPARQL10_QUERY_EVAL: &[&str] = &[
     // docs/audit/burn-down/ROADMAP.md §6.1 (absolute count omitted — it went
     // stale after the wave-2 register prune; the subgroup counts below are live)
     //
-    // W-1 algebra cluster (2): join-combo-2 = GRAPH ?g default-graph
-    // enumeration (PR-G1); nested-opt-1 = correlated-OPTIONAL independence
-    // (PR-W1-OPT). filter-nested-2 (nested-group FILTER scope) and join-scope-1
+    // W-1 algebra cluster (1): nested-opt-1 = correlated-OPTIONAL independence
+    // (PR-W1-OPT). join-combo-2 passes since a `GRAPH ?g` block run per parent
+    // row keeps the term it binds for a variable the row left unbound (its
+    // `{ ?p a ?z }` UNION branch leaves `?x` unbound; the block binds it).
+    // filter-nested-2 (nested-group FILTER scope) and join-scope-1
     // (sub-SELECT merge of an OPTIONAL-produced correlation var) are fixed
     // (PR-W1 Families A/B). nested-opt-2 passes since #1734 (an unmatched
     // OPTIONAL leaves its variables Unbound, not Poisoned), but partly by
@@ -200,7 +202,6 @@ pub const SPARQL10_QUERY_EVAL: &[&str] = &[
     // the inner OPTIONAL finds nothing and passes ?w=3/4 through, and we answer
     // 2. #1713's unbound-merge fix does not move it — verified, output
     // byte-identical before and after.
-    "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/algebra/manifest#join-combo-2",
     "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/algebra/manifest#nested-opt-1",
     // PR-BASE: relative-IRI/BASE resolution in query output (2)
     // list-2..4: SPARQL reads a list's members as values of the property that

@@ -280,6 +280,11 @@ impl ServiceOperator {
             Err(e) => return Err(e),
         }
 
+        // A body over another ledger binds neutral terms; the scope it
+        // returns to may hold the primary ledger's own
+        // (`dataset_operator::into_primary_terms`).
+        let into_outer_terms = cross_ledger.is_some() && ctx.takes_neutral_terms_home();
+
         loop {
             let batch = match inner.next_batch(ctx_to_use).await {
                 Ok(Some(b)) => b,
@@ -351,7 +356,12 @@ impl ServiceOperator {
                             .get(inner_row_idx, *var)
                             .cloned()
                             .unwrap_or(Binding::Unbound);
-                        merged_row.push(crossing.leave(binding)?);
+                        let binding = crossing.leave(binding)?;
+                        merged_row.push(if into_outer_terms {
+                            crate::dataset_operator::into_primary_terms(binding, ctx)
+                        } else {
+                            binding
+                        });
                     }
                 }
 

@@ -1553,12 +1553,16 @@ fn estimate_graph_block(
 
 /// How much more a `GRAPH` block costs per row run downstream than as the
 /// seed, in a dataset spanning ledgers. Downstream, it is a correlated
-/// operator that plans and opens its inner block once per parent row
-/// (`GraphOperator`); as the seed it runs once, and the pattern that would
-/// have driven it becomes a join probe per block row. With the block and the
-/// other candidate estimated alike (a label graph with a row per subject
-/// under an unfiltered scan), the per-row plan and open decide: measured over
-/// 500k rows (release build), the block seeding took 3.7 s and the other order 6.0 s.
+/// operator (`GraphOperator`): a block of triples, FILTERs, BINDs and VALUES
+/// runs once per parent batch, seeded with the batch, and any other block
+/// plans and opens its inner block once per parent row; as the seed it runs
+/// once, and the pattern that would have driven it becomes a join probe per
+/// block row. With the block and the other candidate estimated alike (a label
+/// graph with a row per subject under an unfiltered scan), measured over 500k
+/// rows (release build): the block seeding took 3.7 s and the other order
+/// 6.0 s when the block ran per row; with the block batched, this weight
+/// took 1.37 s against 1.71 s at 1.0 (`GRAPH <iri>`), and 1.46 s against
+/// 1.78 s (`GRAPH ?g`).
 const CORRELATED_GRAPH_ROW_COST: f64 = 2.0;
 
 /// The rows a seed candidate is ranked by: its estimate, except that a

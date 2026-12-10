@@ -60,14 +60,23 @@ pub struct ValuesOperator {
     /// spanning ledgers carries. Built on the first such row, so a plan that
     /// never meets one pays nothing; reset at each open.
     iri_lane: std::sync::OnceLock<IriLane>,
+    /// The hash lane for input rows whose overlap bindings are all decoded
+    /// subjects (`Sid`) where the id lane keys through the store's
+    /// dictionaries: there each such row would key by a reverse dictionary
+    /// lookup, as rows a `GRAPH` body over another ledger hands to the default
+    /// graph are. A ledger codes an IRI one way, so a decoded subject keys by
+    /// its `Sid` exactly, and so do the value rows. Built on the first such
+    /// row; reset at each open.
+    sid_lane: std::sync::OnceLock<IriLane>,
 }
 
-/// [`ValuesOperator::iri_lane`]: the value rows keyed by [`iri_lane_key`], an
-/// entity by its IRI. A prefilter like the id lane: every candidate still
-/// passes `is_compatible`.
+/// [`ValuesOperator::iri_lane`] and [`ValuesOperator::sid_lane`]: the value
+/// rows keyed as the lane keys its input rows (an entity by its IRI, or a
+/// decoded subject by its `Sid`). A prefilter like the id lane: every
+/// candidate still passes `is_compatible`.
 struct IriLane {
     index: FxHashMap<CompositeGroupKey, Vec<usize>>,
-    /// Value rows [`iri_lane_key`] cannot key, scanned beside each bucket.
+    /// Value rows the lane cannot key, scanned beside each bucket.
     fallback: Vec<usize>,
 }
 
@@ -158,6 +167,7 @@ impl ValuesOperator {
             value_index: None,
             fallback_value_rows: Vec::new(),
             iri_lane: std::sync::OnceLock::new(),
+            sid_lane: std::sync::OnceLock::new(),
         }
     }
 
@@ -307,6 +317,76 @@ impl ValuesOperator {
         )))
     }
 
+    /// Whether `input_row` takes the `Sid` lane ([`Self::sid_lane`]): the id
+    /// lane keys through the store's dictionaries (`dicts`), and every
+    /// overlap binding of the row is a decoded subject.
+    #[inline]
+    fn takes_sid_lane(
+        &self,
+        input_row: &[&Binding],
+        dicts: Option<crate::object_binding::TermDicts<'_>>,
+    ) -> bool {
+        dicts.is_some()
+            && self
+                .overlap_positions
+                .iter()
+                .flatten()
+                .all(|pos| matches!(input_row[*pos], Binding::Sid { .. }))
+    }
+
+    /// The candidates the `Sid` lane gives `input_row`, every overlap binding
+    /// of which is a decoded subject ([`Self::takes_sid_lane`]): the value rows
+    /// with the same `Sid`s, and those the lane cannot key. Out of line, as
+    /// [`Self::iri_lane_bucket`] is.
+    #[inline(never)]
+    fn sid_lane_bucket<'s>(&'s self, input_row: &[&Binding]) -> (&'s [usize], &'s [usize]) {
+        let keys = self
+            .overlap_positions
+            .iter()
+            .flatten()
+            .map(|pos| crate::group_aggregate::binding_to_group_key_owned(input_row[*pos]))
+            .collect();
+        let lane = self.sid_lane.get_or_init(|| {
+            crate::fast_path_outcome::stamp_fast_path(
+                "values_sid_lane",
+                crate::fast_path_outcome::FastPathOutcome::Proceed,
+            );
+            self.build_sid_index()
+        });
+        (
+            lane.index
+                .get(&CompositeGroupKey(keys))
+                .map_or(&[][..], Vec::as_slice),
+            lane.fallback.as_slice(),
+        )
+    }
+
+    /// Build the `Sid` lane: a value row whose overlap bindings are all
+    /// decoded subjects keys by them; every other is scanned beside each
+    /// bucket (an unbound binding matches anything, and an IRI or encoded
+    /// form compares through decoding).
+    #[inline(never)]
+    fn build_sid_index(&self) -> IriLane {
+        let mut index: FxHashMap<CompositeGroupKey, Vec<usize>> = FxHashMap::default();
+        let mut fallback: Vec<usize> = Vec::new();
+        'rows: for (i, row) in self.value_rows.iter().enumerate() {
+            let mut keys = Vec::new();
+            for (val_idx, overlap_pos) in self.overlap_positions.iter().enumerate() {
+                if overlap_pos.is_none() {
+                    continue;
+                }
+                let b = &row[val_idx];
+                if !matches!(b, Binding::Sid { .. }) {
+                    fallback.push(i);
+                    continue 'rows;
+                }
+                keys.push(crate::group_aggregate::binding_to_group_key_owned(b));
+            }
+            index.entry(CompositeGroupKey(keys)).or_default().push(i);
+        }
+        IriLane { index, fallback }
+    }
+
     /// Merge an input row with a compatible value row
     ///
     /// Produces an output row with all child columns plus new value columns.
@@ -360,6 +440,7 @@ impl Operator for ValuesOperator {
         self.value_index = None;
         self.fallback_value_rows.clear();
         self.iri_lane = std::sync::OnceLock::new();
+        self.sid_lane = std::sync::OnceLock::new();
         if ctx.scan_provenance_ledger.is_some() {
             self.stamp_value_rows(ctx);
         }
@@ -428,9 +509,13 @@ impl Operator for ValuesOperator {
             // this only ever removes provably-mismatching candidates. A
             // row whose own overlap bindings are unbound keys nothing
             // exactly — it scans the full set like before — and one with an
-            // `Iri`/`IriMatch` binding takes the IRI lane.
+            // `Iri`/`IriMatch` binding takes the IRI lane. A row of decoded
+            // subjects, which this lane would key by dictionary lookups, takes
+            // the `Sid` lane.
             let mut bucket: Option<(&[usize], &[usize])> = None;
-            if let Some(index) = self.value_index.as_ref() {
+            if self.value_index.is_some() && self.takes_sid_lane(&input_row, dicts) {
+                bucket = Some(self.sid_lane_bucket(&input_row));
+            } else if let Some(index) = self.value_index.as_ref() {
                 let mut keys = Some(Vec::new());
                 let mut iri_lane = false;
                 for overlap_pos in self.overlap_positions.iter().flatten() {

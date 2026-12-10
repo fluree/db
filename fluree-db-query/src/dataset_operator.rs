@@ -98,6 +98,19 @@ pub trait DatasetBuilder: Send + Sync {
     ) -> Option<UnionGroupCount<'_>> {
         None
     }
+
+    /// Whether `target` codes every constant the built operators read as
+    /// the query's patterns are coded
+    /// ([`constants_coded_alike`](crate::context::constants_coded_alike)),
+    /// so a member of another ledger may read through its own store.
+    /// Default: no, and such a member reads through the range scan.
+    fn constants_coded_alike_in(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        _target: &fluree_db_core::LedgerSnapshot,
+    ) -> bool {
+        false
+    }
 }
 
 // =============================================================================
@@ -187,6 +200,23 @@ impl DatasetBuilder for ScanDatasetBuilder {
             m.insert("object-bounds".into(), true.into());
         }
         m
+    }
+
+    fn constants_coded_alike_in(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        target: &fluree_db_core::LedgerSnapshot,
+    ) -> bool {
+        // A FILTER or BIND evaluated inside the scan reads its constants
+        // against the member's store too, and is not checked here: such a
+        // scan keeps the range scan.
+        self.inline_ops.is_empty()
+            && crate::context::constants_coded_alike(
+                ctx,
+                target,
+                &self.pattern,
+                self.object_bounds.as_ref(),
+            )
     }
 
     fn build(&self) -> Result<BoxedOperator> {
@@ -384,9 +414,8 @@ pub struct DatasetOperator {
     /// True when members span multiple distinct ledger IDs, requiring
     /// `Binding::Sid` → `Binding::IriMatch` conversion.
     needs_provenance: bool,
-    /// True when members are several graphs of one ledger, whose rows must
-    /// leave decoded; see [`Self::member_ctx`].
-    decode_members: bool,
+    /// How each member reads its graph; see [`Self::member_ctx`].
+    member_read: MemberRead,
     /// Temporal mode captured at planner-time. Set-deduplication of the default
     /// union is only sound in current mode (history rows carry per-event
     /// assert/retract metadata that the dedup key deliberately ignores).
@@ -412,6 +441,54 @@ pub struct DatasetOperator {
     step_estimate: Option<crate::plan_node::StepEstimate>,
 }
 
+/// How a member of a [`DatasetOperator`] reads its graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberRead {
+    /// Through its own store, its rows leaving encoded where the scope reads
+    /// the same store ([`DatasetOperator::member_ctx`]).
+    Encoded,
+    /// Through its own store, decoding as it scans.
+    Decoded,
+    /// Through the range scan, with no store: its rows leave decoded. A
+    /// union of several ledgers' default graphs, and a history range, whose
+    /// rows are stamped.
+    Range,
+}
+
+impl MemberRead {
+    /// How the members of a scope over `graphs` read, as
+    /// [`DatasetOperator::open`] decides: `stamped` when the rows leave
+    /// namespace-neutral, stamped with their ledger; `coded_alike` whether a
+    /// member codes the scan's constants as the query does
+    /// ([`DatasetBuilder::constants_coded_alike_in`]).
+    fn of(
+        ctx: &ExecutionContext<'_>,
+        graphs: &[&crate::dataset::GraphRef<'_>],
+        stamped: bool,
+        coded_alike: impl FnOnce(&crate::dataset::GraphRef<'_>) -> bool,
+    ) -> Self {
+        // One member whose rows are stamped (a `GRAPH` body over another
+        // ledger) reads through its own store, decoding as it scans
+        // (`stamp_provenance` takes decoded terms), when it codes the scan's
+        // constants as the query does: a store read takes them as its own.
+        if stamped {
+            return match graphs {
+                [graph] if !ctx.is_history_range() && coded_alike(graph) => MemberRead::Decoded,
+                _ => MemberRead::Range,
+            };
+        }
+        let union_on_one_store = matches!(
+            ctx.index_scope_policy_cleared(),
+            Some(crate::index_scope::IndexScope::Union(_))
+        );
+        if graphs.len() >= 2 && !union_on_one_store {
+            MemberRead::Decoded
+        } else {
+            MemberRead::Encoded
+        }
+    }
+}
+
 impl DatasetOperator {
     /// The context member `graph` runs under.
     ///
@@ -423,23 +500,33 @@ impl DatasetOperator {
     /// [`term_view`](ExecutionContext::term_view) decodes it; an arena literal
     /// carries the graph it was read from. Otherwise (a history range, members
     /// on another store or novelty) members decode as they scan, where their
-    /// own view is at hand.
+    /// own view is at hand ([`MemberRead::Decoded`]).
+    ///
+    /// Members whose rows are stamped with their ledger leave decoded, since
+    /// `stamp_provenance` cannot decode an encoded id: one member through its
+    /// own store, several through the range scan ([`MemberRead::of`]).
     fn member_ctx<'a>(
         &self,
         ctx: &ExecutionContext<'a>,
         graph: &crate::dataset::GraphRef<'a>,
     ) -> ExecutionContext<'a> {
-        Self::member_ctx_for(self.decode_members, ctx, graph)
+        Self::member_ctx_for(self.member_read, ctx, graph)
     }
 
     fn member_ctx_for<'a>(
-        decode_members: bool,
+        read: MemberRead,
         ctx: &ExecutionContext<'a>,
         graph: &crate::dataset::GraphRef<'a>,
     ) -> ExecutionContext<'a> {
         let mut member = ctx.with_graph_ref(graph);
-        if decode_members {
-            member.eager_materialization = true;
+        match read {
+            MemberRead::Encoded => {}
+            MemberRead::Decoded => member.eager_materialization = true,
+            MemberRead::Range => {
+                member.binary_store = None;
+                member.dict_novelty = None;
+                member.runtime_small_dicts = None;
+            }
         }
         member
     }
@@ -452,7 +539,7 @@ impl DatasetOperator {
             members: Vec::new(),
             current_member: 0,
             needs_provenance: false,
-            decode_members: false,
+            member_read: MemberRead::Encoded,
             mode: TemporalMode::Current,
             dedup: None,
             row_budget: None,
@@ -566,6 +653,36 @@ pub(crate) fn stamp_provenance(
     Batch::new(schema, stamped_columns).map_err(|e| QueryError::Internal(e.to_string()))
 }
 
+/// [`stamp_provenance`] of the columns of `batch` whose variable `bound`
+/// accepts: the columns an operator bound itself, leaving those it carried
+/// from its input (already in their scope's terms) as they are.
+pub(crate) fn stamp_bound_columns(
+    batch: Batch,
+    ledger_id: &Arc<str>,
+    ctx: &ExecutionContext<'_>,
+    bound: impl Fn(VarId) -> bool,
+) -> Result<Batch> {
+    if batch.schema().is_empty() {
+        return Ok(batch);
+    }
+    let (schema, columns, len) = batch.into_parts();
+    let mut recoded: Option<(Sid, Sid)> = None;
+    let columns = schema
+        .iter()
+        .zip(columns)
+        .map(|(var, col)| {
+            if bound(*var) {
+                col.into_iter()
+                    .map(|b| stamp_binding(b, ledger_id, ctx, &mut recoded))
+                    .collect::<Result<Vec<_>>>()
+            } else {
+                Ok(col)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))
+}
+
 /// Re-code the object each fact matched as [`stamp_provenance`] re-codes a
 /// batch's bindings. A union keys a row on the fact it matched too
 /// ([`BatchDeduper::retain_new`]), and a constant literal's datatype is
@@ -615,6 +732,139 @@ pub(crate) fn stamp_seed_row(row: Vec<Binding>, ctx: &ExecutionContext<'_>) -> V
         .collect()
 }
 
+/// `binding`, bound in a namespace-neutral scope (a `GRAPH` or `SERVICE` body
+/// over another ledger), in the terms of the scope it leaves for, when that
+/// scope holds the primary ledger's own
+/// ([`ExecutionContext::holds_primary_terms`]): an `IriMatch` becomes the
+/// primary's `Sid` for its IRI, which is how the receiving scope's patterns,
+/// values and readers code it. Every other binding passes unchanged: a
+/// literal's datatype was re-coded into the primary's terms when it was
+/// stamped ([`stamp_provenance`]), and a raw `Iri` is the same term in every
+/// scope.
+///
+/// An IRI the primary's namespace table has no prefix for encodes whole, as
+/// the primary's own readers encode it, so it meets no stored subject there:
+/// the primary holds no such IRI.
+pub(crate) fn into_primary_terms(binding: Binding, ctx: &ExecutionContext<'_>) -> Binding {
+    PrimaryCoding::default().recode(binding, ctx)
+}
+
+/// [`into_primary_terms`] for each binding of `column`, which re-codes
+/// nothing for a run of references in a namespace their ledger codes as the
+/// primary does ([`PrimaryCoding`]).
+pub(crate) fn column_into_primary_terms(
+    column: Vec<Binding>,
+    ctx: &ExecutionContext<'_>,
+) -> Vec<Binding> {
+    let mut coding = PrimaryCoding::default();
+    column.into_iter().map(|b| coding.recode(b, ctx)).collect()
+}
+
+/// [`into_primary_terms`], remembering for the namespace an `IriMatch` last
+/// came in whether its ledger codes it as the primary does.
+///
+/// An `IriMatch` carries the `Sid` its ledger codes its IRI as. That `Sid`
+/// is the primary's own when both ledgers give its namespace code the same
+/// prefix and split IRIs alike: the split depends on the IRI and the split
+/// mode alone ([`fluree_db_core::ns_encoding::canonical_split`]), so the
+/// primary splits the IRI at the same prefix and finds it under the same
+/// code. Such a reference keeps its `Sid` (the IRI is checked to be that
+/// prefix and local name); every other is encoded from its IRI. A full-IRI
+/// code (`EMPTY`, `OVERFLOW`) is never taken as alike: the primary may hold
+/// that IRI under a namespace.
+#[derive(Default)]
+struct PrimaryCoding {
+    /// The ledger and namespace code last looked up, and the prefix both
+    /// ledgers give that code when they code it alike.
+    last: Option<(Arc<str>, u16, Option<String>)>,
+}
+
+impl PrimaryCoding {
+    fn recode(&mut self, binding: Binding, ctx: &ExecutionContext<'_>) -> Binding {
+        match binding {
+            Binding::IriMatch {
+                iri,
+                primary_sid,
+                ledger_alias,
+            } => {
+                let primary = ctx.original_snapshot;
+                // Coded in the primary's ledger already: its namespace codes
+                // are the primary's at any time.
+                if ledger_alias.as_ref() == primary.ledger_id.as_str() {
+                    return Binding::sid(primary_sid);
+                }
+                if let Some(prefix) =
+                    self.shared_prefix(&ledger_alias, primary_sid.namespace_code, ctx)
+                {
+                    let name: &str = &primary_sid.name;
+                    if iri.len() == prefix.len() + name.len()
+                        && iri.starts_with(prefix)
+                        && iri.ends_with(name)
+                    {
+                        return Binding::sid(primary_sid);
+                    }
+                }
+                match primary.encode_iri(&iri) {
+                    Some(sid) => Binding::sid(sid),
+                    None => Binding::Iri(iri),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The prefix `ledger` and the primary both give `ns_code`, when they
+    /// code it alike (see the type's doc).
+    fn shared_prefix(
+        &mut self,
+        ledger: &Arc<str>,
+        ns_code: u16,
+        ctx: &ExecutionContext<'_>,
+    ) -> Option<&str> {
+        let hit = matches!(&self.last, Some((l, code, _))
+            if *code == ns_code && (Arc::ptr_eq(l, ledger) || l == ledger));
+        if !hit {
+            self.last = Some((
+                Arc::clone(ledger),
+                ns_code,
+                Self::look_up_shared_prefix(ledger, ns_code, ctx),
+            ));
+        }
+        self.last
+            .as_ref()
+            .and_then(|(_, _, prefix)| prefix.as_deref())
+    }
+
+    fn look_up_shared_prefix(
+        ledger: &str,
+        ns_code: u16,
+        ctx: &ExecutionContext<'_>,
+    ) -> Option<String> {
+        use fluree_vocab::namespaces::{EMPTY, OVERFLOW};
+        if ns_code == EMPTY || ns_code == OVERFLOW {
+            return None;
+        }
+        let primary = ctx.original_snapshot;
+        let source = ctx.dataset?.find_by_ledger_id(ledger)?.snapshot;
+        if source.ns_split_mode() != primary.ns_split_mode() {
+            return None;
+        }
+        let prefix = source.namespaces().get(&ns_code)?;
+        (!prefix.is_empty() && primary.namespaces().get(&ns_code) == Some(prefix))
+            .then(|| prefix.clone())
+    }
+}
+
+/// [`stamp_seed_row`] for every row of `batch`.
+pub(crate) fn stamp_seed_batch(batch: Batch, ctx: &ExecutionContext<'_>) -> Result<Batch> {
+    let (schema, columns, len) = batch.into_parts();
+    let columns = columns
+        .into_iter()
+        .map(|col| stamp_seed_row(col, ctx))
+        .collect();
+    Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))
+}
+
 /// Stamp a single binding with ledger provenance.
 ///
 /// `Binding::Sid` is converted to `IriMatch`. A literal whose datatype is
@@ -630,10 +880,10 @@ pub(crate) fn stamp_seed_row(row: Vec<Binding>, ctx: &ExecutionContext<'_>) -> V
 /// - Returns `QueryError::Internal` if a `Binding::Sid` cannot be decoded
 ///   to an IRI. Multi-ledger equality is defined around `IriMatch`, so a
 ///   silent fallback to `Binding::Sid` would break cross-ledger joins.
-/// - Returns `QueryError::Internal` on `Binding::EncodedSid` or
-///   `Binding::EncodedPid` — these late-materialized binary-cursor IDs
-///   cannot be decoded without the store, which is disabled for
-///   multi-ledger datasets during `open()`.
+/// - Returns `QueryError::Internal` on an encoded binding (`EncodedSid`,
+///   `EncodedPid`, `EncodedLit`): a late-materialized id names a term only
+///   in its store, which a stamping scope does not hand on, so its members
+///   read decoded (`open`).
 fn stamp_binding(
     binding: Binding,
     ledger_id: &Arc<str>,
@@ -670,11 +920,13 @@ fn stamp_binding(
                 p_id,
             })
         }
-        Binding::EncodedSid { .. } | Binding::EncodedPid { .. } => Err(QueryError::Internal(
-            "EncodedSid/EncodedPid reached stamp_provenance — binary store should have \
-                 been disabled for multi-ledger datasets"
-                .into(),
-        )),
+        Binding::EncodedSid { .. } | Binding::EncodedPid { .. } | Binding::EncodedLit { .. } => {
+            Err(QueryError::Internal(
+                "an encoded binding reached stamp_provenance: a scope that stamps \
+                 provenance reads its members decoded"
+                    .into(),
+            ))
+        }
         other => Ok(other),
     }
 }
@@ -794,15 +1046,15 @@ impl Operator for DatasetOperator {
                 // disable binary stores for all graphs when provenance
                 // stamping is needed.
                 // A single active graph can still belong to a multi-ledger
-                // dataset (a default graph alongside named graphs from other
-                // ledgers); its bindings may cross a boundary and be stamped, so
-                // force materialization here too — not only when the active
-                // graphs themselves span ledgers.
+                // dataset (a named graph of another ledger than the primary,
+                // read in a scope whose bindings are neutral); its bindings are
+                // stamped there too, not only when the active graphs themselves
+                // span ledgers. A scope that holds the primary ledger's own
+                // terms (its default graph, when that is the primary's alone)
+                // reads like a dataset of one ledger: through the store, its
+                // bindings in those terms.
                 let multi_ledger = graphs.windows(2).any(|w| w[0].ledger_id != w[1].ledger_id)
-                    || ctx
-                        .dataset
-                        .as_ref()
-                        .is_some_and(|d| d.spans_multiple_ledgers());
+                    || !ctx.holds_primary_terms();
                 self.needs_provenance = multi_ledger;
 
                 // A `>= 2`-member active set is a default union (named scopes
@@ -844,12 +1096,10 @@ impl Operator for DatasetOperator {
                     None
                 };
 
-                self.decode_members = !multi_ledger
-                    && graphs.len() >= 2
-                    && !matches!(
-                        ctx.index_scope_policy_cleared(),
-                        Some(crate::index_scope::IndexScope::Union(_))
-                    );
+                let builder = &self.builder;
+                self.member_read = MemberRead::of(ctx, &graphs, multi_ledger, |graph| {
+                    builder.constants_coded_alike_in(ctx, graph.snapshot)
+                });
 
                 for graph in &graphs {
                     let mut inner = self.builder.build()?;
@@ -863,20 +1113,7 @@ impl Operator for DatasetOperator {
                                 .to_string(),
                         ));
                     }
-                    let mut per_graph_ctx = self.member_ctx(ctx, graph);
-
-                    // When provenance stamping is needed (multi-ledger),
-                    // force the range fallback path so inner scans produce
-                    // `Binding::Sid` rather than `Binding::EncodedSid`.
-                    // EncodedSid is a late-materialized binary-cursor ID
-                    // that cannot be decoded to an IRI without the store,
-                    // which is not available at stamp_provenance time.
-                    if multi_ledger {
-                        per_graph_ctx.binary_store = None;
-                        per_graph_ctx.dict_novelty = None;
-                        per_graph_ctx.runtime_small_dicts = None;
-                    }
-
+                    let per_graph_ctx = self.member_ctx(ctx, graph);
                     inner.open(&per_graph_ctx).await?;
 
                     self.members.push(DatasetMember {
@@ -917,7 +1154,7 @@ impl Operator for DatasetOperator {
                 match &graphs {
                     ActiveGraphs::Many(g) => {
                         let graph_ctx =
-                            Self::member_ctx_for(self.decode_members, ctx, g[self.current_member]);
+                            Self::member_ctx_for(self.member_read, ctx, g[self.current_member]);
                         member.operator.next_batch(&graph_ctx).await?
                     }
                     ActiveGraphs::Single => member.operator.next_batch(ctx).await?,
@@ -1022,7 +1259,8 @@ impl Operator for DatasetOperator {
         while self.current_member < self.members.len() {
             let n = match &graphs {
                 ActiveGraphs::Many(g) => {
-                    let graph_ctx = ctx.with_graph_ref(g[self.current_member]);
+                    let graph_ctx =
+                        Self::member_ctx_for(self.member_read, ctx, g[self.current_member]);
                     count_operator(
                         self.members[self.current_member].operator.as_mut(),
                         &graph_ctx,

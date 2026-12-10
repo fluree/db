@@ -316,6 +316,33 @@ pub type TranslatedOverlayCache = Arc<
 /// The store and dictionary novelty a [`TermView`] was built from, by address.
 type TermViewKey = (Option<usize>, Option<usize>);
 
+/// The memo caches of a context over one graph, which an operator keeps across
+/// the contexts it derives for that graph per call
+/// ([`ExecutionContext::keeping_caches`]). Each memo is keyed by what it
+/// resolves within its store, so it is shared only between contexts over the
+/// same snapshot, overlay, store, graph and `t`.
+pub(crate) struct MemberCaches {
+    key: (usize, Option<usize>, Option<usize>, GraphId, i64),
+    const_sid: ConstSidCache,
+    lang_tag: LangTagCache,
+    subject_iri: SubjectIriCache,
+    overlay_ops: SharedOverlayOpsCache,
+    translated_overlay: TranslatedOverlayCache,
+}
+
+impl MemberCaches {
+    fn key_of(ctx: &ExecutionContext<'_>) -> (usize, Option<usize>, Option<usize>, GraphId, i64) {
+        (
+            std::ptr::from_ref(ctx.active_snapshot) as usize,
+            ctx.overlay
+                .map(|overlay| std::ptr::from_ref(overlay).cast::<()>() as usize),
+            ctx.binary_store.as_ref().map(|s| Arc::as_ptr(s) as usize),
+            ctx.binary_g_id,
+            ctx.to_t,
+        )
+    }
+}
+
 /// The memo behind [`ExecutionContext::term_view_once`]. A clone starts it
 /// empty, as a builder that changes the view's inputs does: a clone whose
 /// graph or dataset is then set directly must not read its source's view.
@@ -634,6 +661,50 @@ pub(crate) fn reencode_sid(
     ctx.original_snapshot
         .decode_sid(sid)
         .and_then(|iri| target.encode_iri(&iri))
+}
+
+/// Whether `target` codes every constant of `pattern` (and of `bounds`) as
+/// the query's patterns are coded, in [`ExecutionContext::original_snapshot`]:
+/// a reader of `target`'s store takes a pattern's `Sid`s as `target`'s own,
+/// so it may read `pattern` there only when this holds. The range scan
+/// re-codes each constant itself ([`reencode_sid`]) and needs no such check.
+///
+/// Always within the primary's ledger, whose namespace codes are the same
+/// at every time. A triple-term restriction in `bounds` is never counted
+/// alike.
+pub(crate) fn constants_coded_alike(
+    ctx: &ExecutionContext<'_>,
+    target: &LedgerSnapshot,
+    pattern: &crate::ir::triple::TriplePattern,
+    bounds: Option<&fluree_db_core::ObjectBounds>,
+) -> bool {
+    use crate::ir::triple::{Ref, Term};
+    if target.ledger_id == ctx.original_snapshot.ledger_id {
+        return true;
+    }
+    let alike = |sid: &fluree_db_core::Sid| {
+        namespace_code_is_shared(sid.namespace_code)
+            || reencode_sid(ctx, target, sid).as_ref() == Some(sid)
+    };
+    let s = match &pattern.s {
+        Ref::Sid(sid) => alike(sid),
+        _ => true,
+    };
+    let p = match &pattern.p {
+        Ref::Sid(sid) => alike(sid),
+        _ => true,
+    };
+    let o = match &pattern.o {
+        Term::Sid(sid) => alike(sid),
+        Term::Value(fluree_db_core::FlakeValue::Ref(sid)) => alike(sid),
+        Term::Value(fluree_db_core::FlakeValue::TripleTerm(_)) => false,
+        _ => true,
+    };
+    let dt = pattern.dtc.as_ref().is_none_or(|dtc| alike(dtc.datatype()));
+    let bounds = bounds.is_none_or(|b| {
+        b.term_predicate.is_none() && b.term_subject.is_none() && b.term_object.is_none()
+    });
+    s && p && o && dt && bounds
 }
 
 /// Whether a SID in namespace `ns_code` names the same IRI, coded the same
@@ -1607,19 +1678,129 @@ impl<'a> ExecutionContext<'a> {
 
     /// Whether this scope reads exactly one graph through its binary index
     /// ([`ScopeKind::reads_one_graph_index`]: one graph, a store attached, and
-    /// a dataset that does not span ledgers), which the planner answers too.
+    /// bindings in the terms of the store's ledger,
+    /// [`Self::holds_primary_terms`]), which the planner answers too.
     /// Individual call sites may layer additional conditions (e.g.
     /// `to_t >= base_t`).
     pub fn has_binary_store(&self) -> bool {
         self.scope_kind().reads_one_graph_index(
             self.binary_store.is_some(),
-            self.dataset.is_some_and(DataSet::spans_multiple_ledgers),
+            crate::index_scope::ScopeTerms::of(self.holds_primary_terms()),
         )
     }
 
+    /// Whether a namespace-neutral term (an `IriMatch`) that reaches this
+    /// scope is brought into the primary ledger's terms
+    /// (`dataset_operator::into_primary_terms`): a scope that holds them
+    /// ([`Self::holds_primary_terms`]) in a dataset that spans ledgers. A
+    /// producer of such terms there (a search hit, a `GRAPH` or `SERVICE`
+    /// body over another ledger) hands them on that way.
+    pub fn takes_neutral_terms_home(&self) -> bool {
+        self.dataset.is_some_and(DataSet::spans_multiple_ledgers) && self.holds_primary_terms()
+    }
+
+    /// The context an index lane of this scope reads its one graph through,
+    /// when the scope is namespace-neutral (`scan_provenance_ledger`: a
+    /// `GRAPH` body over another ledger of a dataset that spans ledgers) and
+    /// that graph has a store of its own: the graph's own context, as its
+    /// scans read it (`with_graph_ref`), decoding what it reads. A lane that
+    /// reads through it keys a carried term by its IRI and stamps what it
+    /// binds with the scope's ledger before the scope sees it.
+    ///
+    /// `None` elsewhere, a history range included, so a lane there reads
+    /// through this context or not at all.
+    pub(crate) fn neutral_member_ctx(&self) -> Option<ExecutionContext<'a>> {
+        if self.scan_provenance_ledger.is_none()
+            || self.binary_store.is_some()
+            || self.is_history_range()
+        {
+            return None;
+        }
+        let ActiveGraphs::Many(graphs) = self.active_graphs() else {
+            return None;
+        };
+        let [graph] = graphs.as_slice() else {
+            return None;
+        };
+        Self::binary_range_provider(graph.snapshot)?;
+        let mut member = self.with_graph_ref(graph);
+        member.eager_materialization = true;
+        Some(member)
+    }
+
+    /// `self` reading through the memo caches `kept` holds, when they were
+    /// filled through a context over the same graph at the same `t`
+    /// ([`MemberCaches`]); otherwise `kept` takes `self`'s, empty as
+    /// [`Self::with_graph_ref`] starts them. An operator that derives a
+    /// member's context per call ([`Self::neutral_member_ctx`]) keeps them,
+    /// so the member's constants resolve, and its overlay translates, once
+    /// rather than once per call.
+    pub(crate) fn keeping_caches(mut self, kept: &mut Option<MemberCaches>) -> Self {
+        let key = MemberCaches::key_of(&self);
+        match kept {
+            Some(caches) if caches.key == key => {
+                self.const_sid_cache = Arc::clone(&caches.const_sid);
+                self.lang_tag_cache = Arc::clone(&caches.lang_tag);
+                self.subject_iri_cache = Arc::clone(&caches.subject_iri);
+                self.overlay_ops_cache = Arc::clone(&caches.overlay_ops);
+                self.translated_overlay_cache = Arc::clone(&caches.translated_overlay);
+            }
+            _ => {
+                *kept = Some(MemberCaches {
+                    key,
+                    const_sid: Arc::clone(&self.const_sid_cache),
+                    lang_tag: Arc::clone(&self.lang_tag_cache),
+                    subject_iri: Arc::clone(&self.subject_iri_cache),
+                    overlay_ops: Arc::clone(&self.overlay_ops_cache),
+                    translated_overlay: Arc::clone(&self.translated_overlay_cache),
+                });
+            }
+        }
+        self
+    }
+
+    /// Whether this scope's bindings are the primary ledger's own terms: its
+    /// `Sid`s, and the ids of the store this context reads it through. The
+    /// other form is namespace-neutral: every reference an `IriMatch`, which
+    /// carries its IRI and the ledger it came from.
+    ///
+    /// Always outside a dataset that spans ledgers. Inside one, a scope holds
+    /// the primary's terms when it reads only graphs of the primary's ledger,
+    /// through the primary's store, and no enclosing scope made it neutral
+    /// (`scan_provenance_ledger`, armed by every `GRAPH` body of such a
+    /// dataset and by a `SERVICE` body over another ledger): the default
+    /// graph of such a dataset when it is the primary ledger's alone, which
+    /// the query path then gives the primary's store. Patterns and
+    /// expressions are coded in the primary's terms, so no other ledger's
+    /// scope can hold its own: a scope over another ledger is neutral, its
+    /// rows are stamped on the way in (`dataset_operator::stamp_seed_row`)
+    /// and brought back into these terms on the way out
+    /// (`dataset_operator::into_primary_terms`).
+    pub fn holds_primary_terms(&self) -> bool {
+        let Some(ds) = self.dataset else {
+            return true;
+        };
+        if !ds.spans_multiple_ledgers() {
+            return true;
+        }
+        if self.scan_provenance_ledger.is_some() || self.binary_store.is_none() {
+            return false;
+        }
+        let primary = self.original_snapshot.ledger_id.as_str();
+        let of_primary = |g: &crate::dataset::GraphRef<'_>| g.ledger_id.as_ref() == primary;
+        match &self.active_graph {
+            ActiveGraph::Default => {
+                let members = ds.default_graphs();
+                !members.is_empty() && members.iter().all(of_primary)
+            }
+            ActiveGraph::Named(iri) => ds.named_graph(iri).is_some_and(of_primary),
+        }
+    }
+
     /// What this scope reads through the ledger's binary index, or `None`
-    /// where no index lane may run: no store attached, a dataset that spans
-    /// ledgers, a history range, a view policy that filters, or a default
+    /// where no index lane may run: no store attached, a scope whose bindings
+    /// are not the store's ledger's terms ([`Self::holds_primary_terms`]: a
+    /// scope over another ledger of a dataset that spans ledgers), a history range, a view policy that filters, or a default
     /// graph whose members are not all read through this context's store and
     /// dictionary novelty, or not all in trees of their own (pooled).
     ///
@@ -1649,7 +1830,7 @@ impl<'a> ExecutionContext<'a> {
         }
         match self.scope_kind() {
             ScopeKind::One => {
-                if self.dataset.is_some_and(DataSet::spans_multiple_ledgers) {
+                if !self.holds_primary_terms() {
                     return None;
                 }
                 Some(IndexScope::One(IndexMember::new(

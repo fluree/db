@@ -144,6 +144,15 @@ pub struct GraphOperator {
     primed_hits: Option<Option<rustc_hash::FxHashSet<GraphId>>>,
     /// The inner subplan being read, streaming its output batch by batch.
     stream: Option<InnerStream>,
+    /// Whether every inner pattern is a triple, a FILTER, a BIND or a VALUES:
+    /// each answers a seeded row from that row alone, so the block over a
+    /// batch of parent rows answers what it answers over each row in turn
+    /// (see [`Self::batch_work`]).
+    conjunctive: bool,
+    /// Every variable the inner patterns read ([`Pattern::referenced_vars`]):
+    /// the parent columns a batched seed carries. Collected when a block
+    /// first runs batched, so an operator that never does pays nothing.
+    block_vars: Option<Vec<VarId>>,
 }
 
 /// One queued inner execution: a parent row's subplan in one graph.
@@ -156,6 +165,9 @@ struct GraphWork {
     /// a refusal of that class (`QueryError::is_unreadable_graph_source`) while
     /// opening means no rows for this binding, not a failed query.
     unreadable_is_empty: bool,
+    /// Run the block once over the whole parent batch rather than for the
+    /// row `row_idx` ([`GraphOperator::open_batch_in_graph`]).
+    whole_batch: bool,
 }
 
 /// An inner subplan kept open across `next_batch` calls, so its rows stream
@@ -169,9 +181,8 @@ struct InnerStream {
     /// Whether the graph context also stamps scan output itself (the per-row
     /// path arms it; see [`GraphOperator::open_in_graph`]).
     arm_scan_provenance: bool,
-    /// The parent row each output row starts with (the per-row path). `None`
-    /// for the batched path, whose inner output carries the parent columns.
-    parent_row: Option<Vec<Binding>>,
+    /// Where each output row's parent columns come from.
+    parent: ParentColumns,
     /// The graph variable bound to `graph_iri` (per-row path, `GRAPH ?g`).
     bind_graph_var: Option<VarId>,
     /// How the bindings this scope produces leave it for the outer context,
@@ -182,6 +193,79 @@ struct InnerStream {
     /// Measured inside each call, because the operators above run between
     /// calls and record their own allocations on the same counter.
     charged: isize,
+}
+
+/// Where an inner subplan's output rows take their parent columns from. They
+/// leave as the parent row had them, whatever the scope's seed turned them
+/// into: in a namespace-neutral outer scope a stamped `IriMatch` and the raw
+/// `Sid` it came from are different terms to a grouping or a join.
+enum ParentColumns {
+    /// The per-row path: the parent row each output row starts with.
+    Row(Vec<Binding>),
+    /// A block run once over the whole parent batch
+    /// ([`GraphOperator::open_batch_in_graph`]): each output row names its
+    /// parent row ([`ParentRows`]), whose columns are read from
+    /// [`GraphOperator::parent_batch`]. A parent with no columns numbers
+    /// nothing.
+    Numbered,
+    /// The graph-source path ([`GraphOperator::open_graph_batched`]), whose
+    /// inner output carries the parent columns: its seed is the parent batch,
+    /// decoded only where the source scope cannot decode what the outer
+    /// scope binds, which the outer scope, holding the dictionaries, keys
+    /// alike.
+    Carried,
+}
+
+/// Numbers the rows of a batched block's seed with their index in the parent
+/// batch, in a column no query binds ([`Self::VAR`]). The block's operators
+/// carry every seed column into the rows they derive from it, as they carry
+/// the parent's own, so each output row names the parent row it extends.
+struct ParentRows;
+
+impl ParentRows {
+    /// The column's variable. A [`crate::var_registry::VarRegistry`] gives out
+    /// ids below `u16::MAX` only.
+    const VAR: VarId = VarId(u16::MAX);
+
+    /// `seed` with its rows numbered.
+    fn number(seed: Batch) -> Result<Batch> {
+        let (schema, mut columns, len) = seed.into_parts();
+        if schema.contains(&Self::VAR) {
+            return Err(crate::error::QueryError::Internal(
+                "a batched GRAPH seed already numbers its rows".to_string(),
+            ));
+        }
+        let dt = fluree_db_core::Sid::xsd_integer();
+        let mut schema = schema.to_vec();
+        schema.push(Self::VAR);
+        columns.push(
+            (0..len)
+                .map(|row| Binding::lit(FlakeValue::Long(row as i64), dt.clone()))
+                .collect(),
+        );
+        Ok(Batch::from_parts(Arc::from(schema), columns, len)?)
+    }
+
+    /// The parent row of each row of `batch`.
+    fn of(batch: &Batch) -> Result<Vec<usize>> {
+        let lost = || {
+            crate::error::QueryError::Internal(
+                "a batched GRAPH block's row lost its parent row".to_string(),
+            )
+        };
+        batch
+            .column(Self::VAR)
+            .ok_or_else(lost)?
+            .iter()
+            .map(|b| match b {
+                Binding::Lit {
+                    val: FlakeValue::Long(row),
+                    ..
+                } => usize::try_from(*row).map_err(|_| lost()),
+                _ => Err(lost()),
+            })
+            .collect()
+    }
 }
 
 impl GraphOperator {
@@ -237,11 +321,24 @@ impl GraphOperator {
             GraphName::Iri(_) => false,
         };
 
+        let conjunctive = !inner_patterns.is_empty()
+            && inner_patterns.iter().all(|p| {
+                matches!(
+                    p,
+                    Pattern::Triple(_)
+                        | Pattern::Filter(_)
+                        | Pattern::Bind { .. }
+                        | Pattern::Values { .. }
+                )
+            });
+
         Self {
             child,
             graph_name,
             inner_patterns,
             schema,
+            conjunctive,
+            block_vars: None,
             state: OperatorState::Created,
             parent_batch: None,
             work: std::collections::VecDeque::new(),
@@ -430,41 +527,15 @@ impl GraphOperator {
         graph_iri: Arc<str>,
         bind_graph_var: Option<VarId>,
     ) -> Result<()> {
-        // Switch to the named graph context
-        let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
+        // Cross-ledger provenance for GRAPH patterns (see `stamp_ledger_of`).
+        let stamp_ledger_id = stamp_ledger_of(ctx, &graph_iri);
+        // The scans inside already stamp (the dataset spans ledgers), but a
+        // BIND-minted term, a VALUES cell, and a property path do not unless
+        // the context arms it — and each of those lands next to stamped scan
+        // output, where a raw `Sid` never unifies. Same machinery as the
+        // cross-ledger SERVICE path.
+        let graph_ctx = graph_scope(ctx, &graph_iri, stamp_ledger_id.as_ref(), true);
         crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
-
-        // Cross-ledger provenance for GRAPH patterns.
-        //
-        // Inside a `GRAPH <iri> { .. }` scope only one graph is active, so the
-        // inner `DatasetOperator`'s multi-ledger check (which compares the
-        // *active* graphs) is always false and it never stamps. The inner scan
-        // therefore emits plain `Binding::Sid` values encoded against this
-        // graph's namespace table. If the surrounding dataset spans multiple
-        // ledgers, those SIDs would later be decoded against the formatter's
-        // primary view (a different ledger), silently mis-decoding the IRI.
-        //
-        // When the dataset is multi-ledger, stamp inner results with this
-        // graph's home ledger so they carry `Binding::IriMatch` provenance —
-        // matching what `DatasetOperator` produces for the union (non-GRAPH)
-        // path. Forcing eager materialization makes the inner scan resolve
-        // `Binding::Sid` rather than late-materialized `Binding::EncodedSid`,
-        // which `stamp_provenance` cannot decode without the binary store.
-        let stamp_ledger_id: Option<Arc<str>> = match &ctx.dataset {
-            Some(ds) if ds.spans_multiple_ledgers() => ds
-                .named_graph(graph_iri.as_ref())
-                .map(|g| Arc::clone(&g.ledger_id)),
-            _ => None,
-        };
-        if let Some(ledger_id) = &stamp_ledger_id {
-            graph_ctx.eager_materialization = true;
-            // The scans inside already stamp (the dataset spans ledgers), but
-            // a BIND-minted term, a VALUES cell, and a property path do not
-            // unless the context arms it — and each of those lands next to
-            // stamped scan output, where a raw `Sid` never unifies. Same
-            // machinery as the cross-ledger SERVICE path.
-            graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
-        }
 
         // Check if this graph is backed by an R2RML mapping.
         // Prefer the precomputed set (populated in runner.rs from the query's
@@ -605,7 +676,7 @@ impl GraphOperator {
             graph_iri,
             arm_scan_provenance: stamp_ledger_id.is_some(),
             stamp_ledger_id,
-            parent_row: Some(parent_row),
+            parent: ParentColumns::Row(parent_row),
             bind_graph_var,
             crossing,
             charged,
@@ -628,18 +699,9 @@ impl GraphOperator {
         parent_batch: &Batch,
         graph_iri: Arc<str>,
     ) -> Result<()> {
-        let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
+        let stamp_ledger_id = stamp_ledger_of(ctx, &graph_iri);
+        let graph_ctx = graph_scope(ctx, &graph_iri, stamp_ledger_id.as_ref(), false);
         crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
-
-        let stamp_ledger_id: Option<Arc<str>> = match &ctx.dataset {
-            Some(ds) if ds.spans_multiple_ledgers() => ds
-                .named_graph(graph_iri.as_ref())
-                .map(|g| Arc::clone(&g.ledger_id)),
-            _ => None,
-        };
-        if stamp_ledger_id.is_some() {
-            graph_ctx.eager_materialization = true;
-        }
 
         let mapping = r2rml_mapping_for_rewrite(ctx, &graph_iri).await?;
         let rewrite_result = rewrite_patterns_for_r2rml_source(
@@ -704,8 +766,155 @@ impl GraphOperator {
             graph_iri,
             stamp_ledger_id,
             arm_scan_provenance: false,
-            parent_row: None,
+            parent: ParentColumns::Carried,
             bind_graph_var: None,
+            crossing,
+            charged,
+        });
+        Ok(())
+    }
+
+    /// The executions that answer the whole of `parent_batch` at once, one per
+    /// graph, or `None` when the block runs per parent row.
+    ///
+    /// Only in a dataset that spans ledgers, over named graphs the caller
+    /// loaded as ledger graphs, and for a conjunctive block
+    /// ([`Self::conjunctive`]). Seeded with the whole batch, each inner row
+    /// carries its parent row as the per-row seed carries it, so a FILTER or
+    /// BIND reading an outer variable reads that row's value either way, and
+    /// a triple, FILTER, BIND or VALUES answers each seeded row from that row
+    /// alone: the block over the batch answers what it answers over each row
+    /// in turn, in another order. The inner join then probes the batch's
+    /// subjects together through the member's index, where the per-row block
+    /// plans, opens and reads a leaflet per row.
+    ///
+    /// `GRAPH <iri>` runs once over a named graph; an unbound `GRAPH ?g` once
+    /// per named graph. A `?g` the parent rows bind stays per row.
+    fn batch_work(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        parent_batch: &Batch,
+        graph_name: &GraphName,
+    ) -> Option<std::collections::VecDeque<GraphWork>> {
+        if !self.conjunctive {
+            return None;
+        }
+        let ds = ctx
+            .explicit_dataset()
+            .filter(|ds| ds.spans_multiple_ledgers())?;
+        let native = |iri: &str| ctx.graph_is_native(iri) && !ctx.r2rml_graph_ids.contains(iri);
+        let work = |graph_iri: Arc<str>, bind_graph_var: Option<VarId>| GraphWork {
+            row_idx: 0,
+            graph_iri,
+            bind_graph_var,
+            unreadable_is_empty: false,
+            whole_batch: true,
+        };
+        match graph_name {
+            GraphName::Iri(iri) => {
+                if !ds.has_named_graph(iri) {
+                    // Not in the dataset: no output for any row.
+                    return Some(std::collections::VecDeque::new());
+                }
+                native(iri).then(|| std::iter::once(work(iri.clone(), None)).collect())
+            }
+            GraphName::Var(var) => {
+                if parent_batch.schema().contains(var) {
+                    return None;
+                }
+                let iris = ds.named_graph_iris();
+                iris.iter()
+                    .all(|iri| native(iri))
+                    .then(|| iris.into_iter().map(|iri| work(iri, Some(*var))).collect())
+            }
+        }
+    }
+
+    /// Run the block in `graph_iri` once over the whole `parent_batch`
+    /// ([`Self::batch_work`]), seeded with the batch as the per-row path seeds
+    /// a row: decoded where the scope cannot decode it, stamped in the outer
+    /// scope's ledger, and with the graph variable bound when the block always
+    /// binds it. The seed holds only the parent columns the block reads, and
+    /// each seeded row its index in `parent_batch` ([`ParentRows`]), so the
+    /// parent's columns leave as they came in.
+    async fn open_batch_in_graph(
+        &mut self,
+        ctx: &ExecutionContext<'_>,
+        parent_batch: &Batch,
+        graph_iri: Arc<str>,
+        bind_graph_var: Option<VarId>,
+    ) -> Result<()> {
+        let stamp_ledger_id = stamp_ledger_of(ctx, &graph_iri);
+        let graph_ctx = graph_scope(ctx, &graph_iri, stamp_ledger_id.as_ref(), true);
+        crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
+        let crossing = crate::object_binding::ScopeCrossing::between(ctx, &graph_ctx);
+        // The seed holds the parent columns the block reads, entered and
+        // stamped for its scope; every parent column leaves from the parent
+        // batch (`next_streamed`), so the others need not ride through the
+        // block's joins.
+        let inner_patterns = &self.inner_patterns;
+        let block_vars = self.block_vars.get_or_insert_with(|| {
+            let mut vars: Vec<VarId> = Vec::new();
+            for v in inner_patterns.iter().flat_map(Pattern::referenced_vars) {
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
+            }
+            vars
+        });
+        let len = parent_batch.len();
+        let mut schema = Vec::new();
+        let mut columns = Vec::new();
+        for (i, var) in parent_batch.schema().iter().enumerate() {
+            if let (true, Some(column)) = (block_vars.contains(var), parent_batch.column_by_idx(i))
+            {
+                let mut column = column.to_vec();
+                crossing.enter(&mut column)?;
+                schema.push(*var);
+                columns.push(column);
+            }
+        }
+        if let Some(var) =
+            bind_graph_var.filter(|var| self.seed_graph_var && !parent_batch.schema().contains(var))
+        {
+            schema.push(var);
+            columns.push(vec![Binding::iri(graph_iri.clone()); len]);
+        }
+        let mut seed = Batch::from_parts(Arc::from(schema), columns, len)?;
+        if stamp_ledger_id.is_some() {
+            seed = crate::dataset_operator::stamp_seed_batch(seed, ctx)?;
+        }
+        if !parent_batch.schema().is_empty() {
+            seed = ParentRows::number(seed)?;
+        }
+        let mut inner = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(Box::new(BatchSeedOperator::from_batch(seed))),
+                &self.inner_patterns,
+                None,
+                None,
+                &self.planning,
+            )?,
+            0,
+        );
+        if let Some(budget) = self.row_budget {
+            inner.set_row_budget(budget);
+        }
+        if let Some((ordering, k)) = &self.topk {
+            inner.set_topk(ordering, *k);
+        }
+        // Rebuild-boundary memory accounting, as on the per-row path: the
+        // subplan's builds are freed when it is exhausted.
+        let mem_before = graph_ctx.mem_used();
+        inner.open(&graph_ctx).await?;
+        let charged = graph_ctx.mem_used() as isize - mem_before as isize;
+        self.stream = Some(InnerStream {
+            inner,
+            graph_iri,
+            arm_scan_provenance: stamp_ledger_id.is_some(),
+            stamp_ledger_id,
+            parent: ParentColumns::Numbered,
+            bind_graph_var,
             crossing,
             charged,
         });
@@ -721,13 +930,12 @@ impl GraphOperator {
             let Some(st) = self.stream.as_mut() else {
                 return Ok(None);
             };
-            let mut graph_ctx = ctx.with_active_graph(st.graph_iri.clone());
-            if let Some(ledger_id) = &st.stamp_ledger_id {
-                graph_ctx.eager_materialization = true;
-                if st.arm_scan_provenance {
-                    graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
-                }
-            }
+            let graph_ctx = graph_scope(
+                ctx,
+                &st.graph_iri,
+                st.stamp_ledger_id.as_ref(),
+                st.arm_scan_provenance,
+            );
             let mem_before = graph_ctx.mem_used();
             let next = st.inner.next_batch(&graph_ctx).await;
             st.charged += graph_ctx.mem_used() as isize - mem_before as isize;
@@ -744,26 +952,169 @@ impl GraphOperator {
             }
             // Stamp cross-ledger provenance before merging so the formatter
             // decodes SIDs against this graph's home ledger (see `open_in_graph`).
+            // Only the columns the block bound: the parent's entered stamped
+            // (`stamp_seed_row`), and a literal of theirs is in the outer
+            // scope's terms already, which stamping would re-code as the
+            // member's.
             let batch = match &st.stamp_ledger_id {
                 Some(ledger_id) => {
-                    crate::dataset_operator::stamp_provenance(batch, ledger_id, &graph_ctx)?
+                    let parent = self.child.schema();
+                    crate::dataset_operator::stamp_bound_columns(
+                        batch,
+                        ledger_id,
+                        &graph_ctx,
+                        |var| var != ParentRows::VAR && !parent.contains(&var),
+                    )?
                 }
                 None => batch,
             };
             // Only the columns this scope binds leave through the crossing; the
-            // parent columns keep the outer graph's handles.
+            // parent columns keep the outer graph's handles. A neutral scope's
+            // columns leaving for a scope that holds the primary ledger's own
+            // terms are brought into them.
             let crossing = &st.crossing;
-            let out = match &st.parent_row {
-                // Batched: the inner output already carries the parent columns
-                // (threaded through the multi-row seed) plus the new vars.
-                None => {
-                    if self.schema.is_empty() {
-                        return Ok(Some(Batch::empty_schema_with_len(batch.len())));
+            let into_outer_terms = st.stamp_ledger_id.is_some() && ctx.takes_neutral_terms_home();
+            let leave = |col: Vec<Binding>| -> Vec<Binding> {
+                if into_outer_terms {
+                    crate::dataset_operator::column_into_primary_terms(col, ctx)
+                } else {
+                    col
+                }
+            };
+            // An enumerated `GRAPH ?g` run over the whole batch: the
+            // `{?g → graph}` binding joins the inner solutions, as on the
+            // per-row path below.
+            let batch = match (&st.parent, st.bind_graph_var) {
+                (ParentColumns::Row(_), _) => batch,
+                (_, Some(gvar)) if batch.schema().contains(&gvar) => {
+                    let mut keep = Vec::with_capacity(batch.len());
+                    for row in 0..batch.len() {
+                        keep.push(match batch.get(row, gvar) {
+                            Some(Binding::Unbound | Binding::Poisoned) | None => true,
+                            Some(b) => {
+                                Self::extract_graph_iri_from_binding(&graph_ctx, b)?.as_deref()
+                                    == Some(st.graph_iri.as_ref())
+                            }
+                        });
                     }
-                    crossing.leave_batch(batch, &self.schema, parent_len)?
+                    match batch.filter_rows(&keep) {
+                        Some(batch) => batch,
+                        None => continue,
+                    }
+                }
+                _ => batch,
+            };
+            if self.schema.is_empty() && !matches!(st.parent, ParentColumns::Row(_)) {
+                return Ok(Some(Batch::empty_schema_with_len(batch.len())));
+            }
+            let out = match &st.parent {
+                // The inner output carries the parent columns (threaded
+                // through the multi-row seed) plus the new vars.
+                ParentColumns::Carried => {
+                    let mut out = crossing.leave_batch(batch, &self.schema, parent_len)?;
+                    if let Some(gvar) = st.bind_graph_var {
+                        let rows = out.len();
+                        let (schema, mut columns, len) = out.into_parts();
+                        if let Some(i) = schema.iter().position(|v| *v == gvar) {
+                            columns[i] = vec![Binding::iri(st.graph_iri.clone()); rows];
+                        }
+                        out = Batch::from_parts(schema, columns, len)?;
+                    }
+                    if into_outer_terms {
+                        let (schema, columns, len) = out.into_parts();
+                        let columns = columns.into_iter().map(leave).collect();
+                        Batch::from_parts(schema, columns, len)?
+                    } else {
+                        out
+                    }
+                }
+                // Each row's parent columns are its parent row's, read from
+                // the parent batch as the per-row path copies its parent row;
+                // the block's own columns leave through the crossing.
+                ParentColumns::Numbered => {
+                    let parent_batch = self.parent_batch.as_ref().ok_or_else(|| {
+                        crate::error::QueryError::Internal(
+                            "a batched GRAPH block streams without its parent batch".to_string(),
+                        )
+                    })?;
+                    let rows = if parent_len == 0 {
+                        Vec::new()
+                    } else {
+                        ParentRows::of(&batch)?
+                    };
+                    let n = batch.len();
+                    // The inner columns move out (each is read once below),
+                    // rather than being cloned.
+                    let (inner_schema, mut inner_columns, _) = batch.into_parts();
+                    let mut take = |var: VarId| {
+                        inner_schema
+                            .iter()
+                            .position(|v| *v == var)
+                            .map(|i| std::mem::take(&mut inner_columns[i]))
+                    };
+                    let leave_owned = |col: Vec<Binding>| -> Result<Vec<Binding>> {
+                        Ok(leave(if crossing.leaves_unchanged() {
+                            col
+                        } else {
+                            col.into_iter()
+                                .map(|b| crossing.leave(b))
+                                .collect::<Result<Vec<Binding>>>()?
+                        }))
+                    };
+                    let columns = self
+                        .schema
+                        .iter()
+                        .enumerate()
+                        .map(|(i, var)| {
+                            Ok(if i < parent_len {
+                                let missing = || {
+                                    crate::error::QueryError::Internal(
+                                        "a batched GRAPH block's row names no parent row"
+                                            .to_string(),
+                                    )
+                                };
+                                let parent = parent_batch.column_by_idx(i).ok_or_else(missing)?;
+                                // What the parent row left unbound (a VALUES
+                                // `UNDEF`, a branch that doesn't bind it), the
+                                // block may bind: the join takes the block's
+                                // term, which leaves as its own columns do.
+                                let mut bound_here = take(*var);
+                                rows.iter()
+                                    .enumerate()
+                                    .map(|(at, &row)| {
+                                        match (parent.get(row), bound_here.as_mut()) {
+                                            (Some(Binding::Unbound), Some(col)) => {
+                                                let b = crossing.leave(std::mem::replace(
+                                                    &mut col[at],
+                                                    Binding::Unbound,
+                                                ))?;
+                                                Ok(if into_outer_terms {
+                                                    crate::dataset_operator::into_primary_terms(
+                                                        b, ctx,
+                                                    )
+                                                } else {
+                                                    b
+                                                })
+                                            }
+                                            (Some(b), _) => Ok(b.clone()),
+                                            (None, _) => Err(missing()),
+                                        }
+                                    })
+                                    .collect::<Result<Vec<Binding>>>()?
+                            } else if st.bind_graph_var == Some(*var) {
+                                vec![Binding::iri(st.graph_iri.clone()); n]
+                            } else {
+                                match take(*var) {
+                                    Some(col) => leave_owned(col)?,
+                                    None => vec![Binding::Unbound; n],
+                                }
+                            })
+                        })
+                        .collect::<Result<Vec<Vec<Binding>>>>()?;
+                    Batch::from_parts(self.schema.clone(), columns, n)?
                 }
                 // Per row: each inner solution joins the parent row.
-                Some(parent_row) => {
+                ParentColumns::Row(parent_row) => {
                     // SPARQL algebra: the `{?g → graph}` binding is JOINED with
                     // the inner solutions. A row whose inner `?g` is bound to a
                     // different term than the active graph's name is incompatible
@@ -807,8 +1158,17 @@ impl GraphOperator {
                         .enumerate()
                         .map(|(i, var)| {
                             Ok(if i < parent_len {
-                                // Copy the parent binding into every row.
-                                vec![parent_row[i].clone(); kept.len()]
+                                match (&parent_row[i], batch.column(*var)) {
+                                    // What the parent row left unbound, the
+                                    // block may bind: the join takes the
+                                    // block's term, which leaves as its own
+                                    // columns do.
+                                    (Binding::Unbound, Some(col)) => {
+                                        leave(crossing.leave_column(col, Some(&kept))?)
+                                    }
+                                    // Copy the parent binding into every row.
+                                    (parent, _) => vec![parent.clone(); kept.len()],
+                                }
                             } else if st.bind_graph_var == Some(*var) {
                                 // Bind ?g to the graph name as an IRI term (SPARQL
                                 // requires an IRI, not a string literal). The inner
@@ -818,7 +1178,7 @@ impl GraphOperator {
                                 vec![Binding::iri(st.graph_iri.clone()); kept.len()]
                             } else {
                                 match batch.column(*var) {
-                                    Some(col) => crossing.leave_column(col, Some(&kept))?,
+                                    Some(col) => leave(crossing.leave_column(col, Some(&kept))?),
                                     None => vec![Binding::Unbound; kept.len()],
                                 }
                             })
@@ -830,6 +1190,49 @@ impl GraphOperator {
             return Ok(Some(out));
         }
     }
+}
+
+/// The ledger a `GRAPH` scope over `graph_iri` stamps its rows with: the
+/// ledger of that named graph, when the dataset spans ledgers.
+///
+/// Inside a `GRAPH <iri> { .. }` scope only one graph is active, so the inner
+/// `DatasetOperator`'s check of the *active* graphs never asks it to stamp,
+/// and a scan there would emit `Binding::Sid`s coded in that graph's ledger,
+/// which a reader outside decodes in the primary's. Stamping the scope's rows
+/// with their ledger makes them `Binding::IriMatch`es, as a union of ledgers'
+/// default graphs makes its members' rows; the scope reads its members
+/// decoded (eager), since `stamp_provenance` cannot decode an encoded id.
+fn stamp_ledger_of(ctx: &ExecutionContext<'_>, graph_iri: &str) -> Option<Arc<str>> {
+    match &ctx.dataset {
+        Some(ds) if ds.spans_multiple_ledgers() => {
+            ds.named_graph(graph_iri).map(|g| Arc::clone(&g.ledger_id))
+        }
+        _ => None,
+    }
+}
+
+/// The context a `GRAPH` scope over `graph_iri` runs in. A scope that stamps
+/// its rows (`stamp_ledger_id`, see [`stamp_ledger_of`]) holds neutral
+/// bindings: it reads its members decoded, through no store of the outer
+/// scope's (whose ids name another ledger's terms), and, when `arm`, stamps
+/// what its own scans and minted terms bind.
+fn graph_scope<'a>(
+    ctx: &ExecutionContext<'a>,
+    graph_iri: &Arc<str>,
+    stamp_ledger_id: Option<&Arc<str>>,
+    arm: bool,
+) -> ExecutionContext<'a> {
+    let mut graph_ctx = ctx.with_active_graph(Arc::clone(graph_iri));
+    if let Some(ledger_id) = stamp_ledger_id {
+        graph_ctx.eager_materialization = true;
+        graph_ctx.binary_store = None;
+        graph_ctx.dict_novelty = None;
+        graph_ctx.namespace_codes_fallback = None;
+        if arm {
+            graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
+        }
+    }
+    graph_ctx
 }
 
 /// The required triple pattern of a GRAPH block that best narrows a probe:
@@ -906,15 +1309,24 @@ impl Operator for GraphOperator {
                     .parent_batch
                     .take()
                     .expect("queued GRAPH work has its parent batch");
-                let opened = self
-                    .open_in_graph(
+                let opened = if work.whole_batch {
+                    self.open_batch_in_graph(
+                        ctx,
+                        &parent_batch,
+                        work.graph_iri,
+                        work.bind_graph_var,
+                    )
+                    .await
+                } else {
+                    self.open_in_graph(
                         ctx,
                         &parent_batch,
                         work.row_idx,
                         work.graph_iri,
                         work.bind_graph_var,
                     )
-                    .await;
+                    .await
+                };
                 self.parent_batch = Some(parent_batch);
                 match opened {
                     Err(e) if work.unreadable_is_empty && e.is_unreadable_graph_source() => {}
@@ -932,6 +1344,16 @@ impl Operator for GraphOperator {
                     return Ok(None);
                 }
             };
+
+            // A conjunctive block over native graphs of a dataset that spans
+            // ledgers runs once per graph over the whole batch.
+            if let Some(work) = self.batch_work(ctx, &parent_batch, &graph_name) {
+                if !work.is_empty() {
+                    self.work = work;
+                    self.parent_batch = Some(parent_batch);
+                }
+                continue;
+            }
 
             // Fast path: a concrete-IRI R2RML graph source in single-db mode.
             // Run the whole parent batch through ONE uncorrelated scan so the
@@ -979,6 +1401,7 @@ impl Operator for GraphOperator {
                                     graph_iri: iri.clone(),
                                     bind_graph_var: None,
                                     unreadable_is_empty: false,
+                                    whole_batch: false,
                                 });
                             }
                             // else: graph not found → no output for this row
@@ -1005,6 +1428,7 @@ impl Operator for GraphOperator {
                                     graph_iri: iri.clone(),
                                     bind_graph_var: None,
                                     unreadable_is_empty: false,
+                                    whole_batch: false,
                                 });
                             }
                         }
@@ -1026,6 +1450,7 @@ impl Operator for GraphOperator {
                                             graph_iri: member,
                                             bind_graph_var: None,
                                             unreadable_is_empty: false,
+                                            whole_batch: false,
                                         });
                                     }
                                     // else: graph not found → no output
@@ -1060,6 +1485,7 @@ impl Operator for GraphOperator {
                                             // An empty mapping surfaces only when the
                                             // rewrite compiles it, as the work opens.
                                             unreadable_is_empty: is_r2rml_gs,
+                                            whole_batch: false,
                                         });
                                     }
                                 }
@@ -1074,6 +1500,7 @@ impl Operator for GraphOperator {
                                         graph_iri: iri,
                                         bind_graph_var: Some(*var),
                                         unreadable_is_empty: false,
+                                        whole_batch: false,
                                     });
                                 }
                             } else {
@@ -1100,6 +1527,7 @@ impl Operator for GraphOperator {
                                         graph_iri: iri,
                                         bind_graph_var: Some(*var),
                                         unreadable_is_empty: false,
+                                        whole_batch: false,
                                     });
                                 }
                             }
