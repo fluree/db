@@ -1401,6 +1401,20 @@ pub fn estimate_pattern(
                 && rp.triples_map_iri.is_none()
             {
                 FULL_SCAN
+            } else if rp.subject_constant.is_some() {
+                // `<s> <p> ?o`: one subject's rows.
+                MODERATELY_SELECTIVE
+            } else if rp.object_constant.is_some() || !rp.star_constraints.is_empty() {
+                // `?s <p> <const>` (alone, or a constant member of its star): the
+                // equality the operator enforces keeps few of the rows. It must
+                // rank ahead of a co-subject scan with no constant, because a
+                // star whose maps are not proven to mint each subject once is
+                // separate scans joined on the subject, and the scan that runs
+                // FIRST drives the others: its rows are the child window each
+                // later scan is read once per. Ordered the other way round, a
+                // selective lookup over a 12M-row table read the table once per
+                // 512K rows of the unselective scan.
+                DEFAULT_BOUND_OBJECT_SELECTIVITY
             } else {
                 DEFAULT_PROPERTY_SCAN_SELECTIVITY
             },
@@ -5682,6 +5696,67 @@ mod tests {
             matches!(&ordered[1], Pattern::R2rml(rp) if rp.predicate_var.is_some()),
             "the full-source wildcard must be placed LAST (budgeted correlated outer): {ordered:?}"
         );
+    }
+
+    /// A star whose maps are not proven to mint each subject once runs as
+    /// separate scans joined on the subject, written unconstrained member
+    /// first (`?t ex:amount ?amt . ?t ex:ofAccount <…/4242>`). The scan holding
+    /// the constant must be placed first, so it drives the join: placed last,
+    /// it is read once per window of the other's rows. A bound subject, and a
+    /// star member's constant, rank the same way.
+    #[test]
+    fn an_r2rml_scan_holding_a_constant_drives_its_co_subject_scan() {
+        use crate::ir::R2rmlPattern;
+        use crate::r2rml::ObjectConstant;
+        let t = VarId(0);
+        let amount =
+            || R2rmlPattern::new("gs", t, Some(VarId(1))).with_predicate("http://ex/amount");
+        let of_account = {
+            let mut p = R2rmlPattern::new("gs", t, None).with_predicate("http://ex/ofAccount");
+            p.object_constant = Some(ObjectConstant::Iri("http://ex/account/4242".to_string()));
+            p
+        };
+        let star_constrained = {
+            let mut p = amount();
+            p.star_constraints = vec![(
+                "http://ex/ofAccount".to_string(),
+                ObjectConstant::Iri("http://ex/account/4242".to_string()),
+            )];
+            p
+        };
+        let subject_bound = {
+            let mut p = R2rmlPattern::new("gs", t, Some(VarId(2))).with_predicate("http://ex/kind");
+            p.subject_constant = Some("http://ex/txn/7".to_string());
+            p
+        };
+        for (constrained, other) in [
+            (of_account, amount()),
+            (
+                star_constrained,
+                R2rmlPattern::new("gs", t, Some(VarId(2))).with_predicate("http://ex/kind"),
+            ),
+            (subject_bound, amount()),
+        ] {
+            let is_constrained = |p: &Pattern| {
+                matches!(p, Pattern::R2rml(rp) if rp.object_constant.is_some()
+                    || !rp.star_constraints.is_empty()
+                    || rp.subject_constant.is_some())
+            };
+            for patterns in [
+                vec![
+                    Pattern::R2rml(other.clone()),
+                    Pattern::R2rml(constrained.clone()),
+                ],
+                vec![
+                    Pattern::R2rml(constrained.clone()),
+                    Pattern::R2rml(other.clone()),
+                ],
+            ] {
+                let ordered = reorder_patterns(&patterns, None, &HashSet::new());
+                assert_eq!(ordered.len(), 2);
+                assert!(is_constrained(&ordered[0]), "{ordered:?}");
+            }
+        }
     }
 
     #[test]

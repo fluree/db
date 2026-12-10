@@ -1373,7 +1373,10 @@ only when the deriving template could mint it.
 
 A declared key (or an Iceberg table's identifier fields) is trusted here, as
 it is for [set semantics](r2rml.md#declaring-a-tables-keys-fkey): a table that
-breaks it is decided as if each subject were one row's.
+breaks it is decided as if each subject were one row's, so a row can be shown
+whose subject holds, through another row, a class the policy denies. Verify a
+key before declaring it on a governed source (see
+[R2RML → What a false key does](r2rml.md#what-a-false-key-does)).
 
 ### Where policies live: the model ledger
 
