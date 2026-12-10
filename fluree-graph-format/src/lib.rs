@@ -33,6 +33,8 @@ mod jsonld;
 mod policy;
 mod prefix;
 mod rdf_text;
+mod rdf_xml;
+pub mod xml_escape;
 
 pub use jsonld::{
     format_jsonld, format_jsonld_dataset, format_jsonld_dataset_ordered, JsonLdFormatConfig,
@@ -44,3 +46,4 @@ pub use rdf_text::{
     format_nquads, format_nquads_ordered, format_nquads_statements, format_nt_term,
     format_ntriples, format_trig, format_trig_ordered, format_turtle, InvalidLangTag,
 };
+pub use rdf_xml::{format_rdf_xml, RdfXmlUnwritable};

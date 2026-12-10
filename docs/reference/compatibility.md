@@ -43,8 +43,8 @@ N-Quads files. As in RDF 1.2, only the annotation syntax asserts the triple;
 `<< s p o >>` and `rdf:reifies <<( s p o )>>` reify it without asserting it.
 The `VERSION "1.2"` / `@version`
 directive and `--ltr` / `--rtl` base-direction language tags are accepted.
-The vendored W3C RDF 1.1 and RDF 1.2 Turtle, N-Triples, N-Quads and TriG
-suites run in CI (`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the
+The vendored W3C RDF 1.1 and RDF 1.2 Turtle, N-Triples, N-Quads, TriG and
+RDF/XML suites run in CI (`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the
 skip register.
 
 Not yet supported:
@@ -1059,14 +1059,14 @@ Supported SPARQL versions:
 | N-Triples | Yes | Yes (export, CONSTRUCT/DESCRIBE results, Graph Store `GET`) |
 | N-Quads | Yes | Yes (export, CONSTRUCT/DESCRIBE results) |
 | TriG | Yes | Yes (export, CONSTRUCT/DESCRIBE results) |
-| RDF/XML | No | CONSTRUCT/DESCRIBE results and Graph Store `GET` only |
+| RDF/XML | `fluree_db_api::rdf` and Python `fluree.parse` only | Yes (CONSTRUCT/DESCRIBE results, Graph Store `GET`) |
 
 Import accepts `.ttl`, `.nt`, `.nq`, `.trig`, and `.jsonld`/`.jsonl` files, each
 with transparent `.gz` / `.zst` decompression.
 
 Without a ledger, `fluree.parse` / `fluree.serialize` (Python) and
-`fluree_db_api::rdf` (Rust) read and write Turtle, TriG, N-Triples, N-Quads and
-JSON-LD; see [RDF documents](rdf-documents.md).
+`fluree_db_api::rdf` (Rust) read and write Turtle, TriG, N-Triples, N-Quads,
+JSON-LD and RDF/XML; see [RDF documents](rdf-documents.md).
 
 ## Protocol Support
 

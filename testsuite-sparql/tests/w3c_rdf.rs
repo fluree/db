@@ -125,3 +125,13 @@ fn rdf12_trig_reader() -> Result<()> {
         reg::RDF12_TRIG_READER,
     )
 }
+
+/// The standalone readers: RDF/XML (RDF 1.2, with RDF 1.1): annotations,
+/// triple terms and base direction on top of the 1.1 suite.
+#[test]
+fn rdf12_xml_reader() -> Result<()> {
+    check_rdf_reader_suite(
+        "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-xml/manifest.ttl",
+        reg::RDF12_XML_READER,
+    )
+}
