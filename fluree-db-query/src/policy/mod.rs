@@ -27,6 +27,8 @@
 
 mod enforcer;
 mod executor;
+mod graph_policies;
 
 pub use enforcer::{PredicateCoverage, QueryPolicyEnforcer};
 pub use executor::{for_each_condition_pattern, QueryPolicyExecutor};
+pub use graph_policies::GraphPolicies;
