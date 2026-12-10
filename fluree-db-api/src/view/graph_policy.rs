@@ -41,30 +41,53 @@ pub(crate) enum LedgerGraphs<'q> {
     All,
 }
 
+fn governs_a_graph_apart(config: &LedgerConfig) -> bool {
+    config
+        .graph_overrides
+        .iter()
+        .any(|graph| graph.policy.is_some() || graph.reasoning.is_some())
+}
+
+/// Whether `view` already shows that one policy, its own, governs every
+/// graph of its ledger: a view no policy was applied to, one a caller set a
+/// policy on directly, a graph source, or a ledger whose attached config
+/// governs no graph apart.
+///
+/// Every query asks this, so it reads only what the view holds. The work
+/// behind it is boxed where it is awaited, which keeps it out of the future
+/// of a query that never needs it.
+fn governed_alike(view: &GraphDb) -> bool {
+    view.governance().is_none()
+        || view.graph_source_id.is_some()
+        || view.over_graph_source
+        || (view.config_is_resolved()
+            && !view
+                .ledger_config
+                .as_deref()
+                .is_some_and(governs_a_graph_apart))
+}
+
 impl Fluree {
     /// `view` with its ledger's config attached, when a request's policy was
     /// applied to it and that config governs some graph apart from the rest.
-    /// `None` when one policy governs every graph of the ledger, which is
-    /// `view`'s: a view no policy was applied to, one a caller set a policy
-    /// on directly, a graph source, or a ledger with no such override.
+    /// `None` when one policy governs every graph of the ledger
+    /// ([`governed_alike`]).
     async fn governed_apart<'v>(
         &self,
         view: &'v GraphDb,
     ) -> Result<Option<(Cow<'v, GraphDb>, Arc<LedgerConfig>)>> {
-        if view.governance().is_none() || view.graph_source_id.is_some() || view.over_graph_source {
+        if governed_alike(view) {
             return Ok(None);
         }
         let view = if view.config_is_resolved() {
             Cow::Borrowed(view)
         } else {
-            Cow::Owned(self.resolve_and_attach_config(view.clone()).await?)
+            Cow::Owned(Box::pin(self.resolve_and_attach_config(view.clone())).await?)
         };
-        let config = view.ledger_config.as_ref().filter(|config| {
-            config
-                .graph_overrides
-                .iter()
-                .any(|graph| graph.policy.is_some() || graph.reasoning.is_some())
-        });
+        let config = view
+            .ledger_config
+            .as_ref()
+            .filter(|config| governs_a_graph_apart(config));
         Ok(config.cloned().map(|config| (view, config)))
     }
 
@@ -97,8 +120,7 @@ impl Fluree {
         let policy_of = |g_id| policy_override_of(config, config_graph_iri(&view.snapshot, g_id));
         match view.governance() {
             Some(governance) if policy_of(g_id) != policy_of(view.graph_id) => {
-                self.wrap_policy_as(graph.without_policy(), governance)
-                    .await
+                Box::pin(self.wrap_policy_as(graph.without_policy(), governance)).await
             }
             _ => Ok(graph),
         }
@@ -128,8 +150,7 @@ impl Fluree {
             LedgerGraphs::ReadBy(query) => {
                 let reads = GraphReads::of(query);
                 if reads.any
-                    || self
-                        .reads_union_default_graph(&view, query.union_default_graph)
+                    || Box::pin(self.reads_union_default_graph(&view, query.union_default_graph))
                         .await?
                 {
                     every_user_graph()
