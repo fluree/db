@@ -239,6 +239,59 @@ async fn a_tracked_query_on_a_mapped_source_reports_its_tally() {
     }
 }
 
+/// Tracking adds the tally to a mapped source's SPARQL answer; it does not
+/// change the JSON form `Accept` chose. The tracked response's `result` is
+/// the untracked body, as SPARQL-results JSON by default and as JSON-LD for
+/// `Accept: application/ld+json`.
+#[tokio::test]
+async fn a_tracked_query_on_a_mapped_source_keeps_the_negotiated_form() {
+    let (_tmp, state) = server().await;
+    let (status, text) = map(
+        &state,
+        json!({"name": "negotiated", "root": fixtures(), "r2rml": MAPPING_TTL}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+
+    let post = |headers: Vec<(&'static str, &'static str)>| {
+        let state = state.clone();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/fluree/query/negotiated:main")
+                .header("content-type", "application/sparql-query");
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let resp = build_router(state)
+                .oneshot(
+                    req.body(Body::from(
+                        "SELECT ?a WHERE { ?s <http://example.org/amount> ?a } ORDER BY ?a",
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let mut forms = Vec::new();
+    for accept in [None, Some("application/ld+json")] {
+        let accept: Vec<_> = accept.map(|a| ("accept", a)).into_iter().collect();
+        let untracked = post(accept.clone()).await;
+        let mut tracked_headers = accept.clone();
+        tracked_headers.push(("fluree-track-meta", "true"));
+        let tracked = post(tracked_headers).await;
+        assert_eq!(tracked["result"], untracked, "{accept:?}: {tracked}");
+        forms.push(untracked);
+    }
+    assert_ne!(forms[0], forms[1], "the two forms differ: {forms:?}");
+}
+
 #[tokio::test]
 async fn a_map_request_the_server_cannot_honour_is_refused() {
     let (_tmp, state) = server().await;

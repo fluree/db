@@ -1115,6 +1115,11 @@ pub async fn query(
             };
         }
 
+        // The JSON form negotiated from `Accept`, tracked or not: tracking
+        // adds the tally, it does not change the format.
+        let (fmt_config, content_type) =
+            sparql_json_response_format(parsed.ast(), &headers);
+
         // Tracked path: if fluree-track-* / fluree-max-fuel headers are present,
         // run through the tracking pipeline and emit fuel/time headers + tally body.
         if headers.has_tracking() {
@@ -1124,6 +1129,7 @@ pub async fn query(
                 .query_from()
                 .sparql(&sparql)
                 .connection_opts(qc_opts.clone())
+                .format(fmt_config)
                 .tracking(tracking_opts)
                 .execution_options(
                 params
@@ -1152,8 +1158,6 @@ pub async fn query(
             return Ok(response);
         }
 
-        let (fmt_config, content_type) =
-            sparql_json_response_format(parsed.ast(), &headers);
         match state
             .fluree
             .query_from()
@@ -3246,7 +3250,9 @@ fn wants_delimited(headers: &FlureeHeaders) -> Option<DelimitedFormat> {
     }
 }
 
-/// `result` as TSV/CSV bytes, held to the response-size limit.
+/// `result` as TSV/CSV bytes, held to the response-size limit. A formatter
+/// error answers as the API reports it (a refused shape or an over-limit
+/// answer is the caller's `400`), as the tracked path's does.
 fn delimited_bytes(
     result: &fluree_db_api::QueryResult,
     graph: &GraphDb,
@@ -3255,16 +3261,7 @@ fn delimited_bytes(
 ) -> Result<Vec<u8>> {
     result
         .to_delimited_bytes_within(&graph.snapshot, &format.formatter(), options)
-        .map_err(|e| match e {
-            fluree_db_api::FormatError::ResponseTooLarge { .. } => {
-                ServerError::Api(ApiError::Format(e))
-            }
-            e => ServerError::internal(format!(
-                "{} formatting error: {}",
-                format.name().to_uppercase(),
-                e
-            )),
-        })
+        .map_err(|e| ServerError::Api(ApiError::Format(e)))
 }
 
 /// Build an HTTP response with delimited body and appropriate Content-Type.
@@ -4040,7 +4037,11 @@ async fn execute_sparql_ledger(
                         "error:QueryFailed",
                     );
                 }
-                let response = builder.execute_tracked_json().await.map_err(|e| {
+                let response = builder
+                    .format(json_fmt_config.clone())
+                    .execute_tracked_json()
+                    .await
+                    .map_err(|e| {
                     let server_error = ServerError::Api(e);
                     set_span_error_code(&span, "error:QueryFailed");
                     tracing::error!(error = %server_error, "tracked identity-scoped SPARQL query failed");
@@ -4164,7 +4165,10 @@ async fn execute_sparql_ledger(
                         "error:QueryFailed",
                     );
                 }
-                let response = builder.execute_tracked_json().await;
+                let response = builder
+                    .format(json_fmt_config.clone())
+                    .execute_tracked_json()
+                    .await;
                 let response = match response {
                     Ok(r) => r,
                     Err(e) => {
@@ -4323,6 +4327,7 @@ async fn execute_sparql_ledger(
                             .graph(ledger_id)
                             .query()
                             .sparql(sparql)
+                            .format(json_fmt_config.clone())
                             .tracking(headers.to_tracking_options())
                             .execution_options(execution())
                             .execute_tracked_json()
@@ -4407,7 +4412,11 @@ async fn execute_sparql_ledger(
                     "error:InvalidQuery",
                 );
             }
-            let response = match builder.execute_tracked_json().await {
+            let response = match builder
+                .format(json_fmt_config.clone())
+                .execute_tracked_json()
+                .await
+            {
                 Ok(response) => response,
                 Err(e) => {
                     let server_error = ServerError::Api(e);

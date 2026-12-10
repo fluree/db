@@ -523,6 +523,133 @@ async fn tracked_identity_scoped_sparql_reports_its_tally() {
     );
 }
 
+/// Tracking adds the tally; it does not change the JSON form `Accept` chose.
+/// On every SPARQL lane that answers JSON, the tracked response's `result` is
+/// the untracked body: SPARQL-results JSON by default, JSON-LD for
+/// `Accept: application/ld+json`.
+#[tokio::test]
+async fn tracking_keeps_the_negotiated_json_form() {
+    let (_tmp, app) = app().await;
+    // A view policy that hides nothing the query reads, so the
+    // identity-scoped lane answers what the others do.
+    let policy = json!([{
+        "@id": "ex:hideSecrets",
+        "f:onProperty": [{"@id": "http://example.org/secret"}],
+        "f:action": "f:view",
+        "f:allow": false
+    }])
+    .to_string();
+    let policy_headers = [
+        ("fluree-policy", policy.as_str()),
+        ("fluree-default-allow", "true"),
+    ];
+    let connection = "/v1/fluree/query".to_string();
+    let lanes = [
+        ("ledger", ledger_uri(), select(), Vec::new()),
+        (
+            "ledger dataset",
+            ledger_uri(),
+            from_ledger(&select()),
+            Vec::new(),
+        ),
+        (
+            "ledger identity-scoped",
+            ledger_uri(),
+            select(),
+            policy_headers.to_vec(),
+        ),
+        ("connection", connection, from_ledger(&select()), Vec::new()),
+    ];
+    for (lane, uri, sparql, extra) in lanes {
+        let mut forms = Vec::new();
+        for accept in [None, Some("application/ld+json")] {
+            let mut headers = extra.clone();
+            headers.extend(accept.map(|a| ("accept", a)));
+            let untracked = post(&app, &uri, SPARQL, &headers, sparql.clone()).await;
+            assert_eq!(
+                untracked.0,
+                StatusCode::OK,
+                "{lane}: {}",
+                text(&untracked.2)
+            );
+            headers.push(TRACK);
+            let tracked = post(&app, &uri, SPARQL, &headers, sparql.clone()).await;
+            assert_eq!(tracked.0, StatusCode::OK, "{lane}: {}", text(&tracked.2));
+            let untracked: JsonValue = serde_json::from_slice(&untracked.2).expect("json");
+            let tracked: JsonValue = serde_json::from_slice(&tracked.2).expect("json");
+            assert_eq!(
+                tracked["result"], untracked,
+                "{lane}, accept {accept:?}: {tracked}"
+            );
+            forms.push(untracked);
+        }
+        assert_ne!(forms[0], forms[1], "{lane}: the two forms differ");
+    }
+}
+
+/// A table the formatter cannot fill (a JSON-LD graph crawl, a SPARQL `ASK`)
+/// is the caller's error, tracked or not: `400`, with the formatter's reason.
+/// Untracked it answered `500`. (A tracked error reports by its status, so its
+/// `@type` is the generic one; the reason is the same.)
+#[tokio::test]
+async fn a_table_the_formatter_refuses_is_the_callers_error_tracked_or_not() {
+    let (_tmp, app) = app().await;
+    let crawl = |opts: JsonValue| {
+        json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": {"?s": ["*"]},
+            "where": {"@id": "?s", "ex:name": "?n"},
+            "opts": opts
+        })
+        .to_string()
+    };
+    let ask = format!("{PREFIX}ASK {{ ?s ex:name ?n }}");
+    for (what, content_type, untracked, tracked, track_header) in [
+        (
+            "jsonld crawl",
+            JSON,
+            crawl(json!({})),
+            crawl(json!({"meta": true})),
+            None,
+        ),
+        ("sparql ask", SPARQL, ask.clone(), ask, Some(TRACK)),
+    ] {
+        for (accept, name) in [(CSV, "CSV"), (TSV, "TSV")] {
+            let reason = format!("{name} format not supported for");
+            let untracked = post(
+                &app,
+                &ledger_uri(),
+                content_type,
+                &[("accept", accept)],
+                untracked.clone(),
+            )
+            .await;
+            let mut headers = vec![("accept", accept)];
+            headers.extend(track_header);
+            let tracked = post(&app, &ledger_uri(), content_type, &headers, tracked.clone()).await;
+            assert_eq!(
+                untracked.0,
+                StatusCode::BAD_REQUEST,
+                "{what} {accept}: {}",
+                text(&untracked.2)
+            );
+            assert_eq!(
+                tracked.0,
+                StatusCode::BAD_REQUEST,
+                "{what} {accept}: {}",
+                text(&tracked.2)
+            );
+            for (side, reply) in [("untracked", &untracked), ("tracked", &tracked)] {
+                assert!(
+                    text(&reply.2).contains(&reason),
+                    "{what} {accept} {side}: {}",
+                    text(&reply.2)
+                );
+            }
+        }
+    }
+}
+
 /// A solution-table format asked of a CONSTRUCT is still refused before the
 /// query runs, tracked or not, with the same message; and the dataset lane,
 /// which serves no CSV/TSV, still refuses it tracked or not.
