@@ -1593,9 +1593,10 @@ async fn a_dropped_graph_source_no_longer_answers() {
 
 /// A graph source's view reads its rows however it was resolved and however
 /// it is queried. `db_with_policy` and `db_at_t_with_policy` resolved only a
-/// ledger and answered not-found; a view queried through its builder, the
-/// direct entry point or Cypher ran without the R2RML provider, so its
-/// patterns matched nothing and it answered no rows.
+/// ledger and answered not-found; a view queried through its builder
+/// (tracked or not), the direct entry point or Cypher, in SPARQL or JSON-LD,
+/// ran without the R2RML provider, so its patterns matched nothing and it
+/// answered no rows.
 #[tokio::test]
 async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
     use fluree_db_api::GovernanceOptions;
@@ -1625,6 +1626,39 @@ async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
         .await
         .expect("view builder");
     assert_eq!(built.row_count(), 5, "view builder");
+    let tracked = view
+        .query(&fluree)
+        .sparql(sparql)
+        .execute_tracked()
+        .await
+        .unwrap_or_else(|e| panic!("tracked view builder: {}", e.error));
+    assert_eq!(
+        tracked.result["results"]["bindings"]
+            .as_array()
+            .map(Vec::len),
+        Some(5),
+        "tracked view builder: {}",
+        tracked.result
+    );
+    // The JSON-LD twin of the direct and tracked entry points.
+    let jsonld = serde_json::json!({
+        "select": ["?name"],
+        "where": {"@id": "?s", "http://example.org/name": "?name"},
+    });
+    let jsonld_rows = fluree.query(&view, &jsonld).await.expect("JSON-LD query");
+    assert_eq!(jsonld_rows.row_count(), 5, "JSON-LD query");
+    let jsonld_tracked = view
+        .query(&fluree)
+        .jsonld(&jsonld)
+        .execute_tracked()
+        .await
+        .unwrap_or_else(|e| panic!("tracked JSON-LD: {}", e.error));
+    assert_eq!(
+        jsonld_tracked.result.as_array().map(Vec::len),
+        Some(5),
+        "tracked JSON-LD: {}",
+        jsonld_tracked.result
+    );
     let cypher_rows = fluree
         .query_cypher_with_options(&view, cypher, None, &Default::default())
         .await
