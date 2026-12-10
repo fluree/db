@@ -1653,6 +1653,20 @@ async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
         fluree_vocab::errors::LEDGER_NOT_FOUND,
         "{e:?}"
     );
+    // One answer for an id that names neither, whichever resolver meets it.
+    let Err(direct) = fluree.db_or_graph_source("nope:main").await else {
+        panic!("no ledger or graph source is named nope");
+    };
+    assert_eq!(direct.to_string(), e.to_string(), "db_or_graph_source");
+    let Err(from) = fluree
+        .query_from()
+        .sparql("SELECT ?s FROM <nope:main> WHERE { ?s ?p ?o }")
+        .execute()
+        .await
+    else {
+        panic!("no ledger or graph source is named nope");
+    };
+    assert_eq!(from.to_string(), e.to_string(), "FROM");
 }
 
 /// `ORDER BY ... LIMIT k` hands `k = LIMIT + OFFSET` to the scan-side top-k,

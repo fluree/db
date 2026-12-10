@@ -914,7 +914,7 @@ impl Fluree {
     /// error. Native ledgers keep the full `db()` resolution (graph-ref
     /// selection + config attachment).
     pub async fn db_or_graph_source(&self, ledger_id: &str) -> Result<GraphDb> {
-        self.db_or_graph_source_address(&Self::parse_unpinned(ledger_id)?)
+        self.db_or_graph_source_at(ledger_id, TimeSpec::Latest)
             .await
     }
 
@@ -933,29 +933,18 @@ impl Fluree {
         })?;
         let view = match self.load_graph_db(address.id()).await {
             Ok(view) => view,
-            Err(ref e) if e.is_not_found() => {
-                self.graph_source_base(address.id(), &TimeSpec::Latest)
+            Err(e) if e.is_not_found() => {
+                match self
+                    .graph_source_base(address.id(), &TimeSpec::Latest)
                     .await?
-                    .ok_or_else(|| ApiError::NotFound(address.id().to_string()))?
-                    .0
+                {
+                    Some((view, _)) => view,
+                    None => return Err(e),
+                }
             }
             Err(e) => return Err(e),
         };
         Self::select_graph(view, address.graph()).map(FormattingView)
-    }
-
-    async fn db_or_graph_source_address(&self, address: &LedgerRef) -> Result<GraphDb> {
-        match self.load_graph_db(address.id()).await {
-            Ok(view) => {
-                let view = Self::select_graph(view, address.graph())?;
-                self.resolve_and_attach_config(view).await
-            }
-            Err(ref e) if e.is_not_found() => self
-                .resolve_graph_source_address(address, &TimeSpec::Latest)
-                .await?
-                .ok_or_else(|| ApiError::NotFound(address.id().to_string())),
-            Err(e) => Err(e),
-        }
     }
 
     /// Resolve `ledger_id` as a registered graph source, returning a minimal

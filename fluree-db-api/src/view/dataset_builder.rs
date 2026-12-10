@@ -334,13 +334,15 @@ impl Fluree {
                 let view = self.resolve_and_attach_config(view).await?;
                 Ok(view.with_cross_ledger_resolved_heads(Arc::clone(loads.model_heads())))
             }
-            Err(ref e) if e.is_not_found() => {
+            Err(e) if e.is_not_found() => {
                 // A graph source reads the pinned table state; the pin rides the
-                // view to the R2RML provider, or is refused.
+                // view to the R2RML provider, or is refused. A name that is
+                // neither keeps the ledger's not-found, as every other
+                // resolver answers it (see `ledger_or_graph_source`).
                 let spec = time_spec.cloned().unwrap_or(dataset::TimeSpec::Latest);
                 Box::pin(self.resolve_graph_source_in_dataset(address, &spec, loads))
                     .await?
-                    .ok_or_else(|| ApiError::NotFound(address.id().to_string()))
+                    .ok_or(e)
             }
             Err(e) => Err(e),
         }
