@@ -4,7 +4,7 @@
 //! needed by operators during execution.
 
 use crate::bm25::{Bm25IndexProvider, Bm25SearchProvider};
-use crate::dataset::{ActiveGraph, ActiveGraphs, DataSet, GraphRef, MemberKind};
+use crate::dataset::{ActiveGraph, ActiveGraphs, DataSet, GraphRef, MemberKind, MemberPolicy};
 use crate::error::QueryError;
 use crate::index_scope::{IndexMember, IndexScope, MemberSet, ScopeKind};
 use crate::policy::QueryPolicyEnforcer;
@@ -368,6 +368,12 @@ pub struct ExecutionContext<'a> {
     /// graph, `None` when it does not. A graph-source scan outside a dataset
     /// reads this context's policy only when it is that source's own.
     pub policy_source: Option<Arc<str>>,
+    /// The view policy the query itself runs under, and the graph it is:
+    /// what a dataset member that inherits its policy
+    /// ([`MemberPolicy::Inherit`]) reads under, at any scope depth. Set with
+    /// the query's context; a `GRAPH` scope sets `policy_enforcer` and
+    /// `policy_source` for the graph it reads, never this.
+    query_policy: QueryPolicy,
     /// Optional BM25 index provider for `Pattern::IndexSearch` (legacy, returns raw index)
     pub bm25_provider: Option<&'a dyn Bm25IndexProvider>,
     /// Optional BM25 search provider for `Pattern::IndexSearch` (preferred, returns search results)
@@ -622,9 +628,18 @@ pub enum ScopePolicy<'c> {
     /// The graph is read under this non-root enforcer.
     Enforced(&'c Arc<QueryPolicyEnforcer>),
     /// No one policy can be named: the scope reads no graph or several, or a
-    /// dataset spanning ledgers, whose members' policies are keyed in their
-    /// own ledgers' namespace codes. A reader that does not filter declines.
+    /// member of a dataset spanning ledgers under a policy, which is keyed in
+    /// its own ledger's namespace codes. A reader that does not filter
+    /// declines.
     Unresolved,
+}
+
+/// The view policy a query runs under and the graph it is, as the query was
+/// built ([`ExecutionContext`]'s `query_policy`).
+#[derive(Clone, Default)]
+struct QueryPolicy {
+    enforcer: Option<Arc<QueryPolicyEnforcer>>,
+    source: Option<Arc<str>>,
 }
 
 /// Re-encode a `Sid` from the primary/lowering snapshot into `target`'s
@@ -753,6 +768,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000, // Default batch size
             policy_enforcer: None,
             policy_source: None,
+            query_policy: QueryPolicy::default(),
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -821,6 +837,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            query_policy: QueryPolicy::default(),
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -893,6 +910,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            query_policy: QueryPolicy::default(),
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -954,6 +972,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            query_policy: QueryPolicy::default(),
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -1014,6 +1033,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            query_policy: QueryPolicy::default(),
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -1076,6 +1096,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            query_policy: QueryPolicy::default(),
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -1187,7 +1208,16 @@ impl<'a> ExecutionContext<'a> {
     /// The enforcer wraps a PolicyContext and provides async evaluation.
     /// Access the raw PolicyContext via `enforcer.policy()` if needed.
     pub fn with_policy_enforcer(mut self, enforcer: Arc<QueryPolicyEnforcer>) -> Self {
+        self.query_policy.enforcer = Some(Arc::clone(&enforcer));
         self.policy_enforcer = Some(enforcer);
+        self
+    }
+
+    /// Name the graph whose view policy this query's enforcer is (see
+    /// [`Self::policy_source`]).
+    pub fn with_policy_source(mut self, source: Option<Arc<str>>) -> Self {
+        self.query_policy.source.clone_from(&source);
+        self.policy_source = source;
         self
     }
 
@@ -1326,21 +1356,22 @@ impl<'a> ExecutionContext<'a> {
 
     /// Check if this context has an active (non-root) policy.
     ///
-    /// Accounts for dataset mode: the top-level context may carry no enforcer
-    /// while a constituent graph does (the enforcer lives on the `GraphRef`,
-    /// applied via `member_policy` when a context for
-    /// that graph is entered). Reporting policy here whenever *any* graph of
+    /// Accounts for dataset mode: the scope's context may carry no enforcer
+    /// while another graph of the dataset is filtered, by its own policy
+    /// ([`MemberPolicy::Own`]) or by the query's, which a member that
+    /// inherits reads under. Reporting policy here whenever *any* graph of
     /// the dataset is filtered keeps `allow_unfiltered` sound as the single
     /// canonical view-policy gate, even for callers that do not also fold to a
     /// per-graph context first. Which policy governs the one graph a scope
     /// reads is [`scope_policy`](Self::scope_policy).
     pub fn has_policy(&self) -> bool {
-        let top_level = self
-            .policy_enforcer
-            .as_ref()
-            .map(|e| !e.is_root())
-            .unwrap_or(false);
-        top_level || self.dataset.map(DataSet::has_any_policy).unwrap_or(false)
+        let restricts = |enforcer: Option<&Arc<QueryPolicyEnforcer>>| {
+            enforcer.is_some_and(|enforcer| !enforcer.is_root())
+        };
+        restricts(self.policy_enforcer.as_ref())
+            || self.dataset.is_some_and(|ds| {
+                restricts(self.query_policy.enforcer.as_ref()) || ds.has_any_policy()
+            })
     }
 
     /// True when no view-policy filtering is required for this context — the
@@ -1366,26 +1397,33 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// The view policy that governs a read of `graph`, a member of this
-    /// context's dataset, with the graph that policy belongs to: the member's
-    /// own enforcer, else this context's.
+    /// context's dataset, with the graph that policy belongs to, as
+    /// [`MemberPolicy`] says: the member's own enforcer, none for an
+    /// unrestricted member, or the query's own policy for one that inherits.
     ///
-    /// The one resolver for every context that reads a single dataset member:
-    /// a `GRAPH` scope ([`Self::with_active_graph`]), a per-member context
-    /// ([`Self::with_graph_ref`]) and a path traversal ([`Self::path_graphs`]).
-    /// A lane that reads the member's index from the scope's context and the
-    /// generic scan that reads it from a per-member context therefore filter
-    /// by the same policy.
-    fn member_policy(
-        &self,
-        graph: &GraphRef<'a>,
-    ) -> (Option<Arc<QueryPolicyEnforcer>>, Option<Arc<str>>) {
-        match &graph.policy_enforcer {
+    /// The fallback is the query's policy, never the enclosing scope's, so a
+    /// member reads under the same policy at any `GRAPH` depth: inside
+    /// `GRAPH <a> { GRAPH <b> { … } }`, `b` does not take `a`'s.
+    ///
+    /// The one resolver for every reader of a single dataset member: a `GRAPH`
+    /// scope ([`Self::with_active_graph`]), a per-member context
+    /// ([`Self::with_graph_ref`]), a path traversal ([`Self::path_graphs`]),
+    /// the raw-row lanes' gate ([`Self::scope_policy`]) and the graph-source
+    /// readers. A lane that reads the member's index from the scope's context
+    /// and the generic scan that reads it from a per-member context therefore
+    /// filter by the same policy.
+    pub(crate) fn member_policy<'s>(
+        &'s self,
+        graph: &'s GraphRef<'a>,
+    ) -> (Option<&'s Arc<QueryPolicyEnforcer>>, Option<&'s Arc<str>>) {
+        match &graph.policy {
             // A graph's own enforcer is built for that graph.
-            Some(enforcer) => (
-                Some(Arc::clone(enforcer)),
-                Some(Arc::clone(&graph.ledger_id)),
+            MemberPolicy::Own(enforcer) => (Some(enforcer), Some(&graph.ledger_id)),
+            MemberPolicy::Unrestricted => (None, Some(&graph.ledger_id)),
+            MemberPolicy::Inherit => (
+                self.query_policy.enforcer.as_ref(),
+                self.query_policy.source.as_ref(),
             ),
-            None => (self.policy_enforcer.clone(), self.policy_source.clone()),
         }
     }
 
@@ -1396,13 +1434,14 @@ impl<'a> ExecutionContext<'a> {
     /// Outside a dataset that is this context's own. In a dataset it is the
     /// active member's (`member_policy`): the named graph a `GRAPH`
     /// scope reads, or a default graph of one. A policy elsewhere in the
-    /// dataset, or the primary's, does not decide what this graph shows.
-    /// [`ScopePolicy::Unresolved`] where no one policy governs the scope (no
-    /// member, several, or a dataset spanning ledgers).
+    /// dataset, or an enclosing scope's, does not decide what this graph
+    /// shows. [`ScopePolicy::Unresolved`] where no one policy governs the
+    /// scope (no member, or several), and for a member under a policy in a
+    /// dataset spanning ledgers, whose policy is keyed in its own ledger's
+    /// namespace codes.
     pub fn scope_policy(&self) -> ScopePolicy<'_> {
-        let enforcer = match self.dataset {
-            None => self.policy_enforcer.as_ref(),
-            Some(ds) if ds.spans_multiple_ledgers() => return ScopePolicy::Unresolved,
+        let (enforcer, foreign_codes) = match self.dataset {
+            None => (self.policy_enforcer.as_ref(), false),
             Some(ds) => {
                 let member = match &self.active_graph {
                     ActiveGraph::Named(iri) => ds.named_graph(iri),
@@ -1414,14 +1453,17 @@ impl<'a> ExecutionContext<'a> {
                 let Some(graph) = member else {
                     return ScopePolicy::Unresolved;
                 };
-                graph
-                    .policy_enforcer
-                    .as_ref()
-                    .or(self.policy_enforcer.as_ref())
+                (self.member_policy(graph).0, ds.spans_multiple_ledgers())
             }
         };
         match enforcer {
-            Some(enforcer) if !enforcer.is_root() => ScopePolicy::Enforced(enforcer),
+            Some(enforcer) if !enforcer.is_root() => {
+                if foreign_codes {
+                    ScopePolicy::Unresolved
+                } else {
+                    ScopePolicy::Enforced(enforcer)
+                }
+            }
             _ => ScopePolicy::Unrestricted,
         }
     }
@@ -1610,7 +1652,7 @@ impl<'a> ExecutionContext<'a> {
                     overlay: g.overlay,
                     to_t: g.to_t,
                     g_id: g.g_id,
-                    policy_enforcer: self.member_policy(g).0,
+                    policy_enforcer: self.member_policy(g).0.cloned(),
                 })
                 .collect()),
         }
@@ -2064,9 +2106,10 @@ impl<'a> ExecutionContext<'a> {
     /// A read inside the scope applies the policy that governs the graph it
     /// names. A dataset member's is resolved here, once, by the resolver the
     /// generic per-member scan uses (`member_policy`), so every reader
-    /// of this context sees it. Any other graph keeps this context's: the
-    /// view's own outside a dataset, and in a dataset a graph that is not a
-    /// member, which no single-graph reader reads ([`ScopeKind::None`]).
+    /// of this context sees it, at any scope depth. Any other graph keeps
+    /// this context's: the view's own outside a dataset, and in a dataset a
+    /// graph that is not a member, which no single-graph reader reads
+    /// ([`ScopeKind::None`]).
     pub fn with_active_graph(&self, iri: Arc<str>) -> Self {
         let member = self.dataset.and_then(|ds| ds.named_graph(&iri));
         // Route binary scans to the active graph's g_id: an explicit FROM NAMED
@@ -2077,7 +2120,10 @@ impl<'a> ExecutionContext<'a> {
             .or_else(|| self.single_db_user_graph_id(&iri))
             .unwrap_or(self.binary_g_id);
         let (policy_enforcer, policy_source) = match member {
-            Some(graph) => self.member_policy(graph),
+            Some(graph) => {
+                let (enforcer, source) = self.member_policy(graph);
+                (enforcer.cloned(), source.cloned())
+            }
             None => (self.policy_enforcer.clone(), self.policy_source.clone()),
         };
         let active_graph = ActiveGraph::Named(iri);
@@ -2091,6 +2137,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: self.batch_size,
             policy_enforcer,
             policy_source,
+            query_policy: self.query_policy.clone(),
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
             vector_provider: self.vector_provider,
@@ -2138,8 +2185,18 @@ impl<'a> ExecutionContext<'a> {
 
     /// Create a new context with the default graph(s) active
     ///
-    /// Returns to querying the default graph(s) after a GRAPH pattern.
+    /// Returns to querying the default graph(s) after a GRAPH pattern. In a
+    /// dataset that is under the query's own policy, not the policy of the
+    /// graph scope it leaves; a per-member context (no dataset) keeps its
+    /// member's.
     pub fn with_default_graph(&self) -> Self {
+        let (policy_enforcer, policy_source) = match self.dataset {
+            Some(_) => (
+                self.query_policy.enforcer.clone(),
+                self.query_policy.source.clone(),
+            ),
+            None => (self.policy_enforcer.clone(), self.policy_source.clone()),
+        };
         // In dataset mode, ensure binary scans route back to the default graph's g_id.
         // When multiple default graphs are active, binary scans can't represent a union;
         // in those cases, operators should fall back to range scans (dataset-aware).
@@ -2160,8 +2217,9 @@ impl<'a> ExecutionContext<'a> {
             from_t: self.from_t,
             overlay: self.overlay,
             batch_size: self.batch_size,
-            policy_enforcer: self.policy_enforcer.clone(),
-            policy_source: self.policy_source.clone(),
+            policy_enforcer,
+            policy_source,
+            query_policy: self.query_policy.clone(),
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
             vector_provider: self.vector_provider,
@@ -2231,7 +2289,10 @@ impl<'a> ExecutionContext<'a> {
         let foreign_terms = binary_store.is_some()
             && !(same(binary_store.as_ref(), self.binary_store.as_ref())
                 && same(dict_novelty.as_ref(), self.dict_novelty.as_ref()));
-        let (policy_enforcer, policy_source) = self.member_policy(graph);
+        let (policy_enforcer, policy_source) = {
+            let (enforcer, source) = self.member_policy(graph);
+            (enforcer.cloned(), source.cloned())
+        };
         // A per-graph context represents a single specific graph — NOT a
         // dataset. Clear the dataset and multi_ledger flag so inner operators
         // (BinaryScanOperator, etc.) take the single-graph path. Provenance
@@ -2246,6 +2307,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: self.batch_size,
             policy_enforcer,
             policy_source,
+            query_policy: self.query_policy.clone(),
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
             vector_provider: self.vector_provider,

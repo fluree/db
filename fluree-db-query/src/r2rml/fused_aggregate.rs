@@ -3151,7 +3151,7 @@ impl FusedR2rmlAggregateOperator {
                     (
                         g.ledger_id.as_ref(),
                         g.to_t,
-                        g.policy_enforcer.as_ref().map(|p| Arc::as_ptr(p) as usize),
+                        ctx.member_policy(g).0.map(|p| Arc::as_ptr(p) as usize),
                     )
                 }),
         )

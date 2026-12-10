@@ -908,3 +908,150 @@ async fn a_named_graph_policy_decides_probe_lanes_in_its_graph_scope() {
     drop(guard);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+const NESTED_LEDGER: &str = "policy/predicate-lanes-nested:main";
+const OPEN_GRAPH: &str = "http://example.org/open";
+
+/// A ledger with two named graphs over a persisted index, each holding three
+/// people with `ex:ssn`: `HR_GRAPH` under a per-graph policy default that
+/// hides `ex:ssn`, and `OPEN_GRAPH` under no policy.
+async fn indexed_governed_and_open_graphs() -> Fluree {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = genesis_ledger(&fluree, NESTED_LEDGER).await;
+    let config_iri = format!("urn:fluree:{NESTED_LEDGER}#config");
+    let trig = format!(
+        r#"
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        @prefix ex: <{EX}> .
+
+        ex:denySsn rdf:type f:AccessPolicy , ex:HrPolicy ;
+                   f:action f:view ;
+                   f:required true ;
+                   f:onProperty ex:ssn ;
+                   f:allow false .
+
+        GRAPH <{HR_GRAPH}> {{
+            ex:alice ex:name "Alice" ; ex:ssn "111" .
+            ex:bob ex:name "Bob" ; ex:ssn "222" .
+            ex:carol ex:name "Carol" ; ex:ssn "333" .
+        }}
+
+        GRAPH <{OPEN_GRAPH}> {{
+            ex:dan ex:name "Dan" ; ex:ssn "444" .
+            ex:eve ex:name "Eve" ; ex:ssn "555" .
+            ex:fay ex:name "Fay" ; ex:ssn "666" .
+        }}
+
+        GRAPH <{config_iri}> {{
+            <urn:config:main> rdf:type f:LedgerConfig ;
+                              f:indexingDefaults [ f:graphPlacement f:PlacementDedicated ] ;
+                              f:graphOverrides <urn:config:hr> .
+            <urn:config:hr> rdf:type f:GraphConfig ;
+                            f:targetGraph <{HR_GRAPH}> ;
+                            f:policyDefaults <urn:config:hr-policy> .
+            <urn:config:hr-policy> f:defaultAllow true ;
+                                   f:policyClass ex:HrPolicy .
+        }}
+    "#
+    );
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("seed graphs and config");
+    fluree
+        .reindex(NESTED_LEDGER, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    fluree
+}
+
+/// A dataset member is read under the same policy at any `GRAPH` depth: the
+/// graph a nested scope names reads under its own policy, not the enclosing
+/// scope's. Inside `GRAPH <hr>`, the open graph still shows its three
+/// `ex:ssn` values, and inside `GRAPH <open>`, the governed graph still hides
+/// all of its. Each graph's scope at the top level is the oracle. SPARQL and
+/// JSON-LD twins.
+#[tokio::test(flavor = "current_thread")]
+async fn a_member_reads_under_its_own_policy_in_a_nested_graph_scope() {
+    let fluree = indexed_governed_and_open_graphs().await;
+    let hr = format!("{NESTED_LEDGER}#{HR_GRAPH}");
+    let open = format!("{NESTED_LEDGER}#{OPEN_GRAPH}");
+    let ssn = "?s <http://example.org/ns/ssn> ?v";
+    let sparql = |scopes: &[&str]| {
+        let inner = scopes.iter().rev().fold(ssn.to_string(), |body, g| {
+            format!("GRAPH <{g}> {{ {body} }}")
+        });
+        format!(
+            "SELECT ?v FROM <{NESTED_LEDGER}> FROM NAMED <{hr}> FROM NAMED <{open}> \
+             WHERE {{ {inner} }}"
+        )
+    };
+    let jsonld = |scopes: &[&str]| {
+        let inner = scopes
+            .iter()
+            .rev()
+            .fold(json!({"@id": "?s", "ex:ssn": "?v"}), |body, alias| {
+                json!(["graph", alias, body])
+            });
+        json!({
+            "@context": {"ex": EX},
+            "from": NESTED_LEDGER,
+            "fromNamed": {
+                "hr": {"@id": NESTED_LEDGER, "graph": HR_GRAPH},
+                "open": {"@id": NESTED_LEDGER, "graph": OPEN_GRAPH}
+            },
+            "select": ["?v"],
+            "where": [inner]
+        })
+    };
+
+    let mut wrong = Vec::new();
+    for (label, sparql_scopes, jsonld_scopes, want) in [
+        ("open alone", vec![open.as_str()], vec!["open"], 3),
+        ("hr alone", vec![hr.as_str()], vec!["hr"], 0),
+        (
+            "open inside hr",
+            vec![hr.as_str(), open.as_str()],
+            vec!["hr", "open"],
+            3,
+        ),
+        (
+            "hr inside open",
+            vec![open.as_str(), hr.as_str()],
+            vec!["open", "hr"],
+            0,
+        ),
+    ] {
+        for surface in ["SPARQL", "JSON-LD"] {
+            let result = match surface {
+                "SPARQL" => {
+                    fluree
+                        .query_from()
+                        .sparql(&sparql(&sparql_scopes))
+                        .execute_formatted()
+                        .await
+                }
+                _ => {
+                    fluree
+                        .query_from()
+                        .jsonld(&jsonld(&jsonld_scopes))
+                        .execute_formatted()
+                        .await
+                }
+            }
+            .unwrap_or_else(|e| panic!("{label} {surface}: {e}"));
+            let rows = result
+                .pointer("/results/bindings")
+                .map_or_else(|| row_count(&result), row_count);
+            if rows != want {
+                wrong.push(format!(
+                    "{label} {surface}: {rows} ex:ssn values, want {want}: {result}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

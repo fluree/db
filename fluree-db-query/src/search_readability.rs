@@ -43,7 +43,7 @@ pub(crate) async fn search_hit_readable(
                 let graph_ctx = ctx.with_graph_ref(graphs[0]);
                 visible_iris(&graph_ctx, subject_iri, searched_pred_iris).await
             } else {
-                conservative_multi_graph(&graphs)
+                conservative_multi_graph(ctx, &graphs)
             }
         }
     }
@@ -64,16 +64,24 @@ pub(crate) async fn search_hit_readable_sids(
                 let graph_ctx = ctx.with_graph_ref(graphs[0]);
                 visible_sids(&graph_ctx, subject_sid, searched_pred_sids).await
             } else {
-                conservative_multi_graph(&graphs)
+                conservative_multi_graph(ctx, &graphs)
             }
         }
     }
 }
 
 /// A multi-graph (>1) scope can't be checked per-flake here, so hide
-/// conservatively when any active graph enforces a policy, else allow.
-fn conservative_multi_graph(graphs: &[&crate::dataset::GraphRef<'_>]) -> Result<bool> {
-    Ok(!graphs.iter().any(|g| g.has_policy()))
+/// conservatively when any active graph is read under a policy (its own, or
+/// the query's it inherits), else allow.
+fn conservative_multi_graph<'a>(
+    ctx: &ExecutionContext<'a>,
+    graphs: &[&crate::dataset::GraphRef<'a>],
+) -> Result<bool> {
+    Ok(!graphs.iter().any(|g| {
+        ctx.member_policy(g)
+            .0
+            .is_some_and(|enforcer| !enforcer.is_root())
+    }))
 }
 
 async fn visible_iris(

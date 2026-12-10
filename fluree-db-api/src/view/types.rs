@@ -1171,6 +1171,18 @@ impl GraphDb {
         self.policy_enforcer.as_ref()
     }
 
+    /// The view policy this view is read under as a member of a dataset
+    /// ([`fluree_db_query::MemberPolicy`]): its own enforcer; unrestricted when
+    /// its governance was applied (`governance`) and found no policy; the
+    /// query's own policy for a view no governance was applied to.
+    pub(crate) fn member_policy(&self) -> fluree_db_query::MemberPolicy {
+        match (&self.policy_enforcer, &self.governance) {
+            (Some(enforcer), _) => fluree_db_query::MemberPolicy::Own(Arc::clone(enforcer)),
+            (None, Some(_)) => fluree_db_query::MemberPolicy::Unrestricted,
+            (None, None) => fluree_db_query::MemberPolicy::Inherit,
+        }
+    }
+
     /// What this view reads, for the executor's graph-source classification:
     /// a view over a ledger is never looked up as a graph source.
     pub(crate) fn member_kind(&self) -> fluree_db_query::MemberKind {
