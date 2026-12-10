@@ -804,6 +804,10 @@ impl ApiError {
             // A residency fetch failure surfaces while formatting, but it is
             // an upstream read the same request can retry, not a bad request.
             ApiError::Format(crate::format::FormatError::ResidencyFetch(_)) => 503,
+            // The answer passed the host's response-size limit as it was
+            // written: like a fuel limit, the same request fails the same way
+            // at this configuration, and paging or streaming is the remedy.
+            ApiError::Format(crate::format::FormatError::ResponseTooLarge { .. }) => 400,
             ApiError::Parse(_)
             | ApiError::Batch(_)
             | ApiError::Config(_)
@@ -1150,6 +1154,9 @@ impl ApiError {
             ApiError::Config(_) | ApiError::LedgerConfig(_) => errors::CONFIG,
             ApiError::PolicyOverrideRefused { .. } => errors::BAD_REQUEST,
             ApiError::Format(crate::format::FormatError::ResidencyFetch(_)) => errors::STORAGE_READ,
+            ApiError::Format(crate::format::FormatError::ResponseTooLarge { .. }) => {
+                errors::RESPONSE_TOO_LARGE
+            }
             ApiError::Format(_) => errors::FORMAT,
             // The specific failure stays in the message; this is the umbrella.
             ApiError::CrossLedger(_) => errors::CROSS_LEDGER,

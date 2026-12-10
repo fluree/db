@@ -13,7 +13,7 @@ use crate::QueryResult;
 use super::config::FormatterConfig;
 use super::datatype::may_omit_datatype;
 use super::iri::IriCompactor;
-use super::{materialize, FormatError, Result};
+use super::{materialize, ByteLimit, FormatError, Result};
 use fluree_graph_format::xml_escape::{escape_attr_into, escape_text_into};
 
 use fluree_db_binary_index::BinaryGraphView;
@@ -34,6 +34,7 @@ pub fn format(
     result: &QueryResult,
     compactor: &IriCompactor,
     _config: &FormatterConfig,
+    limit: ByteLimit,
 ) -> Result<String> {
     // Rows reach the dictionaries in order; reuse the units they land in.
     let _units = fluree_db_binary_index::UnitMemoScope::enter();
@@ -64,7 +65,7 @@ pub fn format(
         .saturating_mul(head_vars.len().max(1))
         .saturating_mul(96)
         .saturating_add(128);
-    let mut out = String::with_capacity(est);
+    let mut out = String::with_capacity(limit.capacity(est));
     out.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     out.push_str(r#"<sparql xmlns=""#);
     out.push_str(SPARQL_XML_NS);
@@ -101,6 +102,7 @@ pub fn format(
                 }
             }
             out.push_str("</result>");
+            limit.check(out.len())?;
             if select_one {
                 break 'outer;
             }
@@ -109,6 +111,7 @@ pub fn format(
 
     out.push_str("</results>");
     out.push_str("</sparql>");
+    limit.check(out.len())?;
     Ok(out)
 }
 
@@ -480,7 +483,13 @@ mod tests {
         result.output = fluree_db_query::ir::QueryOutput::Ask;
         result.batches = vec![Batch::single_empty()];
 
-        let xml = format(&result, &compactor, &FormatterConfig::sparql_xml()).unwrap();
+        let xml = format(
+            &result,
+            &compactor,
+            &FormatterConfig::sparql_xml(),
+            ByteLimit::NONE,
+        )
+        .unwrap();
         assert!(xml.contains("<boolean>true</boolean>"), "{xml}");
         assert!(xml.contains(SPARQL_XML_NS), "{xml}");
     }
@@ -498,7 +507,13 @@ mod tests {
         let batch = Batch::single_row(schema, vec![Binding::sid(sid)]).unwrap();
         result.batches = vec![batch];
 
-        let xml = format(&result, &compactor, &FormatterConfig::sparql_xml()).unwrap();
+        let xml = format(
+            &result,
+            &compactor,
+            &FormatterConfig::sparql_xml(),
+            ByteLimit::NONE,
+        )
+        .unwrap();
         assert!(xml.contains(r#"<variable name="s"/>"#), "{xml}");
         assert!(xml.contains(r#"<binding name="s">"#), "{xml}");
         assert!(xml.contains("<uri>http://example.org/alice</uri>"), "{xml}");
@@ -537,7 +552,13 @@ mod tests {
     }
 
     fn fmt(result: &QueryResult, compactor: &IriCompactor) -> String {
-        format(result, compactor, &FormatterConfig::sparql_xml()).unwrap()
+        format(
+            result,
+            compactor,
+            &FormatterConfig::sparql_xml(),
+            ByteLimit::NONE,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -790,7 +811,7 @@ mod tests {
                 Binding::lit(FlakeValue::Long(1), Sid::new(2, "long")),
             ]],
         );
-        assert!(format(&r, &c, &FormatterConfig::sparql_xml()).is_err());
+        assert!(format(&r, &c, &FormatterConfig::sparql_xml(), ByteLimit::NONE).is_err());
     }
 
     #[test]

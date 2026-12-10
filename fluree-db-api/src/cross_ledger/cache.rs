@@ -31,7 +31,7 @@
 //!   recreate of M.
 
 use super::types::{ResolutionKey, ResolvedGraph};
-use fluree_db_core::{ContentId, InstanceId, LedgerId};
+use fluree_db_core::{ContentId, GraphId, InstanceId, LedgerId};
 // moka's eviction clock reads std::time::Instant at cache construction, which
 // aborts on wasm32-unknown-unknown; use core's clock-free LRU stand-in there.
 #[cfg(target_arch = "wasm32")]
@@ -64,13 +64,16 @@ pub struct GovernanceCache {
 }
 
 /// Whether a request's policy gives an unrestricted view of a ledger at a
-/// commit: the ledger, the commit, and the policy inputs by content
-/// (`ViewGovernance::digest`). A commit's config and policies never change,
-/// so neither does the answer, and a request that reads the rules of a
-/// ledger at a past commit does not open the ledger there to ask again. A
-/// policy read from another ledger moves with that ledger, so an answer that
-/// read one is not kept.
-pub(crate) type ViewVerdictKey = (LedgerId, ContentId, [u8; 32]);
+/// commit: the ledger, the commit, the policy inputs by content
+/// (`ViewGovernance::digest`), and the ledger's graphs dropped since the
+/// commit with the `t` of each one's latest drop. A commit's config and
+/// policies never change, so neither does the answer until a later drop
+/// takes a graph they are read from (as of every earlier `t`), and a request
+/// that reads the rules of a ledger at a past commit does not open the ledger
+/// there to ask again. A new drop is a new key: the answer is asked once
+/// more, as of the drops there are now. A policy read from another ledger
+/// moves with that ledger, so an answer that read one is not kept.
+pub(crate) type ViewVerdictKey = (LedgerId, ContentId, [u8; 32], Vec<(GraphId, i64)>);
 
 impl GovernanceCache {
     /// Build a cache with the default capacity.

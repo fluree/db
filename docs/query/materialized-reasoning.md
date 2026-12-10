@@ -35,7 +35,10 @@ curl -X POST http://localhost:8090/v1/fluree/reasoning-indexes/register \
 ```
 
 Program keys: `reasoning`, `rules`, `ontology`, `reasoningTime`,
-`reasoningBudget`, `@context`, `graph`. Registering a program the branch
+`reasoningBudget`, `@context`, `graph`. A program's stored rules are the
+ledger's own and those its config reads from another ledger;
+[`rulesFrom`](datalog-rules.md#3-stored-rules-named-per-query-rulesfrom), which
+names other rules for one query, is not a program key. Registering a program the branch
 already has an active index for returns that index. A branch takes at most
 eight active indexes.
 
@@ -178,7 +181,10 @@ A query is answered from an index when all of these hold:
 
 - its reasoning, settled with the ledger's configuration defaults, rule
   sources and schema the same way the index's program was, is the same
-  reasoning: modes, rules, ontology, evaluation time and reasoned graph;
+  reasoning: modes, rules, ontology, evaluation time and reasoned graph.
+  Rules a cross-ledger `f:rulesSource` reads are part of it by content, so an
+  index stops answering when they change, until a refresh. A query with a
+  `rulesFrom` never matches;
 - the index's head generation was computed at exactly the commit the query
   reads, and the query reads the branch's committed state at that commit. A
   staged (uncommitted) view, or a time-travel view of an earlier commit,
@@ -208,11 +214,23 @@ answering that instance's queries within that time; one registered through the
 same instance answers at once.
 
 Tracked queries report the index and generation that answered in the
-`reasoning` block (and the `x-fdb-reasoning` header):
+`reasoning` block (and the `x-fdb-reasoning` header), beside the rules it was
+computed with and the data it holds:
 
 ```json
-"reasoning": {"index": {"indexId": "01JC...", "generation": 4, "basisT": 12, "basisCommit": "bafy..."}}
+"reasoning": {
+  "index": {"indexId": "01JC...", "generation": 4, "basisT": 12, "basisCommit": "bafy..."},
+  "rule_set": "9f2c…e41a",
+  "rules": [{"id": "http://example.org/r1", "hash": "3b5d…7c10"}],
+  "data": {"ledger": "mydb:main", "t": 12, "commit_id": "bafy..."}
+}
 ```
+
+`rule_set`, `rules` and `rules_source` are what a query-time run over the same
+commit reports (see [Reasoning](reasoning.md#materialization-budget)); `data`
+is the index's basis, which under `asOf` is the commit the whole query read,
+and the rules are those stored there. Nothing is derived for such a query, so
+its counts and time are zero.
 
 ### Under a view policy
 
@@ -230,9 +248,14 @@ read an older generation, which would also take its policy's class lookups and
 conditions back to that commit. A dataset is restricted when any of its graphs
 carries a policy.
 
-Query-supplied `rules` are stripped from a restricted request before an index
-is chosen, as they are at query time, so only stored and configured rules can
-match.
+What a restricted caller brings to reasoning itself (`rules`, `rulesFrom`, an
+inline `ontology`, `reasoningTime`, `reasoningBudget`) is refused before an
+index is chosen, as it is at query time, so only stored and configured
+reasoning can match.
+
+Its `reasoning` block is the one it gets at query time, with `index` holding
+the basis alone: `indexId` and `generation` name the administrator's index and
+count its builds, so they are left out.
 
 A single-graph crawl (`select {"?s": ["*"]}`) renders from the snapshot,
 derived facts and policy its rows were read under, at query time and when

@@ -9,13 +9,29 @@
 use super::config::{FormatterConfig, OutputFormat};
 use super::construct::instantiate_construct_graph;
 use super::iri::IriCompactor;
-use super::{FormatError, Result};
+use super::{ByteLimit, FormatError, Result};
 use crate::QueryResult;
 use fluree_graph_format::{
     format_nquads, format_ntriples, format_rdf_xml, format_trig, format_turtle, PrefixMap,
 };
 
+/// The graph text of a CONSTRUCT / DESCRIBE result.
+///
+/// The graph is built whole before it is written (the writers take a
+/// finished graph), so `limit` is checked once the text is written: it
+/// bounds what is sent, not the graph's build.
 pub fn format(
+    result: &QueryResult,
+    compactor: &IriCompactor,
+    config: &FormatterConfig,
+    limit: ByteLimit,
+) -> Result<String> {
+    let text = write(result, compactor, config)?;
+    limit.check(text.len())?;
+    Ok(text)
+}
+
+fn write(
     result: &QueryResult,
     compactor: &IriCompactor,
     config: &FormatterConfig,
