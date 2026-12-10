@@ -817,6 +817,63 @@ impl Fluree {
         })
     }
 
+    /// [`db_at_with_default_context`](Self::db_at_with_default_context) (at
+    /// head for [`TimeSpec::Latest`]), else the graph source `ledger_id`
+    /// names, which has no default context and refuses a time it cannot read
+    /// with its typed error, else the ledger's not-found. For a request that
+    /// may name either.
+    pub async fn db_with_default_context_or_graph_source(
+        &self,
+        ledger_id: &str,
+        spec: TimeSpec,
+    ) -> Result<GraphDb> {
+        let address = Self::parse_unpinned(ledger_id)?;
+        let ledger = async {
+            match &spec {
+                TimeSpec::Latest => self.db_with_default_context(ledger_id).await,
+                spec => {
+                    self.db_at_with_default_context(ledger_id, spec.clone())
+                        .await
+                }
+            }
+        };
+        self.ledger_or_graph_source(&address, &spec, ledger).await
+    }
+
+    /// [`db_or_graph_source`](Self::db_or_graph_source) at `spec`: the ledger
+    /// at that time, else the graph source (which refuses a time it cannot
+    /// read with its typed error), else the ledger's not-found.
+    pub async fn db_or_graph_source_at(&self, ledger_id: &str, spec: TimeSpec) -> Result<GraphDb> {
+        let address = Self::parse_unpinned(ledger_id)?;
+        self.ledger_or_graph_source(
+            &address,
+            &spec,
+            self.load_address_at(&address, spec.clone()),
+        )
+        .await
+    }
+
+    /// The view `ledger` loads, or, when it finds no ledger under the
+    /// address's id, the graph source the id names; when that names none
+    /// either, the ledger's own not-found. The one fallback every resolver a
+    /// request can reach with a graph source's id goes through.
+    async fn ledger_or_graph_source(
+        &self,
+        address: &LedgerRef,
+        spec: &TimeSpec,
+        ledger: impl std::future::Future<Output = Result<GraphDb>>,
+    ) -> Result<GraphDb> {
+        match ledger.await {
+            Err(e) if e.is_not_found() => {
+                match self.resolve_graph_source_address(address, spec).await? {
+                    Some(view) => Ok(view),
+                    None => Err(e),
+                }
+            }
+            loaded => loaded,
+        }
+    }
+
     /// Like [`db_at()`](Self::db_at) but includes the ledger's default context.
     pub async fn db_at_with_default_context(
         &self,
@@ -1501,28 +1558,45 @@ impl Fluree {
         Ok(view.with_policy(Arc::new(policy_ctx)))
     }
 
-    /// Load a view at head with policy applied.
-    ///
-    /// Convenience method that combines `db()` + `wrap_policy()`. Override
-    /// control reads `opts.server_identity`.
+    /// Load a view at head with policy applied: the ledger `ledger_id` names,
+    /// or else the graph source it names (as
+    /// [`db_or_graph_source`](Self::db_or_graph_source)), so a request carrying
+    /// policy reads a graph source as one without does. Override control reads
+    /// `opts.server_identity`.
     pub async fn db_with_policy(
         &self,
         ledger_id: &str,
         opts: &GovernanceOptions,
     ) -> Result<GraphDb> {
-        let view = self.db(ledger_id).await?;
+        let address = LedgerRef::parse(ledger_id)?;
+        let spec = address.at().cloned().unwrap_or(TimeSpec::Latest);
+        let view = self
+            .ledger_or_graph_source(
+                &address,
+                &spec,
+                self.load_address_at(&address, spec.clone()),
+            )
+            .await?;
         self.wrap_policy(view, opts).await
     }
 
-    /// Load a db at a specific time with policy applied. Override control
-    /// reads `opts.server_identity`.
+    /// Load a db at a specific time with policy applied; a graph source the
+    /// id names refuses the `t` with its typed error. Override control reads
+    /// `opts.server_identity`.
     pub async fn db_at_t_with_policy(
         &self,
         ledger_id: &str,
         target_t: i64,
         opts: &GovernanceOptions,
     ) -> Result<GraphDb> {
-        let view = self.db_at_t(ledger_id, target_t).await?;
+        let address = Self::parse_unpinned(ledger_id)?;
+        let view = self
+            .ledger_or_graph_source(
+                &address,
+                &TimeSpec::AtT(target_t),
+                self.db_at_t(ledger_id, target_t),
+            )
+            .await?;
         self.wrap_policy(view, opts).await
     }
 }

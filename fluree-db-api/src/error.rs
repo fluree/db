@@ -669,6 +669,88 @@ impl ApiError {
         )
     }
 
+    /// This error again, for a caller other than the one it was raised to: the
+    /// callers waiting on another's single-flight load, and those served a
+    /// load's cached failure ([`crate::ledger_manager`]). `ApiError` is not
+    /// `Clone`, so the error is rebuilt. Every kind whose payload is plain data
+    /// keeps its variant, so what callers branch on (`is_not_found`,
+    /// `is_fenced`, `is_lifecycle_conflict`, `is_commit_conflict`) and its
+    /// `@type` code survive; any other keeps its status and message, as
+    /// [`ApiError::Http`].
+    ///
+    /// Flattening every kind to `Http` lost them: an id that names a graph
+    /// source is first loaded as a ledger and fails not-found, and while one
+    /// caller's load was in flight every caller waiting on it got a 404 the
+    /// graph-source fallback did not take for a not-found.
+    pub fn handed_on(&self) -> ApiError {
+        use fluree_db_ledger::LedgerError as LE;
+        use fluree_db_nameservice::NameServiceError as NE;
+        use fluree_db_transact::TransactError as TE;
+        match self {
+            ApiError::NotFound(m) => ApiError::NotFound(m.clone()),
+            ApiError::Ledger(LE::NotFound(m)) => ApiError::Ledger(LE::NotFound(m.clone())),
+            ApiError::NameService(NE::Fenced(m)) => ApiError::NameService(NE::Fenced(m.clone())),
+            ApiError::NameService(NE::Conflict(m)) => {
+                ApiError::NameService(NE::Conflict(m.clone()))
+            }
+            ApiError::Transact(TE::Nameservice(NE::Fenced(m))) => {
+                ApiError::Transact(TE::Nameservice(NE::Fenced(m.clone())))
+            }
+            ApiError::Transact(TE::Nameservice(NE::Conflict(m))) => {
+                ApiError::Transact(TE::Nameservice(NE::Conflict(m.clone())))
+            }
+            ApiError::Transact(TE::CommitConflict { expected_t, head_t }) => {
+                ApiError::Transact(TE::CommitConflict {
+                    expected_t: *expected_t,
+                    head_t: *head_t,
+                })
+            }
+            ApiError::Transact(TE::CommitIdMismatch { expected, found }) => {
+                ApiError::Transact(TE::CommitIdMismatch {
+                    expected: expected.clone(),
+                    found: found.clone(),
+                })
+            }
+            ApiError::Transact(TE::PublishLostRace {
+                ledger_id,
+                attempted_t,
+                attempted_commit_id,
+                published_t,
+                published_commit_id,
+            }) => ApiError::Transact(TE::PublishLostRace {
+                ledger_id: ledger_id.clone(),
+                attempted_t: *attempted_t,
+                attempted_commit_id: attempted_commit_id.clone(),
+                published_t: *published_t,
+                published_commit_id: published_commit_id.clone(),
+            }),
+            ApiError::GraphNotFound(m) => ApiError::GraphNotFound(m.clone()),
+            ApiError::CommitNotFound(m) => ApiError::CommitNotFound(m.clone()),
+            ApiError::HistoryUnavailable(m) => ApiError::HistoryUnavailable(m.clone()),
+            ApiError::ReplicaNotCurrent(m) => ApiError::ReplicaNotCurrent(m.clone()),
+            ApiError::LedgerExists(m) => ApiError::LedgerExists(m.clone()),
+            ApiError::GraphSourceRetracted(m) => ApiError::GraphSourceRetracted(m.clone()),
+            ApiError::GraphSourceSuspended(m) => ApiError::GraphSourceSuspended(m.clone()),
+            ApiError::Drop(m) => ApiError::Drop(m.clone()),
+            ApiError::InvalidBranch(m) => ApiError::InvalidBranch(m.clone()),
+            ApiError::BranchConflict(m) => ApiError::BranchConflict(m.clone()),
+            ApiError::Config(m) => ApiError::Config(m.clone()),
+            ApiError::LedgerConfig(m) => ApiError::LedgerConfig(m.clone()),
+            ApiError::ConfigUnavailable(m) => ApiError::ConfigUnavailable(m.clone()),
+            ApiError::ReasoningRefused(m) => ApiError::ReasoningRefused(m.clone()),
+            ApiError::OntologyImport(m) => ApiError::OntologyImport(m.clone()),
+            ApiError::Internal(m) => ApiError::Internal(m.clone()),
+            ApiError::IndexTimeout(ms) => ApiError::IndexTimeout(*ms),
+            ApiError::IndexingDisabled => ApiError::IndexingDisabled,
+            ApiError::StorageInUse { root, holder } => ApiError::StorageInUse {
+                root: root.clone(),
+                holder: *holder,
+            },
+            ApiError::Http { status, message } => ApiError::http(*status, message.clone()),
+            other => ApiError::http(other.status_code(), other.to_string()),
+        }
+    }
+
     /// Create a configuration error
     pub fn config(msg: impl Into<String>) -> Self {
         ApiError::Config(msg.into())
@@ -1321,6 +1403,80 @@ mod tests {
     use fluree_db_transact::TransactError as TE;
     use fluree_graph_turtle::TurtleError;
     use fluree_vocab::errors::*;
+
+    /// An error handed on to another caller answers as the original does:
+    /// the same status, `@type`, message, and the same answer to every
+    /// question callers branch on. Its variant is the original's wherever the
+    /// payload can be rebuilt.
+    #[test]
+    fn an_error_handed_on_answers_as_the_original() {
+        let originals = [
+            ApiError::NotFound("ledger a:main".into()),
+            ApiError::NotFound("Graph source g:main".into()),
+            ApiError::Ledger(LE::NotFound("a:main".into())),
+            ApiError::NameService(NSE::Fenced("a:main".into())),
+            ApiError::NameService(NSE::Conflict("a:main".into())),
+            ApiError::GraphNotFound("http://ex.org/g".into()),
+            ApiError::CommitNotFound("c".into()),
+            ApiError::HistoryUnavailable("t 3".into()),
+            ApiError::ReplicaNotCurrent("t 3".into()),
+            ApiError::LedgerExists("a:main".into()),
+            ApiError::GraphSourceRetracted("g:main".into()),
+            ApiError::GraphSourceSuspended("g:main".into()),
+            ApiError::StorageInUse {
+                root: "/data".into(),
+                holder: Some(7),
+            },
+            ApiError::IndexTimeout(5),
+            ApiError::internal("boom"),
+            ApiError::Transact(TE::Nameservice(NSE::Fenced("a:main".into()))),
+            ApiError::Transact(TE::Nameservice(NSE::Conflict("a:main".into()))),
+            ApiError::Transact(TE::CommitConflict {
+                expected_t: 3,
+                head_t: 4,
+            }),
+            ApiError::Transact(TE::CommitIdMismatch {
+                expected: "c1".into(),
+                found: "c2".into(),
+            }),
+            ApiError::Transact(TE::PublishLostRace {
+                ledger_id: "a:main".into(),
+                attempted_t: 4,
+                attempted_commit_id: "c1".into(),
+                published_t: 4,
+                published_commit_id: "c2".into(),
+            }),
+            ApiError::http(409, "taken"),
+        ];
+        for original in originals {
+            let handed = original.handed_on();
+            assert_eq!(handed.status_code(), original.status_code(), "{original:?}");
+            assert_eq!(handed.error_type(), original.error_type(), "{original:?}");
+            assert_eq!(handed.to_string(), original.to_string(), "{original:?}");
+            assert_eq!(
+                handed.is_not_found(),
+                original.is_not_found(),
+                "{original:?}"
+            );
+            assert_eq!(handed.is_fenced(), original.is_fenced(), "{original:?}");
+            assert_eq!(
+                handed.is_lifecycle_conflict(),
+                original.is_lifecycle_conflict(),
+                "{original:?}"
+            );
+            assert_eq!(
+                handed.is_commit_conflict(),
+                original.is_commit_conflict(),
+                "{original:?}"
+            );
+        }
+        // Any other kind is handed on as `Http`, with its status and message.
+        let original = ApiError::invalid_query("no such thing");
+        let handed = original.handed_on();
+        assert!(matches!(handed, ApiError::Http { .. }), "{handed:?}");
+        assert_eq!(handed.status_code(), original.status_code());
+        assert_eq!(handed.to_string(), original.to_string());
+    }
 
     /// Distinct `ApiError` variants `every_variant` must cover. Adding a
     /// variant breaks the match in `every_variant`; give it a row there and

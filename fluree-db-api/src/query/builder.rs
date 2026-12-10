@@ -238,13 +238,22 @@ struct CacheRun<'a> {
 
 impl<'a> ViewQueryBuilder<'a> {
     /// Create a new builder (called by `GraphDb::query()`).
+    ///
+    /// A graph source's view reads through its R2RML provider, as
+    /// `graph().query()` does: the query is wrapped onto the provider's path,
+    /// and without one it would match nothing and answer empty.
     pub(crate) fn new(fluree: &'a Fluree, view: &'a GraphDb) -> Self {
-        Self {
+        let builder = Self {
             fluree,
             view,
             core: QueryCore::new(),
             result_cache: None,
+        };
+        #[cfg(feature = "iceberg")]
+        if view.graph_source_id.is_some() {
+            return builder.with_r2rml();
         }
+        builder
     }
 
     /// Answer from the query-result cache when a stored answer matches this

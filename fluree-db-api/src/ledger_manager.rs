@@ -1350,14 +1350,11 @@ enum LoadState {
     },
 }
 
-/// A leader's error as its waiters get it. `ApiError` isn't `Clone`, so
-/// waiters share an `ApiError::Http` carrying its status and message; the
-/// leader itself returns the original error.
+/// A leader's error as each of its waiters gets it ([`ApiError::handed_on`]):
+/// the kind the leader's own error has, so a waiter tells a missing ledger
+/// from a failed load as the leader does.
 fn shared_load_error(shared: Arc<ApiError>) -> ApiError {
-    match shared.as_ref() {
-        ApiError::Http { status, message } => ApiError::http(*status, message),
-        other => ApiError::http(other.status_code(), other.to_string()),
-    }
+    shared.handed_on()
 }
 
 // ============================================================================
@@ -2383,7 +2380,7 @@ impl LedgerManager {
                 Ok(Some(handle.clone()))
             }
             Some(LoadState::Failed { error, retry_at }) if Instant::now() < *retry_at => {
-                Err(ApiError::http(error.status_code(), error.to_string()))
+                Err(error.handed_on())
             }
             _ => Ok(None),
         };
@@ -2453,7 +2450,7 @@ impl LedgerManager {
                         Wait::Load(rx)
                     }
                     Some(LoadState::Failed { error, retry_at }) if Instant::now() < *retry_at => {
-                        return Err(ApiError::http(error.status_code(), error.to_string()));
+                        return Err(error.handed_on());
                     }
                     // A failure whose window has passed loads again.
                     Some(LoadState::Failed { .. }) | None => {
@@ -2661,12 +2658,10 @@ impl LedgerManager {
                 Ok(handle)
             }
             Err(e) => {
-                // Capture error with status code for waiters before consuming the error
-                // Note: Waiters receive an Http error (preserving status code);
-                // the leader (first caller) gets the original error type preserved.
+                // Waiters get the leader's error handed on, of its kind; the
+                // leader returns the original.
                 if owns_slot {
-                    let error_for_waiters =
-                        Arc::new(ApiError::http(e.status_code(), e.to_string()));
+                    let error_for_waiters = Arc::new(e.handed_on());
                     if let Some(LoadState::Loading { waiters, .. }) =
                         entries.remove(&canonical_alias)
                     {
@@ -3041,11 +3036,10 @@ impl LedgerManager {
                 Ok(())
             }
             Err(e) => {
-                // Capture error with status code for waiters before consuming the error
-                // Note: Waiters receive Http error (preserving status code); leader gets original type
+                // Waiters get the leader's error handed on, of its kind; the
+                // leader returns the original.
                 if owns_slot {
-                    let error_for_waiters =
-                        Arc::new(ApiError::http(e.status_code(), e.to_string()));
+                    let error_for_waiters = Arc::new(e.handed_on());
                     // Notify waiters of failure, restore Ready (keep old data) unless shutting down
                     if let Some(LoadState::Reloading {
                         handle, waiters, ..
@@ -5684,19 +5678,61 @@ mod tests {
 
     #[test]
     fn test_waiter_error_arc_extraction() {
-        // Simulate the waiter error extraction pattern
+        // A waiter's error, as the load path makes and hands it on.
         let original = ApiError::NotFound("ledger bar".to_string());
-        let arc_error = Arc::new(ApiError::http(original.status_code(), original.to_string()));
+        let extracted = shared_load_error(Arc::new(original.handed_on()));
 
-        // Extract like a waiter would
-        let extracted = match arc_error.as_ref() {
-            ApiError::Http { status, message } => ApiError::http(*status, message),
-            other => ApiError::http(other.status_code(), other.to_string()),
-        };
-
-        // Status code should be preserved (404, not 500)
+        // Status code and kind are preserved (404 and not-found, not 500).
         assert_eq!(extracted.status_code(), 404);
+        assert!(extracted.is_not_found());
         assert!(extracted.to_string().contains("ledger bar"));
+    }
+
+    /// Callers that wait on another's load of an id no ledger holds get the
+    /// not-found its leader gets, not a bare 404. A caller that tells "no such
+    /// ledger" from a failure branches on `is_not_found`: the server's and the
+    /// API's graph-source fallbacks do, so with a flattened error every query
+    /// of a graph source but the one that led the load answered 404.
+    #[tokio::test]
+    async fn waiters_on_a_missing_ledger_get_its_not_found() {
+        use fluree_db_nameservice::memory::MemoryNameService;
+        let names = Arc::new(super::recording_ns::RecordingLookups::new(Arc::new(
+            MemoryNameService::new(),
+        )));
+        let backend = StorageBackend::Managed(Arc::new(fluree_db_core::MemoryStorage::new()));
+        let mgr = Arc::new(LedgerManager::new(
+            backend,
+            crate::NameServiceMode::ReadOnly(names.clone()),
+            LedgerManagerConfig::default(),
+        ));
+        let missing = id("missing:main");
+
+        // The leader's lookup is held, so the load stays in flight while the
+        // others join it.
+        names.hold_lookups();
+        let leader = spawn_get(&mgr, &missing);
+        until(|| async { names.asked_about("missing") }).await;
+        let waiters: Vec<_> = (0..4).map(|_| spawn_get(&mgr, &missing)).collect();
+        until(|| async {
+            matches!(
+                mgr.entries.read().await.get(&missing),
+                Some(LoadState::Loading { waiters, .. }) if waiters.len() == 4
+            )
+        })
+        .await;
+        names.release_lookups();
+
+        for caller in std::iter::once(leader).chain(waiters) {
+            let Err(error) = caller.await.unwrap() else {
+                panic!("no ledger is named missing");
+            };
+            assert!(error.is_not_found(), "{error:?}");
+            assert_eq!(
+                error.error_type(),
+                fluree_vocab::errors::LEDGER_NOT_FOUND,
+                "{error:?}"
+            );
+        }
     }
 
     /// The resolved-config cache is a fail-safe fast path: a value is served
