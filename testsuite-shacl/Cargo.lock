@@ -1021,8 +1021,6 @@ dependencies = [
  "fluree-graph-turtle",
  "fluree-vocab",
  "indexmap",
- "once_cell",
- "regex",
  "serde",
  "thiserror 1.0.69",
  "tracing",

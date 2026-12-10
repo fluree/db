@@ -1724,13 +1724,8 @@ impl FusedR2rmlAggregateOperator {
         var: VarId,
     ) -> Option<(String, Option<String>)> {
         let pred = Self::predicate_for_var(pattern, var)?;
-        let mut poms = tm
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
-            return None; // missing or multi-valued predicate
-        };
+        // None for a missing or multi-valued predicate.
+        let pom = tm.sole_predicate_object_map(pred)?;
         match &pom.object_map {
             ObjectMap::Column {
                 column, datatype, ..
@@ -1754,13 +1749,8 @@ impl FusedR2rmlAggregateOperator {
         mapping: &'m CompiledR2rmlMapping,
     ) -> Option<(&'m RefObjectMap, &'m TriplesMap)> {
         let pred = Self::predicate_for_var(pattern, var)?;
-        let mut poms = tm
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
-            return None; // missing or multi-valued predicate
-        };
+        // None for a missing or multi-valued predicate.
+        let pom = tm.sole_predicate_object_map(pred)?;
         let ObjectMap::RefObjectMap(rom) = &pom.object_map else {
             return None; // a Column / Template / Constant object, not a ref
         };
@@ -1779,11 +1769,7 @@ impl FusedR2rmlAggregateOperator {
         let Some(pred) = Self::predicate_for_var(pattern, var) else {
             return false;
         };
-        let mut poms = tm
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
+        let Some(pom) = tm.sole_predicate_object_map(pred) else {
             return false;
         };
         matches!(
@@ -1804,13 +1790,7 @@ impl FusedR2rmlAggregateOperator {
         var: VarId,
     ) -> Option<ObjectMap> {
         let pred = Self::predicate_for_var(pattern, var)?;
-        let mut poms = tm
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
-            return None;
-        };
+        let pom = tm.sole_predicate_object_map(pred)?;
         match &pom.object_map {
             ObjectMap::Column { .. } => Some(pom.object_map.clone()),
             _ => None,
@@ -1935,11 +1915,7 @@ impl FusedR2rmlAggregateOperator {
                 }
             }
             if let Some(ref pred) = pattern.predicate_filter {
-                if !tm
-                    .predicate_object_maps
-                    .iter()
-                    .any(|pom| pom.predicate_map.as_constant() == Some(pred.as_str()))
-                {
+                if tm.predicate_object_maps_for(pred).next().is_none() {
                     return false;
                 }
             }
@@ -3521,10 +3497,9 @@ impl FusedR2rmlAggregateOperator {
     ) -> Option<Vec<ResolvedConstraint>> {
         let mut checks = Vec::with_capacity(pattern.star_constraints.len());
         for (pred, constant) in &pattern.star_constraints {
-            let pom = tm
-                .predicate_object_maps
-                .iter()
-                .find(|p| p.predicate_map.as_constant() == Some(pred.as_str()))?;
+            // A row holds the predicate through every map naming it, and a
+            // check reads one: with several, decline.
+            let pom = tm.sole_predicate_object_map(pred)?;
             if !matches!(pom.object_map, ObjectMap::Column { .. }) {
                 return None; // RefObjectMap / template constraint: keep the materialize path
             }
@@ -3559,10 +3534,7 @@ impl FusedR2rmlAggregateOperator {
             pattern.predicate_filter.as_deref(),
             pattern.object_constant.as_ref(),
         ) {
-            let pom = tm
-                .predicate_object_maps
-                .iter()
-                .find(|p| p.predicate_map.as_constant() == Some(pred))?;
+            let pom = tm.sole_predicate_object_map(pred)?;
             if !matches!(pom.object_map, ObjectMap::Column { .. }) {
                 return None; // RefObjectMap / template constraint: cannot enforce as a scalar
             }
@@ -3872,14 +3844,15 @@ impl FusedR2rmlAggregateOperator {
             let Some(join_pred) = Self::predicate_for_var(chain[h], jv) else {
                 return Ok(None);
             };
-            let rom = src_tm.predicate_object_maps.iter().find_map(|pom| {
-                if pom.predicate_map.as_constant() == Some(join_pred) {
-                    if let ObjectMap::RefObjectMap(rom) = &pom.object_map {
-                        return Some(rom);
-                    }
-                }
-                None
-            });
+            // The one map supplying the join predicate, a reference: with
+            // several, a row joins through each, which one hop cannot follow.
+            let rom =
+                src_tm
+                    .sole_predicate_object_map(join_pred)
+                    .and_then(|pom| match &pom.object_map {
+                        ObjectMap::RefObjectMap(rom) => Some(rom),
+                        _ => None,
+                    });
             let Some(rom) = rom else {
                 return Ok(None);
             };
@@ -4535,14 +4508,15 @@ impl FusedR2rmlAggregateOperator {
             let Some(join_pred) = Self::predicate_for_var(src_pats[h], hop_join_vars[h]) else {
                 return Ok(None);
             };
-            let rom = src_tm.predicate_object_maps.iter().find_map(|pom| {
-                if pom.predicate_map.as_constant() == Some(join_pred) {
-                    if let ObjectMap::RefObjectMap(rom) = &pom.object_map {
-                        return Some(rom);
-                    }
-                }
-                None
-            });
+            // The one map supplying the join predicate, a reference: with
+            // several, a row joins through each, which one hop cannot follow.
+            let rom =
+                src_tm
+                    .sole_predicate_object_map(join_pred)
+                    .and_then(|pom| match &pom.object_map {
+                        ObjectMap::RefObjectMap(rom) => Some(rom),
+                        _ => None,
+                    });
             let Some(rom) = rom else {
                 return Ok(None);
             };

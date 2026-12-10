@@ -30,12 +30,6 @@ thiserror.workspace = true
 # Logging
 tracing.workspace = true
 
-# Regex for template parsing
-regex = "1"
-
-# Lazy initialization for compiled regexes
-once_cell.workspace = true
-
 # Serialization (for config)
 serde = { workspace = true, features = ["derive"] }
 
@@ -47,6 +41,8 @@ async-trait.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# Tests-only: the oracle `TemplateParts` (the one template splitter) is pinned to.
+regex = "1"
 # Tests-only: assert the wire IR serializes to solo's camelCase shape.
 serde_json = { workspace = true }
 

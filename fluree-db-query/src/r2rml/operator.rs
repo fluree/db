@@ -60,6 +60,7 @@ use fluree_db_r2rml::materialize::{
 use fluree_db_tabular::{Column, ColumnBatch};
 use fluree_vocab::xsd;
 use futures::StreamExt;
+use rustc_hash::FxHashSet;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -514,7 +515,7 @@ fn parent_memo_total_cap_rows() -> usize {
 /// true-wildcard scan: it skips the parent-table existence check, so a
 /// present-but-dangling FK renders a templated IRI instead of yielding no triple.
 /// A matched (non-dangling) FK renders a byte-identical IRI to the parent-scan
-/// path — same template, same `iri_escape`, and the join guarantees the child FK
+/// path — same template, same escape, and the join guarantees the child FK
 /// value equals the parent key. Child-agnostic (holds only the parent template),
 /// so two FKs from one child to the SAME parent share a [`LookupCacheKey`]
 /// without colliding: each resolves its own FK value at materialize time.
@@ -620,7 +621,8 @@ fn topk_pushdown_enabled() -> bool {
 
 /// Whether a scan is narrowed by keys its input already holds (#2239): the
 /// subject IRIs a child window binds, reversed through a map's subject
-/// template into key-column filters. Read once from `FLUREE_R2RML_KEY_PUSHDOWN`
+/// template into key-column filters, and the rows no child row can join dropped
+/// as they are read ([`JoinFilter`]). Read once from `FLUREE_R2RML_KEY_PUSHDOWN`
 /// (family falsy spellings); off scans every map's table unfiltered by them.
 fn key_pushdown_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -779,6 +781,10 @@ struct ScanProgress {
     /// whole produced side to one child window, so a solution seen in an
     /// earlier pass met other child rows and is not a repeat here.
     seen: Option<SeenSolutions>,
+    /// Which produced rows the child rows can join.
+    join_filter: JoinFilter,
+    /// Rows the filter has dropped in this pass.
+    filtered: usize,
     /// The materialized window whose join with the child rows is partly
     /// emitted, resumed by the next pull before another window is read.
     emitting: Option<EmitWindow>,
@@ -875,11 +881,9 @@ fn tm_passes_star_prune(
     star_required_preds: &[String],
     prune_class: Option<&str>,
 ) -> bool {
-    let has_all_preds = star_required_preds.iter().all(|p| {
-        tm.predicate_object_maps
-            .iter()
-            .any(|pom| pom.predicate_map.as_constant() == Some(p.as_str()))
-    });
+    let has_all_preds = star_required_preds
+        .iter()
+        .all(|p| tm.predicate_object_maps_for(p).next().is_some());
     if !has_all_preds {
         return false;
     }
@@ -964,6 +968,39 @@ impl SubjectKeys {
                 })
                 .collect(),
         )
+    }
+}
+
+/// Which of a pass's rows can join its child window: the IRIs the window binds
+/// the pattern's subject and object to, where it binds that variable on every
+/// row and to IRIs only ([`R2rmlScanOperator::child_iris`]).
+///
+/// The join ([`JoinPlan`]) matches a produced IRI only to a child binding of
+/// the same IRI, so a row whose subject or object is missing from its set joins
+/// no child row. The parallel materialize step drops it before it builds the rest
+/// of it; the join would drop it later, on the one thread that emits rows. A
+/// pass reads the whole table for one window of child rows, so over a large
+/// table that is nearly every row.
+#[derive(Debug, Default)]
+struct JoinFilter {
+    subject: Option<FxHashSet<Arc<str>>>,
+    object: Option<FxHashSet<Arc<str>>>,
+}
+
+impl JoinFilter {
+    /// The IRIs held, over both sets.
+    fn len(&self) -> usize {
+        self.subject.as_ref().map_or(0, HashSet::len) + self.object.as_ref().map_or(0, HashSet::len)
+    }
+
+    /// Whether `term` is in none of the child rows `set` was collected from.
+    fn rules_out(set: Option<&FxHashSet<Arc<str>>>, term: &RdfTerm) -> bool {
+        set.is_some_and(|set| match term {
+            RdfTerm::Iri(iri) => !set.contains(iri.as_str()),
+            RdfTerm::BlankNode(id) => !set.contains(blank_node_iri(id).as_str()),
+            // The child binds the variable to IRIs only.
+            RdfTerm::Literal { .. } => true,
+        })
     }
 }
 
@@ -1052,6 +1089,11 @@ pub struct R2rmlScanOperator {
     /// Read once from [`key_pushdown_enabled`] at construction, per operator
     /// like `parent_memo`, so a test can drive both regimes in one process.
     key_pushdown: bool,
+    /// Whether a child window of more IRIs than a key push carries is worth
+    /// collecting into a [`JoinFilter`]. Cleared once a pass over such a window
+    /// drops fewer rows than half the IRIs it collected (a join that keeps its
+    /// rows), so the windows after it do not pay to collect theirs.
+    join_filter_pays: bool,
     /// Whether cross-batch parent memoization is on for this operator. Read once
     /// from `parent_memo_enabled()` at construction (per-operator, not a global
     /// `OnceLock`), so a test can drive both regimes deterministically in one
@@ -1171,6 +1213,7 @@ impl R2rmlScanOperator {
             #[cfg(test)]
             max_window_produced: 0,
             key_pushdown: key_pushdown_enabled(),
+            join_filter_pays: true,
             parent_memo: parent_memo_enabled(),
             row_budget: None,
             emitted: 0,
@@ -1373,11 +1416,7 @@ impl R2rmlScanOperator {
                 .find(|(_, v)| *v == sort_var)
                 .map(|(p, _)| p.as_str())
         }?;
-        let mut matching = triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
-        let (Some(pom), None) = (matching.next(), matching.next()) else {
+        let Some(pom) = triples_map.sole_predicate_object_map(pred_iri) else {
             // Decline observably (PR-7's decline-breadcrumb convention, #1495
             // review): a mapping with duplicate predicates silently loses the
             // scan-side top-k otherwise, with nothing in the logs.
@@ -1408,30 +1447,30 @@ impl R2rmlScanOperator {
         pattern_scan_filters(&self.pattern, triples_map)
     }
 
-    /// The distinct IRIs a child window binds this pattern's subject variable
-    /// to, or `None` when they cannot narrow the scan: key pushdown is off, the
-    /// subject is not a variable the child binds, a row leaves it unbound (that
-    /// row joins every produced row), a binding cannot be read as an IRI, or
-    /// there are more than the push cap. A row binding a literal, or a poisoned
-    /// one, joins no produced subject and adds nothing.
-    fn child_subject_iris(
+    /// The distinct IRIs a child window binds `var` to, or `None` when they do
+    /// not say which of the scan's rows can join: the child does not bind
+    /// `var`, a row leaves it unbound (that row joins every produced row), a
+    /// binding cannot be read as an IRI, or there are more than `cap`. A
+    /// poisoned row joins nothing. Nor does a row binding a literal, where
+    /// `var` is this pattern's subject; where it is an object, it can join a
+    /// produced literal, so the IRIs do not say.
+    fn child_iris(
         &self,
+        var: VarId,
         child_schema: &[VarId],
         child_batch: &Batch,
+        cap: usize,
         ctx: &ExecutionContext<'_>,
-    ) -> Option<Vec<Arc<str>>> {
-        if !self.key_pushdown {
-            return None;
-        }
-        let var = self.pattern.subject_var?;
+    ) -> Option<FxHashSet<Arc<str>>> {
         let pos = child_schema.iter().position(|v| *v == var)?;
-        let cap = super::in_pushdown_max();
-        let mut iris: HashSet<Arc<str>> = HashSet::new();
+        let is_subject = self.pattern.subject_var == Some(var);
+        let mut iris: FxHashSet<Arc<str>> = FxHashSet::default();
         for binding in child_batch.column_by_idx(pos)? {
             let iri: Arc<str> = match binding {
                 Binding::Iri(iri) | Binding::IriMatch { iri, .. } => Arc::clone(iri),
                 Binding::Sid { sid, .. } => Arc::from(ctx.decode_sid(sid)?),
-                Binding::Lit { .. } | Binding::EncodedLit { .. } | Binding::Poisoned => continue,
+                Binding::Lit { .. } | Binding::EncodedLit { .. } if is_subject => continue,
+                Binding::Poisoned => continue,
                 _ => return None,
             };
             iris.insert(iri);
@@ -1439,7 +1478,38 @@ impl R2rmlScanOperator {
                 return None;
             }
         }
-        Some(iris.into_iter().collect())
+        Some(iris)
+    }
+
+    /// Which rows of a pass's scans the child window can join, by the IRIs it
+    /// binds the pattern's subject and object to. Empty when key pushdown is
+    /// off.
+    fn join_filter(
+        &self,
+        child_schema: &[VarId],
+        child_batch: &Batch,
+        ctx: &ExecutionContext<'_>,
+    ) -> JoinFilter {
+        if !self.key_pushdown {
+            return JoinFilter::default();
+        }
+        // A window of few IRIs is always worth collecting: its subject keys
+        // are pushed into the scan.
+        let cap = if self.join_filter_pays {
+            usize::MAX
+        } else {
+            super::in_pushdown_max()
+        };
+        let iris = |var: Option<VarId>| {
+            var.and_then(|v| self.child_iris(v, child_schema, child_batch, cap, ctx))
+        };
+        // A star's members are materialized together, so only a single-object
+        // pattern's object is checked on its own.
+        let object = self.pattern.object_var.filter(|_| !self.has_star_members());
+        JoinFilter {
+            subject: iris(self.pattern.subject_var),
+            object: iris(object),
+        }
     }
 
     /// Whether to push child keys into a scan of `cache_key` that would
@@ -1496,6 +1566,7 @@ impl R2rmlScanOperator {
         batches: &[ColumnBatch],
         parent_lookups: &HashMap<LookupCacheKey, ParentIndex>,
         ref_shortcuts: &HashMap<LookupCacheKey, RefShortcut>,
+        join_filter: &JoinFilter,
         ctx: &ExecutionContext<'_>,
     ) -> Result<MaterializedRows> {
         use rayon::prelude::*;
@@ -1514,6 +1585,7 @@ impl R2rmlScanOperator {
                     batch,
                     parent_lookups,
                     ref_shortcuts,
+                    join_filter,
                     &encoder,
                     derive_row_classes,
                 )
@@ -1521,13 +1593,19 @@ impl R2rmlScanOperator {
             .collect::<Result<Vec<_>>>()?;
         let mut rows = Vec::new();
         let mut classes = derive_row_classes.then(Vec::new);
+        let mut filtered = 0;
         for m in per_batch {
             rows.extend(m.rows);
+            filtered += m.filtered;
             if let (Some(all), Some(part)) = (classes.as_mut(), m.classes) {
                 all.extend(part);
             }
         }
-        Ok(MaterializedRows { rows, classes })
+        Ok(MaterializedRows {
+            rows,
+            classes,
+            filtered,
+        })
     }
 
     /// Index the buffered child rows by their join-key values, so the streamed
@@ -1652,9 +1730,7 @@ impl R2rmlScanOperator {
                     }
                     // predicate_filter: only maps that have this predicate.
                     if let Some(ref pred_filter) = self.pattern.predicate_filter {
-                        let has_pred = tm.predicate_object_maps.iter().any(|pom| {
-                            pom.predicate_map.as_constant() == Some(pred_filter.as_str())
-                        });
+                        let has_pred = tm.predicate_object_maps_for(pred_filter).next().is_some();
                         if !has_pred {
                             return false;
                         }
@@ -1776,9 +1852,15 @@ impl R2rmlScanOperator {
             .filter(|v| child_schema.contains(v))
             .collect();
 
-        // #2239: the subjects this child window binds, to narrow each map's scan
-        // to their template keys.
-        let child_subjects = self.child_subject_iris(&child_schema, &child_batch, ctx);
+        // The subjects and objects this child window binds: the rows that can
+        // join it, and (#2239), where the subjects are few enough to push, the
+        // template keys each map's scan is narrowed to.
+        let join_filter = self.join_filter(&child_schema, &child_batch, ctx);
+        let child_subjects: Option<Vec<Arc<str>>> = join_filter
+            .subject
+            .as_ref()
+            .filter(|iris| iris.len() <= super::in_pushdown_max())
+            .map(|iris| iris.iter().cloned().collect());
 
         // The maps this pass reads, each with the subject keys the child
         // window narrows its scan to.
@@ -2270,6 +2352,8 @@ impl R2rmlScanOperator {
             tm_idx: 0,
             window_rows,
             seen,
+            join_filter,
+            filtered: 0,
             emitting: None,
         }))
     }
@@ -2541,6 +2625,10 @@ impl R2rmlScanOperator {
     /// window's scan: one per key, whichever maps read it.
     fn retire_progress(&mut self, ctx: &ExecutionContext<'_>, mut progress: ScanProgress) {
         progress.release_seen(ctx);
+        let collected = progress.join_filter.len();
+        if collected > super::in_pushdown_max() && progress.filtered < collected / 2 {
+            self.join_filter_pays = false;
+        }
         for (key, index) in progress.parents {
             if let ParentIndex::Partial(partial) = index {
                 self.partial_parents.insert(key, partial);
@@ -2740,13 +2828,16 @@ impl R2rmlScanOperator {
             let MaterializedRows {
                 rows: produced,
                 classes: row_classes,
+                filtered,
             } = self.materialize_window(
                 triples_map,
                 &window,
                 &progress.parents,
                 &progress.tms[i].ref_shortcuts,
+                &progress.join_filter,
                 ctx,
             )?;
+            progress.filtered += filtered;
             // View policy: drop rows whose read triples the identity cannot see.
             let produced = match self.policy_gate.as_mut() {
                 Some(gate) => {
@@ -3083,6 +3174,15 @@ fn emit_produced_window(
     Ok(true)
 }
 
+/// The IRI a produced blank node `id` is bound as, `_:{id}`. The one spelling:
+/// [`LiteralEncoder::encode`] binds a blank node by it, and [`JoinFilter`] looks
+/// a produced blank node up among a child window's bindings by it, so the two
+/// cannot drift (a filter that spelled it differently would drop every
+/// blank-node row).
+fn blank_node_iri(id: &str) -> String {
+    format!("_:{id}")
+}
+
 /// Datatype Sids resolved once per scan instead of per literal cell — the
 /// per-cell `encode_iri` was a large share of materialization cost. Shared with
 /// the fused-aggregate operator so its filter/expression eval-var bindings are
@@ -3121,7 +3221,7 @@ impl LiteralEncoder {
         use fluree_vocab::UnresolvedDatatypeConstraint as Udc;
         match term {
             RdfTerm::Iri(iri) => Binding::iri(iri.as_str()),
-            RdfTerm::BlankNode(id) => Binding::iri(format!("_:{id}")),
+            RdfTerm::BlankNode(id) => Binding::iri(blank_node_iri(id)),
             RdfTerm::Literal { value, dtc } => match dtc {
                 Some(Udc::LangTag(lang)) => {
                     Binding::lit_lang(FlakeValue::String(value.clone()), lang.as_ref())
@@ -3313,13 +3413,7 @@ fn topk_required_columns(pattern: &R2rmlPattern, triples_map: &TriplesMap) -> Op
         .map(String::as_str)
         .chain(pattern.star_bindings.iter().map(|(p, _)| p.as_str()));
     for pred in members {
-        let mut poms = triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
-            return None;
-        };
+        let pom = triples_map.sole_predicate_object_map(pred)?;
         match &pom.object_map {
             ObjectMap::Column { column, .. } => columns.push(column.clone()),
             ObjectMap::Template { template, .. } => {
@@ -3462,9 +3556,10 @@ fn temporal_range_literal(
 }
 
 /// The scan filters `pattern` pushes to a scan of `triples_map`'s table: its
-/// FILTER comparisons, scalar constant objects, and a bound subject's template
-/// keys. Every one restates a condition the pattern's consumer enforces, so a
-/// provider may apply them exactly, partly, or not at all.
+/// FILTER comparisons, scalar constant objects, and the template keys of a
+/// constant IRI object and of a bound subject. Every one restates a condition
+/// the pattern's consumer enforces, so a provider may apply them exactly,
+/// partly, or not at all.
 pub(crate) fn pattern_scan_filters(
     pattern: &R2rmlPattern,
     triples_map: &TriplesMap,
@@ -3487,11 +3582,7 @@ pub(crate) fn pattern_scan_filters(
         // one scalar object map backed by exactly one column. Otherwise a row
         // could match via a column we didn't prune on — skip the pushdown and
         // let the in-engine FILTER handle it.
-        let mut matching = triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
-        let (Some(pom), None) = (matching.next(), matching.next()) else {
+        let Some(pom) = triples_map.sole_predicate_object_map(pred_iri) else {
             continue;
         };
         let Some(col) = value_pushdown_column(&pom.object_map) else {
@@ -3516,28 +3607,26 @@ pub(crate) fn pattern_scan_filters(
         });
     }
 
-    // A scalar constant-object equality pushes as a scan filter too
-    // (optimization; the operator enforces correctness). IRI constants are
-    // operator-enforced only — a FK-key pushdown needs template reversal.
-    if let (Some(crate::r2rml::ObjectConstant::Scalar(value)), Some(pred_iri)) = (
+    // A constant object pushes as a scan filter too (optimization; the operator
+    // enforces correctness): a scalar as its column's equality, an IRI through
+    // a reversible template.
+    if let (Some(constant), Some(pred_iri)) = (
         &pattern.object_constant,
         pattern.predicate_filter.as_deref(),
     ) {
-        push_scalar_eq_filter(&mut out, triples_map, pred_iri, value);
+        push_constant_filter(&mut out, triples_map, pred_iri, constant);
     }
 
-    // W4-1 PRIMARY: a scalar constant-object member of a same-subject star
+    // W4-1 PRIMARY: a constant-object member of a same-subject star
     // (`?ol ex:orderLineKey "1"; ?ol ex:order ?ord`) lands in `star_constraints`,
     // not the base `object_constant`, so without this it was enforced ONLY
     // residually — the whole FACT was read and filtered post-scan (the round-3b
-    // point-lookup fanned into a full 120 M-row scan). Push each scalar star
-    // constraint as a scan filter under the same soundness gate, so a constant
-    // key equality prunes the scan even alongside other predicates. IRI/decimal/
-    // double constraints stay operator-enforced only (not pushable here).
+    // point-lookup fanned into a full 120 M-row scan). Push each star constraint
+    // under the same soundness gates, so a constant key equality prunes the scan
+    // even alongside other predicates. Decimal/double constraints stay
+    // operator-enforced only (not pushable here).
     for (pred_iri, constant) in &pattern.star_constraints {
-        if let crate::r2rml::ObjectConstant::Scalar(value) = constant {
-            push_scalar_eq_filter(&mut out, triples_map, pred_iri, value);
-        }
+        push_constant_filter(&mut out, triples_map, pred_iri, constant);
     }
 
     // Bound-subject key pushdown: reverse the subject template against the
@@ -3568,6 +3657,22 @@ pub(crate) fn pattern_scan_filters(
     out
 }
 
+/// Push the scan filters a constant-object equality on `pred_iri` implies: none
+/// for a constant with no exact column form.
+fn push_constant_filter(
+    out: &mut Vec<crate::r2rml::ScanFilter>,
+    triples_map: &TriplesMap,
+    pred_iri: &str,
+    constant: &crate::r2rml::ObjectConstant,
+) {
+    use crate::r2rml::ObjectConstant;
+    match constant {
+        ObjectConstant::Scalar(value) => push_scalar_eq_filter(out, triples_map, pred_iri, value),
+        ObjectConstant::Iri(iri) => push_iri_template_filter(out, triples_map, pred_iri, iri),
+        ObjectConstant::Decimal(_) | ObjectConstant::Double(_) => {}
+    }
+}
+
 /// Push an `Eq` scan filter for a scalar constant-object equality on `pred_iri`,
 /// applying the [`coerce_scalar_for_pushdown`] soundness gate. Shared by the base
 /// `object_constant` (single-predicate `?s pred const`) and the `star_constraints`
@@ -3582,11 +3687,7 @@ fn push_scalar_eq_filter(
     pred_iri: &str,
     value: &crate::r2rml::ScanValue,
 ) {
-    let mut matching = triples_map
-        .predicate_object_maps
-        .iter()
-        .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
-    let (Some(pom), None) = (matching.next(), matching.next()) else {
+    let Some(pom) = triples_map.sole_predicate_object_map(pred_iri) else {
         return;
     };
     let Some(col) = value_pushdown_column(&pom.object_map) else {
@@ -3599,6 +3700,55 @@ fn push_scalar_eq_filter(
             value: v,
         });
     }
+}
+
+/// Push the `Eq` scan filters an IRI constant-object equality (`?s <pred> <iri>`)
+/// implies where `pred`'s one object map mints IRIs from a template: the
+/// constant reversed through it ([`reverse_subject_template`]) gives the raw
+/// text each column the template names must hold, and a row holding another
+/// value mints another IRI.
+///
+/// Sound for a constant the template does not mint, too. `.../042` reverses
+/// to `042` and an integer column reads it as 42; the rows of 42 come back,
+/// and the operator, which compares the minted IRI on every row, drops them.
+/// The scan types each `ScanValue::TemplateKey` against the table's schema, and
+/// a template that does not reverse unambiguously, or a column type with no
+/// exact reading of the text, pushes nothing, as for a bound subject's key.
+///
+/// Like [`push_scalar_eq_filter`], it pushes only for a predicate that maps to
+/// exactly one object map (a row could otherwise match through another), and not
+/// for `rdf:type`, whose objects also come from `rr:class`.
+fn push_iri_template_filter(
+    out: &mut Vec<crate::r2rml::ScanFilter>,
+    triples_map: &TriplesMap,
+    pred_iri: &str,
+    iri: &str,
+) {
+    if pred_iri == fluree_vocab::rdf::TYPE {
+        return;
+    }
+    let Some(pom) = triples_map.sole_predicate_object_map(pred_iri) else {
+        return;
+    };
+    let ObjectMap::Template {
+        template,
+        term_type: TermType::Iri,
+        ..
+    } = &pom.object_map
+    else {
+        return;
+    };
+    let Some(keys) = reverse_subject_template(template, iri) else {
+        return;
+    };
+    out.extend(
+        keys.into_iter()
+            .map(|(column, raw)| crate::r2rml::ScanFilter {
+                column,
+                op: crate::r2rml::ScanCmpOp::Eq,
+                value: crate::r2rml::ScanValue::TemplateKey(raw),
+            }),
+    );
 }
 
 /// The objects one predicate-object map gives a table row: none or one, or for a
@@ -3650,7 +3800,7 @@ fn materialize_pom_object<'a>(
         // canonical (parent-aligned) order, so zip it with the SAME canonical parent
         // columns; `build_ref_shortcut` only fires for a single-column FK, so this is
         // one pair. Byte-identical to the scan path for a matched row (same template
-        // + `iri_escape`; the join guarantees the child FK value equals the parent
+        // + escape; the join guarantees the child FK value equals the parent
         // key), differing only for a dangling FK (a templated IRI instead of no
         // triple — the intended browse relaxation). Every placeholder is a join
         // column, so all the parent rows of a key mint this one subject.
@@ -3842,11 +3992,7 @@ fn row_passes_star_constraints(
 ) -> Result<bool> {
     for ((pred, required), canon) in pattern.star_constraints.iter().zip(star_constraint_canon) {
         let mut matched = false;
-        for pom in triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|p| p.predicate_map.as_constant() == Some(pred.as_str()))
-        {
+        for pom in triples_map.predicate_object_maps_for(pred) {
             let objects = materialize_pom_object(
                 pom,
                 iceberg_batch,
@@ -3880,6 +4026,8 @@ struct MaterializedRows {
     rows: Vec<Vec<(VarId, Binding)>>,
     /// Parallel to `rows` when requested.
     classes: Option<Vec<Vec<String>>>,
+    /// Rows the [`JoinFilter`] dropped.
+    filtered: usize,
 }
 
 /// Test/convenience form of [`materialize_batch_rows`] without row classes.
@@ -3898,6 +4046,7 @@ fn materialize_batch(
         iceberg_batch,
         parent_lookups,
         ref_shortcuts,
+        &JoinFilter::default(),
         encoder,
         false,
     )
@@ -3911,6 +4060,7 @@ fn materialize_batch_rows(
     iceberg_batch: &ColumnBatch,
     parent_lookups: &HashMap<LookupCacheKey, ParentIndex>,
     ref_shortcuts: &HashMap<LookupCacheKey, RefShortcut>,
+    join_filter: &JoinFilter,
     encoder: &LiteralEncoder,
     derive_row_classes: bool,
 ) -> Result<MaterializedRows> {
@@ -3928,15 +4078,17 @@ fn materialize_batch_rows(
 
     let mut produced: Vec<Vec<(VarId, Binding)>> = Vec::new();
     let mut row_classes: Option<Vec<Vec<String>>> = derive_row_classes.then(Vec::new);
+    let mut filtered = 0;
     for table_row_idx in 0..iceberg_batch.num_rows {
         let before = produced.len();
-        materialize_row(
+        filtered += materialize_row(
             pattern,
             triples_map,
             iceberg_batch,
             table_row_idx,
             parent_lookups,
             ref_shortcuts,
+            join_filter,
             encoder,
             object_constant_canon.as_deref(),
             &star_constraint_canon,
@@ -3958,6 +4110,7 @@ fn materialize_batch_rows(
     Ok(MaterializedRows {
         rows: produced,
         classes: row_classes,
+        filtered,
     })
 }
 
@@ -4020,9 +4173,7 @@ fn row_output_bound(
     };
     let objects_of = |pred: &str| -> usize {
         triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred))
+            .predicate_object_maps_for(pred)
             .map(objects)
             .sum()
     };
@@ -4114,6 +4265,8 @@ fn cut_window_by_output(
 /// Materialize one table row of `triples_map` into produced assignments,
 /// appending to `produced`. Split out of the batch loop so callers can attribute
 /// the rows a table row produced (e.g. to pair them with that row's classes).
+/// Returns how many rows `join_filter` dropped: the table row itself, or single
+/// objects of it.
 #[allow(clippy::too_many_arguments)]
 fn materialize_row(
     pattern: &R2rmlPattern,
@@ -4122,18 +4275,19 @@ fn materialize_row(
     table_row_idx: usize,
     parent_lookups: &HashMap<LookupCacheKey, ParentIndex>,
     ref_shortcuts: &HashMap<LookupCacheKey, RefShortcut>,
+    join_filter: &JoinFilter,
     encoder: &LiteralEncoder,
     object_constant_canon: Option<&str>,
     star_constraint_canon: &[Option<String>],
     produced: &mut Vec<Vec<(VarId, Binding)>>,
-) -> Result<()> {
+) -> Result<usize> {
     let subject_term = match materialize_subject_from_batch(
         &triples_map.subject_map,
         iceberg_batch,
         table_row_idx,
     )? {
         Some(t) => t,
-        None => return Ok(()),
+        None => return Ok(0),
     };
 
     // Bound-subject filter (`<store/5> <pred> ?o`): keep only rows whose
@@ -4141,8 +4295,11 @@ fn materialize_row(
     // enforced regardless of any scan pushdown.
     if let Some(want) = pattern.subject_constant.as_deref() {
         if !subject_term_matches_iri(&subject_term, want) {
-            return Ok(());
+            return Ok(0);
         }
+    }
+    if JoinFilter::rules_out(join_filter.subject.as_ref(), &subject_term) {
+        return Ok(1);
     }
     let subject_binding = encoder.encode(&subject_term);
 
@@ -4167,11 +4324,7 @@ fn materialize_row(
         let mut row_ok = true;
         for (var, pred) in &members {
             let mut vals: Vec<Binding> = Vec::new();
-            for pom in triples_map
-                .predicate_object_maps
-                .iter()
-                .filter(|p| p.predicate_map.as_constant() == Some(*pred))
-            {
+            for pom in triples_map.predicate_object_maps_for(pred) {
                 // A RefObjectMap whose key matches several parent subjects gives
                 // one value each; the cross product below pairs them with the
                 // other members' values, as the graph's per-subject join does.
@@ -4208,7 +4361,7 @@ fn materialize_row(
             row_ok = false;
         }
         if !row_ok {
-            return Ok(());
+            return Ok(0);
         }
 
         // Seed row: the subject binding, or empty for a constant subject.
@@ -4237,7 +4390,7 @@ fn materialize_row(
             }
         }
         produced.extend(rows);
-        return Ok(());
+        return Ok(0);
     }
 
     let Some(obj_var) = pattern.object_var else {
@@ -4276,7 +4429,7 @@ fn materialize_row(
                     None => Vec::new(),
                 });
             }
-            return Ok(());
+            return Ok(0);
         }
         // Pure subject-only pattern. A plain `?s a ex:Class` scan (constrained
         // by `class_filter`) emits the subject alone. A projected `?s a ?type`
@@ -4303,7 +4456,7 @@ fn materialize_row(
                 });
             }
         }
-        return Ok(());
+        return Ok(0);
     };
 
     // W4-1b: a folded crawl wildcard carries const-object members as
@@ -4324,9 +4477,10 @@ fn materialize_row(
             star_constraint_canon,
         )?
     {
-        return Ok(());
+        return Ok(0);
     }
 
+    let mut filtered = 0;
     for pom in triples_map.predicate_object_maps.iter().filter(|pom| {
         pattern
             .predicate_filter
@@ -4369,6 +4523,10 @@ fn materialize_row(
         // subjects joins each (#1583). The last row takes the predicate binding,
         // so a single object costs no clone.
         for (i, t) in objects.iter().enumerate() {
+            if JoinFilter::rules_out(join_filter.object.as_ref(), t) {
+                filtered += 1;
+                continue;
+            }
             let object_binding = encoder.encode(t);
             // Build the (subject?, predicate?, object) prefix once. Capacity
             // accounts for the extra type slot (a fused browse crawl also
@@ -4444,7 +4602,7 @@ fn materialize_row(
             }
         }
     }
-    Ok(())
+    Ok(filtered)
 }
 
 /// Read a parent table's whole `stream` into a lookup, folding each batch in as
@@ -6250,6 +6408,195 @@ mod tests {
                     ("http://ex/person/4".to_string(), 4),
                 ]
             );
+        }
+
+        /// A table of `rows` rows, `ID` 1 up, for the [`JoinFilter`] tests; the
+        /// filters a scan is given are not applied.
+        #[derive(Debug)]
+        struct Wide {
+            rows: i64,
+        }
+        #[async_trait::async_trait]
+        impl R2rmlTableProvider for Wide {
+            async fn scan_table(
+                &self,
+                _graph_source_id: &str,
+                _table_name: &str,
+                _projection: &[String],
+                _filters: &[ScanFilter],
+                _topk: Option<&crate::r2rml::ScanTopK>,
+                _as_of_t: Option<i64>,
+            ) -> Result<ColumnBatchStream> {
+                let field = FieldInfo {
+                    name: "ID".to_string(),
+                    field_type: FieldType::Int64,
+                    nullable: false,
+                    field_id: 1,
+                };
+                let schema = Arc::new(BatchSchema::new(vec![field]));
+                let ids = Column::Int64((1..=self.rows).map(Some).collect());
+                let batch = ColumnBatch::new(schema, vec![ids]).unwrap();
+                Ok(Box::pin(futures::stream::once(async move { Ok(batch) })))
+            }
+        }
+
+        /// What [`joined`] saw: the output rows, the most rows one window
+        /// materialized, and whether later windows would still collect a
+        /// filter.
+        struct Joined {
+            rows: Vec<String>,
+            most_materialized: usize,
+            still_pays: bool,
+        }
+
+        /// Scan `?s ex:ref ?o` (`http://ex/s/{ID}` to the IRI `http://ex/o/{ID}`)
+        /// over `table_rows` rows, under one child window binding `var`.
+        fn joined(var: VarId, child: Vec<Binding>, table_rows: i64, key_pushdown: bool) -> Joined {
+            joined_as(TermType::Iri, var, child, table_rows, key_pushdown)
+        }
+
+        /// The binding a child row gives `kind` (`s` or `o`) of row `id` in a
+        /// [`joined_as`] scan minting `term_type`: an IRI, or a blank node
+        /// bound as the IRI `_:{id}`.
+        fn bound(term_type: TermType, kind: &str, id: i64) -> Binding {
+            match term_type {
+                TermType::BlankNode => Binding::iri(format!("_:{kind}{id}")),
+                _ => Binding::iri(format!("http://ex/{kind}/{id}")),
+            }
+        }
+
+        /// [`joined`], minting the subject and the object as `term_type`: for
+        /// a blank node, from the templates `s{ID}` and `o{ID}`.
+        fn joined_as(
+            term_type: TermType,
+            var: VarId,
+            child: Vec<Binding>,
+            table_rows: i64,
+            key_pushdown: bool,
+        ) -> Joined {
+            let snapshot = fluree_db_core::LedgerSnapshot::genesis("test:main");
+            let vars = VarRegistry::new();
+            let provider = Wide { rows: table_rows };
+            let mut ctx = ExecutionContext::new(&snapshot, &vars);
+            ctx.r2rml_table_provider = Some(&provider);
+            let (subject, object) = match term_type {
+                TermType::BlankNode => ("s{ID}", "o{ID}"),
+                _ => ("http://ex/s/{ID}", "http://ex/o/{ID}"),
+            };
+            let mut tm = TriplesMap::new("#Wide", "wide")
+                .with_subject_template(subject)
+                .with_predicate_object(PredicateObjectMap {
+                    predicate_map: PredicateMap::constant("http://ex/ref"),
+                    object_map: ObjectMap::Template {
+                        template: object.to_string(),
+                        columns: vec!["ID".to_string()],
+                        term_type,
+                        datatype: None,
+                        language: None,
+                    },
+                });
+            tm.subject_map.term_type = term_type;
+            let schema: Arc<[VarId]> = Arc::from(vec![var].into_boxed_slice());
+            let child = Batch::new(Arc::clone(&schema), vec![child]).unwrap();
+            let mut replay = BatchReplayOperator::new(schema, vec![child]);
+            futures::executor::block_on(replay.open(&ctx)).unwrap();
+            let pattern = R2rmlPattern::new("gs:main", VarId(0), Some(VarId(1)))
+                .with_predicate("http://ex/ref");
+            let mut op = R2rmlScanOperator::new(Box::new(replay), pattern);
+            op.mapping = Some(Arc::new(CompiledR2rmlMapping::new(vec![tm])));
+            op.key_pushdown = key_pushdown;
+            op.state = OperatorState::Open;
+            let mut rows = Vec::new();
+            while let Some(batch) = futures::executor::block_on(op.next_batch(&ctx)).unwrap() {
+                for row in 0..batch.len() {
+                    let cell = |v| format!("{:?}", batch.column(v).unwrap()[row]);
+                    rows.push(format!("{} {}", cell(VarId(0)), cell(VarId(1))));
+                }
+            }
+            rows.sort();
+            Joined {
+                rows,
+                most_materialized: op.max_window_produced,
+                still_pays: op.join_filter_pays,
+            }
+        }
+
+        /// A child window of more IRIs than a key push carries still drops the
+        /// rows it cannot join before they are built, whichever of the subject
+        /// and the object it binds, and whether the map mints IRIs or blank
+        /// nodes (bound as the IRI `_:{id}`, which the filter looks up as the
+        /// encoder binds it); the answer is the unfiltered scan's.
+        #[test]
+        fn rows_no_child_row_can_join_are_not_materialized() {
+            let past_cap = crate::r2rml::in_pushdown_max() as i64 + 500;
+            for term_type in [TermType::Iri, TermType::BlankNode] {
+                for (var, kind) in [(VarId(0), "s"), (VarId(1), "o")] {
+                    let case = format!("{term_type:?} {kind}");
+                    // Every third IRI is one the table does not hold, and one
+                    // repeats.
+                    let child = || -> Vec<Binding> {
+                        (1..=past_cap)
+                            .map(|i| bound(term_type, kind, i * 3))
+                            .chain([bound(term_type, kind, 3)])
+                            .collect()
+                    };
+                    let on = joined_as(term_type, var, child(), past_cap * 2, true);
+                    let off = joined_as(term_type, var, child(), past_cap * 2, false);
+                    let held = (past_cap * 2 / 3) as usize;
+                    assert_eq!(on.rows, off.rows, "{case}");
+                    assert_eq!(on.rows.len(), held + 1, "{case}: one child row repeats");
+                    assert_eq!(on.most_materialized, held, "{case}");
+                    assert_eq!(off.most_materialized, past_cap as usize * 2, "{case}");
+                    assert!(on.still_pays, "{case}: it dropped two rows in three");
+                }
+            }
+        }
+
+        /// The filter says nothing where a child row can join a row outside
+        /// it: an unbound row joins every row, and a literal object can join a
+        /// literal. A literal or poisoned subject joins none, and drops none.
+        #[test]
+        fn a_child_that_joins_beyond_its_iris_filters_nothing() {
+            let iri = |kind: &str| Binding::iri(format!("http://ex/{kind}/2"));
+            let lit = || {
+                Binding::lit(
+                    fluree_db_core::FlakeValue::Long(3),
+                    fluree_db_core::Sid::new(2, "long"),
+                )
+            };
+            for (var, kind, other, materialized, rows) in [
+                (VarId(0), "s", Binding::Unbound, 10, 11),
+                (VarId(1), "o", Binding::Unbound, 10, 11),
+                (VarId(1), "o", lit(), 10, 1),
+                (VarId(0), "s", lit(), 1, 1),
+                (VarId(0), "s", Binding::Poisoned, 1, 1),
+                (VarId(1), "o", Binding::Poisoned, 1, 1),
+            ] {
+                let child = vec![iri(kind), other.clone()];
+                let on = joined(var, child.clone(), 10, true);
+                let off = joined(var, child, 10, false);
+                assert_eq!(on.rows, off.rows, "{kind} {other:?}");
+                assert_eq!(on.rows.len(), rows, "{kind} {other:?}");
+                assert_eq!(on.most_materialized, materialized, "{kind} {other:?}");
+            }
+        }
+
+        /// A window whose join keeps its rows stops later windows from paying
+        /// to collect a filter; one few enough to push never does.
+        #[test]
+        fn a_join_that_keeps_its_rows_stops_collecting_filters() {
+            let past_cap = crate::r2rml::in_pushdown_max() as i64 + 1;
+            let child = |n: i64| -> Vec<Binding> {
+                (1..=n)
+                    .map(|i| Binding::iri(format!("http://ex/s/{i}")))
+                    .collect()
+            };
+            let all = joined(VarId(0), child(past_cap), past_cap, true);
+            assert_eq!(all.rows.len(), past_cap as usize);
+            assert!(!all.still_pays);
+            let few = joined(VarId(0), child(5), 5, true);
+            assert_eq!(few.rows.len(), 5);
+            assert!(few.still_pays);
         }
 
         /// When no subject the child binds is one the map's template produces,
@@ -8290,6 +8637,118 @@ mod tests {
             .expect("the folded key equality must now push a scan filter");
         assert!(matches!(key.op, ScanCmpOp::Eq));
         assert_eq!(key.value, ScanValue::Int(1));
+    }
+
+    /// An IRI constant on a template object pushes the template's columns: the
+    /// star member `?t ex:ofAccount <…/account/4242>` (and the same as a
+    /// standalone constant object) reads only the rows whose `ACCT_ID` is 4242.
+    /// The constant stays a residual filter, and nothing is pushed where the
+    /// template is not reversible, the constant does not match it, two object
+    /// maps supply the predicate, or the predicate is `rdf:type`.
+    #[test]
+    fn an_iri_constant_on_a_template_object_pushes_its_columns() {
+        use crate::r2rml::{ObjectConstant, ScanCmpOp, ScanValue};
+        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
+
+        let template = |pred: &str, template: &str, columns: &[&str]| PredicateObjectMap {
+            predicate_map: PredicateMap::constant(pred),
+            object_map: ObjectMap::template(
+                template,
+                columns.iter().map(|c| (*c).to_string()).collect(),
+            ),
+        };
+        const OF: &str = "http://ex/ofAccount";
+        const ACCT: &str = "http://ex/account/{ACCT_ID}";
+        let pushed = |pom: Vec<PredicateObjectMap>, pred: &str, iri: &str, star: bool| {
+            let mut tm = TriplesMap::new("#Txn", "TXN").with_subject_template("http://ex/t/{ID}");
+            for p in pom {
+                tm = tm.with_predicate_object(p);
+            }
+            let mut pattern = R2rmlPattern::new("gs:main", VarId(0), Some(VarId(1)));
+            let constant = ObjectConstant::Iri(iri.to_string());
+            if star {
+                pattern.predicate_filter = Some("http://ex/amount".to_string());
+                pattern.star_constraints = vec![(pred.to_string(), constant)];
+            } else {
+                pattern.object_var = None;
+                pattern.predicate_filter = Some(pred.to_string());
+                pattern.object_constant = Some(constant);
+            }
+            assert!(topk_residual_filter_present(&pattern));
+            pattern_scan_filters(&pattern, &tm)
+        };
+        let key = |filters: &[crate::r2rml::ScanFilter], column: &str| {
+            filters
+                .iter()
+                .find(|f| f.column == column)
+                .map(|f| (f.op, f.value.clone()))
+        };
+        let want = |raw: &str| Some((ScanCmpOp::Eq, ScanValue::TemplateKey(raw.to_string())));
+
+        for star in [false, true] {
+            let filters = pushed(
+                vec![template(OF, ACCT, &["ACCT_ID"])],
+                OF,
+                "http://ex/account/4242",
+                star,
+            );
+            assert_eq!(key(&filters, "ACCT_ID"), want("4242"), "star={star}");
+
+            // A composite template pushes one equality per column.
+            let filters = pushed(
+                vec![template(OF, "http://ex/ca/{C}/{A}", &["C", "A"])],
+                OF,
+                "http://ex/ca/7/4242",
+                star,
+            );
+            assert_eq!(key(&filters, "C"), want("7"), "star={star}");
+            assert_eq!(key(&filters, "A"), want("4242"), "star={star}");
+
+            for (pom, pred, iri) in [
+                // The constant is not an IRI the template mints.
+                (
+                    vec![template(OF, ACCT, &["ACCT_ID"])],
+                    OF,
+                    "http://ex/other/4242",
+                ),
+                // Not unambiguously reversible: adjacent placeholders.
+                (
+                    vec![template(OF, "http://ex/a/{C}{A}", &["C", "A"])],
+                    OF,
+                    "http://ex/a/74242",
+                ),
+                // Two object maps for the predicate: a row could match either.
+                (
+                    vec![
+                        template(OF, ACCT, &["ACCT_ID"]),
+                        template(OF, "http://ex/account/alt/{ALT}", &["ALT"]),
+                    ],
+                    OF,
+                    "http://ex/account/4242",
+                ),
+                // `rdf:type` objects also come from `rr:class`.
+                (
+                    vec![template(
+                        fluree_vocab::rdf::TYPE,
+                        "http://ex/T/{ACCT_ID}",
+                        &["ACCT_ID"],
+                    )],
+                    fluree_vocab::rdf::TYPE,
+                    "http://ex/T/4242",
+                ),
+            ] {
+                let filters = pushed(pom, pred, iri, star);
+                assert!(filters.is_empty(), "star={star} {pred} {iri}: {filters:?}");
+            }
+        }
+        // A column object is not a template: nothing is pushed for an IRI constant.
+        let filters = pushed(
+            vec![pom(OF, "ACCT_ID")],
+            OF,
+            "http://ex/account/4242",
+            false,
+        );
+        assert!(filters.is_empty(), "{filters:?}");
     }
 
     #[test]
