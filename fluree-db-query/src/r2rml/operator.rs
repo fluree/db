@@ -515,7 +515,7 @@ fn parent_memo_total_cap_rows() -> usize {
 /// true-wildcard scan: it skips the parent-table existence check, so a
 /// present-but-dangling FK renders a templated IRI instead of yielding no triple.
 /// A matched (non-dangling) FK renders a byte-identical IRI to the parent-scan
-/// path — same template, same `iri_escape`, and the join guarantees the child FK
+/// path — same template, same escape, and the join guarantees the child FK
 /// value equals the parent key. Child-agnostic (holds only the parent template),
 /// so two FKs from one child to the SAME parent share a [`LookupCacheKey`]
 /// without colliding: each resolves its own FK value at materialize time.
@@ -3818,7 +3818,7 @@ fn materialize_pom_object<'a>(
         // canonical (parent-aligned) order, so zip it with the SAME canonical parent
         // columns; `build_ref_shortcut` only fires for a single-column FK, so this is
         // one pair. Byte-identical to the scan path for a matched row (same template
-        // + `iri_escape`; the join guarantees the child FK value equals the parent
+        // + escape; the join guarantees the child FK value equals the parent
         // key), differing only for a dangling FK (a templated IRI instead of no
         // triple — the intended browse relaxation). Every placeholder is a join
         // column, so all the parent rows of a key mint this one subject.
