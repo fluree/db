@@ -997,8 +997,7 @@ impl JoinFilter {
     fn rules_out(set: Option<&FxHashSet<Arc<str>>>, term: &RdfTerm) -> bool {
         set.is_some_and(|set| match term {
             RdfTerm::Iri(iri) => !set.contains(iri.as_str()),
-            // Bound as the IRI `_:id` (see `LiteralEncoder::encode`).
-            RdfTerm::BlankNode(id) => !set.contains(format!("_:{id}").as_str()),
+            RdfTerm::BlankNode(id) => !set.contains(blank_node_iri(id).as_str()),
             // The child binds the variable to IRIs only.
             RdfTerm::Literal { .. } => true,
         })
@@ -3175,6 +3174,15 @@ fn emit_produced_window(
     Ok(true)
 }
 
+/// The IRI a produced blank node `id` is bound as, `_:{id}`. The one spelling:
+/// [`LiteralEncoder::encode`] binds a blank node by it, and [`JoinFilter`] looks
+/// a produced blank node up among a child window's bindings by it, so the two
+/// cannot drift (a filter that spelled it differently would drop every
+/// blank-node row).
+fn blank_node_iri(id: &str) -> String {
+    format!("_:{id}")
+}
+
 /// Datatype Sids resolved once per scan instead of per literal cell — the
 /// per-cell `encode_iri` was a large share of materialization cost. Shared with
 /// the fused-aggregate operator so its filter/expression eval-var bindings are
@@ -3213,7 +3221,7 @@ impl LiteralEncoder {
         use fluree_vocab::UnresolvedDatatypeConstraint as Udc;
         match term {
             RdfTerm::Iri(iri) => Binding::iri(iri.as_str()),
-            RdfTerm::BlankNode(id) => Binding::iri(format!("_:{id}")),
+            RdfTerm::BlankNode(id) => Binding::iri(blank_node_iri(id)),
             RdfTerm::Literal { value, dtc } => match dtc {
                 Some(Udc::LangTag(lang)) => {
                     Binding::lit_lang(FlakeValue::String(value.clone()), lang.as_ref())
@@ -6444,17 +6452,50 @@ mod tests {
         /// Scan `?s ex:ref ?o` (`http://ex/s/{ID}` to the IRI `http://ex/o/{ID}`)
         /// over `table_rows` rows, under one child window binding `var`.
         fn joined(var: VarId, child: Vec<Binding>, table_rows: i64, key_pushdown: bool) -> Joined {
+            joined_as(TermType::Iri, var, child, table_rows, key_pushdown)
+        }
+
+        /// The binding a child row gives `kind` (`s` or `o`) of row `id` in a
+        /// [`joined_as`] scan minting `term_type`: an IRI, or a blank node
+        /// bound as the IRI `_:{id}`.
+        fn bound(term_type: TermType, kind: &str, id: i64) -> Binding {
+            match term_type {
+                TermType::BlankNode => Binding::iri(format!("_:{kind}{id}")),
+                _ => Binding::iri(format!("http://ex/{kind}/{id}")),
+            }
+        }
+
+        /// [`joined`], minting the subject and the object as `term_type`: for
+        /// a blank node, from the templates `s{ID}` and `o{ID}`.
+        fn joined_as(
+            term_type: TermType,
+            var: VarId,
+            child: Vec<Binding>,
+            table_rows: i64,
+            key_pushdown: bool,
+        ) -> Joined {
             let snapshot = fluree_db_core::LedgerSnapshot::genesis("test:main");
             let vars = VarRegistry::new();
             let provider = Wide { rows: table_rows };
             let mut ctx = ExecutionContext::new(&snapshot, &vars);
             ctx.r2rml_table_provider = Some(&provider);
-            let tm = TriplesMap::new("#Wide", "wide")
-                .with_subject_template("http://ex/s/{ID}")
+            let (subject, object) = match term_type {
+                TermType::BlankNode => ("s{ID}", "o{ID}"),
+                _ => ("http://ex/s/{ID}", "http://ex/o/{ID}"),
+            };
+            let mut tm = TriplesMap::new("#Wide", "wide")
+                .with_subject_template(subject)
                 .with_predicate_object(PredicateObjectMap {
                     predicate_map: PredicateMap::constant("http://ex/ref"),
-                    object_map: ObjectMap::template("http://ex/o/{ID}", vec!["ID".to_string()]),
+                    object_map: ObjectMap::Template {
+                        template: object.to_string(),
+                        columns: vec!["ID".to_string()],
+                        term_type,
+                        datatype: None,
+                        language: None,
+                    },
                 });
+            tm.subject_map.term_type = term_type;
             let schema: Arc<[VarId]> = Arc::from(vec![var].into_boxed_slice());
             let child = Batch::new(Arc::clone(&schema), vec![child]).unwrap();
             let mut replay = BatchReplayOperator::new(schema, vec![child]);
@@ -6482,27 +6523,32 @@ mod tests {
 
         /// A child window of more IRIs than a key push carries still drops the
         /// rows it cannot join before they are built, whichever of the subject
-        /// and the object it binds; the answer is the unfiltered scan's.
+        /// and the object it binds, and whether the map mints IRIs or blank
+        /// nodes (bound as the IRI `_:{id}`, which the filter looks up as the
+        /// encoder binds it); the answer is the unfiltered scan's.
         #[test]
         fn rows_no_child_row_can_join_are_not_materialized() {
             let past_cap = crate::r2rml::in_pushdown_max() as i64 + 500;
-            for (var, kind) in [(VarId(0), "s"), (VarId(1), "o")] {
-                // Every third IRI is one the table does not hold, and one
-                // repeats.
-                let child = || -> Vec<Binding> {
-                    (1..=past_cap)
-                        .map(|i| Binding::iri(format!("http://ex/{kind}/{}", i * 3)))
-                        .chain([Binding::iri(format!("http://ex/{kind}/3"))])
-                        .collect()
-                };
-                let on = joined(var, child(), past_cap * 2, true);
-                let off = joined(var, child(), past_cap * 2, false);
-                let held = (past_cap * 2 / 3) as usize;
-                assert_eq!(on.rows, off.rows, "{kind}");
-                assert_eq!(on.rows.len(), held + 1, "{kind}: one child row repeats");
-                assert_eq!(on.most_materialized, held, "{kind}");
-                assert_eq!(off.most_materialized, past_cap as usize * 2, "{kind}");
-                assert!(on.still_pays, "{kind}: it dropped two rows in three");
+            for term_type in [TermType::Iri, TermType::BlankNode] {
+                for (var, kind) in [(VarId(0), "s"), (VarId(1), "o")] {
+                    let case = format!("{term_type:?} {kind}");
+                    // Every third IRI is one the table does not hold, and one
+                    // repeats.
+                    let child = || -> Vec<Binding> {
+                        (1..=past_cap)
+                            .map(|i| bound(term_type, kind, i * 3))
+                            .chain([bound(term_type, kind, 3)])
+                            .collect()
+                    };
+                    let on = joined_as(term_type, var, child(), past_cap * 2, true);
+                    let off = joined_as(term_type, var, child(), past_cap * 2, false);
+                    let held = (past_cap * 2 / 3) as usize;
+                    assert_eq!(on.rows, off.rows, "{case}");
+                    assert_eq!(on.rows.len(), held + 1, "{case}: one child row repeats");
+                    assert_eq!(on.most_materialized, held, "{case}");
+                    assert_eq!(off.most_materialized, past_cap as usize * 2, "{case}");
+                    assert!(on.still_pays, "{case}: it dropped two rows in three");
+                }
             }
         }
 
