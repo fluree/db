@@ -905,30 +905,24 @@ impl RemoteLedgerClient {
         sparql: &str,
         accept: &str,
     ) -> Result<bytes::Bytes, RemoteLedgerError> {
-        Ok(self
-            .query_connection_sparql_accept(sparql, accept, &[])
-            .await?
-            .0)
-    }
-
-    /// [`Self::query_connection_sparql_accept_bytes`] with extra request
-    /// headers, returning the response headers too (see
-    /// [`Self::query_sparql_accept`]).
-    pub async fn query_connection_sparql_accept(
-        &self,
-        sparql: &str,
-        accept: &str,
-        extra_headers: &[(&'static str, String)],
-    ) -> Result<(bytes::Bytes, reqwest::header::HeaderMap), RemoteLedgerError> {
         let url = self.op_url_root("query");
-        self.text_accept(
-            &url,
-            "application/sparql-query",
-            RequestBody::Text(sparql),
-            accept,
-            extra_headers,
-        )
-        .await
+        let resp = self
+            .send_raw(
+                reqwest::Method::POST,
+                &url,
+                "application/sparql-query",
+                Some(accept),
+                Some(RequestBody::Text(sparql)),
+            )
+            .await?;
+
+        if resp.status().is_success() {
+            resp.bytes()
+                .await
+                .map_err(|e| RemoteLedgerError::InvalidResponse(e.to_string()))
+        } else {
+            Err(Self::map_error(resp).await)
+        }
     }
 
     async fn text_accept(

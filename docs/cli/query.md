@@ -116,7 +116,12 @@ Alice
 Bob
 ```
 
-Note: on a tracked or remote ledger, and through a local server, `--format csv` (and `--format tsv`) are supported for SPARQL and JSON-LD queries: the CLI asks the server's ledger route for the text. A JSON-LD query with `--at` is refused there, because the server answers a JSON-LD query pinned to a time in JSON only.
+Note: on a tracked or remote ledger, and through a local server, `--format csv` (and `--format tsv`) are supported for SPARQL and JSON-LD queries: the CLI asks the server's ledger route for the text. With `--at` they are refused before a request is sent, since the server answers no query pinned to a time in CSV or TSV. The server also answers `406`, which the command reports as its error, on the lanes of that route that serve neither:
+
+- a SPARQL query with its own `FROM` / `FROM NAMED`;
+- a JSON-LD query with a history range (`to`), `fromNamed`, a `from` list, or a `from` object that names a graph, an alias or a time;
+- a query run under an identity or a policy (policy headers on a SPARQL query, an identity or policy class in a JSON-LD query's `opts`);
+- a query on a mapped graph source.
 
 With `--track` (or `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`), CSV and TSV are written to stdout exactly as without it, and the tally goes to the stderr footer, locally and against a server:
 

@@ -153,11 +153,13 @@ fn format_tally_suffix(
     }
 }
 
-/// What a tracked query reported, whichever form it came back in: the tracked
-/// response (local), its JSON envelope (remote JSON), the tally beside a text
-/// answer (local TSV/CSV), or the `x-fdb-*` headers (remote TSV/CSV).
+/// What a tracked query reports beside its result, whichever form it came
+/// back in: the tracked response (local), its JSON envelope (remote JSON), the
+/// tally beside a text answer (local TSV/CSV), or the `x-fdb-*` headers
+/// (remote TSV/CSV). Its footer suffix carries the metrics asked for and, for
+/// a capped reasoning run, a note that the answer may be incomplete.
 #[derive(Debug, Default)]
-struct CliTally {
+struct Tally {
     fuel: Option<f64>,
     time: Option<String>,
     policy: Option<std::collections::HashMap<String, fluree_db_api::PolicyStats>>,
@@ -165,7 +167,7 @@ struct CliTally {
     reasoning: Option<fluree_db_api::ReasoningTally>,
 }
 
-impl CliTally {
+impl Tally {
     fn from_tally(tally: Option<&fluree_db_api::TrackingTally>) -> Self {
         let Some(tally) = tally else {
             return Self::default();
@@ -179,30 +181,38 @@ impl CliTally {
         }
     }
 
-    fn from_response(response: &fluree_db_api::TrackedQueryResponse) -> Self {
-        Self {
-            fuel: response.fuel,
-            time: response.time.clone(),
-            policy: response.policy.clone(),
-            enforcement: response.policy_enforcement.clone(),
-            reasoning: response.reasoning.clone(),
-        }
+    /// Split an in-process tracked response into its result and tally.
+    fn from_response(response: fluree_db_api::TrackedQueryResponse) -> (serde_json::Value, Self) {
+        (
+            response.result,
+            Self {
+                fuel: response.fuel,
+                time: response.time,
+                policy: response.policy,
+                enforcement: response.policy_enforcement,
+                reasoning: response.reasoning,
+            },
+        )
     }
 
-    /// The tally of a tracked response's JSON envelope
-    /// (`{status, result, time, fuel, policy, ...}`).
-    fn from_envelope(envelope: &serde_json::Value) -> Self {
-        let field = |name: &str| envelope.get(name).cloned();
-        Self {
-            fuel: envelope.get("fuel").and_then(serde_json::Value::as_f64),
-            time: envelope
-                .get("time")
-                .and_then(serde_json::Value::as_str)
-                .map(String::from),
+    /// Split a server's tracked response envelope (`{status, result, time,
+    /// fuel, policy, policy_enforcement, reasoning}`) into its result and
+    /// tally.
+    fn from_envelope(mut envelope: serde_json::Value) -> (serde_json::Value, Self) {
+        let mut field = |name: &str| {
+            envelope
+                .as_object_mut()
+                .and_then(|object| object.remove(name))
+        };
+        let result = field("result").unwrap_or(serde_json::Value::Null);
+        let tally = Self {
+            fuel: field("fuel").and_then(|v| v.as_f64()),
+            time: field("time").and_then(|v| v.as_str().map(String::from)),
             policy: field("policy").and_then(|v| serde_json::from_value(v).ok()),
             enforcement: field("policy_enforcement").and_then(|v| serde_json::from_value(v).ok()),
             reasoning: field("reasoning").and_then(|v| serde_json::from_value(v).ok()),
-        }
+        };
+        (result, tally)
     }
 
     /// The tally a text answer's `x-fdb-*` response headers carry: fuel and
@@ -769,17 +779,19 @@ pub async fn run(
                 } else {
                     "text/csv"
                 };
+                // No route answers a query pinned to a time in CSV or TSV:
+                // a JSON-LD one is answered in JSON only, and a SPARQL one
+                // in JSON, SPARQL Results XML or a graph format.
+                if at.is_some() {
+                    return Err(CliError::Usage(
+                        "--format tsv/csv with --at is not supported on remote ledgers: \
+                         the server answers no query pinned to a time in CSV or TSV"
+                            .to_string(),
+                    ));
+                }
                 let timer = Instant::now();
-                let bytes = match (query_format, at) {
-                    (detect::QueryFormat::JsonLd, Some(_)) => {
-                        return Err(CliError::Usage(
-                            "--format tsv/csv with --at is not supported for JSON-LD queries \
-                             on remote ledgers: the server answers a JSON-LD query pinned to \
-                             a time in JSON only"
-                                .to_string(),
-                        ));
-                    }
-                    (detect::QueryFormat::JsonLd, None) => {
+                let bytes = match query_format {
+                    detect::QueryFormat::JsonLd => {
                         let json_query: serde_json::Value = serde_json::from_str(&content)?;
                         client
                             .query_jsonld_accept(
@@ -790,34 +802,7 @@ pub async fn run(
                             )
                             .await?
                     }
-                    (detect::QueryFormat::Sparql, Some(at_str)) => {
-                        if fluree_db_api::sparql_has_dataset_clause(&content) {
-                            return Err(CliError::Usage(
-                                "SPARQL query already contains FROM/FROM NAMED; \
-                                 for remote time travel, encode time travel in the FROM IRI \
-                                 (e.g., FROM <ledger@t:1>) instead of using --at"
-                                    .to_string(),
-                            ));
-                        }
-                        let spec = parse_time_spec(at_str)?;
-                        let suffix = time_spec_to_suffix(&spec);
-                        let from_iri =
-                            attach_time_suffix_preserving_fragment(&remote_alias, &suffix);
-                        let injected =
-                            inject_sparql_from_before_where(&content, &from_iri).ok_or_else(
-                                || {
-                                    CliError::Usage(
-                                        "unable to inject SPARQL FROM clause for remote time travel; \
-                                         please write the query as `SELECT ... WHERE { ... }` or include an explicit FROM"
-                                            .to_string(),
-                                    )
-                                },
-                            )?;
-                        client
-                            .query_connection_sparql_accept(&injected, accept, &tracking_headers)
-                            .await?
-                    }
-                    (detect::QueryFormat::Sparql, None) => {
+                    detect::QueryFormat::Sparql => {
                         client
                             .query_sparql_accept(&remote_alias, &content, accept, &tracking_headers)
                             .await?
@@ -833,7 +818,7 @@ pub async fn run(
                 // A tracked answer's tally rides the `x-fdb-*` headers: the
                 // body is the text an untracked request gets.
                 let tally_suffix = if is_tracked {
-                    CliTally::from_headers(&headers).suffix(tracking_metrics)
+                    Tally::from_headers(&headers).suffix(tracking_metrics)
                 } else {
                     String::new()
                 };
@@ -1019,12 +1004,8 @@ pub async fn run(
             // policy }`. Peel off the result for rendering and capture the
             // tally for the footer.
             let (result, tracked_tally) = if is_tracked {
-                let envelope = result;
-                let inner = envelope
-                    .get("result")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                (inner, Some(CliTally::from_envelope(&envelope)))
+                let (inner, tally) = Tally::from_envelope(result);
+                (inner, Some(tally))
             } else {
                 (result, None)
             };
@@ -1175,8 +1156,7 @@ pub async fn run(
                     let elapsed = timer.elapsed();
                     use std::io::Write;
                     std::io::stdout().write_all(answer.text().as_bytes())?;
-                    let tally_suffix =
-                        CliTally::from_tally(answer.tally()).suffix(tracking_metrics);
+                    let tally_suffix = Tally::from_tally(answer.tally()).suffix(tracking_metrics);
                     eprintln!(
                         "({output_format}, {}{tally_suffix})",
                         format_duration(elapsed)
@@ -1199,11 +1179,11 @@ pub async fn run(
                 // Render the formatted result through the existing output pipeline so
                 // --format {json,typed-json,table} continues to apply.
                 let display_format = json_path_display_format(query_format, output_format);
-                let output =
-                    output::format_result(&response.result, display_format, query_format, None)?;
+                let (result, tally) = Tally::from_response(response);
+                let output = output::format_result(&result, display_format, query_format, None)?;
                 println!("{}", output.text);
 
-                let tally_suffix = CliTally::from_response(&response).suffix(tracking_metrics);
+                let tally_suffix = tally.suffix(tracking_metrics);
                 eprintln!(
                     "({} rows, {}{tally_suffix})",
                     format_count(output.total_rows),

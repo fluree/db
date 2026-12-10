@@ -428,16 +428,29 @@ async fn a_jsonld_csv_query_through_the_server_is_answered_in_csv() {
         "the header and three earners: {rows}"
     );
 
-    let out = fluree(dir.path())
-        .args([
-            "query", "--jsonld", "--format", "csv", "--at", "1", "-e", select,
-        ])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(!out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("not supported for JSON-LD queries on remote ledgers"),
-        "{stderr}"
-    );
+    // No route answers a query pinned to a time in CSV or TSV, in either
+    // language, so both are refused before a request is sent.
+    let sparql = "PREFIX ex: <http://example.org/> SELECT ?n WHERE { ?p ex:name ?n }";
+    for (what, args) in [
+        (
+            "jsonld",
+            [
+                "query", "--jsonld", "--format", "csv", "--at", "1", "-e", select,
+            ],
+        ),
+        (
+            "sparql",
+            [
+                "query", "--sparql", "--format", "csv", "--at", "1", "-e", sparql,
+            ],
+        ),
+    ] {
+        let out = fluree(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{what}: {stderr}");
+        assert!(
+            stderr.contains("--at is not supported on remote ledgers"),
+            "{what}: {stderr}"
+        );
+    }
 }
