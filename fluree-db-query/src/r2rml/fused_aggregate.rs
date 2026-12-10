@@ -30,7 +30,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
 
 use crate::aggregate::NumericAcc;
 use crate::binding::{Batch, Binding, BindingRow};
-use crate::context::ExecutionContext;
+use crate::context::{ExecutionContext, ScopePolicy};
 use crate::error::{QueryError, Result};
 use crate::eval::PreparedBoolExpression;
 use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
@@ -3138,10 +3138,27 @@ impl FusedR2rmlAggregateOperator {
     /// graph source over the same class — has ≥2 distinct ledger_ids and DECLINES,
     /// because the single-source fold would otherwise UNDER-COUNT vs the
     /// `DatasetOperator` union.
+    ///
+    /// Whatever else the dataset holds, a fold over one named member that no
+    /// view policy governs is admitted: its `GRAPH` scope reads that member
+    /// alone, which is what the fold reads.
     fn dataset_is_single_source(&self, ctx: &ExecutionContext<'_>) -> bool {
         let Some(ds) = ctx.dataset else {
             return true; // single-graph GRAPH path
         };
+        // The fold's graph is one named member read unfiltered: its `GRAPH`
+        // scope reads that member alone, so folding the member's rows is what
+        // the scope reads. A governed member is left to the scan, which
+        // applies its policy.
+        if ds.named_graph(&self.graph_iri).is_some()
+            && matches!(
+                ctx.with_active_graph(Arc::clone(&self.graph_iri))
+                    .scope_policy(),
+                ScopePolicy::Unrestricted
+            )
+        {
+            return true;
+        }
         // Key each constituent graph by its full (ledger_id, to_t, policy) view.
         dataset_views_are_single_source(
             ds.default_graphs()
