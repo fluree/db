@@ -522,3 +522,67 @@ async fn a_batched_block_keeps_its_parent_rows_terms() {
     ];
     each_state(&checks).await;
 }
+
+/// A block run once over its parent batch hands each parent row on as it
+/// came in, as the per-row block does: its seed is stamped for the block's
+/// scope, and in a namespace-neutral outer scope (an unindexed primary, or a
+/// default graph merging ledgers) the stamped `IriMatch` and the raw `Sid` it
+/// came from are two terms to a grouping. The same IRI from the block's
+/// branch and from a branch with no block is one group, on both surfaces.
+#[tokio::test]
+async fn a_batched_block_hands_on_its_parent_rows_as_they_came_in() {
+    let grouped = |from: &str| {
+        format!(
+            "PREFIX a: <{A}> PREFIX b: <{B}>
+             SELECT ?x (COUNT(*) AS ?n) {from} FROM NAMED <{BETA}>
+             WHERE {{ {{ VALUES ?x {{ a:b1 }} GRAPH <{BETA}> {{ ?s b:rank ?r }} }}
+                      UNION {{ VALUES ?x {{ a:b1 }} }} }}
+             GROUP BY ?x"
+        )
+    };
+    let one_group = table(&[&["a:b1", "3"]]);
+    each_state(&[
+        (
+            "a parent IRI through a block, beside the default graph",
+            grouped(&format!("FROM <{ALPHA}>")),
+            one_group.clone(),
+        ),
+        (
+            "a parent IRI through a block, beside a default graph merging ledgers",
+            grouped(&format!("FROM <{ALPHA}> FROM <{BETA}>")),
+            one_group,
+        ),
+    ])
+    .await;
+
+    let fluree = seed().await;
+    for indexed in [false, true] {
+        if indexed {
+            build_and_publish_index(&fluree, ALPHA).await;
+            build_and_publish_index(&fluree, BETA).await;
+        }
+        for from in [json!(ALPHA), json!([ALPHA, BETA])] {
+            let x = json!(["values", ["?x", [{"@id": "a:b1"}]]]);
+            let got = fluree
+                .query_from()
+                .jsonld(&json!({
+                    "@context": {"a": A, "b": B},
+                    "from": from,
+                    "fromNamed": [BETA],
+                    "selectDistinct": ["?x"],
+                    "where": [["union",
+                        [x, ["graph", BETA, {"@id": "?s", "b:rank": "?r"}]],
+                        [x]
+                    ]]
+                }))
+                .execute_formatted()
+                .await
+                .expect("JSON-LD union");
+            let rows = got.as_array().map(Vec::len);
+            assert!(
+                rows == Some(1) && got.to_string().contains("a:b1"),
+                "indexed {indexed}, from {from}: one distinct a:b1, got {got}"
+            );
+        }
+    }
+}
