@@ -1201,20 +1201,27 @@ impl GraphDb {
     /// the query itself, so reporting it cannot disclose whether any particular
     /// flake exists. See [`fluree_db_core::PolicyEnforcement`].
     pub fn policy_enforcement(&self) -> Option<fluree_db_core::PolicyEnforcement> {
-        let wrapper = self.policy.as_ref()?.wrapper();
-        if wrapper.is_root() {
-            return None;
-        }
-        Some(fluree_db_core::PolicyEnforcement {
-            enforced: true,
-            // Mirrors the deny path in `policy_builder`: an empty view set with
-            // no permissive default denies every non-schema flake up front, in
-            // `evaluate::allow_view_flake`, before any policy runs.
-            denies_all_data: wrapper.view().restrictions.is_empty() && !wrapper.default_allow(),
-            unevaluable_policies: Vec::new(),
-            undecidable_class_maps: Vec::new(),
-        })
+        policy_enforcement_of(self.policy.as_deref()?)
     }
+}
+
+/// [`GraphDb::policy_enforcement`] for a read under `policy`.
+pub(crate) fn policy_enforcement_of(
+    policy: &PolicyContext,
+) -> Option<fluree_db_core::PolicyEnforcement> {
+    let wrapper = policy.wrapper();
+    if wrapper.is_root() {
+        return None;
+    }
+    Some(fluree_db_core::PolicyEnforcement {
+        enforced: true,
+        // Mirrors the deny path in `policy_builder`: an empty view set with
+        // no permissive default denies every non-schema flake up front, in
+        // `evaluate::allow_view_flake`, before any policy runs.
+        denies_all_data: wrapper.view().restrictions.is_empty() && !wrapper.default_allow(),
+        unevaluable_policies: Vec::new(),
+        undecidable_class_maps: Vec::new(),
+    })
 }
 
 // ============================================================================

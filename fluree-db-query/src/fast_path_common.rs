@@ -5879,6 +5879,110 @@ mod tests {
         );
     }
 
+    /// On a single ledger a `GRAPH` scope over a graph governed apart from
+    /// the view carries that graph's own policy, a graph with none of its own
+    /// is read unfiltered, and every other graph keeps the view's.
+    #[test]
+    fn a_ledger_graph_scope_classifies_by_the_policy_that_governs_the_graph() {
+        use crate::policy::{GraphPolicies, QueryPolicyEnforcer};
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::LedgerSnapshot;
+        use fluree_db_policy::{PolicyContext, PolicySet, PolicyWrapper, PropertyPolicyEntry};
+        use std::collections::HashMap;
+
+        const GOVERNED: &str = "http://example.org/governed";
+        const UNGOVERNED: &str = "http://example.org/ungoverned";
+        const SHARED: &str = "http://example.org/shared";
+        let mut snapshot = LedgerSnapshot::genesis("test:main");
+        let graphs = snapshot
+            .graph_registry
+            .apply_delta([GOVERNED, UNGOVERNED, SHARED]);
+        let g_id = |iri: &str| {
+            let (g_id, _) = graphs.iter().find(|(_, g)| &**g == iri).expect("graph");
+            *g_id
+        };
+        let (governed, ungoverned) = (g_id(GOVERNED), g_id(UNGOVERNED));
+        let vars = VarRegistry::new();
+        let ssn = Sid::new(100, "ssn");
+        let name = Sid::new(100, "name");
+        let covering = |predicate: &Sid| {
+            let mut set = PolicySet::default();
+            set.by_property
+                .entry(predicate.clone())
+                .or_default()
+                .push(PropertyPolicyEntry {
+                    idx: 0,
+                    class_check_needed: false,
+                });
+            Arc::new(QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(
+                PolicyWrapper::new(set, PolicySet::default(), false, true, HashMap::new()),
+                None,
+            ))))
+        };
+        let view_policy = covering(&name);
+        let graph_policy = covering(&ssn);
+
+        let mut ctx = ExecutionContext::new(&snapshot, &vars);
+        ctx.policy_enforcer = Some(Arc::clone(&view_policy));
+        ctx.graph_policies = Some(Arc::new(
+            GraphPolicies::of_view(Some(Arc::clone(&view_policy)))
+                .with_graph(governed, Some(Arc::clone(&graph_policy)))
+                .with_graph(ungoverned, None),
+        ));
+
+        let scope = ctx.with_active_graph(Arc::from(GOVERNED));
+        assert!(
+            scope
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &graph_policy)),
+            "the scope carries the graph's own enforcer"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &ssn),
+            PredicateFastPath::Decline,
+            "a predicate the graph's policy covers"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &name),
+            PredicateFastPath::Allow,
+            "a predicate only the view's policy covers"
+        );
+        assert!(
+            !scope.allow_unfiltered(),
+            "no lane reads the whole scope unfiltered"
+        );
+
+        let scope = ctx.with_active_graph(Arc::from(UNGOVERNED));
+        assert!(
+            scope.policy_enforcer.is_none(),
+            "a graph governed apart with no policy of its own"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &name),
+            PredicateFastPath::Allow
+        );
+
+        let scope = ctx.with_active_graph(Arc::from(SHARED));
+        assert!(
+            scope
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &view_policy)),
+            "any other graph keeps the view's policy"
+        );
+        let nested = ctx
+            .with_active_graph(Arc::from(GOVERNED))
+            .with_active_graph(Arc::from(SHARED));
+        assert!(
+            nested
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &view_policy)),
+            "a scope nested in a governed one resolves its own graph"
+        );
+    }
+
     /// `predicate_walk_bounds` must bracket every possible flake of the
     /// predicate in both predicate-leading orders: `first` strictly below all
     /// of them (it is an exclusive bound), `rhs` at-or-above all of them

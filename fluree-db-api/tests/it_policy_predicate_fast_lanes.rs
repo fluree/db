@@ -908,3 +908,72 @@ async fn a_named_graph_policy_decides_probe_lanes_in_its_graph_scope() {
     drop(guard);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The same named graph reached by a `GRAPH` pattern on a view of the ledger,
+/// with no dataset: its own policy decides the raw-row lanes inside the
+/// scope, as it does for a dataset member. A join on `ex:ssn` declines the
+/// probe lane and returns nothing; a predicate the policy does not cover
+/// keeps a raw-row lane. SPARQL and JSON-LD twins.
+#[tokio::test(flavor = "current_thread")]
+async fn a_named_graph_policy_decides_lanes_in_a_graph_scope_on_a_ledger_view() {
+    let fluree = indexed_graph_with_own_policy().await;
+    let view = fluree
+        .wrap_policy_defaults(fluree.db(GRAPH_LEDGER).await.expect("view"))
+        .await
+        .expect("defaults");
+    let (store, guard) = init_test_tracing();
+
+    let mut wrong = Vec::new();
+    let hidden: [(&str, QueryInput<'_>); 2] = [
+        (
+            "SPARQL",
+            QueryInput::Sparql(
+                "SELECT ?n ?v WHERE { GRAPH <http://example.org/hr> { \
+                 ?s <http://example.org/ns/name> ?n . ?s <http://example.org/ns/ssn> ?v } }",
+            ),
+        ),
+        (
+            "JSON-LD",
+            QueryInput::JsonLd(&json!({
+                "@context": {"ex": EX},
+                "select": ["?n", "?v"],
+                "where": [["graph", HR_GRAPH, {"@id": "?s", "ex:name": "?n", "ex:ssn": "?v"}]]
+            })),
+        ),
+    ];
+    for (surface, query) in hidden {
+        let before = store.find_events("fast-path outcome").len();
+        let result = fluree
+            .query(&view, query)
+            .await
+            .unwrap_or_else(|e| panic!("{surface}: {e}"));
+        let rows = row_count(&result.to_jsonld(&view.snapshot).expect("jsonld"));
+        let probe = outcomes(&store, before, PROBE_SITE);
+        if probe.is_empty() {
+            wrong.push(format!("{surface}: the probe lane was never consulted"));
+        }
+        if rows != 0 || probe.iter().any(|o| o == "proceed") {
+            wrong.push(format!(
+                "{surface}: {rows} rows with ex:ssn, probe-lane stamps {probe:?}"
+            ));
+        }
+    }
+
+    let before = store.find_events("fast-path outcome").len();
+    let names = fluree
+        .query(
+            &view,
+            "SELECT ?n WHERE { GRAPH <http://example.org/hr> { ?s <http://example.org/ns/name> ?n } }",
+        )
+        .await
+        .expect("names");
+    let rows = row_count(&names.to_jsonld(&view.snapshot).expect("jsonld"));
+    let scan = outcomes(&store, before, SCAN_SITE);
+    if rows != 3 || !scan.iter().any(|o| o == "proceed") {
+        wrong.push(format!(
+            "an uncovered predicate: {rows} rows, scan-lane stamps {scan:?}"
+        ));
+    }
+    drop(guard);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

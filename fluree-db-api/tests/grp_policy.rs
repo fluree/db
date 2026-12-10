@@ -19,6 +19,8 @@ mod it_policy_federation;
 mod it_policy_fquery;
 #[path = "it_policy_graph_builder.rs"]
 mod it_policy_graph_builder;
+#[path = "it_policy_graph_routes.rs"]
+mod it_policy_graph_routes;
 #[path = "it_policy_identity_based.rs"]
 mod it_policy_identity_based;
 #[path = "it_policy_indexed.rs"]

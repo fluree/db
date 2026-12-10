@@ -281,7 +281,10 @@ impl Fluree {
         // whether policy governs this request before executing, so the terminal
         // `end` record answers "was this enforced?" the same way the buffered
         // response does.
-        tracker.record_policy_enforcement(db.policy_enforcement());
+        tracker.record_policy_enforcement(super::policy_enforcement(
+            db,
+            executable.graph_policies.as_deref(),
+        ));
 
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);

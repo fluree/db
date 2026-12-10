@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID;
 use fluree_db_core::{GraphId, TargetLedger, DEFAULT_GRAPH_ID, DEFAULT_GRAPH_IRI};
-use fluree_db_query::{DataSet, ExecutableQuery, GraphRef, MemberKind};
+use fluree_db_query::{DataSet, ExecutableQuery, GraphPolicies, GraphRef, MemberKind};
 
 use crate::view::{DataSetDb, GraphDb};
 use crate::{Fluree, Result};
@@ -22,7 +22,7 @@ use crate::{Fluree, Result};
 /// reaches except the reserved `#txn-meta` / `#config` graphs and a graph
 /// dropped as of the view, a graph an earlier version registered under the
 /// ledger's address listed as `L#<address>`. The set `GRAPH ?g` ranges over.
-fn user_graphs(view: &GraphDb) -> impl Iterator<Item = (GraphId, Cow<'_, str>)> {
+pub(crate) fn user_graphs(view: &GraphDb) -> impl Iterator<Item = (GraphId, Cow<'_, str>)> {
     let registry = &view.snapshot.graph_registry;
     let ledger_id = &view.snapshot.ledger_id;
     registry
@@ -35,10 +35,10 @@ fn user_graphs(view: &GraphDb) -> impl Iterator<Item = (GraphId, Cow<'_, str>)> 
         })
 }
 
-/// `view`'s graph `g_id` as a dataset member, under `view`'s policy. It reads
-/// the ledger's own index, so the executor never asks the graph-source
-/// registry about it.
-fn member(view: &GraphDb, g_id: GraphId) -> GraphRef<'_> {
+/// `view`'s graph `g_id` as a dataset member, under the policy that governs
+/// it: its own in `policies`, else `view`'s. It reads the ledger's own index,
+/// so the executor never asks the graph-source registry about it.
+fn member<'a>(view: &'a GraphDb, g_id: GraphId, policies: Option<&GraphPolicies>) -> GraphRef<'a> {
     let mut graph = GraphRef::new(
         view.snapshot.as_ref(),
         g_id,
@@ -47,7 +47,10 @@ fn member(view: &GraphDb, g_id: GraphId) -> GraphRef<'_> {
         Arc::clone(&view.ledger_id),
     )
     .with_kind(MemberKind::Native);
-    graph.policy_enforcer = view.policy_enforcer().cloned();
+    graph.policy_enforcer = match policies {
+        Some(policies) => policies.of(g_id).cloned(),
+        None => view.policy_enforcer().cloned(),
+    };
     graph
 }
 
@@ -129,9 +132,12 @@ impl Fluree {
             .map(|v| (v.ledger_id.as_ref(), v.graph_id, v.t))
             .collect();
         for (view, _) in dataset.default.iter().zip(widened).filter(|(_, w)| *w) {
+            let policies = self
+                .ledger_graph_policies(view, super::LedgerGraphs::All)
+                .await?;
             for (g_id, _) in user_graphs(view) {
                 if members.insert((view.ledger_id.as_ref(), g_id, view.t)) {
-                    ds = ds.with_default_graph(member(view, g_id));
+                    ds = ds.with_default_graph(member(view, g_id, policies.as_deref()));
                 }
             }
         }
@@ -163,24 +169,28 @@ pub(crate) fn union_default_dataset<'a>(
     if executable.query.union_default_graph != Some(true) {
         return None;
     }
-    Some(union_default_graph_of(view))
+    Some(union_default_graph_of(
+        view,
+        executable.graph_policies.as_deref(),
+    ))
 }
 
 /// The union default graph of `view`: its default graph and every user graph,
-/// each also named.
-pub(crate) fn union_default_graph_of(view: &GraphDb) -> DataSet<'_> {
+/// each also named, and each under the policy that governs it ([`member`]).
+pub(crate) fn union_default_graph_of<'a>(
+    view: &'a GraphDb,
+    policies: Option<&GraphPolicies>,
+) -> DataSet<'a> {
+    let member = |g_id| member(view, g_id, policies);
     let mut ds = DataSet::new()
         .implicit()
-        .with_default_graph(member(view, DEFAULT_GRAPH_ID))
-        .with_named_graph_alias(
-            view.snapshot.ledger_id.as_str(),
-            member(view, DEFAULT_GRAPH_ID),
-        )
-        .with_named_graph_alias(DEFAULT_GRAPH_IRI, member(view, DEFAULT_GRAPH_ID));
+        .with_default_graph(member(DEFAULT_GRAPH_ID))
+        .with_named_graph_alias(view.snapshot.ledger_id.as_str(), member(DEFAULT_GRAPH_ID))
+        .with_named_graph_alias(DEFAULT_GRAPH_IRI, member(DEFAULT_GRAPH_ID));
     for (g_id, iri) in user_graphs(view) {
         ds = ds
-            .with_default_graph(member(view, g_id))
-            .with_named_graph(iri, member(view, g_id));
+            .with_default_graph(member(g_id))
+            .with_named_graph(iri, member(g_id));
     }
     ds
 }

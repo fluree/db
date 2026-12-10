@@ -438,6 +438,7 @@ impl Fluree {
         let input = q.into();
         match self.lower_view_query(db, input, &options)? {
             LoweredViewQuery::Dataset { dataset, ast } => {
+                let dataset = self.govern_ledger_graphs(db, *dataset).await?;
                 // query_dataset_with_prepared_ast returns a concrete boxed future
                 // (`-> Pin<Box<dyn Future + Send>>`), which breaks the
                 // mutual-recursion `Send` auto-trait cycle between these two methods
@@ -994,6 +995,9 @@ impl Fluree {
         let mut executable = self
             .build_executable_for_view(db, &parsed, options.server_identity.as_ref())
             .await?;
+        if let Some(policies) = executable.graph_policies.as_deref() {
+            tracker.record_policy_enforcement(super::policy_enforcement(db, Some(policies)));
+        }
         let served = self
             .serve_from_reasoning_index(db, &mut executable, Some(tracker))
             .await?;
@@ -1036,7 +1040,7 @@ impl Fluree {
         &self,
         view: &'a GraphDb,
     ) -> Result<crate::explain::ExplainScope<'a>> {
-        let root = view.is_root();
+        let root = self.ledger_is_unrestricted(view).await?;
         let union_eligible = super::union_graph::may_read_union_default_graph(view);
         Ok(crate::explain::ExplainScope {
             allow_semantic_elision: root,
@@ -1052,7 +1056,7 @@ impl Fluree {
     /// Keep the normal snapshot on the root path; only governed explains clone.
     async fn prepare_explain_view(&self, db: &GraphDb) -> Result<GraphDb> {
         let mut view = self.wrap_policy_defaults(db.clone()).await?;
-        if !view.is_root() {
+        if !self.ledger_is_unrestricted(&view).await? {
             let snapshot = std::sync::Arc::make_mut(&mut view.snapshot);
             snapshot.stats = None;
         }
@@ -1115,7 +1119,7 @@ impl Fluree {
         options: QueryExecutionOptions,
     ) -> Result<JsonValue> {
         let db = self.wrap_policy_defaults(db.clone()).await?;
-        if !db.is_root() {
+        if !self.ledger_is_unrestricted(&db).await? {
             return Err(ApiError::invalid_query(
                 "EXPLAIN ANALYZE is not available under a policy",
             ));
@@ -1206,7 +1210,11 @@ impl Fluree {
                     ));
                 }
             };
-            match self.build_within_ledger_dataset_from_ast(db, &ast) {
+            let within_ledger = match self.build_within_ledger_dataset_from_ast(db, &ast) {
+                Ok(Some(dataset)) => self.govern_ledger_graphs(db, dataset).await.map(Some),
+                unnamed_or_refused => unnamed_or_refused,
+            };
+            match within_ledger {
                 Ok(Some(dataset)) => {
                     // Boxed (`dyn`-erased) — see `query_with_options`. Threads
                     // the already-parsed AST straight into the shared impl so
@@ -1507,18 +1515,22 @@ impl Fluree {
     /// The dataset a SPARQL query's `FROM` / `FROM NAMED` clauses name within
     /// `db`'s ledger, resolved as [`Self::query`] resolves them, for an entry
     /// that takes a [`DataSetDb`] such as
-    /// [`Self::plan_stream_query_dataset_with_options`]. Each graph keeps
-    /// `db`'s policy.
+    /// [`Self::plan_stream_query_dataset_with_options`]. Each graph is read
+    /// under the policy that governs it for the request that built `db`
+    /// ([`Self::ledger_graph_view`]).
     ///
     /// `None` when the query names no dataset; an error when a clause names a
     /// graph outside this ledger.
-    pub fn sparql_dataset_within_ledger(
+    pub async fn sparql_dataset_within_ledger(
         &self,
         db: &GraphDb,
         sparql: &str,
     ) -> Result<Option<DataSetDb>> {
         let ast = parse_and_validate_sparql(sparql, None)?;
-        self.build_within_ledger_dataset_from_ast(db, &ast)
+        match self.build_within_ledger_dataset_from_ast(db, &ast)? {
+            Some(dataset) => Ok(Some(self.govern_ledger_graphs(db, dataset).await?)),
+            None => Ok(None),
+        }
     }
 
     // ========================================================================
@@ -1914,7 +1926,11 @@ impl Fluree {
                 return Ok(None);
             }
         }
-        let restricted = !db.is_root();
+        let restricted = !db.is_root()
+            || executable
+                .graph_policies
+                .as_ref()
+                .is_some_and(|policies| policies.restricts());
         let Some(served) = self
             .reasoning_index_for(db, &executable.reasoning, restricted)
             .await?
@@ -1950,8 +1966,17 @@ impl Fluree {
         // Start with the standard executable
         let mut executable = prepare_for_execution(parsed);
 
+        // Settled first: a policy on any graph the query reads puts the
+        // whole query under a view policy.
+        let graph_policies = self
+            .ledger_graph_policies(db, super::LedgerGraphs::ReadBy(parsed))
+            .await?;
+        let under_view_policy =
+            !db.is_root() || graph_policies.as_ref().is_some_and(|p| p.restricts());
+        executable.graph_policies = graph_policies;
+
         let db = self
-            .apply_reasoning_to_executable(db, &mut executable, !db.is_root(), server_identity)
+            .apply_reasoning_to_executable(db, &mut executable, under_view_policy, server_identity)
             .await?;
 
         // Settle the union default graph here, beside the other config
@@ -1963,7 +1988,7 @@ impl Fluree {
 
         // A union is a multi-graph dataset even when the caller supplied one
         // view. Hydration cannot yet retain each member's reasoned read state.
-        if !db.is_root()
+        if under_view_policy
             && executable.query.union_default_graph == Some(true)
             && executable.reasoning.modes.has_any_enabled()
             && executable.query.output.has_hydration()
@@ -2766,8 +2791,9 @@ impl Fluree {
         // `rdf:type` elision) are sound; a non-root enforcer hides rows and must
         // not allow it, and a union default graph reads past the default
         // graph's stats.
-        let allow_semantic_elision =
-            union.is_none() && db.policy_enforcer().is_none_or(|p| p.is_root());
+        let allow_semantic_elision = union.is_none()
+            && executable.graph_policies.is_none()
+            && db.policy_enforcer().is_none_or(|p| p.is_root());
         let mut prepare_config = PrepareConfig::current_with_semantic_elision(
             db.binary_store.as_ref(),
             allow_semantic_elision,
@@ -2857,15 +2883,19 @@ impl Fluree {
         // Record whether policy governs this request, before executing: the
         // state comes from the prepared view, so it is reported even when
         // execution returns no rows or fails part-way.
-        tracker.record_policy_enforcement(db.policy_enforcement());
+        tracker.record_policy_enforcement(super::policy_enforcement(
+            db,
+            executable.graph_policies.as_deref(),
+        ));
 
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);
         // Single-graph view: no dataset-level history detection — current state.
         // Single ledger + root policy ⇒ semantic stats rewrites are sound,
         // unless a union default graph reads past the default graph's stats.
-        let allow_semantic_elision =
-            union.is_none() && db.policy_enforcer().is_none_or(|p| p.is_root());
+        let allow_semantic_elision = union.is_none()
+            && executable.graph_policies.is_none()
+            && db.policy_enforcer().is_none_or(|p| p.is_root());
         let mut prepare_config = PrepareConfig::current_with_semantic_elision(
             db.binary_store.as_ref(),
             allow_semantic_elision,

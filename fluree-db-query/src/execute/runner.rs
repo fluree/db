@@ -76,18 +76,31 @@ pub struct ExecutableQuery {
     /// Reasoning configuration applied at execution time.
     /// May override `query.reasoning`.
     pub reasoning: ReasoningConfig,
+    /// The policy of each graph the query can read in its view's ledger,
+    /// where the ledger governs some apart from the view's own
+    /// ([`ExecutionContext::graph_policies`]). Settled with the query's other
+    /// config defaults, before it is planned.
+    pub graph_policies: Option<Arc<crate::policy::GraphPolicies>>,
 }
 
 impl ExecutableQuery {
     /// Create a new executable query with an explicit reasoning override.
     pub fn new(query: Query, reasoning: ReasoningConfig) -> Self {
-        Self { query, reasoning }
+        Self {
+            query,
+            reasoning,
+            graph_policies: None,
+        }
     }
 
     /// Create an executable query using the reasoning config embedded in `Query`.
     pub fn simple(query: Query) -> Self {
         let reasoning = query.reasoning.clone();
-        Self { query, reasoning }
+        Self {
+            query,
+            reasoning,
+            graph_policies: None,
+        }
     }
 
     /// True if any expression in this query calls `fulltext(...)`.
@@ -955,6 +968,8 @@ pub struct ContextConfig<'a, 'b> {
     /// The graph whose view policy `policy_enforcer` is (see
     /// [`ExecutionContext::policy_source`]).
     pub policy_source: Option<Arc<str>>,
+    /// See [`ExecutionContext::graph_policies`].
+    pub graph_policies: Option<Arc<crate::policy::GraphPolicies>>,
     pub dataset: Option<&'a DataSet<'a>>,
     pub r2rml: Option<(
         &'b dyn crate::r2rml::R2rmlProvider,
@@ -1230,6 +1245,13 @@ async fn execute_prepared_into<'a, S: BatchSink>(
         ctx = ctx.with_policy_enforcer(enforcer);
     }
     ctx.policy_source = config.policy_source;
+    ctx.graph_policies = config.graph_policies.map(|policies| {
+        if reasoning_overlay.is_some() {
+            Arc::new(policies.for_reasoned_view())
+        } else {
+            policies
+        }
+    });
     if let Some(dataset) = patched_dataset.as_ref().or(config.dataset) {
         ctx = ctx.with_dataset(dataset);
     }
