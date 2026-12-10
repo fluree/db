@@ -2885,17 +2885,14 @@ async fn a_governed_source_query_reads_its_model_head_a_fixed_number_of_times() 
 /// reaches it through a graph scope. The raw graph-source query entry points
 /// run over a native ledger with no request policy; a governed source reached
 /// there through `GRAPH` is read under its own policy (which hides every row
-/// here) or refused, never read unfiltered. Its own query is the oracle.
+/// here) or refused, never read unfiltered. Its own query is the oracle. The
+/// control, an ungoverned source through the same shapes, answers all five
+/// of its rows, so the source is read, not skipped.
 #[tokio::test]
 async fn a_governed_source_keeps_its_policy_through_graph_on_the_raw_entry_points() {
     let fluree = setup().await;
     let ledger = fluree.ledger(NATIVE).await.expect("native ledger");
-    let mut wrong = Vec::new();
-    for source in graph_governed_sources(&fluree).await {
-        let own = direct_rows(&fluree, source, &None).await;
-        if own != 0 {
-            wrong.push(format!("{source}: its own query shows {own} rows, want 0"));
-        }
+    let shapes = |source: &str| {
         let jsonld = json!({
             "@context": context(),
             "select": ["?s", "?n"],
@@ -2904,6 +2901,27 @@ async fn a_governed_source_keeps_its_policy_through_graph_on_the_raw_entry_point
         let sparql = format!(
             "SELECT ?s ?n WHERE {{ GRAPH <{source}> {{ ?s <http://example.org/name> ?n }} }}"
         );
+        (jsonld, sparql)
+    };
+    let mut wrong = Vec::new();
+    // Control: the ungoverned source answers its rows on both entry points.
+    let (jsonld, sparql) = shapes(GS);
+    for (surface, got) in [
+        ("JSON-LD", fluree.query_graph_source(&ledger, &jsonld).await),
+        ("SPARQL", fluree.sparql_graph_source(&ledger, &sparql).await),
+    ] {
+        match got {
+            Ok(r) if r.row_count() == 5 => {}
+            Ok(r) => wrong.push(format!("{GS} {surface}: {} rows, want 5", r.row_count())),
+            Err(e) => wrong.push(format!("{GS} {surface}: {e}")),
+        }
+    }
+    for source in graph_governed_sources(&fluree).await {
+        let own = direct_rows(&fluree, source, &None).await;
+        if own != 0 {
+            wrong.push(format!("{source}: its own query shows {own} rows, want 0"));
+        }
+        let (jsonld, sparql) = shapes(source);
         for (surface, got) in [
             ("JSON-LD", fluree.query_graph_source(&ledger, &jsonld).await),
             ("SPARQL", fluree.sparql_graph_source(&ledger, &sparql).await),
@@ -2975,6 +2993,146 @@ async fn a_graph_variable_bound_from_data_is_refused_on_the_raw_entry_points() {
                     }
                 }
                 Ok(r) => wrong.push(format!("{source} {surface}: {} rows", r.row_count())),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// On the raw graph-source entry points a query that names a source runs over
+/// the graphs it names, so a graph variable beside the source would range over
+/// those only and miss the ledger's other named graphs. Such a query is refused
+/// with a 400 that says why. The control, the same graph variable with no
+/// source named, still reaches the ledger's named graph. SPARQL and JSON-LD
+/// twins.
+#[tokio::test]
+async fn a_graph_variable_beside_a_named_source_is_refused_on_the_raw_entry_points() {
+    const TAGGED: &str = "http://example.org/graphs/tagged";
+    let fluree = setup().await;
+    let ledger = fluree.ledger(NATIVE).await.expect("native ledger");
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            "@prefix ex: <http://example.org/> .\nGRAPH <{TAGGED}> {{ ex:doc ex:tag \"t\" . }}"
+        ))
+        .execute()
+        .await
+        .expect("seed a named graph");
+    let ledger = fluree.ledger(NATIVE).await.expect("native ledger");
+    let mut wrong = Vec::new();
+
+    let jsonld = json!({
+        "@context": context(),
+        "select": ["?g"],
+        "where": [["graph", "?g", { "@id": "?d", "ex:tag": "?t" }]],
+    });
+    let sparql = "SELECT ?g WHERE { GRAPH ?g { ?d <http://example.org/tag> ?t } }";
+    for (surface, got) in [
+        ("JSON-LD", fluree.query_graph_source(&ledger, &jsonld).await),
+        ("SPARQL", fluree.sparql_graph_source(&ledger, sparql).await),
+    ] {
+        match got {
+            Ok(r) if r.row_count() == 1 => {}
+            Ok(r) => wrong.push(format!(
+                "control {surface}: {} rows, want the one named graph",
+                r.row_count()
+            )),
+            Err(e) => wrong.push(format!("control {surface}: {e}")),
+        }
+    }
+
+    let jsonld = json!({
+        "@context": context(),
+        "select": ["?n", "?g"],
+        "where": [
+            ["graph", GS, { "@id": "?s", "ex:name": "?n" }],
+            ["graph", "?g", { "@id": "?d", "ex:tag": "?t" }]
+        ],
+    });
+    let sparql = format!(
+        "SELECT ?n ?g WHERE {{ GRAPH <{GS}> {{ ?s <http://example.org/name> ?n }} \
+         GRAPH ?g {{ ?d <http://example.org/tag> ?t }} }}"
+    );
+    for (surface, got) in [
+        ("JSON-LD", fluree.query_graph_source(&ledger, &jsonld).await),
+        ("SPARQL", fluree.sparql_graph_source(&ledger, &sparql).await),
+    ] {
+        match got {
+            Err(e)
+                if e.status_code() == 400
+                    && e.to_string().contains("reads graphs it does not name") => {}
+            Err(e) => wrong.push(format!("{surface}: status {} for {e}", e.status_code())),
+            Ok(r) => wrong.push(format!("{surface}: answered {} rows", r.row_count())),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The first number in a formatted result (`[[5]]`, `[5]` or `5`).
+fn first_number(v: &Value) -> Option<i64> {
+    match v {
+        Value::Array(items) => items.iter().find_map(first_number),
+        Value::Object(map) => map.values().find_map(first_number),
+        Value::String(s) => s.parse().ok(),
+        other => other.as_i64(),
+    }
+}
+
+/// A `COUNT` over `GRAPH <source>` on the raw graph-source entry points folds
+/// from the source's columns when no view policy governs the source, and
+/// answers its five rows. A governed source is left to the scan, which applies
+/// its policy: the fold declines and the count is what the source's own query
+/// shows. SPARQL and JSON-LD twins.
+#[tokio::test]
+async fn a_count_through_graph_folds_an_ungoverned_source_on_the_raw_entry_points() {
+    const FUSED: &str = "fused_r2rml_aggregate";
+    let fluree = setup().await;
+    let ledger = fluree.ledger(NATIVE).await.expect("native ledger");
+    let governed = graph_governed_sources(&fluree).await;
+    let (store, _guard) = span_capture::init_test_tracing();
+    let mut wrong = Vec::new();
+    let mut cases: Vec<(&str, usize, &str)> = vec![(GS, 5, "proceed")];
+    for &source in &governed {
+        cases.push((
+            source,
+            direct_rows(&fluree, source, &None).await,
+            "declined",
+        ));
+    }
+    for (source, want, lane) in cases {
+        let jsonld = json!({
+            "@context": context(),
+            "select": ["(count ?n)"],
+            "where": [["graph", source, { "@id": "?s", "ex:name": "?n" }]],
+        });
+        let sparql = format!(
+            "SELECT (COUNT(?n) AS ?c) \
+             WHERE {{ GRAPH <{source}> {{ ?s <http://example.org/name> ?n }} }}"
+        );
+        for surface in ["JSON-LD", "SPARQL"] {
+            let before = store.find_events("fast-path outcome").len();
+            let got = match surface {
+                "JSON-LD" => fluree.query_graph_source(&ledger, &jsonld).await,
+                _ => fluree.sparql_graph_source(&ledger, &sparql).await,
+            };
+            let outcomes: Vec<String> = store.find_events("fast-path outcome")[before..]
+                .iter()
+                .filter(|e| e.fields.get("site").map(String::as_str) == Some(FUSED))
+                .filter_map(|e| e.fields.get("outcome").cloned())
+                .collect();
+            // A governed source never folds; the ungoverned one must, so its
+            // count cannot pass by having taken the scan.
+            let folded = outcomes.iter().any(|o| o == "proceed");
+            if folded != (lane == "proceed") {
+                wrong.push(format!(
+                    "{source} {surface}: fused-aggregate stamps {outcomes:?}, want {lane}"
+                ));
+            }
+            match got.map(|r| r.to_jsonld(&ledger.snapshot)) {
+                Ok(Ok(json)) if first_number(&json) == i64::try_from(want).ok() => {}
+                Ok(Ok(json)) => wrong.push(format!("{source} {surface}: {json}, want {want}")),
+                Ok(Err(e)) => wrong.push(format!("{source} {surface}: format: {e}")),
+                Err(e) => wrong.push(format!("{source} {surface}: {e}")),
             }
         }
     }
