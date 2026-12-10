@@ -60,6 +60,10 @@ fluree-graph-turtle = { path = "../fluree-graph-turtle" }
 # Hash map for trig_meta parser + FxHashSet for worker cache
 rustc-hash = "2"
 
+# Finding a bulk import's lists across threads
+rayon.workspace = true
+hashbrown.workspace = true
+
 # RDF text content identity (upsert blank-node scope)
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 

@@ -44,6 +44,7 @@ mod inner {
     use fluree_db_indexer::run_index::spool::{SpoolFileInfo, SpoolWriter};
     use fluree_graph_ir::syntax::reserved_blank_label;
     use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, SinkError, SinkResult, TermId};
+    use rayon::prelude::*;
     use rustc_hash::FxHashMap;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -66,13 +67,398 @@ mod inner {
 
     /// A term resolved to its Flake-ready form.
     enum ResolvedTerm {
-        /// IRI or blank node (already resolved to a Sid)
+        /// IRI (already resolved to a Sid)
         Sid(Sid),
+        /// Blank node: its Sid, and its index in [`ImportSink::cells`].
+        Blank { sid: Sid, cell: u32 },
         /// Literal value with datatype constraint
         Literal {
             value: FlakeValue,
             dtc: DatatypeConstraint,
         },
+    }
+
+    /// What a chunk knows of one of its blank nodes as a possible cell of a
+    /// list written out as `rdf:first` / `rdf:rest` triples
+    /// ([`crate::lists::chain_lists`]).
+    #[derive(Clone, Copy)]
+    struct Cell {
+        /// Anonymous: nothing outside its statement can name it.
+        anon: bool,
+        /// No cell: it says more than its `rdf:first` and `rdf:rest`, a
+        /// triple written straight away names it, or two held triples do.
+        out: bool,
+        /// A held triple names it.
+        named: bool,
+        /// The held edge naming it, by index in [`ImportSink::held`], until
+        /// that edge is written.
+        edge: u32,
+    }
+
+    const NO_EDGE: u32 = u32::MAX;
+    const NO_GRAPH: u32 = u32::MAX;
+
+    /// A triple held until the chunk ends, by its terms: a cell's
+    /// `rdf:first` or `rdf:rest`, or an edge to a blank node that may head a
+    /// list.
+    #[derive(Clone, Copy)]
+    struct Held {
+        s: TermId,
+        p: TermId,
+        o: TermId,
+        /// Its `named_graphs` slot, or [`NO_GRAPH`].
+        graph: u32,
+        /// Not yet written.
+        live: bool,
+    }
+
+    /// A list a `( … )` began: its members, compact, the label its chain's
+    /// cells would be minted under, and the members' terms that are blank
+    /// nodes.
+    struct BegunList {
+        members: Vec<Flake>,
+        cells: String,
+        blanks: Vec<TermId>,
+    }
+
+    /// What a chunk of a document cut into several hands on for lists: the
+    /// triples that may yet form one, and the lists naming blank nodes that
+    /// may head one, which only the whole document decides
+    /// ([`decide_carried_lists`]). Every chunk hands one on, holding nothing
+    /// or not: its subject dictionary may rule out another chunk's cells.
+    pub struct ListCarry {
+        /// The document's skolem base: its blank nodes are
+        /// `fdb-{skolem_base}-…`.
+        skolem_base: String,
+        /// The chunk's index, which names its subject dictionary.
+        chunk_idx: usize,
+        flakes: Vec<Flake>,
+        lists: Vec<crate::lists::PendingList>,
+    }
+
+    impl ListCarry {
+        /// A chunk of the document `skolem_base` holding nothing back, whose
+        /// subject dictionary still rules out cells.
+        pub fn of_chunk(skolem_base: String, chunk_idx: usize) -> Self {
+            Self {
+                skolem_base,
+                chunk_idx,
+                flakes: Vec::new(),
+                lists: Vec::new(),
+            }
+        }
+
+        /// The triples of a held-back batch's lists, stored as triples after
+        /// all ([`rebuild_candidates`]), as chunk `chunk_idx` of the document
+        /// `skolem_base` holds them back.
+        pub fn rebuilt(skolem_base: String, chunk_idx: usize, flakes: Vec<Flake>) -> Self {
+            Self {
+                skolem_base,
+                chunk_idx,
+                flakes,
+                lists: Vec::new(),
+            }
+        }
+
+        /// Whether the chunk held nothing back.
+        pub fn is_empty(&self) -> bool {
+            self.flakes.is_empty() && self.lists.is_empty()
+        }
+    }
+
+    /// The lists a chunk of a split document folded from cells that include
+    /// labeled blank nodes: another chunk may still name one, so they are
+    /// stored ahead of the document's end in a batch of their own, kept back
+    /// until [`dirty_candidates`] finds no other part of the document names
+    /// their cells.
+    pub struct ListCandidates {
+        /// The document's skolem base.
+        pub skolem_base: String,
+        /// The chunk that folded them.
+        pub chunk_idx: usize,
+        pub lists: Vec<crate::lists::PendingList>,
+        pub cells: CandidateCells,
+    }
+
+    /// The cells candidate lists were folded from, by name without the
+    /// document's `fdb-{skolem_base}-`, each list's in the order
+    /// [`crate::lists::chain_with_cells`] takes them.
+    pub struct CandidateCells {
+        prefix: String,
+        names: Vec<u8>,
+        ends: Vec<u32>,
+        /// Each list's member count and cell count.
+        lists: Vec<(u32, u32)>,
+    }
+
+    impl CandidateCells {
+        fn new(skolem_base: &str) -> Self {
+            Self {
+                prefix: format!("{}-{skolem_base}-", crate::namespace::BLANK_NODE_ID_PREFIX),
+                names: Vec::new(),
+                ends: Vec::new(),
+                lists: Vec::new(),
+            }
+        }
+
+        /// Add a list of `members` members folded from `cells`. False, and
+        /// nothing added, when a cell is no blank node of the document.
+        fn push(&mut self, members: usize, cells: &[&Sid]) -> bool {
+            let ours = |c: &&Sid| {
+                c.namespace_code == fluree_vocab::namespaces::BLANK_NODE
+                    && c.name.starts_with(self.prefix.as_str())
+            };
+            if !cells.iter().all(ours) {
+                return false;
+            }
+            for cell in cells {
+                self.names
+                    .extend_from_slice(&cell.name.as_bytes()[self.prefix.len()..]);
+                self.ends.push(self.names.len() as u32);
+            }
+            self.lists.push((members as u32, cells.len() as u32));
+            true
+        }
+
+        /// The members the lists hold, together.
+        pub fn members(&self) -> usize {
+            self.lists.iter().map(|&(m, _)| m as usize).sum()
+        }
+
+        fn names(&self) -> impl Iterator<Item = &[u8]> {
+            let mut start = 0;
+            self.ends.iter().map(move |&end| {
+                let name = &self.names[start..end as usize];
+                start = end as usize;
+                name
+            })
+        }
+    }
+
+    fn name_hash(name: &[u8]) -> u64 {
+        xxhash_rust::xxh3::xxh3_64(name)
+    }
+
+    /// The blank nodes held triples are about that no chunk of their document
+    /// has ruled out as cells ([`decide_carried_lists`]).
+    struct OpenNodes {
+        names: crate::dense_ids::DenseIds<Arc<str>>,
+        open: Vec<bool>,
+    }
+
+    impl OpenNodes {
+        fn of(flakes: &[Flake]) -> Self {
+            use fluree_vocab::namespaces::BLANK_NODE;
+            let held = crate::dense_ids::for_ranges(flakes.len(), |range| {
+                flakes[range]
+                    .iter()
+                    .filter(|f| f.s.namespace_code == BLANK_NODE)
+                    .map(|f| (name_hash(f.s.name.as_bytes()), &f.s.name))
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+            let names = crate::dense_ids::DenseIds::new(
+                held,
+                |k: &Arc<str>, t: &&Arc<str>| k == *t,
+                |t| Arc::clone(t),
+            );
+            let open = vec![true; names.len()];
+            Self { names, open }
+        }
+
+        fn is_empty(&self) -> bool {
+            self.open.is_empty()
+        }
+
+        fn close(&mut self, name: &[u8]) {
+            if let Some(id) = self.names.get(name_hash(name), |k| k.as_bytes() == name) {
+                self.open[id as usize] = false;
+            }
+        }
+
+        fn holds(&self, name: &str) -> bool {
+            self.names
+                .get(name_hash(name.as_bytes()), |k| **k == *name)
+                .is_some_and(|id| self.open[id as usize])
+        }
+    }
+
+    /// Call `named` with every blank node `flake` names: its subject, its
+    /// object, and those of the triple terms it holds.
+    fn blank_mentions(flake: &Flake, named: &mut impl FnMut(&Sid)) {
+        fn value(o: &FlakeValue, named: &mut impl FnMut(&Sid)) {
+            match o {
+                FlakeValue::Ref(o) => named(o),
+                FlakeValue::TripleTerm(term) => {
+                    named(&term.s);
+                    value(&term.o, named);
+                }
+                _ => {}
+            }
+        }
+        named(&flake.s);
+        value(&flake.o, named);
+    }
+
+    /// Which held-back batches another part of their document names a cell
+    /// of. `batches` gives each batch's document skolem base, cells, and
+    /// subject dictionary. The other parts are:
+    ///
+    /// - the document's chunks' subject dictionaries, which `written` reads
+    ///   out, calling back with each blank node's name in chunk `chunk_idx`'s;
+    /// - the triples and lists `carries` hold;
+    /// - the batches' own dictionaries;
+    /// - the other batches' cells.
+    ///
+    /// A list whose cell another part names is no list a transaction of the
+    /// whole document would store, so such a batch is stored as triples after
+    /// all ([`rebuild_candidates`]). Names are compared by hash, and a
+    /// collision only marks a batch too.
+    pub fn dirty_candidates<E>(
+        batches: &[(&str, &CandidateCells, Option<&ChunkSubjectDict>)],
+        carries: &[ListCarry],
+        mut written: impl FnMut(usize, &mut dyn FnMut(&[u8])) -> Result<(), E>,
+    ) -> Result<HashSet<usize>, E> {
+        use fluree_vocab::namespaces::BLANK_NODE;
+        let mut dirty = HashSet::new();
+        let mut bases: Vec<&str> = batches.iter().map(|b| b.0).collect();
+        bases.sort_unstable();
+        bases.dedup();
+        for base in bases {
+            let prefix = format!("{}-{base}-", crate::namespace::BLANK_NODE_ID_PREFIX);
+            let mut cells: FxHashMap<u64, usize> = FxHashMap::default();
+            for (i, (_, batch_cells, _)) in batches.iter().enumerate().filter(|(_, b)| b.0 == base)
+            {
+                for name in batch_cells.names() {
+                    if let Some(other) = cells.insert(name_hash(name), i) {
+                        dirty.extend([other, i]);
+                    }
+                }
+            }
+            let mut probe = |name: &[u8]| {
+                if let Some(suffix) = name.strip_prefix(prefix.as_bytes()) {
+                    if let Some(&i) = cells.get(&name_hash(suffix)) {
+                        dirty.insert(i);
+                    }
+                }
+            };
+            for carry in carries.iter().filter(|c| c.skolem_base == base) {
+                written(carry.chunk_idx, &mut probe)?;
+                let members = carry
+                    .lists
+                    .iter()
+                    .flat_map(crate::lists::PendingList::members);
+                for flake in carry.flakes.iter().chain(members) {
+                    blank_mentions(flake, &mut |sid| {
+                        if sid.namespace_code == BLANK_NODE {
+                            probe(sid.name.as_bytes());
+                        }
+                    });
+                }
+            }
+            for (_, _, dict) in batches.iter().filter(|b| b.0 == base) {
+                for (ns, name) in dict.iter().flat_map(|d| d.forward_entries()) {
+                    if *ns == BLANK_NODE {
+                        probe(name);
+                    }
+                }
+            }
+        }
+        Ok(dirty)
+    }
+
+    /// The triples a held-back batch's lists were folded from: `stored`, the
+    /// flakes the batch's commit holds, each list's members in turn, and
+    /// `cells`, the lists' cells.
+    pub fn rebuild_candidates(
+        stored: Vec<Flake>,
+        cells: &CandidateCells,
+    ) -> Result<Vec<Flake>, String> {
+        use fluree_db_core::list_index::NESTED;
+        let mut names = cells.names().map(|name| {
+            let name = String::from_utf8_lossy(name);
+            Sid::new(
+                fluree_vocab::namespaces::BLANK_NODE,
+                format!("{}{name}", cells.prefix),
+            )
+        });
+        let mut stored = stored.into_iter();
+        let mut out = Vec::new();
+        for &(members, cell_count) in &cells.lists {
+            let members: Vec<Flake> = stored.by_ref().take(members as usize).collect();
+            let list = |f: &Flake| {
+                let m = f.m.as_ref().filter(|m| m.i.is_some())?;
+                Some((f.g.clone(), f.s.clone(), f.p.clone(), m.list & !NESTED))
+            };
+            let first = members.first().and_then(list);
+            if first.is_none() || members.iter().any(|f| list(f) != first) {
+                return Err("a held-back list is not stored as one compact list".to_string());
+            }
+            let mut these = names.by_ref().take(cell_count as usize);
+            let triples = crate::lists::chain_with_cells(members, &mut these)
+                .filter(|_| these.next().is_none())
+                .ok_or_else(|| "a held-back list does not fit its cells".to_string())?;
+            out.extend(triples);
+        }
+        if stored.next().is_some() {
+            return Err("a held-back batch holds more than its lists".to_string());
+        }
+        Ok(out)
+    }
+
+    /// The flakes and lists that store what `carries` hold, the chunks of
+    /// documents cut into several: each document's lists decided as a
+    /// transaction of the whole document decides them.
+    ///
+    /// A chunk holds back a blank node's triples only while nothing it writes
+    /// names the node, so a chunk whose subject dictionary holds the node
+    /// wrote something that rules it out as a cell. `written` calls its
+    /// second argument with the name of every blank node in chunk
+    /// `chunk_idx`'s subject dictionary.
+    pub fn decide_carried_lists<E>(
+        carries: Vec<ListCarry>,
+        mut written: impl FnMut(usize, &mut dyn FnMut(&[u8])) -> Result<(), E>,
+    ) -> Result<(Vec<Flake>, Vec<crate::lists::PendingList>), E> {
+        use fluree_vocab::namespaces::BLANK_NODE;
+        let mut docs: Vec<(String, Vec<ListCarry>)> = Vec::new();
+        let mut doc_of: HashMap<String, usize> = HashMap::new();
+        for carry in carries {
+            match doc_of.get(&carry.skolem_base) {
+                Some(&doc) => docs[doc].1.push(carry),
+                None => {
+                    doc_of.insert(carry.skolem_base.clone(), docs.len());
+                    docs.push((carry.skolem_base.clone(), vec![carry]));
+                }
+            }
+        }
+        let mut out_flakes = Vec::new();
+        let mut out_lists = Vec::new();
+        for (base, doc) in docs {
+            let chunks: Vec<usize> = doc.iter().map(|c| c.chunk_idx).collect();
+            let mut flakes = Vec::with_capacity(doc.iter().map(|c| c.flakes.len()).sum());
+            let mut lists = Vec::new();
+            for carry in doc {
+                flakes.extend(carry.flakes);
+                lists.extend(carry.lists);
+            }
+            let mut open = OpenNodes::of(&flakes);
+            if !open.is_empty() {
+                for chunk in chunks {
+                    written(chunk, &mut |name| open.close(name))?;
+                }
+            }
+            let is_cell = |sid: &Sid| sid.namespace_code == BLANK_NODE && open.holds(&sid.name);
+            let (flakes, chained) = crate::lists::chain_lists(flakes, is_cell);
+            lists.par_extend(chained.into_par_iter().enumerate().map(|(i, members)| {
+                crate::lists::PendingList::new(members, format!("{base}--y{i}-"))
+            }));
+            let (flakes, lists) = crate::lists::nest_lists(lists, flakes, is_cell);
+            out_flakes.extend(flakes);
+            out_lists.extend(lists);
+        }
+        Ok((out_flakes, out_lists))
     }
 
     /// The per-flake fields a spool [`RunRecord`] is built from, bundled so the
@@ -869,23 +1255,24 @@ mod inner {
         prefix_map: HashMap<String, String>,
         /// Optional spool context for Tier 2 parallel pipeline.
         spool_ctx: Option<SpoolContext>,
-        /// Lists in the order begun: their members, compact, and the label
-        /// their chain's cells would be minted under. Written when the chunk
-        /// ends ([`Self::into_parts`]).
-        lists: Vec<(Vec<Flake>, String)>,
+        /// Lists in the order begun. Written when the chunk ends
+        /// ([`Self::into_output`]).
+        lists: Vec<BegunList>,
         /// The list each graph, subject and predicate is adding items to.
         open_lists: HashMap<crate::lists::Owner, usize>,
-        /// The anonymous blank nodes this chunk minted, which nothing
-        /// outside their statement names: a nested `( … )`'s cells among
-        /// them.
-        anon: HashSet<Sid>,
-        /// By term id, whether the term is an anonymous node that may still
-        /// be a list's cell: checked per triple without hashing its subject.
-        anon_terms: Vec<bool>,
-        /// The chunk's `rdf:first` and `rdf:rest` triples about an anonymous
-        /// node, held until it ends so a list's inner `( … )` is folded into
-        /// it ([`crate::lists::nest_lists`]).
-        held: Vec<Flake>,
+        /// Each blank node the chunk names, as a possible list cell.
+        cells: Vec<Cell>,
+        /// The triples that may store a list, written out as its cells,
+        /// compactly: each cell's `rdf:first` and `rdf:rest`, and an edge to
+        /// a blank node while nothing else names it. Held until the chunk
+        /// ends, when the lists among them are folded as a transaction folds
+        /// them ([`crate::lists::chain_lists`], [`crate::lists::nest_lists`]).
+        /// An edge is written as soon as its node is no cell.
+        held: Vec<Held>,
+        /// The chunk is one of several cut from its document, whose other
+        /// chunks may name its labeled blank nodes: what it holds of them goes
+        /// on in a [`ListCarry`] (see [`Self::set_split_document`]).
+        split_document: bool,
         /// The owners whose list another chunk of the import has stored
         /// compactly, when not the spool context's.
         list_owners: Option<crate::lists::ClaimedOwners>,
@@ -940,6 +1327,12 @@ mod inner {
         /// The named graphs the sink wrote, in first-use order. Each one
         /// new to the import belongs in its commit's `graph_delta`.
         pub named_graphs: Vec<NamedGraphUse>,
+        /// For a chunk of a split document, what it holds for lists until
+        /// the whole document is in (see [`ImportSink::set_split_document`]).
+        pub list_carry: Option<ListCarry>,
+        /// For a chunk of a split document, the lists it stores ahead of the
+        /// document's end in a batch of their own (see [`ListCandidates`]).
+        pub list_candidates: Option<ListCandidates>,
     }
 
     impl<'a> ImportSink<'a> {
@@ -973,9 +1366,9 @@ mod inner {
                 spool_ctx: None,
                 lists: Vec::new(),
                 open_lists: HashMap::new(),
-                anon: HashSet::new(),
-                anon_terms: Vec::new(),
+                cells: Vec::new(),
                 held: Vec::new(),
+                split_document: false,
                 list_owners: None,
                 list_storage: ListStorage::Compact,
                 pending_links: HashMap::new(),
@@ -1009,9 +1402,9 @@ mod inner {
                 spool_ctx: None,
                 lists: Vec::new(),
                 open_lists: HashMap::new(),
-                anon: HashSet::new(),
-                anon_terms: Vec::new(),
+                cells: Vec::new(),
                 held: Vec::new(),
+                split_document: false,
                 list_owners: None,
                 list_storage: ListStorage::Compact,
                 pending_links: HashMap::new(),
@@ -1036,6 +1429,16 @@ mod inner {
         /// spool (a spooled chunk takes its spool config's).
         pub fn set_list_storage(&mut self, list_storage: ListStorage) {
             self.list_storage = list_storage;
+        }
+
+        /// This chunk is one of several cut from one document. A list
+        /// written out as triples may span its chunks, so the chunk does not
+        /// fold one whose cells its other chunks may name: it hands on what
+        /// it holds ([`ImportSinkOutput::list_carry`]) for
+        /// [`decide_carried_lists`]. Needs a spool context, whose subject
+        /// dictionary records what the chunk wrote.
+        pub fn set_split_document(&mut self) {
+            self.split_document = true;
         }
 
         /// Refuse a statement whose predicate is `rdf:reifies` or one of the
@@ -1104,6 +1507,13 @@ mod inner {
             TransactError,
         > {
             let output = self.into_output()?;
+            if output.list_carry.is_some() || output.list_candidates.is_some() {
+                return Err(TransactError::CommitCodec(CommitCodecError::InvalidOp(
+                    "a chunk of a split document hands on lists this import path cannot \
+                     carry"
+                        .to_string(),
+                )));
+            }
             if let Some(graph) = output.named_graphs.first() {
                 return Err(TransactError::CommitCodec(CommitCodecError::InvalidOp(
                     format!(
@@ -1123,44 +1533,284 @@ mod inner {
         /// [`encode_failure`]).
         pub fn into_output(self) -> Result<ImportSinkOutput, TransactError> {
             let mut sink = self;
-            let lists: Vec<_> = std::mem::take(&mut sink.lists)
-                .into_iter()
-                .map(|(members, cells)| crate::lists::PendingList::new(members, cells))
-                .collect();
+            let begun = std::mem::take(&mut sink.lists);
             if sink.list_storage == ListStorage::Rdf {
-                for flake in std::mem::take(&mut sink.held) {
-                    sink.write_flake(&flake);
-                }
-                for flake in lists
+                // A ledger of RDF lists holds nothing back.
+                for flake in begun
                     .into_iter()
-                    .flat_map(crate::lists::PendingList::into_chain)
+                    .flat_map(|l| crate::lists::PendingList::new(l.members, l.cells).into_chain())
                 {
                     sink.write_flake(&flake);
                 }
-                return sink.finish_output();
+                return sink.finish_output(None, None);
             }
-            let anon = std::mem::take(&mut sink.anon);
-            let (held, lists) =
-                crate::lists::nest_lists(lists, std::mem::take(&mut sink.held), |sid| {
-                    anon.contains(sid)
-                });
-            for flake in &held {
+            if sink.split_document {
+                return sink.carry_output(begun);
+            }
+            let (flakes, open) = sink.take_held(&begun);
+            let is_cell = |sid: &Sid| open.contains_key(sid);
+            let (flakes, chained) = crate::lists::chain_lists(flakes, is_cell);
+            let mut lists: Vec<_> = begun
+                .into_iter()
+                .map(|l| crate::lists::PendingList::new(l.members, l.cells))
+                .collect();
+            lists.extend(chained.into_iter().enumerate().map(|(i, members)| {
+                crate::lists::PendingList::new(
+                    members,
+                    format!("{}--x{}-{i}-", sink.skolem_base, sink.sub_chunk),
+                )
+            }));
+            let (flakes, lists) = crate::lists::nest_lists(lists, flakes, is_cell);
+            for flake in &flakes {
                 sink.write_flake(flake);
             }
-            if !lists.is_empty() {
-                let owners = sink
-                    .list_owners
-                    .clone()
-                    .or_else(|| sink.spool_ctx.as_ref().map(|c| Arc::clone(&c.list_owners)))
-                    .unwrap_or_default();
-                for flake in crate::lists::store_lists_claiming(lists, &owners) {
-                    sink.write_flake(&flake);
-                }
-            }
-            sink.finish_output()
+            sink.store_lists(lists);
+            sink.finish_output(None, None)
         }
 
-        fn finish_output(self) -> Result<ImportSinkOutput, TransactError> {
+        /// [`Self::into_output`] for a chunk of a split document. A `( … )`
+        /// is stored here, its inner lists folded, unless it names a labeled
+        /// blank node that may still head a list; that list goes on in the
+        /// [`ListCarry`]. The chains among the held triples are folded as
+        /// [`Self::chain_held`] says, and every held triple left goes on in
+        /// the carry too.
+        fn carry_output(
+            mut self,
+            begun: Vec<BegunList>,
+        ) -> Result<ImportSinkOutput, TransactError> {
+            let Some(chunk_idx) = self.spool_ctx.as_ref().map(|c| c.chunk_idx) else {
+                return Err(TransactError::CommitCodec(CommitCodecError::InvalidOp(
+                    "a chunk of a split document needs a spool context".to_string(),
+                )));
+            };
+            let reaching = self.reaching_labeled(&begun);
+            let (flakes, open) = self.take_held(&begun);
+            let mut local = Vec::new();
+            let mut carried = Vec::new();
+            for (list, reaches) in begun.into_iter().zip(reaching) {
+                let list = crate::lists::PendingList::new(list.members, list.cells);
+                if reaches {
+                    carried.push(list);
+                } else {
+                    local.push(list);
+                }
+            }
+            let anon_cell = |sid: &Sid| open.get(sid) == Some(&true);
+            let (flakes, local) = crate::lists::nest_lists(local, flakes, anon_cell);
+            self.store_lists(local);
+            let (flakes, candidates) = self.chain_held(flakes, &open, chunk_idx);
+            let carry = ListCarry {
+                skolem_base: self.skolem_base.clone(),
+                chunk_idx,
+                flakes,
+                lists: carried,
+            };
+            self.finish_output(Some(carry), candidates)
+        }
+
+        /// The chains among `flakes`, held triples of a chunk of a split
+        /// document whose blank nodes `open` may be cells, folded as a
+        /// transaction folds them, and the triples left.
+        ///
+        /// - A list folded from anonymous cells only is stored here.
+        /// - A list folded from cells that include labeled ones becomes a
+        ///   candidate ([`ListCandidates`]): it stands unless another chunk
+        ///   names one of its cells.
+        /// - A list holding a labeled node that may still head a list, whose
+        ///   cells another chunk may describe, goes back among the triples
+        ///   left, as the triples it was folded from.
+        fn chain_held(
+            &mut self,
+            flakes: Vec<Flake>,
+            open: &HashMap<Sid, bool>,
+            chunk_idx: usize,
+        ) -> (Vec<Flake>, Option<ListCandidates>) {
+            let is_cell = |sid: &Sid| open.contains_key(sid);
+            let (flakes, chained) = crate::lists::chain_lists_traced(flakes, is_cell);
+            if chained.is_empty() {
+                return (flakes, None);
+            }
+            let (lists, chains): (Vec<_>, Vec<_>) = chained
+                .into_iter()
+                .enumerate()
+                .map(|(i, chained)| {
+                    let cells = format!("{}--x{}-{i}-", self.skolem_base, self.sub_chunk);
+                    let list = crate::lists::PendingList::new(chained.members, cells);
+                    (list, chained.triples)
+                })
+                .unzip();
+            let (mut flakes, nested) = crate::lists::nest_lists_traced(lists, flakes, is_cell);
+            let labeled = |sid: &Sid| open.get(sid) == Some(&false);
+            let rdf_first = Sid::new(
+                fluree_vocab::namespaces::RDF,
+                fluree_vocab::predicates::RDF_FIRST,
+            );
+            let mut stored = Vec::new();
+            let mut candidates = Vec::new();
+            let mut cells = CandidateCells::new(&self.skolem_base);
+            for ((list, inner), chain) in nested.into_iter().zip(chains) {
+                // The edge, then each cell's two triples, each followed by
+                // those of the list its `rdf:first` heads.
+                let mut triples = Vec::with_capacity(chain.len());
+                let mut chain = chain.into_iter();
+                triples.extend(chain.next());
+                let mut inner = inner.into_iter();
+                while let (Some(first), Some(rest)) = (chain.next(), chain.next()) {
+                    triples.extend([first, rest]);
+                    triples.extend(inner.next().into_iter().flatten());
+                }
+                let reaches = list
+                    .members()
+                    .iter()
+                    .any(|m| matches!(&m.o, FlakeValue::Ref(o) if labeled(o)));
+                if reaches {
+                    flakes.extend(triples);
+                    continue;
+                }
+                let folded: Vec<&Sid> = triples
+                    .iter()
+                    .filter(|f| f.p == rdf_first)
+                    .map(|f| &f.s)
+                    .collect();
+                if !folded.iter().any(|cell| labeled(cell)) {
+                    stored.push(list);
+                } else if cells.push(list.members().len(), &folded) {
+                    candidates.push(list);
+                } else {
+                    flakes.extend(triples);
+                }
+            }
+            self.store_lists(stored);
+            let candidates = (!candidates.is_empty()).then(|| ListCandidates {
+                skolem_base: self.skolem_base.clone(),
+                chunk_idx,
+                lists: candidates,
+                cells,
+            });
+            (flakes, candidates)
+        }
+
+        /// For each list begun, whether it names a labeled blank node that
+        /// may still be a cell, itself or through a nested `( … )`'s
+        /// anonymous cells: a node another chunk of the document may
+        /// describe.
+        fn reaching_labeled(&self, begun: &[BegunList]) -> Vec<bool> {
+            if begun.iter().all(|l| l.blanks.is_empty()) {
+                return vec![false; begun.len()];
+            }
+            let mut objects: HashMap<usize, Vec<TermId>> = HashMap::new();
+            for h in self.held.iter().filter(|h| h.live) {
+                if let Some(c) = self.cell_of(h.s) {
+                    if self.cells[c].anon && !self.cells[c].out {
+                        objects.entry(c).or_default().push(h.o);
+                    }
+                }
+            }
+            begun
+                .iter()
+                .map(|list| {
+                    let mut stack = list.blanks.clone();
+                    let mut seen = HashSet::new();
+                    while let Some(term) = stack.pop() {
+                        let Some(c) = self.cell_of(term) else {
+                            continue;
+                        };
+                        if self.cells[c].out || !seen.insert(c) {
+                            continue;
+                        }
+                        if !self.cells[c].anon {
+                            return true;
+                        }
+                        if let Some(next) = objects.get(&c) {
+                            stack.extend(next);
+                        }
+                    }
+                    false
+                })
+                .collect()
+        }
+
+        /// The held triples not yet written, as flakes, and the blank nodes
+        /// among them and among `begun`'s members that may still be cells,
+        /// each with whether it is anonymous.
+        fn take_held(&mut self, begun: &[BegunList]) -> (Vec<Flake>, HashMap<Sid, bool>) {
+            let held = std::mem::take(&mut self.held);
+            let mut open = HashMap::new();
+            let mut flakes = Vec::with_capacity(held.len());
+            let mut note = |sink: &Self, term: TermId| {
+                if let ResolvedTerm::Blank { sid, cell } = &sink.terms[term.index() as usize] {
+                    let cell = sink.cells[*cell as usize];
+                    if !cell.out {
+                        open.insert(sid.clone(), cell.anon);
+                    }
+                }
+            };
+            for h in held.iter().filter(|h| h.live) {
+                note(self, h.s);
+                note(self, h.o);
+                flakes.push(self.held_flake(h));
+            }
+            for term in begun.iter().flat_map(|l| l.blanks.iter()) {
+                note(self, *term);
+            }
+            (flakes, open)
+        }
+
+        /// Store `lists` compactly, each under its owner's next list id
+        /// across the import's chunks, at this chunk's `t`.
+        fn store_lists(&mut self, lists: Vec<crate::lists::PendingList>) {
+            if lists.is_empty() {
+                return;
+            }
+            let owners = self
+                .list_owners
+                .clone()
+                .or_else(|| self.spool_ctx.as_ref().map(|c| Arc::clone(&c.list_owners)))
+                .unwrap_or_default();
+            for mut flake in crate::lists::store_lists_claiming(lists, &owners) {
+                flake.t = self.t;
+                self.write_flake(&flake);
+            }
+        }
+
+        /// Write `flakes` and store `lists`, decided by
+        /// [`decide_carried_lists`], as this chunk's, at its `t`.
+        pub fn write_decided(
+            &mut self,
+            flakes: Vec<Flake>,
+            lists: Vec<crate::lists::PendingList>,
+        ) -> Result<(), TransactError> {
+            let graphs = flakes
+                .iter()
+                .chain(lists.iter().flat_map(crate::lists::PendingList::members))
+                .filter_map(|f| f.g.clone());
+            for graph in graphs {
+                if self.named_graph_slots.contains_key(&graph) {
+                    continue;
+                }
+                let iri = self.ns.iri_for_sid(&graph).ok_or_else(|| {
+                    TransactError::CommitCodec(CommitCodecError::InvalidOp(format!(
+                        "graph name {graph:?} uses a namespace code with no prefix"
+                    )))
+                })?;
+                self.named_graph_slots
+                    .insert(graph.clone(), self.named_graphs.len());
+                self.named_graphs
+                    .push((graph, NamedGraphUse { iri, g_id: None }));
+            }
+            for mut flake in flakes {
+                flake.t = self.t;
+                self.write_flake(&flake);
+            }
+            self.store_lists(lists);
+            Ok(())
+        }
+
+        fn finish_output(
+            self,
+            list_carry: Option<ListCarry>,
+            list_candidates: Option<ListCandidates>,
+        ) -> Result<ImportSinkOutput, TransactError> {
             if let Some(err) = self.encode_error {
                 return Err(err);
             }
@@ -1169,6 +1819,8 @@ mod inner {
                 prefix_map: self.prefix_map,
                 spool_ctx: self.spool_ctx,
                 named_graphs: self.named_graphs.into_iter().map(|(_, g)| g).collect(),
+                list_carry,
+                list_candidates,
             })
         }
 
@@ -1187,6 +1839,18 @@ mod inner {
             id
         }
 
+        /// The term of a blank node new to the chunk, with its cell.
+        fn add_blank(&mut self, sid: Sid, anon: bool) -> TermId {
+            let cell = self.cells.len() as u32;
+            self.cells.push(Cell {
+                anon,
+                out: false,
+                named: false,
+                edge: NO_EDGE,
+            });
+            self.add_term(ResolvedTerm::Blank { sid, cell })
+        }
+
         fn skolemize(&mut self, local: &str) -> Sid {
             let unique_id = format!("{}-{}", self.skolem_base, local);
             self.ns.blank_node_sid(&unique_id)
@@ -1194,18 +1858,137 @@ mod inner {
 
         fn resolve_sid(&self, id: TermId) -> Option<Sid> {
             match &self.terms[id.index() as usize] {
-                ResolvedTerm::Sid(sid) => Some(sid.clone()),
+                ResolvedTerm::Sid(sid) | ResolvedTerm::Blank { sid, .. } => Some(sid.clone()),
                 ResolvedTerm::Literal { .. } => None,
             }
         }
 
         fn resolve_object(&self, id: TermId) -> Option<(FlakeValue, DatatypeConstraint)> {
             match &self.terms[id.index() as usize] {
-                ResolvedTerm::Sid(sid) => Some((
+                ResolvedTerm::Sid(sid) | ResolvedTerm::Blank { sid, .. } => Some((
                     FlakeValue::Ref(sid.clone()),
                     DatatypeConstraint::Explicit(DT_ID.clone()),
                 )),
                 ResolvedTerm::Literal { value, dtc } => Some((value.clone(), dtc.clone())),
+            }
+        }
+
+        /// The [`Self::cells`] index of `id`, when it is a blank node.
+        fn cell_of(&self, id: TermId) -> Option<usize> {
+            match &self.terms[id.index() as usize] {
+                ResolvedTerm::Blank { cell, .. } => Some(*cell as usize),
+                _ => None,
+            }
+        }
+
+        /// Whether `triple`, which names a blank node, waits for the chunk's
+        /// end as a possible part of a list, and what it tells of the blank
+        /// nodes it names. A cell holds one `rdf:first` and one `rdf:rest`,
+        /// named once, by an edge from a subject that is no blank node or by
+        /// another cell ([`crate::lists::chain_lists`]): any other triple
+        /// about a node, or a triple written straight away that names it,
+        /// rules it out.
+        fn holds(&mut self, subject: TermId, p: &Sid, object: TermId) -> bool {
+            if self.list_storage == ListStorage::Rdf {
+                return false;
+            }
+            let s = self.cell_of(subject);
+            let o = self.cell_of(object);
+            if s.is_none() && o.is_none() {
+                return false;
+            }
+            let on_list = p.namespace_code == fluree_vocab::namespaces::RDF
+                && matches!(
+                    p.name.as_ref(),
+                    fluree_vocab::predicates::RDF_FIRST | fluree_vocab::predicates::RDF_REST
+                );
+            if let Some(s) = s {
+                if on_list && !self.cells[s].out {
+                    if let Some(o) = o {
+                        if self.cells[o].named {
+                            self.rule_out(o);
+                        } else {
+                            self.cells[o].named = true;
+                        }
+                    }
+                    return true;
+                }
+                self.rule_out(s);
+                if let Some(o) = o {
+                    self.rule_out(o);
+                }
+                return false;
+            }
+            let o = o.expect("subject or object is a blank node");
+            if on_list || self.cells[o].out || self.cells[o].named {
+                self.rule_out(o);
+                return false;
+            }
+            self.cells[o].named = true;
+            self.cells[o].edge = self.held.len() as u32;
+            true
+        }
+
+        /// Rule out the blank node `id` names, if any, as a cell.
+        fn rule_out_term(&mut self, id: TermId) {
+            if let Some(cell) = self.cell_of(id) {
+                self.rule_out(cell);
+            }
+        }
+
+        /// Rule out `cell` as a list's cell, writing the edge held for it.
+        fn rule_out(&mut self, cell: usize) {
+            let cell = &mut self.cells[cell];
+            if cell.out {
+                return;
+            }
+            cell.out = true;
+            let edge = std::mem::replace(&mut cell.edge, NO_EDGE);
+            if edge != NO_EDGE {
+                let held = &mut self.held[edge as usize];
+                held.live = false;
+                let held = *held;
+                let flake = self.held_flake(&held);
+                self.write_flake(&flake);
+            }
+        }
+
+        /// The flake of a held triple.
+        fn held_flake(&self, held: &Held) -> Flake {
+            let s = self.resolve_sid(held.s).expect("a held subject is a node");
+            let p = self
+                .resolve_sid(held.p)
+                .expect("a held predicate is an IRI");
+            let (o, dtc) = self.resolve_object(held.o).expect("a held object resolves");
+            let graph = (held.graph != NO_GRAPH).then_some(held.graph as usize);
+            self.flake(s, p, o, &dtc, graph, None)
+        }
+
+        /// A flake of the chunk: in the default graph, or the named graph of
+        /// `named_graphs` slot `graph`.
+        fn flake(
+            &self,
+            s: Sid,
+            p: Sid,
+            o: FlakeValue,
+            dtc: &DatatypeConstraint,
+            graph: Option<usize>,
+            list_index: Option<i32>,
+        ) -> Flake {
+            let dt = dtc.datatype().clone();
+            let meta = FlakeMeta::from_parts(dtc.lang_tag(), list_index);
+            match graph {
+                None => Flake::new(s, p, o, dt, self.t, true, meta),
+                Some(slot) => Flake::new_in_graph(
+                    self.named_graphs[slot].0.clone(),
+                    s,
+                    p,
+                    o,
+                    dt,
+                    self.t,
+                    true,
+                    meta,
+                ),
             }
         }
 
@@ -1274,6 +2057,10 @@ mod inner {
             let graph = graph.or(self.target_graph);
 
             if fluree_db_core::is_reserved_reifies_predicate(&p) {
+                // A reifier's slot: the reifier says more than a cell would,
+                // and the link's triple term names the slot's node.
+                self.rule_out_term(subject);
+                self.rule_out_term(object);
                 self.absorb_slot(s, &p, o, dtc, graph);
                 return;
             }
@@ -1295,16 +2082,11 @@ mod inner {
                 return;
             }
 
-            let dt = dtc.datatype().clone();
-            let lang = dtc.lang_tag().map(std::string::ToString::to_string);
-
-            let meta = FlakeMeta::from_parts(lang.as_deref(), list_index);
-
             // Late hard guard: reject (FlakeValue, datatype) shapes that would
             // produce corrupt flakes (e.g. scalar object key with VECTOR_ID
             // datatype). Surface as the sink's encode error so the import fails
             // loudly rather than silently dropping/storing bad records.
-            if let Err(e) = crate::generate::flakes::validate_value_dt_pair(&o, &dt) {
+            if let Err(e) = crate::generate::flakes::validate_value_dt_pair(&o, dtc.datatype()) {
                 if self.encode_error.is_none() {
                     // A vector no ledger can store is refused as a write of
                     // it is, naming its property and graph.
@@ -1328,27 +2110,22 @@ mod inner {
                 return;
             }
 
-            let flake = match graph {
-                None => Flake::new(s, p, o, dt, self.t, true, meta),
-                Some(slot) => Flake::new_in_graph(
-                    self.named_graphs[slot].0.clone(),
-                    s,
-                    p,
-                    o,
-                    dt,
-                    self.t,
-                    true,
-                    meta,
-                ),
-            };
             if list_index.is_none() {
-                if self.holds_for_lists(subject, &flake) {
-                    self.held.push(flake);
+                if self.holds(subject, &p, object) {
+                    self.held.push(Held {
+                        s: subject,
+                        p: predicate,
+                        o: object,
+                        graph: graph.map_or(NO_GRAPH, |slot| slot as u32),
+                        live: true,
+                    });
                 } else {
+                    let flake = self.flake(s, p, o, &dtc, graph, None);
                     self.write_flake(&flake);
                 }
                 return;
             }
+            let flake = self.flake(s, p, o, &dtc, graph, list_index);
             let owner = (flake.g.clone(), flake.s.clone(), flake.p.clone());
             let list = match self.open_lists.get(&owner) {
                 Some(&list) if list_index != Some(0) => list,
@@ -1359,51 +2136,20 @@ mod inner {
                         self.sub_chunk,
                         self.lists.len()
                     );
-                    self.lists.push((Vec::new(), cells));
+                    self.lists.push(BegunList {
+                        members: Vec::new(),
+                        cells,
+                        blanks: Vec::new(),
+                    });
                     let list = self.lists.len() - 1;
                     self.open_lists.insert(owner, list);
                     list
                 }
             };
-            self.lists[list].0.push(flake);
-        }
-
-        /// Whether `flake`, about `subject`, waits for the chunk's end to be
-        /// folded into a list: an `rdf:first` or `rdf:rest` of an anonymous
-        /// node of this chunk. Any other triple about one, or a triple term
-        /// naming one, rules it out as a cell, and is written straight away.
-        fn holds_for_lists(&mut self, subject: TermId, flake: &Flake) -> bool {
-            // A ledger of RDF lists folds nothing: every triple is written as
-            // it comes.
-            if self.list_storage == ListStorage::Rdf {
-                return false;
+            if self.cell_of(object).is_some() {
+                self.lists[list].blanks.push(object);
             }
-            if let FlakeValue::TripleTerm(term) = &flake.o {
-                if !self.anon.is_empty() {
-                    self.anon.remove(&term.s);
-                    if let FlakeValue::Ref(o) = &term.o {
-                        self.anon.remove(o);
-                    }
-                }
-            }
-            let Some(anon) = self.anon_terms.get_mut(subject.index() as usize) else {
-                return false;
-            };
-            if !*anon {
-                return false;
-            }
-            let p = &flake.p;
-            if p.namespace_code == fluree_vocab::namespaces::RDF
-                && matches!(
-                    p.name.as_ref(),
-                    fluree_vocab::predicates::RDF_FIRST | fluree_vocab::predicates::RDF_REST
-                )
-            {
-                return true;
-            }
-            *anon = false;
-            self.anon.remove(&flake.s);
-            false
+            self.lists[list].members.push(flake);
         }
 
         /// Write `flake` to the commit, and to the spool once encoded.
@@ -1562,7 +2308,7 @@ mod inner {
                         return id;
                     }
                     let sid = self.skolemize(l);
-                    let id = self.add_term(ResolvedTerm::Sid(sid));
+                    let id = self.add_blank(sid, false);
                     self.blank_labels.insert(l.to_string(), id);
                     id
                 }
@@ -1591,14 +2337,7 @@ mod inner {
                         format_args!("{}-{}", self.sub_chunk, self.blank_counter),
                     );
                     let sid = self.skolemize(&label);
-                    self.anon.insert(sid.clone());
-                    let id = self.add_term(ResolvedTerm::Sid(sid));
-                    let i = id.index() as usize;
-                    if self.anon_terms.len() <= i {
-                        self.anon_terms.resize(i + 1, false);
-                    }
-                    self.anon_terms[i] = true;
-                    id
+                    self.add_blank(sid, true)
                 }
             }
         }
@@ -1719,6 +2458,9 @@ mod inner {
                 self.resolve_sid(predicate),
                 self.resolve_object(object),
             )?;
+            // A triple term names its nodes, as no cell is named.
+            self.rule_out_term(subject);
+            self.rule_out_term(object);
             Ok(self.add_term(ResolvedTerm::Literal {
                 value: term,
                 dtc: DatatypeConstraint::Explicit(
@@ -1750,6 +2492,9 @@ mod inner {
                 return Ok(());
             };
 
+            for term in [subject, object, reifier] {
+                self.rule_out_term(term);
+            }
             self.push_link(s, p, o, &dtc, &ann, self.target_graph);
             Ok(())
         }
@@ -1778,6 +2523,9 @@ mod inner {
                 return Ok(());
             };
 
+            for term in [subject, object, reifier] {
+                self.rule_out_term(term);
+            }
             self.push_link(s, p, o, &dtc, &ann, Some(slot));
             Ok(())
         }
@@ -2537,14 +3285,376 @@ mod inner {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        // -- lists written out as triples ------------------------------------
+
+        const PREFIXES: &str = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+                                @prefix ex: <http://example.org/> .\n";
+
+        /// A stored flake as the list tests compare them.
+        fn shown(f: &Flake) -> String {
+            let o = match &f.o {
+                FlakeValue::Ref(o) => o.name.to_string(),
+                o => format!("{o:?}"),
+            };
+            let m = f.m.as_ref().map(|m| (m.lang.clone(), m.list, m.i));
+            format!("{} {} {o} {m:?}", f.s.name, f.p.name)
+        }
+
+        /// What a transaction of `lines` stores.
+        fn transacted(lines: &[&str]) -> std::collections::BTreeSet<String> {
+            let mut ns = NamespaceRegistry::new();
+            let mut sink = crate::flake_sink::FlakeSink::new(&mut ns, 1, "doc".to_string());
+            fluree_graph_turtle::parse(&format!("{PREFIXES}{}", lines.join("\n")), &mut sink)
+                .unwrap();
+            let (mut flakes, lists) = sink.into_flakes_and_lists().unwrap();
+            flakes.extend(crate::lists::store_new_lists(lists));
+            flakes.iter().map(shown).collect()
+        }
+
+        /// What a bulk import of `lines` stores, the document cut into chunks
+        /// after each statement index in `cuts`; with none, one whole chunk.
+        fn imported(lines: &[&str], cuts: &[usize]) -> std::collections::BTreeSet<String> {
+            imported_by(lines, cuts).0
+        }
+
+        /// How many batches of lists the chunks held back, and how many of
+        /// those another chunk named a cell of.
+        #[derive(Debug, Default, PartialEq)]
+        struct HeldBack {
+            batches: usize,
+            dirty: usize,
+        }
+
+        /// [`imported`], and how the held-back batches went: as the import
+        /// does, each chunk's candidate lists are encoded in a batch of their
+        /// own, committed unless another chunk names a cell of theirs, and
+        /// stored as triples otherwise.
+        fn imported_by(
+            lines: &[&str],
+            cuts: &[usize],
+        ) -> (std::collections::BTreeSet<String>, HeldBack) {
+            use fluree_vocab::namespaces::BLANK_NODE;
+            let ns = NamespaceRegistry::new();
+            let config = make_spool_config(&ns);
+            let dir = tempfile::tempdir().unwrap();
+            let mut bounds = vec![0];
+            bounds.extend_from_slice(cuts);
+            bounds.push(lines.len());
+            let split = !cuts.is_empty();
+            let mut stored = std::collections::BTreeSet::new();
+            let mut carries = Vec::new();
+            let mut candidates = Vec::new();
+            let mut dicts = Vec::new();
+            for (k, range) in bounds.windows(2).enumerate() {
+                let ttl = format!("{PREFIXES}{}", lines[range[0]..range[1]].join("\n"));
+                let mut cache = WorkerCache::new(Arc::clone(&config.ns_alloc));
+                let mut sink =
+                    ImportSink::new_cached(&mut cache, 1, "doc".to_string(), k as u32, false)
+                        .unwrap();
+                let path = dir.path().join(format!("chunk_{k}.spool"));
+                sink.set_spool_context(SpoolContext::new(path, k, 0, &config).unwrap());
+                if split {
+                    sink.set_split_document();
+                }
+                fluree_graph_turtle::parse(&ttl, &mut sink).unwrap();
+                let output = sink.into_output().unwrap();
+                let commit = output.writer.finish(&make_envelope(1)).unwrap();
+                stored.extend(read_commit(&commit.bytes).unwrap().flakes.iter().map(shown));
+                let spool = output.spool_ctx.unwrap().finish_buffered();
+                dicts.push(spool.subjects.into_forward_entries());
+                carries.extend(output.list_carry);
+                candidates.extend(output.list_candidates);
+            }
+            assert_eq!(
+                split,
+                !carries.is_empty(),
+                "every chunk of a split document carries"
+            );
+            // Each chunk's candidates, in a batch of their own.
+            let batches: Vec<_> = candidates
+                .into_iter()
+                .enumerate()
+                .map(|(i, candidates)| {
+                    let mut cache = WorkerCache::new(Arc::clone(&config.ns_alloc));
+                    let mut sink =
+                        ImportSink::new_cached(&mut cache, 1, String::new(), 0, false).unwrap();
+                    let path = dir.path().join(format!("batch_{i}.spool"));
+                    sink.set_spool_context(SpoolContext::new(path, 0, 0, &config).unwrap());
+                    sink.write_decided(Vec::new(), candidates.lists).unwrap();
+                    let output = sink.into_output().unwrap();
+                    let commit = output.writer.finish(&make_envelope(1)).unwrap();
+                    let flakes = read_commit(&commit.bytes).unwrap().flakes;
+                    let dict = output.spool_ctx.unwrap().finish_buffered().subjects;
+                    let ListCandidates {
+                        skolem_base,
+                        chunk_idx,
+                        cells,
+                        ..
+                    } = candidates;
+                    (skolem_base, chunk_idx, cells, flakes, dict)
+                })
+                .collect();
+            let parts: Vec<_> = batches
+                .iter()
+                .map(|(base, _, cells, _, dict)| (base.as_str(), cells, Some(dict)))
+                .collect();
+            let dirty = dirty_candidates(&parts, &carries, |chunk, named| {
+                for (ns, name) in &dicts[chunk] {
+                    if *ns == BLANK_NODE {
+                        named(name);
+                    }
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            let held_back = HeldBack {
+                batches: batches.len(),
+                dirty: dirty.len(),
+            };
+            for (i, (base, chunk, cells, flakes, dict)) in batches.into_iter().enumerate() {
+                if dirty.contains(&i) {
+                    let triples = rebuild_candidates(flakes, &cells).unwrap();
+                    carries.push(ListCarry::rebuilt(base, chunk, triples));
+                } else {
+                    stored.extend(flakes.iter().map(shown));
+                    carries.push(ListCarry::of_chunk(base, dicts.len()));
+                    dicts.push(dict.into_forward_entries());
+                }
+            }
+            let (flakes, lists) = decide_carried_lists(carries, |chunk, named| {
+                for (ns, name) in &dicts[chunk] {
+                    if *ns == BLANK_NODE {
+                        named(name);
+                    }
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            stored.extend(flakes.iter().map(shown));
+            let lists = crate::lists::store_lists_claiming(lists, &config.list_owners);
+            stored.extend(lists.iter().map(shown));
+            (stored, held_back)
+        }
+
+        /// A bulk import of `lines` stores what a transaction of them does,
+        /// whole and cut into chunks at every statement boundary and between
+        /// all of them.
+        fn stored_as_transacted(lines: &[&str]) {
+            let want = transacted(lines);
+            assert_eq!(imported(lines, &[]), want, "one chunk");
+            for cut in 1..lines.len() {
+                assert_eq!(imported(lines, &[cut]), want, "cut after statement {cut}");
+            }
+            let every: Vec<usize> = (1..lines.len()).collect();
+            assert_eq!(imported(lines, &every), want, "a chunk per statement");
+        }
+
+        fn holds_triples(stored: &std::collections::BTreeSet<String>) -> bool {
+            stored
+                .iter()
+                .any(|f| f.contains(" first ") || f.contains(" rest "))
+        }
+
+        const CHAIN: [&str; 5] = [
+            "ex:s ex:p _:l0 .",
+            "_:l0 rdf:first \"a\" .",
+            "_:l0 rdf:rest _:l1 .",
+            "_:l1 rdf:first \"b\" .",
+            "_:l1 rdf:rest rdf:nil .",
+        ];
+
+        #[test]
+        fn a_spelled_out_list_is_stored_compactly() {
+            assert!(
+                !holds_triples(&transacted(&CHAIN)),
+                "a transaction folds it"
+            );
+            stored_as_transacted(&CHAIN);
+            let mut cells_first = CHAIN;
+            cells_first.reverse();
+            stored_as_transacted(&cells_first);
+        }
+
+        #[test]
+        fn a_list_whose_cell_says_more_stays_triples() {
+            let mut lines = CHAIN.to_vec();
+            lines.push("_:l1 ex:q \"x\" .");
+            assert!(holds_triples(&transacted(&lines)));
+            stored_as_transacted(&lines);
+        }
+
+        #[test]
+        fn a_list_named_twice_stays_triples() {
+            for extra in [
+                "ex:t ex:p _:l0 .",
+                "ex:t ex:r _:l1 .",
+                "ex:z rdf:first _:l1 .",
+                "_:l0 rdf:first \"a\" .",
+                "ex:x ex:src <<( _:l1 rdf:first \"b\" )>> .",
+            ] {
+                let mut lines = CHAIN.to_vec();
+                lines.insert(2, extra);
+                assert!(holds_triples(&transacted(&lines)), "{extra}");
+                stored_as_transacted(&lines);
+            }
+        }
+
+        #[test]
+        fn a_list_holding_a_list_is_nested() {
+            let mut lines = CHAIN.to_vec();
+            lines[1] = "_:l0 rdf:first _:m0 .";
+            lines.extend(["_:m0 rdf:first \"x\" .", "_:m0 rdf:rest rdf:nil ."]);
+            assert!(!holds_triples(&transacted(&lines)));
+            stored_as_transacted(&lines);
+            stored_as_transacted(&[
+                "ex:s ex:p ( \"a\" _:l0 ) .",
+                "_:l0 rdf:first \"b\" .",
+                "_:l0 rdf:rest rdf:nil .",
+            ]);
+        }
+
+        #[test]
+        fn blank_nodes_that_are_no_list_are_written_as_they_are() {
+            stored_as_transacted(&[
+                "ex:s ex:p _:b .",
+                "_:b ex:q \"x\" .",
+                "ex:s ex:r _:dangling .",
+                "_:a ex:p _:l0 .",
+                "_:l0 rdf:first \"a\" .",
+                "_:l0 rdf:rest rdf:nil .",
+                "ex:s ex:has _:a .",
+            ]);
+        }
+
+        /// An edge to a blank node waits only until the node says something
+        /// a cell would not; a list's triples wait for the chunk's end.
+        #[test]
+        fn an_edge_waits_only_until_its_node_is_no_cell() {
+            let mut ns = NamespaceRegistry::new();
+            let mut sink = ImportSink::new(&mut ns, 1, "doc".to_string(), 0, false).unwrap();
+            let live = |sink: &ImportSink<'_>| sink.held.iter().filter(|h| h.live).count();
+            let ex = |sink: &mut ImportSink<'_>, local: &str| {
+                sink.term_iri(&format!("http://example.org/{local}"))
+            };
+            let rdf_first = fluree_vocab::rdf::FIRST;
+
+            let (s, p, q) = (ex(&mut sink, "s"), ex(&mut sink, "p"), ex(&mut sink, "q"));
+            let b = sink.term_blank(Some("b"));
+            sink.emit_triple(s, p, b).unwrap();
+            assert_eq!(live(&sink), 1, "the edge waits for its node");
+            let x = sink.term_literal("x", Datatype::xsd_string(), None);
+            sink.emit_triple(b, q, x).unwrap();
+            assert_eq!(
+                live(&sink),
+                0,
+                "the node is no cell, so its edge is written"
+            );
+
+            let l = sink.term_blank(Some("l"));
+            sink.emit_triple(s, q, l).unwrap();
+            let first = sink.term_iri(rdf_first);
+            let a = sink.term_literal("a", Datatype::xsd_string(), None);
+            sink.emit_triple(l, first, a).unwrap();
+            assert_eq!(
+                live(&sink),
+                2,
+                "a list's edge and cell wait for the chunk's end"
+            );
+        }
+
+        /// `stored` with each list member's list id left out: a list takes
+        /// its owner's next id in the order the import's parts claim them
+        /// ([`crate::lists::store_lists_claiming`]).
+        fn unnumbered(stored: &std::collections::BTreeSet<String>) -> Vec<String> {
+            let mut out: Vec<String> = stored
+                .iter()
+                .map(|f| match f.rfind("Some((") {
+                    Some(at) => {
+                        let (head, meta) = f.split_at(at);
+                        let mut parts: Vec<&str> = meta.splitn(3, ", ").collect();
+                        if parts.len() == 3 {
+                            parts[1] = "_";
+                        }
+                        format!("{head}{}", parts.join(", "))
+                    }
+                    None => f.clone(),
+                })
+                .collect();
+            out.sort();
+            out
+        }
+
+        /// In a split document, a chunk stores the lists it folds from
+        /// labeled cells ahead of the document's end, unless another chunk
+        /// names a cell: then they are decided with the whole document, as a
+        /// transaction decides them.
+        #[test]
+        fn a_chunk_holds_back_its_lists_until_no_other_chunk_names_a_cell() {
+            let ends_apart = |extra: &str| {
+                let mut lines = CHAIN.to_vec();
+                lines.push(extra);
+                let (stored, held_back) = imported_by(&lines, &[CHAIN.len()]);
+                assert_eq!(
+                    unnumbered(&stored),
+                    unnumbered(&transacted(&lines)),
+                    "{extra}"
+                );
+                (stored, held_back)
+            };
+            let held = |batches, dirty| HeldBack { batches, dirty };
+            let pad = "ex:z ex:q \"pad\" .";
+            let (stored, held_back) = ends_apart(pad);
+            assert_eq!(held_back, held(1, 0));
+            let mut lines = CHAIN.to_vec();
+            lines.push(pad);
+            assert_eq!(stored, transacted(&lines), "a batch committed as it is");
+            for named in [
+                "ex:t ex:p _:l0 .",
+                "_:l1 ex:q \"x\" .",
+                "ex:t ex:p ( _:l1 ) .",
+                "ex:x ex:src <<( _:l1 rdf:first \"b\" )>> .",
+                "_:l0 rdf:first \"a\" .",
+            ] {
+                assert_eq!(ends_apart(named).1, held(1, 1), "{named}");
+            }
+            // A list holding a node whose cells another chunk holds waits
+            // for the document's end instead.
+            let lines = [
+                "ex:s ex:p _:l0 .",
+                "_:l0 rdf:first _:m0 .",
+                "_:l0 rdf:rest rdf:nil .",
+                "_:m0 rdf:first \"x\" .",
+                "_:m0 rdf:rest rdf:nil .",
+            ];
+            let (stored, held_back) = imported_by(&lines, &[3]);
+            assert_eq!(stored, transacted(&lines));
+            assert!(!holds_triples(&stored));
+            assert_eq!(held_back, held(0, 0));
+        }
+
+        #[test]
+        fn an_anonymous_spelled_out_list_is_stored_compactly() {
+            let lines = [
+                "ex:s ex:p [ rdf:first \"a\" ; rdf:rest [ rdf:first \"b\" ; rdf:rest rdf:nil ] ] .",
+            ];
+            assert!(!holds_triples(&transacted(&lines)));
+            stored_as_transacted(&lines);
+        }
     }
 }
 
+pub use inner::decide_carried_lists;
+pub use inner::dirty_candidates;
 pub use inner::encode_failure;
+pub use inner::rebuild_candidates;
 pub use inner::BufferedSpoolResult;
+pub use inner::CandidateCells;
 pub use inner::FlakeRecord;
 pub use inner::ImportSink;
 pub use inner::ImportSinkOutput;
+pub use inner::ListCandidates;
+pub use inner::ListCarry;
 pub use inner::NamedGraphUse;
 pub use inner::SpoolConfig;
 pub use inner::SpoolContext;

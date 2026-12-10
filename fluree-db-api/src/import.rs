@@ -920,12 +920,19 @@ pub(crate) struct DocChunk {
     /// *anonymous* nodes need it, because their mint counter restarts in every
     /// sink. See `ImportSink::term_blank`.
     sub_chunk: u32,
+    /// The document was cut into chunks, so a list written out as triples may
+    /// span them (see `ImportSink::set_split_document`).
+    split: bool,
 }
 
 impl DocChunk {
     /// A chunk that is a whole document by itself.
     fn whole(doc: u64) -> Self {
-        Self { doc, sub_chunk: 0 }
+        Self {
+            doc,
+            sub_chunk: 0,
+            split: false,
+        }
     }
 
     /// The `{base}` in the parser's `fdb-{base}-{label}` skolem key.
@@ -961,7 +968,7 @@ struct SubChunkCounter {
 }
 
 impl SubChunkCounter {
-    fn next_for(&mut self, doc: u64) -> DocChunk {
+    fn next_for(&mut self, doc: u64, split: bool) -> DocChunk {
         if self.current != Some(doc) {
             #[cfg(debug_assertions)]
             debug_assert!(
@@ -974,7 +981,11 @@ impl SubChunkCounter {
         }
         let sub_chunk = self.next;
         self.next += 1;
-        DocChunk { doc, sub_chunk }
+        DocChunk {
+            doc,
+            sub_chunk,
+            split,
+        }
     }
 }
 
@@ -2157,6 +2168,7 @@ fn spawn_chained_ndjson_producer(
                                     segment,
                                 ),
                                 sub_chunk: u32::try_from(local_idx).unwrap_or(u32::MAX),
+                                split: true,
                             };
                             if std_tx.send((global_idx, doc, bytes)).is_err() {
                                 // Consumer aborted upstream — exit cleanly.
@@ -2433,11 +2445,14 @@ fn local_rechunk_loop(
     let mut sub_chunks = SubChunkCounter::default();
 
     macro_rules! emit {
-        ($doc:expr, $payload:expr) => {{
+        ($doc:expr, $payload:expr) => {
+            emit!($doc, $payload, false)
+        };
+        ($doc:expr, $payload:expr, $split:expr) => {{
             let payload = $payload;
             let payload_len = payload.len();
             let send_start = Instant::now();
-            let doc = sub_chunks.next_for(doc_ids.get($doc).copied().unwrap_or(0));
+            let doc = sub_chunks.next_for(doc_ids.get($doc).copied().unwrap_or(0), $split);
             if tx.send((next_idx, doc, payload)).is_err() {
                 // Consumer dropped the receiver — pipeline aborted upstream.
                 return Ok(());
@@ -2528,7 +2543,7 @@ fn local_rechunk_loop(
                         }
                         // Every sub-chunk of this file shares its document
                         // scope — that is the whole point of `doc`.
-                        emit!(fi, payload);
+                        emit!(fi, payload, true);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -2594,7 +2609,7 @@ fn local_rechunk_loop(
         let payload = std::mem::take(&mut buf);
         let payload_len = payload.len();
         let send_start = Instant::now();
-        let doc = sub_chunks.next_for(doc_ids.get(buf_doc).copied().unwrap_or(0));
+        let doc = sub_chunks.next_for(doc_ids.get(buf_doc).copied().unwrap_or(0), false);
         if tx.send((next_idx, doc, payload)).is_err() {
             // Consumer dropped the receiver — pipeline aborted upstream.
             return Ok(());
@@ -2874,7 +2889,10 @@ fn local_rechunk_loop_parallel(
     let mut buf_doc = 0usize;
     let mut sub_chunks = SubChunkCounter::default();
     let doc_chunk = |sub_chunks: &mut SubChunkCounter, file_idx: usize| {
-        sub_chunks.next_for(doc_ids.get(file_idx).copied().unwrap_or(0))
+        sub_chunks.next_for(doc_ids.get(file_idx).copied().unwrap_or(0), false)
+    };
+    let split_chunk = |sub_chunks: &mut SubChunkCounter, file_idx: usize| {
+        sub_chunks.next_for(doc_ids.get(file_idx).copied().unwrap_or(0), true)
     };
 
     while let Some((file_idx, event_rx)) = event_rxs.pop_front() {
@@ -2911,7 +2929,7 @@ fn local_rechunk_loop_parallel(
                             && !emit_local_rechunk_payload(
                                 tx,
                                 &mut next_idx,
-                                doc_chunk(&mut sub_chunks, file_idx),
+                                split_chunk(&mut sub_chunks, file_idx),
                                 payload,
                             )
                         {
@@ -4260,6 +4278,29 @@ struct ChunkImportResult {
     seeded_dicts: Option<crate::graph_import::SeededDicts>,
 }
 
+/// Call `named` with the name of every blank node chunk `chunk_idx`'s
+/// subject dictionary holds: nodes a triple the chunk wrote names. The
+/// dictionary is sorted by namespace code, so the read stops past the
+/// blank-node one.
+fn for_each_blank_written(
+    vocab_dir: &Path,
+    chunk_idx: usize,
+    named: &mut dyn FnMut(&[u8]),
+) -> std::io::Result<()> {
+    use fluree_db_indexer::run_index::vocab::vocab_file::SubjectVocabReader;
+    use fluree_vocab::namespaces::BLANK_NODE;
+    let path = vocab_dir.join(format!("chunk_{chunk_idx:05}.subjects.voc"));
+    let mut reader = SubjectVocabReader::open(&path)?;
+    while let Some(entry) = reader.next_entry()? {
+        match entry.ns_code.cmp(&BLANK_NODE) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Greater => break,
+            std::cmp::Ordering::Equal => named(&entry.suffix),
+        }
+    }
+    Ok(())
+}
+
 /// Import all TTL chunks: parallel parse + serial commit + streaming runs.
 #[allow(clippy::too_many_arguments)]
 async fn run_import_chunks<S>(
@@ -4822,6 +4863,7 @@ where
                 t,
                 &base,
                 doc.sub_chunk,
+                doc.split,
                 ctx.compress,
                 Some(ctx.spool_dir),
                 Some(ctx.spool_config),
@@ -4834,6 +4876,7 @@ where
                 t,
                 &base,
                 doc.sub_chunk,
+                doc.split,
                 ctx.compress,
                 Some(ctx.spool_dir),
                 Some(ctx.spool_config),
@@ -4949,6 +4992,7 @@ where
                         let doc = DocChunk {
                             doc: streaming_doc,
                             sub_chunk: u32::try_from(idx).unwrap_or(u32::MAX),
+                            split: true,
                         };
                         match parse_ttl_chunk(&ttl, &ctx, t, idx, doc) {
                             Ok(parsed) => {
@@ -5401,6 +5445,7 @@ where
                         t,
                         &skolem_base,
                         doc.sub_chunk,
+                        doc.split,
                         compress,
                         Some(&spool_dir),
                         Some(&spool_config),
@@ -5419,6 +5464,7 @@ where
                         t,
                         &skolem_base,
                         doc.sub_chunk,
+                        doc.split,
                         compress,
                         Some(&spool_dir),
                         Some(&spool_config),
@@ -5681,6 +5727,7 @@ where
                             t,
                             &skolem_base,
                             0,
+                            false,
                             compress,
                             Some(&spool_dir),
                             Some(&spool_config),
@@ -5695,6 +5742,7 @@ where
                             t,
                             &skolem_base,
                             0,
+                            false,
                             compress,
                             Some(&spool_dir),
                             Some(&spool_config),
@@ -5767,6 +5815,128 @@ where
         }
     }
 
+    // ---- Lists that split documents write out as triples ----
+    // A chunk of a document cut into several stores the lists it folds from
+    // labeled blank nodes in a batch of their own, encoded by its parse
+    // worker and kept back: another chunk may name one of their cells. Once
+    // every chunk is in, each chunk's subject dictionary, written by its sort
+    // task, says which blank nodes it wrote something about. A batch none of
+    // the document's other parts names a cell of is committed as it is; any
+    // other is stored as the triples it was folded from. Those, and what the
+    // chunks still hold back, are decided as a transaction of the whole
+    // document decides them, and stored in one more commit.
+    let mut sorted_before_lists: Vec<SortedCommitInfo> = Vec::new();
+    let side_batches = std::mem::take(&mut state.side_batches);
+    if !side_batches.is_empty() || state.list_carries.iter().any(|c| !c.is_empty()) {
+        macro_rules! await_sort_writes {
+            () => {
+                for handle in sort_write_handles.drain(..) {
+                    let info = handle
+                        .await
+                        .map_err(|e| {
+                            ImportError::RunGeneration(
+                                TaskFailure::from(e).describe("sort/write task"),
+                            )
+                        })?
+                        .map_err(ImportError::Io)?;
+                    sorted_before_lists.push(info);
+                }
+            };
+        }
+        macro_rules! commit_list_chunk {
+            ($parsed:expr, $what:literal) => {{
+                let parsed = $parsed;
+                let ns_delta = compute_ns_delta(&parsed.new_codes, &mut published_codes);
+                let previous_commit_hex = commit_metas
+                    .last()
+                    .map(|m| m.commit_hash_hex.clone())
+                    .or_else(|| chain_parent_hex.clone());
+                let result =
+                    finalize_parsed_chunk(&mut state, parsed, ns_delta, storage, alias, namespace)
+                        .await
+                        .map_err(ImportError::from)?;
+                charge_commit_fuel(&config.tracker, result.flake_count as u64)?;
+                commit_metas.push(CommitMeta {
+                    commit_hash_hex: result.commit_id.address_digest(),
+                    t: result.t,
+                    blob_bytes: result.blob_bytes,
+                    flake_count: result.flake_count,
+                    time_epoch_ms: import_time_epoch_ms,
+                    previous_commit_hex,
+                });
+                if let Some(sr) = result.spool_result {
+                    spawn_sorted_commit_write(
+                        &mut sort_write_handles,
+                        &sort_write_semaphore,
+                        &vocab_dir,
+                        &spool_dir,
+                        rdf_type_p_id,
+                        &spool_config.datatype_alloc,
+                        sr,
+                    )
+                    .await;
+                }
+                total_commit_size += result.blob_bytes as u64;
+                tracing::info!(t = result.t, flakes = result.flake_count, $what);
+            }};
+        }
+        await_sort_writes!();
+        let mut carries = std::mem::take(&mut state.list_carries);
+        let dirty = fluree_db_transact::import::dirty_side_batches(
+            &side_batches,
+            &carries,
+            |chunk, named| for_each_blank_written(&vocab_dir, chunk, named),
+        )
+        .map_err(ImportError::Io)?;
+        if !dirty.is_empty() {
+            tracing::info!(
+                batches = dirty.len(),
+                "held-back lists named elsewhere in their documents"
+            );
+        }
+        let mut committed = Vec::new();
+        for (i, batch) in side_batches.into_iter().enumerate() {
+            if dirty.contains(&i) {
+                carries.push(batch.rebuild().map_err(ImportError::from)?);
+                continue;
+            }
+            let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
+            let skolem_base = batch.skolem_base().to_string();
+            commit_list_chunk!(
+                batch.into_chunk(state.t + 1, chunk_idx),
+                "held-back lists committed"
+            );
+            committed.push((skolem_base, chunk_idx));
+        }
+        if carries.iter().any(|c| !c.is_empty()) {
+            // A committed batch's dictionary rules out cells as any chunk's.
+            await_sort_writes!();
+            carries.extend(committed.into_iter().map(|(base, idx)| {
+                fluree_db_transact::import_sink::ListCarry::of_chunk(base, idx)
+            }));
+            let (flakes, lists) =
+                fluree_db_transact::import_sink::decide_carried_lists(carries, |chunk, named| {
+                    for_each_blank_written(&vocab_dir, chunk, named)
+                })
+                .map_err(ImportError::Io)?;
+            if !flakes.is_empty() || !lists.is_empty() {
+                let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
+                let parsed = fluree_db_transact::import::list_batch_chunk(
+                    flakes,
+                    lists,
+                    &shared_alloc,
+                    state.t + 1,
+                    compress,
+                    &spool_dir,
+                    &spool_config,
+                    chunk_idx,
+                )
+                .map_err(ImportError::from)?;
+                commit_list_chunk!(parsed, "split documents' lists committed");
+            }
+        }
+    }
+
     // Final commit head publish
     let commit_head_id = state
         .parent
@@ -5829,7 +5999,7 @@ where
         let g_id: fluree_db_core::GraphId = 1;
 
         // meta_chunk_idx = number of data chunks (next sequential index).
-        let meta_chunk_idx = sort_write_handles.len();
+        let meta_chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
         let vocab_dir = vocab_dir.clone();
         let spool_dir = spool_dir.clone();
         let meta_spool_config = Arc::clone(&spool_config);
@@ -6024,8 +6194,8 @@ where
     // Wait for all background sort_remap_and_write_sorted_commit tasks to complete.
     // Their .fsv2 and .voc files must exist before dictionary merge can begin.
     // The meta chunk build (above) runs concurrently with this await loop.
-    let mut sorted_commit_infos: Vec<SortedCommitInfo> =
-        Vec::with_capacity(sort_write_handles.len() + 1);
+    let mut sorted_commit_infos: Vec<SortedCommitInfo> = sorted_before_lists;
+    sorted_commit_infos.reserve(sort_write_handles.len() + 1);
     let collect_sorted_start = Instant::now();
     for handle in sort_write_handles {
         let await_start = Instant::now();
@@ -8286,31 +8456,35 @@ mod resource_model_tests {
     fn sub_chunk_indexes_restart_per_document() {
         let mut counter = SubChunkCounter::default();
         assert_eq!(
-            counter.next_for(7),
+            counter.next_for(7, true),
             DocChunk {
                 doc: 7,
-                sub_chunk: 0
+                sub_chunk: 0,
+                split: true
             }
         );
         assert_eq!(
-            counter.next_for(7),
+            counter.next_for(7, true),
             DocChunk {
                 doc: 7,
-                sub_chunk: 1
+                sub_chunk: 1,
+                split: true
             }
         );
         assert_eq!(
-            counter.next_for(9),
+            counter.next_for(9, true),
             DocChunk {
                 doc: 9,
-                sub_chunk: 0
+                sub_chunk: 0,
+                split: true
             }
         );
         assert_eq!(
-            counter.next_for(9),
+            counter.next_for(9, true),
             DocChunk {
                 doc: 9,
-                sub_chunk: 1
+                sub_chunk: 1,
+                split: true
             }
         );
     }
@@ -8532,6 +8706,10 @@ mod resource_model_tests {
         assert!(
             split_chunks > 1,
             "test is vacuous unless 002.nt was sub-split: {split_chunks} chunk(s)"
+        );
+        assert!(
+            serial.iter().all(|(_, d, _)| d.split == (d.doc == 3)),
+            "only the sub-split document's chunks are marked split"
         );
     }
 

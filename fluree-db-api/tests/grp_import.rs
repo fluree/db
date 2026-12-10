@@ -23,6 +23,8 @@ mod it_import_pooled_graphs;
 mod it_import_remote;
 #[path = "it_import_skolem.rs"]
 mod it_import_skolem;
+#[path = "it_import_spelled_out_lists.rs"]
+mod it_import_spelled_out_lists;
 #[path = "it_import_string_keyed_values.rs"]
 mod it_import_string_keyed_values;
 #[path = "it_import_turtle_star.rs"]

@@ -368,6 +368,8 @@ pub fn build_stamp_chunk(
         spool_result,
         txn_meta,
         named_graphs: Vec::new(),
+        list_carry: None,
+        side: None,
     })
 }
 
@@ -896,6 +898,8 @@ fn spawn_produce_workers(
                             spool_result,
                             txn_meta: Vec::new(),
                             named_graphs: Vec::new(),
+                            list_carry: None,
+                            side: None,
                         };
                         encode_ms += enc.elapsed().as_millis();
                         // Err => the consumer dropped the receiver; stop early.

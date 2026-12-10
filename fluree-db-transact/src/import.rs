@@ -346,6 +346,13 @@ mod inner {
         /// chunks that do not spool (a spooled chunk shares
         /// `SpoolConfig::list_owners`).
         pub list_owners: crate::lists::ClaimedOwners,
+        /// What the chunks of split documents held back for lists, in chunk
+        /// order, for [`crate::import_sink::decide_carried_lists`] once
+        /// every chunk is committed.
+        pub list_carries: Vec<crate::import_sink::ListCarry>,
+        /// The lists split documents' chunks stored ahead of their
+        /// documents' ends, in chunk order (see [`SideBatch`]).
+        pub side_batches: Vec<SideBatch>,
     }
 
     impl ImportState {
@@ -367,6 +374,8 @@ mod inner {
                 next_gid: fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID,
                 prefix_map: HashMap::new(),
                 list_owners: Default::default(),
+                list_carries: Vec::new(),
+                side_batches: Vec::new(),
             }
         }
     }
@@ -1291,6 +1300,144 @@ mod inner {
         /// commit introduced in this commit's `graph_delta`. Empty for every
         /// other chunk.
         pub named_graphs: Vec<crate::import_sink::NamedGraphUse>,
+        /// For a chunk of a split document, what it holds back for lists:
+        /// the serial finalizer gathers it into [`ImportState::list_carries`].
+        pub list_carry: Option<crate::import_sink::ListCarry>,
+        /// For a chunk of a split document, the lists it stores ahead of the
+        /// document's end: the serial finalizer gathers the batch into
+        /// [`ImportState::side_batches`].
+        pub side: Option<Box<SideBatch>>,
+    }
+
+    /// The lists a chunk of a split document folded from labeled blank nodes,
+    /// encoded by its parse worker into a commit of their own that is kept
+    /// back until the document is in: committed after the data chunks when
+    /// no other part of the document names one of their cells
+    /// ([`dirty_side_batches`]), stored as triples otherwise
+    /// ([`SideBatch::rebuild`]). Its `t` and chunk index are given when it is
+    /// committed ([`SideBatch::into_chunk`]).
+    pub struct SideBatch {
+        chunk: ParsedChunk,
+        skolem_base: String,
+        /// The data chunk that folded the lists.
+        source_chunk: usize,
+        cells: crate::import_sink::CandidateCells,
+        /// Every list stored compactly: a list of an owner with every list id
+        /// taken is a chain, which [`SideBatch::rebuild`] cannot read back.
+        compact: bool,
+    }
+
+    impl SideBatch {
+        /// The batch's document skolem base.
+        pub fn skolem_base(&self) -> &str {
+            &self.skolem_base
+        }
+
+        /// The batch as the chunk committed at `t`, chunk `chunk_idx`.
+        pub fn into_chunk(self, t: i64, chunk_idx: usize) -> ParsedChunk {
+            let mut chunk = self.chunk;
+            if let Some(spool) = &mut chunk.spool_result {
+                spool.chunk_idx = chunk_idx;
+                for record in spool.records.iter_mut().chain(spool.terms.iter_mut()) {
+                    record.t = t as u32;
+                }
+            }
+            chunk
+        }
+
+        /// The triples its lists were folded from, as its data chunk holds
+        /// them back: the batch, named elsewhere in its document, is stored
+        /// as a transaction of the whole document stores those triples.
+        pub fn rebuild(self) -> Result<crate::import_sink::ListCarry> {
+            if !self.compact {
+                return Err(TransactError::Parse(
+                    "a list held back for its document's end is no compact list".to_string(),
+                ));
+            }
+            let envelope = CodecEnvelope {
+                t: 1,
+                parents: Vec::new(),
+                namespace_delta: HashMap::new(),
+                txn: None,
+                time: None,
+                txn_signature: None,
+                txn_meta: Vec::new(),
+                graph_delta: HashMap::new(),
+                ns_split_mode: None,
+                graph_drops: Vec::new(),
+            };
+            let blob = self.chunk.writer.finish(&envelope)?;
+            let commit = fluree_db_core::commit::codec::read_commit(&blob.bytes)?;
+            let flakes = crate::import_sink::rebuild_candidates(commit.flakes, &self.cells)
+                .map_err(TransactError::Parse)?;
+            Ok(crate::import_sink::ListCarry::rebuilt(
+                self.skolem_base,
+                self.source_chunk,
+                flakes,
+            ))
+        }
+    }
+
+    /// Which of `batches` another part of their document names a cell of
+    /// (see [`crate::import_sink::dirty_candidates`]): `written` reads out a
+    /// data chunk's subject dictionary.
+    pub fn dirty_side_batches<E>(
+        batches: &[SideBatch],
+        carries: &[crate::import_sink::ListCarry],
+        written: impl FnMut(usize, &mut dyn FnMut(&[u8])) -> std::result::Result<(), E>,
+    ) -> std::result::Result<std::collections::HashSet<usize>, E> {
+        let parts: Vec<_> = batches
+            .iter()
+            .map(|b| {
+                let dict = b.chunk.spool_result.as_ref().map(|s| &s.subjects);
+                (b.skolem_base.as_str(), &b.cells, dict)
+            })
+            .collect();
+        crate::import_sink::dirty_candidates(&parts, carries, written)
+    }
+
+    /// The batch a parse worker encodes `candidates` into, if any (see
+    /// [`SideBatch`]).
+    fn side_batch(
+        candidates: Option<crate::import_sink::ListCandidates>,
+        alloc: &Arc<SharedNamespaceAllocator>,
+        t: i64,
+        compress: bool,
+        spool_dir: Option<&std::path::Path>,
+        spool_config: Option<&crate::import_sink::SpoolConfig>,
+    ) -> Result<Option<Box<SideBatch>>> {
+        let Some(candidates) = candidates else {
+            return Ok(None);
+        };
+        let (Some(dir), Some(config)) = (spool_dir, spool_config) else {
+            return Err(TransactError::Parse(
+                "a chunk of a split document needs a spool context".to_string(),
+            ));
+        };
+        let crate::import_sink::ListCandidates {
+            skolem_base,
+            chunk_idx,
+            lists,
+            cells,
+        } = candidates;
+        let chunk = list_batch_chunk(
+            Vec::new(),
+            lists,
+            alloc,
+            t,
+            compress,
+            dir,
+            config,
+            chunk_idx,
+        )?;
+        let compact = chunk.op_count as usize == cells.members();
+        Ok(Some(Box::new(SideBatch {
+            chunk,
+            skolem_base,
+            source_chunk: chunk_idx,
+            cells,
+            compact,
+        })))
     }
 
     /// Parse a TTL chunk into a `StreamingCommitWriter`. Thread-safe.
@@ -1312,6 +1459,7 @@ mod inner {
         t: i64,
         skolem_base: &str,
         sub_chunk: u32,
+        split_document: bool,
         compress: bool,
         spool_dir: Option<&std::path::Path>,
         spool_config: Option<&crate::import_sink::SpoolConfig>,
@@ -1335,6 +1483,9 @@ mod inner {
                 .map_err(|e| TransactError::Parse(format!("spool create: {e}")))?;
             sink.set_spool_context(spool_ctx);
         }
+        if split_document {
+            sink.set_split_document();
+        }
 
         fluree_graph_turtle::parse(ttl, &mut sink)
             .map_err(|e| TransactError::Parse(e.to_string()))?;
@@ -1351,6 +1502,14 @@ mod inner {
         let spool_result = output
             .spool_ctx
             .map(crate::import_sink::SpoolContext::finish_buffered);
+        let side = side_batch(
+            output.list_candidates,
+            alloc,
+            t,
+            compress,
+            spool_dir,
+            spool_config,
+        )?;
 
         Ok(ParsedChunk {
             writer: output.writer,
@@ -1360,6 +1519,8 @@ mod inner {
             spool_result,
             txn_meta: Vec::new(),
             named_graphs: output.named_graphs,
+            list_carry: output.list_carry,
+            side,
         })
     }
 
@@ -1381,6 +1542,7 @@ mod inner {
         t: i64,
         skolem_base: &str,
         sub_chunk: u32,
+        split_document: bool,
         compress: bool,
         spool_dir: Option<&std::path::Path>,
         spool_config: Option<&crate::import_sink::SpoolConfig>,
@@ -1410,6 +1572,9 @@ mod inner {
                 .map_err(|e| TransactError::Parse(format!("spool create: {e}")))?;
             sink.set_spool_context(spool_ctx);
         }
+        if split_document {
+            sink.set_split_document();
+        }
 
         fluree_graph_turtle::parse_with_prefixes_base(
             ttl,
@@ -1430,6 +1595,14 @@ mod inner {
         let spool_result = output
             .spool_ctx
             .map(crate::import_sink::SpoolContext::finish_buffered);
+        let side = side_batch(
+            output.list_candidates,
+            alloc,
+            t,
+            compress,
+            spool_dir,
+            spool_config,
+        )?;
 
         Ok(ParsedChunk {
             writer: output.writer,
@@ -1441,6 +1614,8 @@ mod inner {
             spool_result,
             txn_meta: Vec::new(),
             named_graphs: output.named_graphs,
+            list_carry: output.list_carry,
+            side,
         })
     }
 
@@ -1463,6 +1638,7 @@ mod inner {
         t: i64,
         skolem_base: &str,
         sub_chunk: u32,
+        split_document: bool,
         compress: bool,
         spool_dir: Option<&std::path::Path>,
         spool_config: Option<&crate::import_sink::SpoolConfig>,
@@ -1497,6 +1673,9 @@ mod inner {
             let spool_ctx = crate::import_sink::SpoolContext::new(spool_path, chunk_idx, 0, config)
                 .map_err(|e| TransactError::Parse(format!("spool create: {e}")))?;
             sink.set_spool_context(spool_ctx);
+        }
+        if split_document {
+            sink.set_split_document();
         }
 
         let mut doc: serde_json::Value = serde_json::from_str(jsonld)
@@ -1621,6 +1800,14 @@ mod inner {
         let spool_result = output
             .spool_ctx
             .map(crate::import_sink::SpoolContext::finish_buffered);
+        let side = side_batch(
+            output.list_candidates,
+            alloc,
+            t,
+            compress,
+            spool_dir,
+            spool_config,
+        )?;
 
         Ok(ParsedChunk {
             writer: output.writer,
@@ -1630,6 +1817,69 @@ mod inner {
             spool_result,
             txn_meta: Vec::new(),
             named_graphs: output.named_graphs,
+            list_carry: output.list_carry,
+            side,
+        })
+    }
+
+    /// The chunk that stores what the chunks of split documents held back
+    /// for lists, decided by [`crate::import_sink::decide_carried_lists`]
+    /// once every chunk is committed. It has no source text: its flakes were
+    /// parsed by earlier chunks, and are written at `t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_batch_chunk(
+        flakes: Vec<fluree_db_core::Flake>,
+        lists: Vec<crate::lists::PendingList>,
+        alloc: &Arc<SharedNamespaceAllocator>,
+        t: i64,
+        compress: bool,
+        spool_dir: &std::path::Path,
+        spool_config: &crate::import_sink::SpoolConfig,
+        chunk_idx: usize,
+    ) -> Result<ParsedChunk> {
+        // Every namespace the flakes use was published with the chunk that
+        // parsed them; listing them lets the commit publish any that was not.
+        let mut codes = FxHashSet::default();
+        for f in flakes
+            .iter()
+            .chain(lists.iter().flat_map(crate::lists::PendingList::members))
+        {
+            codes.extend([f.s.namespace_code, f.p.namespace_code, f.dt.namespace_code]);
+            codes.extend(f.g.as_ref().map(|g| g.namespace_code));
+            if let fluree_db_core::FlakeValue::Ref(o) = &f.o {
+                codes.insert(o.namespace_code);
+            }
+        }
+
+        let mut worker_cache = WorkerCache::new(Arc::clone(alloc));
+        let mut sink = ImportSink::new_cached(&mut worker_cache, t, String::new(), 0, compress)
+            .map_err(|e| TransactError::Parse(format!("failed to create import sink: {e}")))?;
+        let spool_path = spool_dir.join(format!("chunk_{chunk_idx}.spool"));
+        let spool_ctx =
+            crate::import_sink::SpoolContext::new(spool_path, chunk_idx, 0, spool_config)
+                .map_err(|e| TransactError::Parse(format!("spool create: {e}")))?;
+        sink.set_spool_context(spool_ctx);
+        sink.write_decided(flakes, lists)?;
+
+        let output = sink
+            .into_output()
+            .map_err(crate::import_sink::encode_failure)?;
+        let op_count = output.writer.op_count();
+        codes.extend(worker_cache.into_new_codes());
+        let spool_result = output
+            .spool_ctx
+            .map(crate::import_sink::SpoolContext::finish_buffered);
+
+        Ok(ParsedChunk {
+            writer: output.writer,
+            op_count,
+            new_codes: codes,
+            prefix_map: HashMap::new(),
+            spool_result,
+            txn_meta: Vec::new(),
+            named_graphs: output.named_graphs,
+            list_carry: None,
+            side: None,
         })
     }
 
@@ -1668,6 +1918,8 @@ mod inner {
             }
             // Merge turtle prefix short names into session state
             state.prefix_map.extend(parsed.prefix_map);
+            state.list_carries.extend(parsed.list_carry);
+            state.side_batches.extend(parsed.side.map(|side| *side));
 
             // The named graphs this chunk wrote that no earlier commit
             // introduced: this commit's `graph_delta`, under the g_ids the
@@ -1751,7 +2003,7 @@ mod inner {
 }
 
 pub use inner::{
-    finalize_parsed_chunk, import_commit_with_prelude, import_trig_commit, parse_chunk,
-    parse_chunk_with_prelude, parse_jsonld_chunk, target_graph_iri, ImportCommitResult,
-    ImportState, JsonLdChunk, ParsedChunk,
+    dirty_side_batches, finalize_parsed_chunk, import_commit_with_prelude, import_trig_commit,
+    list_batch_chunk, parse_chunk, parse_chunk_with_prelude, parse_jsonld_chunk, target_graph_iri,
+    ImportCommitResult, ImportState, JsonLdChunk, ParsedChunk, SideBatch,
 };
