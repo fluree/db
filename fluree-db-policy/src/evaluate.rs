@@ -159,10 +159,14 @@ pub struct PolicyContext {
 }
 
 impl PolicyContext {
-    /// Create a new policy context with optional identity
+    /// Create a policy context for a request.
     ///
-    /// If identity is None, a random never-match IRI is generated.
+    /// `identity` is the identity the request names. Without one, the context
+    /// takes the `?$identity` the wrapper's policy values bind, so the two
+    /// never disagree. With neither, the request is anonymous and a random
+    /// never-match IRI stands in.
     pub fn new(wrapper: PolicyWrapper, identity: Option<Sid>) -> Self {
+        let identity = identity.or_else(|| wrapper.policy_values().get("?$identity").cloned());
         let grounded_identity = ensure_ground_identity(identity);
         Self {
             wrapper,
@@ -251,17 +255,9 @@ impl PolicyContext {
             return true;
         }
         wrapper.default_allow().hash(h);
-        // Every unbound identity is a fresh random IRI that matches nothing,
-        // so they are all one input.
-        let unbound = self.identity.namespace_code == 0
-            && self.identity.name.starts_with(UNBOUND_IDENTITY_PREFIX);
-        unbound.hash(h);
-        if !unbound {
-            self.identity.hash(h);
-        }
-        let mut values: Vec<_> = wrapper.policy_values().iter().collect();
-        values.sort();
-        values.hash(h);
+        // Not the requester: `?$identity` and the policy values are read only
+        // by `f:query` restrictions, which make the answer uncacheable (below),
+        // so requests under the same rules share an entry, whoever makes them.
         for restriction in &wrapper.view().restrictions {
             let PolicyRestriction {
                 id,
@@ -1463,6 +1459,53 @@ mod tests {
         // Should have namespace code 0 and random UUID-based name
         assert_eq!(result.namespace_code, 0);
         assert!(result.name.as_ref().starts_with(UNBOUND_IDENTITY_PREFIX));
+    }
+
+    /// The result-cache key covers what decides the answer, not who asks:
+    /// `?$identity` and the policy values are read only by `f:query`
+    /// restrictions, and those make a context uncacheable.
+    #[test]
+    fn view_policy_key_ignores_the_requester() {
+        use std::hash::Hasher;
+        let key = |ctx: &PolicyContext| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ctx.hash_view_policy(&mut h).then(|| h.finish())
+        };
+        let property = make_sid(100, "name");
+        let allow = view_ctx(
+            vec![make_allow_restriction("r1", property.clone())],
+            property.clone(),
+        );
+        let with = |identity: Option<Sid>| PolicyContext::new(allow.wrapper.clone(), identity);
+        let anonymous = key(&with(None));
+        assert!(anonymous.is_some());
+        assert_eq!(anonymous, key(&with(None)));
+        assert_eq!(anonymous, key(&with(Some(make_sid(0, "urn:a")))));
+        assert_eq!(anonymous, key(&with(Some(make_sid(0, "urn:b")))));
+
+        let conditional = view_ctx(
+            vec![make_query_restriction("q1", property.clone(), "{}")],
+            property,
+        );
+        assert_eq!(key(&conditional), None);
+    }
+
+    /// A context built without a named identity takes the one the policy
+    /// values bind; a named identity takes precedence over it.
+    #[test]
+    fn values_bound_identity_is_the_requester() {
+        let alice = make_sid(100, "alice");
+        let wrapper = PolicyWrapper::new(
+            PolicySet::new(),
+            PolicySet::new(),
+            false,
+            false,
+            std::collections::HashMap::from([("?$identity".to_string(), alice.clone())]),
+        );
+        let ctx = PolicyContext::new(wrapper.clone(), None);
+        assert_eq!(ctx.identity, alice);
+        let bob = make_sid(100, "bob");
+        assert_eq!(PolicyContext::new(wrapper, Some(bob.clone())).identity, bob);
     }
 
     #[test]
