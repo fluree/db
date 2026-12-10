@@ -1112,9 +1112,14 @@ impl PolicyContext {
     /// Every accessor of the cache reads through a poisoned lock. A class
     /// restriction finds its subject's classes here, so a cache that answered
     /// nothing once poisoned would read every subject as classless, and a
-    /// class-targeted deny would stop applying. The map holds only complete
-    /// entries (an insert either lands whole or not at all), so a panic in
-    /// another holder leaves nothing half-written to recover from.
+    /// class-targeted deny would stop applying.
+    ///
+    /// Recovering is sound because nothing done under the write lock can
+    /// panic: hashing or comparing a `ClassState` or a `Sid` cannot, and an
+    /// allocation failure aborts rather than unwinding. An insert by itself is
+    /// not all-or-nothing (a hash that panicked during an in-place rehash would
+    /// drop entries already in the map), so anything added under this lock
+    /// must keep that property.
     pub fn cache_subject_classes(&self, state: &ClassState, subject: Sid, classes: Vec<Sid>) {
         self.class_cache
             .write()
