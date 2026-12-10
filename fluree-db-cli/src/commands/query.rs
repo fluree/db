@@ -1,4 +1,4 @@
-use crate::cli::{names_policy, PolicyOrigin, RequestPolicy};
+use crate::cli::{PolicyOrigin, RequestPolicy};
 use crate::commands::insert::resolve_inputs;
 use crate::commands::query_stream::{self, NdjsonConsumer};
 use crate::context::{self, LedgerMode};
@@ -1520,9 +1520,11 @@ impl<'a> QueryPolicy<'a> {
     }
 
     /// Whether the query runs under a request policy at all (rather than the
-    /// ledger's configured defaults).
+    /// ledger's configured defaults). The same test a server's routes and the
+    /// API builders apply, so a query engages one locally exactly where it
+    /// would through a server.
     fn engaged(&self) -> bool {
-        names_policy(&self.effective)
+        self.effective.has_any_policy_inputs()
     }
 
     /// Merge the flags into a JSON-LD body's `opts`, for a route that reads the
@@ -1728,7 +1730,7 @@ async fn run_cypher_query(
     };
     // No auth layer here: `to_options` leaves `server_identity` unset, so an
     // `f:IdentityRestricted` override control denies CLI requests by design.
-    let view = if policy.is_set() {
+    let view = if policy.engages() {
         fluree.wrap_policy(view, &policy.to_options()).await?
     } else {
         view
@@ -2977,5 +2979,46 @@ mod tests {
             json_path_display_format(QueryFormat::JsonLd, OutputFormatKind::TypedJson),
             OutputFormatKind::TypedJson
         );
+    }
+
+    /// A query engages a request policy locally exactly when a server's routes
+    /// would: on `GovernanceOptions::has_any_policy_inputs`. An empty
+    /// `policy-values` map and a null `policy` select nothing there, so they
+    /// must not wrap the local view in a request policy either.
+    #[test]
+    fn a_query_engages_a_policy_as_a_server_would() {
+        use crate::cli::RequestPolicy;
+        let settle = |flags: &RequestPolicy, body: &str| {
+            super::QueryPolicy::settle(flags, false, QueryFormat::JsonLd, body)
+                .expect("settles")
+                .engaged()
+        };
+        let none = RequestPolicy::default();
+        for (body, engaged) in [
+            (r#"{"select":["?s"],"where":{"@id":"?s"}}"#, false),
+            (r#"{"opts":{"policy-values":{}}}"#, false),
+            (r#"{"opts":{"default-allow":false}}"#, true),
+            (r#"{"opts":{"policy-values":{"?$d":"x"}}}"#, true),
+            (r#"{"opts":{"policy-class":[]}}"#, true),
+        ] {
+            assert_eq!(settle(&none, body), engaged, "{body}");
+        }
+
+        let flags = |args: &[&str]| {
+            use clap::Parser;
+            #[derive(Parser)]
+            struct Flags {
+                #[command(flatten)]
+                policy: crate::cli::PolicyArgs,
+            }
+            Flags::try_parse_from(std::iter::once("fluree").chain(args.iter().copied()))
+                .expect("parses")
+                .policy
+                .resolve()
+                .expect("resolves")
+        };
+        assert!(!settle(&flags(&["--policy", "null"]), "{}"));
+        assert!(!settle(&flags(&["--policy-values", "{}"]), "{}"));
+        assert!(settle(&flags(&["--no-default-allow"]), "{}"));
     }
 }

@@ -212,21 +212,20 @@ impl PolicyOption {
     }
 }
 
-/// Whether `options` names any policy option at all (identity, classes, an
-/// inline policy, policy values, or either default-allow). A request that names
-/// none runs under the ledger's configured defaults.
-pub fn names_policy(options: &fluree_db_api::GovernanceOptions) -> bool {
-    options.identity.is_some()
-        || options.policy_class.is_some()
-        || options.policy.is_some()
-        || options.policy_values.is_some()
-        || options.default_allow.is_some()
-}
-
 impl RequestPolicy {
-    /// Whether the user supplied any policy flag.
+    /// Whether any policy flag was given. Then the transport carries the flags
+    /// and they are checked against what the request names for itself. Whether
+    /// they engage a request policy is a separate question, [`Self::engages`].
     pub fn is_set(&self) -> bool {
-        names_policy(&self.options)
+        PolicyOption::ALL
+            .into_iter()
+            .any(|option| self.names(option))
+    }
+
+    /// Whether the flags engage a request policy: the test every server route
+    /// and the API builders apply, so a local route and a server agree on it.
+    pub fn engages(&self) -> bool {
+        self.options.has_any_policy_inputs()
     }
 
     /// Whether a flag sets `option`.

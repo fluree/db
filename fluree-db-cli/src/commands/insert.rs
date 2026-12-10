@@ -1,4 +1,4 @@
-use crate::cli::{names_policy, RequestPolicy};
+use crate::cli::RequestPolicy;
 use crate::context::{self, LedgerMode};
 use crate::detect;
 use crate::error::{CliError, CliResult};
@@ -271,13 +271,14 @@ pub(crate) fn write_policy(
 /// never get a `server_identity`: an `f:IdentityRestricted` override control
 /// (policy defaults, SHACL `validationMode`) denies CLI writes by design.
 ///
-/// Returns `None` when the options name no policy.
+/// Returns `None` when the options engage no policy, on the test a server's
+/// write routes apply (`has_any_policy_inputs`).
 pub async fn build_policy_ctx(
     fluree: &fluree_db_api::Fluree,
     alias: &str,
     opts: &fluree_db_api::GovernanceOptions,
 ) -> CliResult<Option<fluree_db_api::PolicyContext>> {
-    if !names_policy(opts) {
+    if !opts.has_any_policy_inputs() {
         return Ok(None);
     }
     let ledger = fluree.ledger(alias).await?;
