@@ -1,6 +1,6 @@
 use crate::config;
 use crate::context;
-use crate::detect;
+use crate::detect::{self, RdfFormat};
 use crate::error::{CliError, CliResult};
 use crate::remote_client::RemoteLedgerClient;
 use fluree_db_api::server_defaults::FlureeDir;
@@ -588,7 +588,7 @@ pub async fn run(
             .await?;
         }
         Some(path) if is_import_path(path)? => {
-            // Bulk import: Turtle or JSON-LD file (any size).
+            // Bulk import: Turtle, RDF/XML or JSON-LD file (any size).
             // The import pipeline handles both small (single-chunk) and large
             // (auto-split) files via resolve_chunk_source.
             run_bulk_import(
@@ -610,7 +610,7 @@ pub async fn run(
             let format = detect::detect_data_format(Some(path), &content, None)?;
 
             match format {
-                detect::DataFormat::Turtle | detect::DataFormat::Trig => {
+                RdfFormat::Turtle | RdfFormat::NTriples | RdfFormat::TriG | RdfFormat::NQuads => {
                     // Safety redirect: if a .ttl file reaches this branch
                     // (e.g., due to path/extension edge cases), always route
                     // through the import pipeline to avoid novelty limits.
@@ -626,17 +626,17 @@ pub async fn run(
                     )
                     .await?;
                 }
-                detect::DataFormat::JsonLd => {
-                    // JSON-LD: create ledger + transact
+                // JSON-LD, or RDF/XML under a name the import does not know
+                // (`onto.xml`): create the ledger and transact.
+                RdfFormat::JsonLd | RdfFormat::RdfXml => {
                     fluree.create_ledger(ledger).await?;
 
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    let result = fluree
-                        .graph(ledger)
-                        .transact()
-                        .insert(&json)
-                        .commit()
-                        .await?;
+                    let graph = fluree.graph(ledger);
+                    let txn = graph.transact();
+                    let result = match detect::WriteBody::new(format, &content)? {
+                        detect::WriteBody::JsonLd(json) => txn.insert(&json).commit().await?,
+                        detect::WriteBody::Rdf(input) => txn.insert_rdf(input).commit().await?,
+                    };
 
                     config::write_active_ledger(dirs.data_dir(), ledger)?;
                     println!(
@@ -1246,8 +1246,8 @@ fn format_human_bytes(bytes: u64) -> String {
 
 /// Whether this single-file path should use the import pipeline.
 ///
-/// - RDF/JSON-LD formats (`.ttl`/`.nt`/`.nq`/`.trig`/`.json`/`.jsonld`/
-///   `.jsonl`/`.ndjson`, case-insensitive, optionally `.gz`/`.zst`-compressed)
+/// - RDF/JSON-LD formats (`.ttl`/`.nt`/`.nq`/`.trig`/`.rdf`/`.owl`/`.json`/
+///   `.jsonld`/`.jsonl`/`.ndjson`, case-insensitive, optionally `.gz`/`.zst`-compressed)
 ///   → import
 /// - `.bz2` → error with helpful message
 /// - Everything else (e.g. `.csv`) → detect-based transact path
@@ -1807,9 +1807,21 @@ mod is_import_path_tests {
 
     #[test]
     fn rdf_formats_remain_import_paths() {
-        // `.json` is accepted as a JSON-LD filename convention.
+        // `.json` is accepted as a JSON-LD filename convention; `.rdf` and
+        // `.owl` are RDF/XML, each file read whole as one import chunk.
         for name in [
-            "x.ttl", "x.nt", "x.nq", "x.trig", "x.json", "x.jsonld", "x.ttl.gz",
+            "x.ttl",
+            "x.nt",
+            "x.nq",
+            "x.trig",
+            "x.json",
+            "x.jsonld",
+            "x.ttl.gz",
+            "x.rdf",
+            "x.owl",
+            "X.OWL",
+            "x.rdf.gz",
+            "x.owl.zst",
         ] {
             assert!(is_import_path(Path::new(name)).unwrap(), "{name}");
         }

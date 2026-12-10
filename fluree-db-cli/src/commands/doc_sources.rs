@@ -8,6 +8,7 @@
 //! `.json` are files.
 
 use crate::context;
+use crate::detect::{self, RdfFormat};
 use crate::error::{CliError, CliResult};
 use fluree_db_api::server_defaults::FlureeDir;
 use fluree_db_api::{Fluree, FlureeBuilder};
@@ -61,15 +62,15 @@ impl Source {
 }
 
 fn is_rdf_file(spec: &str) -> bool {
-    Path::new(spec)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "ttl" | "nt" | "jsonld" | "json"
-            )
-        })
+    file_format(Path::new(spec)).is_some()
+}
+
+/// The format a file source's name gives, if it is one graph this command
+/// reads: Turtle, N-Triples, JSON-LD or RDF/XML.
+fn file_format(path: &Path) -> Option<RdfFormat> {
+    detect::format_of_path(path)
+        .map(|(format, _)| format)
+        .filter(|format| !format.has_named_graphs() || *format == RdfFormat::JsonLd)
 }
 
 /// A source made queryable: the store holding it and the alias to query.
@@ -118,7 +119,7 @@ impl Opened {
                         }
                         None => {
                             return Err(CliError::NotFound(format!(
-                                "{alias}: no such ledger or graph source (a file source needs a .ttl, .nt, .jsonld or .json extension)"
+                                "{alias}: no such ledger or graph source (a file source needs a .ttl, .nt, .jsonld, .json, .rdf or .owl extension)"
                             )))
                         }
                     }
@@ -137,20 +138,15 @@ impl Opened {
                 fluree
                     .create_ledger(&context::to_ledger_id(&alias)?)
                     .await?;
-                let g = fluree.graph(&alias);
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                if ext == "ttl" || ext == "nt" {
-                    g.transact().insert_turtle(&content).commit().await?;
-                } else {
-                    let json: Value = serde_json::from_str(&content).map_err(|e| {
-                        CliError::Input(format!("{}: not JSON: {e}", path.display()))
-                    })?;
-                    g.transact().insert(&json).commit().await?;
-                }
+                let graph = fluree.graph(&alias);
+                let txn = graph.transact();
+                let format = file_format(path).unwrap_or(RdfFormat::JsonLd);
+                match detect::WriteBody::new(format, &content)
+                    .map_err(|e| CliError::Input(format!("{}: {e}", path.display())))?
+                {
+                    detect::WriteBody::JsonLd(json) => txn.insert(&json).commit().await?,
+                    detect::WriteBody::Rdf(input) => txn.insert_rdf(input).commit().await?,
+                };
                 Ok(Self {
                     fluree,
                     alias,
@@ -349,20 +345,20 @@ pub async fn load_rdf(
     Ok(graph)
 }
 
-/// A `.ttl` / `.nt` or JSON-LD file as a graph, read as it is.
+/// A Turtle, N-Triples, RDF/XML or JSON-LD file as a graph, read as it is.
 fn read_rdf_file(path: &std::path::Path, label: &str) -> CliResult<fluree_graph_ir::Graph> {
     use fluree_db_doc::reader::request::{parse_jsonld, parse_turtle};
     let content = std::fs::read_to_string(path)
         .map_err(|e| CliError::Input(format!("{}: {e}", path.display())))?;
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if ext == "ttl" || ext == "nt" {
-        parse_turtle(&content)
-    } else {
-        parse_jsonld(&content)
+    match file_format(path) {
+        Some(RdfFormat::Turtle | RdfFormat::NTriples) => parse_turtle(&content),
+        Some(RdfFormat::RdfXml) => {
+            let mut sink = fluree_graph_ir::GraphCollectorSink::new();
+            fluree_graph_rdfxml::parse(&content, &mut sink)
+                .map(|()| sink.into_graph())
+                .map_err(|e| e.to_string())
+        }
+        _ => parse_jsonld(&content),
     }
     .map_err(|e| CliError::Input(format!("{label}: {e}")))
 }

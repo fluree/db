@@ -4518,7 +4518,7 @@ fn create_from_mixed_directory_fails() {
         .args(["create", "mixdb", "--from", data_dir.to_str().unwrap()])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("both Turtle"));
+        .stderr(predicate::str::contains("both RDF text"));
 }
 
 #[test]

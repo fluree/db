@@ -123,7 +123,7 @@ async fn default_graph_sync_replaces_only_the_default_graph() {
         &fluree,
         ledger_id,
         &GraphSel::Default,
-        GraphPayload::Rdf(&turtle),
+        GraphPayload::turtle(&turtle),
         false,
     )
     .await
@@ -138,7 +138,7 @@ async fn default_graph_sync_replaces_only_the_default_graph() {
         &fluree,
         ledger_id,
         &GraphSel::Default,
-        GraphPayload::Rdf(&v2),
+        GraphPayload::turtle(&v2),
         false,
     )
     .await
@@ -158,7 +158,7 @@ async fn default_graph_sync_keeps_blank_nodes_and_guards_empty() {
         &fluree,
         ledger_id,
         &GraphSel::Default,
-        GraphPayload::Rdf(&spec),
+        GraphPayload::turtle(&spec),
         false,
     )
     .await
@@ -168,7 +168,7 @@ async fn default_graph_sync_keeps_blank_nodes_and_guards_empty() {
         &fluree,
         ledger_id,
         &GraphSel::Default,
-        GraphPayload::Rdf(&spec),
+        GraphPayload::turtle(&spec),
         false,
     )
     .await
@@ -184,7 +184,7 @@ async fn default_graph_sync_keeps_blank_nodes_and_guards_empty() {
         &fluree,
         ledger_id,
         &GraphSel::Default,
-        GraphPayload::Rdf(&trig),
+        GraphPayload::turtle(&trig),
         false,
     )
     .await
@@ -195,7 +195,7 @@ async fn default_graph_sync_keeps_blank_nodes_and_guards_empty() {
         &fluree,
         ledger_id,
         &GraphSel::Default,
-        GraphPayload::Rdf(PREFIX),
+        GraphPayload::turtle(PREFIX),
         false,
     )
     .await
@@ -205,7 +205,7 @@ async fn default_graph_sync_keeps_blank_nodes_and_guards_empty() {
         &fluree,
         ledger_id,
         &GraphSel::Default,
-        GraphPayload::Rdf(PREFIX),
+        GraphPayload::turtle(PREFIX),
         true,
     )
     .await
@@ -219,7 +219,7 @@ async fn default_graph_sync_keeps_blank_nodes_and_guards_empty() {
         &fluree,
         ledger_id,
         &GraphSel::Default,
-        GraphPayload::Rdf(&spec),
+        GraphPayload::turtle(&spec),
         false,
     )
     .await
@@ -256,7 +256,7 @@ async fn graph_insert_adds_without_retracting() {
     let named = || GraphSel::Graph(NAMED.to_string());
 
     let first = format!("{PREFIX}ex:alice ex:name \"Alice\" .\n");
-    insert(&fluree, ledger_id, named(), GraphPayload::Rdf(&first))
+    insert(&fluree, ledger_id, named(), GraphPayload::turtle(&first))
         .await
         .expect("insert into a new named graph");
     let second = json!({
@@ -272,7 +272,7 @@ async fn graph_insert_adds_without_retracting() {
     // parameter nodes (RDF merge), where a sync would keep one.
     let spec = format!("{PREFIX}ex:search ex:param [ ex:name \"q\" ] .\n");
     for _ in 0..2 {
-        insert(&fluree, ledger_id, named(), GraphPayload::Rdf(&spec))
+        insert(&fluree, ledger_id, named(), GraphPayload::turtle(&spec))
             .await
             .expect("insert blank-node structure");
     }
@@ -287,7 +287,7 @@ async fn graph_insert_adds_without_retracting() {
         &fluree,
         ledger_id,
         GraphSel::Default,
-        GraphPayload::Rdf(&format!("{PREFIX}ex:d ex:p \"x\" .\n")),
+        GraphPayload::turtle(&format!("{PREFIX}ex:d ex:p \"x\" .\n")),
     )
     .await
     .expect("insert into the default graph");
@@ -303,7 +303,7 @@ async fn graph_insert_refusals() {
     let named = || GraphSel::Graph(NAMED.to_string());
 
     for empty in ["", PREFIX] {
-        let err = insert(&fluree, ledger_id, named(), GraphPayload::Rdf(empty))
+        let err = insert(&fluree, ledger_id, named(), GraphPayload::turtle(empty))
             .await
             .expect_err("nothing to add");
         assert!(err.to_string().contains("nothing to add"), "{err}");
@@ -321,9 +321,14 @@ async fn graph_insert_refusals() {
     }
 
     let other_block = format!("{PREFIX}GRAPH <{OTHER}> {{ ex:a ex:p \"x\" . }}\n");
-    let err = insert(&fluree, ledger_id, named(), GraphPayload::Rdf(&other_block))
-        .await
-        .expect_err("a block for another graph");
+    let err = insert(
+        &fluree,
+        ledger_id,
+        named(),
+        GraphPayload::turtle(&other_block),
+    )
+    .await
+    .expect_err("a block for another graph");
     assert!(err.to_string().contains(OTHER), "{err}");
 
     let addressed = json!({
@@ -364,14 +369,14 @@ async fn graph_exists_tracks_whether_a_named_graph_holds_triples() {
         &fluree,
         ledger_id,
         named.clone(),
-        GraphPayload::Rdf(&turtle),
+        GraphPayload::turtle(&turtle),
     )
     .await
     .expect("insert");
     assert!(fluree.graph_exists(ledger_id, &named).await.unwrap());
 
     // Emptied by a sync, the graph is registered but no longer exists.
-    sync(&fluree, ledger_id, &named, GraphPayload::Rdf(""), true)
+    sync(&fluree, ledger_id, &named, GraphPayload::turtle(""), true)
         .await
         .expect("sync to empty");
     assert!(!fluree.graph_exists(ledger_id, &named).await.unwrap());

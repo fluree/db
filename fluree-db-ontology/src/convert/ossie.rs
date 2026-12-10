@@ -189,7 +189,7 @@ impl<'de> Deserialize<'de> for AiContext {
 /// An Ossie document as the values this module reads: JSON as it is, YAML
 /// through typed fields so its values are kept as written.
 pub fn document(text: &str) -> Result<Value, String> {
-    if crate::read::RdfFormat::sniff(text) == crate::read::RdfFormat::JsonLd {
+    if super::opens_as_json(text) {
         return serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"));
     }
     let doc: Doc = from_yaml(text).map_err(|e| format!("invalid YAML: {e}"))?;

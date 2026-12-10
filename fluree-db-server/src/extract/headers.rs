@@ -7,22 +7,6 @@ use serde_json::Value as JsonValue;
 
 use crate::error::{Result, ServerError};
 
-/// Case-insensitive ASCII substring search that does not allocate.
-///
-/// Used on the request hot path for content-type sniffing, where the previous
-/// `to_ascii_lowercase()` heap-allocated on every request. `haystack` is a short
-/// header value and `needle` a fixed literal, so the windowed scan is cheap.
-fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    if n.is_empty() {
-        return true;
-    }
-    if h.len() < n.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
-
 /// A serialization of an RDF graph: a SPARQL CONSTRUCT / DESCRIBE result, or a
 /// Graph Store `GET`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,20 +452,19 @@ impl FlureeHeaders {
         }
     }
 
+    /// The syntax the `Content-Type` declares.
+    pub fn body_syntax(&self) -> super::BodySyntax {
+        super::BodySyntax::from_content_type(self.content_type.as_deref())
+    }
+
     /// Check if this is a SPARQL query based on Content-Type
     pub fn is_sparql_query(&self) -> bool {
-        self.content_type
-            .as_ref()
-            .map(|ct| ct.contains("application/sparql-query"))
-            .unwrap_or(false)
+        self.body_syntax() == super::BodySyntax::SparqlQuery
     }
 
     /// Check if this is a SPARQL update based on Content-Type
     pub fn is_sparql_update(&self) -> bool {
-        self.content_type
-            .as_ref()
-            .map(|ct| ct.contains("application/sparql-update"))
-            .unwrap_or(false)
+        self.body_syntax() == super::BodySyntax::SparqlUpdate
     }
 
     /// Check if this is an openCypher request based on Content-Type.
@@ -492,18 +475,7 @@ impl FlureeHeaders {
     /// statement, but the endpoints stay split (query vs update) for parity
     /// with SPARQL.
     pub fn is_cypher_query(&self) -> bool {
-        // No allocation: this runs on every query/transact request (the Cypher
-        // check precedes the JSON-LD/SPARQL dispatch), so it must not tax the
-        // standard RDF hot path the way `to_ascii_lowercase()` did. Matches the
-        // same two media types as before, case-insensitively, via a borrowed
-        // scan instead of a lowercased copy.
-        self.content_type
-            .as_ref()
-            .map(|ct| {
-                ascii_contains_ignore_case(ct, "application/cypher")
-                    || ascii_contains_ignore_case(ct, "application/opencypher")
-            })
-            .unwrap_or(false)
+        self.body_syntax() == super::BodySyntax::Cypher
     }
 
     /// Check if the client explicitly requests TSV output via Accept header.
@@ -607,10 +579,7 @@ impl FlureeHeaders {
 
     /// Check if this is a JWT/JWS based on Content-Type
     pub fn is_jwt(&self) -> bool {
-        self.content_type
-            .as_ref()
-            .map(|ct| ct.contains("application/jwt"))
-            .unwrap_or(false)
+        self.body_syntax() == super::BodySyntax::Jwt
     }
 
     /// The policy selection these headers make, before credential

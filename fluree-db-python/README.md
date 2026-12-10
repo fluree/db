@@ -407,9 +407,10 @@ text = fluree.serialize(quads, "jsonld", prefixes={"ex": "http://example.org/"})
 ```
 
 - A path (a `Path`, not a `str`, which is the document's text) gives its
-  format by extension (`.ttl`, `.trig`, `.nt`, `.nq`, `.jsonld`, `.json`);
-  text, as a `str` or UTF-8 `bytes`, needs `format=`, and a dict or list is
-  JSON-LD. Turtle, TriG and JSON-LD resolve relative IRIs against `base=`,
+  format by extension (`.ttl`, `.trig`, `.nt`, `.nq`, `.jsonld`, `.json`,
+  `.rdf`, `.owl`); text, as a `str` or UTF-8 `bytes`, needs `format=`, and a
+  dict or list is JSON-LD. Turtle, TriG, RDF/XML and JSON-LD resolve relative
+  IRIs against `base=`,
   by RFC 3986.
 - Quads compare as RDF statements: a set of them keeps an IRI apart from a
   string with its text, `"fund"` apart from `"fund"@en`, and `1` apart from

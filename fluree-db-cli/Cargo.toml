@@ -57,6 +57,7 @@ fluree-db-novelty = { path = "../fluree-db-novelty" }
 fluree-db-nameservice = { path = "../fluree-db-nameservice" }
 fluree-db-core = { path = "../fluree-db-core" }
 fluree-graph-turtle = { path = "../fluree-graph-turtle" }
+fluree-graph-rdfxml = { path = "../fluree-graph-rdfxml" }
 fluree-graph-ir = { path = "../fluree-graph-ir" }
 fluree-graph-json-ld = { path = "../fluree-graph-json-ld" }
 fluree-db-transact = { path = "../fluree-db-transact" }

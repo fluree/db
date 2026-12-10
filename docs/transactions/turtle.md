@@ -1,6 +1,6 @@
-# Turtle and TriG Ingest
+# Turtle, TriG and RDF/XML Ingest
 
-Fluree supports ingesting RDF data in **Turtle** (Terse RDF Triple Language) and **TriG** formats. Turtle is a compact, human-readable format for RDF triples, while TriG extends Turtle to support named graphs.
+Fluree supports ingesting RDF data in **Turtle** (Terse RDF Triple Language), **TriG** and **RDF/XML** formats. Turtle is a compact, human-readable format for RDF triples, while TriG extends Turtle to support named graphs. RDF/XML is the XML syntax OWL tools write.
 
 ## What is Turtle?
 
@@ -23,20 +23,22 @@ ex:bob a schema:Person ;
 
 ## Transaction Endpoints
 
-Fluree supports Turtle and TriG on different endpoints with different semantics:
+Fluree supports Turtle, TriG and RDF/XML on different endpoints with different semantics:
 
-| Endpoint | Turtle (`text/turtle`) | TriG (`application/trig`) |
-|----------|------------------------|---------------------------|
-| `/insert` | Supported (fast direct path) | Supported |
-| `/upsert` | Supported | Supported |
-| `/sync` | Supported | Supported (one graph per request) |
-| `/data` ([Graph Store](../api/graph-store.md) `PUT` / `POST`) | Supported | Supported (one graph per request) |
+| Endpoint | Turtle (`text/turtle`) | TriG (`application/trig`) | RDF/XML (`application/rdf+xml`) |
+|----------|------------------------|---------------------------|---------------------------------|
+| `/insert` | Supported (fast direct path) | Supported | Supported (fast direct path) |
+| `/upsert` | Supported | Supported | Supported |
+| `/sync` | Supported | Supported (one graph per request) | Supported |
+| `/data` ([Graph Store](../api/graph-store.md) `PUT` / `POST`) | Supported | Supported (one graph per request) | Supported |
 
 - **Insert** (`/insert`): Pure insert semantics: triples are added and existing values are kept. Turtle is parsed straight to flakes. A TriG body's graph blocks land in their named graphs and a `<#txn-meta>` block becomes commit metadata; a body with graph blocks is read as TriG under either content type.
 - **Upsert** (`/upsert`): For each (graph, subject, predicate) the document names, the stored values, every language tag and list position included, are retracted and the document's values asserted (see [Upsert](upsert.md#language-tags-lists-and-blank-nodes)). A TriG body's blocks upsert into their graphs.
 - **Sync** (`/sync?graph=<iri>`): The body becomes the named graph's entire contents, committing only the difference; an unchanged body commits nothing. See [Sync](sync.md#payload-formats) for the TriG rules.
 
 N-Triples is a subset of Turtle and is accepted wherever Turtle is: as `application/n-triples` over HTTP, and as a `.nt` file or `--format nt` from the CLI.
+
+RDF/XML, as OWL tools such as Protégé write it, is accepted wherever Turtle is: as `application/rdf+xml` over HTTP, as a `.rdf` or `.owl` file or `--format rdfxml` from the CLI, and as `RdfInput::rdf_xml` from Rust. It holds default-graph statements only. An `rdf:parseType="Collection"` (an OWL `owl:unionOf` list, say) is stored as an ordered list, as Turtle's `( … )` is, and the DOCTYPE entities such tools declare (`&owl;Thing`) are expanded. A malformed document is a `400` whose message names its line and column (from Rust, `ApiError::RdfXml`, error code `err:parse/RdfXmlParse`). See [RDF documents](../reference/rdf-documents.md) for the grammar the reader follows.
 
 ## Basic Turtle Transaction
 
@@ -279,11 +281,10 @@ rapper -i json-ld -o turtle data.jsonld > data.ttl
 riot --output=turtle data.jsonld > data.ttl
 ```
 
-### From RDF/XML to Turtle
+### RDF/XML
 
-```bash
-rapper -i rdfxml -o turtle data.rdf > data.ttl
-```
+RDF/XML needs no conversion: send it as `application/rdf+xml`, or pass a
+`.rdf` or `.owl` file to the CLI.
 
 ### N-Triples
 

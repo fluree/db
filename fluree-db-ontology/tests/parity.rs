@@ -8,10 +8,10 @@
 //! on the same files; a change here means `check` no longer says what a
 //! request's `X-Fluree-Ontology-Adapted` / `-Not-Shown` headers would.
 
-use fluree_db_ontology::{check, parse, CheckOptions, RdfFormat};
+use fluree_db_ontology::{check, parse, CheckOptions, Syntax};
 use serde_json::{json, Value};
 
-fn counts(file: &str, format: RdfFormat) -> (Value, Value) {
+fn counts(file: &str, format: Syntax) -> (Value, Value) {
     let path = format!("{}/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(path).unwrap();
     let report = check(
@@ -25,7 +25,7 @@ fn counts(file: &str, format: RdfFormat) -> (Value, Value) {
 
 #[test]
 fn owl_and_skos() {
-    let (adapted, not_shown) = counts("owl-skos.ttl", RdfFormat::Turtle);
+    let (adapted, not_shown) = counts("owl-skos.ttl", Syntax::Turtle);
     assert_eq!(
         adapted,
         json!({
@@ -61,7 +61,7 @@ fn owl_and_skos() {
 
 #[test]
 fn shacl_shapes() {
-    let (adapted, not_shown) = counts("shapes.ttl", RdfFormat::Turtle);
+    let (adapted, not_shown) = counts("shapes.ttl", Syntax::Turtle);
     assert_eq!(adapted, json!({}));
     // Person's shape restates employer's and name's domain and range; city's
     // range isn't (its shape gives two datatypes), nor employs' domain (it
@@ -74,7 +74,7 @@ fn shacl_shapes() {
 
 #[test]
 fn schema_org_style() {
-    let (adapted, not_shown) = counts("schema-style.jsonld", RdfFormat::JsonLd);
+    let (adapted, not_shown) = counts("schema-style.jsonld", Syntax::JsonLd);
     assert_eq!(
         adapted,
         json!({"blank-node triples dropped": 5, "rdfs:label from the IRI": 1})
@@ -101,7 +101,7 @@ fn protege_owl_machinery_is_refused() {
     let path = format!("{}/tests/fixtures/protege.ttl", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(path).unwrap();
     let report = check(
-        &parse(&text, RdfFormat::Turtle, None).unwrap(),
+        &parse(&text, Syntax::Turtle, None).unwrap(),
         &CheckOptions::default(),
     )
     .unwrap();

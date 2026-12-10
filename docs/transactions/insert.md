@@ -426,7 +426,7 @@ Graph names are absolute IRIs, or compact IRIs your `@context` expands; a relati
 
 ## Turtle and TriG
 
-`/insert` also takes RDF text. Turtle (`text/turtle`) is parsed straight to flakes. TriG (`application/trig`) adds graph blocks, which land in their named graphs; a `GRAPH <#txn-meta> { ... }` block becomes commit metadata instead:
+`/insert` also takes RDF text. Turtle (`text/turtle`) and RDF/XML (`application/rdf+xml`) are parsed straight to flakes. TriG (`application/trig`) adds graph blocks, which land in their named graphs; a `GRAPH <#txn-meta> { ... }` block becomes commit metadata instead:
 
 ```bash
 curl -X POST "http://localhost:8090/v1/fluree/insert?ledger=mydb:main" \

@@ -26,7 +26,7 @@ the positional auto-detection (e.g. `fluree query --ledger mydb:main 'SELECT …
 | `-l, --ledger <LEDGER>` | Ledger name (defaults to active ledger); explicit alternative to the positional ledger argument |
 | `-e, --expr <EXPR>` | Inline query expression (alternative to positional) |
 | `-f, --file <FILE>` | Read query from a file |
-| `--format <FORMAT>` | Output format: `json`, `jsonld`, `typed-json`, `cypher-json`, `table`, `csv`, `tsv`, or `ndjson` (default: `table`; Cypher defaults to `cypher-json`) |
+| `--format <FORMAT>` | Output format: `json`, `jsonld`, `typed-json`, `cypher-json`, `table`, `csv`, `tsv`, or `ndjson` (default: `table`; Cypher defaults to `cypher-json`); for a CONSTRUCT or DESCRIBE also `turtle` (`ttl`), `ntriples` (`nt`), `rdfxml` (`rdf-xml`), `trig` or `nquads` (`nq`) |
 | `--envelope` | With `--format ndjson`, emit the full streaming record protocol verbatim instead of bare binding objects |
 | `--sparql` | Force SPARQL query format |
 | `--jsonld` | Force JSON-LD query format |
@@ -117,6 +117,27 @@ Bob
 ```
 
 Note: `--format csv` (and `--format tsv`) are only supported for **local** ledgers. Tracked/remote ledgers support `json` and `table` output.
+
+### Turtle, N-Triples, RDF/XML, TriG and N-Quads (graph queries)
+
+A CONSTRUCT or DESCRIBE result is a graph, and `--format turtle` (`ttl`),
+`--format ntriples` (`nt`), `--format rdfxml` (`rdf-xml`), `--format trig` or
+`--format nquads` (`nq`) writes it in that syntax to stdout, ready to save or
+pipe:
+
+```bash
+fluree query --format turtle 'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }' > export.ttl
+fluree query --format rdfxml -f describe-alice.rq > alice.rdf
+```
+
+On a local ledger the CLI writes the graph itself; on a remote or tracked
+ledger it asks the ledger's query endpoint for the syntax by `Accept` and
+prints the body as is (SPARQL only there; `--at` is honored). A SELECT or ASK
+with one of these formats is a usage error that names the query form, and
+they cannot be combined with `--bench`, `--explain`, `--track*` /
+`--max-fuel`, `--connection` (the connection-scoped route serves JSON only),
+Cypher, or a graph-source target. A CONSTRUCT whose template writes into
+named graphs needs a format that has them: `trig`, `nquads` or `json`.
 
 ### NDJSON (streaming)
 

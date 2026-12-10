@@ -231,6 +231,49 @@ pub enum TransactionBody {
     /// as hex), committed only while that head is current. Appended last, as
     /// above.
     Retention { batch: String },
+    /// RDF text in a syntax other than the Turtle family (which keeps the
+    /// variants above), written by any lane: insert, upsert, graph sync or
+    /// graph insert. Appended last, as above.
+    RdfDocument {
+        syntax: RdfDocumentSyntax,
+        write: RdfWrite,
+        text: String,
+    },
+}
+
+/// The syntax of a [`TransactionBody::RdfDocument`]. Postcard-encoded in
+/// persisted Raft state: append variants only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RdfDocumentSyntax {
+    /// RDF/XML (`application/rdf+xml`).
+    RdfXml,
+}
+
+impl RdfDocumentSyntax {
+    fn tag(self) -> &'static [u8] {
+        match self {
+            RdfDocumentSyntax::RdfXml => b"rdfxml",
+        }
+    }
+}
+
+/// What a [`TransactionBody::RdfDocument`] does with its statements.
+/// Postcard-encoded in persisted Raft state: append variants only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RdfWrite {
+    /// Add the statements (default graph).
+    Insert,
+    /// Upsert the statements (default graph).
+    Upsert,
+    /// Make the graph's contents exactly the statements (`None`: the
+    /// default graph). `allow_empty` travels with the text, as in
+    /// [`TransactionBody::RdfGraphSync`].
+    GraphSync {
+        graph_iri: Option<String>,
+        allow_empty: bool,
+    },
+    /// Add the statements to the graph (`None`: the default graph).
+    GraphInsert { graph_iri: Option<String> },
 }
 
 /// The triples of a [`TransactionBody::GraphInsert`].
@@ -268,6 +311,12 @@ impl TransactionBody {
             Self::JsonLdGraphSync { .. } | Self::RdfGraphSync { .. } => "graph-sync",
             Self::GraphInsert { .. } => "graph-insert",
             Self::Retention { .. } => "retention",
+            Self::RdfDocument { write, .. } => match write {
+                RdfWrite::Insert => "insert",
+                RdfWrite::Upsert => "upsert",
+                RdfWrite::GraphSync { .. } => "graph-sync",
+                RdfWrite::GraphInsert { .. } => "graph-insert",
+            },
             Self::Sparql(_) => "sparql-update",
             Self::Cypher { .. } => "cypher",
         }
@@ -334,6 +383,33 @@ impl TransactionBody {
             Self::Retention { batch } => {
                 hasher.update(b"retention");
                 hasher.update(batch.as_bytes());
+            }
+            Self::RdfDocument {
+                syntax,
+                write,
+                text,
+            } => {
+                hasher.update(b"rdf-document");
+                hasher.update(syntax.tag());
+                hasher.update([0u8]);
+                match write {
+                    RdfWrite::Insert => hasher.update(b"insert"),
+                    RdfWrite::Upsert => hasher.update(b"upsert"),
+                    RdfWrite::GraphSync {
+                        graph_iri,
+                        allow_empty,
+                    } => {
+                        hasher.update(b"graph-sync");
+                        hasher.update(graph_key(graph_iri).as_bytes());
+                        hasher.update([0u8, u8::from(*allow_empty)]);
+                    }
+                    RdfWrite::GraphInsert { graph_iri } => {
+                        hasher.update(b"graph-insert");
+                        hasher.update(graph_key(graph_iri).as_bytes());
+                    }
+                }
+                hasher.update([0u8]);
+                hasher.update(text.as_bytes());
             }
             Self::TurtleInsert(text) => {
                 hasher.update(b"turtle-insert");
@@ -414,6 +490,9 @@ pub enum BodyKind {
     GraphInsert,
     /// Retention expiration batch. Appended last (see `JsonLdGraphSync`).
     Retention,
+    /// RDF text in a non-Turtle syntax, any write. Appended last (see
+    /// `JsonLdGraphSync`).
+    RdfDocument,
 }
 
 impl From<&TransactionBody> for BodyKind {
@@ -426,6 +505,7 @@ impl From<&TransactionBody> for BodyKind {
             TransactionBody::RdfGraphSync { .. } => BodyKind::RdfGraphSync,
             TransactionBody::GraphInsert { .. } => BodyKind::GraphInsert,
             TransactionBody::Retention { .. } => BodyKind::Retention,
+            TransactionBody::RdfDocument { .. } => BodyKind::RdfDocument,
             TransactionBody::TurtleInsert(_) => BodyKind::TurtleInsert,
             TransactionBody::TurtleUpsert(_) => BodyKind::TurtleUpsert,
             TransactionBody::TrigUpsert(_) => BodyKind::TrigUpsert,
@@ -1476,10 +1556,91 @@ mod body_kind_wire_tests {
             (BodyKind::JsonLdGraphSync, 12),
             (BodyKind::RdfGraphSync, 13),
             (BodyKind::GraphInsert, 14),
+            (BodyKind::Retention, 15),
+            (BodyKind::RdfDocument, 16),
         ];
         for (kind, ordinal) in expected {
             let bytes = postcard::to_allocvec(&kind).expect("encode");
             assert_eq!(bytes, vec![ordinal], "{kind:?} ordinal moved");
         }
+    }
+
+    /// `TransactionBody` and the enums inside `RdfDocument` are encoded the
+    /// same way in the queue envelope: each variant's tag is its position.
+    #[test]
+    fn transaction_body_ordinals_are_append_only() {
+        use super::{RdfDocumentSyntax, RdfWrite, TransactionBody};
+        let text = String::new;
+        let expected = [
+            (TransactionBody::JsonLdInsert(serde_json::Value::Null), 0u8),
+            (TransactionBody::JsonLdUpsert(serde_json::Value::Null), 1),
+            (TransactionBody::JsonLdUpdate(serde_json::Value::Null), 2),
+            (TransactionBody::TurtleInsert(text()), 3),
+            (TransactionBody::TurtleUpsert(text()), 4),
+            (TransactionBody::TrigUpsert(text()), 5),
+            (TransactionBody::Sparql(text()), 6),
+            (
+                TransactionBody::Cypher {
+                    query: text(),
+                    params: None,
+                },
+                7,
+            ),
+            (
+                TransactionBody::JsonLdGraphSync {
+                    graph_iri: None,
+                    body: serde_json::Value::Null,
+                },
+                8,
+            ),
+            (
+                TransactionBody::RdfGraphSync {
+                    graph_iri: None,
+                    text: text(),
+                    allow_empty: false,
+                },
+                9,
+            ),
+            (
+                TransactionBody::GraphInsert {
+                    graph_iri: None,
+                    payload: super::GraphBody::Rdf(text()),
+                },
+                10,
+            ),
+            (TransactionBody::Retention { batch: text() }, 11),
+            (
+                TransactionBody::RdfDocument {
+                    syntax: RdfDocumentSyntax::RdfXml,
+                    write: RdfWrite::Insert,
+                    text: text(),
+                },
+                12,
+            ),
+        ];
+        for (body, ordinal) in expected {
+            let tag = serde_json::to_value(&body).expect("encode");
+            let bytes = postcard::to_allocvec(&body).expect("encode");
+            assert_eq!(bytes[0], ordinal, "{tag} ordinal moved");
+        }
+        let writes = [
+            (RdfWrite::Insert, 0u8),
+            (RdfWrite::Upsert, 1),
+            (
+                RdfWrite::GraphSync {
+                    graph_iri: None,
+                    allow_empty: false,
+                },
+                2,
+            ),
+            (RdfWrite::GraphInsert { graph_iri: None }, 3),
+        ];
+        for (write, ordinal) in writes {
+            assert_eq!(postcard::to_allocvec(&write).expect("encode")[0], ordinal);
+        }
+        assert_eq!(
+            postcard::to_allocvec(&RdfDocumentSyntax::RdfXml).expect("encode"),
+            [0]
+        );
     }
 }

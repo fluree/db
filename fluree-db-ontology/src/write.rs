@@ -402,7 +402,7 @@ pub fn serialize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::read::{parse, RdfFormat};
+    use crate::read::{parse, Syntax};
 
     #[test]
     fn what_a_reader_refuses_is_dropped() {
@@ -415,7 +415,7 @@ mod tests {
                  xt:example "I'll call you back", "we will send the quote" .
                ex:callback a ex:Commitment ; skos:prefLabel "callback" ;
                  xt:accepted true ; xt:linkConfidence 0.8 ."#,
-            RdfFormat::Turtle,
+            Syntax::Turtle,
             None,
         )
         .unwrap();
@@ -437,7 +437,7 @@ mod tests {
             OutputFormat::Turtle,
         )
         .unwrap();
-        let again = parse(&ttl, RdfFormat::Turtle, None).unwrap();
+        let again = parse(&ttl, Syntax::Turtle, None).unwrap();
         let report = crate::check::check(&again, &Default::default()).unwrap();
         assert!(report.passes(), "{:?}", report.will_fail);
         assert_eq!(report.event_classes, 1);
@@ -456,7 +456,7 @@ mod tests {
                ex:Person a rdfs:Class ; rdfs:label "person" .
                ex:alice a ex:Person ; skos:prefLabel "Alice" ; ex:made [ a ex:Claim ; xt:entity ex:alice ; xt:score 0.9 ] .
                ex:c1 a ex:Claim ; xt:entity ex:alice ; xt:accepted true ."#,
-            RdfFormat::Turtle,
+            Syntax::Turtle,
             None,
         )
         .unwrap();
@@ -481,7 +481,7 @@ mod tests {
             OutputFormat::Turtle,
         )
         .unwrap();
-        let again = parse(&ttl, RdfFormat::Turtle, None).unwrap();
+        let again = parse(&ttl, Syntax::Turtle, None).unwrap();
         let report = crate::check::check(&again, &Default::default()).unwrap();
         assert!(report.passes(), "{:?}", report.will_fail);
         assert_eq!(report.records, 1);
@@ -498,7 +498,7 @@ mod tests {
                  skos:definition "A bank that holds a fund's assets." ;
                  owl:equivalentClass [ a owl:Restriction ; owl:onProperty ex:holds ; owl:someValuesFrom ex:Asset ] .
                ex:holds a owl:ObjectProperty ."#,
-            RdfFormat::Turtle,
+            Syntax::Turtle,
             None,
         )
         .unwrap();
@@ -519,7 +519,7 @@ mod tests {
         assert!(ttl.contains("rdfs:label \"holds\""), "{ttl}");
         assert_eq!(out.adapted.get(policy::DROPPED_BLANK), Some(&4));
         // the rewrite reads back with nothing left to adapt
-        let again = parse(&ttl, RdfFormat::Turtle, None).unwrap();
+        let again = parse(&ttl, Syntax::Turtle, None).unwrap();
         let report = crate::check(&again, &crate::CheckOptions::default()).unwrap();
         assert!(report.adapted.is_empty(), "{:?}", report.adapted);
         let jsonld = serialize(
@@ -528,7 +528,7 @@ mod tests {
             OutputFormat::JsonLd,
         )
         .unwrap();
-        let back = parse(&jsonld, RdfFormat::JsonLd, None).unwrap();
+        let back = parse(&jsonld, Syntax::JsonLd, None).unwrap();
         assert_eq!(back.quads.len(), again.quads.len(), "{jsonld}");
     }
 
@@ -541,7 +541,7 @@ mod tests {
                <https://ex.com/Phone> a rdfs:Class ; rdfs:label "iPhone" .
                <https://ex.com/Shop> a rdfs:Class ; rdfs:label "eBay" .
                <https://ex.com/Page> a rdfs:Class ; rdfs:label "AboutPage" ."#,
-            RdfFormat::Turtle,
+            Syntax::Turtle,
             None,
         )
         .unwrap();
@@ -573,7 +573,7 @@ mod tests {
                <https://ex.com/B> a owl:Class ; rdfs:label "b thing" .
                [] a owl:AllDisjointClasses ; owl:members ( <https://ex.com/A> <https://ex.com/B> ) .
                <https://ex.com/acme> a <https://ex.com/A> ; rdfs:label "Acme" ."#,
-            RdfFormat::Turtle,
+            Syntax::Turtle,
             None,
         )
         .unwrap();
@@ -593,7 +593,7 @@ mod tests {
             OutputFormat::Turtle,
         )
         .unwrap();
-        let again = parse(&ttl, RdfFormat::Turtle, None).unwrap();
+        let again = parse(&ttl, Syntax::Turtle, None).unwrap();
         let after = crate::check(&again, &crate::CheckOptions::default()).unwrap();
         assert!(after.passes(), "{:?}\n{ttl}", after.will_fail);
     }

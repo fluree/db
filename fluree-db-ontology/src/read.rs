@@ -14,11 +14,12 @@
 
 use crate::policy::shape_nodes;
 use crate::vocab::*;
-use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, SinkError, SinkResult, Term, TermId};
+use fluree_graph_ir::{
+    CollectionStyle, Datatype, GraphSink, LiteralValue, SinkError, SinkResult, Term, TermId,
+};
 use fluree_graph_json_ld::adapter::{to_graph_events_scoped, AdapterError, GraphNameRef};
 use fluree_graph_turtle::ParserOptions;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 
 /// One statement, in the graph it was written to (`None`: the default graph).
@@ -45,38 +46,22 @@ impl Quad {
     }
 }
 
-/// The RDF syntaxes an ontology file may be written in.
+/// The RDF syntaxes an ontology file may be written in. Which one a file is
+/// (its name, a flag, how it opens) is the caller's to decide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RdfFormat {
+pub enum Syntax {
+    /// Turtle, N-Triples included.
     Turtle,
     JsonLd,
-}
-
-impl RdfFormat {
-    /// The format a file's extension names, if it is one this crate reads.
-    pub fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "ttl" | "turtle" | "n3" | "nt" => Some(Self::Turtle),
-            "jsonld" | "json" => Some(Self::JsonLd),
-            _ => None,
-        }
-    }
-
-    /// The format some text looks like: JSON-LD when it opens with `{` or
-    /// `[`, Turtle otherwise.
-    pub fn sniff(text: &str) -> Self {
-        match text.trim_start().chars().next() {
-            Some('{' | '[') => Self::JsonLd,
-            _ => Self::Turtle,
-        }
-    }
+    RdfXml,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
     #[error("invalid Turtle: {0}")]
     Turtle(String),
+    #[error("invalid RDF/XML: {0}")]
+    RdfXml(String),
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid JSON-LD: {0}")]
@@ -103,10 +88,10 @@ pub struct Split {
 }
 
 /// Parse RDF text. `base` resolves relative IRIs.
-pub fn parse(text: &str, format: RdfFormat, base: Option<&str>) -> Result<Parsed, ReadError> {
+pub fn parse(text: &str, format: Syntax, base: Option<&str>) -> Result<Parsed, ReadError> {
     let mut sink = QuadSink::default();
     match format {
-        RdfFormat::Turtle => {
+        Syntax::Turtle => {
             fluree_graph_turtle::parse_with_prefixes_base_options(
                 text,
                 &mut sink,
@@ -116,7 +101,16 @@ pub fn parse(text: &str, format: RdfFormat, base: Option<&str>) -> Result<Parsed
             )
             .map_err(|e| ReadError::Turtle(e.to_string()))?;
         }
-        RdfFormat::JsonLd => {
+        Syntax::RdfXml => {
+            let mut options =
+                fluree_graph_rdfxml::RdfXmlOptions::new().with_collections(CollectionStyle::Spine);
+            if let Some(base) = base {
+                options = options.with_base(base);
+            }
+            fluree_graph_rdfxml::parse_with_options(text, &mut sink, &options)
+                .map_err(|e| ReadError::RdfXml(e.to_string()))?;
+        }
+        Syntax::JsonLd => {
             let json: serde_json::Value = serde_json::from_str(text)?;
             let expanded = if let Some(raw) = json.get("@context") {
                 let ctx = fluree_graph_json_ld::parse_context(raw)
@@ -509,7 +503,7 @@ mod tests {
     fn turtle_collections_are_spines() {
         let parsed = parse(
             "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<urn:a> owl:unionOf ( <urn:b> <urn:c> ) .",
-            RdfFormat::Turtle,
+            Syntax::Turtle,
             None,
         )
         .unwrap();
@@ -518,11 +512,55 @@ mod tests {
         assert_eq!(parsed.prefixes, vec![("owl".to_string(), OWL.to_string())]);
     }
 
+    /// An RDF/XML ontology reads as its Turtle twin does: the same quads,
+    /// the collection as its spine, and the namespaces it declares.
+    #[test]
+    fn rdf_xml_reads_as_its_turtle_twin() {
+        let xml = parse(
+            r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <rdf:Description rdf:about="urn:a">
+    <owl:unionOf rdf:parseType="Collection">
+      <rdf:Description rdf:about="urn:b"/>
+      <rdf:Description rdf:about="urn:c"/>
+    </owl:unionOf>
+  </rdf:Description>
+</rdf:RDF>"#,
+            Syntax::RdfXml,
+            None,
+        )
+        .unwrap();
+        let ttl = parse(
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<urn:a> owl:unionOf ( <urn:b> <urn:c> ) .",
+            Syntax::Turtle,
+            None,
+        )
+        .unwrap();
+        assert_eq!(xml.quads.len(), 5);
+        assert_eq!(xml.quads.iter().filter(|q| q.is(RDF_FIRST)).count(), 2);
+        let predicates = |p: &Parsed| {
+            let mut v: Vec<_> = p.quads.iter().map(|q| q.predicate.clone()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(predicates(&xml), predicates(&ttl));
+        assert!(xml.prefixes.contains(&("owl".to_string(), OWL.to_string())));
+        let err = parse(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+             <rdf:Description></rdf:RDF>",
+            Syntax::RdfXml,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().starts_with("invalid RDF/XML"), "{err}");
+    }
+
     #[test]
     fn jsonld_lists_become_spines() {
         let parsed = parse(
             r#"{"@id": "urn:a", "http://www.w3.org/2002/07/owl#unionOf": {"@list": [{"@id": "urn:b"}, {"@id": "urn:c"}]}}"#,
-            RdfFormat::JsonLd,
+            Syntax::JsonLd,
             None,
         )
         .unwrap();
@@ -539,7 +577,7 @@ mod tests {
                <urn:Org> a rdfs:Class ; rdfs:label "organization" .
                <urn:acme> a <urn:Org> ; skos:prefLabel "Acme" .
                <urn:doc> nif:isString "Acme wrote." ."#,
-            RdfFormat::Turtle,
+            Syntax::Turtle,
             None,
         )
         .unwrap();
@@ -558,7 +596,7 @@ mod tests {
                    {"@id": "urn:Org", "@type": "http://www.w3.org/2000/01/rdf-schema#Class"}]},
                  {"@id": "https://ns.flur.ee/extract#instances", "@graph": [
                    {"@id": "urn:acme", "@type": "urn:Org"}]}]}"#,
-            RdfFormat::JsonLd,
+            Syntax::JsonLd,
             None,
         )
         .unwrap();

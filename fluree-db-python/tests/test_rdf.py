@@ -474,6 +474,40 @@ def test_quads_write_to_a_ledger():
             ledger.insert(quads, format="jsonld")
 
 
+RDF_XML = f"""<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="{EX}">
+  <rdf:Description rdf:about="{EX}s">
+    <ex:name>S</ex:name>
+    <ex:members rdf:parseType="Collection">
+      <rdf:Description rdf:about="{EX}a"/>
+      <rdf:Description rdf:about="{EX}b"/>
+    </ex:members>
+  </rdf:Description>
+</rdf:RDF>
+"""
+
+
+def test_rdf_xml_text_and_files_write_to_a_ledger(tmp_path):
+    """RDF/XML is written as its text, by ``format="rdfxml"``, or as a
+    ``.owl`` or ``.rdf`` file; insert, upsert and sync all take it, and a
+    collection is stored as a list."""
+    owl = tmp_path / "onto.owl"
+    owl.write_text(RDF_XML)
+    with fluree.connect(":memory:") as conn:
+        for name, write in [
+            ("text", lambda ledger: ledger.insert(RDF_XML, format="rdfxml")),
+            ("owl", lambda ledger: ledger.upsert(owl)),
+            ("sync", lambda ledger: ledger.sync(owl, graph=EX + "g")),
+        ]:
+            ledger = conn.create(name)
+            write(ledger)
+            where = f"GRAPH <{EX}g> {{ ex:s ex:members ?o }}" if name == "sync" else "ex:s ex:members ?o"
+            members = ledger.query(PREFIXES + f"SELECT ?o WHERE {{ {where} }}")
+            assert {row.o for row in members} == {ex("a"), ex("b")}, name
+        with pytest.raises(fluree.FlureeError, match="line"):
+            conn.create("bad").insert("<rdf:RDF>\n<oops/>", format="rdfxml")
+
+
 def test_a_collection_writes_to_a_ledger_as_its_text_does():
     """Quads holding a collection write to a ledger as the document's own
     ``( … )`` does: as a list, whose members JSON-LD and SPARQL read as

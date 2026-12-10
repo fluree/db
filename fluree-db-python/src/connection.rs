@@ -19,8 +19,8 @@ use fluree_db_api::{
     build_transact_policy_context, export::ExportFormat, ApiError, CommitDetail, CommitReceipt,
     CommitRef, DataSetDb, DropMode, Fluree, FlureeBuilder, FormatterConfig, GovernanceOptions,
     GraphDb, GraphSnapshotQueryBuilder, OwnedStreamQuery, ParsedContext, PolicyContext,
-    QueryExecutionOptions, SharedFluree, SharedOptions, SparqlParamMap, TimeSpec, Tracker,
-    TxnOperation,
+    QueryExecutionOptions, RdfInput, RdfSyntax, SharedFluree, SharedOptions, SparqlParamMap,
+    TimeSpec, Tracker, TxnOperation,
 };
 use fluree_db_api::{CommitOpts, GraphPayload, GraphSel, SyncGraphOpts, TxnOpts};
 use fluree_db_core::commit::{TxnMetaEntry, TxnMetaValue};
@@ -133,15 +133,25 @@ impl Database {
     }
 }
 
-/// A sync payload: JSON-LD, or Turtle / N-Triples / TriG text.
+/// A sync payload: JSON-LD, or RDF text (Turtle, N-Triples or TriG, or
+/// RDF/XML).
 enum Payload {
     Json(JsonValue),
-    Text(String),
+    Text(String, RdfSyntax),
+}
+
+/// The RDF syntax a payload `kind` names, if it names one.
+fn rdf_syntax(kind: &str) -> Option<RdfSyntax> {
+    match kind {
+        "turtle" => Some(RdfSyntax::Turtle),
+        "rdfxml" => Some(RdfSyntax::RdfXml),
+        _ => None,
+    }
 }
 
 /// A write from its operation (`insert`, `upsert`, `update`) and payload
-/// format: `"jsonld"` (a JSON-able object), `"turtle"` (insert and upsert),
-/// or `"sparql"` (update, which alone takes `params`).
+/// format: `"jsonld"` (a JSON-able object), `"turtle"` or `"rdfxml"` (text,
+/// insert and upsert), or `"sparql"` (update, which alone takes `params`).
 pub(crate) fn operation(
     op: &str,
     kind: &str,
@@ -163,8 +173,14 @@ pub(crate) fn operation(
         ("insert", "jsonld") => TxnOperation::Insert(json()?),
         ("upsert", "jsonld") => TxnOperation::Upsert(json()?),
         ("update", "jsonld") => TxnOperation::Update(json()?),
-        ("insert", "turtle") => TxnOperation::InsertTurtle(payload.extract()?),
-        ("upsert", "turtle") => TxnOperation::UpsertTurtle(payload.extract()?),
+        ("insert", kind) if rdf_syntax(kind).is_some() => TxnOperation::InsertRdf {
+            text: payload.extract()?,
+            syntax: rdf_syntax(kind).expect("checked"),
+        },
+        ("upsert", kind) if rdf_syntax(kind).is_some() => TxnOperation::UpsertRdf {
+            text: payload.extract()?,
+            syntax: rdf_syntax(kind).expect("checked"),
+        },
         ("update", "sparql") => {
             let sparql: String = payload.extract()?;
             sparql_policy_free(&sparql)?;
@@ -565,9 +581,13 @@ impl Connection {
             let tx = graph.transact();
             let tx = match &operation {
                 TxnOperation::Insert(v) => tx.insert(v),
-                TxnOperation::InsertTurtle(s) => tx.insert_turtle(s),
+                TxnOperation::InsertRdf { text, syntax } => {
+                    tx.insert_rdf(RdfInput::new(text, *syntax))
+                }
                 TxnOperation::Upsert(v) => tx.upsert(v),
-                TxnOperation::UpsertTurtle(s) => tx.upsert_turtle(s),
+                TxnOperation::UpsertRdf { text, syntax } => {
+                    tx.upsert_rdf(RdfInput::new(text, *syntax))
+                }
                 TxnOperation::Update(v) => tx.update(v),
                 TxnOperation::SparqlUpdate(s, None) => tx.sparql_update(s),
                 TxnOperation::SparqlUpdate(s, Some(params)) => {
@@ -627,8 +647,8 @@ impl Connection {
     }
 
     /// Make `graph` (the default graph when `None`) hold exactly `payload`,
-    /// committing only the difference. `kind` is `"jsonld"` or `"turtle"`
-    /// (Turtle, N-Triples or TriG text). A dry run commits nothing and
+    /// committing only the difference. `kind` is `"jsonld"`, `"turtle"`
+    /// (Turtle, N-Triples or TriG text) or `"rdfxml"`. A dry run commits nothing and
     /// reports what the commit would hold.
     #[pyo3(signature = (ledger, kind, payload, graph = None, allow_empty = false, dry_run = false, policy = None, message = None))]
     #[allow(clippy::too_many_arguments)]
@@ -648,8 +668,10 @@ impl Connection {
         let policy = governance(policy)?;
         let payload = match kind {
             "jsonld" => Payload::Json(to_jsonld(payload)?),
-            "turtle" => Payload::Text(payload.extract()?),
-            other => return Err(invalid_request(format!("cannot sync {other:?} data"))),
+            other => match rdf_syntax(other) {
+                Some(syntax) => Payload::Text(payload.extract()?, syntax),
+                None => return Err(invalid_request(format!("cannot sync {other:?} data"))),
+            },
         };
         let graph = match graph {
             Some(iri) => GraphSel::Graph(iri),
@@ -665,7 +687,7 @@ impl Connection {
             let policy = write_policy(&fluree, &id, policy.as_ref()).await?;
             let payload = match &payload {
                 Payload::Json(json) => GraphPayload::JsonLd(json),
-                Payload::Text(text) => GraphPayload::Rdf(text),
+                Payload::Text(text, syntax) => GraphPayload::Rdf(RdfInput::new(text, *syntax)),
             };
             fluree
                 .sync_graph_with(&id, &graph, payload, opts, TxnOpts::default(), policy)

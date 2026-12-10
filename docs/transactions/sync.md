@@ -66,8 +66,9 @@ Query parameters:
 | `text/turtle` | Turtle: its triples are the graph's contents |
 | `application/n-triples` | N-Triples (read as Turtle, of which it is a subset) |
 | `application/trig` | TriG: the graph's contents in `GRAPH <graph> { … }` (or `<graph> { … }`) blocks, or as default-graph triples |
+| `application/rdf+xml` | RDF/XML: its triples are the graph's contents |
 
-All four stage the same flakes for the same triples, so a graph loaded from
+All five stage the same flakes for the same triples, so a graph loaded from
 one format and resynced from another commits nothing. RDF 1.2 annotations
 (`{| … |}`, `~ reifier`, `<< s p o >>`) sync in every format, and sync
 anchors each reifier bundle to the target graph, so a claims file syncs like

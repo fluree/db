@@ -58,7 +58,10 @@ For `GET` and `HEAD`, existence is as the caller sees it: a named graph with no 
 | `text/turtle` | Turtle |
 | `application/n-triples` | N-Triples |
 | `application/trig` | TriG: triples in `GRAPH` blocks naming the request's graph, or outside any block, but not both |
+| `application/rdf+xml` | RDF/XML |
 | `application/ld+json`, `application/json` | Insert-shaped JSON-LD |
+
+Any other `Content-Type`, or none with a non-empty body, is a `415`. An empty body is the empty graph whatever its type.
 
 The TriG rules are those of [sync](../transactions/sync.md#payload-formats): every block must name the request's graph, a block for another graph is a `400`, and a body targeting the default graph cannot contain blocks.
 

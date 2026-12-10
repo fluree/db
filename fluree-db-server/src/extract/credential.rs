@@ -3,22 +3,15 @@
 //! This module provides an extractor that:
 //! 1. Detects signed credentials in request bodies (JWS format or application/jwt content-type)
 //! 2. Verifies credentials and extracts the DID (identity) and unwrapped payload
-//! 3. Detects content-type for routing (SPARQL, Turtle, TriG, JSON-LD)
+//! 3. Records the body's syntax (see [`BodySyntax`]) for routing
 //!
 //! Similar to the legacy `unwrap-credential` middleware.
-//!
-//! ## Content-Type Routing
-//!
-//! The `MaybeCredential` extractor provides content-type detection flags:
-//! - `is_sparql` / `is_sparql_update`: SPARQL query/update requests
-//! - `is_turtle`: Turtle RDF format (text/turtle, application/x-turtle)
-//! - `is_trig`: TriG format with named graphs (application/trig, application/x-trig)
 //!
 //! ## Signed Requests
 //!
 //! When a request is signed (JWS/VC), the credential is verified and the unwrapped
-//! payload is used. Note that signed Turtle/TriG is not currently supported - signed
-//! requests always route through JSON handlers.
+//! payload is used. Signed RDF text is not supported: a signed request is
+//! SPARQL or JSON.
 //!
 //! When the `credential` feature is disabled, this module still provides the
 //! `MaybeCredential` extractor but it never verifies credentials - they pass
@@ -32,68 +25,11 @@ use axum::http::Request;
 use axum::RequestExt;
 use serde_json::Value as JsonValue;
 
+use super::body_syntax::{BodySyntax, RdfBody};
 use crate::error::{Result, ServerError};
 
 #[cfg(feature = "credential")]
 use fluree_db_api::credential::{self, Input as CredentialInput};
-
-// ============================================================================
-// MIME type detection helpers
-// ============================================================================
-
-/// Check if a content-type header matches a MIME type (case-insensitive).
-///
-/// Handles common variations:
-/// - Case insensitivity: `Text/Turtle` matches `text/turtle`
-/// - Parameters: `text/turtle; charset=utf-8` matches `text/turtle`
-/// - Vendor extensions: `application/x-turtle` when `x_prefix` is true
-fn mime_type_matches(content_type: &str, base: &str, x_prefix: Option<&str>) -> bool {
-    // Normalize to lowercase and extract the MIME type (before any semicolon)
-    let ct_lower = content_type.to_ascii_lowercase();
-    let mime_part = ct_lower.split(';').next().unwrap_or("").trim();
-
-    if mime_part == base {
-        return true;
-    }
-
-    // Check for vendor extension (e.g., application/x-turtle)
-    if let Some(x_base) = x_prefix {
-        if mime_part == x_base {
-            return true;
-        }
-    }
-
-    false
-}
-
-/// Check if content-type indicates Turtle format.
-///
-/// N-Triples (`application/n-triples`) is a strict subset of Turtle and is
-/// parsed by the same Turtle parser, so it is accepted here as Turtle.
-fn is_turtle_content_type(content_type: &str) -> bool {
-    mime_type_matches(content_type, "text/turtle", Some("application/x-turtle"))
-        || mime_type_matches(content_type, "application/n-triples", None)
-}
-
-/// Check if content-type indicates TriG format
-fn is_trig_content_type(content_type: &str) -> bool {
-    mime_type_matches(content_type, "application/trig", Some("application/x-trig"))
-}
-
-/// Check if content-type indicates SPARQL query
-fn is_sparql_query_content_type(content_type: &str) -> bool {
-    mime_type_matches(content_type, "application/sparql-query", None)
-}
-
-/// Check if content-type indicates SPARQL update
-fn is_sparql_update_content_type(content_type: &str) -> bool {
-    mime_type_matches(content_type, "application/sparql-update", None)
-}
-
-/// Check if content-type indicates JWT
-fn is_jwt_content_type(content_type: &str) -> bool {
-    mime_type_matches(content_type, "application/jwt", None)
-}
 
 /// Extracted credential information from a signed request
 #[derive(Debug, Clone)]
@@ -133,14 +69,9 @@ pub struct MaybeCredential {
     pub credential: Option<ExtractedCredential>,
     /// The body to use for processing (unwrapped if signed, original if not)
     pub body: Bytes,
-    /// Whether this was a SPARQL query content type
-    pub is_sparql: bool,
-    /// Whether this was a SPARQL UPDATE content type
-    pub is_sparql_update: bool,
-    /// Whether this was a Turtle content type (text/turtle)
-    pub is_turtle: bool,
-    /// Whether this was a TriG content type (application/trig)
-    pub is_trig: bool,
+    /// What `body` is written in: the `Content-Type`'s syntax, or, for a
+    /// signed request, its payload's (SPARQL or JSON).
+    pub syntax: BodySyntax,
 }
 
 impl MaybeCredential {
@@ -165,24 +96,30 @@ impl MaybeCredential {
             .map_err(|_| ServerError::bad_request("Invalid UTF-8 in request body"))
     }
 
-    /// Check if this is a SPARQL UPDATE request (Content-Type: application/sparql-update)
+    /// Whether the body is SPARQL text, a query or an update.
+    pub fn is_sparql(&self) -> bool {
+        self.syntax.is_sparql()
+    }
+
+    /// Whether the body is a SPARQL UPDATE.
     pub fn is_sparql_update(&self) -> bool {
-        self.is_sparql_update
+        self.syntax == BodySyntax::SparqlUpdate
     }
 
-    /// Check if this is a Turtle request (Content-Type: text/turtle)
-    pub fn is_turtle(&self) -> bool {
-        self.is_turtle
+    /// The RDF syntax of an RDF text body.
+    pub fn rdf(&self) -> Option<RdfBody> {
+        self.syntax.rdf()
     }
 
-    /// Check if this is a TriG request (Content-Type: application/trig)
-    pub fn is_trig(&self) -> bool {
-        self.is_trig
-    }
-
-    /// Check if this is a Turtle or TriG request
-    pub fn is_turtle_or_trig(&self) -> bool {
-        self.is_turtle || self.is_trig
+    /// The input format write spans carry: `sparql-update`, `cypher`, an RDF
+    /// syntax's name, or `json-ld`.
+    pub fn input_format(&self) -> &'static str {
+        match self.syntax {
+            BodySyntax::SparqlUpdate => "sparql-update",
+            BodySyntax::Cypher => "cypher",
+            BodySyntax::Rdf(rdf) => rdf.label(),
+            _ => "json-ld",
+        }
     }
 
     /// Extract credential from a request (manual extraction, same as FromRequest)
@@ -261,25 +198,15 @@ async fn read_limited_body(req: Request<axum::body::Body>) -> Result<Bytes> {
 async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCredential> {
     let headers = req.headers().clone();
 
-    let content_type = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    // Use robust MIME type detection (case-insensitive, handles parameters)
-    let is_jwt = is_jwt_content_type(content_type);
-    let is_sparql_query = is_sparql_query_content_type(content_type);
-    let is_sparql_update = is_sparql_update_content_type(content_type);
-    let is_sparql_content_type = is_sparql_query || is_sparql_update;
-    let is_turtle = is_turtle_content_type(content_type);
-    let is_trig = is_trig_content_type(content_type);
+    let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let syntax = BodySyntax::from_content_type(content_type);
 
     let body = read_limited_body(req).await?;
 
     let body_str = std::str::from_utf8(&body).ok();
 
     // Detect if this is a signed credential
-    let is_jws = is_jwt || body_str.map(looks_like_jws).unwrap_or(false);
+    let is_jws = syntax == BodySyntax::Jwt || body_str.map(looks_like_jws).unwrap_or(false);
 
     // If it's a JWS string
     if is_jws {
@@ -287,7 +214,7 @@ async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCrede
             .ok_or_else(|| ServerError::bad_request("JWS must be valid UTF-8"))?
             .trim();
 
-        if is_sparql_content_type {
+        if syntax.is_sparql() {
             // SPARQL JWS - payload is raw SPARQL string
             let result = credential::verify_jws_sparql(jws_str)?;
             return Ok(MaybeCredential {
@@ -298,12 +225,7 @@ async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCrede
                     raw_body: body.clone(),
                 }),
                 body: Bytes::from(result.payload),
-                is_sparql: true,
-                is_sparql_update,
-                // Note: Signed Turtle/TriG is not currently supported - signed requests
-                // always route through JSON handlers
-                is_turtle: false,
-                is_trig: false,
+                syntax,
             });
         }
         // JSON JWS - payload is JSON query/transaction
@@ -318,10 +240,7 @@ async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCrede
                 raw_body: body.clone(),
             }),
             body: Bytes::from(payload_bytes),
-            is_sparql: false,
-            is_sparql_update: false,
-            is_turtle: false,
-            is_trig: false,
+            syntax: BodySyntax::JsonLd,
         });
     }
 
@@ -341,10 +260,7 @@ async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCrede
                         raw_body: body.clone(),
                     }),
                     body: Bytes::from(payload_bytes),
-                    is_sparql: false,
-                    is_sparql_update: false,
-                    is_turtle: false,
-                    is_trig: false,
+                    syntax: BodySyntax::JsonLd,
                 });
             }
         }
@@ -355,10 +271,7 @@ async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCrede
         headers,
         credential: None,
         body,
-        is_sparql: is_sparql_query,
-        is_sparql_update,
-        is_turtle,
-        is_trig,
+        syntax,
     })
 }
 
@@ -367,16 +280,8 @@ async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCrede
 async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCredential> {
     let headers = req.headers().clone();
 
-    let content_type = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    // Use robust MIME type detection (case-insensitive, handles parameters)
-    let is_sparql_query = is_sparql_query_content_type(content_type);
-    let is_sparql_update = is_sparql_update_content_type(content_type);
-    let is_turtle = is_turtle_content_type(content_type);
-    let is_trig = is_trig_content_type(content_type);
+    let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let syntax = BodySyntax::from_content_type(content_type);
 
     let body = read_limited_body(req).await?;
 
@@ -385,10 +290,7 @@ async fn extract_credential(req: Request<axum::body::Body>) -> Result<MaybeCrede
         headers,
         credential: None,
         body,
-        is_sparql: is_sparql_query,
-        is_sparql_update,
-        is_turtle,
-        is_trig,
+        syntax,
     })
 }
 
@@ -411,64 +313,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_mime_type_detection_turtle() {
-        // Standard MIME types
-        assert!(is_turtle_content_type("text/turtle"));
-        assert!(is_turtle_content_type("text/turtle; charset=utf-8"));
-
-        // Case insensitivity
-        assert!(is_turtle_content_type("Text/Turtle"));
-        assert!(is_turtle_content_type("TEXT/TURTLE"));
-
-        // Vendor extension
-        assert!(is_turtle_content_type("application/x-turtle"));
-
-        // N-Triples is a Turtle subset — accepted as Turtle
-        assert!(is_turtle_content_type("application/n-triples"));
-        assert!(is_turtle_content_type(
-            "application/n-triples; charset=utf-8"
-        ));
-
-        // Should not match
-        assert!(!is_turtle_content_type("application/json"));
-        assert!(!is_turtle_content_type("application/trig"));
-        assert!(!is_turtle_content_type("text/plain"));
-    }
-
-    #[test]
-    fn test_mime_type_detection_trig() {
-        // Standard MIME types
-        assert!(is_trig_content_type("application/trig"));
-        assert!(is_trig_content_type("application/trig; charset=utf-8"));
-
-        // Case insensitivity
-        assert!(is_trig_content_type("Application/Trig"));
-        assert!(is_trig_content_type("APPLICATION/TRIG"));
-
-        // Vendor extension
-        assert!(is_trig_content_type("application/x-trig"));
-
-        // Should not match
-        assert!(!is_trig_content_type("text/turtle"));
-        assert!(!is_trig_content_type("application/json"));
-    }
-
-    #[test]
-    fn test_mime_type_detection_sparql() {
-        // SPARQL query
-        assert!(is_sparql_query_content_type("application/sparql-query"));
-        assert!(is_sparql_query_content_type("Application/SPARQL-Query"));
-
-        // SPARQL update
-        assert!(is_sparql_update_content_type("application/sparql-update"));
-        assert!(is_sparql_update_content_type("APPLICATION/SPARQL-UPDATE"));
-
-        // Should not match
-        assert!(!is_sparql_query_content_type("application/sparql-update"));
-        assert!(!is_sparql_update_content_type("application/sparql-query"));
-    }
 
     #[cfg(feature = "credential")]
     #[test]

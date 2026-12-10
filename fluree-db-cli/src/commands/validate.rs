@@ -6,7 +6,7 @@
 //! the same validation core. Both call `fluree_db_api::validate`.
 
 use crate::context::{self, LedgerMode};
-use crate::detect;
+use crate::detect::{self, RdfFormat};
 use crate::error::{CliError, CliResult, EXIT_ERROR};
 use fluree_db_api::validate::{ShapesSource, ValidateOptions, ValidateReport};
 use fluree_db_api::Fluree;
@@ -101,22 +101,17 @@ async fn validate_file(
     disable_staging_shacl(&fluree, alias).await?;
 
     let ledger_graph = fluree.graph(alias);
+    let txn = ledger_graph.transact();
     match data_format {
-        detect::DataFormat::Trig => return Err(detect::trig_refused("validate")),
-        detect::DataFormat::Turtle => {
-            // `insert_turtle` would accept TriG and load it into named graphs.
-            detect::refuse_trig_body("validate", &content)?;
-            ledger_graph
-                .transact()
-                .insert_turtle(&content)
-                .commit()
-                .await?;
-        }
-        detect::DataFormat::JsonLd => {
-            let json: serde_json::Value = serde_json::from_str(&content)?;
-            ledger_graph.transact().insert(&json).commit().await?;
-        }
+        RdfFormat::TriG => return Err(detect::trig_refused("validate")),
+        // The Turtle reader would accept TriG and load it into named graphs.
+        RdfFormat::Turtle | RdfFormat::NTriples => detect::refuse_trig_body("validate", &content)?,
+        _ => {}
     }
+    match detect::WriteBody::new(data_format, &content)? {
+        detect::WriteBody::JsonLd(json) => txn.insert(&json).commit().await?,
+        detect::WriteBody::Rdf(input) => txn.insert_rdf(input).commit().await?,
+    };
 
     let options = ValidateOptions {
         graph: graph.map(String::from),
@@ -160,14 +155,17 @@ fn resolve_shapes_source(
         })?;
         return Ok(
             match detect::detect_data_format(Some(path), &content, None)? {
-                detect::DataFormat::Turtle => {
+                RdfFormat::Turtle | RdfFormat::NTriples => {
                     detect::refuse_trig_body("--shacl", &content)?;
                     ShapesSource::InlineTurtle(content)
                 }
-                detect::DataFormat::Trig => return Err(detect::trig_refused("--shacl")),
-                detect::DataFormat::JsonLd => {
-                    ShapesSource::InlineJsonLd(serde_json::from_str(&content)?)
+                // Shapes are one graph; as Turtle they are read as the rest.
+                RdfFormat::RdfXml => {
+                    ShapesSource::InlineTurtle(detect::rdf_xml_as_turtle(&content)?)
                 }
+                // Detection refuses N-Quads before this.
+                RdfFormat::TriG | RdfFormat::NQuads => return Err(detect::trig_refused("--shacl")),
+                RdfFormat::JsonLd => ShapesSource::InlineJsonLd(serde_json::from_str(&content)?),
             },
         );
     }
@@ -264,8 +262,5 @@ fn short_iri(iri: &str) -> &str {
 /// as a ledger name.
 fn looks_like_data_file(s: &str) -> bool {
     // Ledger aliases may contain '/', so key off data-file extensions only.
-    let lower = s.to_ascii_lowercase();
-    [".json", ".jsonld", ".ttl", ".nt", ".nq", ".trig"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    detect::has_data_file_extension(s)
 }

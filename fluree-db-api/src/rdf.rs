@@ -84,19 +84,31 @@ impl RdfFormat {
         }
     }
 
+    /// The file extensions that name the format, lowercase and without the
+    /// dot. [`from_extension`](Self::from_extension) reads this table, so a
+    /// caller that lists the extensions (a server advertising what it
+    /// accepts) lists exactly the ones that are read.
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            RdfFormat::Turtle => &["ttl"],
+            RdfFormat::TriG => &["trig"],
+            RdfFormat::NTriples => &["nt"],
+            RdfFormat::NQuads => &["nq"],
+            RdfFormat::JsonLd => &["jsonld", "json"],
+            RdfFormat::RdfXml => &["rdf", "owl"],
+        }
+    }
+
     /// The format a file extension (`ttl`, `trig`, `nt`, `nq`, `jsonld`,
     /// `json`, `rdf`, `owl`; any case, with or without the dot) names.
     pub fn from_extension(extension: &str) -> Option<Self> {
         let extension = extension.strip_prefix('.').unwrap_or(extension);
-        match extension.to_ascii_lowercase().as_str() {
-            "ttl" => Some(RdfFormat::Turtle),
-            "trig" => Some(RdfFormat::TriG),
-            "nt" => Some(RdfFormat::NTriples),
-            "nq" => Some(RdfFormat::NQuads),
-            "jsonld" | "json" => Some(RdfFormat::JsonLd),
-            "rdf" | "owl" => Some(RdfFormat::RdfXml),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|format| {
+            format
+                .extensions()
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(extension))
+        })
     }
 
     /// The format's media type.
@@ -1110,6 +1122,13 @@ mod tests {
         assert_eq!("RDF/XML".parse::<RdfFormat>().unwrap(), RdfFormat::RdfXml);
         assert_eq!(RdfFormat::from_extension("xml"), None);
         assert!("xml".parse::<RdfFormat>().is_err());
+        // Every listed extension reads back as its own format, so no two
+        // formats claim one extension.
+        for format in RdfFormat::ALL {
+            for extension in format.extensions() {
+                assert_eq!(RdfFormat::from_extension(extension), Some(format));
+            }
+        }
     }
 
     /// Each statement of `text` as `graph? s p o` with the IRIs' local

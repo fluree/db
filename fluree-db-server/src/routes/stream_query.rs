@@ -109,7 +109,7 @@ async fn stream_query_connection_inner(
             "Authentication required (signed request or Bearer token)",
         ));
     }
-    if headers.is_sparql_update() || credential.is_sparql_update {
+    if headers.is_sparql_update() || credential.is_sparql_update() {
         return Err(ServerError::bad_request(
             "SPARQL UPDATE requests should use the /v1/fluree/update endpoint",
         ));
@@ -265,7 +265,7 @@ async fn stream_query_inner(
         ));
     }
 
-    if headers.is_sparql_update() || credential.is_sparql_update {
+    if headers.is_sparql_update() || credential.is_sparql_update() {
         return Err(ServerError::bad_request(
             "SPARQL UPDATE requests should use the /v1/fluree/update endpoint",
         ));

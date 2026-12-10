@@ -234,6 +234,9 @@ pub const CYPHER_LOWER: &str = "err:parse/CypherLower";
 /// Turtle parsing error
 pub const TURTLE_PARSE: &str = "err:parse/TurtleParse";
 
+/// RDF/XML parsing error
+pub const RDFXML_PARSE: &str = "err:parse/RdfXmlParse";
+
 /// Type coercion error (incompatible @value/@type combination)
 pub const TYPE_COERCION: &str = "err:parse/TypeCoercion";
 
