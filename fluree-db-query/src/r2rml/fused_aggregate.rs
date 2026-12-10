@@ -1724,13 +1724,8 @@ impl FusedR2rmlAggregateOperator {
         var: VarId,
     ) -> Option<(String, Option<String>)> {
         let pred = Self::predicate_for_var(pattern, var)?;
-        let mut poms = tm
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
-            return None; // missing or multi-valued predicate
-        };
+        // None for a missing or multi-valued predicate.
+        let pom = tm.sole_predicate_object_map(pred)?;
         match &pom.object_map {
             ObjectMap::Column {
                 column, datatype, ..
@@ -1754,13 +1749,8 @@ impl FusedR2rmlAggregateOperator {
         mapping: &'m CompiledR2rmlMapping,
     ) -> Option<(&'m RefObjectMap, &'m TriplesMap)> {
         let pred = Self::predicate_for_var(pattern, var)?;
-        let mut poms = tm
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
-            return None; // missing or multi-valued predicate
-        };
+        // None for a missing or multi-valued predicate.
+        let pom = tm.sole_predicate_object_map(pred)?;
         let ObjectMap::RefObjectMap(rom) = &pom.object_map else {
             return None; // a Column / Template / Constant object, not a ref
         };
@@ -1779,11 +1769,7 @@ impl FusedR2rmlAggregateOperator {
         let Some(pred) = Self::predicate_for_var(pattern, var) else {
             return false;
         };
-        let mut poms = tm
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
+        let Some(pom) = tm.sole_predicate_object_map(pred) else {
             return false;
         };
         matches!(
@@ -1804,13 +1790,7 @@ impl FusedR2rmlAggregateOperator {
         var: VarId,
     ) -> Option<ObjectMap> {
         let pred = Self::predicate_for_var(pattern, var)?;
-        let mut poms = tm
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
-            return None;
-        };
+        let pom = tm.sole_predicate_object_map(pred)?;
         match &pom.object_map {
             ObjectMap::Column { .. } => Some(pom.object_map.clone()),
             _ => None,
@@ -1935,11 +1915,7 @@ impl FusedR2rmlAggregateOperator {
                 }
             }
             if let Some(ref pred) = pattern.predicate_filter {
-                if !tm
-                    .predicate_object_maps
-                    .iter()
-                    .any(|pom| pom.predicate_map.as_constant() == Some(pred.as_str()))
-                {
+                if tm.predicate_object_maps_for(pred).next().is_none() {
                     return false;
                 }
             }

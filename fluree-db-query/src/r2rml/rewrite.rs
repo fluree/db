@@ -685,11 +685,8 @@ pub fn rewrite_patterns_for_r2rml(
             // partition's second provider of one member keeps the star
             // unfused; another entity's, or a second class over the same
             // rows sharing a label-type predicate, does not.
-            let provides = |tm: &TriplesMap, pred: &str| {
-                tm.predicate_object_maps
-                    .iter()
-                    .any(|pom| pom.predicate_map.as_constant() == Some(pred))
-            };
+            let provides =
+                |tm: &TriplesMap, pred: &str| tm.predicate_object_maps_for(pred).next().is_some();
             let covering: Vec<&TriplesMap> = m
                 .triples_maps
                 .values()
@@ -1408,11 +1405,9 @@ fn one_row_per_subject<'p>(
         .triples_maps
         .values()
         .filter(|tm| {
-            predicates.iter().all(|p| {
-                tm.predicate_object_maps
-                    .iter()
-                    .any(|pom| pom.predicate_map.as_constant() == Some(*p))
-            })
+            predicates
+                .iter()
+                .all(|p| tm.predicate_object_maps_for(p).next().is_some())
         })
         .collect();
     // Every covering map is asked, not just up to the first `false`, so one
@@ -1610,9 +1605,9 @@ fn class_declares_predicate(
     mapping.triples_maps.values().any(|tm| {
         tm.classes().iter().any(|c| c == class_iri)
             && tm
-                .predicate_object_maps
-                .iter()
-                .any(|pom| pom.predicate_map.as_constant() == Some(base_predicate))
+                .predicate_object_maps_for(base_predicate)
+                .next()
+                .is_some()
     })
 }
 
@@ -1630,9 +1625,9 @@ fn class_fusion_is_safe(
     let mut saw_predicate_map = false;
     for tm in mapping.triples_maps.values() {
         let has_predicate = tm
-            .predicate_object_maps
-            .iter()
-            .any(|pom| pom.predicate_map.as_constant() == Some(base_predicate));
+            .predicate_object_maps_for(base_predicate)
+            .next()
+            .is_some();
         if !has_predicate {
             continue;
         }
