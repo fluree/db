@@ -150,8 +150,9 @@ pub struct GraphOperator {
     /// (see [`Self::batch_work`]).
     conjunctive: bool,
     /// Every variable the inner patterns read ([`Pattern::referenced_vars`]):
-    /// the parent columns a batched seed carries.
-    block_vars: Vec<VarId>,
+    /// the parent columns a batched seed carries. Collected when a block
+    /// first runs batched, so an operator that never does pays nothing.
+    block_vars: Option<Vec<VarId>>,
 }
 
 /// One queued inner execution: a parent row's subplan in one graph.
@@ -320,13 +321,6 @@ impl GraphOperator {
             GraphName::Iri(_) => false,
         };
 
-        let mut block_vars: Vec<VarId> = Vec::new();
-        for v in inner_patterns.iter().flat_map(Pattern::referenced_vars) {
-            if !block_vars.contains(&v) {
-                block_vars.push(v);
-            }
-        }
-
         let conjunctive = !inner_patterns.is_empty()
             && inner_patterns.iter().all(|p| {
                 matches!(
@@ -344,7 +338,7 @@ impl GraphOperator {
             inner_patterns,
             schema,
             conjunctive,
-            block_vars,
+            block_vars: None,
             state: OperatorState::Created,
             parent_batch: None,
             work: std::collections::VecDeque::new(),
@@ -858,12 +852,21 @@ impl GraphOperator {
         // stamped for its scope; every parent column leaves from the parent
         // batch (`next_streamed`), so the others need not ride through the
         // block's joins.
+        let inner_patterns = &self.inner_patterns;
+        let block_vars = self.block_vars.get_or_insert_with(|| {
+            let mut vars: Vec<VarId> = Vec::new();
+            for v in inner_patterns.iter().flat_map(Pattern::referenced_vars) {
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
+            }
+            vars
+        });
         let len = parent_batch.len();
         let mut schema = Vec::new();
         let mut columns = Vec::new();
         for (i, var) in parent_batch.schema().iter().enumerate() {
-            if let (true, Some(column)) =
-                (self.block_vars.contains(var), parent_batch.column_by_idx(i))
+            if let (true, Some(column)) = (block_vars.contains(var), parent_batch.column_by_idx(i))
             {
                 let mut column = column.to_vec();
                 crossing.enter(&mut column)?;
