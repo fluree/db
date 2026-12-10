@@ -1,0 +1,176 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='760' height='500' viewBox='0 0 760 500' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif'>
+<text x='52' y='24' font-size='17' font-weight='700' fill='#091133'>BSBM Explore 100M · query mixes per hour by concurrent clients</text>
+<text x='52' y='45' font-size='12.5' fill='#556480'>m7a.8xlarge (32 vCPU) · same data, queries, driver and hardware · median of 3 repeats</text>
+<circle cx='56.0' cy='66.0' r='4.0' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<text x='65' y='70' font-size='11.5' fill='#556480'>RDF / SPARQL</text>
+<rect x='151.0' y='62.0' width='8.0' height='8.0' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<text x='164.0' y='70' font-size='11.5' fill='#556480'>graph / Cypher</text>
+<path d='M265.0 61.2 L269.4 69.2 L260.6 69.2 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<text x='274.0' y='70' font-size='11.5' fill='#556480'>relational / SQL</text>
+<path d='M386.0 60.8 L391.2 66.0 L386.0 71.2 L380.8 66.0 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<text x='395.0' y='70' font-size='11.5' fill='#556480'>document / MQL</text>
+<line x1='492.0' y1='66' x2='512.0' y2='66' stroke='#556480' stroke-width='1.6' stroke-dasharray='4 3'/><circle cx='502.0' cy='66.0' r='4.0' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<text x='518.0' y='70' font-size='11.5' fill='#556480'>missed a check</text>
+<line x1='52' y1='450.0' x2='560' y2='450.0' stroke='#E3E8F0'/>
+<text x='44' y='454.0' font-size='11' fill='#556480' text-anchor='end'>0</text>
+<line x1='52' y1='379.2' x2='560' y2='379.2' stroke='#E3E8F0'/>
+<text x='44' y='383.2' font-size='11' fill='#556480' text-anchor='end'>0.5M</text>
+<line x1='52' y1='308.4' x2='560' y2='308.4' stroke='#E3E8F0'/>
+<text x='44' y='312.4' font-size='11' fill='#556480' text-anchor='end'>1M</text>
+<line x1='52' y1='237.6' x2='560' y2='237.6' stroke='#E3E8F0'/>
+<text x='44' y='241.6' font-size='11' fill='#556480' text-anchor='end'>1.5M</text>
+<line x1='52' y1='166.8' x2='560' y2='166.8' stroke='#E3E8F0'/>
+<text x='44' y='170.8' font-size='11' fill='#556480' text-anchor='end'>2M</text>
+<line x1='52' y1='96.0' x2='560' y2='96.0' stroke='#E3E8F0'/>
+<text x='44' y='100.0' font-size='11' fill='#556480' text-anchor='end'>2.5M</text>
+<text x='52.0' y='468' font-size='11' fill='#556480' text-anchor='middle'>1</text>
+<text x='136.7' y='468' font-size='11' fill='#556480' text-anchor='middle'>4</text>
+<text x='221.3' y='468' font-size='11' fill='#556480' text-anchor='middle'>8</text>
+<text x='306.0' y='468' font-size='11' fill='#556480' text-anchor='middle'>16</text>
+<text x='390.7' y='468' font-size='11' fill='#556480' text-anchor='middle'>32</text>
+<text x='475.3' y='468' font-size='11' fill='#556480' text-anchor='middle'>64</text>
+<text x='560.0' y='468' font-size='11' fill='#556480' text-anchor='middle'>128</text>
+<text x='306.0' y='494' font-size='12' font-weight='700' fill='#556480' text-anchor='middle'>Concurrent clients · higher is faster</text>
+<line x1='52.0' y1='449.5' x2='136.7' y2='448.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='136.7' y1='448.6' x2='221.3' y2='447.2' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='221.3' y1='447.2' x2='306.0' y2='444.8' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='306.0' y1='444.8' x2='390.7' y2='440.8' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='390.7' y1='440.8' x2='475.3' y2='440.1' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='475.3' y1='440.1' x2='560.0' y2='439.3' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<circle cx='52.0' cy='449.5' r='3.6' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<circle cx='136.7' cy='448.6' r='3.6' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<circle cx='221.3' cy='447.2' r='3.6' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<circle cx='306.0' cy='444.8' r='3.6' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<circle cx='390.7' cy='440.8' r='3.6' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<circle cx='475.3' cy='440.1' r='3.6' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<circle cx='560.0' cy='439.3' r='3.6' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<line x1='52.0' y1='447.9' x2='136.7' y2='446.1' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='136.7' y1='446.1' x2='221.3' y2='444.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='221.3' y1='444.6' x2='306.0' y2='442.1' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='306.0' y1='442.1' x2='390.7' y2='438.4' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='390.7' y1='438.4' x2='475.3' y2='436.7' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<circle cx='52.0' cy='447.9' r='3.6' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<circle cx='136.7' cy='446.1' r='3.6' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<circle cx='221.3' cy='444.6' r='3.6' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<circle cx='306.0' cy='442.1' r='3.6' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<circle cx='390.7' cy='438.4' r='3.6' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<circle cx='475.3' cy='436.7' r='3.6' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<line x1='52.0' y1='448.7' x2='136.7' y2='444.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='136.7' y1='444.6' x2='221.3' y2='439.4' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='221.3' y1='439.4' x2='306.0' y2='428.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='306.0' y1='428.6' x2='390.7' y2='408.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='390.7' y1='408.6' x2='475.3' y2='407.5' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='475.3' y1='407.5' x2='560.0' y2='407.0' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<rect x='48.4' y='445.1' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='133.1' y='441.0' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='217.7' y='435.8' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='302.4' y='425.0' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='387.1' y='405.0' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='471.7' y='403.9' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='556.4' y='403.4' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<line x1='52.0' y1='445.1' x2='136.7' y2='432.9' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='136.7' y1='432.9' x2='221.3' y2='417.0' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='221.3' y1='417.0' x2='306.0' y2='404.4' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='306.0' y1='404.4' x2='390.7' y2='402.5' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='390.7' y1='402.5' x2='475.3' y2='403.0' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='475.3' y1='403.0' x2='560.0' y2='402.8' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<path d='M52.0 440.8 L56.0 448.0 L48.0 448.0 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M136.7 428.6 L140.6 435.8 L132.7 435.8 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M221.3 412.7 L225.3 419.9 L217.4 419.9 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M306.0 400.1 L310.0 407.3 L302.0 407.3 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M390.7 398.1 L394.6 405.3 L386.7 405.3 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M475.3 398.7 L479.3 405.9 L471.4 405.9 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M560.0 398.5 L564.0 405.7 L556.0 405.7 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<line x1='52.0' y1='446.1' x2='136.7' y2='436.8' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='136.7' y1='436.8' x2='221.3' y2='426.1' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='221.3' y1='426.1' x2='306.0' y2='412.2' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='306.0' y1='412.2' x2='390.7' y2='400.4' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='390.7' y1='400.4' x2='475.3' y2='400.2' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='475.3' y1='400.2' x2='560.0' y2='400.1' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<path d='M52.0 441.7 L56.0 448.9 L48.0 448.9 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M136.7 432.5 L140.6 439.7 L132.7 439.7 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M221.3 421.8 L225.3 429.0 L217.4 429.0 Z' fill='#ffffff' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M306.0 407.9 L310.0 415.1 L302.0 415.1 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M390.7 396.1 L394.6 403.3 L386.7 403.3 Z' fill='#ffffff' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M475.3 395.9 L479.3 403.1 L471.4 403.1 Z' fill='#ffffff' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M560.0 395.8 L564.0 403.0 L556.0 403.0 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<line x1='52.0' y1='444.8' x2='136.7' y2='431.2' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='136.7' y1='431.2' x2='221.3' y2='411.4' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='221.3' y1='411.4' x2='306.0' y2='373.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='306.0' y1='373.6' x2='390.7' y2='324.5' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='390.7' y1='324.5' x2='475.3' y2='314.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='475.3' y1='314.6' x2='560.0' y2='317.9' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<path d='M52.0 440.2 L56.7 444.8 L52.0 449.5 L47.3 444.8 Z' fill='#ffffff' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M136.7 426.5 L141.3 431.2 L136.7 435.9 L132.0 431.2 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M221.3 406.7 L226.0 411.4 L221.3 416.1 L216.7 411.4 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M306.0 369.0 L310.7 373.6 L306.0 378.3 L301.3 373.6 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M390.7 319.8 L395.3 324.5 L390.7 329.2 L386.0 324.5 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M475.3 310.0 L480.0 314.6 L475.3 319.3 L470.7 314.6 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<path d='M560.0 313.2 L564.7 317.9 L560.0 322.6 L555.3 317.9 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<line x1='52.0' y1='445.6' x2='136.7' y2='432.4' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='136.7' y1='432.4' x2='221.3' y2='414.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='221.3' y1='414.6' x2='306.0' y2='380.2' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='306.0' y1='380.2' x2='390.7' y2='316.5' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='390.7' y1='316.5' x2='475.3' y2='296.6' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='475.3' y1='296.6' x2='560.0' y2='297.0' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<rect x='48.4' y='442.0' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='133.1' y='428.8' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='217.7' y='411.0' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='302.4' y='376.6' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='387.1' y='312.9' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='471.7' y='293.0' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='556.4' y='293.4' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<line x1='52.0' y1='444.3' x2='136.7' y2='428.3' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='136.7' y1='428.3' x2='221.3' y2='405.8' stroke='#556480' stroke-width='1.6' stroke-linecap='round' stroke-dasharray='5 4'/>
+<line x1='221.3' y1='405.8' x2='306.0' y2='362.1' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='306.0' y1='362.1' x2='390.7' y2='290.1' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='390.7' y1='290.1' x2='475.3' y2='264.2' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<line x1='475.3' y1='264.2' x2='560.0' y2='268.5' stroke='#556480' stroke-width='1.6' stroke-linecap='round'/>
+<rect x='48.4' y='440.7' width='7.2' height='7.2' rx='1' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<rect x='133.1' y='424.7' width='7.2' height='7.2' rx='1' fill='#ffffff' stroke='#556480' stroke-width='1.6'/>
+<rect x='217.7' y='402.2' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='302.4' y='358.5' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='387.1' y='286.5' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='471.7' y='260.6' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<rect x='556.4' y='264.9' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<line x1='52.0' y1='441.0' x2='136.7' y2='413.7' stroke='#13C6FF' stroke-width='3.2' stroke-linecap='round'/>
+<line x1='136.7' y1='413.7' x2='221.3' y2='381.2' stroke='#13C6FF' stroke-width='3.2' stroke-linecap='round'/>
+<line x1='221.3' y1='381.2' x2='306.0' y2='325.9' stroke='#13C6FF' stroke-width='3.2' stroke-linecap='round'/>
+<line x1='306.0' y1='325.9' x2='390.7' y2='221.9' stroke='#13C6FF' stroke-width='3.2' stroke-linecap='round'/>
+<line x1='390.7' y1='221.9' x2='475.3' y2='155.9' stroke='#13C6FF' stroke-width='3.2' stroke-linecap='round'/>
+<line x1='475.3' y1='155.9' x2='560.0' y2='157.8' stroke='#13C6FF' stroke-width='3.2' stroke-linecap='round'/>
+<circle cx='52.0' cy='441.0' r='4.6' fill='#13C6FF' stroke='#13C6FF' stroke-width='1.6'/>
+<circle cx='136.7' cy='413.7' r='4.6' fill='#13C6FF' stroke='#13C6FF' stroke-width='1.6'/>
+<circle cx='221.3' cy='381.2' r='4.6' fill='#13C6FF' stroke='#13C6FF' stroke-width='1.6'/>
+<circle cx='306.0' cy='325.9' r='4.6' fill='#13C6FF' stroke='#13C6FF' stroke-width='1.6'/>
+<circle cx='390.7' cy='221.9' r='4.6' fill='#13C6FF' stroke='#13C6FF' stroke-width='1.6'/>
+<circle cx='475.3' cy='155.9' r='4.6' fill='#13C6FF' stroke='#13C6FF' stroke-width='1.6'/>
+<circle cx='560.0' cy='157.8' r='4.6' fill='#13C6FF' stroke='#13C6FF' stroke-width='1.6'/>
+<polyline points='567.0,157.8 570.0,157.8 576.0,157.8' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<circle cx='582.0' cy='157.8' r='3.6' fill='#13C6FF' stroke='#13C6FF' stroke-width='1.6'/>
+<text x='591' y='162.1' font-size='12.5' font-weight='700' fill='#091133'>Fluree v5.0.1<tspan font-weight='700' fill='#13C6FF'>  2.08M</tspan></text>
+<polyline points='567.0,268.5 570.0,268.5 576.0,268.5' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<rect x='578.4' y='264.9' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<text x='591' y='272.8' font-size='12.5' font-weight='400' fill='#091133'>Neo4j 5.26.33<tspan font-weight='400' fill='#556480'>  1.31M</tspan></text>
+<polyline points='567.0,297.0 570.0,297.0 576.0,297.0' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<rect x='578.4' y='293.4' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<text x='591' y='301.3' font-size='12.5' font-weight='400' fill='#091133'>Memgraph 3.11.0<tspan font-weight='400' fill='#556480'>  1.08M</tspan></text>
+<polyline points='567.0,317.9 570.0,317.9 576.0,317.9' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<path d='M582.0 313.2 L586.7 317.9 L582.0 322.6 L577.3 317.9 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<text x='591' y='322.2' font-size='12.5' font-weight='400' fill='#091133'>MongoDB 8.0.38<tspan font-weight='400' fill='#556480'>  956k</tspan></text>
+<polyline points='567.0,400.1 570.0,400.1 576.0,378.0' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<path d='M582.0 373.7 L586.0 380.9 L578.0 380.9 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<text x='591' y='382.3' font-size='12.5' font-weight='400' fill='#091133'>MySQL 8.0.46<tspan font-weight='400' fill='#556480'>  352k</tspan></text>
+<polyline points='567.0,402.8 570.0,402.8 576.0,396.0' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<path d='M582.0 391.7 L586.0 398.9 L578.0 398.9 Z' fill='#556480' stroke='#556480' stroke-width='1.6' stroke-linejoin='round'/>
+<text x='591' y='400.3' font-size='12.5' font-weight='400' fill='#091133'>PostgreSQL 16.15<tspan font-weight='400' fill='#556480'>  336k</tspan></text>
+<polyline points='567.0,407.0 570.0,407.0 576.0,414.0' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<rect x='578.4' y='410.4' width='7.2' height='7.2' rx='1' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<text x='591' y='418.3' font-size='12.5' font-weight='400' fill='#091133'>FalkorDB 6.0.4<tspan font-weight='400' fill='#556480'>  304k</tspan></text>
+<polyline points='482.3,436.7 570.0,436.7 576.0,432.0' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<circle cx='582.0' cy='432.0' r='3.6' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<text x='591' y='436.3' font-size='12.5' font-weight='400' fill='#091133'>Virtuoso 7.2.17<tspan font-weight='400' fill='#556480'>  94k</tspan></text>
+<polyline points='567.0,439.3 570.0,439.3 576.0,450.0' fill='none' stroke='#E3E8F0' stroke-width='1'/>
+<circle cx='582.0' cy='450.0' r='3.6' fill='#556480' stroke='#556480' stroke-width='1.6'/>
+<text x='591' y='454.3' font-size='12.5' font-weight='400' fill='#091133'>Oxigraph 0.5.13<tspan font-weight='400' fill='#556480'>  76k</tspan></text>
+</svg>
