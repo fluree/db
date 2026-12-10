@@ -66,6 +66,18 @@ pub struct PolicyArgs {
 }
 
 impl PolicyArgs {
+    /// These flags with a compact IRI in `--as` or `--policy-class` expanded
+    /// by the prefixes `fluree prefix` stores, as other commands expand one.
+    pub fn with_stored_prefixes(mut self, data_dir: &std::path::Path) -> Self {
+        self.identity = self
+            .identity
+            .map(|iri| crate::config::expand_iri(data_dir, &iri));
+        for class in &mut self.policy_class {
+            *class = crate::config::expand_iri(data_dir, class);
+        }
+        self
+    }
+
     /// Returns true if the user supplied any policy flag.
     pub fn is_set(&self) -> bool {
         self.identity.is_some()

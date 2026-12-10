@@ -204,6 +204,17 @@ pre-state:
 }
 ```
 
+> **Warning.** A post-state condition can be satisfied by the
+> transaction's own writes. If it reads a fact the writer could assert in
+> the same transaction, such as the identity's role or its link to a user
+> account, the writer passes the check by writing that fact. The
+> facts a post-state condition relies on must be write-protected, for
+> example by a required `f:modify` policy on their properties that the
+> writer's policy class cannot satisfy. Keep edit and delete conditions in
+> pre-state, where the transaction cannot rewrite what they read. See
+> [Owner-only edits](policy-in-transactions.md#owner-only-edits) for a
+> worked set.
+
 Notes:
 
 - On the read path there is no transaction in flight, so `f:preState` and
@@ -324,10 +335,12 @@ Each request can supply these `opts` fields (JSON-LD form). Over SPARQL, the equ
 | `opts` field | HTTP header | Description |
 |--------------|-------------|-------------|
 | `identity` | `fluree-identity` | IRI of an identity entity. Drives `f:policyClass` discovery and binds `?$identity`. |
-| `policy-class` | `fluree-policy-class` | Class IRI(s) to load stored policies by. Repeated header or comma-separated. |
+| `policy-class` | `fluree-policy-class` | Class IRI(s) to load stored policies by. Repeated header or comma-separated. A class under a namespace the ledger knows that no stored policy has at the read's `t` selects none, and `default-allow` decides. A class whose namespace the ledger has no record of at the read's `t` (including one it first saw after a pinned `t`) is refused with a 400, since no policy can have it. A blank `opts` class is a 400 too; the header skips blank comma-separated entries. |
 | `policy-values` | `fluree-policy-values` | JSON object of additional `?$var` bindings injected into every policy's `f:query`. |
 | `policy` | `fluree-policy` | Inline policy array (full JSON-LD). |
 | `default-allow` | `fluree-default-allow` | `true` / `false`. Fallback decision for flakes that no policy targets. |
+
+In JSON-LD `opts`, `identity` and `policy-class` may be compact IRIs whose prefix the request's `@context` defines, the way a SPARQL pragma's prefixed name expands against the query's `PREFIX` declarations. A header takes the IRI as written.
 
 When the server is configured with `data_auth_default_policy_class`, a verified bearer token's identity claim is auto-applied to `policy-values` and the configured class to `policy-class` — no client-side opts needed. See [Configuration](../operations/configuration.md) and [Authentication](authentication.md) for the bearer-token flow.
 

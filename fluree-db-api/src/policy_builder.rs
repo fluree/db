@@ -1638,18 +1638,40 @@ fn resolve_identity_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Result<S
     })
 }
 
-/// Resolve a policy class IRI **strictly**.
+/// Resolve a policy class IRI to the Sid the write path stores it under, or
+/// refuse it.
 ///
-/// Server-level policy defaults (and query `opts.policy-class`) should not silently
-/// fall back to EMPTY namespace encoding, because that would make the class lookup
-/// a no-op and effectively disable policy enforcement. Once the namespace table is
-/// full, every IRI encodes as the write path stores it, so a stored class is found;
-/// a class no stored policy has loads none, as a misspelled class under a prefix
-/// with a code does, and `default-allow` governs.
+/// The class lookup is a query, so the class encodes as queries encode IRIs
+/// ([`resolve_iri_to_sid`]), surrounding whitespace aside. A bare name has the
+/// empty prefix, under which the write path stores it, so it selects the
+/// policies typed with it. A class under a known prefix that no policy has
+/// selects none.
+///
+/// A class whose namespace this snapshot has no record of is refused: no
+/// policy can have it, so selecting nothing would hand the request to
+/// `default-allow` on the strength of a class it could not read. That covers a
+/// compact IRI whose prefix was never expanded, a namespace the ledger never
+/// saw, and a read pinned before the class's namespace was first written.
+/// Once the namespace table is full every IRI encodes as the write path stores
+/// it, under its prefix's code or `OVERFLOW`, so there is nothing to refuse.
+///
+/// A blank IRI names no class at all, which is the caller's error too.
 fn resolve_policy_class_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Result<Sid> {
-    snapshot
-        .encode_iri_strict(iri)
-        .ok_or_else(|| ApiError::query(format!("Failed to resolve IRI '{iri}' for policy-class")))
+    let iri = iri.trim();
+    if iri.is_empty() {
+        return Err(ApiError::invalid_query(
+            "policy-class must be a non-empty IRI",
+        ));
+    }
+    let sid = resolve_iri_to_sid(snapshot, iri)?;
+    let (prefix, _) = fluree_db_core::canonical_split(iri, snapshot.ns_split_mode());
+    if sid.namespace_code == fluree_vocab::namespaces::EMPTY && !prefix.is_empty() {
+        return Err(ApiError::invalid_query(format!(
+            "policy-class '{iri}' is in a namespace this ledger has no record of at the \
+             time read, so no policy can have it"
+        )));
+    }
+    Ok(sid)
 }
 
 /// Resolve a system vocabulary IRI **strictly**.

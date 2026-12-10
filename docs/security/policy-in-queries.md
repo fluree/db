@@ -203,6 +203,7 @@ JSON-LD queries put policy in `opts`:
 
 ```json
 {
+  "@context": {"schema": "http://schema.org/", "ex": "http://example.org/"},
   "from": "mydb:main",
   "select": ["?name", "?salary"],
   "where": [
@@ -217,13 +218,36 @@ JSON-LD queries put policy in `opts`:
 }
 ```
 
-Inline policies, additional `policy-values`, and multiple `policy-class` entries all live under `opts`. The full vocabulary is in the [policy model reference](policy-model.md#request-time-options).
+`identity` and `policy-class` expand against the request's `@context`, so `ex:CorpPolicy` here is `http://example.org/CorpPolicy`. A class the ledger has no record of is refused rather than selecting no policies. Inline policies, additional `policy-values`, and multiple `policy-class` entries all live under `opts`. The full vocabulary is in the [policy model reference](policy-model.md#request-time-options).
 
 ## Multi-graph queries
 
 Policies apply per-flake, regardless of which named graph the flake came from. A query that pulls from multiple `from-named` graphs sees a uniformly filtered result — there's no per-graph policy override.
 
 If different graphs need different policy regimes, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, use separate ledgers.
+
+### Commit metadata (`#txn-meta`)
+
+Commit subjects in a ledger's [`#txn-meta` graph](../query/datasets.md#ledger-named-graph-txn-meta) have no `rdf:type`, so `f:onClass` grants never reach them. Under a policy set narrowed to class grants with `default-allow: false`, a `#txn-meta` read returns nothing. To let a reader follow the commit chain, grant its properties:
+
+```json
+{
+  "@id": "ex:commitChainReader",
+  "@type": ["f:AccessPolicy", "ex:CorpPolicy"],
+  "f:action": {"@id": "f:view"},
+  "f:onProperty": [
+    {"@id": "f:t"},
+    {"@id": "f:time"},
+    {"@id": "f:address"},
+    {"@id": "f:previous"}
+  ],
+  "f:allow": true
+}
+```
+
+This shows each commit's `t`, time, address and parent commit, and nothing else. Who committed (`f:identity`, `f:author`), the commit message, and any metadata a transaction attached stay hidden unless a policy grants those properties too. The grant covers these properties in every graph, which matters only if your own data uses them.
+
+Don't open `#txn-meta` with an untargeted allow (`f:action f:view`, `f:allow true`, and no `f:onClass`, `f:onProperty` or `f:onSubject`). An untargeted policy applies to every flake in every graph, so it opens the whole ledger, not only its commit metadata: every subject the class grants leave out becomes visible. Only required policies still hold.
 
 ## Graph sources (Iceberg / SQL)
 
@@ -242,6 +266,7 @@ Policy evaluation honors the query's `t`. When you query `--at` a past `t`:
 
 - The policy set itself is resolved at that `t` (so retired policies still apply when you time-travel back to when they were live).
 - Identity attributes used in `f:query` are evaluated at that `t`.
+- A `policy-class` with no policies at that `t` selects none there, and `default-allow` decides. One whose namespace the ledger first saw after that `t` is refused with a 400, since no policy can have it there.
 
 This makes audit-style queries — *"What could Alice see on 2024-06-15?"* — directly expressible:
 
@@ -361,6 +386,8 @@ Available on `fluree query` (and on `fluree insert`, `upsert`, `update` for writ
 | `--as <IRI>` | Execute as this identity. Resolves `f:policyClass` on the identity subject to collect applicable policies, and binds `?$identity`. |
 | `--policy-class <IRI>` | Apply stored policies of the given class IRI. Repeatable. Narrows to the intersection with the identity's policies, or applies directly without `--as`. |
 | `--default-allow` | Allow when no matching policy exists for the operation. Defaults to `false` (deny-by-default). |
+
+A compact IRI in `--as` or `--policy-class` expands with the prefixes `fluree prefix` stores.
 
 ### Workflow
 
