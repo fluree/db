@@ -673,6 +673,18 @@ pub struct ServerConfig {
     #[arg(long, env = "FLUREE_QUERY_MIN_T_TIMEOUT_MS", default_value_t = server_defaults::DEFAULT_QUERY_MIN_T_TIMEOUT_MS)]
     pub query_min_t_timeout_ms: u64,
 
+    /// Largest buffered query answer the server writes, in bytes (unset or 0:
+    /// no limit). An answer is refused with a 400 (`err:db/ResponseTooLarge`)
+    /// as soon as its text passes the limit while it is written. Streamed
+    /// answers (`/stream/query`) are not limited.
+    #[arg(long, env = "FLUREE_MAX_RESPONSE_BYTES")]
+    pub max_response_bytes: Option<usize>,
+
+    /// Largest multi-query response, in bytes (0: no limit). The tighter of
+    /// this and `max_response_bytes` applies.
+    #[arg(long, env = "FLUREE_MULTI_QUERY_MAX_RESPONSE_BYTES", default_value_t = server_defaults::DEFAULT_MULTI_QUERY_MAX_RESPONSE_BYTES)]
+    pub multi_query_max_response_bytes: usize,
+
     /// Nesting depth a GraphQL document may reach (0 disables the limit).
     #[arg(long, env = "FLUREE_GRAPHQL_MAX_DEPTH", default_value_t = server_defaults::DEFAULT_GRAPHQL_MAX_DEPTH)]
     pub graphql_max_depth: usize,
@@ -1083,6 +1095,8 @@ impl Default for ServerConfig {
             graphql_max_depth: server_defaults::DEFAULT_GRAPHQL_MAX_DEPTH,
             graphql_max_complexity: server_defaults::DEFAULT_GRAPHQL_MAX_COMPLEXITY,
             query_min_t_timeout_ms: server_defaults::DEFAULT_QUERY_MIN_T_TIMEOUT_MS,
+            max_response_bytes: None,
+            multi_query_max_response_bytes: server_defaults::DEFAULT_MULTI_QUERY_MAX_RESPONSE_BYTES,
             stream_heartbeat_ms: server_defaults::DEFAULT_STREAM_HEARTBEAT_MS,
             query_refresh_enabled: server_defaults::DEFAULT_QUERY_REFRESH_ENABLED,
             query_refresh_ttl_ms: server_defaults::DEFAULT_QUERY_REFRESH_TTL_MS,

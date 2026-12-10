@@ -6,7 +6,7 @@
 use serde_json::Value as JsonValue;
 
 use crate::error::BuilderErrors;
-use crate::format::FormatterConfig;
+use crate::format::{FormatterConfig, Render, Rendered};
 use crate::graph::Graph;
 use crate::query::builder::QueryCore;
 use crate::view::GraphDb;
@@ -302,7 +302,25 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
     }
 
     /// Execute and return formatted JSON output.
-    pub async fn execute_formatted(mut self) -> Result<JsonValue> {
+    pub async fn execute_formatted(self) -> Result<JsonValue> {
+        Ok(self.formatted(Render::Tree).await?.into_tree()?)
+    }
+
+    /// [`Self::execute_formatted`], serialized: the bytes `serde_json` writes
+    /// for its value, written without building the value where the string
+    /// formatter writes the same bytes, and held to the response-size limit
+    /// ([`QueryExecutionOptions::with_max_response_bytes`]) as they are
+    /// written.
+    pub async fn execute_formatted_json_bytes(self) -> Result<Vec<u8>> {
+        let limit = self.core.byte_limit();
+        Ok(self
+            .formatted(Render::Json)
+            .await?
+            .into_text(limit)?
+            .into_bytes())
+    }
+
+    async fn formatted(mut self, render: Render) -> Result<Rendered> {
         let errs = self.core.validate();
         if !errs.is_empty() {
             return Err(ApiError::Builder(BuilderErrors(errs)));
@@ -311,6 +329,7 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
         let view = self.load_view().await?;
         let r2rml = self.core.r2rml.take();
         let execution = self.core.execution();
+        let limit = execution.byte_limit();
         let format_config = self
             .core
             .format
@@ -335,7 +354,10 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
         )
         .await?
         {
-            return Ok(expanded);
+            return Ok(match render {
+                Render::Tree => Rendered::Tree(expanded),
+                _ => Rendered::Text(crate::format::tree_text(&expanded, false, limit)?),
+            });
         }
 
         let result = match r2rml.as_ref() {
@@ -358,7 +380,17 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
                     .await?
             }
         };
-        Ok(result.format_async_for_view(&view, &format_config).await?)
+        Ok(crate::format::render_async(
+            &result,
+            &result.context,
+            view.as_graph_db_ref(),
+            &format_config,
+            view.policy(),
+            None,
+            render,
+            limit,
+        )
+        .await?)
     }
 
     /// Execute with tracking (fuel, time, policy stats).
@@ -442,6 +474,7 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
                     .await
             }
         }
+        .and_then(crate::query::TrackedAnswer::into_response)
     }
 }
 
@@ -659,5 +692,6 @@ impl<'a: 'v, 'v> GraphSnapshotQueryBuilder<'a, 'v> {
                     .await
             }
         }
+        .and_then(crate::query::TrackedAnswer::into_response)
     }
 }

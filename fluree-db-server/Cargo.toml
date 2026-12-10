@@ -281,3 +281,8 @@ path = "tests/multi_query_tracing_integration.rs"
 name = "graph_source_query_logging"
 path = "tests/graph_source_query_logging.rs"
 
+# Standalone for the same reason as `telemetry_test`: it asserts on captured events.
+[[test]]
+name = "tracked_response_logging"
+path = "tests/tracked_response_logging.rs"
+
