@@ -1,7 +1,8 @@
 name: README benchmark check
 
-# Checks the README block between <!-- BENCH:START --> and <!-- BENCH:END --> (and
-# docs/assets/readme/dblp-core-geomean-{light,dark}.svg) against fluree/benchmark-db.
+# Checks the README blocks between <!-- BENCH:START --> / <!-- BENCH:END --> and
+# <!-- BENCH-BSBM:START --> / <!-- BENCH-BSBM:END --> (and the charts in
+# docs/assets/readme/: dblp-core-geomean-*.svg, bsbm-explore-peak-*.svg) against fluree/benchmark-db.
 # It fails when a number would change, or when the data no longer supports a sentence
 # the block writes as a Fluree result. A maintainer then runs
 #
