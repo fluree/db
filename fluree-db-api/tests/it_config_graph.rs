@@ -2504,6 +2504,55 @@ async fn config_write_rejects_unknown_reasoning_mode() {
     );
 }
 
+/// An unrecognized `f:reasoningModes` IRI in a namespace the config write
+/// itself introduces is rejected like one in a namespace the ledger knows:
+/// the guard reads the mode with the write's own namespaces rather than
+/// leaving out a mode it cannot name.
+#[tokio::test]
+async fn config_write_rejects_unknown_reasoning_mode_in_a_new_namespace() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    for known in [false, true] {
+        let ledger_id = format!("it/config-bad-reasoning-new-ns-{known}:main");
+        let ledger = genesis_ledger(&fluree, &ledger_id).await;
+        let ledger = if known {
+            fluree
+                .insert_turtle(
+                    ledger,
+                    "<http://modes.example/seed> <http://example.org/ns/note> \"seen\" .",
+                )
+                .await
+                .expect("register the namespace")
+                .ledger
+        } else {
+            ledger
+        };
+        let config_iri = config_graph_iri(&ledger_id);
+        let trig = format!(
+            r"
+            @prefix f: <https://ns.flur.ee/db#> .
+            @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+            GRAPH <{config_iri}> {{
+                <urn:config:main> rdf:type f:LedgerConfig .
+                <urn:config:main> f:reasoningDefaults <urn:config:reasoning> .
+                <urn:config:reasoning> f:reasoningModes <http://modes.example/rdfs> .
+            }}
+        "
+        );
+        let err = fluree
+            .stage_owned(ledger)
+            .upsert_turtle(&trig)
+            .execute()
+            .await
+            .expect_err("an unknown reasoning mode in #config must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("reasoningModes") && msg.contains("http://modes.example/rdfs"),
+            "namespace known before the write: {known}; error should name the mode, got: {msg}"
+        );
+    }
+}
+
 /// Recognized `f:reasoningModes` (multiple mode IRIs) commit normally and
 /// round-trip — the validator only rejects unrecognized names.
 #[tokio::test]

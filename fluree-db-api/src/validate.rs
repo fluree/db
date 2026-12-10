@@ -470,8 +470,8 @@ async fn validate_view_inner(
             membership.push(0);
             // `sh:class` value-sets living alongside M's shapes: probe M's
             // shapes graph after a local membership miss, translating D-term
-            // Sids through the snapshot namespace map.
-            cross_membership = Some(model.membership(snapshot.namespaces()));
+            // Sids through their IRIs.
+            cross_membership = Some(model.membership());
         } else {
             let shapes_g_ids =
                 crate::tx::resolve_shapes_source_g_ids(config.as_ref(), snapshot, to_t)?;
@@ -545,7 +545,6 @@ async fn validate_view_inner(
             // data-side Sids directly.
             inline_membership = Some(fluree_db_shacl::CrossLedgerMembership {
                 model_db: bundle_db,
-                data_ns_map: snapshot.namespaces(),
                 same_term_space: true,
             });
         }
