@@ -883,11 +883,9 @@ fn tm_passes_star_prune(
     star_required_preds: &[String],
     prune_class: Option<&str>,
 ) -> bool {
-    let has_all_preds = star_required_preds.iter().all(|p| {
-        tm.predicate_object_maps
-            .iter()
-            .any(|pom| pom.predicate_map.as_constant() == Some(p.as_str()))
-    });
+    let has_all_preds = star_required_preds
+        .iter()
+        .all(|p| tm.predicate_object_maps_for(p).next().is_some());
     if !has_all_preds {
         return false;
     }
@@ -1423,11 +1421,7 @@ impl R2rmlScanOperator {
                 .find(|(_, v)| *v == sort_var)
                 .map(|(p, _)| p.as_str())
         }?;
-        let mut matching = triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
-        let (Some(pom), None) = (matching.next(), matching.next()) else {
+        let Some(pom) = triples_map.sole_predicate_object_map(pred_iri) else {
             // Decline observably (PR-7's decline-breadcrumb convention, #1495
             // review): a mapping with duplicate predicates silently loses the
             // scan-side top-k otherwise, with nothing in the logs.
@@ -1745,9 +1739,7 @@ impl R2rmlScanOperator {
                     }
                     // predicate_filter: only maps that have this predicate.
                     if let Some(ref pred_filter) = self.pattern.predicate_filter {
-                        let has_pred = tm.predicate_object_maps.iter().any(|pom| {
-                            pom.predicate_map.as_constant() == Some(pred_filter.as_str())
-                        });
+                        let has_pred = tm.predicate_object_maps_for(pred_filter).next().is_some();
                         if !has_pred {
                             return false;
                         }
@@ -3444,13 +3436,7 @@ fn topk_required_columns(pattern: &R2rmlPattern, triples_map: &TriplesMap) -> Op
         .map(String::as_str)
         .chain(pattern.star_bindings.iter().map(|(p, _)| p.as_str()));
     for pred in members {
-        let mut poms = triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred));
-        let (Some(pom), None) = (poms.next(), poms.next()) else {
-            return None;
-        };
+        let pom = triples_map.sole_predicate_object_map(pred)?;
         match &pom.object_map {
             ObjectMap::Column { column, .. } => columns.push(column.clone()),
             ObjectMap::Template { template, .. } => {
@@ -3616,13 +3602,7 @@ pub(crate) fn comparison_scan_filter(
     // one scalar object map backed by exactly one column. Otherwise a row
     // could match via a column we didn't prune on — skip the pushdown and
     // let the in-engine FILTER handle it.
-    let mut matching = triples_map
-        .predicate_object_maps
-        .iter()
-        .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
-    let (Some(pom), None) = (matching.next(), matching.next()) else {
-        return None;
-    };
+    let pom = triples_map.sole_predicate_object_map(pred_iri)?;
     let col = value_pushdown_column(&pom.object_map)?;
     // Defensive, unreachable today: `rewrite::cmp_op` pushes no `!=`. A term
     // never equals a literal of another kind (equality does not coerce: an
@@ -3740,11 +3720,7 @@ fn push_scalar_eq_filter(
     pred_iri: &str,
     value: &crate::r2rml::ScanValue,
 ) {
-    let mut matching = triples_map
-        .predicate_object_maps
-        .iter()
-        .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
-    let (Some(pom), None) = (matching.next(), matching.next()) else {
+    let Some(pom) = triples_map.sole_predicate_object_map(pred_iri) else {
         return;
     };
     let Some(col) = value_pushdown_column(&pom.object_map) else {
@@ -3788,11 +3764,7 @@ fn push_iri_template_filter(
     if pred_iri == fluree_vocab::rdf::TYPE {
         return;
     }
-    let mut matching = triples_map
-        .predicate_object_maps
-        .iter()
-        .filter(|p| p.predicate_map.as_constant() == Some(pred_iri));
-    let (Some(pom), None) = (matching.next(), matching.next()) else {
+    let Some(pom) = triples_map.sole_predicate_object_map(pred_iri) else {
         return;
     };
     let ObjectMap::Template {
@@ -4058,11 +4030,7 @@ fn row_passes_star_constraints(
 ) -> Result<bool> {
     for ((pred, required), canon) in pattern.star_constraints.iter().zip(star_constraint_canon) {
         let mut matched = false;
-        for pom in triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|p| p.predicate_map.as_constant() == Some(pred.as_str()))
-        {
+        for pom in triples_map.predicate_object_maps_for(pred) {
             let objects = materialize_pom_object(
                 pom,
                 iceberg_batch,
@@ -4243,9 +4211,7 @@ fn row_output_bound(
     };
     let objects_of = |pred: &str| -> usize {
         triples_map
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(pred))
+            .predicate_object_maps_for(pred)
             .map(objects)
             .sum()
     };
@@ -4396,11 +4362,7 @@ fn materialize_row(
         let mut row_ok = true;
         for (var, pred) in &members {
             let mut vals: Vec<Binding> = Vec::new();
-            for pom in triples_map
-                .predicate_object_maps
-                .iter()
-                .filter(|p| p.predicate_map.as_constant() == Some(*pred))
-            {
+            for pom in triples_map.predicate_object_maps_for(pred) {
                 // A RefObjectMap whose key matches several parent subjects gives
                 // one value each; the cross product below pairs them with the
                 // other members' values, as the graph's per-subject join does.

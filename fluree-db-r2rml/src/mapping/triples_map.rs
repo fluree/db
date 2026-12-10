@@ -153,11 +153,12 @@ impl TriplesMap {
 
     /// Every predicate-object map naming `predicate_iri` as a constant. A
     /// predicate can have several (a label from one column and from another),
-    /// and the graph holds the objects of all of them.
-    pub fn predicate_object_maps_for<'a>(
+    /// and the graph holds the objects of all of them. The maps borrow `self`
+    /// alone, so they outlive `predicate_iri`.
+    pub fn predicate_object_maps_for<'a, 'p>(
         &'a self,
-        predicate_iri: &'a str,
-    ) -> impl Iterator<Item = &'a PredicateObjectMap> + 'a {
+        predicate_iri: &'p str,
+    ) -> impl Iterator<Item = &'a PredicateObjectMap> + use<'a, 'p> {
         self.predicate_object_maps
             .iter()
             .filter(move |pom| pom.predicate_map.as_constant() == Some(predicate_iri))
@@ -167,10 +168,7 @@ impl TriplesMap {
     /// none or several do. For a reader that can only follow one map: with
     /// several, a row can hold the predicate through any of them.
     pub fn sole_predicate_object_map(&self, predicate_iri: &str) -> Option<&PredicateObjectMap> {
-        let mut poms = self
-            .predicate_object_maps
-            .iter()
-            .filter(|pom| pom.predicate_map.as_constant() == Some(predicate_iri));
+        let mut poms = self.predicate_object_maps_for(predicate_iri);
         match (poms.next(), poms.next()) {
             (Some(pom), None) => Some(pom),
             _ => None,
@@ -181,7 +179,8 @@ impl TriplesMap {
     ///
     /// When `predicate_filter` is `Some`, only returns columns needed for:
     /// - Subject generation (template columns)
-    /// - The specific POM matching the predicate
+    /// - Every POM naming the predicate ([`Self::predicate_object_maps_for`]):
+    ///   a row holds the predicate's objects from each of them
     ///
     /// When `predicate_filter` is `None`, returns all referenced columns.
     ///
@@ -205,13 +204,7 @@ impl TriplesMap {
 
         match predicate_filter {
             Some(pred) => {
-                // The columns of every POM naming the predicate: a row holds the
-                // predicate's objects from each of them.
-                for pom in self
-                    .predicate_object_maps
-                    .iter()
-                    .filter(|pom| pom.predicate_map.as_constant() == Some(pred))
-                {
+                for pom in self.predicate_object_maps_for(pred) {
                     columns.extend(pom.predicate_map.referenced_columns());
                     columns.extend(pom.object_map.referenced_columns());
                 }
