@@ -5,6 +5,8 @@ mod support;
 mod it_arena_literal_keys;
 #[path = "it_bounded_overlay_translation.rs"]
 mod it_bounded_overlay_translation;
+#[path = "it_buffered_json_bytes.rs"]
+mod it_buffered_json_bytes;
 #[path = "it_cross_ledger_term_encoding.rs"]
 mod it_cross_ledger_term_encoding;
 #[path = "it_dataset_index_lanes.rs"]
@@ -91,6 +93,8 @@ mod it_query_vocab_id_compaction;
 mod it_query_wildcard_system_facts;
 #[path = "it_reserved_graph_contract.rs"]
 mod it_reserved_graph_contract;
+#[path = "it_response_size_limit.rs"]
+mod it_response_size_limit;
 #[path = "it_seed_lookahead.rs"]
 mod it_seed_lookahead;
 #[path = "it_service_cross_ledger_iri.rs"]
