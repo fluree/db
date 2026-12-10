@@ -35,9 +35,10 @@ A hit's body is byte-identical to the uncached response.
 - The response format: the negotiated output format and its options.
 - The ledger state read: ledger, branch, `t`, index, and uncommitted novelty.
 - The ledger's default context.
-- The effective policy: identity, policy classes, `default-allow`, policy values and the policy
-  rules themselves. Each identity has entries of its own; requests without an identity share
-  entries when the same policy applies to them.
+- The effective policy: the policy rules that apply, however they were selected, and
+  `default-allow`. Requests under the same rules share entries, whoever makes them: only an
+  `f:query` condition reads `?$identity` or policy values, and a policy that has one bypasses the
+  cache.
 
 ## What bypasses the cache
 

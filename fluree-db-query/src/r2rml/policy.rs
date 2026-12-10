@@ -534,7 +534,7 @@ impl R2rmlPolicyGate {
             base.wrapper().default_allow(),
             base.wrapper().policy_values().clone(),
         );
-        let policy = base.for_same_requester(wrapper);
+        let policy = PolicyContext::new(wrapper, Some(base.identity.clone()));
 
         let tm_classes = mapping
             .triples_maps

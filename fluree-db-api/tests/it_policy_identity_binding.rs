@@ -685,10 +685,11 @@ async fn identity_binding_write_registers_identity_namespace() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The query-result cache keys each named identity separately and every
-/// anonymous request as one.
+/// The query-result cache keys the rules that apply, not who asks: requests
+/// under the same rules share a key, named or anonymous. (Only an `f:query`
+/// condition reads `?$identity`, and one makes the answer uncacheable.)
 #[tokio::test]
-async fn identity_binding_result_cache_key() {
+async fn identity_binding_does_not_split_the_result_cache() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger0 = genesis_ledger(&fluree, "policy/identity-binding-cache-key:main");
@@ -703,19 +704,9 @@ async fn identity_binding_result_cache_key() {
         .ledger;
 
     let anon = cache_key(&ledger, None).await;
-    let bob = cache_key(&ledger, Some(BOB)).await;
-    assert_eq!(
-        anon,
-        cache_key(&ledger, None).await,
-        "anonymous requests share a key"
-    );
-    assert_eq!(
-        bob,
-        cache_key(&ledger, Some(BOB)).await,
-        "one identity, one key"
-    );
-    assert_ne!(bob, cache_key(&ledger, Some(CAROL)).await, "bob and carol");
-    assert_ne!(bob, anon, "bob and anonymous");
+    assert_eq!(anon, cache_key(&ledger, None).await, "anonymous");
+    assert_eq!(anon, cache_key(&ledger, Some(BOB)).await, "bob");
+    assert_eq!(anon, cache_key(&ledger, Some(CAROL)).await, "carol");
 }
 
 async fn cache_key(ledger: &LedgerState, identity: Option<&str>) -> u64 {

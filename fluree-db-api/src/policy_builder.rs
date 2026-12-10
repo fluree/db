@@ -307,20 +307,9 @@ async fn build_policy_context_from_opts_inner(
     // Only a request with neither is anonymous: `PolicyContext` grounds it to
     // a term that matches nothing. The context and the values map the
     // conditions read take this one binding, so the two cannot disagree.
-    let identity_sid = if let Some(identity_iri) = &opts.identity {
-        Some(named_identity_sid(snapshot, identity_iri))
-    } else if let Some(sid) = policy_values.get("?$identity") {
-        Some(sid.clone())
-    } else if opts
-        .policy_values
-        .as_ref()
-        .is_some_and(|pv| pv.contains_key("?$identity"))
-    {
-        return Err(ApiError::query(
-            "?$identity provided in policy-values but could not be encoded",
-        ));
-    } else {
-        None
+    let identity_sid = match &opts.identity {
+        Some(identity_iri) => Some(named_identity_sid(snapshot, identity_iri)),
+        None => policy_values.get("?$identity").cloned(),
     };
     if let Some(sid) = &identity_sid {
         policy_values.insert("?$identity".to_string(), sid.clone());
@@ -366,12 +355,7 @@ async fn build_policy_context_from_opts_inner(
         // Identity mode: the identity's `f:policyClass` triples select its
         // stored policies. An identity with none (or none in this ledger at
         // all) selects none, and `default_allow` governs as configured.
-        match load_policies_by_identity(snapshot, overlay, to_t, identity_iri, policy_graphs)
-            .await?
-        {
-            IdentityLookupResult::NotFound | IdentityLookupResult::FoundNoPolicies => vec![],
-            IdentityLookupResult::FoundWithPolicies { restrictions } => restrictions,
-        }
+        load_policies_by_identity(snapshot, overlay, to_t, identity_iri, policy_graphs).await?
     } else if let Some(classes) = &opts.policy_class {
         load_policies_by_class(snapshot, overlay, to_t, classes, policy_graphs).await?
     } else {
@@ -535,52 +519,26 @@ pub async fn identity_has_no_policies(
     to_t: i64,
     identity_iri: &str,
 ) -> Result<bool> {
-    match load_policies_by_identity(
-        snapshot,
-        overlay,
-        to_t,
-        identity_iri,
-        &DEFAULT_POLICY_GRAPHS,
+    let Ok(identity_sid) = resolve_identity_iri_to_sid(snapshot, identity_iri) else {
+        return Ok(false);
+    };
+    let graphs = &DEFAULT_POLICY_GRAPHS;
+    Ok(
+        identity_policy_classes(snapshot, overlay, to_t, &identity_sid, graphs)
+            .await?
+            .is_empty()
+            && subject_exists_in_graphs(snapshot, overlay, to_t, &identity_sid, graphs).await?,
     )
-    .await?
-    {
-        IdentityLookupResult::FoundNoPolicies => Ok(true),
-        IdentityLookupResult::FoundWithPolicies { .. } | IdentityLookupResult::NotFound => {
-            Ok(false)
-        }
-    }
 }
 
 // ============================================================================
 // Identity-based policy loading
 // ============================================================================
 
-/// Outcome of looking up an identity's policies in the ledger.
-///
-/// Selection only: whether the identity has a subject node in the policy
-/// graphs, and which restrictions its `f:policyClass` triples select.
-/// `default_allow` governs access in all three cases, and `?$identity` binds to
-/// the named identity in all three ([`named_identity_sid`]).
-///
-/// [`identity_has_no_policies`] exposes the local-assignment distinction for
-/// inspection. It is not an authorization or delegation check.
-enum IdentityLookupResult {
-    /// The identity IRI is not one this ledger can hold (its prefix has no code while
-    /// the namespace table has room), or has no subject node in this ledger.
-    NotFound,
-    /// The identity IRI exists as a subject in the ledger but has no `f:policyClass`
-    /// property. No restrictions apply; `default_allow` governs access.
-    FoundNoPolicies,
-    /// The identity IRI exists and has associated policy restrictions.
-    FoundWithPolicies {
-        restrictions: Vec<PolicyRestriction>,
-    },
-}
-
 /// True if `subject` appears as the subject of at least one flake in any of
 /// `graphs`. A `SPOT` range capped at one flake — the cheapest existence probe.
 ///
-/// Identity-mode's found-no-policies check ([`load_policies_by_identity`]).
+/// [`identity_has_no_policies`]'s check that the identity is in the ledger.
 async fn subject_exists_in_graphs(
     snapshot: &LedgerSnapshot,
     overlay: &dyn fluree_db_core::OverlayProvider,
@@ -609,8 +567,9 @@ async fn subject_exists_in_graphs(
 
 /// Look up the policies for `identity_iri` via its `f:policyClass` property.
 ///
-/// Returns an [`IdentityLookupResult`] that distinguishes whether the identity
-/// subject exists in the ledger and whether it carries any restrictions.
+/// Selection only. An identity with no `f:policyClass` in `policy_graphs`, or
+/// one this ledger cannot hold, selects no policies, and `default_allow`
+/// governs; either way `?$identity` binds to it ([`named_identity_sid`]).
 ///
 /// Legacy equivalent: `wrap-identity-policy`
 ///
@@ -627,14 +586,27 @@ async fn load_policies_by_identity(
     to_t: i64,
     identity_iri: &str,
     policy_graphs: &[fluree_db_core::GraphId],
-) -> Result<IdentityLookupResult> {
-    // Encode the identity IRI strictly — unregistered namespaces (including CURIEs
-    // passed as opts.identity) produce NotFound rather than a silent empty result.
-    let identity_sid = match resolve_identity_iri_to_sid(snapshot, identity_iri) {
-        Ok(sid) => sid,
-        Err(_) => return Ok(IdentityLookupResult::NotFound),
+) -> Result<Vec<PolicyRestriction>> {
+    // Strict: an IRI this ledger cannot hold has no `f:policyClass` here.
+    let Ok(identity_sid) = resolve_identity_iri_to_sid(snapshot, identity_iri) else {
+        return Ok(vec![]);
     };
+    let class_sids =
+        identity_policy_classes(snapshot, overlay, to_t, &identity_sid, policy_graphs).await?;
+    if class_sids.is_empty() {
+        return Ok(vec![]);
+    }
+    load_policies_of_classes(snapshot, overlay, to_t, &class_sids, policy_graphs).await
+}
 
+/// The classes `<identity> f:policyClass ?class` names in `policy_graphs`.
+async fn identity_policy_classes(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn fluree_db_core::OverlayProvider,
+    to_t: i64,
+    identity_sid: &Sid,
+    policy_graphs: &[fluree_db_core::GraphId],
+) -> Result<Vec<Sid>> {
     // `https://ns.flur.ee/db#` is in default_namespace_codes() and is pre-registered in
     // every ledger from genesis, so this encoding cannot fail in practice. Propagate as an
     // internal error rather than silently absorbing an invariant violation.
@@ -669,21 +641,7 @@ async fn load_policies_by_identity(
         }
     }
 
-    if class_sids.is_empty() {
-        // No f:policyClass found. Determine whether the identity subject itself exists
-        // in any of the configured policy graphs. Both the policyClass lookup and this
-        // existence check must cover the same set of graphs so that named-graph
-        // policy configurations work consistently.
-        if subject_exists_in_graphs(snapshot, overlay, to_t, &identity_sid, policy_graphs).await? {
-            return Ok(IdentityLookupResult::FoundNoPolicies);
-        }
-        return Ok(IdentityLookupResult::NotFound);
-    }
-
-    // Step 2: Load policies of those classes
-    let restrictions =
-        load_policies_of_classes(snapshot, overlay, to_t, &class_sids, policy_graphs).await?;
-    Ok(IdentityLookupResult::FoundWithPolicies { restrictions })
+    Ok(class_sids)
 }
 
 // ============================================================================
