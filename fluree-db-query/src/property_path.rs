@@ -1242,7 +1242,7 @@ impl PropertyPathOperator {
         if self.pattern.is_composite() || walks_lists {
             return Ok(None);
         }
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return Ok(None);
         };
         if !ctx.allow_unfiltered() || ctx.is_multi_ledger() || ctx.eager_materialization {
@@ -1667,7 +1667,7 @@ impl PropertyPathOperator {
         // Note: lowering may produce `Ref::Iri` constants to support cross-ledger joins.
         // For property paths we must traverse SIDs, so we opportunistically encode IRIs
         // against the selected active graph's namespace table.
-        let binary_store = ctx.binary_store.as_ref();
+        let binary_store = ctx.binary_store();
         let resolve = |term: &Ref, binding: Option<&Binding>| -> Result<Endpoint> {
             // An IRI is a node, one the ledger has never seen included (it
             // encodes under the empty namespace, and no edge touches it).

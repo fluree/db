@@ -397,7 +397,7 @@ impl PropertyJoinOperator {
         ctx: &ExecutionContext<'_>,
         chunk: Range<usize>,
     ) -> Option<Vec<u64>> {
-        if chunk.is_empty() || ctx.binary_store.is_none() {
+        if chunk.is_empty() || ctx.binary_store().is_none() {
             return None;
         }
         let mut ids: Vec<u64> = Vec::with_capacity(chunk.len());
@@ -418,7 +418,7 @@ impl PropertyJoinOperator {
         remaining_predicates: &[usize],
     ) -> bool {
         !ctx.is_multi_ledger()
-            && ctx.binary_store.is_some()
+            && ctx.binary_store().is_some()
             && !remaining_predicates.is_empty()
             && remaining_predicates
                 .iter()
@@ -429,7 +429,7 @@ impl PropertyJoinOperator {
     /// on the predicates and the overlay, so one plan serves every chunk.
     fn plan_lanes(&self, ctx: &ExecutionContext<'_>) -> Result<ChunkLanes> {
         let remaining = &self.scan_order[1..];
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return Ok(ChunkLanes::PerPredicate(
                 remaining
                     .iter()
@@ -719,7 +719,7 @@ impl PropertyJoinOperator {
         chunk: Range<usize>,
         ids: &[u64],
     ) -> Result<()> {
-        let store = ctx.binary_store.as_ref().ok_or_else(|| {
+        let store = ctx.binary_store().ok_or_else(|| {
             QueryError::Internal("property join probe without a binary store".into())
         })?;
         let dict_overlay = make_dict_overlay(ctx, store);
@@ -1364,7 +1364,7 @@ impl Operator for PropertyJoinOperator {
             "property_join_open",
             predicates = self.predicates.len(),
             multi_ledger = ctx.is_multi_ledger(),
-            has_binary_store = ctx.binary_store.is_some(),
+            has_binary_store = ctx.binary_store().is_some(),
             has_bounds = !self.object_bounds.is_empty(),
         );
         async {
@@ -1400,8 +1400,7 @@ impl Operator for PropertyJoinOperator {
             // probe or SPOT star walk when the binary store can serve it, or
             // else by a scan of the whole predicate.
             let replay = ctx
-                .binary_store
-                .as_ref()
+                .binary_store()
                 .is_some_and(|store| ctx.to_t < store.max_t());
             let driver_pred_idx =
                 Self::select_driver_predicate(&self.predicates, &self.object_bounds, replay);
@@ -1442,7 +1441,7 @@ impl Operator for PropertyJoinOperator {
                 self.predicates[driver_idx].object,
                 PropertyJoinObject::Bound(_)
             ) && !ctx.is_multi_ledger()
-                && ctx.binary_store.is_some()
+                && ctx.binary_store().is_some()
                 && !replay;
             self.chunk_schedule = streamable.then(|| match self.row_budget {
                 // These probes visit only the chunk's subjects, so a small

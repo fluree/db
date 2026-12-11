@@ -111,7 +111,7 @@ pub fn eval_str<R: RowAccess>(
                 let v = args[0].eval_to_comparable(row, Some(ctx)).ok().flatten()?;
                 let s = match &v {
                     ComparableValue::Sid(..) => {
-                        v.into_string_value_with_namespaces(Some(ctx.active_snapshot.namespaces()))
+                        v.into_string_value_with_namespaces(Some(ctx.namespaces()))
                     }
                     _ => v.into_string_value(),
                 };
@@ -130,7 +130,7 @@ pub fn eval_str<R: RowAccess>(
         ComparableValue::Sid(..) => {
             // Expand SID to full IRI using namespace codes from execution context.
             // Per W3C SPARQL spec, STR() on an IRI must return the full IRI string.
-            let namespaces = ctx.map(|c| c.active_snapshot.namespaces());
+            let namespaces = ctx.map(ExecutionContext::namespaces);
             v.into_string_value_with_namespaces(namespaces)
         }
         _ => v.into_string_value(),
@@ -149,7 +149,7 @@ fn lang_of_binding(
             .map(std::string::ToString::to_string)
             .unwrap_or_default(),
         Some(Binding::EncodedLit { lang_id, .. }) => {
-            if let Some(store) = ctx.and_then(|c| c.binary_store.as_deref()) {
+            if let Some(store) = ctx.and_then(|c| c.binary_store().map(Arc::as_ref)) {
                 store
                     .decode_meta(*lang_id, fluree_db_core::list_index::NONE)
                     .and_then(|m| m.lang)
@@ -706,9 +706,7 @@ pub fn eval_str_dt<R: RowAccess>(
             // datatype (DATATYPE(STRDT(?x, xsd:integer)) came back unbound
             // and the EBV/equality paths saw a plain string).
             let dt_iri: Option<Arc<str>> = match &dt_val {
-                ComparableValue::Sid(sid) => ctx
-                    .and_then(|c| c.active_snapshot.decode_sid(sid))
-                    .map(Arc::from),
+                ComparableValue::Sid(sid) => ctx.and_then(|c| c.decode_sid(sid)).map(Arc::from),
                 other => other.as_str().map(Arc::from),
             };
             // Any IRI is a datatype (§17.4.2.9), one in a namespace the ledger

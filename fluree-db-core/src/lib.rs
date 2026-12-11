@@ -63,6 +63,7 @@ pub mod ledger_config;
 pub mod ledger_id;
 pub mod link;
 pub mod list_index;
+pub mod namespace_table;
 pub mod namespaces;
 pub mod nonempty;
 pub mod ns_encoding;
@@ -97,6 +98,7 @@ pub mod temporal;
 pub mod topk;
 pub mod tracking;
 pub mod triple_term;
+pub mod user_graph_names;
 pub mod value;
 pub mod value_counts;
 pub mod value_id;
@@ -166,6 +168,7 @@ pub use ledger_id::{
     IntoLedgerId, LedgerId, LedgerIdParseError, LedgerIdTimeSpec, LedgerName, ParsedLedgerId,
     COMMIT_PREFIX_MIN_LEN, DEFAULT_BRANCH, LEDGER_URN_PREFIX, TIME_TRAVEL_TAGS,
 };
+pub use namespace_table::{NamespaceTable, NamespaceTableId};
 pub use namespaces::{
     default_namespace_codes, is_annotation_predicate, is_owl_class_class,
     is_owl_datatype_property_class, is_owl_equivalent_class, is_owl_equivalent_property,
@@ -180,8 +183,7 @@ pub use namespaces::{
 };
 pub use nonempty::NonEmpty;
 pub use ns_encoding::{
-    builtin_prefix_trie, canonical_split, NamespaceCodes, NsAllocError, NsLookup, NsSplitMode,
-    HOST_PLUS_N_MAX,
+    canonical_split, NamespaceCodes, NsAllocError, NsSplitMode, HOST_PLUS_N_MAX,
 };
 pub use o_type::{DecodeKind, OType};
 pub use o_type_registry::OTypeRegistry;
@@ -262,6 +264,7 @@ pub use tracking::{
     ReasoningIndexTally, ReasoningTally, RuleTally, RulesSourceTally, Tracker, TrackingOptions,
     TrackingTally,
 };
+pub use user_graph_names::{UserGraphName, UserGraphNames};
 pub use value::{
     parse_decimal, parse_decimal_string, parse_double, parse_integer, parse_integer_string,
     FlakeValue, GeoPointBits, TripleTermValue,

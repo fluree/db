@@ -50,7 +50,7 @@ impl WildcardJoin {
         }
         let keys: Vec<u64> = left_rows.keys().copied().collect();
         let cursor = BatchedWildcardCursor::new(
-            Arc::clone(ctx.binary_store.as_ref().unwrap()),
+            Arc::clone(ctx.binary_store().unwrap()),
             ctx.binary_g_id,
             &keys,
             ctx.to_t,
@@ -75,7 +75,7 @@ impl WildcardJoin {
         join: &NestedLoopJoinOperator,
         ctx: &ExecutionContext<'_>,
     ) -> Result<Option<Batch>> {
-        let store = ctx.binary_store.as_ref().unwrap();
+        let store = ctx.binary_store().unwrap();
         let mut columns: Vec<Vec<Binding>> = (0..join.combined_schema.len())
             .map(|_| Vec::with_capacity(ctx.batch_size))
             .collect();

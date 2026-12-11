@@ -3362,7 +3362,7 @@ impl FusedR2rmlAggregateOperator {
                 };
                 // dt_sid is unused for an IRI key (the output is `Binding::iri`); a
                 // valid placeholder Sid keeps the struct uniform.
-                let Some(dt_sid) = ctx.active_snapshot.encode_iri(fluree_vocab::xsd::STRING) else {
+                let Some(dt_sid) = ctx.encode_iri(fluree_vocab::xsd::STRING) else {
                     return Ok(None);
                 };
                 for c in &child_cols {
@@ -3424,7 +3424,7 @@ impl FusedR2rmlAggregateOperator {
             let Some(kind) = group_kind(Some(dt_iri)) else {
                 return Ok(None);
             };
-            let Some(dt_sid) = ctx.active_snapshot.encode_iri(dt_iri) else {
+            let Some(dt_sid) = ctx.encode_iri(dt_iri) else {
                 return Ok(None);
             };
             projection.push(col.clone());
@@ -4473,7 +4473,7 @@ impl FusedR2rmlAggregateOperator {
             let Some(kind) = group_kind(Some(dt_iri)) else {
                 return Ok(None);
             };
-            let Some(dt_sid) = ctx.active_snapshot.encode_iri(dt_iri) else {
+            let Some(dt_sid) = ctx.encode_iri(dt_iri) else {
                 return Ok(None);
             };
             let gcol = GroupCol {

@@ -33,7 +33,7 @@ use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::read::batched_lookup::WildcardDirection;
-use fluree_db_binary_index::{BinaryGraphView, BinaryIndexStore, TermView};
+use fluree_db_binary_index::{BinaryIndexStore, TermView};
 use fluree_db_core::clock::Instant;
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
@@ -487,10 +487,9 @@ pub(crate) fn make_dict_overlay(
     ctx: &ExecutionContext<'_>,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<crate::dict_overlay::DictOverlay> {
-    ctx.dict_novelty.as_ref().map(|dn| {
+    ctx.dict_novelty().map(|dn| {
         crate::dict_overlay::DictOverlay::new(
-            BinaryGraphView::with_novelty(Arc::clone(store), ctx.binary_g_id, Some(Arc::clone(dn)))
-                .with_namespace_codes_fallback(ctx.namespace_codes_fallback.clone()),
+            ctx.terms().graph_view_in(store, ctx.binary_g_id),
             Arc::clone(dn),
         )
     })
@@ -1686,7 +1685,7 @@ impl NestedLoopJoinOperator {
             && !crate::execute::fast_paths_disabled()
             && self.mode.is_current()
             && ctx.from_t.is_none()
-            && ctx.binary_store.is_some()
+            && ctx.binary_store().is_some()
             && ctx.dataset.is_none()
             && !ctx.is_multi_ledger()
             && !ctx.eager_materialization
@@ -1777,7 +1776,11 @@ impl Operator for NestedLoopJoinOperator {
         self.left.open(ctx).await?;
         self.norm = equality_norm(ctx);
         if let Some(bounds) = self.object_bounds.as_mut() {
-            crate::binary_scan::resolve_bound_datatype(bounds, ctx, ctx.binary_store.as_deref());
+            crate::binary_scan::resolve_bound_datatype(
+                bounds,
+                ctx,
+                ctx.binary_store().map(Arc::as_ref),
+            );
         }
 
         // Reset state for fresh execution
@@ -1868,7 +1871,7 @@ impl Operator for NestedLoopJoinOperator {
             || self.batched_object_eligible
             || self.batched_exists_eligible
             || pair_lane)
-                && ctx.binary_store.is_some()
+                && ctx.binary_store().is_some()
                 && (self.batched_overlay_deferred
                     || !matches!(self.batched_overlay_mode, ProbeLanePlan::Decline))
                 // Under eager materialization (reasoning, datalog rule
@@ -1895,7 +1898,7 @@ impl Operator for NestedLoopJoinOperator {
                 batched_eligible = self.batched_eligible,
                 batched_object_eligible = self.batched_object_eligible,
                 batched_exists_eligible = self.batched_exists_eligible,
-                has_binary_store = ctx.binary_store.is_some(),
+                has_binary_store = ctx.binary_store().is_some(),
                 active_graph_mode,
                 active_graph_count,
                 "nested loop join runtime path"
@@ -2521,8 +2524,7 @@ impl NestedLoopJoinOperator {
         {
             return false;
         }
-        let (Some(store), Some(pred)) =
-            (ctx.binary_store.as_ref(), self.batched_predicate.as_ref())
+        let (Some(store), Some(pred)) = (ctx.binary_store(), self.batched_predicate.as_ref())
         else {
             return false;
         };
@@ -2630,7 +2632,7 @@ impl NestedLoopJoinOperator {
             input_rows = self.batched_accumulator.len(),
             "join batched probe input"
         );
-        if ctx.binary_store.is_none() {
+        if ctx.binary_store().is_none() {
             return Err(crate::error::QueryError::execution(
                 "binary_store is required for batched joins — no non-binary fallback exists",
             ));
@@ -2767,8 +2769,7 @@ impl NestedLoopJoinOperator {
         if crate::execute::fast_paths_disabled() {
             return decline(FastPathFallback::KillSwitch);
         }
-        let (Some(pred), Some(store)) =
-            (self.batched_predicate.as_ref(), ctx.binary_store.as_ref())
+        let (Some(pred), Some(store)) = (self.batched_predicate.as_ref(), ctx.binary_store())
         else {
             return decline(FastPathFallback::GateDeclined);
         };
@@ -2876,10 +2877,7 @@ impl NestedLoopJoinOperator {
                     && !ctx.reasoning_active
                     && matches!(ctx.active_graphs(), ActiveGraphs::Single)
                     && ctx.overlay_free_single_graph()
-                    && ctx
-                        .binary_store
-                        .as_ref()
-                        .is_some_and(|s| ctx.to_t >= s.max_t())
+                    && ctx.binary_store().is_some_and(|s| ctx.to_t >= s.max_t())
                 {
                     ProbeLanePlan::Clean
                 } else {
@@ -2897,8 +2895,7 @@ impl NestedLoopJoinOperator {
         {
             return Ok(ProbeLanePlan::Decline);
         }
-        let (Some(store), Some(pred)) =
-            (ctx.binary_store.as_ref(), self.batched_predicate.as_ref())
+        let (Some(store), Some(pred)) = (ctx.binary_store(), self.batched_predicate.as_ref())
         else {
             return Ok(ProbeLanePlan::Decline);
         };
@@ -3719,7 +3716,7 @@ impl NestedLoopJoinOperator {
         }
 
         let overall_start = Instant::now();
-        let store = ctx.binary_store.as_ref().unwrap().clone();
+        let store = ctx.binary_store().unwrap().clone();
 
         // Create DictOverlay for novelty-aware decoding in the fallback path.
         let dict_overlay = make_dict_overlay(ctx, &store);
@@ -3960,7 +3957,7 @@ impl NestedLoopJoinOperator {
         }
 
         let overall_start = Instant::now();
-        let store = ctx.binary_store.as_ref().unwrap().clone();
+        let store = ctx.binary_store().unwrap().clone();
 
         // Resolve predicate
         let p_id = match self.resolve_batched_predicate(&store)? {
@@ -4383,7 +4380,7 @@ impl NestedLoopJoinOperator {
         }
 
         let overall_start = Instant::now();
-        let store = ctx.binary_store.as_ref().unwrap().clone();
+        let store = ctx.binary_store().unwrap().clone();
         let (s_id_to_accum, unique_s_ids) = self.group_accumulator_by_subject();
         if unique_s_ids.is_empty() {
             self.clear_batched_state();
@@ -4492,7 +4489,7 @@ impl NestedLoopJoinOperator {
             self.batched_accumulator.len(),
             self.batched_pair_objects.len()
         );
-        let store = ctx.binary_store.as_ref().unwrap().clone();
+        let store = ctx.binary_store().unwrap().clone();
         let entry_pairs: Vec<(u64, u64)> = self
             .batched_accumulator
             .iter()
@@ -4685,13 +4682,13 @@ fn resolve_lane_key(
             }
             // The per-row scan's own encoding, and the one overlay ops are
             // translated with. A term it cannot encode stays per-row.
-            let store = ctx.binary_store.as_deref()?;
+            let store = ctx.binary_store().map(Arc::as_ref)?;
             crate::binary_scan::value_to_otype_okey(
                 val,
                 dtc.datatype(),
                 dtc.lang_tag(),
                 store,
-                ctx.dict_novelty.as_ref(),
+                ctx.dict_novelty(),
                 None,
             )
             .ok()
@@ -4832,7 +4829,7 @@ fn decode_overlay_object(
                 if fluree_db_core::triple_term::novelty_term_index(o_key).is_some() =>
             {
                 let term = fluree_db_core::triple_term::novelty_term_index(o_key)
-                    .zip(ctx.dict_novelty.as_ref())
+                    .zip(ctx.dict_novelty())
                     .and_then(|(index, dn)| dn.terms.resolve(index))
                     .ok_or_else(|| {
                         decode_err("novelty term", &format!("no term for handle {o_key:#x}"))

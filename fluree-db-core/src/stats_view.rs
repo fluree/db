@@ -6,7 +6,8 @@
 use crate::db::LedgerSnapshot;
 use crate::ids::{GraphId, RuntimePredicateId};
 use crate::index_stats::{ClassStatEntry, IndexStats};
-use crate::ns_encoding::{encode_registered, table_full, NsSplitMode};
+use crate::namespace_table::NamespaceTable;
+use crate::ns_encoding::NsSplitMode;
 use crate::sid::Sid;
 use crate::value_id::ValueTypeTag;
 use std::collections::HashMap;
@@ -19,41 +20,34 @@ use std::sync::Arc;
 /// fallbacks for an IRI whose prefix has no code.
 #[derive(Debug, Clone)]
 pub struct StatsIriEncoder {
-    /// IRI prefix -> namespace code, shared with the snapshot.
-    reverse: Arc<HashMap<String, u16>>,
-    split_mode: NsSplitMode,
+    table: Arc<NamespaceTable>,
     /// Whether an IRI whose prefix has no code encodes under `OVERFLOW`, as
     /// the snapshot's encoder does on a full table. Only a snapshot's encoder
     /// sets it: an index root's predicate table never stores `OVERFLOW`, so
     /// an encoder that keys a root's predicates leaves it `false`.
-    table_full: bool,
+    overflow_when_full: bool,
 }
 
 impl StatsIriEncoder {
     /// Build an encoder from a snapshot's namespace table.
     pub fn from_snapshot(snapshot: &LedgerSnapshot) -> Self {
         Self {
-            reverse: snapshot.shared_namespace_reverse(),
-            split_mode: snapshot.ns_split_mode(),
-            table_full: table_full(snapshot.namespaces()),
+            table: snapshot.shared_namespaces(),
+            overflow_when_full: true,
         }
     }
 
     /// Build an encoder from a namespace table (code -> prefix) and the
-    /// ledger's split mode.
+    /// ledger's split mode, as the ledger's own table reads the same map
+    /// ([`NamespaceTable::from_code_map`]): where two codes share a prefix,
+    /// the lowest encodes it.
     pub fn from_namespace_codes<'a>(
         codes: impl IntoIterator<Item = (&'a u16, &'a String)>,
         split_mode: NsSplitMode,
     ) -> Self {
         Self {
-            reverse: Arc::new(
-                codes
-                    .into_iter()
-                    .map(|(&code, prefix)| (prefix.clone(), code))
-                    .collect(),
-            ),
-            split_mode,
-            table_full: false,
+            table: Arc::new(NamespaceTable::from_code_map(codes, split_mode)),
+            overflow_when_full: false,
         }
     }
 
@@ -65,12 +59,13 @@ impl StatsIriEncoder {
 
     /// Encode an IRI to the SID the stats tables are keyed by.
     pub fn encode(&self, iri: &str) -> Sid {
-        encode_registered(
-            iri,
-            self.split_mode,
-            |prefix| self.reverse.get(prefix).copied(),
-            || self.table_full,
-        )
+        if self.overflow_when_full {
+            self.table.encode_iri(iri)
+        } else {
+            self.table
+                .encode_iri_coded(iri)
+                .unwrap_or_else(|| Sid::new(fluree_vocab::namespaces::EMPTY, iri))
+        }
     }
 }
 
@@ -744,6 +739,25 @@ impl StatsView {
 mod tests {
     use super::*;
     use crate::index_stats::{ClassStatEntry, PropertyStatEntry};
+
+    /// A code map naming one prefix under two codes keys statistics under
+    /// the lowest, the code the ledger's table encodes the prefix to,
+    /// whichever the map yields first.
+    #[test]
+    fn an_encoder_from_a_code_map_encodes_a_shared_prefix_under_its_lowest_code() {
+        let prefix = "http://example.org/".to_string();
+        let (low, high) = (20u16, 31u16);
+        let iri = "http://example.org/name";
+        for order in [[&low, &high], [&high, &low]] {
+            let codes = order.map(|code| (code, &prefix));
+            let encoder = StatsIriEncoder::from_namespace_codes(codes, NsSplitMode::default());
+            assert_eq!(encoder.encode(iri), Sid::new(low, "name"));
+            assert_eq!(
+                encoder.encode(iri),
+                NamespaceTable::from_code_map(codes, NsSplitMode::default()).encode_iri(iri)
+            );
+        }
+    }
 
     fn entry_with(datatypes: Vec<(u8, u64)>, observed_datatypes: Vec<u8>) -> IndexStats {
         IndexStats {

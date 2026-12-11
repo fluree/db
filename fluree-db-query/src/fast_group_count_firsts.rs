@@ -22,8 +22,7 @@ use fluree_db_binary_index::format::run_record_v2::{
 use fluree_db_binary_index::read::column_loader::load_columns_cached_via_handle;
 use fluree_db_binary_index::read::leaf_access::LeafHandle;
 use fluree_db_binary_index::{
-    BinaryCursor, BinaryGraphView, BinaryIndexStore, ColumnBatch, ColumnProjection, ColumnSet,
-    RunSortOrder,
+    BinaryCursor, BinaryIndexStore, ColumnBatch, ColumnProjection, ColumnSet, RunSortOrder,
 };
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
@@ -312,17 +311,12 @@ impl Operator for PredicateGroupCountFirstsOperator {
             self.state = OperatorState::Exhausted;
             return Ok(None);
         }
-        let binary_index_store = ctx.binary_store.as_ref().ok_or_else(|| {
+        let binary_index_store = ctx.binary_store().ok_or_else(|| {
             QueryError::Internal("V6 group-count results but no V6 store".to_string())
         })?;
         let g_id = self.emit_g_id;
         let p_id = resolve_predicate_id_v6(&self.predicate, binary_index_store)?;
-        let view = fluree_db_binary_index::BinaryGraphView::with_novelty(
-            Arc::clone(binary_index_store),
-            g_id,
-            ctx.dict_novelty.clone(),
-        )
-        .with_namespace_codes_fallback(ctx.namespace_codes_fallback.clone());
+        let view = ctx.terms().graph_view_in(binary_index_store, g_id);
 
         let batch_size = ctx.batch_size;
         let mut col_o: Vec<Binding> = Vec::with_capacity(batch_size);
@@ -1411,7 +1405,7 @@ impl Operator for GroupByObjectStarTopKOperator {
         const SITE: &str = "group_by_object_star_topk";
 
         if allow_cursor_fast_path(ctx) {
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let Some(batch) = compute_group_by_object_star_topk(
                     store,
                     ctx,
@@ -1828,8 +1822,7 @@ fn compute_group_by_object_star_topk(
     }
 
     // Build output columns.
-    let view = BinaryGraphView::with_novelty(Arc::clone(store), g_id, ctx.dict_novelty.clone())
-        .with_namespace_codes_fallback(ctx.namespace_codes_fallback.clone());
+    let view = ctx.terms().graph_view_in(store, g_id);
     // SPARQL COUNT yields xsd:integer (§18.5.1.6), matching the materialized /
     // streaming aggregate paths; xsd:long here re-typed the count (agg02).
     let dt_count = WellKnownDatatypes::new().xsd_integer;

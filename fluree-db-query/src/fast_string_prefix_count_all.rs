@@ -80,7 +80,7 @@ pub fn string_prefix_sum_strstarts_operator(
 }
 
 fn prefix_match_count(ctx: &ExecutionContext<'_>, pred: &Ref, prefix: &str) -> Result<Option<u64>> {
-    let Some(store) = ctx.binary_store.as_ref() else {
+    let Some(store) = ctx.binary_store() else {
         return Ok(None);
     };
     let pred_sid = normalize_pred_sid(store, pred)?;
@@ -125,8 +125,7 @@ fn prefix_match_count(ctx: &ExecutionContext<'_>, pred: &Ref, prefix: &str) -> R
                     return Ok(None);
                 };
                 matches = match ctx
-                    .dict_novelty
-                    .as_ref()
+                    .dict_novelty()
                     .and_then(|dn| dn.strings.resolve_string(id))
                 {
                     Some(value) => value.starts_with(prefix),

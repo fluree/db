@@ -149,3 +149,44 @@ async fn inline_ontology_does_not_persist_after_query() {
         "without ontology on the second query the entailment must be gone"
     );
 }
+
+/// An axiom that names a class in a namespace the ledger has not registered
+/// names it as the query does, so the two meet.
+#[tokio::test]
+async fn inline_ontology_term_in_an_unregistered_namespace_meets_the_querys() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "test/inline-ontology/unregistered-namespace:main";
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    let seed = json!({
+        "@context": {"ex": "http://example.org/ns/"},
+        "@id":   "ex:alice",
+        "@type": "ex:Employee"
+    });
+    let ledger = fluree.insert(ledger, &seed).await.expect("seed").ledger;
+    assert!(ledger
+        .snapshot
+        .namespaces()
+        .code("http://vocab.example/")
+        .is_none());
+
+    let q = json!({
+        "select":    "?p",
+        "where":     {"@id": "?p", "@type": "http://vocab.example/Agent"},
+        "reasoning": "rdfs",
+        "ontology": {
+            "@id": "http://example.org/ns/Employee",
+            "http://www.w3.org/2000/01/rdf-schema#subClassOf": {"@id": "http://vocab.example/Agent"}
+        }
+    });
+    let view = fluree.db(ledger_id).await.expect("load db");
+    let rows = fluree
+        .query(&view, &q)
+        .await
+        .expect("query")
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+    assert_eq!(
+        normalize_rows(&rows),
+        normalize_rows(&json!(["http://example.org/ns/alice"]))
+    );
+}

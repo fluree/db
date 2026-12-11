@@ -247,11 +247,11 @@ fn node(
             None => return Ok(None),
         },
         Ref::Sid(sid) => return Ok(Some(sid.clone())),
-        Ref::Iri(iri) => return Ok(ctx.active_snapshot.encode_iri(iri)),
+        Ref::Iri(iri) => return Ok(ctx.encode_iri(iri)),
     };
     Ok(match bound {
         Binding::Sid { sid, .. } => Some(sid),
-        Binding::IriMatch { iri, .. } | Binding::Iri(iri) => ctx.active_snapshot.encode_iri(&iri),
+        Binding::IriMatch { iri, .. } | Binding::Iri(iri) => ctx.encode_iri(&iri),
         _ => None,
     })
 }

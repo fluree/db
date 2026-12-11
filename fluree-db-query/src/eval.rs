@@ -542,7 +542,7 @@ pub(crate) fn binding_to_comparable(
             }
         }
         Some(Binding::EncodedPid { p_id }) => {
-            let Some(store) = ctx.and_then(|c| c.binary_store.as_deref()) else {
+            let Some(store) = ctx.and_then(|c| c.binary_store().map(Arc::as_ref)) else {
                 return Ok(None);
             };
             match store.resolve_predicate_iri(*p_id) {

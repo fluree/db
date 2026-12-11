@@ -356,7 +356,7 @@ impl Bm25SearchOperator {
                     }
                 }
                 Some(Binding::EncodedPid { p_id }) => {
-                    if let Some(store) = ctx.binary_store.as_deref() {
+                    if let Some(store) = ctx.binary_store().map(Arc::as_ref) {
                         match store.resolve_predicate_iri(*p_id) {
                             Some(iri) => Ok(Some(iri.to_string())),
                             None => Ok(None),

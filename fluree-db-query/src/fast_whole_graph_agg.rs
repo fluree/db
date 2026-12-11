@@ -388,8 +388,7 @@ pub(crate) fn whole_graph_scalar_aggs_operator(
             // overlay pass rather than declining to a whole-graph flake scan.
             if overlay_lane_eligible(ctx) {
                 let store = ctx
-                    .binary_store
-                    .as_ref()
+                    .binary_store()
                     .expect("overlay lane eligibility guarantees a binary store");
                 return compute_overlay(ctx, store, &plan, &closure_schema);
             }
@@ -547,8 +546,7 @@ fn compute_clean(
 /// pipeline (which honors `to_t`). Mirrors the clean lane's `to_t == max_t`
 /// discipline.
 fn overlay_lane_eligible(ctx: &crate::context::ExecutionContext<'_>) -> bool {
-    ctx.binary_store
-        .as_ref()
+    ctx.binary_store()
         .is_some_and(|store| ctx.to_t >= store.max_t())
         && ctx.reads_exactly_one_graph()
         && !ctx.is_history_range()
@@ -628,7 +626,7 @@ fn overlay_all_subjects_count(
     };
 
     // Translate every novelty flake (all predicates) to V3 id space.
-    let dn = ctx.dict_novelty.clone().unwrap_or_else(|| {
+    let dn = ctx.dict_novelty().cloned().unwrap_or_else(|| {
         Arc::new(fluree_db_core::dict_novelty::DictNovelty::new_uninitialized())
     });
     let mut ephemeral_preds: HashMap<Sid, u32> = HashMap::new();
@@ -982,12 +980,7 @@ fn compute_histogram(
         }
     };
 
-    let view = fluree_db_binary_index::BinaryGraphView::with_novelty(
-        Arc::clone(store),
-        ctx.binary_g_id,
-        ctx.dict_novelty.clone(),
-    )
-    .with_namespace_codes_fallback(ctx.namespace_codes_fallback.clone());
+    let view = ctx.terms().graph_view_in(store, ctx.binary_g_id);
 
     let null_rows = subjects.saturating_sub(accessor.subjects_with);
     let mut col_prop: Vec<Binding> = Vec::with_capacity(groups.len() + 1);
