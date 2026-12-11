@@ -405,21 +405,11 @@ impl IriCompactor {
         Ok(self.compact_for_display(iri))
     }
 
-    /// Try to encode a full IRI back into a `Sid` using namespace codes.
-    ///
-    /// Returns `None` if the IRI doesn't match any known namespace prefix.
-    /// This is the inverse of `decode_sid` and is used for schema index lookups
-    /// when the source data is a full IRI (e.g., from `BinaryIndexStore`).
+    /// The `Sid` the ledger stores `iri` as
+    /// ([`NamespaceTable::encode_iri_strict`]), for a schema lookup that
+    /// starts from a full IRI. `None` for an IRI the ledger cannot hold.
     pub fn try_encode_iri(&self, iri: &str) -> Option<Sid> {
-        // Try each namespace prefix (longest match wins)
-        let mut best: Option<(u16, &str, usize)> = None;
-        for (code, prefix) in self.namespace_codes.iter() {
-            if iri.starts_with(prefix) && prefix.len() > best.map_or(0, |b| b.2) {
-                let local = &iri[prefix.len()..];
-                best = Some((code, local, prefix.len()));
-            }
-        }
-        best.map(|(code, local, _)| Sid::new(code, local))
+        self.namespace_codes.encode_iri_strict(iri)
     }
 
     /// Check if a namespace code is registered
@@ -642,6 +632,24 @@ mod tests {
 
     fn table(codes: HashMap<u16, String>) -> NamespaceTable {
         NamespaceTable::from_code_map(&codes, Default::default())
+    }
+
+    /// An IRI is looked up under the `Sid` the ledger stores it as, the
+    /// table's own split, also where a longer registered prefix matches it.
+    #[test]
+    fn try_encode_iri_encodes_as_the_namespace_table_does() {
+        let namespaces = Arc::new(table(HashMap::from([
+            (100, "http://example.org/".to_string()),
+            (101, "http://example.org/na".to_string()),
+        ])));
+        let compactor = IriCompactor::from_namespaces(Arc::clone(&namespaces));
+        let iri = "http://example.org/name";
+        assert_eq!(compactor.try_encode_iri(iri), Some(Sid::new(100, "name")));
+        assert_eq!(
+            compactor.try_encode_iri(iri),
+            namespaces.encode_iri_strict(iri)
+        );
+        assert_eq!(compactor.try_encode_iri("http://elsewhere.example/x"), None);
     }
 
     fn make_test_namespaces() -> NamespaceTable {

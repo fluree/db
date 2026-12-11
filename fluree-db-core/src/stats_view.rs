@@ -38,18 +38,15 @@ impl StatsIriEncoder {
     }
 
     /// Build an encoder from a namespace table (code -> prefix) and the
-    /// ledger's split mode. Where two codes share a prefix, one of them
-    /// encodes it.
+    /// ledger's split mode, as the ledger's own table reads the same map
+    /// ([`NamespaceTable::from_code_map`]): where two codes share a prefix,
+    /// the lowest encodes it.
     pub fn from_namespace_codes<'a>(
         codes: impl IntoIterator<Item = (&'a u16, &'a String)>,
         split_mode: NsSplitMode,
     ) -> Self {
-        let mut table = NamespaceTable::empty(split_mode);
-        for (&code, prefix) in codes {
-            let _ = table.insert(code, prefix);
-        }
         Self {
-            table: Arc::new(table),
+            table: Arc::new(NamespaceTable::from_code_map(codes, split_mode)),
             overflow_when_full: false,
         }
     }
@@ -742,6 +739,25 @@ impl StatsView {
 mod tests {
     use super::*;
     use crate::index_stats::{ClassStatEntry, PropertyStatEntry};
+
+    /// A code map naming one prefix under two codes keys statistics under
+    /// the lowest, the code the ledger's table encodes the prefix to,
+    /// whichever the map yields first.
+    #[test]
+    fn an_encoder_from_a_code_map_encodes_a_shared_prefix_under_its_lowest_code() {
+        let prefix = "http://example.org/".to_string();
+        let (low, high) = (20u16, 31u16);
+        let iri = "http://example.org/name";
+        for order in [[&low, &high], [&high, &low]] {
+            let codes = order.map(|code| (code, &prefix));
+            let encoder = StatsIriEncoder::from_namespace_codes(codes, NsSplitMode::default());
+            assert_eq!(encoder.encode(iri), Sid::new(low, "name"));
+            assert_eq!(
+                encoder.encode(iri),
+                NamespaceTable::from_code_map(codes, NsSplitMode::default()).encode_iri(iri)
+            );
+        }
+    }
 
     fn entry_with(datatypes: Vec<(u8, u64)>, observed_datatypes: Vec<u8>) -> IndexStats {
         IndexStats {
