@@ -648,6 +648,21 @@ pub async fn first_t_where_graph_registered<C: ContentStore + ?Sized>(
     head_id: &ContentId,
     names_graph: impl Fn(&str) -> bool,
 ) -> Result<GraphRegistrationProbe> {
+    first_t_where_graph_registered_after(store, head_id, names_graph, 0).await
+}
+
+/// [`first_t_where_graph_registered`] over only the commits with
+/// `t > after_t`: a commit at or below `after_t` is neither inspected nor
+/// walked past. An index at `after_t` already records the graphs its
+/// commits registered (`IndexRoot::graph_iris`), so a caller holding one
+/// probes just the commits since — one envelope read per new commit,
+/// not one per commit since genesis.
+pub async fn first_t_where_graph_registered_after<C: ContentStore + ?Sized>(
+    store: &C,
+    head_id: &ContentId,
+    names_graph: impl Fn(&str) -> bool,
+    after_t: i64,
+) -> Result<GraphRegistrationProbe> {
     let mut earliest: Option<i64> = None;
     let mut frontier = vec![head_id.clone()];
     let mut visited = std::collections::HashSet::new();
@@ -657,6 +672,9 @@ pub async fn first_t_where_graph_registered<C: ContentStore + ?Sized>(
             continue;
         }
         let (envelope, version) = load_commit_envelope_with_version(store, &cid).await?;
+        if envelope.t <= after_t {
+            continue;
+        }
         // V3 envelopes (and any pre-v4 format that did not encode
         // `graph_delta`) leave `envelope.graph_delta` empty regardless of
         // what the underlying commit actually registered, so we cannot
