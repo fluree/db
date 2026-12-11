@@ -98,6 +98,7 @@ pub mod temporal;
 pub mod topk;
 pub mod tracking;
 pub mod triple_term;
+pub mod user_graph_names;
 pub mod value;
 pub mod value_counts;
 pub mod value_id;
@@ -263,6 +264,7 @@ pub use tracking::{
     ReasoningIndexTally, ReasoningTally, RuleTally, RulesSourceTally, Tracker, TrackingOptions,
     TrackingTally,
 };
+pub use user_graph_names::{UserGraphName, UserGraphNames};
 pub use value::{
     parse_decimal, parse_decimal_string, parse_double, parse_integer, parse_integer_string,
     FlakeValue, GeoPointBits, TripleTermValue,

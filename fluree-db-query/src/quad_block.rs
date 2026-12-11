@@ -205,12 +205,12 @@ impl QuadBlockOperator {
             ctx.overlay
                 .is_none_or(|o| o.is_effectively_empty() || o.overlay_flake_count(g_id) == Some(0))
         };
-        let graphs = QuadGraphs::new(ctx.single_db_user_graph_iris().into_iter().filter_map(
-            |iri| {
-                let g_id = ctx.single_db_user_graph_id(&iri)?;
-                (store.is_pooled(g_id) && clean(g_id)).then(|| (g_id, ctx.iri_binding(&iri)))
-            },
-        ));
+        let graphs = QuadGraphs::new(
+            ctx.single_db_user_graphs()
+                .into_iter()
+                .filter(|graph| store.is_pooled(graph.g_id) && clean(graph.g_id))
+                .map(|graph| (graph.g_id, graph.binding)),
+        );
         (graphs.len() > 0).then(|| Arc::new(graphs))
     }
 

@@ -151,8 +151,9 @@ pub struct GraphOperator {
 struct GraphWork {
     row_idx: usize,
     graph_iri: Arc<str>,
-    /// The graph variable to bind to `graph_iri` (an enumerated `GRAPH ?g`).
-    bind_graph_var: Option<VarId>,
+    /// The graph variable an enumerated `GRAPH ?g` binds, with the binding
+    /// of `graph_iri`.
+    bind_graph: Option<(VarId, Binding)>,
     /// A data-bound `GRAPH ?g` naming a graph source no query reads as a graph:
     /// a refusal of that class (`QueryError::is_unreadable_graph_source`) while
     /// opening means no rows for this binding, not a failed query.
@@ -286,11 +287,8 @@ impl GraphOperator {
         Ok(count)
     }
 
-    fn skipped(&self, ctx: &ExecutionContext<'_>, iri: &str) -> bool {
-        self.skip.as_ref().is_some_and(|skip| {
-            ctx.single_db_user_graph_id(iri)
-                .is_some_and(|g_id| skip.contains(g_id))
-        })
+    fn skipped(&self, g_id: GraphId) -> bool {
+        self.skip.as_ref().is_some_and(|skip| skip.contains(g_id))
     }
 
     /// The pooled graphs worth visiting for an unbound `?g`: those whose
@@ -357,15 +355,12 @@ impl GraphOperator {
     }
 
     /// Whether the probe ruled out the pooled graph named `iri`.
-    fn pooled_graph_ruled_out(&self, ctx: &ExecutionContext<'_>, iri: &str) -> bool {
+    fn pooled_graph_ruled_out(&self, ctx: &ExecutionContext<'_>, g_id: GraphId) -> bool {
         let Some(Some(hits)) = &self.pooled_hits else {
             return false;
         };
-        let (Some(store), Some(g_id)) = (ctx.binary_store(), ctx.single_db_user_graph_id(iri))
-        else {
-            return false;
-        };
-        store.is_pooled(g_id) && !hits.contains(&g_id)
+        ctx.binary_store()
+            .is_some_and(|store| store.is_pooled(g_id) && !hits.contains(&g_id))
     }
 
     /// Extract a graph IRI from a bound `?g`. Handles the IRI-typed forms a
@@ -428,9 +423,8 @@ impl GraphOperator {
         parent_batch: &Batch,
         row_idx: usize,
         graph_iri: Arc<str>,
-        bind_graph_var: Option<VarId>,
+        bind_graph: Option<(VarId, Binding)>,
     ) -> Result<()> {
-        let bind_graph = bind_graph_var.map(|var| (var, ctx.iri_binding(&graph_iri)));
         // Switch to the named graph context
         let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
         crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
@@ -921,7 +915,7 @@ impl Operator for GraphOperator {
                         &parent_batch,
                         work.row_idx,
                         work.graph_iri,
-                        work.bind_graph_var,
+                        work.bind_graph,
                     )
                     .await;
                 self.parent_batch = Some(parent_batch);
@@ -986,7 +980,7 @@ impl Operator for GraphOperator {
                                 work.push_back(GraphWork {
                                     row_idx,
                                     graph_iri: iri.clone(),
-                                    bind_graph_var: None,
+                                    bind_graph: None,
                                     unreadable_is_empty: false,
                                 });
                             }
@@ -1012,7 +1006,7 @@ impl Operator for GraphOperator {
                                 work.push_back(GraphWork {
                                     row_idx,
                                     graph_iri: iri.clone(),
-                                    bind_graph_var: None,
+                                    bind_graph: None,
                                     unreadable_is_empty: false,
                                 });
                             }
@@ -1033,7 +1027,7 @@ impl Operator for GraphOperator {
                                         work.push_back(GraphWork {
                                             row_idx,
                                             graph_iri: member,
-                                            bind_graph_var: None,
+                                            bind_graph: None,
                                             unreadable_is_empty: false,
                                         });
                                     }
@@ -1065,7 +1059,7 @@ impl Operator for GraphOperator {
                                         work.push_back(GraphWork {
                                             row_idx,
                                             graph_iri: bound_iri,
-                                            bind_graph_var: None,
+                                            bind_graph: None,
                                             // An empty mapping surfaces only when the
                                             // rewrite compiles it, as the work opens.
                                             unreadable_is_empty: is_r2rml_gs,
@@ -1080,8 +1074,8 @@ impl Operator for GraphOperator {
                                 for iri in ds.named_graph_iris() {
                                     work.push_back(GraphWork {
                                         row_idx,
+                                        bind_graph: Some((*var, ctx.iri_binding(&iri))),
                                         graph_iri: iri,
-                                        bind_graph_var: Some(*var),
                                         unreadable_is_empty: false,
                                     });
                                 }
@@ -1098,16 +1092,16 @@ impl Operator for GraphOperator {
                                 if self.pooled_hits.is_none() {
                                     self.pooled_hits = Some(self.probe_pooled_graphs(ctx).await?);
                                 }
-                                for iri in ctx.single_db_user_graph_iris() {
-                                    if self.pooled_graph_ruled_out(ctx, &iri)
-                                        || self.skipped(ctx, &iri)
+                                for graph in ctx.single_db_user_graphs() {
+                                    if self.pooled_graph_ruled_out(ctx, graph.g_id)
+                                        || self.skipped(graph.g_id)
                                     {
                                         continue;
                                     }
                                     work.push_back(GraphWork {
                                         row_idx,
-                                        graph_iri: iri,
-                                        bind_graph_var: Some(*var),
+                                        graph_iri: graph.iri,
+                                        bind_graph: Some((*var, graph.binding)),
                                         unreadable_is_empty: false,
                                     });
                                 }

@@ -635,6 +635,17 @@ pub(crate) fn namespace_code_is_shared(ns_code: u16) -> bool {
     ns_code != fluree_vocab::namespaces::EMPTY && ns_code < fluree_vocab::namespaces::USER_START
 }
 
+/// A user graph an unbound `GRAPH ?g` ranges over on one ledger
+/// ([`ExecutionContext::single_db_user_graphs`]).
+#[derive(Debug, Clone)]
+pub struct UserGraph {
+    pub g_id: GraphId,
+    /// The name that reads the graph back.
+    pub iri: Arc<str>,
+    /// What `?g` binds for this graph ([`ExecutionContext::iri_binding`]).
+    pub binding: crate::binding::Binding,
+}
+
 /// What `GRAPH <iri>` reads in a view of one ledger with no dataset, as of
 /// `t` ([`single_ledger_graph`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1396,11 +1407,17 @@ impl<'a> ExecutionContext<'a> {
     /// table encodes it, and it stays the IRI.
     pub fn iri_binding(&self, iri: &Arc<str>) -> crate::binding::Binding {
         use crate::binding::Binding;
-        if self.is_multi_ledger() || self.dataset.is_some_and(DataSet::spans_multiple_ledgers) {
+        if self.binds_iris_unencoded() {
             Binding::Iri(Arc::clone(iri))
         } else {
             Binding::sid(self.namespaces().encode_iri(iri))
         }
+    }
+
+    /// Whether several ledgers answer the query, so no one table encodes an
+    /// IRI for all of them.
+    fn binds_iris_unencoded(&self) -> bool {
+        self.is_multi_ledger() || self.dataset.is_some_and(DataSet::spans_multiple_ledgers)
     }
 
     /// Check if we're in multi-ledger (dataset) mode.
@@ -1979,20 +1996,38 @@ impl<'a> ExecutionContext<'a> {
     /// its IRI, or `L#<iri>` for a graph registered under the ledger's own
     /// address. Excludes the default and reserved system graphs, and a graph
     /// no name reads back; empty when the query names a dataset.
-    pub fn single_db_user_graph_iris(&self) -> Vec<Arc<str>> {
+    ///
+    /// Each comes with the binding of its name ([`Self::iri_binding`]). The
+    /// snapshot keeps the names and their `Sid`s
+    /// ([`LedgerSnapshot::user_graph_names`]), so listing the graphs encodes
+    /// nothing unless this context reads terms through another table.
+    pub fn single_db_user_graphs(&self) -> Vec<UserGraph> {
         if self.explicit_dataset().is_some() {
             return Vec::new();
         }
+        let names = self.active_snapshot.user_graph_names();
         let registry = &self.active_snapshot.graph_registry;
-        let target = fluree_db_core::TargetLedger::new(&self.active_snapshot.ledger_id, registry);
-        registry
-            .iter_visible_entries(self.to_t)
-            .filter(|(g, _)| *g >= FIRST_USER_GRAPH_ID)
-            .filter_map(|(g, iri)| {
-                target
-                    .enumeration_name(iri, g)
-                    .map(|name| Arc::from(name.as_ref()))
+        let snapshot_encodes = self.namespaces().id() == names.table();
+        names
+            .iter()
+            .filter(|graph| registry.visible_at(graph.g_id, self.to_t))
+            .map(|graph| UserGraph {
+                g_id: graph.g_id,
+                binding: if snapshot_encodes && !self.binds_iris_unencoded() {
+                    crate::binding::Binding::sid(graph.sid.clone())
+                } else {
+                    self.iri_binding(&graph.name)
+                },
+                iri: Arc::clone(&graph.name),
             })
+            .collect()
+    }
+
+    /// The names of [`Self::single_db_user_graphs`].
+    pub fn single_db_user_graph_iris(&self) -> Vec<Arc<str>> {
+        self.single_db_user_graphs()
+            .into_iter()
+            .map(|graph| graph.iri)
             .collect()
     }
 
@@ -2624,6 +2659,52 @@ mod dataset_scope_tests {
     use fluree_db_core::NoOverlay;
 
     const G1: &str = "http://example.org/g1";
+
+    /// A listed user graph carries the binding its name has in this context
+    /// and the id its name resolves to, whether the context reads terms
+    /// through the snapshot's table or through one a write staged on it.
+    #[test]
+    fn a_listed_user_graph_binds_as_its_name_does() {
+        const FRESH: &str = "http://fresh.example/";
+        let mut snapshot = LedgerSnapshot::genesis("test:main");
+        snapshot
+            .graph_registry
+            .apply_delta([G1, "http://fresh.example/g2"]);
+        let vars = VarRegistry::new();
+        let sid_of = |binding: &crate::binding::Binding| match binding {
+            crate::binding::Binding::Sid { sid, .. } => sid.clone(),
+            other => panic!("a graph name on one ledger binds as a Sid, got {other:?}"),
+        };
+        let agrees = |ctx: &ExecutionContext<'_>| {
+            let graphs = ctx.single_db_user_graphs();
+            assert_eq!(graphs.len(), 2);
+            for graph in &graphs {
+                assert_eq!(
+                    sid_of(&graph.binding),
+                    sid_of(&ctx.iri_binding(&graph.iri)),
+                    "{}",
+                    graph.iri
+                );
+                assert_eq!(ctx.single_db_user_graph_id(&graph.iri), Some(graph.g_id));
+            }
+            graphs
+        };
+
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        agrees(&ctx);
+
+        let code = fluree_vocab::namespaces::USER_START + 7;
+        let mut staged = snapshot.namespaces().clone();
+        assert!(staged.insert(code, FRESH).unwrap());
+        let staged_ctx = ExecutionContext::new(&snapshot, &vars).with_namespaces(Arc::new(staged));
+        let graphs = agrees(&staged_ctx);
+        assert!(
+            graphs
+                .iter()
+                .any(|graph| sid_of(&graph.binding) == Sid::new(code, "g2")),
+            "a name in the staged namespace is encoded under it"
+        );
+    }
 
     /// A union default graph is scanned as a dataset but names graphs as a
     /// single ledger does: a named graph resolves through the ledger's

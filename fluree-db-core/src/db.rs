@@ -17,9 +17,10 @@ use crate::range_provider::RangeProvider;
 use crate::schema_hierarchy::SchemaHierarchy;
 use crate::sid::Sid;
 use crate::storage::StorageRead;
+use crate::user_graph_names::UserGraphNames;
 use once_cell::sync::OnceCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// Metadata for creating a database from its index root.
 ///
@@ -147,6 +148,10 @@ pub struct LedgerSnapshot {
     /// without requiring a binary index.
     pub graph_registry: GraphRegistry,
 
+    /// [`Self::user_graph_names`] as last derived, reused while it still
+    /// names this snapshot's graphs.
+    user_graph_names: RwLock<Option<Arc<UserGraphNames>>>,
+
     /// Sticky bit: `true` once any `f:reifies*` flake has ever been
     /// observed in this ledger's history. Carried in `IndexRoot`'s
     /// flag bits, plumbed here, and consulted by the cascade
@@ -198,6 +203,7 @@ impl Clone for LedgerSnapshot {
             string_watermark: self.string_watermark,
             range_provider: self.range_provider.clone(),
             graph_registry: self.graph_registry.clone(),
+            user_graph_names: RwLock::new(self.held_user_graph_names()),
             has_annotations: self.has_annotations,
             needs_link_reindex: self.needs_link_reindex,
             has_list_meta: self.has_list_meta,
@@ -239,6 +245,7 @@ impl LedgerSnapshot {
         let ledger_id = ledger_id.into_ledger_id();
         Self {
             graph_registry: GraphRegistry::new_for_ledger(&ledger_id),
+            user_graph_names: RwLock::default(),
             ledger_id,
             t: 0,
             base_t: 0,
@@ -308,6 +315,7 @@ impl LedgerSnapshot {
             string_watermark: meta.string_watermark,
             range_provider: None,
             graph_registry,
+            user_graph_names: RwLock::default(),
             has_annotations: meta.has_annotations,
             needs_link_reindex: meta.needs_link_reindex,
             has_list_meta: meta.has_list_meta,
@@ -532,6 +540,39 @@ impl LedgerSnapshot {
     /// per-query consumer holds the table without copying it.
     pub fn shared_namespaces(&self) -> Arc<NamespaceTable> {
         Arc::clone(&self.namespaces)
+    }
+
+    /// The names this ledger's user graphs are listed under, each with its
+    /// `Sid` under [`Self::namespaces`].
+    ///
+    /// Derived once and reused for as long as the ledger id, the graph
+    /// registry and the namespace table it was derived from are this
+    /// snapshot's ([`UserGraphNames::names`]); a snapshot that has since
+    /// changed derives it again.
+    pub fn user_graph_names(&self) -> Arc<UserGraphNames> {
+        if let Some(names) = self
+            .held_user_graph_names()
+            .filter(|names| names.names(&self.ledger_id, &self.graph_registry, &self.namespaces))
+        {
+            return names;
+        }
+        let names = Arc::new(UserGraphNames::of(
+            &self.ledger_id,
+            &self.graph_registry,
+            &self.namespaces,
+        ));
+        *self
+            .user_graph_names
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&names));
+        names
+    }
+
+    fn held_user_graph_names(&self) -> Option<Arc<UserGraphNames>> {
+        self.user_graph_names
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Get the ledger's split mode for canonical IRI encoding.
@@ -1448,6 +1489,64 @@ mod tests {
     use super::*;
     use fluree_vocab::namespaces::EMPTY;
     use fluree_vocab::namespaces::OVERFLOW;
+
+    /// A snapshot derives the names of its user graphs once, shares them
+    /// with its clones, and derives them again when its graph registry, its
+    /// namespace table or its ledger id is no longer the one they were
+    /// derived from.
+    #[test]
+    fn user_graph_names_are_derived_once_for_one_state_of_a_snapshot() {
+        const G1: &str = "http://example.org/g1";
+        const G2: &str = "http://example.org/g2";
+        let code = fluree_vocab::namespaces::USER_START + 7;
+        let listed = |snapshot: &LedgerSnapshot| {
+            snapshot
+                .user_graph_names()
+                .iter()
+                .map(|graph| (graph.name.to_string(), graph.sid.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        let mut snapshot = LedgerSnapshot::genesis("test:main");
+        snapshot.graph_registry.apply_delta([G1]);
+        let first = snapshot.user_graph_names();
+        assert!(Arc::ptr_eq(&first, &snapshot.user_graph_names()));
+        assert!(Arc::ptr_eq(&first, &snapshot.clone().user_graph_names()));
+        assert_eq!(
+            listed(&snapshot),
+            [(G1.to_string(), snapshot.namespaces().encode_iri(G1))]
+        );
+
+        // A graph registered through the public registry field.
+        snapshot.graph_registry.apply_delta([G2]);
+        assert_eq!(
+            listed(&snapshot)
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [G1, G2]
+        );
+
+        // A namespace the names fall in: each is encoded under it.
+        let before = listed(&snapshot);
+        assert!(snapshot
+            .insert_namespace_code(code, "http://example.org/".to_string())
+            .unwrap());
+        let after = listed(&snapshot);
+        assert_ne!(before, after);
+        assert_eq!(after[0].1, Sid::new(code, "g1"));
+        assert!(Arc::ptr_eq(
+            &snapshot.user_graph_names(),
+            &snapshot.user_graph_names()
+        ));
+
+        // A branch takes the snapshot under its own ledger id.
+        let held = snapshot.user_graph_names();
+        let mut branch = snapshot.clone();
+        branch.ledger_id = "test:feature".into_ledger_id();
+        assert!(!Arc::ptr_eq(&held, &branch.user_graph_names()));
+        assert!(Arc::ptr_eq(&held, &snapshot.user_graph_names()));
+    }
 
     /// Dropping a graph from a snapshot whose statistics another snapshot
     /// shares leaves that snapshot's statistics as they were, and the other
