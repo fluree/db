@@ -765,7 +765,7 @@ async fn validate_reads_the_sources_too() {
 }
 
 /// A `sh:sparql` constraint reads the IRI of a term whose namespace the
-/// validated write registers.
+/// validated write registers, in its query and in the message it reports.
 #[tokio::test]
 async fn a_sparql_constraint_reads_the_iri_of_a_term_the_write_registers() {
     let shape = in_graph(
@@ -773,7 +773,7 @@ async fn a_sparql_constraint_reads_the_iri_of_a_term_the_write_registers() {
         r#"ex:LinkedShape rdf:type sh:NodeShape ;
                sh:targetClass ex:Linked ;
                sh:sparql ex:linkedFresh .
-           ex:linkedFresh sh:message "link leaves the catalog" ;
+           ex:linkedFresh sh:message "link {?value} leaves the catalog" ;
                sh:select "SELECT $this ?value WHERE { $this <http://example.org/link> ?value . FILTER(STRSTARTS(STR(?value), 'http://fresh.example/')) }" ."#,
     );
     let (fluree, ledger_id) = ledger("it/additional-data/fresh-namespace", &shape, &[], &[]).await;
@@ -785,16 +785,21 @@ async fn a_sparql_constraint_reads_the_iri_of_a_term_the_write_registers() {
     )
     .await
     .expect("a link inside the catalog conforms");
-    assert_violation(
-        write(
-            &fluree,
-            &ledger_id,
-            &in_graph(
-                ORG_A,
-                "ex:l1 a ex:Linked ; ex:link <http://fresh.example/tea> .",
-            ),
-        )
-        .await,
-        "a link into a namespace the write registers",
+    let refused = write(
+        &fluree,
+        &ledger_id,
+        &in_graph(
+            ORG_A,
+            "ex:l1 a ex:Linked ; ex:link <http://fresh.example/tea> .",
+        ),
+    )
+    .await;
+    let reported = refused
+        .as_ref()
+        .map_or_else(ToString::to_string, |()| String::new());
+    assert_violation(refused, "a link into a namespace the write registers");
+    assert!(
+        reported.contains("link http://fresh.example/tea leaves the catalog"),
+        "the message names the link by its IRI: {reported}"
     );
 }
