@@ -143,6 +143,30 @@ pub struct StatsView {
     /// ([`TypesPerSubjectEdge`]). Empty unless the builder attaches the class
     /// tables it is derived from; derived on first read.
     pub types_per_subject_edge: TypesPerSubjectEdge,
+    /// The statistics of each graph a `GRAPH` block can read, for a dataset
+    /// whose graphs come from more than one ledger. The rest of this view
+    /// then describes the dataset's default graph only. `None` everywhere
+    /// else: a single ledger's view describes every graph a query can name.
+    pub graph_scopes: Option<Arc<GraphScopeStats>>,
+}
+
+/// The statistics a dataset's `GRAPH` blocks are estimated from
+/// ([`StatsView::graph_scopes`]). Every view here is keyed in the encoding of
+/// the view that carries it, so a pattern lowered against the dataset's
+/// primary ledger reads them as it reads that ledger's own, and serves
+/// estimates only: none carries a soundness licence.
+#[derive(Debug, Default)]
+pub struct GraphScopeStats {
+    /// The primary ledger's own view: what a group of patterns whose answer
+    /// depends on the order they run in is ordered from.
+    pub primary: Arc<StatsView>,
+    /// Each named member's statistics, under every name `GRAPH <name>` reaches
+    /// it by: those of the ledger it is a graph of, which bound the graph's
+    /// own (a predicate the ledger lacks, the graph lacks too).
+    pub named: HashMap<Arc<str>, Arc<StatsView>>,
+    /// The named members' statistics merged, for `GRAPH ?g`. `None` when some
+    /// member has none that can speak for it, such as a graph source.
+    pub any_named: Option<Arc<StatsView>>,
 }
 
 /// See [`StatsView::value_counts`].

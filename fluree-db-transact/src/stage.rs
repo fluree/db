@@ -2691,6 +2691,41 @@ impl RelationshipEdges {
     }
 }
 
+/// Refuse a `fromNamed` alias that a graph position of the ledger reads as
+/// another listed graph (`{"graph": "http://ex.org/g1", "alias":
+/// "L:main#http://ex.org/g2"}` beside `"http://ex.org/g2"`). Its text differs
+/// from every listed name, so the parser's check passes it, but
+/// `GRAPH <alias>` would read the aliased graph while every other name of the
+/// same graph reads the listed one. An alias naming its own graph, or a graph
+/// outside the list, names one graph and stays.
+fn refuse_alias_naming_another_member(
+    members: &[(String, Option<String>, GraphId)],
+    target: &TargetLedger<'_>,
+) -> Result<()> {
+    for (iri, alias, g_id) in members {
+        let Some(alias) = alias else {
+            continue;
+        };
+        let spelled = match target.graph_position(alias) {
+            GraphPosition::Default => DEFAULT_GRAPH_ID,
+            GraphPosition::Registered { g_id, .. } => g_id,
+            GraphPosition::New(_)
+            | GraphPosition::NotAGraph
+            | GraphPosition::OtherLedgersSystemGraph(_) => continue,
+        };
+        if spelled == *g_id {
+            continue;
+        }
+        if let Some((other, ..)) = members.iter().find(|(_, _, g)| *g == spelled) {
+            return Err(TransactError::Parse(format!(
+                "fromNamed alias \"{alias}\" of <{iri}> is another name of <{other}>, \
+                 which fromNamed also lists; give <{iri}> an alias that names no listed graph"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Stream the WHERE result into `acc`, projecting → materializing encoded
 /// bindings in place → instantiating DELETE templates as retraction intents
 /// → resolving them to retractions of stored facts → pushing into the
@@ -2967,16 +3002,27 @@ async fn stream_where_into_accumulator(
     // a graph named after the alias.
     // (name, g_id, enumerable, canonical IRI), first entry per name wins.
     let mut named: Vec<(Arc<str>, GraphId, bool, Arc<str>)> = Vec::new();
-    let ambient = allowed_named_graphs.is_none();
     if let Some(allowlist) = allowed_named_graphs {
+        let mut members: Vec<(String, Option<String>, GraphId)> = Vec::new();
         for (iri, alias) in allowlist {
-            let Some(g_id) = where_graph(&iri)? else {
-                continue;
-            };
+            if let Some(g_id) = where_graph(&iri)? {
+                members.push((iri, alias, g_id));
+            }
+        }
+        refuse_alias_naming_another_member(
+            &members,
+            &TargetLedger::new(target_ledger, &graph_names),
+        )?;
+        // Two names of one graph (`USING NAMED <g> USING NAMED <L#g>`) are one
+        // member: `GRAPH ?g` lists it once, under the first name, and the
+        // second is one more name of it.
+        let mut listed: HashSet<GraphId> = HashSet::new();
+        for (iri, alias, g_id) in members {
             // Explicitly listed, so enumerable even when reserved.
+            let enumerable = listed.insert(g_id);
             let composite = composite_graph_key(&iri);
             let iri: Arc<str> = iri.into();
-            named.push((iri.clone(), g_id, true, iri.clone()));
+            named.push((iri.clone(), g_id, enumerable, iri.clone()));
             named.push((composite, g_id, false, iri.clone()));
             if let Some(alias) = alias {
                 named.push((alias.into(), g_id, false, iri));
@@ -3046,10 +3092,13 @@ async fn stream_where_into_accumulator(
             runtime_dataset.with_named_graph_alias(name, make_graph_ref(g_id))
         };
     }
-    if ambient {
-        // `GRAPH <iri>` in the ambient WHERE reads what the ledger's
-        // graph-position table reads for `iri`, the table its templates write
-        // through: one lookup per name the dataset holds no key for.
+    // `GRAPH <iri>` in the WHERE reads what the ledger's graph-position table
+    // reads for `iri`, the table its templates write through, when the
+    // dataset holds that graph: every graph of the ambient graph store, or the
+    // `USING NAMED` / `fromNamed` graphs, whichever spelling named them
+    // (`L#<g>` and `<g>`, `L` and `L:main`). A graph outside a restricted
+    // dataset stays outside it: `name_of_graph` holds only the graphs above.
+    {
         let graph_names = &graph_names;
         runtime_dataset = runtime_dataset.with_name_resolver(move |name: &str| {
             match TargetLedger::new(target_ledger, graph_names).graph_position(name) {
@@ -3061,6 +3110,13 @@ async fn stream_where_into_accumulator(
             }
         });
     }
+    // Each `GRAPH <name>` the WHERE spells reads its graph by the key the
+    // dataset holds it under, resolved here once rather than at every lookup.
+    fluree_db_query::ir::rename_pattern_graphs(&mut query_patterns, &mut |name| {
+        runtime_dataset
+            .member_name(name)
+            .filter(|member| member.as_ref() != name)
+    });
     // A DELETE WHERE's collections alone read compact lists as RDF, and the
     // lists they match are deleted whole (`crate::matched_lists::MatchedLists`).
     // A ledger of RDF lists stores the cells they match.

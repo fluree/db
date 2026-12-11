@@ -967,6 +967,13 @@ impl Operator for GraphOperator {
                 }
             }
 
+            // A concrete graph is a dataset member, or not, for every row alike:
+            // look it up once per batch.
+            let iri_in_dataset = match (&graph_name, ctx.explicit_dataset()) {
+                (GraphName::Iri(iri), Some(ds)) => ds.has_named_graph(iri),
+                _ => false,
+            };
+
             // Queue each parent row's executions (run one at a time, streaming).
             let mut work: std::collections::VecDeque<GraphWork> = std::collections::VecDeque::new();
             for row_idx in 0..parent_batch.len() {
@@ -974,8 +981,8 @@ impl Operator for GraphOperator {
                     GraphName::Iri(iri) => {
                         // Concrete graph: run inner patterns in that graph
                         // If graph doesn't exist in dataset → empty result
-                        if let Some(ds) = ctx.explicit_dataset() {
-                            if ds.has_named_graph(iri) {
+                        if ctx.explicit_dataset().is_some() {
+                            if iri_in_dataset {
                                 work.push_back(GraphWork {
                                     row_idx,
                                     graph_iri: iri.clone(),
@@ -1017,12 +1024,15 @@ impl Operator for GraphOperator {
                             if let Some(bound_iri) =
                                 Self::extract_graph_iri_from_binding(ctx, binding)?
                             {
-                                // ?g already bound: use only that graph
+                                // ?g already bound: use only that graph, read by
+                                // its member's own name, which another spelling
+                                // of that name resolves to once here rather than
+                                // at every scan inside.
                                 if let Some(ds) = ctx.explicit_dataset() {
-                                    if ds.has_named_graph(&bound_iri) {
+                                    if let Some(member) = ds.member_name(&bound_iri) {
                                         work.push_back(GraphWork {
                                             row_idx,
-                                            graph_iri: bound_iri,
+                                            graph_iri: member,
                                             bind_graph_var: None,
                                             unreadable_is_empty: false,
                                         });

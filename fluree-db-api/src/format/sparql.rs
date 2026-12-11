@@ -23,7 +23,7 @@ use super::config::FormatterConfig;
 use super::datatype::may_omit_datatype;
 use super::iri::{IriCompactor, NodeRef};
 use super::json_write::push_json_string;
-use super::{materialize, FormatError, Result};
+use super::{materialize, ByteLimit, FormatError, Result};
 use crate::QueryResult;
 use fluree_db_core::FlakeValue;
 use fluree_db_query::binding::Binding;
@@ -139,6 +139,7 @@ pub fn format_string(
     result: &QueryResult,
     compactor: &IriCompactor,
     _config: &FormatterConfig,
+    limit: ByteLimit,
 ) -> Result<String> {
     debug_assert!(
         !result.output.is_select_one(),
@@ -152,7 +153,7 @@ pub fn format_string(
         .saturating_mul(head_vars.len().max(1))
         .saturating_mul(64)
         .saturating_add(64);
-    let mut out = String::with_capacity(est);
+    let mut out = String::with_capacity(limit.capacity(est));
 
     out.push_str("{\"head\":{\"vars\":[");
     for (i, name) in vars.iter().enumerate() {
@@ -193,10 +194,12 @@ pub fn format_string(
                 }
             }
             out.push('}');
+            limit.check(out.len())?;
         }
     }
 
     out.push_str("]}}");
+    limit.check(out.len())?;
     Ok(out)
 }
 
@@ -843,7 +846,13 @@ mod tests {
     fn assert_parity(result: &QueryResult, compactor: &IriCompactor) {
         let dom = format(result, compactor, &FormatterConfig::sparql_json()).unwrap();
         let want = serde_json::to_string(&dom).unwrap();
-        let got = format_string(result, compactor, &FormatterConfig::sparql_json()).unwrap();
+        let got = format_string(
+            result,
+            compactor,
+            &FormatterConfig::sparql_json(),
+            ByteLimit::NONE,
+        )
+        .unwrap();
         assert_eq!(got, want, "streaming SPARQL JSON diverged from DOM");
     }
 
@@ -1007,7 +1016,7 @@ mod tests {
             );
             let config = FormatterConfig::sparql_json();
             assert!(format(&r, &c, &config).is_err());
-            assert!(format_string(&r, &c, &config).is_err());
+            assert!(format_string(&r, &c, &config, ByteLimit::NONE).is_err());
             let (vars, head_vars) = compute_head(&r);
             let mut out = String::new();
             assert!(
@@ -1111,7 +1120,8 @@ mod tests {
 
         let dom = serde_json::to_string(&format(&r, &c, &FormatterConfig::sparql_json()).unwrap())
             .unwrap();
-        let streamed = format_string(&r, &c, &FormatterConfig::sparql_json()).unwrap();
+        let streamed =
+            format_string(&r, &c, &FormatterConfig::sparql_json(), ByteLimit::NONE).unwrap();
         assert_eq!(dom, streamed, "DOM and streaming must agree");
 
         for want in [
@@ -1166,7 +1176,8 @@ mod tests {
         );
 
         let dom = format(&r, &c, &FormatterConfig::sparql_json()).unwrap();
-        let streamed = format_string(&r, &c, &FormatterConfig::sparql_json()).unwrap();
+        let streamed =
+            format_string(&r, &c, &FormatterConfig::sparql_json(), ByteLimit::NONE).unwrap();
         assert_eq!(serde_json::to_string(&dom).unwrap(), streamed);
 
         let row = &dom["results"]["bindings"][0];
@@ -1258,7 +1269,13 @@ mod tests {
             )]],
         );
         assert_parity(&r, &compactor);
-        let out = format_string(&r, &compactor, &FormatterConfig::sparql_json()).unwrap();
+        let out = format_string(
+            &r,
+            &compactor,
+            &FormatterConfig::sparql_json(),
+            ByteLimit::NONE,
+        )
+        .unwrap();
         assert!(out.contains(r#""value":"1.0E6""#), "{out}");
     }
 }
