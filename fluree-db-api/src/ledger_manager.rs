@@ -4021,6 +4021,19 @@ impl LedgerManager {
             .map_or(Line::UNCACHED, |handle| handle.line())
     }
 
+    /// Wait for a load of `ledger_id` in flight, if any: it may have read the
+    /// nameservice before a commit that has since returned.
+    pub(crate) async fn join_load(&self, ledger_id: &LedgerId) -> Result<()> {
+        let loading = matches!(
+            self.entries.read().await.get(ledger_id),
+            Some(LoadState::Loading { .. })
+        );
+        if loading {
+            self.get_or_load(ledger_id).await?;
+        }
+        Ok(())
+    }
+
     /// Returns the cached ledger's current `t`, or `None` if not cached.
     pub async fn current_t(&self, ledger_id: &LedgerId) -> Option<i64> {
         // Clone the handle out and drop the `entries` read guard BEFORE locking
