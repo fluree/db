@@ -246,6 +246,46 @@ where
     ))
 }
 
+/// Wait on a synchronous single-flight (moka `get_with`/`try_get_with`,
+/// `OnceCell::get_or_try_init`, `OnceLock::get_or_init`) in a Tokio blocking
+/// region when on a multi-thread runtime.
+///
+/// A single-flight wait is **synchronous**: when N callers contend on one key
+/// or cell, one runs the initializer and the other N-1 **block the calling
+/// thread** until it finishes. The leader's load can need runtime tasks to run
+/// (a CAS fetch through [`run_sync_on_runtime`]), and a waiter that parks its
+/// worker outright can starve them two ways:
+///
+/// - On a small (e.g. AWS Lambda 2-worker) runtime the waiters park every
+///   worker, leaving nothing to drive the IO reactor (one envelope's
+///   sub-queries, contending the same cold dict/column key, burn the
+///   container).
+/// - A parked worker keeps the task in its LIFO slot, which no other worker
+///   can steal. When that task is one the leader's fetch needs, the fetch
+///   never completes, however many workers are idle.
+///
+/// Either way the key or cell stays locked forever: a hard, permanent wedge.
+/// `block_in_place` converts the waiting worker: Tokio promotes a replacement
+/// that keeps the reactor live, and the LIFO slot's task moves to the
+/// stealable queue.
+///
+/// Callers MUST peek first (non-blocking `get`) and only enter this region on
+/// a miss, so hits never pay the conversion cost (every scan and dictionary
+/// lookup flows through these waits).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+/// wasm32 is single-threaded: there is no worker to convert, run inline.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 // ============================================================================
 // Per-graph V3 index data
 // ============================================================================
@@ -924,9 +964,17 @@ impl BinaryIndexStore {
         decode: impl FnOnce() -> Option<Arc<ValueCountsByPredicate>>,
     ) -> Option<Arc<ValueCountsByPredicate>> {
         let mut decode = Some(decode);
-        let (cached_root, counts) = self
-            .value_counts
-            .get_or_init(|| (root.clone(), (decode.take().expect("decoded once"))()));
+        // The decode reads the string dictionary, whose cold packs load
+        // remotely: a caller waiting on another's decode parks outside the
+        // worker, as `PackHandle::ensure_loaded` does (see
+        // `in_blocking_region`). The peek keeps a decoded root off it.
+        let (cached_root, counts) = match self.value_counts.get() {
+            Some(held) => held,
+            None => in_blocking_region(|| {
+                self.value_counts
+                    .get_or_init(|| (root.clone(), (decode.take().expect("decoded once"))()))
+            }),
+        };
         if cached_root == root {
             return counts.clone();
         }
@@ -3245,7 +3293,7 @@ impl BinaryIndexStore {
         // `PackHandle::ensure_loaded` does: the build loads shards remotely,
         // and a parked worker strands its LIFO task, which those loads may
         // need. `built_vector_identity` above is the non-blocking peek.
-        let identity = crate::read::leaflet_cache::in_blocking_region(|| {
+        let identity = in_blocking_region(|| {
             cell.get_or_try_init(|| {
                 #[cfg(test)]
                 self.identity_builds
@@ -5821,6 +5869,141 @@ impl super::leaf_access::RangeReadFetcher for LocalSourceFetcher {
 pub(crate) mod tests {
     use super::*;
 
+    /// The gate on a single-flight load that cannot finish until another
+    /// task runs: the leader's load [`passes`](Self::pass) it, and the
+    /// helper of [`lead_and_wait_beside_a_lifo_task`] opens it.
+    #[derive(Debug, Default)]
+    pub(crate) struct Gate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        /// Report that the load started, then wait to be let through.
+        pub(crate) async fn pass(&self) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    /// A remote content store whose every `get` passes `gate` first. It holds
+    /// nothing locally, so each read is a remote fetch.
+    #[derive(Debug, Default)]
+    pub(crate) struct GatedStore {
+        pub(crate) inner: fluree_db_core::MemoryContentStore,
+        pub(crate) gate: Arc<Gate>,
+    }
+
+    #[async_trait::async_trait]
+    impl fluree_db_core::ContentStore for GatedStore {
+        async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
+            self.inner.has(id).await
+        }
+        async fn get(&self, id: &ContentId) -> fluree_db_core::Result<ContentBytes> {
+            self.gate.pass().await;
+            self.inner.get(id).await
+        }
+        async fn put(
+            &self,
+            kind: fluree_db_core::ContentKind,
+            bytes: &[u8],
+        ) -> fluree_db_core::Result<ContentId> {
+            self.inner.put(kind, bytes).await
+        }
+        async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
+            self.inner.put_with_id(id, bytes).await
+        }
+        async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+            self.inner.release(id).await
+        }
+        fn get_local(&self, _id: &ContentId) -> fluree_db_core::Result<Option<ContentBytes>> {
+            Ok(None)
+        }
+    }
+
+    /// Regression harness for a waiter on a single-flight load stranding
+    /// its worker's LIFO task. `lead` and `wait` are first calls on one cold
+    /// cell whose load passes `gate`. On a 2-worker runtime, `lead` starts
+    /// the load; then `wait` wakes the helper that opens `gate`, landing it
+    /// in its own worker's LIFO slot, and blocks on the same cell before
+    /// yielding. A waiter that parks its worker outright leaves the helper
+    /// unstealable: the load never finishes, both calls hang, and the other
+    /// worker sits idle. Returns both calls' results; a watchdog turns a
+    /// hang into a failure.
+    pub(crate) fn lead_and_wait_beside_a_lifo_task<T: Send + 'static>(
+        gate: Arc<Gate>,
+        lead: impl FnOnce() -> T + Send + 'static,
+        wait: impl FnOnce() -> T + Send + 'static,
+    ) -> (T, T) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let found = rt.block_on(async move {
+                let (wake, mut woken) = tokio::sync::mpsc::unbounded_channel::<()>();
+                let helper = {
+                    let gate = Arc::clone(&gate);
+                    tokio::spawn(async move {
+                        woken.recv().await;
+                        gate.release.notify_one();
+                    })
+                };
+                // Let the helper reach its `recv` first, so the wake below
+                // is what schedules it.
+                tokio::task::yield_now().await;
+                let leader = tokio::spawn(async move { lead() });
+                gate.started.notified().await;
+                let waiter = tokio::spawn(async move {
+                    wake.send(()).unwrap();
+                    wait()
+                });
+                let (a, b, _) = tokio::join!(leader, waiter, helper);
+                (a.unwrap(), b.unwrap())
+            });
+            let _ = tx.send(found);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "a waiter on a single-flight load stranded its worker's LIFO task, \
+                     and the leader's load never finished (regression)"
+                )
+            })
+    }
+
+    /// A caller waiting on another's decode of the value tables leaves the
+    /// task in its worker's LIFO slot free to run, when the decode's
+    /// dictionary reads need it (see [`lead_and_wait_beside_a_lifo_task`]).
+    #[test]
+    fn a_waiter_on_the_value_table_decode_does_not_strand_its_workers_lifo_task() {
+        use fluree_db_core::ContentKind;
+        let store = Arc::new(BinaryIndexStore::empty());
+        let root = ContentId::new(ContentKind::IndexRoot, b"root-a");
+        let gate = Arc::new(Gate::default());
+        let leader = {
+            let (store, root, gate) = (Arc::clone(&store), root.clone(), Arc::clone(&gate));
+            move || {
+                store.decoded_value_counts(&root, || {
+                    run_sync_on_runtime(async move {
+                        gate.pass().await;
+                        Ok(())
+                    })
+                    .ok()
+                    .map(|()| Arc::new(ValueCountsByPredicate::new()))
+                })
+            }
+        };
+        let waiter = {
+            let store = Arc::clone(&store);
+            move || store.decoded_value_counts(&root, || panic!("decoded twice"))
+        };
+        let (a, b) = lead_and_wait_beside_a_lifo_task(gate, leader, waiter);
+        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+    }
+
     /// A store decodes its root's value tables once, and another root's
     /// each time without keeping them.
     #[test]
@@ -6095,6 +6278,44 @@ pub(crate) mod tests {
         );
         assert!(tables.iter().all(|t| Arc::ptr_eq(t, &tables[0])));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A caller waiting on another's build of an identity table leaves the
+    /// task in its worker's LIFO slot free to run, when the build's remote
+    /// shard reads need it (see [`lead_and_wait_beside_a_lifo_task`]).
+    #[test]
+    fn a_waiter_on_an_identity_table_build_does_not_strand_its_workers_lifo_task() {
+        let cs = Arc::new(GatedStore::default());
+        let shards = vec![vec![vec![1.0, 0.0], vec![0.5, 0.5]]];
+        let cache = Arc::new(LeafletCache::with_max_bytes(10 * 1024 * 1024));
+        let (arena, _) = vector_arena_in(
+            Arc::clone(&cs) as Arc<dyn fluree_db_core::ContentStore>,
+            2,
+            2,
+            &shards,
+            cache,
+        );
+        let store = Arc::new(store_with_vector_arenas(vec![(0, 7, arena)]));
+        let build = |store: Arc<BinaryIndexStore>| {
+            move || {
+                store
+                    .vector_identity(0, 7, &fluree_db_core::QueryCancellation::disabled())
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let (a, b) = lead_and_wait_beside_a_lifo_task(
+            Arc::clone(&cs.gate),
+            build(Arc::clone(&store)),
+            build(Arc::clone(&store)),
+        );
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(
+            store
+                .identity_builds
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     /// With the identity table built, keying a vector reads no shard: every

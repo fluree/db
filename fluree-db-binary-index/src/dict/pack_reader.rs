@@ -301,7 +301,7 @@ impl PackHandle {
                 // good, however many workers are idle. `block_in_place` moves
                 // the slot's task to the stealable queue and hands the
                 // worker's queues to another thread.
-                let lazy = crate::read::leaflet_cache::in_blocking_region(|| {
+                let lazy = crate::read::binary_index_store::in_blocking_region(|| {
                     loaded.get_or_try_init(|| {
                         fetch_and_load(self.first_id, self.last_id, pack_cid, ctx)
                     })
@@ -690,10 +690,10 @@ fn validate_pack_routing(packs: &[Arc<PackHandle>]) -> io::Result<()> {
 
 /// Fetch a pack from CAS, write to cache, mmap, parse, and validate.
 ///
-/// Uses `thread::spawn` + `Handle::block_on` to bridge the sync lookup API
-/// with the async `ContentStore::get`. This pattern works on both single-thread
-/// and multi-thread Tokio runtimes (unlike `block_in_place` which requires
-/// multi-thread).
+/// A remote fetch bridges the sync lookup to the async `ContentStore::get`
+/// through `run_sync_on_runtime`, on any runtime flavor. It runs as the pack
+/// cell's single-flight initializer (`PackHandle::ensure_loaded`), whose
+/// waiters wait in `in_blocking_region`.
 fn fetch_and_load(
     expected_first_id: u64,
     expected_last_id: u64,
@@ -1146,150 +1146,44 @@ mod tests {
         // Cleanup.
     }
 
-    /// Regression guard: a caller waiting on another's lazy pack load must
-    /// not strand the task in its worker's LIFO slot. Here the leader's fetch
-    /// can only complete once a helper task runs, and the waiter wakes that
-    /// helper (so it lands in the waiter's LIFO slot) just before it blocks
-    /// on the same cold pack. A waiter that parks its worker outright leaves
-    /// the helper unstealable: the fetch never completes, both lookups hang,
-    /// and the other worker sits idle. Watchdog'd so a regression fails
-    /// instead of hanging.
+    /// A caller waiting on another's lazy pack load leaves the task in its
+    /// worker's LIFO slot free to run, when the leader's fetch needs it (see
+    /// `binary_index_store::tests::lead_and_wait_beside_a_lifo_task`).
     #[test]
     fn a_waiter_on_a_lazy_pack_load_does_not_strand_its_workers_lifo_task() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        /// A remote store whose `get` reports that it started, then waits for
-        /// a release: the fetch's dependence on another task.
-        #[derive(Debug)]
-        struct GatedStore {
-            inner: MemoryContentStore,
-            started: tokio::sync::Notify,
-            release: tokio::sync::Notify,
-        }
-
-        #[async_trait::async_trait]
-        impl ContentStore for GatedStore {
-            async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
-                self.inner.has(id).await
-            }
-            async fn get(
-                &self,
-                id: &ContentId,
-            ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
-                self.started.notify_one();
-                self.release.notified().await;
-                self.inner.get(id).await
-            }
-            async fn put(
-                &self,
-                kind: ContentKind,
-                bytes: &[u8],
-            ) -> fluree_db_core::Result<ContentId> {
-                self.inner.put(kind, bytes).await
-            }
-            async fn put_with_id(
-                &self,
-                id: &ContentId,
-                bytes: &[u8],
-            ) -> fluree_db_core::Result<()> {
-                self.inner.put_with_id(id, bytes).await
-            }
-            async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
-                self.inner.release(id).await
-            }
-            fn get_local(
-                &self,
-                _id: &ContentId,
-            ) -> fluree_db_core::Result<Option<fluree_db_core::ContentBytes>> {
-                Ok(None)
-            }
-        }
-
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
+        use crate::read::binary_index_store::tests::{
+            lead_and_wait_beside_a_lifo_task, GatedStore,
+        };
+        let cs = Arc::new(GatedStore::default());
+        let reader = futures::executor::block_on(async {
+            let cid = cs
+                .put(
+                    ContentKind::DictBlob {
+                        dict: DictKind::StringForward,
+                    },
+                    &make_pack_bytes(0, 50),
+                )
+                .await
                 .unwrap();
-            let found = rt.block_on(async {
-                let cs = Arc::new(GatedStore {
-                    inner: MemoryContentStore::new(),
-                    started: tokio::sync::Notify::new(),
-                    release: tokio::sync::Notify::new(),
-                });
-                let cid = cs
-                    .put(
-                        ContentKind::DictBlob {
-                            dict: DictKind::StringForward,
-                        },
-                        &make_pack_bytes(0, 50),
-                    )
-                    .await
-                    .unwrap();
-                let refs = [PackBranchEntry {
-                    first_id: 0,
-                    last_id: 49,
-                    pack_cid: cid,
-                }];
-                let reader = Arc::new(
-                    ForwardPackReader::from_pack_refs(
-                        Arc::clone(&cs) as Arc<dyn ContentStore>,
-                        &refs,
-                        KIND_STRING_FWD,
-                        0,
-                    )
-                    .await
-                    .unwrap(),
-                );
-
-                // The helper the leader's fetch depends on: it releases the
-                // fetch once woken.
-                let (wake, mut woken) = tokio::sync::mpsc::unbounded_channel::<()>();
-                let helper = {
-                    let cs = Arc::clone(&cs);
-                    tokio::spawn(async move {
-                        woken.recv().await;
-                        cs.release.notify_one();
-                    })
-                };
-                // Let the helper reach its `recv` first, so the wake below is
-                // what schedules it.
-                tokio::task::yield_now().await;
-
-                // The leader: takes the cell and starts the gated fetch.
-                let leader = {
-                    let reader = Arc::clone(&reader);
-                    tokio::spawn(async move { reader.forward_lookup_str(7).unwrap() })
-                };
-                cs.started.notified().await;
-
-                // The waiter: wakes the helper into its own LIFO slot, then
-                // blocks on the same cold pack before yielding.
-                let waiter = {
-                    let reader = Arc::clone(&reader);
-                    tokio::spawn(async move {
-                        wake.send(()).unwrap();
-                        reader.forward_lookup_str(9).unwrap()
-                    })
-                };
-                let (a, b, _) = tokio::join!(leader, waiter, helper);
-                (a.unwrap(), b.unwrap())
-            });
-            let _ = tx.send(found);
-        });
-
-        match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(found) => assert_eq!(
-                found,
-                (Some("val_7".to_string()), Some("val_9".to_string()))
-            ),
-            Err(_) => panic!(
-                "a waiter on a lazy pack load stranded its worker's LIFO task, and \
-                 the leader's fetch never completed (regression)"
-            ),
-        }
+            let refs = [PackBranchEntry {
+                first_id: 0,
+                last_id: 49,
+                pack_cid: cid,
+            }];
+            let cs = Arc::clone(&cs) as Arc<dyn ContentStore>;
+            ForwardPackReader::from_pack_refs(cs, &refs, KIND_STRING_FWD, 0).await
+        })
+        .map(Arc::new)
+        .unwrap();
+        let lookup = |id: u64| {
+            let reader = Arc::clone(&reader);
+            move || reader.forward_lookup_str(id).unwrap()
+        };
+        let found = lead_and_wait_beside_a_lifo_task(Arc::clone(&cs.gate), lookup(7), lookup(9));
+        assert_eq!(
+            found,
+            (Some("val_7".to_string()), Some("val_9".to_string()))
+        );
     }
 
     /// A reload of a routing table that still names a pack must share the
