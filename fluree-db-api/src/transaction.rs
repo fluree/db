@@ -722,3 +722,84 @@ async fn stage_all(
     }
     Ok(stager)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FlureeBuilder;
+    use fluree_db_core::dict_novelty::DictNovelty;
+    use std::sync::Arc;
+
+    /// Whether `dict` is `base`, or a layer over it.
+    fn layered_on(mut dict: &Arc<DictNovelty>, base: &Arc<DictNovelty>) -> bool {
+        loop {
+            if Arc::ptr_eq(dict, base) {
+                return true;
+            }
+            match dict.parent() {
+                Some(parent) => dict = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// A request staged in a transaction reads the dictionary of the
+    /// unindexed commits through a layer, not a copy of it: a copy costs
+    /// every request time in proportion to all the unindexed data, not to
+    /// the request. And the layer serves the next request's WHERE: it finds
+    /// the subjects the one before introduced.
+    #[tokio::test]
+    async fn staged_requests_layer_the_dictionary_rather_than_copy_it() {
+        let ledger = "unit/txn-dict-layer:main";
+        let fluree = FlureeBuilder::memory().build_memory();
+        fluree.create_ledger(ledger).await.unwrap();
+        fluree
+            .graph(ledger)
+            .transact()
+            .sparql_update("INSERT DATA { <http://ex.org/a> <http://ex.org/n> \"a\" }")
+            .commit()
+            .await
+            .unwrap();
+
+        let mut txn = fluree
+            .begin_transaction(ledger, TransactionOptions::default())
+            .await
+            .unwrap();
+        let base = Arc::clone(&txn.base.dict_novelty);
+        for (s, n) in [("b", "1"), ("c", "2")] {
+            let request = format!(
+                "DELETE {{ <http://ex.org/a> <http://ex.org/n> ?o }} INSERT {{ <http://ex.org/a> <http://ex.org/n> \"{n}\" }} \
+                 WHERE {{ <http://ex.org/a> <http://ex.org/n> ?o }} ; \
+                 INSERT DATA {{ <http://ex.org/{s}> <http://ex.org/next> <http://ex.org/a> }}"
+            );
+            txn.stage(TxnOperation::SparqlUpdate(request, None))
+                .await
+                .unwrap();
+            assert!(
+                layered_on(&txn.stager.state().dict_novelty, &base),
+                "staging copied the dictionary"
+            );
+        }
+        // The second request's WHERE matched the value the first wrote.
+        txn.stage(TxnOperation::SparqlUpdate(
+            "INSERT { <http://ex.org/d> <http://ex.org/saw> ?o } WHERE { <http://ex.org/b> <http://ex.org/next> ?o }".into(),
+            None,
+        ))
+        .await
+        .unwrap();
+        txn.commit(Default::default()).await.unwrap();
+
+        let db = fluree.db(ledger).await.unwrap();
+        let rows = fluree
+            .query(
+                &db,
+                "SELECT ?n ?o WHERE { <http://ex.org/a> <http://ex.org/n> ?n . <http://ex.org/d> <http://ex.org/saw> ?o }",
+            )
+            .await
+            .unwrap()
+            .to_jsonld_async(db.as_graph_db_ref())
+            .await
+            .unwrap();
+        assert_eq!(rows, serde_json::json!([["2", "http://ex.org/a"]]));
+    }
+}
