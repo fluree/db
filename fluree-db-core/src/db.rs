@@ -622,6 +622,40 @@ impl LedgerSnapshot {
         holds_own
     }
 
+    /// This snapshot as a write in flight reads it: reading namespaces
+    /// through `staged`, the table the write's flakes are encoded against
+    /// (this snapshot's, plus the namespaces the write registers). Every term
+    /// the write's staged flakes carry then decodes and encodes through the
+    /// result, so whatever reads the staged view through it (SHACL, a
+    /// constraint or policy query, a report) names the write's terms as the
+    /// write does.
+    ///
+    /// Borrowed, and free, when `staged` is this snapshot's own table: the
+    /// write registers no namespace. Otherwise a clone for the read only,
+    /// sharing `staged`'s entries rather than copying them; the snapshot the
+    /// write commits onto is not touched.
+    ///
+    /// # Errors
+    ///
+    /// `staged` lacks an entry of this snapshot's, or names one otherwise:
+    /// it is not a table this snapshot's flakes can be read through.
+    pub fn with_uncommitted_namespaces<'a>(
+        &'a self,
+        staged: &NamespaceTable,
+    ) -> Result<std::borrow::Cow<'a, LedgerSnapshot>> {
+        if staged.id() == self.namespaces.id() {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let mut read = self.clone();
+        if !read.share_namespaces(&Arc::new(staged.clone())) {
+            return Err(Error::invalid_index(
+                "a staged namespace table must hold every namespace of the snapshot it stages on"
+                    .to_string(),
+            ));
+        }
+        Ok(std::borrow::Cow::Owned(read))
+    }
+
     /// Insert a namespace code if not already present.
     ///
     /// Keeps the reverse map in sync. Returns `Ok(true)` if the entry was new,
@@ -1962,5 +1996,46 @@ mod tests {
             &roomy.with_canonical_predicate_keys(Arc::clone(&imported_only)),
             &imported_only
         ));
+    }
+
+    /// A snapshot read through a write's staged table names the write's
+    /// namespaces in the read only, borrows when the table is its own, and
+    /// refuses a table that is not a superset of its own.
+    #[test]
+    fn with_uncommitted_namespaces_reads_through_the_staged_table() {
+        const FRESH: &str = "http://fresh.example/";
+        let code = fluree_vocab::namespaces::USER_START + 7;
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let term = Sid::new(code, "x");
+
+        let own = snapshot
+            .with_uncommitted_namespaces(snapshot.namespaces())
+            .unwrap();
+        assert!(matches!(own, std::borrow::Cow::Borrowed(_)));
+
+        let mut staged = snapshot.namespaces().clone();
+        assert!(staged.insert(code, FRESH).unwrap());
+        let read = snapshot.with_uncommitted_namespaces(&staged).unwrap();
+        assert!(matches!(read, std::borrow::Cow::Owned(_)));
+        assert_eq!(
+            read.decode_sid(&term).as_deref(),
+            Some("http://fresh.example/x")
+        );
+        assert_eq!(
+            read.encode_iri_strict("http://fresh.example/x"),
+            Some(term.clone())
+        );
+        assert_eq!(
+            snapshot.decode_sid(&term),
+            None,
+            "the snapshot itself is untouched"
+        );
+
+        let mut other = NamespaceTable::empty(snapshot.ns_split_mode());
+        other.insert(code, FRESH).unwrap();
+        assert!(
+            snapshot.with_uncommitted_namespaces(&other).is_err(),
+            "a table lacking the snapshot's own entries is refused"
+        );
     }
 }
