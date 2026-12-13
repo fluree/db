@@ -222,18 +222,14 @@ impl TermComponentsOperator {
                 let Some(store) = &self.store else {
                     return Ok(None);
                 };
-                let key = crate::binary_scan::term_key_for_handle(
-                    o_key,
-                    store,
-                    ctx.dict_novelty.as_ref(),
-                )
-                .map_err(|e| QueryError::from_io("resolve_term_key", e))?;
+                let key = crate::binary_scan::term_key_for_handle(o_key, store, ctx.dict_novelty())
+                    .map_err(|e| QueryError::from_io("resolve_term_key", e))?;
                 // A provisional handle whose components no dictionary
                 // encodes is offered as its novelty term.
                 let candidate = match key {
                     Some(key) => Candidate::Encoded { handle: o_key, key },
                     None => match novelty_term_index(o_key)
-                        .zip(ctx.dict_novelty.as_ref())
+                        .zip(ctx.dict_novelty())
                         .and_then(|(index, dn)| dn.terms.resolve(index))
                     {
                         Some(term) => Candidate::Materialized(Box::new(term.clone())),
@@ -381,7 +377,7 @@ impl TermComponentsOperator {
     /// predicate, and those nested in them. The relation may offer a term no
     /// asserted flake still holds; the pattern binding the term joins it out.
     fn collect_novelty_terms(&self, ctx: &ExecutionContext<'_>) -> Result<Vec<NoveltyTerm>> {
-        let dict_novelty = ctx.dict_novelty.as_ref();
+        let dict_novelty = ctx.dict_novelty();
         let mut seen: HashSet<TripleTermValue> = HashSet::new();
         match dict_novelty.filter(|dn| dn.is_initialized()) {
             Some(dn) => seen.extend(dn.terms.iter().map(|(_, term)| term.clone())),
@@ -466,7 +462,7 @@ impl TermComponentsOperator {
         store: &BinaryIndexStore,
         ctx: &ExecutionContext<'_>,
     ) -> std::io::Result<Option<EncodedConstants>> {
-        let dict_novelty = ctx.dict_novelty.as_ref();
+        let dict_novelty = ctx.dict_novelty();
         let s_id = match &self.pattern.subject {
             Component::Node(sid) => {
                 match missing(crate::binary_scan::resolve_subject_v3(
@@ -762,7 +758,7 @@ fn object_key(
                 &dt,
                 lang,
                 store,
-                ctx.dict_novelty.as_ref(),
+                ctx.dict_novelty(),
             ))
             .map_err(|e| QueryError::from_io("term components: object", e))?;
             Ok(Some(key.map(|(ot, k)| (ot.as_u16(), k)).ok_or(())))
@@ -789,7 +785,7 @@ fn subject_id(
         }
         _ => return Ok(None),
     };
-    match crate::binary_scan::resolve_subject_v3(&sid, store, ctx.dict_novelty.as_ref()) {
+    match crate::binary_scan::resolve_subject_v3(&sid, store, ctx.dict_novelty()) {
         Ok(id) => Ok(Some(id)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(QueryError::from_io("term components: subject", e)),
@@ -834,7 +830,7 @@ impl Operator for TermComponentsOperator {
     async fn open(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
         require_indexed_links(ctx)?;
         self.child.open(ctx).await?;
-        self.store = ctx.binary_store.clone();
+        self.store = ctx.binary_store().cloned();
         if let Some(store) = self.store.clone() {
             self.constants = self
                 .encode_constants(&store, ctx)

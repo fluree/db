@@ -114,7 +114,7 @@ impl Operator for UnionStarCountAllOperator {
         let allow_fast =
             ctx.reads_exactly_one_graph() && !ctx.is_history_range() && ctx.allow_unfiltered();
         if allow_fast {
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let started = fluree_db_core::clock::Instant::now();
                 let Some(n) = count_union_star(
                     store,
