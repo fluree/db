@@ -119,7 +119,7 @@ fn resolve_vector_arg<'a, R: RowAccess>(
                 // novelty handle) fall through to the generic decode below.
                 if ObjKind::from_u8(*o_kind) == ObjKind::VECTOR_ID {
                     if let Some(ctx) = ctx {
-                        if let Some(slice) = ctx.binary_store.as_ref().and_then(|store| {
+                        if let Some(slice) = ctx.binary_store().and_then(|store| {
                             store
                                 .vector_slice(ctx.binary_g_id, *p_id, *o_key as u32)
                                 .ok()

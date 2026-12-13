@@ -1276,3 +1276,145 @@ async fn ontology_maintainer_grant_covers_schema_triples_only() {
         assert_policy_refusal(&err);
     }
 }
+
+/// A condition reads a term in a namespace the write itself registers by its
+/// IRI: `STR()` of it is the IRI, not the namespace code and local name. A
+/// check that must hold then admits the write, and one that must not hold
+/// refuses it instead of passing on text that never matches.
+#[tokio::test]
+async fn a_condition_reads_the_iri_of_a_term_the_write_registers() {
+    const FRESH: &str = "http://example.org/fresh/";
+    let sparql = |filter: String| json!({"@type": "https://ns.flur.ee/db#sparql", "@value": format!("ASK {{ FILTER({filter}) }}")});
+    let jsonld = |filter: String| {
+        json!(serde_json::to_string(&json!({"where": [["filter", filter]]})).unwrap())
+    };
+    let cases = [
+        (sparql(format!("STRSTARTS(STR($value), \"{FRESH}\")")), true),
+        (
+            sparql(format!("!STRSTARTS(STR($value), \"{FRESH}\")")),
+            false,
+        ),
+        (sparql(format!("STR($this) = \"{FRESH}s1\"")), true),
+        (
+            jsonld(format!("(strStarts (str ?$value) \"{FRESH}\")")),
+            true,
+        ),
+        (
+            jsonld(format!("(not (strStarts (str ?$value) \"{FRESH}\"))")),
+            false,
+        ),
+    ];
+    let cfg = IndexConfig {
+        reindex_min_bytes: 100_000,
+        reindex_max_bytes: 1_000_000_000,
+    };
+    let mut wrong = Vec::new();
+    for (n, (condition, admitted)) in cases.into_iter().enumerate() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        let ledger0 = genesis_ledger(&fluree, &format!("policy/str-new-namespace-{n}:main")).await;
+        // The predicate's namespace is registered; the subject's and the
+        // value's are not.
+        let seed = json!({
+            "@id": "http://example.org/s0",
+            "http://example.org/vocab/link": "x"
+        });
+        let ledger = fluree.insert(ledger0, &seed).await.unwrap().ledger;
+        assert!(ledger.snapshot.namespaces().code(FRESH).is_none());
+
+        let opts = GovernanceOptions {
+            policy: Some(json!([{
+                "@id": "http://example.org/policy/p",
+                "f:action": [{"@id": "f:modify"}],
+                "f:onProperty": [{"@id": "http://example.org/vocab/link"}],
+                "f:query": condition.clone()
+            }])),
+            default_allow: Some(false),
+            ..Default::default()
+        };
+        let policy = policy_builder::build_policy_context_from_opts(
+            &ledger.snapshot,
+            ledger.novelty.as_ref(),
+            Some(ledger.novelty.as_ref()),
+            ledger.t(),
+            &opts,
+            &[0],
+        )
+        .await
+        .expect("build policy context");
+        let write = json!({
+            "insert": {
+                "@id": format!("{FRESH}s1"),
+                "http://example.org/vocab/link": {"@id": format!("{FRESH}item")}
+            }
+        });
+        let input =
+            TrackedTransactionInput::new(TxnType::Update, &write, TxnOpts::default(), &policy);
+        let result = fluree
+            .transact_tracked_with_policy(ledger, input, CommitOpts::default(), &cfg)
+            .await;
+        match (result, admitted) {
+            (Ok(_), true) => {}
+            (Err(refused), false) => assert_policy_refusal(&refused),
+            (Ok(_), false) => wrong.push(format!("admitted under {condition}")),
+            (Err(refused), true) => {
+                wrong.push(format!("refused under {condition}: {}", refused.error));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An `f:onProperty` rule governs its property when the write is the first
+/// to use the property's namespace.
+#[tokio::test]
+async fn an_on_property_rule_governs_a_property_whose_namespace_the_write_registers() {
+    let cfg = IndexConfig {
+        reindex_min_bytes: 100_000,
+        reindex_max_bytes: 1_000_000_000,
+    };
+    for (n, (holds, admitted)) in [("true", true), ("false", false)].into_iter().enumerate() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        let ledger = genesis_ledger(
+            &fluree,
+            &format!("policy/on-property-new-namespace-{n}:main"),
+        )
+        .await;
+        let opts = GovernanceOptions {
+            policy: Some(json!([{
+                "@id": "http://example.org/policy/p",
+                "f:action": [{"@id": "f:modify"}],
+                "f:onProperty": [{"@id": "http://example.org/vocab/link"}],
+                "f:query": {
+                    "@type": "https://ns.flur.ee/db#sparql",
+                    "@value": format!("ASK {{ FILTER({holds}) }}")
+                }
+            }])),
+            default_allow: Some(false),
+            ..Default::default()
+        };
+        let policy = policy_builder::build_policy_context_from_opts(
+            &ledger.snapshot,
+            ledger.novelty.as_ref(),
+            Some(ledger.novelty.as_ref()),
+            ledger.t(),
+            &opts,
+            &[0],
+        )
+        .await
+        .expect("build policy context");
+        let write = json!({
+            "insert": {"@id": "http://example.org/s1", "http://example.org/vocab/link": "x"}
+        });
+        let input =
+            TrackedTransactionInput::new(TxnType::Update, &write, TxnOpts::default(), &policy);
+        let result = fluree
+            .transact_tracked_with_policy(ledger, input, CommitOpts::default(), &cfg)
+            .await;
+        match (result, admitted) {
+            (Ok(_), true) => {}
+            (Err(refused), false) => assert_policy_refusal(&refused),
+            (Ok(_), false) => panic!("FILTER({holds}) must refuse the write"),
+            (Err(refused), true) => panic!("FILTER({holds}) must admit: {}", refused.error),
+        }
+    }
+}

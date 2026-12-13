@@ -1003,6 +1003,9 @@ pub struct ContextConfig<'a, 'b> {
     pub deterministic_scans: bool,
     /// See [`ExecutionContext::path_pair_limit`].
     pub path_pair_limit: Option<usize>,
+    /// The table a write in flight staged on, where it is not the snapshot's
+    /// (see [`ExecutionContext::with_namespaces`]).
+    pub namespaces: Option<Arc<fluree_db_core::NamespaceTable>>,
     /// Binary columnar index store for `BinaryScanOperator`.
     ///
     /// This is the explicit path — separate from `LedgerSnapshot.range_provider` which
@@ -1244,6 +1247,9 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     }
     if config.strict_bind_errors {
         ctx = ctx.with_strict_bind_errors();
+    }
+    if let Some(namespaces) = &config.namespaces {
+        ctx = ctx.with_namespaces(Arc::clone(namespaces));
     }
     if let Some(vocab) = config.cypher_vocab.clone() {
         ctx.cypher_vocab = Some(vocab);

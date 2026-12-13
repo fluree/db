@@ -674,7 +674,7 @@ mod tests {
         namespaces.insert(2, "http://www.w3.org/2001/XMLSchema#".to_string());
         namespaces.insert(3, "http://www.w3.org/1999/02/22-rdf-syntax-ns#".to_string());
         namespaces.insert(100, "http://example.org/".to_string());
-        IriCompactor::from_namespaces(std::sync::Arc::new(namespaces))
+        IriCompactor::from_namespaces(crate::format::iri::test_table(namespaces))
     }
 
     /// Create a minimal QueryResult for tests that don't need binary_store.
@@ -866,7 +866,7 @@ mod tests {
             .unwrap();
         let full = "http://ns.fluree.dev/edw#name";
         let r = make_result(&["?p"], vec![vec![Binding::iri(full)]]);
-        let display = IriCompactor::new(std::sync::Arc::new(HashMap::new()), &ctx);
+        let display = IriCompactor::new(crate::format::iri::test_table(HashMap::new()), &ctx);
         let w3c = display.clone().with_absolute_iris(true);
         let render = |compactor: &IriCompactor| {
             let json = format(&r, compactor, &FormatterConfig::sparql_json()).unwrap();
@@ -882,7 +882,7 @@ mod tests {
     fn parity_computed_iri() {
         let ctx = crate::ParsedContext::parse(None, &json!({ "edw": "http://ns.fluree.dev/edw#" }))
             .unwrap();
-        let display = IriCompactor::new(std::sync::Arc::new(HashMap::new()), &ctx);
+        let display = IriCompactor::new(crate::format::iri::test_table(HashMap::new()), &ctx);
         let r = make_result(
             &["?p", "?b"],
             vec![vec![
@@ -1084,7 +1084,8 @@ mod tests {
     }
 
     fn w3c_compactor(ctx: &crate::ParsedContext) -> IriCompactor {
-        IriCompactor::new(std::sync::Arc::new(make_test_namespaces()), ctx).with_absolute_iris(true)
+        IriCompactor::new(crate::format::iri::test_table(make_test_namespaces()), ctx)
+            .with_absolute_iris(true)
     }
 
     fn make_test_namespaces() -> HashMap<u16, String> {
@@ -1141,7 +1142,7 @@ mod tests {
     #[test]
     fn display_profile_still_compacts_node_bindings() {
         let ctx = prefixed_context();
-        let c = IriCompactor::new(std::sync::Arc::new(make_test_namespaces()), &ctx);
+        let c = IriCompactor::new(crate::format::iri::test_table(make_test_namespaces()), &ctx);
         let r = make_result(
             &["?sid", "?based"],
             vec![vec![
@@ -1193,7 +1194,8 @@ mod tests {
         );
 
         // The display profile keeps today's looser behavior.
-        let display = IriCompactor::new(std::sync::Arc::new(make_test_namespaces()), &ctx);
+        let display =
+            IriCompactor::new(crate::format::iri::test_table(make_test_namespaces()), &ctx);
         let loose = format(&r, &display, &FormatterConfig::sparql_json()).unwrap();
         assert!(loose["results"]["bindings"][0]["i"]["datatype"].is_null());
     }

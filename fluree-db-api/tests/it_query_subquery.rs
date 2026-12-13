@@ -545,3 +545,83 @@ async fn subquery_post_aggregation_bind_jsonld() {
         ]))
     );
 }
+
+/// Ten subjects, each with an `ex:home` naming one of two named graphs:
+/// `ex:g1` holds thirty `ex:v` facts and `ex:g2` twenty, so the ten-row
+/// `ex:home` scan plans ahead of a sub-select over the graphs.
+async fn seed_homes(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
+    let homes: String = (0..10)
+        .map(|i| format!("ex:s{i} ex:home ex:g{} .\n", i % 2 + 1))
+        .collect();
+    let facts = |graph: u8, n: usize| -> String {
+        (0..n)
+            .map(|i| format!("ex:t{graph}_{i} ex:v {i} . "))
+            .collect()
+    };
+    let trig = format!(
+        r"
+        @prefix ex: <http://example.org/> .
+        {homes}
+        GRAPH ex:g1 {{ {} }}
+        GRAPH ex:g2 {{ {} }}
+        ",
+        facts(1, 30),
+        facts(2, 20)
+    );
+    fluree
+        .stage_owned(genesis_ledger(fluree, ledger_id).await)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("seed")
+        .ledger
+}
+
+/// A sub-select grouped by the variable its `GRAPH ?g` binds joins the outer
+/// rows a triple bound to the same graph name, on both surfaces.
+#[tokio::test]
+async fn a_subquery_grouped_by_its_graph_variable_joins_a_triple_bound_graph_name() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_homes(&fluree, "subquery:homes").await;
+    let expected: Vec<_> = (0..10)
+        .map(|i| json!([format!("ex:s{i}"), if i % 2 == 0 { 30 } else { 20 }]))
+        .collect();
+    let expected = normalize_rows(&json!(expected));
+
+    let sparql = "PREFIX ex: <http://example.org/> \
+        SELECT ?s ?n WHERE { \
+          ?s ex:home ?g . \
+          { SELECT ?g (COUNT(?t) AS ?n) WHERE { GRAPH ?g { ?t ex:v ?o } } GROUP BY ?g } \
+        }";
+    let from_sparql = support::query_sparql(&fluree, &ledger, sparql)
+        .await
+        .unwrap()
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+
+    let ctx = json!({"ex": "http://example.org/"});
+    let q = json!({
+        "@context": ctx,
+        "select": ["?s", "?n"],
+        "where": [
+            {"@id": "?s", "ex:home": "?g"},
+            ["query", {
+                "@context": ctx,
+                "select": ["?g", "(as (count ?t) ?n)"],
+                "where": [["graph", "?g", {"@id": "?t", "ex:v": "?o"}]],
+                "groupBy": ["?g"]
+            }]
+        ]
+    });
+    let from_jsonld = support::query_jsonld(&fluree, &ledger, &q)
+        .await
+        .unwrap()
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+
+    let wrong: Vec<_> = [("SPARQL", from_sparql), ("JSON-LD", from_jsonld)]
+        .into_iter()
+        .filter(|(_, rows)| normalize_rows(rows) != expected)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
