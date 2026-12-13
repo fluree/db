@@ -3294,6 +3294,231 @@ async fn test_using_named_only_where_default_graph_is_empty() {
     assert_eq!(count_in_default(&fluree, &ledger).await, 0);
 }
 
+/// An update's WHERE reads a `USING NAMED` (JSON-LD `fromNamed`) graph by any
+/// name a graph position of the ledger gives it, as a WHERE with no dataset
+/// does: `L#<g>` in any spelling of `L` is `<g>`, and `L` is `L:main`, the
+/// default graph. Spelled differently from the dataset, the `GRAPH` block
+/// matched nothing, silently. A graph outside the dataset stays outside it.
+#[tokio::test]
+async fn test_where_dataset_reads_a_named_graph_by_any_of_its_names() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let l = "it/where-dataset-names";
+    let ledger_id = format!("{l}:main");
+    let g = "http://example.org/g";
+    let seed = format!(
+        r#"PREFIX ex: <http://example.org/>
+           INSERT DATA {{ ex:s1 ex:p "default" . GRAPH <{g}> {{ ex:s2 ex:p "in g" }} }}"#
+    );
+    let mut ledger = run_sparql_update(&fluree, genesis_ledger(&fluree, &ledger_id).await, &seed)
+        .await
+        .ledger;
+
+    let cases: Vec<(String, String, Vec<&str>)> = vec![
+        (format!("{l}:main#{g}"), g.to_string(), vec!["in g"]),
+        (
+            format!("{l}#{g}"),
+            format!("urn:fluree:{l}:main#{g}"),
+            vec!["in g"],
+        ),
+        (g.to_string(), format!("{l}#{g}"), vec!["in g"]),
+        (format!("{l}:main"), l.to_string(), vec!["default"]),
+        (l.to_string(), format!("{l}:main"), vec!["default"]),
+        (g.to_string(), l.to_string(), vec![]),
+        (format!("{l}:main"), format!("{l}#{g}"), vec![]),
+    ];
+    for (i, (named, graph, expected)) in cases.iter().enumerate() {
+        let sparql = format!(
+            "PREFIX ex: <http://example.org/> INSERT {{ ex:hit{i} ex:found ?o }} \
+             USING NAMED <{named}> WHERE {{ GRAPH <{graph}> {{ ?s ex:p ?o }} }}"
+        );
+        ledger = run_sparql_update(&fluree, ledger, &sparql).await.ledger;
+        let jsonld = json!({
+            "@context": {"ex": "http://example.org/"},
+            "fromNamed": [named],
+            "where": [["graph", graph, {"@id": "?s", "ex:p": "?o"}]],
+            "insert": {"@id": format!("ex:jsonld-hit{i}"), "ex:found": "?o"}
+        });
+        ledger = fluree
+            .update(ledger, &jsonld)
+            .await
+            .unwrap_or_else(|e| panic!("{jsonld}: {e}"))
+            .ledger;
+        for hit in [format!("hit{i}"), format!("jsonld-hit{i}")] {
+            let found = format!(
+                "PREFIX ex: <http://example.org/> SELECT ?o WHERE {{ ex:{hit} ex:found ?o }}"
+            );
+            let rows = support::query_sparql(&fluree, &ledger, &found)
+                .await
+                .expect("read the update's writes")
+                .to_jsonld(&ledger.snapshot)
+                .expect("jsonld");
+            let got: Vec<&str> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| {
+                    let v = row.as_array().and_then(|r| r.first()).unwrap_or(row);
+                    v.as_str().unwrap_or_else(|| panic!("{hit}: {rows}"))
+                })
+                .collect();
+            assert_eq!(
+                &got, expected,
+                "{hit}: USING NAMED <{named}> WHERE GRAPH <{graph}>"
+            );
+        }
+    }
+}
+
+/// An update's WHERE dataset that lists one graph twice, by two of its names
+/// (`USING NAMED <g> USING NAMED <L:main#g>`, or the JSON-LD `fromNamed`
+/// twin), holds it once: `GRAPH ?g` binds each solution once, under the first
+/// name, where it used to bind it under both.
+#[tokio::test]
+async fn test_where_dataset_holds_a_graph_listed_twice_once() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let l = "wdtwice";
+    let g = "http://example.org/g";
+    let seed = format!(
+        r#"PREFIX ex: <http://example.org/>
+           INSERT DATA {{ ex:s1 ex:p "default" . GRAPH <{g}> {{ ex:s2 ex:p "in g" }} }}"#
+    );
+    let mut ledger = run_sparql_update(
+        &fluree,
+        genesis_ledger(&fluree, &format!("{l}:main")).await,
+        &seed,
+    )
+    .await
+    .ledger;
+    let cases = [
+        (g.to_string(), format!("{l}:main#{g}")),
+        (format!("{l}#{g}"), g.to_string()),
+        (format!("{l}:main"), l.to_string()),
+    ];
+    for (i, (first, second)) in cases.iter().enumerate() {
+        let sparql = format!(
+            "PREFIX ex: <http://example.org/> INSERT {{ ex:hit{i} ex:graph ?name }} \
+             USING NAMED <{first}> USING NAMED <{second}> \
+             WHERE {{ GRAPH ?g {{ ?s ex:p ?o }} BIND(STR(?g) AS ?name) }}"
+        );
+        ledger = run_sparql_update(&fluree, ledger, &sparql).await.ledger;
+        let jsonld = json!({
+            "@context": {"ex": "http://example.org/"},
+            "fromNamed": [first, second],
+            "where": [
+                ["graph", "?g", {"@id": "?s", "ex:p": "?o"}],
+                ["bind", "?name", "(str ?g)"]
+            ],
+            "insert": {"@id": format!("ex:jsonld-hit{i}"), "ex:graph": "?name"}
+        });
+        ledger = fluree
+            .update(ledger, &jsonld)
+            .await
+            .unwrap_or_else(|e| panic!("{jsonld}: {e}"))
+            .ledger;
+        for hit in [format!("hit{i}"), format!("jsonld-hit{i}")] {
+            let found = format!(
+                "SELECT ?g WHERE {{ <http://example.org/{hit}> <http://example.org/graph> ?g }}"
+            );
+            let rows = support::query_sparql(&fluree, &ledger, &found)
+                .await
+                .expect("read the update's writes")
+                .to_jsonld(&ledger.snapshot)
+                .expect("jsonld");
+            let got: Vec<String> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| {
+                    let v = row.as_array().and_then(|r| r.first()).unwrap_or(row);
+                    v.as_str()
+                        .or_else(|| v["@id"].as_str())
+                        .unwrap_or_else(|| panic!("{hit}: {rows}"))
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(
+                got,
+                std::slice::from_ref(first),
+                "{hit}: USING NAMED <{first}> USING NAMED <{second}> binds ?g once"
+            );
+        }
+    }
+}
+
+/// A JSON-LD update's `fromNamed` alias that a graph position of the ledger
+/// reads as another listed graph is refused: `GRAPH <alias>` would read the
+/// aliased graph while every other name of that graph reads the listed one.
+/// An alias that names its own graph in another spelling, or a graph outside
+/// the list, names one graph and is kept.
+#[tokio::test]
+async fn test_where_dataset_alias_naming_another_listed_graph_is_refused() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let l = "wdalias";
+    let g1 = "http://example.org/g1";
+    let g2 = "http://example.org/g2";
+    let seed = format!(
+        r#"PREFIX ex: <http://example.org/>
+           INSERT DATA {{ GRAPH <{g1}> {{ ex:a ex:p "in g1" }} GRAPH <{g2}> {{ ex:b ex:p "in g2" }} }}"#
+    );
+    let mut ledger = run_sparql_update(
+        &fluree,
+        genesis_ledger(&fluree, &format!("{l}:main")).await,
+        &seed,
+    )
+    .await
+    .ledger;
+
+    for alias in [format!("{l}:main#{g2}"), format!("urn:fluree:{l}#{g2}")] {
+        let txn = json!({
+            "@context": {"ex": "http://example.org/"},
+            "fromNamed": [{"graph": g1, "alias": alias}, g2],
+            "where": [["graph", alias, {"@id": "?s", "ex:p": "?o"}]],
+            "insert": {"@id": "ex:out", "ex:saw": "?o"}
+        });
+        let err = fluree
+            .update(ledger.clone(), &txn)
+            .await
+            .expect_err(&txn.to_string());
+        assert_eq!(err.status_code(), 400, "{txn}: {err}");
+        assert!(
+            err.to_string().contains(&format!(
+                "alias \"{alias}\" of <{g1}> is another name of <{g2}>"
+            )),
+            "{txn}: {err}"
+        );
+    }
+
+    for (i, (alias, listed, expected)) in [
+        (format!("{l}#{g1}"), vec![g2], "in g1"),
+        (format!("{l}:main#{g2}"), vec![], "in g1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut from_named = vec![json!({"graph": g1, "alias": alias})];
+        from_named.extend(listed.into_iter().map(|g| json!(g)));
+        let txn = json!({
+            "@context": {"ex": "http://example.org/"},
+            "fromNamed": from_named,
+            "where": [["graph", alias, {"@id": "?s", "ex:p": "?o"}]],
+            "insert": {"@id": format!("ex:out{i}"), "ex:saw": "?o"}
+        });
+        ledger = fluree
+            .update(ledger, &txn)
+            .await
+            .unwrap_or_else(|e| panic!("{txn}: {e}"))
+            .ledger;
+        let found =
+            format!("PREFIX ex: <http://example.org/> SELECT ?o WHERE {{ ex:out{i} ex:saw ?o }}");
+        let rows = support::query_sparql(&fluree, &ledger, &found)
+            .await
+            .expect("read the update's writes")
+            .to_jsonld(&ledger.snapshot)
+            .expect("jsonld");
+        assert_eq!(rows, json!([[expected]]), "{txn}");
+    }
+}
+
 const UNKNOWN_CASE_G1: &str = "http://example.org/g1";
 const UNKNOWN_CASE_NEWG: &str = "http://example.org/newg";
 

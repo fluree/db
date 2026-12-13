@@ -726,6 +726,15 @@ pub async fn prepare_execution_with_config(
 
             let stats_view =
                 cached_stats_view_for_db(db, binary_store, planning.allow_semantic_elision);
+            // A dataset spanning ledgers plans each scope from its own
+            // ledgers' statistics (`crate::dataset_stats`); every other query
+            // plans from its one ledger's, as before.
+            let stats_view = match config.dataset {
+                Some(dataset) if planning.spans_ledgers => {
+                    crate::dataset_stats::dataset_stats_view(db, stats_view, dataset)
+                }
+                _ => stats_view,
+            };
             build_operator_tree(&rewritten_query, stats_view, &planning)?
         };
 
@@ -994,6 +1003,9 @@ pub struct ContextConfig<'a, 'b> {
     pub deterministic_scans: bool,
     /// See [`ExecutionContext::path_pair_limit`].
     pub path_pair_limit: Option<usize>,
+    /// The table a write in flight staged on, where it is not the snapshot's
+    /// (see [`ExecutionContext::with_namespaces`]).
+    pub namespaces: Option<Arc<fluree_db_core::NamespaceTable>>,
     /// Binary columnar index store for `BinaryScanOperator`.
     ///
     /// This is the explicit path — separate from `LedgerSnapshot.range_provider` which
@@ -1235,6 +1247,9 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     }
     if config.strict_bind_errors {
         ctx = ctx.with_strict_bind_errors();
+    }
+    if let Some(namespaces) = &config.namespaces {
+        ctx = ctx.with_namespaces(Arc::clone(namespaces));
     }
     if let Some(vocab) = config.cypher_vocab.clone() {
         ctx.cypher_vocab = Some(vocab);

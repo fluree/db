@@ -152,10 +152,10 @@ pub struct PolicyContext {
     /// those models at these versions too. Empty for a policy read from no
     /// other ledger.
     model_heads: Arc<std::collections::HashMap<fluree_db_core::LedgerId, PolicyModelHead>>,
-    /// The size of the namespace table the rules' terms were encoded against,
-    /// when known. A term in a namespace that table lacks is held whole, as
-    /// `Sid(EMPTY, iri)`; a state whose table is larger may encode it.
-    terms_table: Option<usize>,
+    /// The namespace table the rules' terms were encoded against, when known.
+    /// A term in a namespace that table lacks is held whole, as
+    /// `Sid(EMPTY, iri)`; another table may encode it.
+    terms_table: Option<fluree_db_core::NamespaceTableId>,
 }
 
 impl PolicyContext {
@@ -174,16 +174,16 @@ impl PolicyContext {
         }
     }
 
-    /// This context, recording the size of the namespace table its rules'
-    /// terms were encoded against.
-    pub fn with_terms_table(mut self, namespace_count: usize) -> Self {
-        self.terms_table = Some(namespace_count);
+    /// This context, recording the namespace table its rules' terms were
+    /// encoded against.
+    pub fn with_terms_table(mut self, table: fluree_db_core::NamespaceTableId) -> Self {
+        self.terms_table = Some(table);
         self
     }
 
-    /// The size of the namespace table the rules' terms were encoded
-    /// against, when recorded.
-    pub fn terms_table(&self) -> Option<usize> {
+    /// The namespace table the rules' terms were encoded against, when
+    /// recorded.
+    pub fn terms_table(&self) -> Option<fluree_db_core::NamespaceTableId> {
         self.terms_table
     }
 

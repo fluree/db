@@ -1174,8 +1174,7 @@ impl Fluree {
         format_config: Option<crate::format::FormatterConfig>,
         tracking_override: Option<TrackingOptions>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         let input = q.into();
 
         // #1473: parse SPARQL once. Within-ledger SPARQL dataset (see
@@ -1335,15 +1334,19 @@ impl Fluree {
 
         // Format with tracking (boxed — the hydration crawl can itself recurse;
         // see the note above and fluree/db#1408).
-        let result_json =
-            Box::pin(query_result.format_async_for_view_tracked(db, &format_config, &tracker))
-                .await
-                .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
-
-        Ok(crate::query::TrackedQueryResponse::success(
-            result_json,
-            tracker.tally(),
+        let result = Box::pin(query_result.render_for_view_tracked(
+            db,
+            &format_config,
+            &tracker,
+            options.render,
+            options.byte_limit(),
         ))
+        .await;
+
+        Ok(crate::query::TrackedAnswer {
+            result,
+            tally: tracker.tally(),
+        })
     }
 
     pub(crate) async fn query_tracked_with_r2rml_options(
@@ -1354,8 +1357,7 @@ impl Fluree {
         tracking_override: Option<TrackingOptions>,
         r2rml: crate::R2rmlProviders<'_>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         let input = q.into();
 
         // #1473: parse SPARQL once. Within-ledger SPARQL dataset (see
@@ -1486,15 +1488,20 @@ impl Fluree {
             format_config = crate::format::FormatterConfig::jsonld();
         }
 
-        let result_json = query_result
-            .format_async_for_view_tracked(db, &format_config, &tracker)
-            .await
-            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        let result = query_result
+            .render_for_view_tracked(
+                db,
+                &format_config,
+                &tracker,
+                options.render,
+                options.byte_limit(),
+            )
+            .await;
 
-        Ok(crate::query::TrackedQueryResponse::success(
-            result_json,
-            tracker.tally(),
-        ))
+        Ok(crate::query::TrackedAnswer {
+            result,
+            tally: tracker.tally(),
+        })
     }
 
     /// The dataset a SPARQL query's `FROM` / `FROM NAMED` clauses name within
@@ -1577,11 +1584,19 @@ impl Fluree {
                 dataset = dataset.with_default(graph);
             }
         }
+        // Two names of one graph (`FROM NAMED <g> FROM NAMED <L#g>`) are one
+        // member, named as the first is written, so `GRAPH ?g` binds each
+        // solution once, as for one IRI written twice.
+        let mut seen_named_g_ids = std::collections::HashSet::new();
         for iri in &clause.named_graphs {
             let graph = self.resolve_within_ledger_graph(db, iri)?;
-            dataset = dataset.with_named(std::sync::Arc::clone(iri), graph);
+            if seen_named_g_ids.insert(graph.graph_id) {
+                dataset = dataset.with_named(std::sync::Arc::clone(iri), graph);
+            }
         }
-        Ok(Some(dataset))
+        // A member is named as written; any other name of its graph in this
+        // ledger (`L#<g>` for `<g>`, `L` for `L:main`) reaches it too.
+        Ok(Some(dataset.named_in_ledger()))
     }
 
     /// Resolve one `FROM` / `FROM NAMED` IRI to a graph *within this ledger*
@@ -1843,8 +1858,45 @@ impl Fluree {
         let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
         let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
-        record_served(tracker, &served.view, &settled, restricted, served.tally);
+        let rules = self
+            .served_rule_tally(tracker, primary, &settled, &served)
+            .await;
+        record_served(
+            tracker,
+            &served.view,
+            &settled,
+            restricted,
+            rules,
+            served.tally,
+        );
         Ok(Some(swapped))
+    }
+
+    /// The rules a served generation of a program over `db` was computed
+    /// with, for a tracked query's tally: `None` when nothing tracks the query
+    /// or no datalog ran. A failure to name them leaves them out of the tally
+    /// rather than failing the answer.
+    async fn served_rule_tally(
+        &self,
+        tracker: Option<&Tracker>,
+        db: &GraphDb,
+        settled: &fluree_db_query::ir::ReasoningConfig,
+        served: &crate::reasoning_index::serve::ServedGeneration,
+    ) -> Option<Vec<(String, String)>> {
+        if !tracker.is_some_and(Tracker::is_enabled) || !settled.modes.datalog {
+            return None;
+        }
+        match self.served_rules(db, settled, &served.generation).await {
+            Ok(rules) => Some(rules),
+            Err(error) => {
+                tracing::debug!(
+                    ledger = %db.ledger_id,
+                    %error,
+                    "the rules of a served reasoning index could not be named"
+                );
+                None
+            }
+        }
     }
 
     /// Swap in a reasoning index when one can answer `executable` against
@@ -1872,7 +1924,15 @@ impl Fluree {
         let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
         let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
-        record_served(tracker, &served.view, &settled, restricted, served.tally);
+        let rules = self.served_rule_tally(tracker, db, &settled, &served).await;
+        record_served(
+            tracker,
+            &served.view,
+            &settled,
+            restricted,
+            rules,
+            served.tally,
+        );
         Ok(Some(served.view))
     }
 
@@ -2320,7 +2380,9 @@ impl Fluree {
     /// instance, or a graph it does not hold at that `t`, is reported as the
     /// same mistake in a query's own `from` is (404 `NotFound` /
     /// `GraphNotFound`), and a pin raises the time-travel errors a query's
-    /// own pin does. A rule value of another datatype stays a cross-ledger
+    /// own pin does. So does a pin that needs a rule a removal took out of
+    /// the rules ledger's history (410, [`ApiError::HistoryUnavailable`]). A
+    /// rule value of another datatype stays a cross-ledger
     /// failure (`ApiError::CrossLedger`, 502), as for a configured source.
     ///
     /// The rules are read on the caller's behalf, so the caller's view
@@ -2339,6 +2401,24 @@ impl Fluree {
         }
         let at = crate::cross_ledger::rules_from_head(rules_from, ctx).await?;
         self.require_unrestricted_rules_ledger(db, &at).await?;
+        // A read as of a past commit, like any other: refused when it needs a
+        // rule whose occurrence a removal took out. Before the rules are read,
+        // since ones read there earlier may still be cached.
+        if at.before_head {
+            self.refuse_suppressed_history(
+                at.ledger_id.as_str(),
+                crate::retention::suppression::HistoricalRead {
+                    to_t: at.head.t,
+                    from_t: None,
+                    reads: || {
+                        use crate::retention::suppression::{Fact, Reads};
+                        let rule = fluree_vocab::fluree::RULE.to_string();
+                        Reads::Facts(vec![Fact::Of(None, rule)])
+                    },
+                },
+            )
+            .await?;
+        }
         let resolved = crate::cross_ledger::read_rules_from(rules_from, at, ctx).await?;
         let crate::cross_ledger::GovernanceArtifact::Rules(wire) = &resolved.artifact else {
             return Err(crate::error::ApiError::CrossLedger(
@@ -2385,7 +2465,10 @@ impl Fluree {
             return Ok(());
         };
         let commit = at.head.commit_id.as_ref();
-        let key = commit.map(|c| (at.ledger_id.clone(), c.clone(), governance.digest()));
+        let key = commit.map(|c| {
+            let drops = at.later_drops.clone();
+            (at.ledger_id.clone(), c.clone(), governance.digest(), drops)
+        });
         let known = key
             .as_ref()
             .and_then(|key| self.governance_cache().unrestricted_view(key));
@@ -3722,15 +3805,17 @@ fn rules_answered_by_an_index(shape: DefaultGraphShape) -> bool {
 
 /// Report in the tracker's reasoning slot that a reasoning index answered:
 /// the index, the data its generation was computed from (`view`, the
-/// generation's view), and where the `settled` reasoning's stored rules come
-/// from when not the graph it reads. Not the rule set or its rules: naming
-/// them means loading the rules, which an index answers without. A caller
-/// under a view policy (`restricted`) is shown what a query-time run shows it.
+/// generation's view), where the `settled` reasoning's stored rules come from
+/// when not the graph it reads, and the rules themselves by name and text
+/// digest (`rules`, from [`Fluree::served_rules`]), with the rule set they make
+/// up. A caller under a view policy (`restricted`) is shown what a query-time
+/// run shows it.
 fn record_served(
     tracker: Option<&Tracker>,
     view: &GraphDb,
     settled: &fluree_db_query::ir::ReasoningConfig,
     restricted: bool,
+    rules: Option<Vec<(String, String)>>,
     tally: fluree_db_core::ReasoningIndexTally,
 ) {
     let Some(tracker) = tracker.filter(|tracker| tracker.is_enabled()) else {
@@ -3746,8 +3831,14 @@ fn record_served(
         pending_rules: Vec::new(),
         evaluation_time: None,
         rules_fired: Default::default(),
-        rule_set: None,
-        rules: Vec::new(),
+        rule_set: rules
+            .as_deref()
+            .map(fluree_db_query::datalog_rules::rule_set_digest),
+        rules: rules
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, hash)| fluree_db_core::RuleTally { id, hash })
+            .collect(),
         rules_source: fluree_db_query::execute::rules_source_tally(settled, view.as_graph_db_ref()),
         data: Some(fluree_db_core::ReasoningDataTally {
             ledger: view.snapshot.ledger_id.to_string(),

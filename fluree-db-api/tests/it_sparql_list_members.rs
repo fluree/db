@@ -1258,12 +1258,51 @@ async fn a_list_walk_reads_each_graph_of_a_dataset() {
             );
             assert_eq!(rows(text).await, [row(&["5"])], "{lane}: {first}, {second}");
         }
-        // A subject bound in one ledger walks in another by its IRI.
+        // A subject bound in one ledger walks in another by its IRI: beside
+        // another block, where the planner may run the walk first, and where
+        // it cannot: past a VALUES, and in a left join, whose right side runs
+        // with the left's subject bound.
         let joined = format!(
             "{rdf}SELECT ?x FROM NAMED <{bare}> FROM NAMED <{far}> \
              WHERE {{ GRAPH <{bare}> {{ ?s ex:name 0 }} GRAPH <{far}> {{ {walk} }} }}"
         );
         assert_eq!(rows(joined).await, [row(&["6"])], "{lane}");
+        for (other, expected) in [(&far, "6"), (&held, "5")] {
+            for body in [
+                format!("VALUES ?s {{ ex:s }} GRAPH <{other}> {{ {walk} }}"),
+                format!(
+                    "GRAPH <{bare}> {{ ?s ex:name 0 }} OPTIONAL {{ GRAPH <{other}> {{ {walk} }} }}"
+                ),
+            ] {
+                let text = format!(
+                    "{rdf}SELECT ?x FROM NAMED <{bare}> FROM NAMED <{other}> WHERE {{ {body} }}"
+                );
+                assert_eq!(rows(text).await, [row(&[expected])], "{lane}: {body}");
+            }
+            let in_other = json!(["graph", other, {"@id": "?s", "members": "?x"}]);
+            for body in [
+                json!([["values", ["?s", [{"@value": "ex:s", "@type": "@id"}]]], in_other]),
+                json!([["graph", bare, {"@id": "?s", "ex:name": 0}], ["optional", in_other]]),
+            ] {
+                let members = fluree
+                    .query_from()
+                    .jsonld(&json!({
+                        "@context": {
+                            "ex": "http://example.org/",
+                            "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+                            "members": {"@path": "ex:items/rdf:rest*/rdf:first"}
+                        },
+                        "fromNamed": [bare, other],
+                        "select": ["?x"],
+                        "where": body
+                    }))
+                    .execute_formatted()
+                    .await
+                    .expect("JSON-LD walk of a bound subject");
+                let expected: i64 = expected.parse().expect("an integer");
+                assert_eq!(members, json!([[expected]]), "{lane}: {body}");
+            }
+        }
         let constant = format!(
             "{rdf}SELECT ?x FROM NAMED <{a}> FROM NAMED <{b}> \
              WHERE {{ GRAPH <{b}> {{ ex:t ex:items/rdf:rest*/rdf:first ?x }} }}"

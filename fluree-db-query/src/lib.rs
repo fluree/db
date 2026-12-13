@@ -37,6 +37,7 @@ pub(crate) mod cyclic_bgp;
 pub mod datalog_rules;
 pub mod dataset;
 pub mod dataset_operator;
+pub(crate) mod dataset_stats;
 pub mod default_graph_source;
 pub mod dict_overlay;
 pub mod distinct;
@@ -121,6 +122,7 @@ pub mod stats_query;
 pub mod subquery;
 pub mod temporal_mode;
 pub mod term_components;
+pub mod term_source;
 pub mod union;
 pub(crate) mod union_fact;
 pub mod union_group_count;
@@ -193,6 +195,7 @@ pub use sort::{compare_bindings, compare_flake_values, SortDirection, SortOperat
 pub use stats_query::stats_count_by_predicate_operator;
 pub use subquery::SubqueryOperator;
 pub use temporal_mode::{PlanningContext, TemporalMode};
+pub use term_source::TermSource;
 pub use unwind::UnwindOperator;
 
 // Re-export DatatypeConstraint from fluree-db-core for convenience

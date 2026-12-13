@@ -1202,12 +1202,11 @@ impl LedgerHandle {
             let reseed_us = phase.elapsed().as_micros() as u64;
 
             // Build range_provider with the real dict_novelty (rebuilt by apply_loaded_db)
-            let ns_fallback = Some(state.snapshot.shared_namespaces());
             let provider = BinaryRangeProvider::new(
                 Arc::clone(&arc_store),
                 Arc::clone(&state.dict_novelty),
                 Arc::clone(&state.runtime_small_dicts),
-                ns_fallback,
+                state.snapshot.shared_namespaces(),
             );
             let snap = Arc::make_mut(&mut state.snapshot);
             snap.range_provider = Some(Arc::new(provider));
@@ -1819,12 +1818,11 @@ async fn attach_binary_store_only(
     Arc::make_mut(&mut state.dict_novelty).mark_covered_through(novelty_t);
 
     crate::runtime_dicts::reseed_runtime_small_dicts(state, &arc_store);
-    let ns_fallback = Some(state.snapshot.shared_namespaces());
     let provider = BinaryRangeProvider::new(
         Arc::clone(&arc_store),
         Arc::clone(&state.dict_novelty),
         Arc::clone(&state.runtime_small_dicts),
-        ns_fallback,
+        state.snapshot.shared_namespaces(),
     );
     // Always rebuild the provider here so it is coherent with the freshly
     // loaded BinaryIndexStore, DictNovelty, and runtime dictionary state.
@@ -3851,13 +3849,13 @@ impl LedgerManager {
                         let dn = Arc::clone(&write_guard.state().dict_novelty);
                         let runtime_small_dicts =
                             Arc::clone(&write_guard.state().runtime_small_dicts);
-                        let ns_fallback = Some(write_guard.state().snapshot.shared_namespaces());
+                        let namespaces = write_guard.state().snapshot.shared_namespaces();
                         Arc::make_mut(&mut write_guard.state_mut().snapshot).range_provider =
                             Some(Arc::new(BinaryRangeProvider::new(
                                 store,
                                 dn,
                                 runtime_small_dicts,
-                                ns_fallback,
+                                namespaces,
                             )));
                     }
 

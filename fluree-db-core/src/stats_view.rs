@@ -6,7 +6,8 @@
 use crate::db::LedgerSnapshot;
 use crate::ids::{GraphId, RuntimePredicateId};
 use crate::index_stats::{ClassStatEntry, IndexStats};
-use crate::ns_encoding::{encode_registered, table_full, NsSplitMode};
+use crate::namespace_table::NamespaceTable;
+use crate::ns_encoding::NsSplitMode;
 use crate::sid::Sid;
 use crate::value_id::ValueTypeTag;
 use std::collections::HashMap;
@@ -19,41 +20,34 @@ use std::sync::Arc;
 /// fallbacks for an IRI whose prefix has no code.
 #[derive(Debug, Clone)]
 pub struct StatsIriEncoder {
-    /// IRI prefix -> namespace code, shared with the snapshot.
-    reverse: Arc<HashMap<String, u16>>,
-    split_mode: NsSplitMode,
+    table: Arc<NamespaceTable>,
     /// Whether an IRI whose prefix has no code encodes under `OVERFLOW`, as
     /// the snapshot's encoder does on a full table. Only a snapshot's encoder
     /// sets it: an index root's predicate table never stores `OVERFLOW`, so
     /// an encoder that keys a root's predicates leaves it `false`.
-    table_full: bool,
+    overflow_when_full: bool,
 }
 
 impl StatsIriEncoder {
     /// Build an encoder from a snapshot's namespace table.
     pub fn from_snapshot(snapshot: &LedgerSnapshot) -> Self {
         Self {
-            reverse: snapshot.shared_namespace_reverse(),
-            split_mode: snapshot.ns_split_mode(),
-            table_full: table_full(snapshot.namespaces()),
+            table: snapshot.shared_namespaces(),
+            overflow_when_full: true,
         }
     }
 
     /// Build an encoder from a namespace table (code -> prefix) and the
-    /// ledger's split mode.
+    /// ledger's split mode, as the ledger's own table reads the same map
+    /// ([`NamespaceTable::from_code_map`]): where two codes share a prefix,
+    /// the lowest encodes it.
     pub fn from_namespace_codes<'a>(
         codes: impl IntoIterator<Item = (&'a u16, &'a String)>,
         split_mode: NsSplitMode,
     ) -> Self {
         Self {
-            reverse: Arc::new(
-                codes
-                    .into_iter()
-                    .map(|(&code, prefix)| (prefix.clone(), code))
-                    .collect(),
-            ),
-            split_mode,
-            table_full: false,
+            table: Arc::new(NamespaceTable::from_code_map(codes, split_mode)),
+            overflow_when_full: false,
         }
     }
 
@@ -65,12 +59,13 @@ impl StatsIriEncoder {
 
     /// Encode an IRI to the SID the stats tables are keyed by.
     pub fn encode(&self, iri: &str) -> Sid {
-        encode_registered(
-            iri,
-            self.split_mode,
-            |prefix| self.reverse.get(prefix).copied(),
-            || self.table_full,
-        )
+        if self.overflow_when_full {
+            self.table.encode_iri(iri)
+        } else {
+            self.table
+                .encode_iri_coded(iri)
+                .unwrap_or_else(|| Sid::new(fluree_vocab::namespaces::EMPTY, iri))
+        }
     }
 }
 
@@ -145,6 +140,30 @@ pub struct StatsView {
     /// ([`TypesPerSubjectEdge`]). Empty unless the builder attaches the class
     /// tables it is derived from; derived on first read.
     pub types_per_subject_edge: TypesPerSubjectEdge,
+    /// The statistics of each graph a `GRAPH` block can read, for a dataset
+    /// whose graphs come from more than one ledger. The rest of this view
+    /// then describes the dataset's default graph only. `None` everywhere
+    /// else: a single ledger's view describes every graph a query can name.
+    pub graph_scopes: Option<Arc<GraphScopeStats>>,
+}
+
+/// The statistics a dataset's `GRAPH` blocks are estimated from
+/// ([`StatsView::graph_scopes`]). Every view here is keyed in the encoding of
+/// the view that carries it, so a pattern lowered against the dataset's
+/// primary ledger reads them as it reads that ledger's own, and serves
+/// estimates only: none carries a soundness licence.
+#[derive(Debug, Default)]
+pub struct GraphScopeStats {
+    /// The primary ledger's own view: what a group of patterns whose answer
+    /// depends on the order they run in is ordered from.
+    pub primary: Arc<StatsView>,
+    /// Each named member's statistics, under every name `GRAPH <name>` reaches
+    /// it by: those of the ledger it is a graph of, which bound the graph's
+    /// own (a predicate the ledger lacks, the graph lacks too).
+    pub named: HashMap<Arc<str>, Arc<StatsView>>,
+    /// The named members' statistics merged, for `GRAPH ?g`. `None` when some
+    /// member has none that can speak for it, such as a graph source.
+    pub any_named: Option<Arc<StatsView>>,
 }
 
 /// See [`StatsView::value_counts`].
@@ -720,6 +739,25 @@ impl StatsView {
 mod tests {
     use super::*;
     use crate::index_stats::{ClassStatEntry, PropertyStatEntry};
+
+    /// A code map naming one prefix under two codes keys statistics under
+    /// the lowest, the code the ledger's table encodes the prefix to,
+    /// whichever the map yields first.
+    #[test]
+    fn an_encoder_from_a_code_map_encodes_a_shared_prefix_under_its_lowest_code() {
+        let prefix = "http://example.org/".to_string();
+        let (low, high) = (20u16, 31u16);
+        let iri = "http://example.org/name";
+        for order in [[&low, &high], [&high, &low]] {
+            let codes = order.map(|code| (code, &prefix));
+            let encoder = StatsIriEncoder::from_namespace_codes(codes, NsSplitMode::default());
+            assert_eq!(encoder.encode(iri), Sid::new(low, "name"));
+            assert_eq!(
+                encoder.encode(iri),
+                NamespaceTable::from_code_map(codes, NsSplitMode::default()).encode_iri(iri)
+            );
+        }
+    }
 
     fn entry_with(datatypes: Vec<(u8, u64)>, observed_datatypes: Vec<u8>) -> IndexStats {
         IndexStats {

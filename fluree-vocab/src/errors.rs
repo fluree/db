@@ -81,6 +81,14 @@ pub const NOVELTY_DELTA_TOO_LARGE: &str = "err:db/NoveltyDeltaTooLarge";
 /// or raise `reindex_max_bytes` there).
 pub const PAYLOAD_TOO_LARGE: &str = "err:db/PayloadTooLarge";
 
+/// A buffered query answer passed the host's response-size limit while it
+/// was being written, so it was not sent.
+///
+/// HTTP 400, as a fuel limit is: the same request fails the same way at this
+/// configuration. Page through the answer (`LIMIT` / `OFFSET`) or read it
+/// from the streaming query endpoint, which this limit does not apply to.
+pub const RESPONSE_TOO_LARGE: &str = "err:db/ResponseTooLarge";
+
 /// The write would bring the ledger past the number of distinct datatypes
 /// its index can store.
 ///

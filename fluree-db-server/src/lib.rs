@@ -728,6 +728,20 @@ impl FlureeServerBuilder {
         self
     }
 
+    /// Refuse a buffered query answer larger than `max_bytes` bytes, as it is
+    /// written (see `--max-response-bytes`)
+    pub fn max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.config.max_response_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Set the multi-query response size limit in bytes (see
+    /// `--multi-query-max-response-bytes`)
+    pub fn multi_query_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.config.multi_query_max_response_bytes = max_bytes;
+        self
+    }
+
     /// Attach a [`RaftIntegration`](crate::raft::RaftIntegration) and
     /// the private listener address. The resulting server mounts the
     /// leader-forward middleware over write routes and serves the

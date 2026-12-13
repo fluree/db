@@ -61,11 +61,19 @@ aarch64-apple-darwin = "macos-26-xlarge"
 # Native ARM64 build on the org's larger hosted runner (8-core/32GB). The
 # default 4-core/16GB ubuntu-24.04-arm OOM'd at link time under fat LTO
 # (runner lost communication ~59min); 32GB gives ~2x headroom.
-aarch64-unknown-linux-gnu = "asset-publisher-8-core"
+#
+# Both Linux builds run in the manylinux_2_28 image (AlmaLinux 8), as the
+# wheels in python-release.yml do, so the binaries need glibc 2.28 rather than
+# the runner's: built on Ubuntu 24.04 they needed 2.39 and did not start on
+# Amazon Linux 2023, RHEL 9, Ubuntu 22.04 or Debian 12 (#2574). release.yml
+# checks that floor. The image's GCC toolset also compiles usearch's AVX-512
+# FP16 kernels, which Ubuntu 22.04's GCC 11 could not. `host` is the platform
+# dist itself runs on in the image: its musl build, since its glibc build needs
+# a newer glibc than the image has. It must name the target's architecture, or
+# dist plans a cross-compile through cargo-zigbuild.
+aarch64-unknown-linux-gnu = { runner = "asset-publisher-8-core", container = { image = "quay.io/pypa/manylinux_2_28_aarch64", host = "aarch64-unknown-linux-musl" } }
 # The org's larger x64 runners (8-core/32GB). The default 4-core/16GB
 # ubuntu-24.04 runner was shut down during the fat-LTO link for v4.2.2, the
 # same failure as the ARM64 one above; Windows ran on the same 16GB class.
-# Linux needs an Ubuntu 24.04 image: `standalone-release-linux-x64` is 22.04,
-# whose GCC 11 cannot compile usearch's AVX-512 FP16 kernels.
-x86_64-unknown-linux-gnu = "ci-cd-large"
+x86_64-unknown-linux-gnu = { runner = "ci-cd-large", container = { image = "quay.io/pypa/manylinux_2_28_x86_64", host = "x86_64-unknown-linux-musl" } }
 x86_64-pc-windows-msvc = "standalone-release-windows-x64"

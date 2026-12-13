@@ -718,8 +718,9 @@ pub struct ReasoningTally {
 impl ReasoningTally {
     /// The tally a caller under a non-root view policy is shown: whether the
     /// run was capped, its time, the rule set's opaque digest (`rule_set`),
-    /// the data it read (`data`) and the reasoning index that answered
-    /// (`index`), and nothing else.
+    /// the data it read (`data`) and whether a reasoning index answered, at
+    /// which basis (`index`, without the index's id or generation), and
+    /// nothing else.
     ///
     /// The rules a run used are the administrator's, read from graphs (and
     /// ledgers) the policy may hide, so what names them is left out: their
@@ -733,6 +734,10 @@ impl ReasoningTally {
     /// evaluation time and a cap's reason say what the rules' bodies do,
     /// so they go too. `rule_set` stays, so a run can still be compared with
     /// another.
+    ///
+    /// A reasoning index is the administrator's too: which one answered and
+    /// how many times it was built (`index_id`, `generation`) go. That one did,
+    /// and at which basis (the state `data` names), stays.
     pub fn for_restricted_view(mut self) -> Self {
         self.capped_reason = None;
         self.derived_facts = None;
@@ -743,6 +748,10 @@ impl ReasoningTally {
         self.rules_fired.clear();
         self.rules.clear();
         self.rules_source = None;
+        if let Some(index) = &mut self.index {
+            index.index_id = None;
+            index.generation = None;
+        }
         self
     }
 }
@@ -796,8 +805,12 @@ pub struct RuleTally {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReasoningIndexTally {
-    pub index_id: String,
-    pub generation: u64,
+    /// The index, and which of its builds. `None` for a caller under a
+    /// non-root view policy: the index is the administrator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     /// The `t` of the commit the generation was computed from: the `t` the
     /// whole query read at.
     pub basis_t: i64,
