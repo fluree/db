@@ -12,7 +12,8 @@
 //!
 //! Every case is written in JSON-LD and with SPARQL UPDATE, shapes included,
 //! and the core cases go through every write path (insert, upsert, update,
-//! `INSERT DATA`, `INSERT … WHERE`).
+//! `INSERT DATA`, `INSERT … WHERE`, a Turtle insert, and a commit pushed from
+//! another branch).
 
 use crate::{ApiError, FlureeBuilder};
 use fluree_db_transact::TransactError;
@@ -46,6 +47,11 @@ enum Write {
     SparqlInsertData,
     /// SPARQL UPDATE `INSERT { … } WHERE { … }`.
     SparqlInsertWhere,
+    /// A Turtle insert, which stages its parsed flakes directly.
+    Turtle,
+    /// A commit written on a branch, then pushed to the ledger, which
+    /// replays it with no staging registry of its own.
+    Push,
 }
 
 impl Write {
@@ -71,6 +77,8 @@ impl Write {
             Write::JsonLdUpdate => "jl-update",
             Write::SparqlInsertData => "sp-insert-data",
             Write::SparqlInsertWhere => "sp-insert-where",
+            Write::Turtle => "turtle",
+            Write::Push => "push",
         }
     }
 }
@@ -285,7 +293,58 @@ async fn write_case(
             )
             .await
         }
+        Write::Turtle => graph
+            .transact()
+            .insert_turtle(&triples_sparql(case.triples))
+            .commit()
+            .await
+            .map(|_| ()),
+        Write::Push => push(fluree, ledger_id, &data).await,
     }
+}
+
+/// Write `data` on a new branch of `ledger_id`, then push that commit to
+/// `ledger_id`, which validates it again as it replays it.
+async fn push(fluree: &crate::Fluree, ledger_id: &str, data: &JsonValue) -> crate::Result<()> {
+    let name = ledger_id.strip_suffix(":main").expect("a main branch");
+    let base = fluree
+        .ledger(ledger_id)
+        .await?
+        .head_commit_id
+        .expect("a head commit");
+    fluree.create_branch(name, "src", None, None).await?;
+    let src = format!("{name}:src");
+    fluree
+        .graph(&src)
+        .transact()
+        .insert(&json!({"@context": context(), "@graph": data}))
+        .commit()
+        .await
+        .expect("the branch accepts the commit");
+    let mut page = fluree
+        .export_commit_range(
+            &fluree.ledger_cached(&src).await?,
+            &crate::ExportCommitsRequest {
+                lineage: true,
+                base_id: Some(base),
+                ..Default::default()
+            },
+        )
+        .await?;
+    page.commits.reverse();
+    fluree
+        .push_commits(
+            ledger_id,
+            crate::PushCommitsRequest {
+                commits: page.commits,
+                blobs: page.blobs,
+                ..Default::default()
+            },
+            &crate::GovernanceOptions::default(),
+            &fluree.default_index_config(),
+        )
+        .await
+        .map(|_| ())
 }
 
 /// Whether `outcome` is what `expect` asks for; `Err` describes the miss.
@@ -315,30 +374,40 @@ fn check(outcome: crate::Result<()>, expect: Expect) -> Result<(), String> {
 }
 
 /// Run every case through every write in `writes`, with the value's namespace
-/// new to the ledger and (control) already committed, and fail naming every
+/// new to the ledger and (control) already committed, and name every
 /// combination that missed.
-async fn run(cases: &[Case], writes: &[Write]) {
-    let fluree = FlureeBuilder::memory().build_memory();
+async fn misses(fluree: &crate::Fluree, cases: &[Case], writes: &[Write]) -> Vec<String> {
     let mut misses = Vec::new();
     for case in cases {
         for &write in writes {
             for known in [false, true] {
                 let ns = if known { "known-ns" } else { "new-ns" };
                 let ledger_id = format!("shacl-staged-ns/{}-{}-{ns}:main", case.name, write.slug());
-                setup(&fluree, &ledger_id, case, write, known).await;
-                let outcome = write_case(&fluree, &ledger_id, case, write).await;
+                setup(fluree, &ledger_id, case, write, known).await;
+                let outcome = write_case(fluree, &ledger_id, case, write).await;
                 if let Err(miss) = check(outcome, case.expect) {
                     misses.push(format!("{} / {:?} / {ns}: {miss}", case.name, write));
                 }
             }
         }
     }
+    misses
+}
+
+/// Fail naming every combination in `misses`.
+fn assert_no_misses(misses: &[String]) {
     assert!(
         misses.is_empty(),
         "{} combination(s) missed:\n{}",
         misses.len(),
         misses.join("\n")
     );
+}
+
+/// [`misses`] for `cases` through `writes`, which must be none.
+async fn run(cases: &[Case], writes: &[Write]) {
+    let fluree = FlureeBuilder::memory().build_memory();
+    assert_no_misses(&misses(&fluree, cases, writes).await);
 }
 
 const ALLOWED: &str = "http://new.example/allowed/page";
@@ -374,11 +443,9 @@ fn not_pattern_jsonld() -> JsonValue {
     link_shape(json!({"sh:not": {"sh:pattern": "^http://new\\.example/forbidden/"}}))
 }
 
-/// `sh:pattern`, and `sh:not` around it, on an IRI value: the cases the
-/// report names, through every write path.
-#[tokio::test]
-async fn pattern_reads_an_iri_in_a_namespace_the_write_introduces() {
-    let cases = [
+/// `sh:pattern`, and `sh:not` around it, on an IRI value.
+fn pattern_cases() -> [Case; 4] {
+    [
         Case {
             name: "pattern-accepts",
             shapes_jsonld: pattern_jsonld(),
@@ -407,8 +474,31 @@ async fn pattern_reads_an_iri_in_a_namespace_the_write_introduces() {
             triples: &[(BM1, LINK, ALLOWED)],
             expect: Expect::Accept,
         },
-    ];
-    run(&cases, &Write::ALL).await;
+    ]
+}
+
+/// [`pattern_cases`], the cases the report names, through every write path.
+#[tokio::test]
+async fn pattern_reads_an_iri_in_a_namespace_the_write_introduces() {
+    run(&pattern_cases(), &Write::ALL).await;
+}
+
+/// A Turtle insert stages its parsed flakes directly, and a pushed commit is
+/// replayed with no staging registry: each reads a value's IRI through the
+/// namespaces it brings in, as the other writes do. A push carries only
+/// values the shapes accept, since a commit they reject is refused on the
+/// branch it is written on.
+#[tokio::test]
+async fn pattern_on_a_turtle_insert_and_a_pushed_commit() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let cases = pattern_cases();
+    let mut missed = misses(&fluree, &cases, &[Write::Turtle]).await;
+    let accepted: Vec<Case> = cases
+        .into_iter()
+        .filter(|case| matches!(case.expect, Expect::Accept))
+        .collect();
+    missed.extend(misses(&fluree, &accepted, &[Write::Push]).await);
+    assert_no_misses(&missed);
 }
 
 /// The other places a term's text is read: the length facets, a named
