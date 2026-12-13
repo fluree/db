@@ -2697,6 +2697,71 @@ mod inner {
             assert_eq!(pool.run(large - 1, rayon::current_thread_index), None);
         }
 
+        /// A held-back batch waits for its document's end with its spool
+        /// records and strings on disk, and is committed with all of them.
+        #[test]
+        fn a_held_back_batch_waits_on_disk() {
+            use std::fmt::Write;
+            let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+            let mut text = String::new();
+            for i in 0..3 {
+                writeln!(
+                    text,
+                    "<http://ex.org/s{i}> <http://ex.org/items> _:l{i}c0 ."
+                )
+                .unwrap();
+                for k in 0..2 {
+                    writeln!(text, "_:l{i}c{k} <{rdf}first> \"m{i}-{k}\" .").unwrap();
+                    let next = if k == 0 {
+                        format!("_:l{i}c1")
+                    } else {
+                        format!("<{rdf}nil>")
+                    };
+                    writeln!(text, "_:l{i}c{k} <{rdf}rest> {next} .").unwrap();
+                }
+            }
+            let ns = NamespaceRegistry::new();
+            let config = make_spool_config(&ns);
+            let dir = tempfile::tempdir().unwrap();
+            let chunk = crate::import::parse_chunk(
+                &text,
+                &config.ns_alloc,
+                1,
+                "doc",
+                0,
+                true,
+                true,
+                Some(dir.path()),
+                Some(&config),
+                0,
+            )
+            .unwrap();
+            let side = chunk.side.expect("the chunk holds its lists back");
+            let files = [
+                dir.path().join("chunk_0.lists.spool"),
+                dir.path().join("chunk_0.lists.strings"),
+            ];
+            assert!(
+                files.iter().all(|f| f.exists()),
+                "held in memory, not on disk"
+            );
+
+            let committed = side.into_chunk(5, 7).unwrap();
+            assert!(files.iter().all(|f| !f.exists()));
+            let spool = committed.spool_result.unwrap();
+            assert_eq!(spool.chunk_idx, 7);
+            assert_eq!(spool.records.len(), committed.op_count as usize);
+            assert_eq!(spool.records.len(), 6);
+            assert!(spool.records.iter().all(|r| r.t == 5));
+            let mut strings: Vec<_> = spool.strings.forward_entries().to_vec();
+            strings.sort();
+            let mut members: Vec<Vec<u8>> = (0..3)
+                .flat_map(|i| (0..2).map(move |k| format!("m{i}-{k}").into_bytes()))
+                .collect();
+            members.sort();
+            assert_eq!(strings, members);
+        }
+
         /// A namespace code the shared allocator has never seen must fail
         /// loudly (debug builds) instead of silently writing a suffix-only
         /// string into the spool's predicate dict. Regression pin for the

@@ -5925,6 +5925,7 @@ where
                     clean.push(batch);
                 }
             }
+            fluree_db_transact::import::load_side_batches(&mut clean).map_err(ImportError::from)?;
             Ok::<_, ImportError>((clean, carries))
         });
         let mut committed = Vec::new();
@@ -5932,7 +5933,9 @@ where
             let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
             let skolem_base = batch.skolem_base().to_string();
             commit_list_chunk!(
-                batch.into_chunk(state.t + 1, chunk_idx),
+                batch
+                    .into_chunk(state.t + 1, chunk_idx)
+                    .map_err(ImportError::from)?,
                 "held-back lists committed"
             );
             committed.push((skolem_base, chunk_idx));

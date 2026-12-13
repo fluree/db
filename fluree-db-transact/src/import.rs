@@ -1318,6 +1318,9 @@ mod inner {
     /// committed ([`SideBatch::into_chunk`]).
     pub struct SideBatch {
         chunk: ParsedChunk,
+        /// The chunk's spool records and strings, on disk until the batch is
+        /// committed ([`SideBatch::load`]).
+        spilled: Option<Spilled>,
         skolem_base: String,
         /// The data chunk that folded the lists.
         source_chunk: usize,
@@ -1327,14 +1330,118 @@ mod inner {
         compact: bool,
     }
 
+    /// A held-back batch's spool records and string dictionary, written out
+    /// while the batch waits for its document's end, since they are not read
+    /// until it is committed. Its subject dictionary and cells stay in
+    /// memory: [`dirty_side_batches`] reads them.
+    struct Spilled {
+        records: fluree_db_indexer::run_index::spool::SpoolFileInfo,
+        strings: std::path::PathBuf,
+        string_count: u32,
+    }
+
+    impl Spilled {
+        /// Write out `spool`'s records and strings, leaving them empty.
+        fn write(
+            spool: &mut crate::import_sink::BufferedSpoolResult,
+            dir: &std::path::Path,
+            chunk_idx: usize,
+        ) -> std::io::Result<Self> {
+            use std::io::Write;
+            let records = std::mem::take(&mut spool.records);
+            let mut writer = fluree_db_indexer::run_index::spool::SpoolWriter::new(
+                dir.join(format!("chunk_{chunk_idx}.lists.spool")),
+                chunk_idx,
+            )?;
+            for record in &records {
+                writer.push(record)?;
+            }
+            let records = writer.finish()?;
+            let strings = std::mem::take(&mut spool.strings).into_forward_entries();
+            let path = dir.join(format!("chunk_{chunk_idx}.lists.strings"));
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            for string in &strings {
+                out.write_all(&(string.len() as u32).to_le_bytes())?;
+                out.write_all(string)?;
+            }
+            out.into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            Ok(Self {
+                records,
+                strings: path,
+                string_count: strings.len() as u32,
+            })
+        }
+
+        /// Read the records and strings back into `spool`, and remove the
+        /// files.
+        fn read(self, spool: &mut crate::import_sink::BufferedSpoolResult) -> std::io::Result<()> {
+            use fluree_db_indexer::run_index::spool::SpoolReader;
+            let invalid = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
+            let count = self.records.record_count;
+            let mut reader = SpoolReader::open(&self.records.path, count)?;
+            let mut records = Vec::with_capacity(count as usize);
+            while let Some(record) = reader.next_record()? {
+                records.push(record);
+            }
+            let bytes = std::fs::read(&self.strings)?;
+            let mut strings = fluree_db_indexer::run_index::ChunkStringDict::with_capacity(
+                self.string_count as usize,
+            );
+            let mut rest = bytes.as_slice();
+            for id in 0..self.string_count {
+                let (len, tail) = rest
+                    .split_first_chunk::<4>()
+                    .ok_or_else(|| invalid("a held-back batch's strings file is cut short"))?;
+                let len = u32::from_le_bytes(*len) as usize;
+                if tail.len() < len {
+                    return Err(invalid("a held-back batch's strings file is cut short"));
+                }
+                let (string, tail) = tail.split_at(len);
+                if strings.get_or_insert(string) != id {
+                    return Err(invalid(
+                        "a held-back batch's strings read back out of order",
+                    ));
+                }
+                rest = tail;
+            }
+            spool.records = records;
+            spool.strings = strings;
+            self.remove();
+            Ok(())
+        }
+
+        /// Remove the files; a leftover goes with the import's run directory.
+        fn remove(self) {
+            let _ = std::fs::remove_file(&self.records.path);
+            let _ = std::fs::remove_file(&self.strings);
+        }
+    }
+
     impl SideBatch {
         /// The batch's document skolem base.
         pub fn skolem_base(&self) -> &str {
             &self.skolem_base
         }
 
+        /// Read the batch's spilled records and strings back from disk.
+        pub fn load(&mut self) -> Result<()> {
+            let Some(spilled) = self.spilled.take() else {
+                return Ok(());
+            };
+            let Some(spool) = self.chunk.spool_result.as_mut() else {
+                return Err(TransactError::Parse(
+                    "a held-back batch spilled without a spool".to_string(),
+                ));
+            };
+            spilled
+                .read(spool)
+                .map_err(|e| TransactError::Parse(format!("held-back batch read: {e}")))
+        }
+
         /// The batch as the chunk committed at `t`, chunk `chunk_idx`.
-        pub fn into_chunk(self, t: i64, chunk_idx: usize) -> ParsedChunk {
+        pub fn into_chunk(mut self, t: i64, chunk_idx: usize) -> Result<ParsedChunk> {
+            self.load()?;
             let mut chunk = self.chunk;
             if let Some(spool) = &mut chunk.spool_result {
                 spool.chunk_idx = chunk_idx;
@@ -1342,13 +1449,16 @@ mod inner {
                     record.t = t as u32;
                 }
             }
-            chunk
+            Ok(chunk)
         }
 
         /// The triples its lists were folded from, as its data chunk holds
         /// them back: the batch, named elsewhere in its document, is stored
         /// as a transaction of the whole document stores those triples.
-        pub fn rebuild(self) -> Result<crate::import_sink::ListCarry> {
+        pub fn rebuild(mut self) -> Result<crate::import_sink::ListCarry> {
+            if let Some(spilled) = self.spilled.take() {
+                spilled.remove();
+            }
             if !self.compact {
                 return Err(TransactError::Parse(
                     "a list held back for its document's end is no compact list".to_string(),
@@ -1396,6 +1506,13 @@ mod inner {
         crate::import_sink::dirty_candidates(&parts, carries, written)
     }
 
+    /// Read every batch's spilled records and strings back, across the
+    /// current thread pool.
+    pub fn load_side_batches(batches: &mut [SideBatch]) -> Result<()> {
+        use rayon::prelude::*;
+        batches.par_iter_mut().try_for_each(SideBatch::load)
+    }
+
     /// The batch a parse worker encodes `candidates` into, if any (see
     /// [`SideBatch`]).
     fn side_batch(
@@ -1420,7 +1537,7 @@ mod inner {
             lists,
             cells,
         } = candidates;
-        let chunk = list_batch_chunk(
+        let mut chunk = list_batch_chunk(
             Vec::new(),
             lists,
             alloc,
@@ -1431,8 +1548,15 @@ mod inner {
             chunk_idx,
         )?;
         let compact = chunk.op_count as usize == cells.members();
+        let spilled = chunk
+            .spool_result
+            .as_mut()
+            .map(|spool| Spilled::write(spool, dir, chunk_idx))
+            .transpose()
+            .map_err(|e| TransactError::Parse(format!("held-back batch spill: {e}")))?;
         Ok(Some(Box::new(SideBatch {
             chunk,
+            spilled,
             skolem_base,
             source_chunk: chunk_idx,
             cells,
@@ -2004,6 +2128,6 @@ mod inner {
 
 pub use inner::{
     dirty_side_batches, finalize_parsed_chunk, import_commit_with_prelude, import_trig_commit,
-    list_batch_chunk, parse_chunk, parse_chunk_with_prelude, parse_jsonld_chunk, target_graph_iri,
-    ImportCommitResult, ImportState, JsonLdChunk, ParsedChunk, SideBatch,
+    list_batch_chunk, load_side_batches, parse_chunk, parse_chunk_with_prelude, parse_jsonld_chunk,
+    target_graph_iri, ImportCommitResult, ImportState, JsonLdChunk, ParsedChunk, SideBatch,
 };
