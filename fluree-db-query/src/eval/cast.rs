@@ -370,7 +370,7 @@ fn cast_to_string(
         }
         _ => {}
     }
-    let namespace_codes = ctx.map(|c| c.active_snapshot.namespaces());
+    let namespace_codes = ctx.map(ExecutionContext::namespaces);
     v.into_string_value_with_namespaces(namespace_codes)
 }
 

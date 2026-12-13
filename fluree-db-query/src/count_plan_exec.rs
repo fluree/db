@@ -76,7 +76,7 @@ pub(crate) fn count_plan_operator(
                 );
                 return Ok(None);
             }
-            let Some(store) = ctx.binary_store.as_ref() else {
+            let Some(store) = ctx.binary_store() else {
                 tracing::debug!("count plan declined: no binary store");
                 return Ok(None);
             };
@@ -158,7 +158,7 @@ fn type_fold_legs(root: &CountPlanRoot) -> Option<[Ref; 2]> {
 /// Whether this execution reaches [`try_type_star_pred_fold`]: a base-index
 /// read the cursor gate allows, with exactly one `rdf:type` leg.
 fn folds_types(ctx: &ExecutionContext<'_>, legs: &[Ref; 2]) -> bool {
-    let Some(store) = ctx.binary_store.as_ref() else {
+    let Some(store) = ctx.binary_store() else {
         return false;
     };
     if !allow_cursor_fast_path(ctx)
