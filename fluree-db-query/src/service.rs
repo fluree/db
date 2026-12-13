@@ -224,8 +224,7 @@ impl ServiceOperator {
         let ctx_to_use: &ExecutionContext<'_> = if let Some(gref) = graph_ref {
             let mut per_graph_ctx = ctx.with_graph_ref(gref);
             if let Some(ledger_id) = &cross_ledger {
-                per_graph_ctx.binary_store = None;
-                per_graph_ctx.dict_novelty = None;
+                per_graph_ctx.drop_binary_store();
                 per_graph_ctx.runtime_small_dicts = None;
                 per_graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
             }

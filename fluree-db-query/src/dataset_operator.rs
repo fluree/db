@@ -523,8 +523,7 @@ impl DatasetOperator {
             MemberRead::Encoded => {}
             MemberRead::Decoded => member.eager_materialization = true,
             MemberRead::Range => {
-                member.binary_store = None;
-                member.dict_novelty = None;
+                member.drop_binary_store();
                 member.runtime_small_dicts = None;
             }
         }
@@ -723,7 +722,7 @@ pub(crate) fn stamp_seed_row(row: Vec<Binding>, ctx: &ExecutionContext<'_>) -> V
     let requester: Arc<str> = Arc::from(ctx.active_snapshot.ledger_id.as_str());
     row.into_iter()
         .map(|b| match b {
-            Binding::Sid { sid, .. } => match ctx.active_snapshot.decode_sid(&sid) {
+            Binding::Sid { sid, .. } => match ctx.decode_sid(&sid) {
                 Some(iri) => Binding::iri_match(iri, sid, Arc::clone(&requester)),
                 None => Binding::sid(sid),
             },
@@ -849,9 +848,9 @@ impl PrimaryCoding {
         if source.ns_split_mode() != primary.ns_split_mode() {
             return None;
         }
-        let prefix = source.namespaces().get(&ns_code)?;
-        (!prefix.is_empty() && primary.namespaces().get(&ns_code) == Some(prefix))
-            .then(|| prefix.clone())
+        let prefix = source.namespaces().prefix(ns_code)?;
+        (!prefix.is_empty() && primary.namespaces().prefix(ns_code) == Some(prefix))
+            .then(|| prefix.to_string())
     }
 }
 

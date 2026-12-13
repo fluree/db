@@ -496,8 +496,8 @@ impl<'a> TermDicts<'a> {
     /// cross-ledger execution.
     pub(crate) fn of(ctx: &'a crate::context::ExecutionContext<'_>) -> Option<Self> {
         Some(Self::new(
-            ctx.binary_store.as_deref()?,
-            ctx.dict_novelty.as_deref(),
+            ctx.binary_store().map(Arc::as_ref)?,
+            ctx.dict_novelty().map(Arc::as_ref),
         ))
     }
 
@@ -720,10 +720,10 @@ pub(crate) fn equality_norm(ctx: &crate::context::ExecutionContext<'_>) -> Optio
     if ctx.is_multi_ledger() {
         return None;
     }
-    let (novel_subjects, novel_strings) = novelty_layers(ctx.dict_novelty.as_deref());
+    let (novel_subjects, novel_strings) = novelty_layers(ctx.dict_novelty().map(Arc::as_ref));
     Some(EqualityNorm {
-        store: ctx.binary_store.clone()?,
-        novelty: ctx.dict_novelty.clone(),
+        store: ctx.binary_store().cloned()?,
+        novelty: ctx.dict_novelty().cloned(),
         novel_subjects,
         novel_strings,
         novel_predicate_subjects: NovelPredicateSubjects::default(),

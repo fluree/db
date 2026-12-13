@@ -2431,7 +2431,7 @@ pub fn collect_resolved_overlay_ops(
     order: RunSortOrder,
     pred_sid: &Sid,
 ) -> Result<Option<SharedOverlayOps>> {
-    let dn = ctx.dict_novelty.clone().unwrap_or_else(|| {
+    let dn = ctx.dict_novelty().cloned().unwrap_or_else(|| {
         Arc::new(fluree_db_core::dict_novelty::DictNovelty::new_uninitialized())
     });
     if let Some(ops) = predicate_ops_by_segment(ctx, store, g_id, order, pred_sid, &dn) {
@@ -2787,10 +2787,7 @@ impl OverlayOpsBinding {
             }),
             overlay_epoch: ctx.overlay().epoch(),
             to_t: ctx.to_t,
-            dict_novelty_addr: ctx
-                .dict_novelty
-                .as_ref()
-                .map_or(0, |d| Arc::as_ptr(d) as usize),
+            dict_novelty_addr: ctx.dict_novelty().map_or(0, |d| Arc::as_ptr(d) as usize),
             small_dicts_addr: ctx
                 .runtime_small_dicts
                 .map_or(0, |d| d as *const _ as usize),
@@ -3562,8 +3559,7 @@ pub(crate) fn pooled_probe_lane(ctx: &ExecutionContext<'_>, pred_sids: &[&Sid]) 
         && matches!(ctx.active_graphs(), crate::dataset::ActiveGraphs::Single)
         && ctx.overlay_free_single_graph()
         && ctx
-            .binary_store
-            .as_ref()
+            .binary_store()
             .is_some_and(|store| ctx.to_t >= store.max_t())
         && matches!(
             policy_lane_for_predicates(ctx, pred_sids, POLICY_PREDICATE_PROBE_SITE),
@@ -4902,8 +4898,7 @@ pub fn term_to_ref_s_id(
 /// constant columns), which a pooled graph does not have, so they decline.
 #[inline]
 pub fn active_graph_pooled(ctx: &ExecutionContext<'_>) -> bool {
-    ctx.binary_store
-        .as_ref()
+    ctx.binary_store()
         .is_some_and(|store| store.is_pooled(ctx.binary_g_id))
 }
 
@@ -5060,7 +5055,7 @@ fn predicate_may_hold_triple_terms(ctx: &ExecutionContext<'_>, pred_sid: &Sid) -
     if fluree_db_core::is_rdf_reifies(pred_sid) {
         return true;
     }
-    let Some(store) = ctx.binary_store.as_ref() else {
+    let Some(store) = ctx.binary_store() else {
         return false;
     };
     let Some(p_id) = store.sid_to_p_id(pred_sid) else {
@@ -5120,7 +5115,7 @@ pub fn fast_path_store_for_predicate<'a>(
     ctx: &'a ExecutionContext<'_>,
     predicate: &Ref,
 ) -> Result<Option<&'a Arc<BinaryIndexStore>>> {
-    let Some(store) = ctx.binary_store.as_ref() else {
+    let Some(store) = ctx.binary_store() else {
         return Ok(None);
     };
     if !ctx.has_binary_store() || ctx.to_t < store.max_t() {
@@ -5239,8 +5234,7 @@ pub(crate) fn graph_class_table(
     let stats = ctx.active_snapshot.stats.as_ref()?;
     if stats.class_placement.detail_in_store() {
         return ctx
-            .binary_store
-            .as_ref()?
+            .binary_store()?
             .class_table(g_id, ctx.active_snapshot.stats_predicate_keys());
     }
     let graphs = stats.graphs.as_ref()?;
@@ -5258,7 +5252,7 @@ pub(crate) async fn load_class_table(ctx: &ExecutionContext<'_>, g_id: GraphId) 
     if !stats.class_placement.detail_in_store() {
         return;
     }
-    let Some(store) = ctx.binary_store.as_ref() else {
+    let Some(store) = ctx.binary_store() else {
         return;
     };
     let keys = ctx.active_snapshot.stats_predicate_keys();

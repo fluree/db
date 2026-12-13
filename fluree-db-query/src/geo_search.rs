@@ -25,8 +25,8 @@ use fluree_db_binary_index::format::branch::BranchManifest;
 use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 use fluree_db_binary_index::{
-    resolve_overlay_ops, sort_overlay_ops, BinaryCursor, BinaryFilter, BinaryGraphView,
-    BinaryIndexStore, ColumnProjection, GraphTree, OverlayOp, RunSortOrder,
+    resolve_overlay_ops, sort_overlay_ops, BinaryCursor, BinaryFilter, BinaryIndexStore,
+    ColumnProjection, GraphTree, OverlayOp, RunSortOrder,
 };
 use fluree_db_core::geo::{geo_proximity_bounds, haversine_distance};
 use fluree_db_core::o_type::OType;
@@ -352,7 +352,7 @@ impl Operator for GeoSearchOperator {
         }
 
         // Verify binary store is available
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return Err(QueryError::InvalidQuery(
                 "GeoSearch requires binary index (binary_store not configured)".to_string(),
             ));
@@ -398,7 +398,7 @@ impl Operator for GeoSearchOperator {
                 &mut |flake| match crate::binary_scan::translate_one_flake_v3_pub(
                     flake,
                     store,
-                    ctx.dict_novelty.as_ref(),
+                    ctx.dict_novelty(),
                     ctx.runtime_small_dicts,
                     &mut ephemeral_preds,
                     &mut next_ep,
@@ -432,9 +432,8 @@ impl Operator for GeoSearchOperator {
                 self.overlay_ops = ops.into();
             }
             // Build DictOverlay for ephemeral ID translation.
-            if let Some(dict_nov) = ctx.dict_novelty.as_ref() {
-                let gv = BinaryGraphView::with_novelty(store.clone(), g_id, Some(dict_nov.clone()))
-                    .with_namespace_codes_fallback(ctx.namespace_codes_fallback.clone());
+            if let Some(dict_nov) = ctx.dict_novelty() {
+                let gv = ctx.terms().graph_view_in(store, g_id);
                 let dict_ov = crate::dict_overlay::DictOverlay::new(gv, dict_nov.clone());
                 self.dict_overlay = Some(dict_ov);
             }
@@ -471,7 +470,7 @@ impl Operator for GeoSearchOperator {
         }
 
         // Get binary store from context
-        let store = ctx.binary_store.as_ref().ok_or_else(|| {
+        let store = ctx.binary_store().ok_or_else(|| {
             QueryError::InvalidQuery("GeoSearch requires binary_store".to_string())
         })?;
         let g_id = ctx.binary_g_id;
