@@ -237,7 +237,7 @@ When more than one policy targets the same flake, the engine combines them as fo
 
 `f:allow` always takes precedence over `f:query`: if both are set on the same policy, `f:allow` wins.
 
-For a deeper treatment, including the three-state identity resolution semantics (`FoundWithPolicies` / `FoundNoPolicies` / `NotFound`), see the [Policy combining algorithm](programmatic-policy.md#policy-combining-algorithm) section in the programmatic policy API reference.
+For a deeper treatment, including how an identity selects stored policies and always binds `?$identity`, see the [Policy combining algorithm](programmatic-policy.md#policy-combining-algorithm) section in the programmatic policy API reference.
 
 ## Default-allow
 

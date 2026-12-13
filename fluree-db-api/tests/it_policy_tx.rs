@@ -755,8 +755,8 @@ async fn identity_with_policy_class_selects_class_policies() {
     };
 
     // ── identity + policy-class: classes select; insert is allowed ──
-    // The identity is deliberately NOT a resolvable IRI: it must be treated
-    // as bind-only (unbound `?$identity`), not poison rule selection.
+    // The identity is deliberately NOT an IRI the ledger knows: it only
+    // binds `?$identity`, and must not poison rule selection.
     let qc_opts = GovernanceOptions {
         identity: Some("admin@fluree.local".to_string()),
         policy_class: Some(vec!["http://example.org/ns/LeadAppAccess".to_string()]),
