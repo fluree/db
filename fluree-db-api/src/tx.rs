@@ -1021,22 +1021,22 @@ pub(crate) struct StagedShaclContext<'a> {
     /// any IRIs the in-flight transaction has registered. Required
     /// for a cross-ledger `f:shapesSource` (the term context for
     /// compiling M's wire-form shapes against D, so IRIs the in-flight
-    /// transaction introduced are encodable). `None` on commit replay.
+    /// transaction introduced are encodable); also the
+    /// lowering-time IRI resolver for `sh:sparql` constraint
+    /// queries, so constraints over namespaces this transaction
+    /// introduced match their staged data. `None` (commit replay)
+    /// lowers against the snapshot registry.
     pub staged_ns: Option<&'a fluree_db_transact::namespace::NamespaceRegistry>,
 
     /// Namespace codes this operation introduced, which the snapshot will not
-    /// carry until it commits. Validation reads the staged view through the
-    /// snapshot with these added, so every constraint that reads a term's
-    /// text (`sh:pattern`, the length facets, `STR()` in `sh:sparql`, a
-    /// cross-ledger `sh:class` probe) reads a term the operation itself
-    /// brought in as it reads any other; violation messages resolve against
-    /// them too, so such a term has an IRI to report rather than a bare code.
+    /// carry until it commits. Violation messages resolve against these on top
+    /// of the snapshot's, so a term the operation itself brought in still has
+    /// an IRI to report rather than a bare code.
     ///
     /// Every path holds these somewhere of its own — a staging registry's
     /// delta, or the namespace deltas of the commits being replayed — so this
-    /// is the map rather than any one path's carrier for it. Required: a
-    /// pass without them would misjudge exactly those terms.
-    pub uncommitted_namespaces: &'a HashMap<u16, String>,
+    /// is the map rather than any one path's carrier for it.
+    pub uncommitted_namespaces: Option<&'a HashMap<u16, String>>,
 
     /// The JSON-LD context the transaction supplied, used to compact
     /// identifiers in violation messages to the terms the author wrote.
@@ -1147,10 +1147,13 @@ pub(crate) struct CrossLedgerShapesModel {
 #[cfg(feature = "shacl")]
 impl CrossLedgerShapesModel {
     /// Handle for `sh:class` value-set probes against this model's shapes
-    /// graph after a local membership miss. A data-side Sid reaches the
-    /// model's term space through its IRI, which the data snapshot validation
-    /// reads names.
-    pub(crate) fn membership(&self) -> fluree_db_shacl::CrossLedgerMembership<'_> {
+    /// graph after a local membership miss. `data_ns_map` maps the data
+    /// ledger's namespace codes to prefixes, which translates a data-side Sid
+    /// into the model's term space.
+    pub(crate) fn membership<'a>(
+        &'a self,
+        data_ns_map: &'a fluree_db_core::NamespaceTable,
+    ) -> fluree_db_shacl::CrossLedgerMembership<'a> {
         fluree_db_shacl::CrossLedgerMembership {
             model_db: fluree_db_core::GraphDbRef::new(
                 &self.model_db.snapshot,
@@ -1158,6 +1161,7 @@ impl CrossLedgerShapesModel {
                 self.model_db.overlay.as_ref(),
                 self.model_db.t,
             ),
+            data_ns_map,
             same_term_space: false,
         }
     }
@@ -1280,13 +1284,12 @@ pub(crate) async fn resolve_cross_ledger_schema_for_tx(
 /// ASTs) with zero re-query of M. The commit is what tells a recreated or
 /// rebased M apart from the one cached at the same `t`.
 ///
-/// `data_namespace_count` is the size of D's namespace table the wire was
-/// translated against. An IRI of M's whose namespace D has no code for
-/// translates to a term that matches no data; once D registers the namespace
-/// the same IRI translates to the term D's data uses. Along committed history
-/// the table only grows, so its size names it; an entry is only stored for a
-/// write staged on the governing state's own table, never on one holding a
-/// multi-operation request's uncommitted namespaces.
+/// `data_namespaces` names D's namespace table the wire was translated
+/// against. An IRI of M's whose namespace D has no code for translates to a
+/// term that matches no data; once D registers the namespace the same IRI
+/// translates to the term D's data uses. An entry is only stored for a write
+/// staged on the governing state's own table: one holding a multi-operation
+/// request's uncommitted namespaces is no later write's.
 #[cfg(feature = "shacl")]
 #[derive(Clone, PartialEq, Eq)]
 enum CachedShapeSource {
@@ -1297,7 +1300,7 @@ enum CachedShapeSource {
         graph_iri: String,
         resolved_t: i64,
         commit_id: Option<fluree_db_core::ContentId>,
-        data_namespace_count: usize,
+        data_namespaces: fluree_db_core::NamespaceTableId,
     },
 }
 
@@ -1600,11 +1603,13 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     };
     // Cross-ledger `sh:class` value-sets: the model's shapes graph (where the
     // controlled vocabulary lives alongside the shapes) is consulted on
-    // demand after a local membership miss, translating D's Sids through
-    // their IRIs, which the snapshot validation reads names.
+    // demand after a local membership miss, translating D's Sids through the
+    // staged registry's table, which holds the codes the transaction
+    // allocated beside the snapshot's.
     let cross_ledger_membership = shapes_model
         .as_ref()
-        .map(CrossLedgerShapesModel::membership);
+        .zip(ctx.staged_ns)
+        .map(|(model, staged_ns)| model.membership(staged_ns.table()));
 
     // Current (novelty-aware) RDFS hierarchy: subclass targeting must see
     // relations committed since the last index build. Cached on the ledger
@@ -1686,24 +1691,20 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
                     // source; the same-ledger `f:shapesSource` resolution is
                     // skipped.
                     membership_g_ids = vec![0];
-                    // Reuse is only sound when the staged registry is the
-                    // governing state's own table: the wire compiles against
-                    // it, and a namespace delta changes how M's IRIs
-                    // translate. An operation after the first in a
-                    // multi-operation request stages on a table holding the
-                    // earlier operations' namespaces, which the request may
-                    // never commit.
-                    let no_new_namespaces = ctx.uncommitted_namespaces.is_empty()
-                        && view.base().snapshot.namespaces().len()
-                            == base.snapshot.namespaces().len();
-                    if no_new_namespaces && cross_ledger_schema.is_none() {
+                    // The wire compiles against the staged table, and the
+                    // compile is kept only when that is the governing state's
+                    // own: one holding namespaces this request registered,
+                    // here or in an earlier operation, may never be committed.
+                    let data_namespaces = staged_ns.table().id();
+                    let governing_table = data_namespaces == base.snapshot.namespaces().id();
+                    if governing_table && cross_ledger_schema.is_none() {
                         let source = CachedShapeSource::CrossLedger {
                             model_ledger_id: wire.origin.model_ledger_id.clone(),
                             model_instance: wire.model_instance,
                             graph_iri: wire.origin.graph_iri.clone(),
                             resolved_t: wire.origin.resolved_t,
                             commit_id: wire.origin.commit_id.clone(),
-                            data_namespace_count: staged_ns.code_count(),
+                            data_namespaces,
                         };
                         precompiled = probe_shacl_compile_cache(base, &source);
                         cache_source = Some(source);
@@ -1838,9 +1839,16 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     fluree_db_transact::attach_staged_dicts(view)?;
     let view: &StagedLedger = view;
 
-    // 6. Validate each pass over its own graphs, in their own modes, reading
-    //    the view through the snapshot plus the namespaces this operation
-    //    introduced, so its own terms read as any other's.
+    // 6. Validate each pass over its own graphs, in their own modes.
+    // sh:sparql constraint queries name terms through the staged registry's
+    // table when the caller threads one — snapshot namespaces plus this
+    // transaction's allocations — so a constraint over a namespace the
+    // in-flight transaction introduced matches its staged data and reads
+    // its IRIs.
+    let staged_terms = ctx
+        .staged_ns
+        .and_then(|r| r.table().staged_over(view.base().snapshot.namespaces()));
+    let staged_terms = staged_terms.as_ref();
     let mut warn_violations = Vec::new();
     let mut reject_violations = Vec::new();
     if let (Some(cache), Some(policy)) = (stored_cache, &stored_policy) {
@@ -1852,7 +1860,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &membership_g_ids,
             cross_ledger_membership,
-            ctx.uncommitted_namespaces,
+            staged_terms,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);
@@ -1866,6 +1874,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
         let inline_membership =
             inline_bundle_db.map(|model_db| fluree_db_shacl::CrossLedgerMembership {
                 model_db,
+                data_ns_map: view.base().snapshot.namespaces(),
                 same_term_space: true,
             });
         let outcome = validate_view_with_shacl(
@@ -1876,7 +1885,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &[fluree_db_core::DEFAULT_GRAPH_ID],
             inline_membership,
-            ctx.uncommitted_namespaces,
+            staged_terms,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);
@@ -1922,19 +1931,17 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
 fn violation_namespaces(
     view: &StagedLedger,
     ctx: &StagedShaclContext<'_>,
-) -> std::sync::Arc<std::collections::HashMap<u16, String>> {
+) -> std::sync::Arc<fluree_db_core::NamespaceTable> {
     let base = view.base().snapshot.shared_namespaces();
-    let uncommitted = ctx.uncommitted_namespaces;
-    if uncommitted.is_empty() {
-        return base;
+    match ctx.uncommitted_namespaces {
+        // A namespace that contradicts the snapshot's names nothing the
+        // snapshot can report; its identifiers keep their codes.
+        Some(uncommitted) if !uncommitted.is_empty() => base
+            .extended(uncommitted)
+            .map(std::sync::Arc::new)
+            .unwrap_or(base),
+        _ => base,
     }
-    let mut merged = (*base).clone();
-    merged.extend(
-        uncommitted
-            .iter()
-            .map(|(code, prefix)| (*code, prefix.clone())),
-    );
-    std::sync::Arc::new(merged)
 }
 
 /// The graphs inline request shapes (`opts.shapes`) validate, with their mode:
@@ -2215,7 +2222,7 @@ async fn validate_staged_shacl(
             graph_delta: Some(graph_delta),
             tracker,
             staged_ns: Some(ns_registry),
-            uncommitted_namespaces: ns_registry.delta(),
+            uncommitted_namespaces: Some(ns_registry.delta()),
             txn_context,
             inline_shape_bundle,
             requested_validation_mode: request.requested_validation_mode,

@@ -523,10 +523,27 @@ fn materialize_binding(
     }
 }
 
-/// What bounds a constraint query, and where one that cannot run goes: the
-/// per-request inputs it needs beyond the shape itself.
+/// Evaluate one `sh:sparql` constraint against one focus node.
+///
+/// Every solution row of the constraint's SELECT (with `$this` pre-bound to
+/// `focus`) becomes one violation. `fallback_path` is the owning property
+/// shape's predicate path, reported when the solution does not bind `?path`.
+///
+/// `staged_terms`, when provided, is the table the query names terms through
+/// in place of the snapshot's: staging passes its registry's table (snapshot +
+/// this transaction's allocations) so a constraint over a namespace the
+/// in-flight transaction introduced matches its staged data and reads its
+/// IRIs. Either way, an IRI whose namespace the ledger has never seen lowers
+/// to a never-matching Sid: a constraint over vocabulary with no data is
+/// silently inert, never an error.
+/// The two per-request inputs a constraint query needs beyond the shape
+/// itself: how IRIs lower, and what bounds the query.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SparqlConstraintCtx<'a> {
+    /// The table a write in flight staged on, where it is not the
+    /// snapshot's: the query lowers and runs against it. `None` reads the
+    /// data snapshot's.
+    pub staged_terms: Option<&'a Arc<fluree_db_core::NamespaceTable>>,
     /// Request deadline and per-query memory ceiling. `None` leaves the
     /// constraint body unbounded — see [`crate::ShaclEngine::with_cancellation`].
     pub cancellation: Option<&'a fluree_db_core::QueryCancellation>,
@@ -646,19 +663,6 @@ pub(crate) async fn validate_sparql_constraint(
     }
 }
 
-/// Evaluate one `sh:sparql` constraint against one focus node.
-///
-/// Every solution row of the constraint's SELECT (with `$this` pre-bound to
-/// `focus`) becomes one violation. `fallback_path` is the owning property
-/// shape's predicate path, reported when the solution does not bind `?path`.
-///
-/// The query's IRIs lower, and its terms decode, through the data snapshot's
-/// namespace table, which on the write path holds the namespaces the write
-/// itself allocated: a constraint over a namespace the in-flight transaction
-/// introduced matches its staged data and reads its text through `STR()`. An
-/// IRI whose namespace the ledger has never seen lowers to a never-matching
-/// Sid: a constraint over vocabulary with no data is silently inert, never an
-/// error.
 async fn run_sparql_constraint(
     data: DataView<'_>,
     focus: &Sid,
@@ -688,13 +692,17 @@ async fn run_sparql_constraint(
         .parsed
         .as_ref()
         .map_err(|e| constraint_failure(e.clone()))?;
-    // Lower against the data snapshot, the write's own namespaces included —
-    // a fresh `VarRegistry` per call keeps compiled shapes
+    // Lower against the staged registry when one is provided, else the data
+    // snapshot — a fresh `VarRegistry` per call keeps compiled shapes
     // snapshot-independent (the shapes cache can outlive namespace
     // allocations on the data ledger).
     let mut vars = VarRegistry::new();
-    let mut query = fluree_db_sparql::lower_sparql(ast, db.snapshot, &mut vars)
-        .map_err(|e| constraint_failure(format!("failed to lower sh:select query: {e}")))?;
+    let lowered = match exec.staged_terms {
+        Some(terms) => fluree_db_sparql::lower_sparql(ast, terms.as_ref(), &mut vars),
+        None => fluree_db_sparql::lower_sparql(ast, db.snapshot, &mut vars),
+    };
+    let mut query =
+        lowered.map_err(|e| constraint_failure(format!("failed to lower sh:select query: {e}")))?;
 
     // Lowered variables register under their `?`-prefixed surface name.
     let this_var = vars.get_or_insert("?this");
@@ -759,6 +767,7 @@ async fn run_sparql_constraint(
             // body without one walks as far as it likes. Pre-binding `$this`
             // bounds where the query starts, not how much it reads.
             cancellation: exec.cancellation.cloned(),
+            namespaces: exec.staged_terms.cloned(),
             ..Default::default()
         },
     )
@@ -780,6 +789,10 @@ async fn run_sparql_constraint(
 
     // Decode context for late-materialized (encoded) bindings.
     let ctx = ExecutionContext::from_graph_db_ref(db, &vars);
+    let ctx = match exec.staged_terms {
+        Some(terms) => ctx.with_namespaces(Arc::clone(terms)),
+        None => ctx,
+    };
 
     let mut results = Vec::new();
     for batch in &batches {

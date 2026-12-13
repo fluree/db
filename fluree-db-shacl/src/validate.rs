@@ -15,7 +15,7 @@ use crate::constraints::value::{
 };
 use crate::constraints::{Constraint, ConstraintViolation, NestedShape, NodeConstraint};
 use crate::data_view::{DataSources, DataView};
-use crate::error::{Result, ShaclError};
+use crate::error::Result;
 use fluree_db_core::{
     FlakeValue, GraphDbRef, GraphId, IndexType, LedgerSnapshot, NoOverlay, RangeMatch, RangeTest,
     SchemaHierarchy, Sid,
@@ -55,9 +55,9 @@ type ActiveShapeChecks = Mutex<HashSet<(Sid, ShapeId)>>;
 /// (the `f:shapesSource` graph[s]) plus the per-transaction memo. `Copy`
 /// because it is just two borrows passed down the validation call tree.
 /// A live cross-ledger membership source for `sh:class`: a handle into the
-/// model ledger M holding the controlled vocabulary. A D-term Sid is
-/// translated into M's term space through its IRI, which the data view's
-/// snapshot names (on the write path, with the write's own namespaces).
+/// model ledger M holding the controlled vocabulary, plus the data ledger's
+/// namespace map (code → IRI prefix, including this transaction's staged
+/// allocations) needed to translate D-term Sids into M's term space.
 #[derive(Clone, Copy)]
 pub struct CrossLedgerMembership<'a> {
     /// `GraphDbRef` into M's value-set graph at the resolved `t`.
@@ -68,6 +68,11 @@ pub struct CrossLedgerMembership<'a> {
     /// of the decode-to-IRI / re-encode-against-M translation — which would
     /// always miss against a bundle backed by an empty genesis snapshot.
     pub same_term_space: bool,
+    /// D's namespace codes → IRI prefixes (base + this transaction's staged
+    /// allocations). Used to decode a D-term Sid to its full IRI before
+    /// re-encoding it against M (whose split mode may differ), because the
+    /// staged base snapshot alone can't decode namespaces introduced this txn.
+    pub data_ns_map: &'a fluree_db_core::NamespaceTable,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +90,10 @@ struct ClassMembershipCtx<'a> {
     /// Current RDFS hierarchy for always-on entailment: property paths and
     /// pair constraints traverse `p` plus its subproperties.
     hierarchy: Option<&'a SchemaHierarchy>,
+    /// The table `sh:sparql` constraint queries name terms through, where a
+    /// write in flight staged on one that is not the snapshot's; `None` reads
+    /// the data snapshot's.
+    staged_terms: Option<&'a Arc<fluree_db_core::NamespaceTable>>,
     /// Cooperative cancellation for `sh:sparql` constraint queries. Carries
     /// the request deadline AND the per-query memory ceiling — the ceiling is
     /// only installed when a cancellation is present, so without one a
@@ -367,6 +376,7 @@ impl ShaclEngine {
         focus_node: &Sid,
         node_types: &[Sid],
         cross_ledger: Option<CrossLedgerMembership<'_>>,
+        staged_terms: Option<&Arc<fluree_db_core::NamespaceTable>>,
     ) -> Result<ValidationReport> {
         let mut results = Vec::new();
 
@@ -434,6 +444,7 @@ impl ShaclEngine {
             cache: &self.class_cache,
             cross_ledger,
             hierarchy: self.hierarchy.as_ref(),
+            staged_terms,
             cancellation: self.cancellation.as_ref(),
             failures: self.constraint_failures.as_deref(),
             failure_severity: None,
@@ -473,7 +484,8 @@ impl ShaclEngine {
         node_types: &[Sid],
     ) -> Result<ValidationReport> {
         let db = GraphDbRef::new(snapshot, g_id, &NoOverlay, snapshot.t);
-        self.validate_node(db, focus_node, node_types, None).await
+        self.validate_node(db, focus_node, node_types, None, None)
+            .await
     }
 
     /// Validate all focus nodes targeted by shapes
@@ -489,6 +501,19 @@ impl ShaclEngine {
         db: GraphDbRef<'_>,
         cross_ledger: Option<CrossLedgerMembership<'_>>,
     ) -> Result<ValidationReport> {
+        self.validate_all_with_membership_and_terms(db, cross_ledger, None)
+            .await
+    }
+
+    /// [`Self::validate_all_with_membership`] with the table `sh:sparql`
+    /// constraint queries name terms through (see
+    /// [`ClassMembershipCtx::staged_terms`]).
+    pub async fn validate_all_with_membership_and_terms(
+        &self,
+        db: GraphDbRef<'_>,
+        cross_ledger: Option<CrossLedgerMembership<'_>>,
+        staged_terms: Option<&Arc<fluree_db_core::NamespaceTable>>,
+    ) -> Result<ValidationReport> {
         let mut all_results = Vec::new();
 
         // Collect all shapes for logical constraint resolution
@@ -499,6 +524,7 @@ impl ShaclEngine {
             cache: &self.class_cache,
             cross_ledger,
             hierarchy: self.hierarchy.as_ref(),
+            staged_terms,
             cancellation: self.cancellation.as_ref(),
             failures: self.constraint_failures.as_deref(),
             failure_severity: None,
@@ -691,7 +717,9 @@ impl ShaclEngine {
                 .collect();
 
             // Validate this node against applicable shapes
-            let report = self.validate_node(db, subject, &node_types, None).await?;
+            let report = self
+                .validate_node(db, subject, &node_types, None, None)
+                .await?;
             all_results.extend(report.results);
         }
 
@@ -883,6 +911,7 @@ fn validate_shape<'a>(
                 shape.severity,
                 &shape.id,
                 crate::sparql::SparqlConstraintCtx {
+                    staged_terms: class_ctx.and_then(|c| c.staged_terms),
                     cancellation: class_ctx.and_then(|c| c.cancellation),
                     failures: class_ctx.and_then(|c| c.failures),
                     failure_severity: class_ctx.and_then(|c| c.failure_severity),
@@ -1156,7 +1185,7 @@ async fn focus_value_violations<'a>(
             Constraint::Pattern(..) | Constraint::MinLength(_) | Constraint::MaxLength(_) => {
                 // String facets evaluate STR(focus), but the reported value
                 // node is the focus itself — not its stringified IRI.
-                let effective = stringify_iri_values(db, constraint, &values)?;
+                let effective = stringify_iri_values(db, &values);
                 violations.extend(
                     validate_constraint(constraint, &effective, &datatypes, &[None])?
                         .into_iter()
@@ -1751,7 +1780,7 @@ fn validate_nested_shape<'a>(
                     | Constraint::MaxLength(_)
                         if has_iri_ref(&values) =>
                     {
-                        let effective = stringify_iri_values(db, constraint, &values)?;
+                        let effective = stringify_iri_values(db, &values);
                         let violations =
                             validate_constraint(constraint, &effective, &datatypes, &langs)?;
                         for violation in violations {
@@ -1875,6 +1904,7 @@ async fn validate_property_shape<'a>(
                 prop_shape.severity,
                 &prop_shape.id,
                 crate::sparql::SparqlConstraintCtx {
+                    staged_terms: class_ctx.and_then(|c| c.staged_terms),
                     cancellation: class_ctx.and_then(|c| c.cancellation),
                     failures: class_ctx.and_then(|c| c.failures),
                     failure_severity: class_ctx.and_then(|c| c.failure_severity),
@@ -2092,7 +2122,7 @@ async fn validate_property_shape<'a>(
                 if has_iri_ref(&values) =>
             {
                 // String facets apply to STR(iri) — decode IRI refs first.
-                let effective = stringify_iri_values(db, constraint, &values)?;
+                let effective = stringify_iri_values(db, &values);
                 let violations = validate_constraint(constraint, &effective, &datatypes, &langs)?;
                 for violation in violations {
                     results.push(ValidationResult {
@@ -2481,8 +2511,7 @@ async fn check_value_against_nested_shape<'a>(
                 .is_empty(),
                 // String facets match STR(iri) for IRI values.
                 Constraint::Pattern(..) | Constraint::MinLength(_) | Constraint::MaxLength(_) => {
-                    let effective =
-                        stringify_iri_values(db, constraint, std::slice::from_ref(value))?;
+                    let effective = stringify_iri_values(db, std::slice::from_ref(value));
                     validate_constraint(constraint, &effective, dt_slice, &lang_arr)?.is_empty()
                 }
                 _ => validate_constraint(
@@ -2527,18 +2556,10 @@ fn conforms(nested_results: &[ValidationResult]) -> bool {
 
 /// Replace IRI refs with their full-IRI string form for the string facets
 /// (`sh:pattern` / `sh:minLength` / `sh:maxLength`), per SPARQL `STR()`.
-/// Blank nodes stay refs (string facets fail on them, per spec).
-///
-/// The IRI comes from the namespace table of the snapshot `db` reads, which
-/// on the write path holds the namespaces the write itself allocated (see
-/// `LedgerSnapshot::with_uncommitted_namespaces`). An IRI that table cannot
-/// name is an error, not a value the facet fails: the facet never read the
-/// value, so it has no result to report, at any nesting.
-fn stringify_iri_values(
-    db: DataView<'_>,
-    constraint: &Constraint,
-    values: &[FlakeValue],
-) -> Result<Vec<FlakeValue>> {
+/// Blank nodes stay refs (string facets fail on them, per spec); an IRI whose
+/// namespace can't be decoded (e.g. allocated in this very transaction) also
+/// stays a ref and fails closed.
+fn stringify_iri_values(db: DataView<'_>, values: &[FlakeValue]) -> Vec<FlakeValue> {
     values
         .iter()
         .map(|v| match v {
@@ -2547,11 +2568,8 @@ fn stringify_iri_values(
                 .snapshot
                 .decode_sid(sid)
                 .map(FlakeValue::String)
-                .ok_or_else(|| ShaclError::UnresolvableTerm {
-                    constraint: constraint.description(),
-                    value: sid.clone(),
-                }),
-            _ => Ok(v.clone()),
+                .unwrap_or_else(|| v.clone()),
+            _ => v.clone(),
         })
         .collect()
 }
@@ -2953,27 +2971,32 @@ async fn value_conforms_to_class(
     // Cross-ledger fallback: the controlled vocabulary lives in a model ledger.
     // Only reached when the value isn't typed locally.
     if let Some(cl) = cross_ledger {
-        return value_conforms_cross_ledger(cl, db.graph.snapshot, value_ref, expected_class).await;
+        return value_conforms_cross_ledger(cl, value_ref, expected_class).await;
     }
 
     Ok(false)
 }
 
+/// Decode a data-ledger Sid to its IRI using an explicit namespace-code map.
+///
+/// Mirrors `LedgerSnapshot::decode_sid` but reads from a supplied map so that
+/// namespaces this transaction *staged* (absent from the base snapshot) still
+/// decode. `EMPTY` / `OVERFLOW` codes carry the full IRI as the name.
+fn decode_sid_with_ns_map(ns_map: &fluree_db_core::NamespaceTable, sid: &Sid) -> Option<String> {
+    ns_map.decode_sid(sid)
+}
+
 /// Resolve `sh:class` membership against a cross-ledger model ledger `M`.
 ///
 /// `value_ref` / `expected_class` are Sids in the data ledger D's term space,
-/// so they are decoded to IRIs against `data` (D's snapshot as validation
-/// reads it, the write's own namespaces included) and re-encoded against M —
-/// which re-splits with its own mode, so differing namespace-split modes
-/// between the ledgers are handled correctly. Well-known vocab predicates
-/// (`rdf:type`, `rdfs:subClassOf`) share global namespace codes across
-/// ledgers, so only the user IRIs need translation. If M has never seen the
-/// value or class IRI, it cannot be a member there; a D term `data` cannot
-/// name is an error rather than "not a member", since the probe never read
-/// it.
+/// so they are decoded to IRIs against D's (staged) namespace map and
+/// re-encoded against M — which re-splits with its own mode, so differing
+/// namespace-split modes between the ledgers are handled correctly. Well-known
+/// vocab predicates (`rdf:type`, `rdfs:subClassOf`) share global namespace
+/// codes across ledgers, so only the user IRIs need translation. If M has never
+/// seen the value or class IRI, it cannot be a member there.
 async fn value_conforms_cross_ledger(
     cl: CrossLedgerMembership<'_>,
-    data: &LedgerSnapshot,
     value_ref: &Sid,
     expected_class: &Sid,
 ) -> Result<bool> {
@@ -2983,16 +3006,15 @@ async fn value_conforms_cross_ledger(
         // shapes bundle) — probe with the data-side Sids directly.
         (value_ref.clone(), expected_class.clone())
     } else {
-        // D term -> IRI -> M term. A missing encode means the value/class is
-        // simply not known to M -> not a member there.
-        let iri = |sid: &Sid| {
-            data.decode_sid(sid)
-                .ok_or_else(|| ShaclError::UnresolvableTerm {
-                    constraint: format!("sh:class {}", expected_class.name),
-                    value: sid.clone(),
-                })
+        // D term -> IRI (via D's staged ns map) -> M term. A missing
+        // decode/encode means the value/class is simply not known to M ->
+        // not a member there.
+        let (Some(value_iri), Some(class_iri)) = (
+            decode_sid_with_ns_map(cl.data_ns_map, value_ref),
+            decode_sid_with_ns_map(cl.data_ns_map, expected_class),
+        ) else {
+            return Ok(false);
         };
-        let (value_iri, class_iri) = (iri(value_ref)?, iri(expected_class)?);
         let (Some(m_value), Some(m_class)) = (
             m_db.snapshot.encode_iri_strict(&value_iri),
             m_db.snapshot.encode_iri_strict(&class_iri),

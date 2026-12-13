@@ -19,7 +19,7 @@ use super::config::FormatterConfig;
 use super::datatype::{ill_typed_json_literal, json_document};
 use super::iri::{IriCompactor, NodeRef};
 use super::json_write::{push_bool, push_f64, push_i64, push_json_string, push_value};
-use super::{materialize, FormatError, Result};
+use super::{materialize, ByteLimit, FormatError, Result};
 use crate::QueryResult;
 use fluree_db_core::FlakeValue;
 use fluree_db_query::binding::Binding;
@@ -77,6 +77,7 @@ pub fn format_string(
     result: &QueryResult,
     compactor: &IriCompactor,
     _config: &FormatterConfig,
+    limit: ByteLimit,
 ) -> Result<String> {
     debug_assert!(
         !result.output.is_select_one(),
@@ -95,7 +96,7 @@ pub fn format_string(
         .saturating_mul(cols_hint.max(1))
         .saturating_mul(48)
         .saturating_add(16);
-    let mut out = String::with_capacity(est);
+    let mut out = String::with_capacity(limit.capacity(est));
 
     out.push('[');
     let mut first_row = true;
@@ -156,9 +157,11 @@ pub fn format_string(
                 }
             }
             out.push('}');
+            limit.check(out.len())?;
         }
     }
     out.push(']');
+    limit.check(out.len())?;
     Ok(out)
 }
 
@@ -652,7 +655,7 @@ mod tests {
         namespaces.insert(2, "http://www.w3.org/2001/XMLSchema#".to_string());
         namespaces.insert(3, "http://www.w3.org/1999/02/22-rdf-syntax-ns#".to_string());
         namespaces.insert(100, "http://example.org/".to_string());
-        IriCompactor::from_namespaces(std::sync::Arc::new(namespaces))
+        IriCompactor::from_namespaces(crate::format::iri::test_table(namespaces))
     }
 
     /// A compactor whose context sets `@vocab` to the same namespace as the
@@ -665,7 +668,7 @@ mod tests {
             &serde_json::json!({"@vocab": "http://example.org/lists/"}),
         )
         .unwrap();
-        IriCompactor::new(std::sync::Arc::new(namespaces), &context)
+        IriCompactor::new(crate::format::iri::test_table(namespaces), &context)
     }
 
     /// Regression for #1280: the `@id` of a reference must not be compacted
@@ -838,7 +841,7 @@ mod tests {
     fn a_computed_iri_streams_compacted_in_full_or_as_a_blank_node() {
         let ctx = ParsedContext::parse(None, &serde_json::json!({"c": "http://computed.example/"}))
             .unwrap();
-        let compactor = IriCompactor::new(std::sync::Arc::new(HashMap::new()), &ctx);
+        let compactor = IriCompactor::new(crate::format::iri::test_table(HashMap::new()), &ctx);
         let r = make_result(
             &["?a", "?b", "?c"],
             vec![vec![
@@ -848,7 +851,13 @@ mod tests {
             ]],
         );
         assert_eq!(
-            format_string(&r, &compactor, &FormatterConfig::typed_json()).unwrap(),
+            format_string(
+                &r,
+                &compactor,
+                &FormatterConfig::typed_json(),
+                ByteLimit::NONE
+            )
+            .unwrap(),
             r#"[{"?a":{"@id":"c:x"},"?b":{"@id":"http://elsewhere.example/y"},"?c":{"@id":"_:b0"}}]"#,
             "typed JSON"
         );
@@ -858,7 +867,13 @@ mod tests {
     fn assert_parity(result: &QueryResult, compactor: &IriCompactor) {
         let dom = format(result, compactor, &FormatterConfig::typed_json()).unwrap();
         let want = serde_json::to_string(&dom).unwrap();
-        let got = format_string(result, compactor, &FormatterConfig::typed_json()).unwrap();
+        let got = format_string(
+            result,
+            compactor,
+            &FormatterConfig::typed_json(),
+            ByteLimit::NONE,
+        )
+        .unwrap();
         assert_eq!(got, want, "streaming TypedJson diverged from DOM");
     }
 

@@ -92,6 +92,19 @@ impl IriEncoder for LedgerSnapshot {
     }
 }
 
+/// A namespace table encodes as a write staged on it does: a write in
+/// flight names its terms through its registry's table, which holds the
+/// namespaces the write registers beside the snapshot's.
+impl IriEncoder for fluree_db_core::NamespaceTable {
+    fn encode_iri(&self, iri: &str) -> Option<Sid> {
+        Some(fluree_db_core::NamespaceTable::encode_iri(self, iri))
+    }
+
+    fn encode_iri_strict(&self, iri: &str) -> Option<Sid> {
+        fluree_db_core::NamespaceTable::encode_iri_strict(self, iri)
+    }
+}
+
 /// Stub encoder that always fails
 ///
 /// Useful for testing parsing without a database, or for WASM contexts

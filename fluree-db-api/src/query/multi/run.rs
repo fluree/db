@@ -9,8 +9,15 @@
 //! These helpers are also useful directly — e.g., a custom dispatcher or
 //! a test fixture can run one sub-query at a time without involving the
 //! envelope dispatcher.
+//!
+//! Each comes in two forms: the result as a value ([`SubqueryOutput`]), or
+//! as the JSON text `serde_json` writes for that value ([`SubqueryJson`]),
+//! written without building the value where the string formatter writes
+//! the same text and held to the response-size limit of the execution
+//! options as it is written. The dispatcher runs the text form.
 
-use crate::format::FormatterConfig;
+use crate::format::{ByteLimit, FormatterConfig, JsonParts};
+use crate::query::builder::FromQueryBuilder;
 use crate::{
     ApiError, Fluree, GovernanceOptions, QueryExecutionOptions, Result, TrackingOptions,
     TrackingTally,
@@ -32,6 +39,28 @@ pub struct SubqueryOutput {
     /// caller-supplied tracking options (SPARQL) requested tracking;
     /// `None` otherwise.
     pub tally: Option<TrackingTally>,
+}
+
+/// [`SubqueryOutput`] with the result as JSON text.
+#[derive(Debug)]
+pub struct SubqueryJson {
+    /// The compact JSON text `serde_json` writes for
+    /// [`SubqueryOutput::data`].
+    pub text: String,
+    /// Tracking telemetry, as [`SubqueryOutput::tally`].
+    pub tally: Option<TrackingTally>,
+    /// The response-size limit the sub-query ran under.
+    limit: ByteLimit,
+}
+
+impl SubqueryJson {
+    /// The [`TrackedQueryResponse`](crate::TrackedQueryResponse) a tracked
+    /// single query answers with, around this result, as `serde_json` writes
+    /// it: in pieces so the result is not copied, held to the response-size
+    /// limit the sub-query ran under.
+    pub fn into_tracked_response_parts(self) -> Result<JsonParts> {
+        crate::query::tracked_response_parts(self.text, self.tally, self.limit)
+    }
 }
 
 /// Execute a JSON-LD sub-query through the connection (`query_from()`)
@@ -56,12 +85,8 @@ pub async fn run_jsonld_subquery(
     format: Option<FormatterConfig>,
     execution: QueryExecutionOptions,
 ) -> Result<SubqueryOutput> {
+    let builder = jsonld_builder(fluree, query_json, format, execution);
     if has_tracking_opts(query_json) {
-        let mut builder = fluree.query_from().jsonld(query_json);
-        builder = builder.execution_options(execution);
-        if let Some(cfg) = format {
-            builder = builder.format(cfg);
-        }
         let response = builder
             .execute_tracked()
             .await
@@ -80,13 +105,36 @@ pub async fn run_jsonld_subquery(
             tally: Some(tally),
         })
     } else {
-        let mut builder = fluree.query_from().jsonld(query_json);
-        builder = builder.execution_options(execution);
-        if let Some(cfg) = format {
-            builder = builder.format(cfg);
-        }
         let data = builder.execute_formatted().await?;
         Ok(SubqueryOutput { data, tally: None })
+    }
+}
+
+/// [`run_jsonld_subquery`], with the result as JSON text.
+pub async fn run_jsonld_subquery_json(
+    fluree: &Fluree,
+    query_json: &JsonValue,
+    format: Option<FormatterConfig>,
+    execution: QueryExecutionOptions,
+) -> Result<SubqueryJson> {
+    let builder = jsonld_builder(fluree, query_json, format, execution);
+    run_json(builder, has_tracking_opts(query_json)).await
+}
+
+/// The connection-scoped builder a JSON-LD sub-query runs on.
+fn jsonld_builder<'a>(
+    fluree: &'a Fluree,
+    query_json: &'a JsonValue,
+    format: Option<FormatterConfig>,
+    execution: QueryExecutionOptions,
+) -> FromQueryBuilder<'a> {
+    let builder = fluree
+        .query_from()
+        .jsonld(query_json)
+        .execution_options(execution);
+    match format {
+        Some(cfg) => builder.format(cfg),
+        None => builder,
     }
 }
 
@@ -118,20 +166,9 @@ pub async fn run_sparql_subquery(
     format: Option<FormatterConfig>,
     execution: QueryExecutionOptions,
 ) -> Result<SubqueryOutput> {
-    // Only attach the policy channel when there's an actual policy input —
-    // an empty `GovernanceOptions` would needlessly divert from the
-    // plain path (and `connection_opts` takes precedence over it).
-    let policy = policy.filter(GovernanceOptions::has_any_policy_inputs);
-
-    if let Some(opts) = tracking {
-        let mut builder = fluree.query_from().sparql(sparql).tracking(opts);
-        builder = builder.execution_options(execution);
-        if let Some(qc) = policy {
-            builder = builder.connection_opts(qc);
-        }
-        if let Some(cfg) = format {
-            builder = builder.format(cfg);
-        }
+    let tracked = tracking.is_some();
+    let builder = sparql_builder(fluree, sparql, policy, tracking, format, execution);
+    if tracked {
         let response = builder
             .execute_tracked()
             .await
@@ -150,16 +187,80 @@ pub async fn run_sparql_subquery(
             tally: Some(tally),
         })
     } else {
-        let mut builder = fluree.query_from().sparql(sparql);
-        builder = builder.execution_options(execution);
-        if let Some(qc) = policy {
-            builder = builder.connection_opts(qc);
-        }
-        if let Some(cfg) = format {
-            builder = builder.format(cfg);
-        }
         let data = builder.execute_formatted().await?;
         Ok(SubqueryOutput { data, tally: None })
+    }
+}
+
+/// [`run_sparql_subquery`], with the result as JSON text.
+pub async fn run_sparql_subquery_json(
+    fluree: &Fluree,
+    sparql: &str,
+    policy: Option<GovernanceOptions>,
+    tracking: Option<TrackingOptions>,
+    format: Option<FormatterConfig>,
+    execution: QueryExecutionOptions,
+) -> Result<SubqueryJson> {
+    let tracked = tracking.is_some();
+    let builder = sparql_builder(fluree, sparql, policy, tracking, format, execution);
+    run_json(builder, tracked).await
+}
+
+/// The connection-scoped builder a SPARQL sub-query runs on.
+fn sparql_builder<'a>(
+    fluree: &'a Fluree,
+    sparql: &'a str,
+    policy: Option<GovernanceOptions>,
+    tracking: Option<TrackingOptions>,
+    format: Option<FormatterConfig>,
+    execution: QueryExecutionOptions,
+) -> FromQueryBuilder<'a> {
+    // Only attach the policy channel when there's an actual policy input —
+    // an empty `GovernanceOptions` would needlessly divert from the
+    // plain path (and `connection_opts` takes precedence over it).
+    let policy = policy.filter(GovernanceOptions::has_any_policy_inputs);
+
+    let mut builder = fluree.query_from().sparql(sparql);
+    if let Some(opts) = tracking {
+        builder = builder.tracking(opts);
+    }
+    builder = builder.execution_options(execution);
+    if let Some(qc) = policy {
+        builder = builder.connection_opts(qc);
+    }
+    if let Some(cfg) = format {
+        builder = builder.format(cfg);
+    }
+    builder
+}
+
+/// Run `builder` for its result as JSON text, tracked when `tracked`.
+async fn run_json(builder: FromQueryBuilder<'_>, tracked: bool) -> Result<SubqueryJson> {
+    let limit = builder.byte_limit();
+    if tracked {
+        let answer = builder.execute_tracked_json().await?;
+        // As the value form reports it: a tally whatever the tracker kept.
+        let tally = answer.tally().cloned().unwrap_or(TrackingTally {
+            time: None,
+            fuel: None,
+            policy: None,
+            policy_enforcement: None,
+            reasoning: None,
+            sql: None,
+            sql_elided: None,
+        });
+        Ok(SubqueryJson {
+            text: answer.into_result(),
+            tally: Some(tally),
+            limit,
+        })
+    } else {
+        let text = builder.execute_formatted_json_text().await?;
+        Ok(SubqueryJson {
+            text,
+            tally: None,
+            limit,
+        })
     }
 }
 

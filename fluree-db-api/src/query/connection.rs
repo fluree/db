@@ -310,8 +310,7 @@ impl Fluree {
         format_config: Option<FormatterConfig>,
         tracking_override: Option<TrackingOptions>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         // Enforce the query floor up front: a sub-floor `max-fuel` fails here
         // (before parsing the dataset spec), matching the per-view tracked
         // path. On success `floor` is a throwaway used only to tally the floor
@@ -377,6 +376,7 @@ impl Fluree {
             QueryExecutionOptions::default(),
         )
         .await
+        .and_then(crate::query::TrackedAnswer::into_response)
     }
 
     /// Execute a JSON-LD query via connection with explicit policy context.
@@ -463,8 +463,7 @@ impl Fluree {
         r2rml_provider: &dyn R2rmlProvider,
         r2rml_table_provider: &dyn R2rmlTableProvider,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         // See `query_connection_jsonld_tracked` for the up-front floor enforcement.
         let input = QueryInput::JsonLd(query_json);
         let floor = tracked_query_tracker(&input, &tracking_override, None);
@@ -526,8 +525,7 @@ impl Fluree {
         tracking_override: Option<TrackingOptions>,
         r2rml: crate::R2rmlProviders<'_>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         // See `query_connection_jsonld_tracked` for the up-front floor enforcement.
         let input = QueryInput::JsonLd(query_json);
         let floor = tracked_query_tracker(&input, &tracking_override, None);
@@ -589,8 +587,7 @@ impl Fluree {
         format_config: Option<FormatterConfig>,
         tracking_override: Option<TrackingOptions>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         // See `query_connection_jsonld_tracked` for the up-front floor enforcement.
         let input = QueryInput::JsonLd(query_json);
         let floor = tracked_query_tracker(&input, &tracking_override, None);
@@ -895,6 +892,25 @@ impl Fluree {
         options: QueryExecutionOptions,
     ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
     {
+        self.query_connection_sparql_tracked_answer(
+            sparql,
+            format_config,
+            tracking_override,
+            options,
+        )
+        .await
+        .and_then(crate::query::TrackedAnswer::into_response)
+    }
+
+    /// [`Self::query_connection_sparql_tracked_with_options`], in the form
+    /// `options` asks for.
+    pub(crate) async fn query_connection_sparql_tracked_answer(
+        &self,
+        sparql: &str,
+        format_config: Option<FormatterConfig>,
+        tracking_override: Option<TrackingOptions>,
+        options: QueryExecutionOptions,
+    ) -> crate::query::TrackedOutcome {
         // See `query_connection_jsonld_tracked` for the up-front floor enforcement.
         let input = QueryInput::Sparql(sparql);
         let floor = tracked_query_tracker(&input, &tracking_override, None);
@@ -959,6 +975,29 @@ impl Fluree {
         options: QueryExecutionOptions,
     ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
     {
+        self.query_connection_sparql_tracked_with_r2rml_answer(
+            sparql,
+            format_config,
+            tracking_override,
+            r2rml_provider,
+            r2rml_table_provider,
+            options,
+        )
+        .await
+        .and_then(crate::query::TrackedAnswer::into_response)
+    }
+
+    /// [`Self::query_connection_sparql_tracked_with_r2rml_options`], in the
+    /// form `options` asks for.
+    pub(crate) async fn query_connection_sparql_tracked_with_r2rml_answer(
+        &self,
+        sparql: &str,
+        format_config: Option<FormatterConfig>,
+        tracking_override: Option<TrackingOptions>,
+        r2rml_provider: &dyn R2rmlProvider,
+        r2rml_table_provider: &dyn R2rmlTableProvider,
+        options: QueryExecutionOptions,
+    ) -> crate::query::TrackedOutcome {
         // See `query_connection_jsonld_tracked` for the up-front floor enforcement.
         let input = QueryInput::Sparql(sparql);
         let floor = tracked_query_tracker(&input, &tracking_override, None);
@@ -1004,8 +1043,7 @@ impl Fluree {
         format_config: Option<FormatterConfig>,
         tracking_override: Option<TrackingOptions>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         // See `query_connection_jsonld_tracked` for the up-front floor enforcement.
         let input = QueryInput::Sparql(sparql);
         let floor = tracked_query_tracker(&input, &tracking_override, None);
@@ -1053,8 +1091,7 @@ impl Fluree {
         tracking_override: Option<TrackingOptions>,
         r2rml: Option<crate::R2rmlProviders<'_>>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         // See `query_connection_jsonld_tracked` for the up-front floor enforcement.
         let input = QueryInput::Sparql(sparql);
         let floor = tracked_query_tracker(&input, &tracking_override, None);
@@ -1111,8 +1148,7 @@ impl Fluree {
         tracking_override: Option<TrackingOptions>,
         r2rml: crate::R2rmlProviders<'_>,
         options: QueryExecutionOptions,
-    ) -> std::result::Result<crate::query::TrackedQueryResponse, crate::query::TrackedErrorResponse>
-    {
+    ) -> crate::query::TrackedOutcome {
         // See `query_connection_jsonld_tracked` for the up-front floor enforcement.
         let input = QueryInput::Sparql(sparql);
         let floor = tracked_query_tracker(&input, &tracking_override, None);

@@ -51,6 +51,10 @@ pub(crate) struct LoadedGeneration {
     pub manifest_id: ContentId,
     pub manifest: ReasoningManifest,
     pub state: LedgerState,
+    /// The ledger's own stored rules the generation was computed with, by
+    /// name and text digest, read at its basis by the first tracked query it
+    /// answers. Its settled key fixes which graph they come from.
+    pub stored_rules: tokio::sync::OnceCell<Vec<(String, String)>>,
 }
 
 /// How many loaded generations an instance keeps.

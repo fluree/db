@@ -23,7 +23,7 @@ use super::config::FormatterConfig;
 use super::datatype::may_omit_datatype;
 use super::iri::{IriCompactor, NodeRef};
 use super::json_write::push_json_string;
-use super::{materialize, FormatError, Result};
+use super::{materialize, ByteLimit, FormatError, Result};
 use crate::QueryResult;
 use fluree_db_core::FlakeValue;
 use fluree_db_query::binding::Binding;
@@ -139,6 +139,7 @@ pub fn format_string(
     result: &QueryResult,
     compactor: &IriCompactor,
     _config: &FormatterConfig,
+    limit: ByteLimit,
 ) -> Result<String> {
     debug_assert!(
         !result.output.is_select_one(),
@@ -152,7 +153,7 @@ pub fn format_string(
         .saturating_mul(head_vars.len().max(1))
         .saturating_mul(64)
         .saturating_add(64);
-    let mut out = String::with_capacity(est);
+    let mut out = String::with_capacity(limit.capacity(est));
 
     out.push_str("{\"head\":{\"vars\":[");
     for (i, name) in vars.iter().enumerate() {
@@ -193,10 +194,12 @@ pub fn format_string(
                 }
             }
             out.push('}');
+            limit.check(out.len())?;
         }
     }
 
     out.push_str("]}}");
+    limit.check(out.len())?;
     Ok(out)
 }
 
@@ -671,7 +674,7 @@ mod tests {
         namespaces.insert(2, "http://www.w3.org/2001/XMLSchema#".to_string());
         namespaces.insert(3, "http://www.w3.org/1999/02/22-rdf-syntax-ns#".to_string());
         namespaces.insert(100, "http://example.org/".to_string());
-        IriCompactor::from_namespaces(std::sync::Arc::new(namespaces))
+        IriCompactor::from_namespaces(crate::format::iri::test_table(namespaces))
     }
 
     /// Create a minimal QueryResult for tests that don't need binary_store.
@@ -843,7 +846,13 @@ mod tests {
     fn assert_parity(result: &QueryResult, compactor: &IriCompactor) {
         let dom = format(result, compactor, &FormatterConfig::sparql_json()).unwrap();
         let want = serde_json::to_string(&dom).unwrap();
-        let got = format_string(result, compactor, &FormatterConfig::sparql_json()).unwrap();
+        let got = format_string(
+            result,
+            compactor,
+            &FormatterConfig::sparql_json(),
+            ByteLimit::NONE,
+        )
+        .unwrap();
         assert_eq!(got, want, "streaming SPARQL JSON diverged from DOM");
     }
 
@@ -857,7 +866,7 @@ mod tests {
             .unwrap();
         let full = "http://ns.fluree.dev/edw#name";
         let r = make_result(&["?p"], vec![vec![Binding::iri(full)]]);
-        let display = IriCompactor::new(std::sync::Arc::new(HashMap::new()), &ctx);
+        let display = IriCompactor::new(crate::format::iri::test_table(HashMap::new()), &ctx);
         let w3c = display.clone().with_absolute_iris(true);
         let render = |compactor: &IriCompactor| {
             let json = format(&r, compactor, &FormatterConfig::sparql_json()).unwrap();
@@ -873,7 +882,7 @@ mod tests {
     fn parity_computed_iri() {
         let ctx = crate::ParsedContext::parse(None, &json!({ "edw": "http://ns.fluree.dev/edw#" }))
             .unwrap();
-        let display = IriCompactor::new(std::sync::Arc::new(HashMap::new()), &ctx);
+        let display = IriCompactor::new(crate::format::iri::test_table(HashMap::new()), &ctx);
         let r = make_result(
             &["?p", "?b"],
             vec![vec![
@@ -1007,7 +1016,7 @@ mod tests {
             );
             let config = FormatterConfig::sparql_json();
             assert!(format(&r, &c, &config).is_err());
-            assert!(format_string(&r, &c, &config).is_err());
+            assert!(format_string(&r, &c, &config, ByteLimit::NONE).is_err());
             let (vars, head_vars) = compute_head(&r);
             let mut out = String::new();
             assert!(
@@ -1075,7 +1084,8 @@ mod tests {
     }
 
     fn w3c_compactor(ctx: &crate::ParsedContext) -> IriCompactor {
-        IriCompactor::new(std::sync::Arc::new(make_test_namespaces()), ctx).with_absolute_iris(true)
+        IriCompactor::new(crate::format::iri::test_table(make_test_namespaces()), ctx)
+            .with_absolute_iris(true)
     }
 
     fn make_test_namespaces() -> HashMap<u16, String> {
@@ -1110,7 +1120,8 @@ mod tests {
 
         let dom = serde_json::to_string(&format(&r, &c, &FormatterConfig::sparql_json()).unwrap())
             .unwrap();
-        let streamed = format_string(&r, &c, &FormatterConfig::sparql_json()).unwrap();
+        let streamed =
+            format_string(&r, &c, &FormatterConfig::sparql_json(), ByteLimit::NONE).unwrap();
         assert_eq!(dom, streamed, "DOM and streaming must agree");
 
         for want in [
@@ -1131,7 +1142,7 @@ mod tests {
     #[test]
     fn display_profile_still_compacts_node_bindings() {
         let ctx = prefixed_context();
-        let c = IriCompactor::new(std::sync::Arc::new(make_test_namespaces()), &ctx);
+        let c = IriCompactor::new(crate::format::iri::test_table(make_test_namespaces()), &ctx);
         let r = make_result(
             &["?sid", "?based"],
             vec![vec![
@@ -1165,7 +1176,8 @@ mod tests {
         );
 
         let dom = format(&r, &c, &FormatterConfig::sparql_json()).unwrap();
-        let streamed = format_string(&r, &c, &FormatterConfig::sparql_json()).unwrap();
+        let streamed =
+            format_string(&r, &c, &FormatterConfig::sparql_json(), ByteLimit::NONE).unwrap();
         assert_eq!(serde_json::to_string(&dom).unwrap(), streamed);
 
         let row = &dom["results"]["bindings"][0];
@@ -1182,7 +1194,8 @@ mod tests {
         );
 
         // The display profile keeps today's looser behavior.
-        let display = IriCompactor::new(std::sync::Arc::new(make_test_namespaces()), &ctx);
+        let display =
+            IriCompactor::new(crate::format::iri::test_table(make_test_namespaces()), &ctx);
         let loose = format(&r, &display, &FormatterConfig::sparql_json()).unwrap();
         assert!(loose["results"]["bindings"][0]["i"]["datatype"].is_null());
     }
@@ -1256,7 +1269,13 @@ mod tests {
             )]],
         );
         assert_parity(&r, &compactor);
-        let out = format_string(&r, &compactor, &FormatterConfig::sparql_json()).unwrap();
+        let out = format_string(
+            &r,
+            &compactor,
+            &FormatterConfig::sparql_json(),
+            ByteLimit::NONE,
+        )
+        .unwrap();
         assert!(out.contains(r#""value":"1.0E6""#), "{out}");
     }
 }

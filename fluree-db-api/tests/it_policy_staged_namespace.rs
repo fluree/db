@@ -474,7 +474,7 @@ async fn condition_on_a_term_its_snapshot_cannot_name_fails_closed() {
         .rev()
         .find(|code| {
             !fluree_vocab::namespaces::is_full_iri(*code)
-                && !snapshot.namespaces().contains_key(code)
+                && !snapshot.namespaces().contains_code(*code)
         })
         .expect("a code the table does not hold");
     let known = snapshot
