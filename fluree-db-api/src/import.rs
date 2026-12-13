@@ -4772,6 +4772,11 @@ where
             )));
         }
     }
+    // A split document's list passes, in its parse workers and at the end of
+    // the import, use no more threads than the import's parallelism.
+    let list_pool = Arc::new(fluree_db_transact::import_sink::ListPassPool::new(
+        num_threads,
+    ));
     let spool_config = Arc::new(SpoolConfig {
         predicate_alloc: Arc::new(predicate_alloc),
         datatype_alloc: Arc::new(datatype_alloc),
@@ -4787,6 +4792,7 @@ where
         list_owners: Default::default(),
         target_graph: seed.map(|seed| Arc::from(seed.graph_iri.as_str())),
         list_storage: seed.map_or(Default::default(), |seed| seed.list_storage),
+        list_pool: Some(Arc::clone(&list_pool)),
     });
 
     // Pre-insert rdf:type so we know the predicate ID before Phase A begins.
@@ -5880,26 +5886,49 @@ where
                 tracing::info!(t = result.t, flakes = result.flake_count, $what);
             }};
         }
+        // The passes below read vocab files and decode commits: they run off
+        // the async runtime, in the import's list pool.
+        macro_rules! list_passes {
+            ($what:literal, $work:expr) => {{
+                let pool = Arc::clone(&list_pool);
+                let work = $work;
+                let parent_span = tracing::Span::current();
+                tokio::task::spawn_blocking(move || {
+                    let _guard = parent_span.enter();
+                    pool.install(work)
+                })
+                .await
+                .map_err(|e| ImportError::RunGeneration(TaskFailure::from(e).describe($what)))??
+            }};
+        }
         await_sort_writes!();
         let mut carries = std::mem::take(&mut state.list_carries);
-        let dirty = fluree_db_transact::import::dirty_side_batches(
-            &side_batches,
-            &carries,
-            |chunk, named| for_each_blank_written(&vocab_dir, chunk, named),
-        )
-        .map_err(ImportError::Io)?;
-        if !dirty.is_empty() {
-            tracing::info!(
-                batches = dirty.len(),
-                "held-back lists named elsewhere in their documents"
-            );
-        }
-        let mut committed = Vec::new();
-        for (i, batch) in side_batches.into_iter().enumerate() {
-            if dirty.contains(&i) {
-                carries.push(batch.rebuild().map_err(ImportError::from)?);
-                continue;
+        let dir = vocab_dir.clone();
+        let (clean, mut carries) = list_passes!("held-back lists task", move || {
+            let dirty = fluree_db_transact::import::dirty_side_batches(
+                &side_batches,
+                &carries,
+                |chunk, named| for_each_blank_written(&dir, chunk, named),
+            )
+            .map_err(ImportError::Io)?;
+            if !dirty.is_empty() {
+                tracing::info!(
+                    batches = dirty.len(),
+                    "held-back lists named elsewhere in their documents"
+                );
             }
+            let mut clean = Vec::new();
+            for (i, batch) in side_batches.into_iter().enumerate() {
+                if dirty.contains(&i) {
+                    carries.push(batch.rebuild().map_err(ImportError::from)?);
+                } else {
+                    clean.push(batch);
+                }
+            }
+            Ok::<_, ImportError>((clean, carries))
+        });
+        let mut committed = Vec::new();
+        for batch in clean {
             let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
             let skolem_base = batch.skolem_base().to_string();
             commit_list_chunk!(
@@ -5914,24 +5943,28 @@ where
             carries.extend(committed.into_iter().map(|(base, idx)| {
                 fluree_db_transact::import_sink::ListCarry::of_chunk(base, idx)
             }));
-            let (flakes, lists) =
-                fluree_db_transact::import_sink::decide_carried_lists(carries, |chunk, named| {
-                    for_each_blank_written(&vocab_dir, chunk, named)
-                })
-                .map_err(ImportError::Io)?;
-            if !flakes.is_empty() || !lists.is_empty() {
-                let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
-                let parsed = fluree_db_transact::import::list_batch_chunk(
-                    flakes,
-                    lists,
-                    &shared_alloc,
-                    state.t + 1,
-                    compress,
-                    &spool_dir,
-                    &spool_config,
-                    chunk_idx,
+            let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
+            let t = state.t + 1;
+            let dir = vocab_dir.clone();
+            let alloc = Arc::clone(&shared_alloc);
+            let spool = spool_dir.clone();
+            let config = Arc::clone(&spool_config);
+            let parsed = list_passes!("split documents' lists task", move || {
+                let (flakes, lists) = fluree_db_transact::import_sink::decide_carried_lists(
+                    carries,
+                    |chunk, named| for_each_blank_written(&dir, chunk, named),
                 )
-                .map_err(ImportError::from)?;
+                .map_err(ImportError::Io)?;
+                if flakes.is_empty() && lists.is_empty() {
+                    return Ok(None);
+                }
+                fluree_db_transact::import::list_batch_chunk(
+                    flakes, lists, &alloc, t, compress, &spool, &config, chunk_idx,
+                )
+                .map(Some)
+                .map_err(ImportError::from)
+            });
+            if let Some(parsed) = parsed {
                 commit_list_chunk!(parsed, "split documents' lists committed");
             }
         }

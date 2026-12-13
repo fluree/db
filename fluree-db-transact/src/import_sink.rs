@@ -521,6 +521,65 @@ mod inner {
         pub target_graph: Option<Arc<str>>,
         /// How the ledger stores lists (see [`ImportSink::set_list_storage`]).
         pub list_storage: ListStorage,
+        /// The pool a chunk's list passes split across, sized by the import's
+        /// parallelism. `None` splits them on rayon's global pool.
+        pub list_pool: Option<Arc<ListPassPool>>,
+    }
+
+    /// A thread pool for an import's list passes, sized by the import's
+    /// parallelism rather than by the machine. Built the first time a pass
+    /// has enough items to split ([`crate::dense_ids::for_ranges`]).
+    pub struct ListPassPool {
+        threads: usize,
+        pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
+    }
+
+    impl ListPassPool {
+        pub fn new(threads: usize) -> Self {
+            Self {
+                threads: threads.max(1),
+                pool: std::sync::OnceLock::new(),
+            }
+        }
+
+        /// `work`, on this pool when its passes go over enough items (`len`)
+        /// to split, else on the calling thread.
+        pub fn run<R: Send>(&self, len: usize, work: impl FnOnce() -> R + Send) -> R {
+            if len < crate::dense_ids::PARALLEL_FROM {
+                return work();
+            }
+            self.install(work)
+        }
+
+        /// `work`, with every pass it splits run on this pool's threads.
+        pub fn install<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
+            let pool = self.pool.get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(self.threads)
+                    .thread_name(|i| format!("import-lists-{i}"))
+                    .build()
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "no pool for the import's list passes; using rayon's global pool");
+                    })
+                    .ok()
+            });
+            match pool {
+                Some(pool) => pool.install(work),
+                None => work(),
+            }
+        }
+    }
+
+    /// `work` on `pool` (see [`ListPassPool::run`]), or here without one.
+    fn in_list_pool<R: Send>(
+        pool: Option<&ListPassPool>,
+        len: usize,
+        work: impl FnOnce() -> R + Send,
+    ) -> R {
+        match pool {
+            Some(pool) => pool.run(len, work),
+            None => work(),
+        }
     }
 
     /// Result of finishing a [`SpoolContext`] via [`SpoolContext::finish`] —
@@ -616,6 +675,9 @@ mod inner {
         target_graph: Option<Arc<str>>,
         /// `SpoolConfig::list_storage`, applied by the sink it is attached to.
         list_storage: ListStorage,
+        /// `SpoolConfig::list_pool`, which the sink it is attached to folds
+        /// lists in.
+        list_pool: Option<Arc<ListPassPool>>,
     }
 
     impl SpoolContext {
@@ -654,6 +716,7 @@ mod inner {
                 list_owners: Arc::clone(&config.list_owners),
                 target_graph: config.target_graph.clone(),
                 list_storage: config.list_storage,
+                list_pool: config.list_pool.clone(),
             })
         }
 
@@ -1548,19 +1611,20 @@ mod inner {
                 return sink.carry_output(begun);
             }
             let (flakes, open) = sink.take_held(&begun);
-            let is_cell = |sid: &Sid| open.contains_key(sid);
-            let (flakes, chained) = crate::lists::chain_lists(flakes, is_cell);
-            let mut lists: Vec<_> = begun
-                .into_iter()
-                .map(|l| crate::lists::PendingList::new(l.members, l.cells))
-                .collect();
-            lists.extend(chained.into_iter().enumerate().map(|(i, members)| {
-                crate::lists::PendingList::new(
-                    members,
-                    format!("{}--x{}-{i}-", sink.skolem_base, sink.sub_chunk),
-                )
-            }));
-            let (flakes, lists) = crate::lists::nest_lists(lists, flakes, is_cell);
+            let pool = sink.list_pool();
+            let cells = format!("{}--x{}-", sink.skolem_base, sink.sub_chunk);
+            let (flakes, lists) = in_list_pool(pool.as_deref(), flakes.len(), || {
+                let is_cell = |sid: &Sid| open.contains_key(sid);
+                let (flakes, chained) = crate::lists::chain_lists(flakes, is_cell);
+                let mut lists: Vec<_> = begun
+                    .into_iter()
+                    .map(|l| crate::lists::PendingList::new(l.members, l.cells))
+                    .collect();
+                lists.extend(chained.into_iter().enumerate().map(|(i, members)| {
+                    crate::lists::PendingList::new(members, format!("{cells}{i}-"))
+                }));
+                crate::lists::nest_lists(lists, flakes, is_cell)
+            });
             for flake in &flakes {
                 sink.write_flake(flake);
             }
@@ -1595,10 +1659,13 @@ mod inner {
                     local.push(list);
                 }
             }
-            let anon_cell = |sid: &Sid| open.get(sid) == Some(&true);
-            let (flakes, local) = crate::lists::nest_lists(local, flakes, anon_cell);
-            self.store_lists(local);
-            let (flakes, candidates) = self.chain_held(flakes, &open, chunk_idx);
+            let pool = self.list_pool();
+            let (flakes, candidates) = in_list_pool(pool.as_deref(), flakes.len(), || {
+                let anon_cell = |sid: &Sid| open.get(sid) == Some(&true);
+                let (flakes, local) = crate::lists::nest_lists(local, flakes, anon_cell);
+                self.store_lists(local);
+                self.chain_held(flakes, &open, chunk_idx)
+            });
             let carry = ListCarry {
                 skolem_base: self.skolem_base.clone(),
                 chunk_idx,
@@ -1688,6 +1755,12 @@ mod inner {
                 cells,
             });
             (flakes, candidates)
+        }
+
+        /// The pool this chunk's list passes split across, if its spool
+        /// context names one.
+        fn list_pool(&self) -> Option<Arc<ListPassPool>> {
+            self.spool_ctx.as_ref().and_then(|c| c.list_pool.clone())
         }
 
         /// For each list begun, whether it names a labeled blank node that
@@ -2609,7 +2682,19 @@ mod inner {
                 list_owners: Default::default(),
                 target_graph: None,
                 list_storage: ListStorage::Compact,
+                list_pool: None,
             }
+        }
+
+        /// A pass large enough to split runs on as many threads as the
+        /// import's parallelism; a small one stays on the calling thread.
+        #[test]
+        fn list_passes_split_across_the_imports_threads() {
+            let pool = ListPassPool::new(3);
+            let large = crate::dense_ids::PARALLEL_FROM;
+            assert_eq!(pool.run(large, rayon::current_num_threads), 3);
+            assert!(pool.run(large, || rayon::current_thread_index().is_some()));
+            assert_eq!(pool.run(large - 1, rayon::current_thread_index), None);
         }
 
         /// A namespace code the shared allocator has never seen must fail
@@ -3655,6 +3740,7 @@ pub use inner::ImportSink;
 pub use inner::ImportSinkOutput;
 pub use inner::ListCandidates;
 pub use inner::ListCarry;
+pub use inner::ListPassPool;
 pub use inner::NamedGraphUse;
 pub use inner::SpoolConfig;
 pub use inner::SpoolContext;
