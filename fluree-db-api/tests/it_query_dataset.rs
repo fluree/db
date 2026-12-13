@@ -1984,8 +1984,8 @@ async fn fql_single_db_graph_user_named_concrete() {
 
 /// JSON-LD parity for BUG-1 + BUG-2 (issue #1442 / D-2): unbound
 /// `["graph", "?g", {...}]` ranges over user NAMED graphs only — the default
-/// graph (ledger alias) is not enumerated — and `?g` is bound as an IRI term
-/// (`Binding::Iri`), not a string literal. Same `GraphOperator` as SPARQL.
+/// graph (ledger alias) is not enumerated — and `?g` is bound as an IRI term,
+/// not a string literal. Same `GraphOperator` as SPARQL.
 #[tokio::test]
 async fn fql_single_db_graph_variable_excludes_default_binds_iri() {
     assert_index_defaults();
@@ -2018,8 +2018,15 @@ async fn fql_single_db_graph_variable_excludes_default_binds_iri() {
     for batch in &raw.batches {
         for row in 0..batch.len() {
             let b = batch.get_by_col(row, 0); // select order: ?g first
-            assert!(
-                matches!(b, fluree_db_query::binding::Binding::Iri(iri) if iri.as_ref() == "urn:probegraph"),
+            let iri = match b {
+                fluree_db_query::binding::Binding::Sid { sid, .. } => {
+                    ledger.snapshot.decode_sid(sid)
+                }
+                other => other.get_iri().map(ToString::to_string),
+            };
+            assert_eq!(
+                iri.as_deref(),
+                Some("urn:probegraph"),
                 "?g must be an IRI term binding, got {b:?}"
             );
             saw_g = true;

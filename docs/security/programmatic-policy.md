@@ -282,7 +282,7 @@ When multiple policies match a flake, they are combined using **Deny Overrides**
 4. If no policies match and `default_allow` is `true` → access is **granted**
 5. Otherwise, access is **denied**
 
-> **Identity resolution is three-state:** `FoundWithPolicies` (restrictions apply) → `FoundNoPolicies` (subject exists, no restrictions) → `NotFound` (subject absent, no restrictions). The three-state split determines whether a concrete identity SID is available to bind `?$identity` in policy queries; it does not gate `default_allow`. An unknown identity with `default_allow: true` is granted access — this is the intended behavior for deployments where an application layer handles authorization and Fluree records signed transactions for provenance. Set `default_allow: false` for fail-closed behavior.
+> **Identity selects, and always binds:** in identity mode the identity's `f:policyClass` triples select its stored policies. An identity with none, or with no facts in the ledger at all, selects no stored policies, and `default_allow` governs: an unknown identity with `default_allow: true` is granted access. That is the intended behavior for deployments where an application layer handles authorization and Fluree records signed transactions for provenance. Set `default_allow: false` for fail-closed behavior. Either way, `?$identity` binds to the identity the request names, whether or not the ledger holds facts about it, so inline and class-selected `f:query` conditions evaluate against that identity.
 
 **Important:** Inline policies must use full IRIs (e.g., `"http://schema.org/ssn"`), not compact IRIs (e.g., `"schema:ssn"`). Compact IRIs in inline policies are not expanded.
 
@@ -391,7 +391,7 @@ Creates a policy-wrapped view using identity-based `f:policyClass` lookup.
 **Parameters:**
 - `ledger`: The ledger state to wrap
 - `identity_iri`: IRI of the identity subject (will query `f:policyClass`)
-- `default_allow`: Whether to allow access when no policies match. Ignored (forced `false`) if the identity IRI has no subject node in the ledger — see combining algorithm step 5
+- `default_allow`: Whether to allow access when no policies match (combining algorithm steps 4–5). It applies as given, including for an identity with no `f:policyClass` or no facts in the ledger
 
 ### wrap_policy_view
 

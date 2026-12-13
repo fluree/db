@@ -179,9 +179,12 @@ impl Fluree {
             let runtime_small_dicts = view.runtime_small_dicts.clone().unwrap_or_else(|| {
                 crate::runtime_dicts::build_runtime_small_dicts(&store, view.novelty.as_ref())
             });
-            let ns_fallback = Some(view.snapshot.shared_namespaces());
-            let provider =
-                BinaryRangeProvider::new(store, dict_novelty, runtime_small_dicts, ns_fallback);
+            let provider = BinaryRangeProvider::new(
+                store,
+                dict_novelty,
+                runtime_small_dicts,
+                view.snapshot.shared_namespaces(),
+            );
             let mut db = (*view.snapshot).clone();
             db.range_provider = Some(Arc::new(provider));
             view.snapshot = Arc::new(db);
@@ -357,12 +360,11 @@ impl Fluree {
                     &arc_store,
                     Some(&snapshot.novelty),
                 );
-                let ns_fallback = Some(snapshot.snapshot.shared_namespaces());
                 let provider = BinaryRangeProvider::new(
                     Arc::clone(&arc_store),
                     dn,
                     Arc::clone(&runtime_small_dicts),
-                    ns_fallback,
+                    snapshot.snapshot.shared_namespaces(),
                 );
                 Arc::make_mut(&mut snapshot.snapshot).range_provider = Some(Arc::new(provider));
                 snapshot.binary_store = Some(arc_store);
@@ -532,16 +534,11 @@ impl Fluree {
                         ApiError::internal(format!("load binary index store from {index_cid}: {e}"))
                     })?;
 
-                    // Augment store with snapshot namespace codes and sync split mode.
-                    // Unlike the primary load path (sync_store_and_snapshot_ns), we can't
-                    // reconcile store codes back into the snapshot because view.snapshot
-                    // is Arc<LedgerSnapshot> (shared/read-only). This is safe because the
-                    // store and snapshot come from the same root, with the snapshot's
-                    // table extended by any commits replayed after index_t.
+                    // The snapshot was loaded from this root and holds its
+                    // table, extended by the commits replayed after index_t.
                     store
-                        .augment_namespace_codes(view.snapshot.namespaces())
-                        .map_err(|e| ApiError::internal(format!("augment namespace codes: {e}")))?;
-                    store.set_ns_split_mode(view.snapshot.ns_split_mode());
+                        .adopt_namespaces(view.snapshot.shared_namespaces())
+                        .map_err(|e| ApiError::internal(format!("index namespace table: {e}")))?;
                     // The class stats the root keeps in its statistics store,
                     // as the head's loader attaches them.
                     let index_t = store.max_t();
@@ -604,12 +601,11 @@ impl Fluree {
                                     view.novelty.as_ref(),
                                 )
                             });
-                        let ns_fallback = Some(view.snapshot.shared_namespaces());
                         let provider = BinaryRangeProvider::new(
                             Arc::clone(&store),
                             dict_novelty,
                             Arc::clone(&runtime_small_dicts),
-                            ns_fallback,
+                            view.snapshot.shared_namespaces(),
                         );
                         let mut db = (*view.snapshot).clone();
                         db.range_provider = Some(Arc::new(provider));

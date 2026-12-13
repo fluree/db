@@ -491,10 +491,9 @@ pub async fn build_transact_policy_context(
             novelty_for_stats,
             to_t,
             &effective_opts,
-            // Graph set for the identity subject-existence probe that binds
-            // ?$identity (rule selection is the cross-ledger wire, not these
-            // graphs). Under cross-ledger policy, identity records must live
-            // in D's default graph — the probe searches [0] only.
+            // D's policy graphs: the dropped-graph refusal for an
+            // identity-carrying request checks them. Rule selection is the
+            // cross-ledger wire, and binding ?$identity reads no graph.
             &[0],
             restrictions,
             write_policy_schema(resolved.as_ref(), snapshot, &mut ctx).await?,
