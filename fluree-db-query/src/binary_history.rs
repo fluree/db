@@ -180,7 +180,7 @@ impl BinaryHistoryScanOperator {
         // (e.g. a ledger that's never been indexed), treat everything as
         // novelty: `index_t = -1` makes the persisted pass a no-op and
         // the novelty merge picks up all in-range overlay events.
-        let (store_opt, index_t) = match ctx.binary_store.clone() {
+        let (store_opt, index_t) = match ctx.binary_store().cloned() {
             Some(store) => {
                 let t = store.max_t();
                 (Some(store), t)
@@ -251,7 +251,7 @@ impl BinaryHistoryScanOperator {
                     let view = BinaryGraphView::with_novelty(
                         Arc::clone(store),
                         g_id,
-                        ctx.dict_novelty.clone(),
+                        ctx.dict_novelty().cloned(),
                     );
 
                     let from_t_u32 = clamp_t_u32(from_t);

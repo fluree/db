@@ -425,7 +425,7 @@ pub fn vector_topk_operator(
     Box::new(FastPathOperator::with_schema(
         Arc::clone(&schema),
         move |ctx| {
-            let Some(store) = ctx.binary_store.as_ref() else {
+            let Some(store) = ctx.binary_store() else {
                 return Ok(None);
             };
             if !allow_cursor_fast_path(ctx) {

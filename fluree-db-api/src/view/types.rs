@@ -901,7 +901,7 @@ fn binary_graph(
         // namespace table; `namespaces().clone()` would deep-copy the whole map
         // on every query (a dominant per-query cost on large ledgers).
         BinaryGraphView::with_novelty(Arc::clone(store), graph_id, dict_novelty.cloned())
-            .with_namespace_codes_fallback(Some(snapshot.shared_namespaces()))
+            .with_namespaces(snapshot.shared_namespaces())
     })
 }
 

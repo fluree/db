@@ -143,7 +143,7 @@ SELECT ?o WHERE { ex:s ex:label ?o }
             let vars_smoke = VarRegistry::new();
             let ctx_smoke = ExecutionContext::from_graph_db_ref(db_ref, &vars_smoke);
             assert!(
-                ctx_smoke.binary_store.is_some(),
+                ctx_smoke.binary_store().is_some(),
                 "expected ExecutionContext to extract binary_store from range_provider"
             );
 
