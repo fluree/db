@@ -4257,8 +4257,6 @@ dependencies = [
  "fluree-graph-turtle",
  "fluree-vocab",
  "indexmap 2.13.0",
- "once_cell",
- "regex",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

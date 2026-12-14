@@ -15,11 +15,12 @@ use std::collections::HashMap;
 
 use fluree_db_tabular::{Column, ColumnBatch};
 use fluree_vocab::UnresolvedDatatypeConstraint;
-use once_cell::sync::Lazy;
-use regex::Regex;
 
 use crate::error::{R2rmlError, R2rmlResult};
-use crate::mapping::{ConstantValue, GraphMap, ObjectMap, PredicateMap, SubjectMap, TermType};
+use crate::mapping::{
+    template_parts, ConstantValue, GraphMap, ObjectMap, PredicateMap, SubjectMap, TemplateError,
+    TemplatePart, TermType,
+};
 use crate::vocab::R2RML;
 
 /// Materialized RDF term
@@ -129,38 +130,35 @@ pub fn expand_template(
     template: &str,
     values: &HashMap<String, Option<String>>,
 ) -> R2rmlResult<String> {
-    static PLACEHOLDER_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
+    expand_with(template, |out, column| match values.get(column) {
+        Some(Some(value)) => {
+            out.push_str(&iri_escape(value));
+            Ok(())
+        }
+        Some(None) | None => Err(R2rmlError::Materialization(format!(
+            "Column '{column}' is null, cannot expand template"
+        ))),
+    })
+}
 
-    let mut result = template.to_string();
-    let mut error: Option<R2rmlError> = None;
-
-    // Find all placeholders and replace them
-    for cap in PLACEHOLDER_RE.captures_iter(template) {
-        let full_match = cap.get(0).unwrap().as_str();
-        let column = &cap[1];
-
-        match values.get(column) {
-            Some(Some(value)) => {
-                // IRI-escape the value
-                let escaped = iri_escape(value);
-                result = result.replace(full_match, &escaped);
-            }
-            Some(None) | None => {
-                // Column is null or not present - this produces no term
-                error = Some(R2rmlError::Materialization(format!(
-                    "Column '{column}' is null, cannot expand template"
-                )));
-                break;
-            }
+/// Expand `template`, writing each literal piece as is and each placeholder
+/// through `column`.
+fn expand_with(
+    template: &str,
+    mut column: impl FnMut(&mut String, &str) -> R2rmlResult<()>,
+) -> R2rmlResult<String> {
+    let mut out = String::with_capacity(template.len() + 16);
+    for part in template_parts(template) {
+        match part.map_err(|e| invalid_template(template, &e))? {
+            TemplatePart::Literal(text) => out.push_str(text),
+            TemplatePart::Column(name) => column(&mut out, &name)?,
         }
     }
+    Ok(out)
+}
 
-    if let Some(e) = error {
-        return Err(e);
-    }
-
-    Ok(result)
+fn invalid_template(template: &str, error: &TemplateError) -> R2rmlError {
+    R2rmlError::InvalidTemplate(format!("{template:?}: {error}"))
 }
 
 /// IRI-escape a string value for use in templates
@@ -233,17 +231,20 @@ fn is_hard_separator(c: char) -> bool {
 /// also write inside a value (`-`, `.`, `_`, `~`, the sub-delimiters, `:`,
 /// `@`, and `%`) are not injective: `{a}-{b}` expands `("x-y", "z")` and
 /// `("x", "y-z")` alike. A template with at most one placeholder is
-/// injective.
+/// injective; an invalid one, which mints nothing, is not.
 pub fn template_is_injective(template: &str) -> bool {
-    static PLACEHOLDER_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-    let spans: Vec<(usize, usize)> = PLACEHOLDER_RE
-        .find_iter(template)
-        .map(|m| (m.start(), m.end()))
-        .collect();
-    spans
-        .windows(2)
-        .all(|w| template[w[0].1..w[1].0].chars().any(is_hard_separator))
+    // Whether the literal text since the last placeholder holds a hard
+    // separator (vacuously, before the first).
+    let mut separated = true;
+    for part in template_parts(template) {
+        match part {
+            Err(_) => return false,
+            Ok(TemplatePart::Literal(text)) => separated |= text.chars().any(is_hard_separator),
+            Ok(TemplatePart::Column(_)) if !separated => return false,
+            Ok(TemplatePart::Column(_)) => separated = false,
+        }
+    }
+    true
 }
 
 /// Percent-decode a value produced by [`iri_escape`] back to its raw bytes.
@@ -313,34 +314,28 @@ impl TemplateReverser {
     /// The reverser of `template`, or `None` when it has no placeholder or its
     /// shape is not unambiguously reversible.
     pub fn new(template: &str) -> Option<Self> {
-        static PLACEHOLDER_RE: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-
-        // Placeholder columns with their byte spans in the template.
-        let cols: Vec<(String, usize, usize)> = PLACEHOLDER_RE
-            .captures_iter(template)
-            .map(|cap| {
-                let m = cap.get(0).unwrap();
-                (cap[1].to_string(), m.start(), m.end())
-            })
-            .collect();
-        if cols.is_empty() {
+        // The literal text before the first placeholder, then each
+        // placeholder's column with the literal text after it.
+        let mut prefix = String::new();
+        let mut parts: Vec<(String, String)> = Vec::new();
+        for part in template_parts(template) {
+            match part.ok()? {
+                TemplatePart::Literal(text) => match parts.last_mut() {
+                    Some((_, sep)) => sep.push_str(text),
+                    None => prefix.push_str(text),
+                },
+                TemplatePart::Column(name) => parts.push((name.into_owned(), String::new())),
+            }
+        }
+        if parts.is_empty() {
             return None; // constant subject — nothing to reverse
         }
-
-        let mut parts = Vec::with_capacity(cols.len());
-        for i in 0..cols.len() {
-            let (col, _start, end) = &cols[i];
-            let sep_end = if i + 1 < cols.len() {
-                cols[i + 1].1
-            } else {
-                template.len()
-            };
-            let sep = &template[*end..sep_end];
+        let last = parts.len() - 1;
+        for (i, (_, sep)) in parts.iter().enumerate() {
             if sep.is_empty() {
                 // Only the final placeholder may run to end-of-string; two
                 // adjacent placeholders have no boundary and are ambiguous.
-                if i + 1 < cols.len() {
+                if i < last {
                     return None;
                 }
             } else if !sep
@@ -358,12 +353,8 @@ impl TemplateReverser {
                 // scan — correct, just unpruned).
                 return None;
             }
-            parts.push((col.clone(), sep.to_string()));
         }
-        Some(Self {
-            prefix: template[..cols[0].1].to_string(),
-            parts,
-        })
+        Some(Self { prefix, parts })
     }
 
     /// The template's columns, in placeholder order (a column used twice is
@@ -828,34 +819,20 @@ pub fn expand_template_from_batch(
     batch: &ColumnBatch,
     row_idx: usize,
 ) -> R2rmlResult<String> {
-    static PLACEHOLDER_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-
-    // Single-pass build from the original template's literal/placeholder segments
-    // (O4). The previous body did `result.replace(full_match, ..)` once PER
-    // placeholder, each a full re-scan + re-alloc of the whole (growing) string —
-    // O(placeholders x len) allocations per row on the hot path — and could even
-    // double-expand a value that happened to contain another placeholder's text.
-    // Expanding each placeholder positionally from the ORIGINAL template into one
-    // reserved String is one pass, one allocation, and exact R2RML semantics.
-    let mut out = String::with_capacity(template.len() + 16);
-    let mut last = 0usize;
-    for cap in PLACEHOLDER_RE.captures_iter(template) {
-        let m = cap.get(0).unwrap();
-        out.push_str(&template[last..m.start()]);
-        let column = &cap[1];
+    // One pass over the template's pieces into one reserved String: each
+    // placeholder expands positionally, so a value holding another
+    // placeholder's text is never expanded again.
+    expand_with(template, |out, column| {
         match column_value_as_string(batch, column, row_idx) {
-            Some(value) => out.push_str(&iri_escape(&value)),
-            None => {
-                return Err(R2rmlError::Materialization(format!(
-                    "Column '{column}' is null or not found at row {row_idx}, cannot expand template"
-                )));
+            Some(value) => {
+                out.push_str(&iri_escape(&value));
+                Ok(())
             }
+            None => Err(R2rmlError::Materialization(format!(
+                "Column '{column}' is null or not found at row {row_idx}, cannot expand template"
+            ))),
         }
-        last = m.end();
-    }
-    out.push_str(&template[last..]);
-    Ok(out)
+    })
 }
 
 /// Materialize a subject term from a SubjectMap and a ColumnBatch row
@@ -1536,6 +1513,9 @@ mod tests {
             "http://ex/{a}/{b}",
             "http://ex/{a}/x/{b}/detail",
             "http://ex/{a}#{b}",
+            r"http://ex/\{v\}/{a}/{b}",
+            r"http://ex/{a}\{{b}\}",
+            r"http://ex/{a}\\{b}",
         ] {
             let reverser = TemplateReverser::new(template).expect("reversible");
             for row in 0..batch.num_rows {
@@ -1554,6 +1534,8 @@ mod tests {
             "http://ex/{a}{b}",
             "http://ex/static",
             "http://ex/{a}%20{b}",
+            r"http://ex/\{static\}",
+            "http://ex/{a",
         ] {
             assert!(TemplateReverser::new(template).is_none(), "{template}");
         }
@@ -1740,6 +1722,9 @@ mod tests {
             "http://ex/{a}\u{e9}{b}",
             "http://ex/{a}",
             "http://ex/{a}/x",
+            r"http://ex/{a}\{{b}",
+            r"http://ex/{a}-\\{b}",
+            r"http://ex/\{x\}{a}/{b}",
         ];
         for t in injective {
             assert!(template_is_injective(t), "{t}");
@@ -1753,10 +1738,61 @@ mod tests {
             "http://ex/{a};{b}",
             "http://ex/{a}%2F{b}",
             "http://ex/{a}a{b}",
+            r"\{{a}-{b}\}",
         ];
         for t in merging {
             assert!(!template_is_injective(t), "{t}");
             assert!(collides(t), "{t} refused, and two pairs do collide");
+        }
+        // An invalid template mints nothing, and is not called injective.
+        assert!(!template_is_injective("http://ex/{a}/{b"));
+    }
+
+    /// `\{`, `\}` and `\\` write the character they escape, in literal text
+    /// and in a column name, through both expanders; an invalid template
+    /// expands to no term.
+    #[test]
+    fn template_escapes_expand_to_the_character() {
+        let batch = sample_batch();
+        for (template, want) in [
+            (r"http://ex/\{v\}/{id}", "http://ex/{v}/1"),
+            (r"http://ex/{id}\}", "http://ex/1}"),
+            (r"http://ex/\\{id}", "http://ex/\\1"),
+            (r"http://ex/{name}/{id}", "http://ex/Alice/1"),
+        ] {
+            assert_eq!(
+                expand_template_from_batch(template, &batch, 0).unwrap(),
+                want
+            );
+            assert!(
+                want.starts_with(crate::mapping::constant_prefix(template)),
+                "{template}"
+            );
+        }
+        let row: HashMap<String, Option<String>> = [("a}b".to_string(), Some("v w".to_string()))]
+            .into_iter()
+            .collect();
+        assert_eq!(expand_template(r"x/{a\}b}", &row).unwrap(), "x/v%20w");
+        for template in [
+            "http://ex/{id",
+            "http://ex/{}",
+            "http://ex/}{id}",
+            r"http://ex/\x{id}",
+        ] {
+            assert!(
+                matches!(
+                    expand_template_from_batch(template, &batch, 0),
+                    Err(R2rmlError::InvalidTemplate(_))
+                ),
+                "{template}"
+            );
+            assert!(
+                matches!(
+                    expand_template(template, &row),
+                    Err(R2rmlError::InvalidTemplate(_))
+                ),
+                "{template}"
+            );
         }
     }
 }
