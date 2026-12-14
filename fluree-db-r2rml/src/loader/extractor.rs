@@ -1783,7 +1783,10 @@ mod tests {
             let [s, g, p, o] = templates;
             match extract(&mapping(s, g, p, o)) {
                 Err(R2rmlError::InvalidTemplate(msg)) => {
-                    assert!(msg.contains(bad) && msg.contains("never closed"), "{msg}");
+                    assert!(
+                        msg.contains(bad) && msg.contains("never closed at `{id`"),
+                        "{msg}"
+                    );
                 }
                 other => panic!("slot {slot}: expected InvalidTemplate, got {other:?}"),
             }

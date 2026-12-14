@@ -553,10 +553,11 @@ A mapping that does not parse or compile is refused when the source is mapped, w
 - `Failed to parse R2RML Turtle: …`: the Turtle itself is malformed.
 - `Failed to compile R2RML mapping: …`: the Turtle parsed, but is not a mapping Fluree can load. The reason names the problem, for example `Missing required property: rr:tableName in logical table`, `Invalid value for …: …`, or `Unsupported feature: …` (see [Limitations](#limitations)).
 - `R2RML mapping must be in Turtle format. JSON-LD is not yet supported.`
-- `Failed to compile R2RML mapping: Invalid template: "…": … at byte N`: an
+- ``Failed to compile R2RML mapping: Invalid template: "…": … at `…` ``: an
   `rr:template` is not valid template syntax: a `{` that is never closed, an
-  empty `{}`, or a brace or backslash that is not escaped. See
-  [Basic Mapping](#basic-mapping).
+  empty `{}`, or a brace or backslash that is not escaped. The text after
+  `at` is the template from the fault on, so for `http://ex/{id` it is `{id`.
+  See [Basic Mapping](#basic-mapping).
 - `Failed to compile R2RML mapping: Invalid value for f:key: …`: a declared key
   is malformed or misplaced; see [Declaring a Table's Keys](#declaring-a-tables-keys-fkey).
 - At query time, `Graph source '…': Invalid value for f:key: on the logical table "…", a key names column "…", …`

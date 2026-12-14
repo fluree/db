@@ -19,16 +19,24 @@ pub enum TemplatePart<'t> {
     Column(Cow<'t, str>),
 }
 
-/// Why a template is not valid R2RML, at a byte offset into it.
+/// Why a template is not valid R2RML, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateError {
+    /// The byte offset of the fault in the template as parsed.
     pub offset: usize,
     pub reason: &'static str,
+    /// The template from the fault on, cut after `NEAR_CHARS` characters.
+    /// It locates the fault however the template is escaped when printed,
+    /// which an offset does not.
+    pub near: String,
 }
+
+/// How much of the template a [`TemplateError`] quotes.
+const NEAR_CHARS: usize = 24;
 
 impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at byte {}", self.reason, self.offset)
+        write!(f, "{} at `{}`", self.reason, self.near)
     }
 }
 
@@ -77,7 +85,16 @@ impl<'t> TemplateParts<'t> {
         reason: &'static str,
     ) -> Option<Result<TemplatePart<'t>, TemplateError>> {
         self.failed = true;
-        Some(Err(TemplateError { offset, reason }))
+        let rest = &self.template[offset..];
+        let near = match rest.char_indices().nth(NEAR_CHARS) {
+            Some((cut, _)) => format!("{}…", &rest[..cut]),
+            None => rest.to_owned(),
+        };
+        Some(Err(TemplateError {
+            offset,
+            reason,
+            near,
+        }))
     }
 
     /// The column name of the placeholder whose `{` is at `open`.
@@ -243,11 +260,9 @@ mod tests {
             (r"{a\x}", 2, "a backslash must escape `{`, `}` or `\\`"),
             ("trailing\\", 8, "a backslash must escape `{`, `}` or `\\`"),
         ] {
-            assert_eq!(
-                validate_template(template),
-                Err(TemplateError { offset, reason }),
-                "{template}"
-            );
+            let err = validate_template(template).unwrap_err();
+            assert_eq!((err.offset, err.reason), (offset, reason), "{template}");
+            assert_eq!(err.near, template[offset..], "{template}");
         }
         // The pieces before the fault come first, then nothing after it.
         let mut it = template_parts("a{b}c}d{e}");
@@ -259,6 +274,24 @@ mod tests {
         assert_eq!(it.next(), Some(Ok(TemplatePart::Literal("c"))));
         assert!(matches!(it.next(), Some(Err(_))));
         assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn the_message_quotes_the_template_from_the_fault() {
+        // Escapes and non-ASCII text before the fault do not move it.
+        for template in [r"http://ex/\{v\}/{id", "http://ex/\u{e9}\u{e9}/{id"] {
+            assert_eq!(
+                validate_template(template).unwrap_err().to_string(),
+                "`{` is never closed at `{id`",
+                "{template}"
+            );
+        }
+        let long = format!("http://ex/{{id}}}}{}", "x".repeat(40));
+        let err = validate_template(&long).unwrap_err();
+        assert_eq!(err.near, format!("}}{}…", "x".repeat(NEAR_CHARS - 1)));
+        let tail = format!("}}{}", "\u{e9}".repeat(NEAR_CHARS - 1));
+        let err = validate_template(&format!("http://ex/{{id}}{tail}")).unwrap_err();
+        assert_eq!(err.near, tail, "a tail of exactly NEAR_CHARS is not cut");
     }
 
     #[test]
