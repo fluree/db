@@ -1491,7 +1491,7 @@ mod inner {
     /// Which of `batches` another part of their document names a cell of
     /// (see [`crate::import_sink::dirty_candidates`]): `written` reads out a
     /// data chunk's subject dictionary.
-    pub fn dirty_side_batches<E>(
+    pub fn dirty_side_batches<E: From<std::io::Error>>(
         batches: &[SideBatch],
         carries: &[crate::import_sink::ListCarry],
         written: impl FnMut(usize, &mut dyn FnMut(&[u8])) -> std::result::Result<(), E>,
@@ -1511,6 +1511,24 @@ mod inner {
     pub fn load_side_batches(batches: &mut [SideBatch]) -> Result<()> {
         use rayon::prelude::*;
         batches.par_iter_mut().try_for_each(SideBatch::load)
+    }
+
+    /// A chunk's carry, its edges written out to `spool_dir`
+    /// ([`crate::import_sink::ListCarry::spill`]).
+    fn spilled_carry(
+        carry: Option<crate::import_sink::ListCarry>,
+        spool_dir: Option<&std::path::Path>,
+    ) -> Result<Option<crate::import_sink::ListCarry>> {
+        let Some(dir) = spool_dir else {
+            return Ok(carry);
+        };
+        let Some(mut carry) = carry else {
+            return Ok(None);
+        };
+        carry
+            .spill(dir)
+            .map_err(|e| TransactError::Parse(format!("carried edges spill: {e}")))?;
+        Ok(Some(carry))
     }
 
     /// The batch a parse worker encodes `candidates` into, if any (see
@@ -1643,7 +1661,7 @@ mod inner {
             spool_result,
             txn_meta: Vec::new(),
             named_graphs: output.named_graphs,
-            list_carry: output.list_carry,
+            list_carry: spilled_carry(output.list_carry, spool_dir)?,
             side,
         })
     }
@@ -1738,7 +1756,7 @@ mod inner {
             spool_result,
             txn_meta: Vec::new(),
             named_graphs: output.named_graphs,
-            list_carry: output.list_carry,
+            list_carry: spilled_carry(output.list_carry, spool_dir)?,
             side,
         })
     }
@@ -1941,7 +1959,7 @@ mod inner {
             spool_result,
             txn_meta: Vec::new(),
             named_graphs: output.named_graphs,
-            list_carry: output.list_carry,
+            list_carry: spilled_carry(output.list_carry, spool_dir)?,
             side,
         })
     }
@@ -2005,6 +2023,79 @@ mod inner {
             list_carry: None,
             side: None,
         })
+    }
+
+    /// The carried edges no list takes in
+    /// ([`crate::import_sink::DecidedLists::plain`]), in groups that each
+    /// make a commit no larger than the largest chunk's carry, so a few are
+    /// built at a time ([`plain_edge_chunks`]).
+    pub fn plain_edge_groups(
+        plain: Vec<crate::import_sink::PlainEdges>,
+    ) -> Vec<Vec<crate::import_sink::PlainEdges>> {
+        // Small carries share a commit up to this many edges.
+        const SHARED: usize = 1 << 16;
+        let cap = plain
+            .iter()
+            .map(crate::import_sink::PlainEdges::len)
+            .max()
+            .unwrap_or(0)
+            .max(SHARED);
+        let mut groups: Vec<Vec<crate::import_sink::PlainEdges>> = Vec::new();
+        let mut len = 0;
+        for edges in plain {
+            match groups.last_mut() {
+                Some(group) if len + edges.len() <= cap => {
+                    len += edges.len();
+                    group.push(edges);
+                }
+                _ => {
+                    len = edges.len();
+                    groups.push(vec![edges]);
+                }
+            }
+        }
+        groups
+    }
+
+    /// The chunks that store `groups` of [`plain_edge_groups`], built across
+    /// the current thread pool: the `k`th at `t + k`, chunk
+    /// `chunk_idx + k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plain_edge_chunks(
+        groups: Vec<Vec<crate::import_sink::PlainEdges>>,
+        alloc: &Arc<SharedNamespaceAllocator>,
+        t: i64,
+        compress: bool,
+        spool_dir: &std::path::Path,
+        spool_config: &crate::import_sink::SpoolConfig,
+        chunk_idx: usize,
+    ) -> Result<Vec<ParsedChunk>> {
+        use rayon::prelude::*;
+        groups
+            .into_par_iter()
+            .enumerate()
+            .map(|(k, group)| {
+                let mut flakes =
+                    Vec::with_capacity(group.iter().map(crate::import_sink::PlainEdges::len).sum());
+                for edges in group {
+                    flakes.extend(
+                        edges.into_flakes().map_err(|e| {
+                            TransactError::Parse(format!("carried edges read: {e}"))
+                        })?,
+                    );
+                }
+                list_batch_chunk(
+                    flakes,
+                    Vec::new(),
+                    alloc,
+                    t + k as i64,
+                    compress,
+                    spool_dir,
+                    spool_config,
+                    chunk_idx + k,
+                )
+            })
+            .collect()
     }
 
     /// Finalize a parsed chunk: build envelope, store blob, update state.
@@ -2129,5 +2220,6 @@ mod inner {
 pub use inner::{
     dirty_side_batches, finalize_parsed_chunk, import_commit_with_prelude, import_trig_commit,
     list_batch_chunk, load_side_batches, parse_chunk, parse_chunk_with_prelude, parse_jsonld_chunk,
-    target_graph_iri, ImportCommitResult, ImportState, JsonLdChunk, ParsedChunk, SideBatch,
+    plain_edge_chunks, plain_edge_groups, target_graph_iri, ImportCommitResult, ImportState,
+    JsonLdChunk, ParsedChunk, SideBatch,
 };

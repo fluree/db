@@ -5830,7 +5830,8 @@ where
     // the document's other parts names a cell of is committed as it is; any
     // other is stored as the triples it was folded from. Those, and what the
     // chunks still hold back, are decided as a transaction of the whole
-    // document decides them, and stored in one more commit.
+    // document decides them, and stored in one more commit; the held-back
+    // edges no list takes in follow, in commits of their own.
     let mut sorted_before_lists: Vec<SortedCommitInfo> = Vec::new();
     let side_batches = std::mem::take(&mut state.side_batches);
     if !side_batches.is_empty() || state.list_carries.iter().any(|c| !c.is_empty()) {
@@ -5952,23 +5953,51 @@ where
             let alloc = Arc::clone(&shared_alloc);
             let spool = spool_dir.clone();
             let config = Arc::clone(&spool_config);
-            let parsed = list_passes!("split documents' lists task", move || {
-                let (flakes, lists) = fluree_db_transact::import_sink::decide_carried_lists(
+            let (parsed, plain) = list_passes!("split documents' lists task", move || {
+                let decided = fluree_db_transact::import_sink::decide_carried_lists(
                     carries,
                     |chunk, named| for_each_blank_written(&dir, chunk, named),
                 )
                 .map_err(ImportError::Io)?;
-                if flakes.is_empty() && lists.is_empty() {
-                    return Ok(None);
+                let plain = fluree_db_transact::import::plain_edge_groups(decided.plain);
+                if decided.flakes.is_empty() && decided.lists.is_empty() {
+                    return Ok((None, plain));
                 }
                 fluree_db_transact::import::list_batch_chunk(
-                    flakes, lists, &alloc, t, compress, &spool, &config, chunk_idx,
+                    decided.flakes,
+                    decided.lists,
+                    &alloc,
+                    t,
+                    compress,
+                    &spool,
+                    &config,
+                    chunk_idx,
                 )
-                .map(Some)
+                .map(|parsed| (Some(parsed), plain))
                 .map_err(ImportError::from)
             });
             if let Some(parsed) = parsed {
                 commit_list_chunk!(parsed, "split documents' lists committed");
+            }
+            // The carried edges no list takes in, which wait on disk: as many
+            // commits built at once as the list pool has threads.
+            let mut plain = plain.into_iter().peekable();
+            while plain.peek().is_some() {
+                let groups: Vec<_> = plain.by_ref().take(list_pool.threads()).collect();
+                let chunk_idx = sorted_before_lists.len() + sort_write_handles.len();
+                let t = state.t + 1;
+                let alloc = Arc::clone(&shared_alloc);
+                let spool = spool_dir.clone();
+                let config = Arc::clone(&spool_config);
+                let chunks = list_passes!("carried edges task", move || {
+                    fluree_db_transact::import::plain_edge_chunks(
+                        groups, &alloc, t, compress, &spool, &config, chunk_idx,
+                    )
+                    .map_err(ImportError::from)
+                });
+                for parsed in chunks {
+                    commit_list_chunk!(parsed, "carried edges committed");
+                }
             }
         }
     }

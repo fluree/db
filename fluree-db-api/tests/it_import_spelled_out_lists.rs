@@ -274,3 +274,66 @@ async fn a_list_cut_across_chunks_is_stored_as_a_transaction_stores_it() {
         "a list a chunk held back, whose cell another chunk names, stays triples"
     );
 }
+
+/// A file that describes its blank nodes apart from their edges, as an
+/// N-Triples export does, carries those edges to the import's end, where
+/// they are stored as they are, in commits of their own.
+#[tokio::test]
+async fn edges_carried_to_the_end_are_all_stored() {
+    let db_dir = tempfile::tempdir().expect("db tmpdir");
+    let data_dir = tempfile::tempdir().expect("data tmpdir");
+    let fluree = FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build file-backed Fluree");
+
+    const NODES: usize = 24_000;
+    let mut text: String = (0..NODES)
+        .map(|i| format!("_:b{i} <http://example.org/name> \"b{i}\" .\n"))
+        .collect();
+    text.extend(
+        (0..NODES).map(|i| format!("<http://example.org/s{i}> <http://example.org/p> _:b{i} .\n")),
+    );
+    assert!(
+        (2 * 1024 * 1024..3 * 1024 * 1024).contains(&text.len()),
+        "fixture must span three chunks: {} bytes",
+        text.len()
+    );
+    std::fs::write(data_dir.path().join("nodes.nt"), &text).expect("write fixture");
+
+    let copy = "it/import-spelled-lists/carried:main";
+    let t = import(&fluree, copy, data_dir.path(), Some(1)).await;
+    assert!(
+        t >= 4,
+        "test is vacuous unless the file was cut and its edges carried: t = {t}"
+    );
+
+    let ledger = fluree.ledger(copy).await.expect("load");
+    let count = support::query_jsonld(
+        &fluree,
+        &ledger,
+        &json!({
+            "@context": ctx(),
+            "select": ["(count ?b)"],
+            "where": [{"@id": "?s", "ex:p": "?b"}, {"@id": "?b", "ex:name": "?n"}]
+        }),
+    )
+    .await
+    .expect("count")
+    .to_jsonld(&ledger.snapshot)
+    .expect("to_jsonld");
+    assert_eq!(count, json!([[NODES]]), "every edge reaches its node");
+    let rows = support::query_jsonld(
+        &fluree,
+        &ledger,
+        &json!({
+            "@context": ctx(),
+            "select": ["?n"],
+            "where": [{"@id": "ex:s7", "ex:p": "?b"}, {"@id": "?b", "ex:name": "?n"}]
+        }),
+    )
+    .await
+    .expect("query")
+    .to_jsonld(&ledger.snapshot)
+    .expect("to_jsonld");
+    assert_eq!(rows, json!([["b7"]]));
+}

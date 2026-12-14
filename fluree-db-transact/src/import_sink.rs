@@ -132,20 +132,20 @@ mod inner {
         skolem_base: String,
         /// The chunk's index, which names its subject dictionary.
         chunk_idx: usize,
+        /// The cells' `rdf:first` and `rdf:rest`, or every triple of a
+        /// rebuilt batch.
         flakes: Vec<Flake>,
         lists: Vec<crate::lists::PendingList>,
+        /// The chunk's other held triples, edges to blank nodes it does not
+        /// describe, which may wait on disk ([`Self::spill`]).
+        edges: CarriedEdges,
     }
 
     impl ListCarry {
         /// A chunk of the document `skolem_base` holding nothing back, whose
         /// subject dictionary still rules out cells.
         pub fn of_chunk(skolem_base: String, chunk_idx: usize) -> Self {
-            Self {
-                skolem_base,
-                chunk_idx,
-                flakes: Vec::new(),
-                lists: Vec::new(),
-            }
+            Self::rebuilt(skolem_base, chunk_idx, Vec::new())
         }
 
         /// The triples of a held-back batch's lists, stored as triples after
@@ -157,13 +157,154 @@ mod inner {
                 chunk_idx,
                 flakes,
                 lists: Vec::new(),
+                edges: CarriedEdges::Held(Vec::new()),
             }
         }
 
         /// Whether the chunk held nothing back.
         pub fn is_empty(&self) -> bool {
-            self.flakes.is_empty() && self.lists.is_empty()
+            self.flakes.is_empty() && self.lists.is_empty() && self.edges.is_empty()
         }
+
+        /// Write the chunk's edges out to `dir`: they are not read again
+        /// until every chunk is in, and in a document whose blank nodes are
+        /// described apart from their edges there is one for nearly every
+        /// blank node.
+        pub fn spill(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+            let CarriedEdges::Held(edges) = &self.edges else {
+                return Ok(());
+            };
+            if edges.is_empty() {
+                return Ok(());
+            }
+            let bytes = fluree_db_core::commit::codec::encode_flake_batch(edges)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let path = dir.join(format!("chunk_{}.carry", self.chunk_idx));
+            std::fs::write(&path, bytes)?;
+            self.edges = CarriedEdges::Spilled {
+                path,
+                count: edges.len(),
+            };
+            Ok(())
+        }
+    }
+
+    /// A chunk's carried edges, held or written out ([`ListCarry::spill`]).
+    enum CarriedEdges {
+        Held(Vec<Flake>),
+        Spilled {
+            path: std::path::PathBuf,
+            count: usize,
+        },
+    }
+
+    impl CarriedEdges {
+        fn len(&self) -> usize {
+            match self {
+                Self::Held(edges) => edges.len(),
+                Self::Spilled { count, .. } => *count,
+            }
+        }
+
+        fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        /// Call `each` with every edge, by its index.
+        fn for_each(&self, mut each: impl FnMut(usize, &Flake)) -> std::io::Result<()> {
+            match self {
+                Self::Held(edges) => edges.iter().enumerate().for_each(|(i, f)| each(i, f)),
+                Self::Spilled { .. } => {
+                    for (i, f) in self.read()?.iter().enumerate() {
+                        each(i, f);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn read(&self) -> std::io::Result<Vec<Flake>> {
+            match self {
+                Self::Held(edges) => Ok(edges.clone()),
+                Self::Spilled { path, count } => {
+                    let invalid =
+                        |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
+                    let edges =
+                        fluree_db_core::commit::codec::decode_flake_batch(&std::fs::read(path)?)
+                            .map_err(|e| invalid(format!("carried edges: {e}")))?;
+                    if edges.len() != *count {
+                        return Err(invalid(format!(
+                            "carried edges: {} read back of {count}",
+                            edges.len()
+                        )));
+                    }
+                    Ok(edges)
+                }
+            }
+        }
+
+        fn into_flakes(self) -> std::io::Result<Vec<Flake>> {
+            match self {
+                Self::Held(edges) => Ok(edges),
+                spilled @ Self::Spilled { .. } => {
+                    let edges = spilled.read()?;
+                    spilled.remove();
+                    Ok(edges)
+                }
+            }
+        }
+
+        /// Remove the file; a leftover goes with the import's run directory.
+        fn remove(&self) {
+            if let Self::Spilled { path, .. } = self {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Carried edges no list takes in, stored as they are
+    /// ([`DecidedLists::plain`]): a chunk's, but those at `taken`, its
+    /// indexes of edges decided with the cells.
+    pub struct PlainEdges {
+        edges: CarriedEdges,
+        taken: Vec<u32>,
+    }
+
+    impl PlainEdges {
+        /// How many edges are stored.
+        pub fn len(&self) -> usize {
+            self.edges.len() - self.taken.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        /// The edges, read back and their file removed.
+        pub fn into_flakes(self) -> std::io::Result<Vec<Flake>> {
+            let edges = self.edges.into_flakes()?;
+            if self.taken.is_empty() {
+                return Ok(edges);
+            }
+            let mut taken = self.taken.iter().copied().peekable();
+            Ok(edges
+                .into_iter()
+                .enumerate()
+                .filter(|&(i, _)| taken.next_if_eq(&(i as u32)).is_none())
+                .map(|(_, f)| f)
+                .collect())
+        }
+    }
+
+    /// What [`decide_carried_lists`] stores.
+    pub struct DecidedLists {
+        pub flakes: Vec<Flake>,
+        pub lists: Vec<crate::lists::PendingList>,
+        /// The carried edges that name no blank node that may still be a
+        /// cell, by chunk, stored as they are: a document whose blank nodes
+        /// are described apart from their edges may carry one for nearly
+        /// every blank node, so they need not be stored at once.
+        pub plain: Vec<PlainEdges>,
     }
 
     /// The lists a chunk of a split document folded from cells that include
@@ -272,6 +413,10 @@ mod inner {
             self.open.is_empty()
         }
 
+        fn any_open(&self) -> bool {
+            self.open.contains(&true)
+        }
+
         fn close(&mut self, name: &[u8]) {
             if let Some(id) = self.names.get(name_hash(name), |k| k.as_bytes() == name) {
                 self.open[id as usize] = false;
@@ -316,7 +461,7 @@ mod inner {
     /// whole document would store, so such a batch is stored as triples after
     /// all ([`rebuild_candidates`]). Names are compared by hash, and a
     /// collision only marks a batch too.
-    pub fn dirty_candidates<E>(
+    pub fn dirty_candidates<E: From<std::io::Error>>(
         batches: &[(&str, &CandidateCells, Option<&ChunkSubjectDict>)],
         carries: &[ListCarry],
         mut written: impl FnMut(usize, &mut dyn FnMut(&[u8])) -> Result<(), E>,
@@ -350,13 +495,15 @@ mod inner {
                     .lists
                     .iter()
                     .flat_map(crate::lists::PendingList::members);
-                for flake in carry.flakes.iter().chain(members) {
+                let mut mentions = |flake: &Flake| {
                     blank_mentions(flake, &mut |sid| {
                         if sid.namespace_code == BLANK_NODE {
                             probe(sid.name.as_bytes());
                         }
                     });
-                }
+                };
+                carry.flakes.iter().chain(members).for_each(&mut mentions);
+                carry.edges.for_each(|_, flake| mentions(flake))?;
             }
             for (_, _, dict) in batches.iter().filter(|b| b.0 == base) {
                 for (ns, name) in dict.iter().flat_map(|d| d.forward_entries()) {
@@ -408,19 +555,24 @@ mod inner {
         Ok(out)
     }
 
-    /// The flakes and lists that store what `carries` hold, the chunks of
-    /// documents cut into several: each document's lists decided as a
-    /// transaction of the whole document decides them.
+    /// What stores what `carries` hold, the chunks of documents cut into
+    /// several: each document's lists decided as a transaction of the whole
+    /// document decides them.
     ///
     /// A chunk holds back a blank node's triples only while nothing it writes
     /// names the node, so a chunk whose subject dictionary holds the node
     /// wrote something that rules it out as a cell. `written` calls its
     /// second argument with the name of every blank node in chunk
     /// `chunk_idx`'s subject dictionary.
-    pub fn decide_carried_lists<E>(
+    ///
+    /// Only a node holding an `rdf:first` is a cell, and every carried
+    /// `rdf:first` is held in memory, so an edge naming none of those nodes
+    /// that is still open is stored as it is, and read back only to store it
+    /// ([`DecidedLists::plain`]).
+    pub fn decide_carried_lists<E: From<std::io::Error>>(
         carries: Vec<ListCarry>,
         mut written: impl FnMut(usize, &mut dyn FnMut(&[u8])) -> Result<(), E>,
-    ) -> Result<(Vec<Flake>, Vec<crate::lists::PendingList>), E> {
+    ) -> Result<DecidedLists, E> {
         use fluree_vocab::namespaces::BLANK_NODE;
         let mut docs: Vec<(String, Vec<ListCarry>)> = Vec::new();
         let mut doc_of: HashMap<String, usize> = HashMap::new();
@@ -433,20 +585,58 @@ mod inner {
                 }
             }
         }
-        let mut out_flakes = Vec::new();
-        let mut out_lists = Vec::new();
+        let mut out = DecidedLists {
+            flakes: Vec::new(),
+            lists: Vec::new(),
+            plain: Vec::new(),
+        };
         for (base, doc) in docs {
             let chunks: Vec<usize> = doc.iter().map(|c| c.chunk_idx).collect();
             let mut flakes = Vec::with_capacity(doc.iter().map(|c| c.flakes.len()).sum());
             let mut lists = Vec::new();
+            let mut edges = Vec::new();
             for carry in doc {
                 flakes.extend(carry.flakes);
                 lists.extend(carry.lists);
+                edges.extend(Some(carry.edges).filter(|e| !e.is_empty()));
             }
             let mut open = OpenNodes::of(&flakes);
             if !open.is_empty() {
                 for chunk in chunks {
                     written(chunk, &mut |name| open.close(name))?;
+                }
+            }
+            let names_open = |flake: &Flake| {
+                let mut named = false;
+                blank_mentions(flake, &mut |sid| {
+                    named |= sid.namespace_code == BLANK_NODE && open.holds(&sid.name);
+                });
+                named
+            };
+            let taken: Vec<(Vec<u32>, Vec<Flake>)> = if open.any_open() {
+                edges
+                    .par_iter()
+                    .map(|edges| {
+                        let mut taken = (Vec::new(), Vec::new());
+                        edges.for_each(|i, flake| {
+                            if names_open(flake) {
+                                taken.0.push(i as u32);
+                                taken.1.push(flake.clone());
+                            }
+                        })?;
+                        Ok(taken)
+                    })
+                    .collect::<std::io::Result<_>>()?
+            } else {
+                edges.iter().map(|_| Default::default()).collect()
+            };
+            for (edges, (taken, decided)) in edges.into_iter().zip(taken) {
+                flakes.extend(decided);
+                let plain = PlainEdges { edges, taken };
+                if plain.is_empty() {
+                    plain.edges.remove();
+                } else {
+                    out.plain.push(plain);
                 }
             }
             let is_cell = |sid: &Sid| sid.namespace_code == BLANK_NODE && open.holds(&sid.name);
@@ -455,10 +645,10 @@ mod inner {
                 crate::lists::PendingList::new(members, format!("{base}--y{i}-"))
             }));
             let (flakes, lists) = crate::lists::nest_lists(lists, flakes, is_cell);
-            out_flakes.extend(flakes);
-            out_lists.extend(lists);
+            out.flakes.extend(flakes);
+            out.lists.extend(lists);
         }
-        Ok((out_flakes, out_lists))
+        Ok(out)
     }
 
     /// The per-flake fields a spool [`RunRecord`] is built from, bundled so the
@@ -540,6 +730,11 @@ mod inner {
                 threads: threads.max(1),
                 pool: std::sync::OnceLock::new(),
             }
+        }
+
+        /// How many threads the pool runs.
+        pub fn threads(&self) -> usize {
+            self.threads
         }
 
         /// `work`, on this pool when its passes go over enough items (`len`)
@@ -1666,11 +1861,25 @@ mod inner {
                 self.store_lists(local);
                 self.chain_held(flakes, &open, chunk_idx)
             });
+            let (first, rest) = (
+                Sid::new(
+                    fluree_vocab::namespaces::RDF,
+                    fluree_vocab::predicates::RDF_FIRST,
+                ),
+                Sid::new(
+                    fluree_vocab::namespaces::RDF,
+                    fluree_vocab::predicates::RDF_REST,
+                ),
+            );
+            let (cells, edges) = flakes
+                .into_iter()
+                .partition(|f| f.p == first || f.p == rest);
             let carry = ListCarry {
                 skolem_base: self.skolem_base.clone(),
                 chunk_idx,
-                flakes,
+                flakes: cells,
                 lists: carried,
+                edges: CarriedEdges::Held(edges),
             };
             self.finish_output(Some(carry), candidates)
         }
@@ -3468,6 +3677,14 @@ mod inner {
             imported_by(lines, cuts).0
         }
 
+        /// How many edges the chunks carried on disk, and how many of those
+        /// were stored as they are rather than decided with the cells.
+        #[derive(Debug, Default, PartialEq)]
+        struct Carried {
+            spilled: usize,
+            plain: usize,
+        }
+
         /// How many batches of lists the chunks held back, and how many of
         /// those another chunk named a cell of.
         #[derive(Debug, Default, PartialEq)]
@@ -3476,14 +3693,15 @@ mod inner {
             dirty: usize,
         }
 
-        /// [`imported`], and how the held-back batches went: as the import
-        /// does, each chunk's candidate lists are encoded in a batch of their
-        /// own, committed unless another chunk names a cell of theirs, and
-        /// stored as triples otherwise.
+        /// [`imported`], and how the held-back batches and carried edges
+        /// went: as the import does, each chunk's candidate lists are encoded
+        /// in a batch of their own, committed unless another chunk names a
+        /// cell of theirs, and stored as triples otherwise; each chunk's
+        /// carried edges wait on disk.
         fn imported_by(
             lines: &[&str],
             cuts: &[usize],
-        ) -> (std::collections::BTreeSet<String>, HeldBack) {
+        ) -> (std::collections::BTreeSet<String>, HeldBack, Carried) {
             use fluree_vocab::namespaces::BLANK_NODE;
             let ns = NamespaceRegistry::new();
             let config = make_spool_config(&ns);
@@ -3513,7 +3731,10 @@ mod inner {
                 stored.extend(read_commit(&commit.bytes).unwrap().flakes.iter().map(shown));
                 let spool = output.spool_ctx.unwrap().finish_buffered();
                 dicts.push(spool.subjects.into_forward_entries());
-                carries.extend(output.list_carry);
+                carries.extend(output.list_carry.map(|mut carry| {
+                    carry.spill(dir.path()).unwrap();
+                    carry
+                }));
                 candidates.extend(output.list_candidates);
             }
             assert_eq!(
@@ -3555,7 +3776,7 @@ mod inner {
                         named(name);
                     }
                 }
-                Ok::<_, ()>(())
+                Ok::<_, std::io::Error>(())
             })
             .unwrap();
             let held_back = HeldBack {
@@ -3572,19 +3793,37 @@ mod inner {
                     dicts.push(dict.into_forward_entries());
                 }
             }
-            let (flakes, lists) = decide_carried_lists(carries, |chunk, named| {
+            let mut carried = Carried::default();
+            for carry in &carries {
+                if let CarriedEdges::Spilled { count, .. } = carry.edges {
+                    carried.spilled += count;
+                }
+            }
+            let decided = decide_carried_lists(carries, |chunk, named| {
                 for (ns, name) in &dicts[chunk] {
                     if *ns == BLANK_NODE {
                         named(name);
                     }
                 }
-                Ok::<_, ()>(())
+                Ok::<_, std::io::Error>(())
             })
             .unwrap();
-            stored.extend(flakes.iter().map(shown));
-            let lists = crate::lists::store_lists_claiming(lists, &config.list_owners);
+            stored.extend(decided.flakes.iter().map(shown));
+            for plain in decided.plain {
+                carried.plain += plain.len();
+                stored.extend(plain.into_flakes().unwrap().iter().map(shown));
+            }
+            let lists = crate::lists::store_lists_claiming(decided.lists, &config.list_owners);
             stored.extend(lists.iter().map(shown));
-            (stored, held_back)
+            let left = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter(|e| {
+                    let path = e.as_ref().unwrap().path();
+                    path.extension().is_some_and(|x| x == "carry")
+                })
+                .count();
+            assert_eq!(left, 0, "every carried edge file is read and removed");
+            (stored, held_back, carried)
         }
 
         /// A bulk import of `lines` stores what a transaction of them does,
@@ -3744,7 +3983,7 @@ mod inner {
             let ends_apart = |extra: &str| {
                 let mut lines = CHAIN.to_vec();
                 lines.push(extra);
-                let (stored, held_back) = imported_by(&lines, &[CHAIN.len()]);
+                let (stored, held_back, _) = imported_by(&lines, &[CHAIN.len()]);
                 assert_eq!(
                     unnumbered(&stored),
                     unnumbered(&transacted(&lines)),
@@ -3777,10 +4016,109 @@ mod inner {
                 "_:m0 rdf:first \"x\" .",
                 "_:m0 rdf:rest rdf:nil .",
             ];
-            let (stored, held_back) = imported_by(&lines, &[3]);
+            let (stored, held_back, _) = imported_by(&lines, &[3]);
             assert_eq!(stored, transacted(&lines));
             assert!(!holds_triples(&stored));
             assert_eq!(held_back, held(0, 0));
+        }
+
+        /// An edge to a blank node another chunk describes waits on disk
+        /// until the document is in. One naming a node that may still be a
+        /// cell is decided with the cells; any other is stored as it is.
+        #[test]
+        fn a_carried_edge_waits_on_disk() {
+            let described_first = ["_:b ex:name \"x\" .", "ex:s ex:p _:b ."];
+            let (stored, _, carried) = imported_by(&described_first, &[1]);
+            assert_eq!(stored, transacted(&described_first));
+            assert_eq!(
+                carried,
+                Carried {
+                    spilled: 1,
+                    plain: 1
+                }
+            );
+            let with_a_list = [
+                "_:b ex:name \"x\" .",
+                "_:l0 rdf:first \"a\" .",
+                "_:l0 rdf:rest rdf:nil .",
+                "ex:s ex:p _:b .",
+                "ex:s ex:items _:l0 .",
+            ];
+            let (stored, _, carried) = imported_by(&with_a_list, &[3]);
+            assert_eq!(stored, transacted(&with_a_list));
+            assert!(!holds_triples(&stored));
+            assert_eq!(
+                carried,
+                Carried {
+                    spilled: 2,
+                    plain: 1
+                }
+            );
+            stored_as_transacted(&with_a_list);
+        }
+
+        /// Carried edges no list takes in are stored in groups no larger than
+        /// the largest chunk's, small ones sharing a commit, the groups built
+        /// together each at a `t` and chunk index of its own.
+        #[test]
+        fn plain_edges_are_stored_a_few_commits_at_a_time() {
+            use fluree_vocab::namespaces::{BLANK_NODE, RDF};
+            let ns = NamespaceRegistry::new();
+            let config = make_spool_config(&ns);
+            let dir = tempfile::tempdir().unwrap();
+            let edges = |chunk: usize, n: usize| {
+                let edges = (0..n)
+                    .map(|i| {
+                        Flake::new(
+                            Sid::new(BLANK_NODE, format!("fdb-doc-s{chunk}-{i}")),
+                            Sid::new(RDF, "value"),
+                            FlakeValue::Ref(Sid::new(BLANK_NODE, format!("fdb-doc-o{chunk}-{i}"))),
+                            fluree_db_core::id_datatype_sid(),
+                            1,
+                            true,
+                            None,
+                        )
+                    })
+                    .collect();
+                PlainEdges {
+                    edges: CarriedEdges::Held(edges),
+                    taken: Vec::new(),
+                }
+            };
+            let large = 40_000;
+            let groups = crate::import::plain_edge_groups(vec![
+                edges(0, large),
+                edges(1, large),
+                edges(2, 10),
+            ]);
+            let sizes: Vec<Vec<usize>> = groups
+                .iter()
+                .map(|g| g.iter().map(PlainEdges::len).collect())
+                .collect();
+            assert_eq!(sizes, [vec![large], vec![large, 10]]);
+            let chunks = crate::import::plain_edge_chunks(
+                groups,
+                &config.ns_alloc,
+                5,
+                false,
+                dir.path(),
+                &config,
+                7,
+            )
+            .unwrap();
+            let stored: Vec<(usize, Vec<u32>, u32)> = chunks
+                .iter()
+                .map(|chunk| {
+                    let spool = chunk.spool_result.as_ref().unwrap();
+                    let mut ts: Vec<u32> = spool.records.iter().map(|r| r.t).collect();
+                    ts.dedup();
+                    (spool.chunk_idx, ts, chunk.op_count)
+                })
+                .collect();
+            assert_eq!(
+                stored,
+                [(7, vec![5], large as u32), (8, vec![6], large as u32 + 10)]
+            );
         }
 
         #[test]
@@ -3804,9 +4142,9 @@ pub use inner::FlakeRecord;
 pub use inner::ImportSink;
 pub use inner::ImportSinkOutput;
 pub use inner::ListCandidates;
-pub use inner::ListCarry;
 pub use inner::ListPassPool;
 pub use inner::NamedGraphUse;
 pub use inner::SpoolConfig;
 pub use inner::SpoolContext;
 pub use inner::SpoolResult;
+pub use inner::{DecidedLists, ListCarry, PlainEdges};
