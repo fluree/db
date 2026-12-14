@@ -1419,8 +1419,8 @@ mod inner {
         /// Applies the allocator convention `dict_id + 1 = g_id` (default graph
         /// is g_id 0 and not in the dict; txn-meta is dict_id 0 → g_id 1) so the
         /// returned g_id matches the index's `graphs.dict` and the query-time
-        /// graph registry. Used by the TriG/N-Quads import path so the commit
-        /// envelope's `graph_delta` and the index agree on the same g_id.
+        /// graph registry, so the commit envelope's `graph_delta` and the
+        /// index agree on the same g_id.
         pub fn graph_g_id_for_iri(&mut self, iri: &str) -> GraphId {
             let dict_id = self.graphs.get_or_insert(iri);
             (dict_id + 1) as GraphId
@@ -1429,7 +1429,7 @@ mod inner {
         /// Spool one flake belonging to an explicit named graph (`g_id`).
         ///
         /// The default-graph fast path writes records under the per-chunk `g_id`
-        /// fixed at construction; named `GRAPH`-block flakes go through here so
+        /// fixed at construction; named-graph flakes go through here so
         /// they enter the Tier-2 index (and the `named_graphs` routing) exactly
         /// like default-graph triples. Only invoked when an import contains named
         /// graphs — the single-graph hot path never touches this.
@@ -1563,8 +1563,9 @@ mod inner {
         graph: Option<usize>,
     }
 
-    /// A named graph an [`ImportSink`] wrote statements to (JSON-LD `@graph`
-    /// scoping, through [`GraphSink::emit_quad`]).
+    /// A named graph an [`ImportSink`] wrote statements to (a TriG or
+    /// N-Quads graph, or JSON-LD `@graph` scoping), through
+    /// [`GraphSink::emit_quad`].
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct NamedGraphUse {
         /// The graph IRI.
@@ -1726,6 +1727,24 @@ mod inner {
             ));
             self.named_graph_slots.insert(sid, slot);
             self.target_graph = Some(slot);
+        }
+
+        /// The term of the named graph `iri`, for [`GraphSink::emit_quad`]:
+        /// the graph is one this sink wrote from here on, statements or not
+        /// (an empty TriG block names a graph too), under its `g_id` from
+        /// the spool's graph allocator when a spool context is attached.
+        pub fn named_graph_term(&mut self, iri: &str) -> Result<TermId, TransactError> {
+            let term = self.term_iri(iri);
+            let slot = self
+                .named_graph_slot(term)
+                .map_err(|e| TransactError::Parse(e.to_string()))?;
+            if let Some(ctx) = self.spool_ctx.as_mut() {
+                let graph = &mut self.named_graphs[slot].1;
+                if graph.g_id.is_none() {
+                    graph.g_id = Some(ctx.graph_g_id_for_iri(&graph.iri));
+                }
+            }
+            Ok(term)
         }
 
         /// Intern a predicate IRI, returning its `(namespace_code, local_name)`.
@@ -2692,10 +2711,10 @@ mod inner {
             true
         }
 
-        /// A statement in a named graph (JSON-LD `@graph` scoping): the flake
-        /// carries the graph in the commit, and its spool record the graph's
-        /// `g_id`, as TriG's named-graph flakes do. The caller records the
-        /// graph in the commit's `graph_delta` from [`Self::into_output`].
+        /// A statement in a named graph: the flake carries the graph in the
+        /// commit, and its spool record the graph's `g_id`. The caller
+        /// records the graph in the commit's `graph_delta` from
+        /// [`Self::into_output`].
         fn emit_quad(
             &mut self,
             subject: TermId,

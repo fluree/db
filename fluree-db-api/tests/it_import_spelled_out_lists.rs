@@ -337,3 +337,93 @@ async fn edges_carried_to_the_end_are_all_stored() {
     .expect("to_jsonld");
     assert_eq!(rows, json!([["b7"]]));
 }
+
+/// The values of `subject ex:p` in the named graph `ex:g`, sorted.
+async fn graph_values(
+    fluree: &fluree_db_api::Fluree,
+    ledger_id: &str,
+    subject: &str,
+) -> Vec<String> {
+    let ledger = fluree.ledger(ledger_id).await.expect("load");
+    let sparql = format!(
+        "PREFIX ex: <http://example.org/>
+         SELECT ?o WHERE {{ GRAPH ex:g {{ {subject} ex:p ?o }} }}"
+    );
+    let json = support::query_sparql(fluree, &ledger, &sparql)
+        .await
+        .unwrap_or_else(|e| panic!("query failed: {e}\n{sparql}"))
+        .to_sparql_json(&ledger.snapshot)
+        .expect("sparql json");
+    let mut values: Vec<String> = json["results"]["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .map(|b| b["o"]["value"].as_str().unwrap_or_default().to_string())
+        .collect();
+    values.sort();
+    values
+}
+
+/// A list spelled out in a named graph of a TriG or N-Quads file is stored
+/// as a transaction stores it: `ex:p` binds its members, not its head node.
+#[tokio::test]
+async fn a_list_in_a_named_graph_imports_as_a_transaction_stores_it() {
+    let db_dir = tempfile::tempdir().expect("db tmpdir");
+    let fluree = FlureeBuilder::file(db_dir.path().to_string_lossy().to_string())
+        .build()
+        .expect("build file-backed Fluree");
+
+    let reference = "it/import-spelled-lists/graph-reference:main";
+    fluree.create_ledger(reference).await.expect("create");
+    fluree
+        .graph(reference)
+        .transact()
+        .sparql_update(
+            "PREFIX ex: <http://example.org/>
+             PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+             INSERT DATA { GRAPH ex:g {
+               ex:t ex:p _:l0 . _:l0 rdf:first \"c\" ; rdf:rest _:l1 .
+               _:l1 rdf:first \"c2\" ; rdf:rest rdf:nil .
+               ex:u ex:p _:m0 . _:m0 rdf:first \"d\" ; rdf:rest rdf:nil .
+             } }",
+        )
+        .commit()
+        .await
+        .expect("insert");
+
+    let trig_dir = tempfile::tempdir().expect("data tmpdir");
+    std::fs::write(
+        trig_dir.path().join("lists.trig"),
+        "@prefix ex: <http://example.org/> .
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+         ex:x ex:q \"default graph\" .
+         GRAPH ex:g {
+           _:l1 rdf:first \"c2\" ; rdf:rest rdf:nil .
+           ex:t ex:p _:l0 . _:l0 rdf:first \"c\" ; rdf:rest _:l1 .
+         }",
+    )
+    .expect("write trig");
+    let nq_dir = tempfile::tempdir().expect("data tmpdir");
+    std::fs::write(
+        nq_dir.path().join("lists.nq"),
+        "<http://example.org/u> <http://example.org/p> _:m0 <http://example.org/g> .
+_:m0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"d\" <http://example.org/g> .
+_:m0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> <http://example.org/g> .
+",
+    )
+    .expect("write nquads");
+
+    let trig = "it/import-spelled-lists/graph-trig:main";
+    import(&fluree, trig, trig_dir.path(), None).await;
+    let nq = "it/import-spelled-lists/graph-nq:main";
+    import(&fluree, nq, nq_dir.path(), None).await;
+
+    let mut imported = Vec::new();
+    let mut transacted = Vec::new();
+    for (copy, subject) in [(trig, "ex:t"), (nq, "ex:u")] {
+        imported.push((subject, graph_values(&fluree, copy, subject).await));
+        transacted.push((subject, graph_values(&fluree, reference, subject).await));
+    }
+    assert_eq!(imported, transacted);
+    assert_eq!(transacted[0].1, ["c", "c2"], "the reference stores members");
+}

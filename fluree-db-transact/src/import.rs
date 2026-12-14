@@ -18,17 +18,15 @@ mod inner {
     use crate::commit_v2::CodecEnvelope;
     use crate::commit_v2::StreamingCommitWriter;
     use crate::error::{Result, TransactError};
-    use crate::generate::{infer_datatype, DT_ID, DT_LANG_STRING};
     use crate::import_sink::ImportSink;
-    use crate::namespace::{NamespaceRegistry, NsAllocator, SharedNamespaceAllocator, WorkerCache};
+    use crate::namespace::{NamespaceRegistry, SharedNamespaceAllocator, WorkerCache};
     use crate::parse::trig_meta::{parse_trig_phase1, resolve_trig_meta, RawObject, RawTerm};
-    use crate::value_convert::{convert_string_literal, LiteralCheck};
     use fluree_db_core::ns_encoding::NsSplitMode;
     use fluree_db_core::CommitId;
     use fluree_db_core::{
-        ContentAddressedWrite, ContentId, ContentKind, Flake, FlakeMeta, FlakeValue, GraphPosition,
-        Sid, TargetLedger, TxnMetaEntry,
+        ContentAddressedWrite, ContentId, ContentKind, GraphPosition, TargetLedger, TxnMetaEntry,
     };
+    use fluree_graph_ir::{Datatype, GraphSink, LiteralValue, TermId};
 
     /// Returns `Some(mode)` for the genesis commit (no parent), `None` otherwise.
     /// The split mode is only persisted in the genesis commit envelope.
@@ -866,24 +864,11 @@ mod inner {
         fluree_graph_turtle::parse(&phase1.turtle, &mut sink)
             .map_err(|e| TransactError::Parse(e.to_string()))?;
 
-        // 3. Retrieve writer + spool context for named graph flakes.
+        // 3. Named graphs, into the same sink: the file is one document, so
+        // a blank label names one node in every graph (TriG scopes labels to
+        // the document), and a list written out as `rdf:first` / `rdf:rest`
+        // in a named graph is folded as the default graph's lists are.
         //
-        // Default-graph triples were parsed (and spooled) above. Named-graph
-        // flakes are pushed below to BOTH the commit blob (`writer`) and the
-        // spool (`spool_ctx`), so they reach the Tier-2 index and the index
-        // root's `named_graphs` routing exactly like default-graph triples.
-        // The spool is finished only after the named-graph loop completes.
-        let (mut writer, chunk_prefix_map, mut spool_ctx) = sink
-            .into_parts()
-            .map_err(crate::import_sink::encode_failure)?;
-        state.prefix_map.extend(chunk_prefix_map);
-        let mut op_count = writer.op_count();
-
-        // 4. Process named graphs
-        // Use session-level graph ID allocation for stability across chunks.
-        // Only new mappings (introduced by this commit) go into graph_delta.
-        let mut graph_delta: HashMap<fluree_db_core::GraphId, String> = HashMap::new();
-
         // Reserved system graphs are refused HERE because bulk import bypasses
         // staging entirely: #1838's data-write guard lives in `stage()`
         // (`stage.rs`, `ReservedGraphTarget`) and never sees these blocks. The
@@ -901,148 +886,55 @@ mod inner {
         // The `<#txn-meta>` sentinel spelling is a different thing and stays
         // supported: `parse_trig_phase1` routes it to `raw_meta`, so legitimate
         // commit metadata never reaches this loop.
+        let mut terms = BlockTerms::default();
         for block in &phase1.named_graphs {
             let lookup = |iri: &str| state.graph_ids.get(iri).copied();
-            let block_graph = import_graph_position(&block.iri, ledger_id, &lookup)?;
-
-            let graph: Option<(fluree_db_core::GraphId, Sid)> = match block_graph {
+            // A block of the default graph writes its statements as the
+            // default graph's.
+            let graph = match import_graph_position(&block.iri, ledger_id, &lookup)? {
+                Some(iri) => Some(sink.named_graph_term(&iri)?),
                 None => None,
-                Some(iri) => {
-                    // Allocate or reuse g_id for this graph IRI.
-                    //
-                    // When spooling (index build) is active, allocate from the
-                    // shared graph allocator so the commit's `graph_delta` and
-                    // the index's `graphs.dict` / query graph registry agree on
-                    // the same g_id (allocator convention: dict_id + 1 = g_id).
-                    // Without spooling (commit-only paths), fall back to the
-                    // session counter.
-                    let g_id = if let Some(&existing) = state.graph_ids.get(&iri) {
-                        existing
-                    } else {
-                        // New graph IRI in this session — allocate and record in delta.
-                        let id = match spool_ctx.as_mut() {
-                            Some(sc) => sc.graph_g_id_for_iri(&iri),
-                            None => {
-                                let id = state.next_gid;
-                                state.next_gid += 1;
-                                id
-                            }
-                        };
-                        state.graph_ids.insert(iri.clone(), id);
-                        graph_delta.insert(id, iri.clone());
-                        id
-                    };
-
-                    refuse_reserved_g_id(&iri, g_id)?;
-
-                    // Create a graph Sid (using the graph IRI's namespace + local name)
-                    Some((g_id, worker_cache.sid_for_iri(&iri)))
-                }
             };
-            // A block of the default graph spools under the default graph's id
-            // and encodes flakes with no graph.
-            let (g_id, graph_sid) = match graph {
-                Some((g_id, sid)) => (g_id, Some(sid)),
-                None => (fluree_db_core::graph_registry::DEFAULT_GRAPH_ID, None),
-            };
-
-            // Process each triple in this named graph
+            terms.enter(&block.prefixes);
             for triple in &block.triples {
                 let subject = triple.subject.as_ref().ok_or_else(|| {
                     TransactError::Parse("named graph triple missing subject".to_string())
                 })?;
-
-                let s = expand_term(subject, &block.prefixes, &mut worker_cache, skolem_base)?;
-                let p = expand_term(
-                    &triple.predicate,
-                    &block.prefixes,
-                    &mut worker_cache,
-                    skolem_base,
-                )?;
-
+                let s = terms.node(&mut sink, subject)?;
+                let p = terms.node(&mut sink, &triple.predicate)?;
                 for obj in &triple.objects {
-                    let (o, dt, lang) =
-                        expand_object(obj, &block.prefixes, &mut worker_cache, skolem_base)?;
-
-                    // Spool the named-graph flake under its g_id (so it enters
-                    // the index), then encode it into the commit blob.
-                    if let (Some(sc), FlakeValue::TripleTerm(term)) = (spool_ctx.as_mut(), &o) {
-                        sc.push_named_graph_term(g_id, &s, Some(&p), term, new_t)?;
-                    } else if let Some(sc) = spool_ctx.as_mut() {
-                        sc.push_named_graph_record(
-                            g_id,
-                            &block.iri,
-                            crate::import_sink::FlakeRecord {
-                                s: &s,
-                                p: &p,
-                                o: &o,
-                                dt: &dt,
-                                lang: lang.as_deref(),
-                                place: None,
-                                t: new_t,
-                            },
-                        )?;
+                    let o = terms.object(&mut sink, obj)?;
+                    match graph {
+                        Some(g) => sink.emit_quad(s, p, o, g),
+                        None => sink.emit_triple(s, p, o),
                     }
-
-                    let meta = lang.as_deref().map(FlakeMeta::with_lang);
-                    let flake = match &graph_sid {
-                        Some(graph_sid) => Flake::new_in_graph(
-                            graph_sid.clone(),
-                            s.clone(),
-                            p.clone(),
-                            o,
-                            dt,
-                            new_t,
-                            true,
-                            meta,
-                        ),
-                        None => Flake::new(s.clone(), p.clone(), o, dt, new_t, true, meta),
-                    };
-
-                    writer.push_flake(&flake).map_err(|e| {
-                        TransactError::Parse(format!("failed to encode named graph flake: {e}"))
-                    })?;
-                    op_count += 1;
+                    .map_err(|e| TransactError::Parse(e.to_string()))?;
                 }
             }
-
             // TriG-star: each reified triple's link, in the triple's graph.
             for r in &block.reified {
-                let ann = expand_term(&r.reifier, &block.prefixes, &mut worker_cache, skolem_base)?;
-                let s = expand_term(&r.subject, &block.prefixes, &mut worker_cache, skolem_base)?;
-                let p = expand_term(
-                    &r.predicate,
-                    &block.prefixes,
-                    &mut worker_cache,
-                    skolem_base,
-                )?;
-                let (o, dt, lang) =
-                    expand_object(&r.object, &block.prefixes, &mut worker_cache, skolem_base)?;
-                let dtc = match lang {
-                    Some(lang) => fluree_db_core::DatatypeConstraint::LangTag(Arc::from(lang)),
-                    None => fluree_db_core::DatatypeConstraint::Explicit(dt),
-                };
-                let link = crate::generate::flakes::reified_triple_link(
-                    graph_sid.clone(),
-                    s,
-                    p,
-                    o,
-                    &dtc,
-                    &ann,
-                    new_t,
-                )?;
-                if let (Some(sc), FlakeValue::TripleTerm(term)) = (spool_ctx.as_mut(), &link.o) {
-                    sc.push_named_graph_term(g_id, &ann, None, term, new_t)?;
+                let reifier = terms.node(&mut sink, &r.reifier)?;
+                let s = terms.node(&mut sink, &r.subject)?;
+                let p = terms.node(&mut sink, &r.predicate)?;
+                let o = terms.object(&mut sink, &r.object)?;
+                match graph {
+                    Some(g) => sink.emit_quad_reified_triple(s, p, o, reifier, g),
+                    None => sink.emit_reified_triple(s, p, o, reifier),
                 }
-                writer.push_flake(&link).map_err(|e| {
-                    TransactError::Parse(format!("failed to encode link flake: {e}"))
-                })?;
-                op_count += 1;
+                .map_err(|e| TransactError::Parse(e.to_string()))?;
             }
         }
 
-        // Named-graph flakes are now in the spool; finish it for the index.
-        let spool_result = spool_ctx.map(crate::import_sink::SpoolContext::finish_buffered);
+        let output = sink.into_output()?;
+        state.prefix_map.extend(output.prefix_map);
+        let op_count = output.writer.op_count();
+        let writer = output.writer;
+        // Session-level graph ids, stable across chunks: only the graphs
+        // this commit introduced go into its graph_delta.
+        let graph_delta = introduced_graphs(state, output.named_graphs, ledger_id)?;
+        let spool_result = output
+            .spool_ctx
+            .map(crate::import_sink::SpoolContext::finish_buffered);
         drop(_parse_span);
 
         // Adopt codes this commit allocated in the shared allocator into the
@@ -1057,7 +949,7 @@ mod inner {
                 .map_err(|e| TransactError::Parse(format!("namespace adopt conflict: {e}")))?;
         }
 
-        // 5. Resolve txn-meta if present
+        // 4. Resolve txn-meta if present
         let txn_meta = if let Some(ref raw_meta) = phase1.raw_meta {
             resolve_trig_meta(raw_meta, &mut state.ns_registry)?
         } else {
@@ -1067,7 +959,7 @@ mod inner {
             crate::ttl_input::refuse_imported_lifetime(entry.predicate_ns, &entry.predicate_name)?;
         }
 
-        // 6. Build envelope
+        // 5. Build envelope
         let ns_delta = state.ns_registry.take_delta();
         let named_graph_count = graph_delta.len();
 
@@ -1098,7 +990,7 @@ mod inner {
             graph_drops: Vec::new(),
         };
 
-        // 7. Finalize blob
+        // 6. Finalize blob
         let result = {
             let _span =
                 tracing::debug_span!("import_trig_finish_blob", t = new_t, op_count).entered();
@@ -1107,7 +999,7 @@ mod inner {
         let commit_cid = ContentId::new(ContentKind::Commit, &result.bytes);
         let blob_bytes = result.bytes.len();
 
-        // 8. Store
+        // 7. Store
         // `.instrument` (not a held `EnteredSpan`) across the await — see
         // `import_commit`'s store step.
         let write_res = {
@@ -1131,7 +1023,7 @@ mod inner {
             "import trig commit stored"
         );
 
-        // 9. Advance state
+        // 8. Advance state
         state.t = new_t;
         state.parent = Some(commit_cid.clone());
 
@@ -1145,121 +1037,134 @@ mod inner {
         })
     }
 
-    /// Expand a RawTerm to a Sid using the prefix map and worker cache.
+    /// A TriG block's terms as an [`ImportSink`]'s. Each IRI becomes a term
+    /// once per file, since the sink keeps every term it is handed for as
+    /// long as it lives, and a TriG file is imported whole. A prefixed name
+    /// is reused while blocks share their prefix map.
     ///
-    /// Allocation goes through the shared-allocator-backed [`WorkerCache`] so
-    /// the spool's prefix lookups see codes the moment they're allocated (see
-    /// the comment in `import_trig_commit`).
-    ///
-    /// Blank-node labels are skolemized with the same `{skolem_base}-{label}` key
-    /// as `ImportSink::skolemize`, so a label shared between the default graph
-    /// and a named-graph block of one TriG document resolves to one node
-    /// (TriG scopes labels to the whole document), while the same label in a
-    /// different document/commit stays distinct.
-    fn expand_term(
-        term: &RawTerm,
-        prefixes: &rustc_hash::FxHashMap<String, String>,
-        ns: &mut WorkerCache,
-        skolem_base: &str,
-    ) -> Result<Sid> {
-        match term {
-            RawTerm::Iri(iri) => {
-                if let Some(local) = iri.strip_prefix("_:") {
-                    Ok(ns.blank_node_sid(&format!("{skolem_base}-{local}")))
-                } else {
-                    Ok(ns.sid_for_iri(iri))
+    /// Blank-node labels go to the sink's own labels, so a label shared
+    /// between the default graph and a named-graph block resolves to one
+    /// node (TriG scopes labels to the whole document), while the same label
+    /// in a different document stays distinct.
+    #[derive(Default)]
+    struct BlockTerms<'a> {
+        prefixes: Option<&'a Arc<rustc_hash::FxHashMap<String, String>>>,
+        iris: rustc_hash::FxHashMap<&'a str, TermId>,
+        prefixed: rustc_hash::FxHashMap<(&'a str, &'a str), TermId>,
+    }
+
+    impl<'a> BlockTerms<'a> {
+        /// The block about to be read expands prefixed names with `prefixes`.
+        fn enter(&mut self, prefixes: &'a Arc<rustc_hash::FxHashMap<String, String>>) {
+            if !self
+                .prefixes
+                .is_some_and(|last| Arc::ptr_eq(last, prefixes))
+            {
+                self.prefixed.clear();
+            }
+            self.prefixes = Some(prefixes);
+        }
+
+        fn node(&mut self, sink: &mut ImportSink<'_>, term: &'a RawTerm) -> Result<TermId> {
+            match term {
+                RawTerm::Iri(iri) => Ok(self.iri(sink, iri)),
+                RawTerm::PrefixedName { prefix, local } => self.prefixed(sink, prefix, local),
+            }
+        }
+
+        fn iri(&mut self, sink: &mut ImportSink<'_>, iri: &'a str) -> TermId {
+            if let Some(label) = iri.strip_prefix("_:") {
+                return sink.term_blank(Some(label));
+            }
+            *self.iris.entry(iri).or_insert_with(|| sink.term_iri(iri))
+        }
+
+        fn prefixed(
+            &mut self,
+            sink: &mut ImportSink<'_>,
+            prefix: &'a str,
+            local: &'a str,
+        ) -> Result<TermId> {
+            if let Some(&term) = self.prefixed.get(&(prefix, local)) {
+                return Ok(term);
+            }
+            let namespace = self
+                .prefixes
+                .and_then(|prefixes| prefixes.get(prefix))
+                .ok_or_else(|| TransactError::Parse(format!("undefined prefix: {prefix}")))?;
+            let term = sink.term_iri(&format!("{namespace}{local}"));
+            self.prefixed.insert((prefix, local), term);
+            Ok(term)
+        }
+
+        /// An object's term, a literal as the Turtle parser hands the sink
+        /// the same literal.
+        fn object(&mut self, sink: &mut ImportSink<'_>, obj: &'a RawObject) -> Result<TermId> {
+            Ok(match obj {
+                RawObject::Iri(iri) => self.iri(sink, iri),
+                RawObject::PrefixedName { prefix, local } => self.prefixed(sink, prefix, local)?,
+                RawObject::String(s) => sink.term_literal(s, Datatype::xsd_string(), None),
+                RawObject::Integer(n) => {
+                    sink.term_literal_value(LiteralValue::Integer(*n), Datatype::xsd_integer())
                 }
-            }
-            RawTerm::PrefixedName { prefix, local } => {
-                let namespace = prefixes
-                    .get(prefix.as_str())
-                    .ok_or_else(|| TransactError::Parse(format!("undefined prefix: {prefix}")))?;
-                let iri = format!("{namespace}{local}");
-                Ok(ns.sid_for_iri(&iri))
-            }
+                RawObject::Double(n) => {
+                    sink.term_literal_value(LiteralValue::Double(*n), Datatype::xsd_double())
+                }
+                RawObject::Boolean(b) => {
+                    sink.term_literal_value(LiteralValue::Boolean(*b), Datatype::xsd_boolean())
+                }
+                RawObject::LangString { value, lang } => {
+                    sink.term_literal(value, Datatype::rdf_lang_string(), Some(lang))
+                }
+                RawObject::TypedLiteral { value, datatype } => {
+                    sink.term_literal(value, Datatype::from_iri(datatype), None)
+                }
+                RawObject::TripleTerm {
+                    subject,
+                    predicate,
+                    object,
+                } => {
+                    let s = self.node(sink, subject)?;
+                    let p = self.node(sink, predicate)?;
+                    let o = self.object(sink, object)?;
+                    sink.term_triple(s, p, o)
+                        .map_err(|e| TransactError::Parse(e.to_string()))?
+                }
+            })
         }
     }
 
-    /// Expand a RawObject to FlakeValue + datatype Sid + optional language.
-    fn expand_object(
-        obj: &RawObject,
-        prefixes: &rustc_hash::FxHashMap<String, String>,
-        ns: &mut WorkerCache,
-        skolem_base: &str,
-    ) -> Result<(FlakeValue, Sid, Option<String>)> {
-        match obj {
-            RawObject::Iri(iri) => {
-                // Blank labels use the ImportSink skolem key; see expand_term.
-                let sid = if let Some(local) = iri.strip_prefix("_:") {
-                    ns.blank_node_sid(&format!("{skolem_base}-{local}"))
-                } else {
-                    ns.sid_for_iri(iri)
-                };
-                Ok((FlakeValue::Ref(sid), DT_ID.clone(), None))
+    /// The named graphs a commit wrote that no earlier commit introduced:
+    /// its `graph_delta`, under the g_ids the spool assigned (the session
+    /// counter's, without a spool). Each one is recorded in the session's
+    /// graph table.
+    fn introduced_graphs(
+        state: &mut ImportState,
+        graphs: Vec<crate::import_sink::NamedGraphUse>,
+        ledger_id: &str,
+    ) -> Result<HashMap<fluree_db_core::GraphId, String>> {
+        let mut graph_delta = HashMap::new();
+        for graph in graphs {
+            refuse_reserved_graph_iri(&graph.iri, ledger_id)?;
+            if let Some(&existing) = state.graph_ids.get(&graph.iri) {
+                if graph.g_id.is_some_and(|g_id| g_id != existing) {
+                    return Err(TransactError::Parse(format!(
+                        "graph <{}> was assigned g_id {existing} and then {:?}",
+                        graph.iri, graph.g_id
+                    )));
+                }
+                continue;
             }
-            RawObject::PrefixedName { prefix, local } => {
-                let namespace = prefixes
-                    .get(prefix.as_str())
-                    .ok_or_else(|| TransactError::Parse(format!("undefined prefix: {prefix}")))?;
-                let iri = format!("{namespace}{local}");
-                let sid = ns.sid_for_iri(&iri);
-                Ok((FlakeValue::Ref(sid), DT_ID.clone(), None))
-            }
-            RawObject::String(s) => Ok((
-                FlakeValue::String(s.clone()),
-                infer_datatype(&FlakeValue::String(s.clone())),
-                None,
-            )),
-            RawObject::Integer(n) => Ok((
-                FlakeValue::Long(*n),
-                infer_datatype(&FlakeValue::Long(*n)),
-                None,
-            )),
-            RawObject::Double(n) => Ok((
-                FlakeValue::double(*n),
-                infer_datatype(&FlakeValue::Double(*n)),
-                None,
-            )),
-            RawObject::Boolean(b) => Ok((
-                FlakeValue::Boolean(*b),
-                infer_datatype(&FlakeValue::Boolean(*b)),
-                None,
-            )),
-            RawObject::LangString { value, lang } => Ok((
-                FlakeValue::String(value.clone()),
-                DT_LANG_STRING.clone(),
-                Some(lang.clone()),
-            )),
-            RawObject::TypedLiteral { value, datatype } => {
-                let (fv, dt) = convert_string_literal(
-                    value,
-                    datatype,
-                    &mut NsAllocator::Cached(ns),
-                    LiteralCheck::Lenient,
-                )?;
-                Ok((fv, dt, None))
-            }
-            RawObject::TripleTerm {
-                subject,
-                predicate,
-                object,
-            } => {
-                let s = expand_term(subject, prefixes, ns, skolem_base)?;
-                let p = expand_term(predicate, prefixes, ns, skolem_base)?;
-                let (o, dt, lang) = expand_object(object, prefixes, ns, skolem_base)?;
-                let dtc = match lang {
-                    Some(lang) => fluree_db_core::DatatypeConstraint::LangTag(Arc::from(lang)),
-                    None => fluree_db_core::DatatypeConstraint::Explicit(dt),
-                };
-                let term = crate::flake_sink::triple_term_value(Some(s), Some(p), Some((o, dtc)))
-                    .map_err(|e| TransactError::Parse(e.to_string()))?;
-                Ok((
-                    term,
-                    fluree_db_core::triple_term_datatype_sid().clone(),
-                    None,
-                ))
-            }
+            let g_id = graph.g_id.unwrap_or_else(|| {
+                let id = state.next_gid;
+                state.next_gid += 1;
+                id
+            });
+            refuse_reserved_g_id(&graph.iri, g_id)?;
+            state.graph_ids.insert(graph.iri.clone(), g_id);
+            graph_delta.insert(g_id, graph.iri);
         }
+        Ok(graph_delta)
     }
 
     // ========================================================================
@@ -2136,30 +2041,7 @@ mod inner {
             state.list_carries.extend(parsed.list_carry);
             state.side_batches.extend(parsed.side.map(|side| *side));
 
-            // The named graphs this chunk wrote that no earlier commit
-            // introduced: this commit's `graph_delta`, under the g_ids the
-            // spool assigned (the session counter's, without a spool).
-            let mut graph_delta: HashMap<fluree_db_core::GraphId, String> = HashMap::new();
-            for graph in parsed.named_graphs {
-                refuse_reserved_graph_iri(&graph.iri, ledger_id)?;
-                if let Some(&existing) = state.graph_ids.get(&graph.iri) {
-                    if graph.g_id.is_some_and(|g_id| g_id != existing) {
-                        return Err(TransactError::Parse(format!(
-                            "graph <{}> was assigned g_id {existing} and then {:?}",
-                            graph.iri, graph.g_id
-                        )));
-                    }
-                    continue;
-                }
-                let g_id = graph.g_id.unwrap_or_else(|| {
-                    let id = state.next_gid;
-                    state.next_gid += 1;
-                    id
-                });
-                refuse_reserved_g_id(&graph.iri, g_id)?;
-                state.graph_ids.insert(graph.iri.clone(), g_id);
-                graph_delta.insert(g_id, graph.iri);
-            }
+            let graph_delta = introduced_graphs(state, parsed.named_graphs, ledger_id)?;
 
             state.cumulative_flakes += parsed.op_count as u64;
 
