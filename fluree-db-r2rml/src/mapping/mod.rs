@@ -7,6 +7,7 @@
 mod compiled;
 mod ref_object_map;
 mod sql_subset;
+mod template;
 mod term_map;
 mod triples_map;
 mod uniqueness;
@@ -14,6 +15,10 @@ mod uniqueness;
 pub use compiled::CompiledR2rmlMapping;
 pub use ref_object_map::{JoinCondition, RefObjectMap};
 pub use sql_subset::{RestrictedSelect, RowCmpOp, RowCondition, SqlLiteral, UnsupportedSql};
+pub use template::{
+    push_template_escaped, template_parts, validate_template, TemplateError, TemplatePart,
+    TemplateParts,
+};
 pub use term_map::{ConstantValue, ObjectMap, PredicateMap, PredicateObjectMap, TermType};
 pub use triples_map::{
     extract_template_columns, GraphMap, LogicalTable, SubjectMap, TriplesMap,

@@ -66,15 +66,34 @@ pub struct PolicyArgs {
 }
 
 impl PolicyArgs {
-    /// Returns true if the user supplied any policy flag.
-    pub fn is_set(&self) -> bool {
-        self.identity.is_some()
-            || !self.policy_class.is_empty()
-            || self.policy.is_some()
-            || self.policy_file.is_some()
-            || self.policy_values.is_some()
-            || self.policy_values_file.is_some()
-            || self.default_allow_opt().is_some()
+    /// Read and parse the flags, once.
+    ///
+    /// `--policy-file` and `--policy-values-file` are read, and the JSON flags
+    /// parsed, here and nowhere else. A command resolves its flags before it
+    /// picks a route, and every route consumes the [`RequestPolicy`] this
+    /// returns, so a flag that cannot be read or parsed fails the command on
+    /// every route alike. (The remote transport used to parse them per request
+    /// and skip what failed, so a malformed `--policy` was dropped there.)
+    pub fn resolve(&self) -> Result<RequestPolicy, String> {
+        Ok(RequestPolicy {
+            options: fluree_db_api::GovernanceOptions {
+                identity: self.identity.clone(),
+                policy_class: if self.policy_class.is_empty() {
+                    None
+                } else {
+                    Some(self.policy_class.clone())
+                },
+                policy: self.resolve_policy()?,
+                policy_values: self.resolve_policy_values()?,
+                // The CLI has no auth layer, so there is no verified identity to
+                // carry: `f:IdentityRestricted` override control always denies CLI
+                // requests.
+                server_identity: None,
+                // Neither flag stays unset so the ledger's `f:defaultAllow` can
+                // apply; `--no-default-allow` is the explicit fail-closed spelling.
+                default_allow: self.default_allow_opt(),
+            },
+        })
     }
 
     /// The tri-state the two flags encode: `--default-allow` → `Some(true)`,
@@ -90,7 +109,7 @@ impl PolicyArgs {
 
     /// Resolve `--policy` / `--policy-file` into a parsed JSON value, returning
     /// `None` when neither is set.
-    pub fn resolve_policy(&self) -> Result<Option<serde_json::Value>, String> {
+    fn resolve_policy(&self) -> Result<Option<serde_json::Value>, String> {
         if let Some(s) = &self.policy {
             return serde_json::from_str(s)
                 .map(Some)
@@ -112,7 +131,7 @@ impl PolicyArgs {
     /// Resolve `--policy-values` / `--policy-values-file` into a parsed JSON
     /// object, returning `None` when neither is set. Errors when the value is
     /// present but not a JSON object.
-    pub fn resolve_policy_values(
+    fn resolve_policy_values(
         &self,
     ) -> Result<Option<std::collections::HashMap<String, serde_json::Value>>, String> {
         let raw = if let Some(s) = &self.policy_values {
@@ -143,56 +162,380 @@ impl PolicyArgs {
             ),
         }
     }
+}
 
-    /// Convert into a `GovernanceOptions` usable by the fluree-db-api.
-    /// Returns an error if `--policy` or `--policy-values` failed to parse.
-    pub fn to_options(&self) -> Result<fluree_db_api::GovernanceOptions, String> {
-        Ok(fluree_db_api::GovernanceOptions {
-            identity: self.identity.clone(),
-            policy_class: if self.policy_class.is_empty() {
-                None
-            } else {
-                Some(self.policy_class.clone())
+/// A command's policy flags, read and parsed ([`PolicyArgs::resolve`]).
+///
+/// This is the one value every route consumes: the local paths build the
+/// engine's policy from [`Self::to_options`], and the remote transport sends
+/// [`Self::headers`] and, for JSON-LD bodies, the same fields in `opts`. A
+/// route that runs a query or a write with the user's flags takes one of these;
+/// there is no second parse that could fail differently on another route.
+#[derive(Debug, Clone, Default)]
+pub struct RequestPolicy {
+    options: fluree_db_api::GovernanceOptions,
+}
+
+/// A policy option a flag can set.
+#[derive(Debug, Clone, Copy)]
+enum PolicyOption {
+    Identity,
+    PolicyClass,
+    Policy,
+    PolicyValues,
+    DefaultAllow,
+}
+
+impl PolicyOption {
+    const ALL: [Self; 5] = [
+        Self::Identity,
+        Self::PolicyClass,
+        Self::Policy,
+        Self::PolicyValues,
+        Self::DefaultAllow,
+    ];
+
+    /// The `opts` keys that spell this option, the one the CLI writes first
+    /// (the spellings `GovernanceOptions::from_json` reads).
+    fn keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Identity => &["identity"],
+            Self::PolicyClass => &["policy-class", "policy_class", "policyClass"],
+            Self::Policy => &["policy"],
+            Self::PolicyValues => &["policy-values", "policy_values", "policyValues"],
+            Self::DefaultAllow => &["default-allow", "default_allow", "defaultAllow"],
+        }
+    }
+
+    fn key(self) -> &'static str {
+        self.keys()[0]
+    }
+}
+
+impl RequestPolicy {
+    /// Whether any policy flag was given. Then the transport carries the flags
+    /// and they are checked against what the request names for itself. Whether
+    /// they engage a request policy is a separate question, [`Self::engages`].
+    pub fn is_set(&self) -> bool {
+        PolicyOption::ALL
+            .into_iter()
+            .any(|option| self.names(option))
+    }
+
+    /// Whether the flags engage a request policy: the test every server route
+    /// and the API builders apply, so a local route and a server agree on it.
+    pub fn engages(&self) -> bool {
+        self.options.has_any_policy_inputs()
+    }
+
+    /// Whether a flag sets `option`.
+    fn names(&self, option: PolicyOption) -> bool {
+        let o = &self.options;
+        match option {
+            PolicyOption::Identity => o.identity.is_some(),
+            PolicyOption::PolicyClass => o.policy_class.is_some(),
+            PolicyOption::Policy => o.policy.is_some(),
+            PolicyOption::PolicyValues => o.policy_values.is_some(),
+            PolicyOption::DefaultAllow => o.default_allow.is_some(),
+        }
+    }
+
+    /// The flag that sets `option`, with its value, as an error names it.
+    fn flag(&self, option: PolicyOption) -> String {
+        let json = |v: &serde_json::Value| v.to_string();
+        match option {
+            PolicyOption::Identity => {
+                format!("--as {}", json(&self.identity().unwrap_or_default().into()))
+            }
+            PolicyOption::PolicyClass => {
+                format!("--policy-class {}", json(&self.policy_class().into()))
+            }
+            PolicyOption::Policy => format!(
+                "--policy/--policy-file {}",
+                json(self.policy().unwrap_or(&serde_json::Value::Null))
+            ),
+            PolicyOption::PolicyValues => format!(
+                "--policy-values/--policy-values-file {}",
+                json(&serde_json::Value::Object(
+                    self.policy_values_object().unwrap_or_default()
+                ))
+            ),
+            PolicyOption::DefaultAllow => match self.default_allow() {
+                Some(false) => "--no-default-allow".to_string(),
+                _ => "--default-allow".to_string(),
             },
-            policy: self.resolve_policy()?,
-            policy_values: self.resolve_policy_values()?,
-            // The CLI has no auth layer, so there is no verified identity to carry:
-            // `f:IdentityRestricted` override control always denies CLI requests.
-            server_identity: None,
-            // Neither flag stays unset so the ledger's `f:defaultAllow` can
-            // apply; `--no-default-allow` is the explicit fail-closed spelling.
-            default_allow: self.default_allow_opt(),
+        }
+    }
+
+    /// [`Self::reconcile`] with the options a JSON-LD body names in its own
+    /// `opts`; `what` names the body in errors ("the query").
+    pub fn reconcile_jsonld(
+        &self,
+        body: &serde_json::Value,
+        what: &str,
+    ) -> Result<fluree_db_api::GovernanceOptions, String> {
+        let origin = PolicyOrigin::Opts(what);
+        self.refuse_nulls(body.get("opts"), origin)?;
+        let own = fluree_db_api::GovernanceOptions::from_json(body)
+            .map_err(|e| format!("{what}'s opts: {e}"))?;
+        self.reconcile(&own, origin)
+    }
+
+    /// Refuse a request's `opts` that is null, or that is null for an option a
+    /// flag sets (under any spelling): a null is a disagreement too.
+    ///
+    /// [`Self::reconcile`] cannot see one, because `GovernanceOptions::from_json`
+    /// reads a null as unset. It is not unset where a request is layered: a
+    /// multi-query's dispatcher lays a sub-query's `opts`, and then its body's,
+    /// over the envelope's, key by key, and the flags are in the envelope's, so
+    /// a null replaced the flag, and a null `opts` replaced every flag. A server
+    /// likewise reads its headers into a body's `opts` only when that is an
+    /// object, so a null `opts` dropped the flags a remote command sent.
+    fn refuse_nulls(
+        &self,
+        opts: Option<&serde_json::Value>,
+        origin: PolicyOrigin<'_>,
+    ) -> Result<(), String> {
+        match opts {
+            Some(serde_json::Value::Null) => {
+                match PolicyOption::ALL.into_iter().find(|o| self.names(*o)) {
+                    Some(option) => Err(format!(
+                        "{} disagrees with {}, which is null; give each policy \
+                         option once, as a flag or in the request",
+                        self.flag(option),
+                        origin.describe_opts()
+                    )),
+                    None => Ok(()),
+                }
+            }
+            Some(serde_json::Value::Object(opts)) => self.refuse_null_options(opts, origin),
+            // Not an object: `from_json` refuses it.
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::refuse_nulls`] for an `opts` object.
+    fn refuse_null_options(
+        &self,
+        opts: &serde_json::Map<String, serde_json::Value>,
+        origin: PolicyOrigin<'_>,
+    ) -> Result<(), String> {
+        for option in PolicyOption::ALL.into_iter().filter(|o| self.names(*o)) {
+            let nulled = option
+                .keys()
+                .iter()
+                .find(|key| opts.get(**key).is_some_and(serde_json::Value::is_null));
+            if let Some(key) = nulled {
+                return Err(format!(
+                    "{} disagrees with {} null; give this option once, as a flag \
+                     or in the request",
+                    self.flag(option),
+                    origin.describe(key)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::reconcile`] with the options a SPARQL request names in its own
+    /// `# PRAGMA` lines; `what` names the request in errors ("the query").
+    pub fn reconcile_sparql(
+        &self,
+        sparql: &str,
+        what: &str,
+    ) -> Result<fluree_db_api::GovernanceOptions, String> {
+        self.reconcile(
+            &fluree_db_api::GovernanceOptions::from_sparql(sparql),
+            PolicyOrigin::Pragma(what),
+        )
+    }
+
+    /// The flags as the `GovernanceOptions` the fluree-db-api takes.
+    pub fn to_options(&self) -> fluree_db_api::GovernanceOptions {
+        self.options.clone()
+    }
+
+    /// `--as`.
+    pub fn identity(&self) -> Option<&str> {
+        self.options.identity.as_deref()
+    }
+
+    /// Every `--policy-class`, in the order given.
+    pub fn policy_class(&self) -> &[String] {
+        self.options.policy_class.as_deref().unwrap_or_default()
+    }
+
+    /// `--policy` / `--policy-file`, parsed.
+    pub fn policy(&self) -> Option<&serde_json::Value> {
+        self.options.policy.as_ref()
+    }
+
+    /// `--policy-values` / `--policy-values-file`, parsed, as a JSON object.
+    pub fn policy_values_object(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.options
+            .policy_values
+            .as_ref()
+            .map(|values| values.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+
+    /// `--default-allow` / `--no-default-allow` as a tri-state.
+    pub fn default_allow(&self) -> Option<bool> {
+        self.options.default_allow
+    }
+
+    /// The HTTP headers that carry the flags to a server.
+    ///
+    /// Empty when no flag is set. The server accepts:
+    ///
+    /// - `fluree-identity` — the identity IRI to execute as
+    /// - `fluree-policy-class` — repeated for each policy class IRI (the server
+    ///   accumulates all instances; comma-separated values within a single
+    ///   header are also accepted)
+    /// - `fluree-policy` / `fluree-policy-values` — compact JSON
+    /// - `fluree-default-allow` — `"true"` or `"false"`
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = Vec::new();
+        if let Some(id) = self.identity() {
+            headers.push(("fluree-identity", id.to_string()));
+        }
+        for pc in self.policy_class() {
+            headers.push(("fluree-policy-class", pc.clone()));
+        }
+        if let Some(p) = self.policy() {
+            headers.push(("fluree-policy", p.to_string()));
+        }
+        if let Some(values) = self.policy_values_object() {
+            headers.push((
+                "fluree-policy-values",
+                serde_json::Value::Object(values).to_string(),
+            ));
+        }
+        // Explicit `false` must travel too: the header is tri-state server-side,
+        // so omitting it would let the ledger's `f:defaultAllow` apply instead of
+        // the fail-closed posture `--no-default-allow` asked for.
+        if let Some(default_allow) = self.default_allow() {
+            headers.push(("fluree-default-allow", default_allow.to_string()));
+        }
+        headers
+    }
+
+    /// The policy a request runs under: these flags together with the policy
+    /// options the request names for itself (`own`, read from a JSON-LD body's
+    /// `opts` or a SPARQL request's `# PRAGMA` lines).
+    ///
+    /// Where a flag and the request name the same option with different values,
+    /// this refuses with an error naming both: neither may silently replace the
+    /// other. Where they agree, or only one of them names an option, that value
+    /// applies. Every route, local or remote, runs this before it executes, so
+    /// a request means the same thing wherever it runs.
+    pub fn reconcile(
+        &self,
+        own: &fluree_db_api::GovernanceOptions,
+        origin: PolicyOrigin<'_>,
+    ) -> Result<fluree_db_api::GovernanceOptions, String> {
+        let flags = &self.options;
+        let conflict = |option: PolicyOption, theirs: String| {
+            format!(
+                "{} disagrees with {} {theirs}; give this option once, \
+                 as a flag or in the request",
+                self.flag(option),
+                origin.describe(option.key())
+            )
+        };
+        let json = |v: &serde_json::Value| v.to_string();
+        let strings = |v: &[String]| json(&serde_json::json!(v));
+
+        let identity = match (&flags.identity, &own.identity) {
+            (Some(f), Some(o)) if f != o => {
+                return Err(conflict(PolicyOption::Identity, json(&o.as_str().into())))
+            }
+            (f, o) => f.clone().or_else(|| o.clone()),
+        };
+        let policy_class = match (&flags.policy_class, &own.policy_class) {
+            (Some(f), Some(o)) => {
+                let set = |v: &[String]| {
+                    v.iter()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<String>>()
+                };
+                if set(f) != set(o) {
+                    return Err(conflict(PolicyOption::PolicyClass, strings(o)));
+                }
+                Some(f.clone())
+            }
+            (f, o) => f.clone().or_else(|| o.clone()),
+        };
+        let policy = match (&flags.policy, &own.policy) {
+            (Some(f), Some(o)) if f != o => return Err(conflict(PolicyOption::Policy, json(o))),
+            (f, o) => f.clone().or_else(|| o.clone()),
+        };
+        let policy_values = match (&flags.policy_values, &own.policy_values) {
+            (Some(f), Some(o)) if f != o => {
+                let object = |m: &std::collections::HashMap<String, serde_json::Value>| {
+                    json(&serde_json::Value::Object(
+                        m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    ))
+                };
+                return Err(conflict(PolicyOption::PolicyValues, object(o)));
+            }
+            (f, o) => f.clone().or_else(|| o.clone()),
+        };
+        let default_allow = match (flags.default_allow, own.default_allow) {
+            (Some(f), Some(o)) if f != o => {
+                return Err(conflict(PolicyOption::DefaultAllow, o.to_string()));
+            }
+            (f, o) => f.or(o),
+        };
+        Ok(fluree_db_api::GovernanceOptions {
+            identity,
+            policy_class,
+            policy,
+            policy_values,
+            server_identity: own.server_identity.clone(),
+            default_allow,
         })
     }
 
-    /// Fold the policy flags into an existing `opts` JSON object using the
-    /// default-vs-override rule: each field is inserted only when the map
-    /// doesn't already carry that key, so explicit body opts always win.
-    /// Mirrors the server-side `FlureeHeaders::inject_into_opts` behavior.
-    pub fn inject_into_opts(
+    /// Merge the flags into a JSON-LD body's `opts` object, for a route that
+    /// reads the body's own options (the connection path, a graph source, NDJSON
+    /// streaming, a multi-query envelope).
+    ///
+    /// Refuses, as [`Self::reconcile`] does, a flag that disagrees with what
+    /// `opts` already says, a null among them ([`Self::refuse_nulls`]);
+    /// otherwise adds each flag the map does not carry (under any of its
+    /// spellings), so the body names the union.
+    pub fn merge_into_opts(
         &self,
         opts: &mut serde_json::Map<String, serde_json::Value>,
+        origin: PolicyOrigin<'_>,
     ) -> Result<(), String> {
         if !self.is_set() {
             return Ok(());
         }
+        self.refuse_null_options(opts, origin)?;
+        let own = fluree_db_api::GovernanceOptions::from_json(&serde_json::json!({
+            "opts": serde_json::Value::Object(opts.clone())
+        }))
+        .map_err(|e| format!("{}: {e}", origin.describe_opts()))?;
+        self.reconcile(&own, origin)?;
 
-        let resolved_policy = self.resolve_policy()?;
-        let resolved_values = self.resolve_policy_values()?;
-
-        if let Some(id) = self.identity.as_ref() {
-            opts.entry("identity")
-                .or_insert_with(|| serde_json::Value::String(id.clone()));
+        // A key `opts` already carries for a flagged option holds the flag's
+        // own value: a different one, or a null, was refused above.
+        let absent = |opts: &serde_json::Map<String, serde_json::Value>, option: PolicyOption| {
+            option.keys().iter().all(|k| !opts.contains_key(*k))
+        };
+        if let Some(id) = self.identity() {
+            if absent(opts, PolicyOption::Identity) {
+                opts.insert("identity".into(), id.into());
+            }
         }
-
-        // policy-class is ALWAYS an array — typed Vec<String> from the
-        // PolicyArgs flag keeps every value, matching the server-side
+        // policy-class is ALWAYS an array, matching the server-side
         // `FlureeHeaders.policy_class` shape.
-        if !self.policy_class.is_empty() && !opts.contains_key("policy-class") {
+        if !self.policy_class().is_empty() && absent(opts, PolicyOption::PolicyClass) {
             opts.insert(
-                "policy-class".to_string(),
+                "policy-class".into(),
                 serde_json::Value::Array(
-                    self.policy_class
+                    self.policy_class()
                         .iter()
                         .cloned()
                         .map(serde_json::Value::String)
@@ -200,31 +543,49 @@ impl PolicyArgs {
                 ),
             );
         }
-
-        if let Some(p) = resolved_policy {
-            opts.entry("policy").or_insert(p);
-        }
-
-        if let Some(values_map) = resolved_values {
-            let as_object: serde_json::Map<String, serde_json::Value> =
-                values_map.into_iter().collect();
-            opts.entry("policy-values")
-                .or_insert_with(|| serde_json::Value::Object(as_object));
-        }
-
-        if let Some(default_allow) = self.default_allow_opt() {
-            if !opts.contains_key("default-allow")
-                && !opts.contains_key("default_allow")
-                && !opts.contains_key("defaultAllow")
-            {
-                opts.insert(
-                    "default-allow".to_string(),
-                    serde_json::Value::Bool(default_allow),
-                );
+        if let Some(p) = self.policy() {
+            if absent(opts, PolicyOption::Policy) {
+                opts.insert("policy".into(), p.clone());
             }
         }
-
+        if let Some(values) = self.policy_values_object() {
+            if absent(opts, PolicyOption::PolicyValues) {
+                opts.insert("policy-values".into(), serde_json::Value::Object(values));
+            }
+        }
+        if let Some(default_allow) = self.default_allow() {
+            if absent(opts, PolicyOption::DefaultAllow) {
+                opts.insert("default-allow".into(), default_allow.into());
+            }
+        }
         Ok(())
+    }
+}
+
+/// Where a request names its own policy options, so that an error about a flag
+/// disagreeing with one can say where the other value came from.
+#[derive(Debug, Clone, Copy)]
+pub enum PolicyOrigin<'a> {
+    /// A JSON-LD body's `opts`; the string names the body ("the query",
+    /// "the transaction", "the multi-query envelope", ...).
+    Opts(&'a str),
+    /// A SPARQL request's `# PRAGMA` lines; the string names the request.
+    Pragma(&'a str),
+}
+
+impl PolicyOrigin<'_> {
+    fn describe(&self, key: &str) -> String {
+        match self {
+            PolicyOrigin::Opts(what) => format!("{what}'s opts.{key}"),
+            PolicyOrigin::Pragma(what) => format!("{what}'s `# PRAGMA {key}`"),
+        }
+    }
+
+    fn describe_opts(&self) -> String {
+        match self {
+            PolicyOrigin::Opts(what) => format!("{what}'s opts"),
+            PolicyOrigin::Pragma(what) => format!("{what}'s `# PRAGMA` lines"),
+        }
     }
 }
 
@@ -4643,20 +5004,26 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
+    fn resolved(args: &[&str]) -> super::RequestPolicy {
+        parse(args).resolve().expect("flags resolve")
+    }
+
     /// Either explicit spelling is a policy flag on its own, so `inject_into_opts`
     /// and the remote header builder both run for it.
     #[test]
     fn explicit_default_allow_alone_counts_as_set() {
-        assert!(!parse(&[]).is_set());
-        assert!(parse(&["--default-allow"]).is_set());
-        assert!(parse(&["--no-default-allow"]).is_set());
+        assert!(!resolved(&[]).is_set());
+        assert!(resolved(&["--default-allow"]).is_set());
+        assert!(resolved(&["--no-default-allow"]).is_set());
     }
 
+    const QUERY: super::PolicyOrigin<'static> = super::PolicyOrigin::Opts("the query");
+
     #[test]
-    fn inject_into_opts_carries_explicit_false() {
+    fn merge_into_opts_carries_explicit_false() {
         let mut opts = serde_json::Map::new();
-        parse(&["--no-default-allow"])
-            .inject_into_opts(&mut opts)
+        resolved(&["--no-default-allow"])
+            .merge_into_opts(&mut opts, QUERY)
             .unwrap();
         assert_eq!(
             opts.get("default-allow"),
@@ -4664,8 +5031,8 @@ mod tests {
         );
 
         let mut opts = serde_json::Map::new();
-        parse(&["--default-allow"])
-            .inject_into_opts(&mut opts)
+        resolved(&["--default-allow"])
+            .merge_into_opts(&mut opts, QUERY)
             .unwrap();
         assert_eq!(
             opts.get("default-allow"),
@@ -4674,24 +5041,210 @@ mod tests {
 
         // Unset injects nothing, leaving config free to govern.
         let mut opts = serde_json::Map::new();
-        parse(&["--as", "did:key:alice"])
-            .inject_into_opts(&mut opts)
+        resolved(&["--as", "did:key:alice"])
+            .merge_into_opts(&mut opts, QUERY)
             .unwrap();
         assert!(!opts.contains_key("default-allow"));
     }
 
-    /// Body opts still win over the flags.
+    /// A flag and the body's `opts` naming one option differently is refused,
+    /// naming both: neither silently replaces the other. (Body opts used to win
+    /// here, so `--no-default-allow` was dropped under `"default-allow": true`.)
     #[test]
-    fn body_opts_default_allow_beats_flag() {
+    fn a_flag_disagreeing_with_body_opts_is_refused() {
         let mut opts = serde_json::Map::new();
-        opts.insert("default-allow".to_string(), serde_json::Value::Bool(true));
-        parse(&["--no-default-allow"])
-            .inject_into_opts(&mut opts)
+        opts.insert("defaultAllow".to_string(), serde_json::Value::Bool(true));
+        let err = resolved(&["--no-default-allow"])
+            .merge_into_opts(&mut opts, QUERY)
+            .expect_err("disagreement must be refused");
+        assert!(err.contains("--no-default-allow"), "{err}");
+        assert!(err.contains("the query's opts.default-allow true"), "{err}");
+
+        let mut opts = serde_json::Map::new();
+        opts.insert("identity".to_string(), "ex:bob".into());
+        let err = resolved(&["--as", "ex:alice"])
+            .merge_into_opts(&mut opts, QUERY)
+            .expect_err("disagreement must be refused");
+        assert!(err.contains(r#"--as "ex:alice""#), "{err}");
+        assert!(err.contains(r#"opts.identity "ex:bob""#), "{err}");
+
+        let pragma = super::PolicyOrigin::Pragma("the query");
+        let own = fluree_db_api::GovernanceOptions {
+            policy_class: Some(vec!["ex:B".into()]),
+            ..Default::default()
+        };
+        let err = resolved(&["--policy-class", "ex:A"])
+            .reconcile(&own, pragma)
+            .expect_err("disagreement must be refused");
+        assert!(err.contains(r#"--policy-class ["ex:A"]"#), "{err}");
+        assert!(err.contains("`# PRAGMA policy-class`"), "{err}");
+    }
+
+    /// A `null` for an option a flag sets is a disagreement too, refused under
+    /// any spelling, as is a null `opts`. `GovernanceOptions::from_json` reads a
+    /// null as unset, so the comparison alone let it through, and where the
+    /// request is layered (a multi-query) the null then cleared the flag the
+    /// outer layer carried.
+    #[test]
+    fn a_null_for_a_flagged_option_is_refused() {
+        for (args, key, flag) in [
+            (
+                vec!["--no-default-allow"],
+                "default-allow",
+                "--no-default-allow",
+            ),
+            (vec!["--default-allow"], "defaultAllow", "--default-allow"),
+            (vec!["--as", "ex:alice"], "identity", r#"--as "ex:alice""#),
+            (
+                vec!["--policy-class", "ex:A"],
+                "policy_class",
+                r#"--policy-class ["ex:A"]"#,
+            ),
+            (
+                vec!["--policy", r#"{"@id":"ex:p"}"#],
+                "policy",
+                "--policy/--policy-file",
+            ),
+            (
+                vec!["--policy-values", r#"{"?$d":"x"}"#],
+                "policyValues",
+                "--policy-values/--policy-values-file",
+            ),
+        ] {
+            let mut opts = serde_json::Map::new();
+            opts.insert(key.to_string(), serde_json::Value::Null);
+            let theirs = format!("the query's opts.{key} null");
+
+            let body = serde_json::json!({ "opts": opts.clone() });
+            let err = resolved(&args)
+                .reconcile_jsonld(&body, "the query")
+                .expect_err("a null must not clear a flag");
+            assert!(err.contains(flag) && err.contains(&theirs), "{err}");
+
+            let err = resolved(&args)
+                .merge_into_opts(&mut opts, QUERY)
+                .expect_err("a null must not clear a flag");
+            assert!(err.contains(flag) && err.contains(&theirs), "{err}");
+        }
+
+        let err = resolved(&["--no-default-allow"])
+            .reconcile_jsonld(&serde_json::json!({ "opts": null }), "the query")
+            .expect_err("a null opts must not clear the flags");
+        assert!(err.contains("--no-default-allow"), "{err}");
+        assert!(err.contains("the query's opts, which is null"), "{err}");
+
+        // A null for an option no flag sets is the request's own business, and
+        // with no flag set there is nothing to clear.
+        resolved(&["--no-default-allow"])
+            .reconcile_jsonld(
+                &serde_json::json!({ "opts": { "identity": null } }),
+                "the query",
+            )
             .unwrap();
-        assert_eq!(
-            opts.get("default-allow"),
-            Some(&serde_json::Value::Bool(true))
+        resolved(&[])
+            .reconcile_jsonld(&serde_json::json!({ "opts": null }), "the query")
+            .unwrap();
+    }
+
+    /// Agreeing values, and options only one side names, combine.
+    #[test]
+    fn agreeing_and_disjoint_options_combine() {
+        let mut opts = serde_json::Map::new();
+        opts.insert(
+            "policy-class".to_string(),
+            serde_json::json!(["ex:B", "ex:A"]),
         );
+        opts.insert("policyValues".to_string(), serde_json::json!({"?$d": "x"}));
+        resolved(&[
+            "--policy-class",
+            "ex:A",
+            "--policy-class",
+            "ex:B",
+            "--as",
+            "ex:alice",
+            "--no-default-allow",
+        ])
+        .merge_into_opts(&mut opts, QUERY)
+        .unwrap();
+        assert_eq!(opts["policy-class"], serde_json::json!(["ex:B", "ex:A"]));
+        assert_eq!(opts["identity"], serde_json::json!("ex:alice"));
+        assert_eq!(opts["default-allow"], serde_json::json!(false));
+        // The body's own spelling stays the only one.
+        assert!(!opts.contains_key("policy-values"));
+
+        let own = fluree_db_api::GovernanceOptions {
+            identity: Some("ex:alice".into()),
+            default_allow: Some(false),
+            ..Default::default()
+        };
+        let merged = resolved(&["--as", "ex:alice", "--policy-class", "ex:A"])
+            .reconcile(&own, QUERY)
+            .unwrap();
+        assert_eq!(merged.identity.as_deref(), Some("ex:alice"));
+        assert_eq!(merged.policy_class, Some(vec!["ex:A".to_string()]));
+        assert_eq!(merged.default_allow, Some(false));
+    }
+
+    /// A flag that cannot be read or parsed fails resolution, which every
+    /// command runs before it picks a route. The remote transport used to parse
+    /// `--policy` and `--policy-values` per request and skip a failure, so the
+    /// request went out without them.
+    #[test]
+    fn unreadable_policy_flags_fail_resolution() {
+        let missing = std::env::temp_dir().join("fluree-cli-no-such-policy-file.json");
+        let missing = missing.to_str().unwrap();
+        for (args, needle) in [
+            (vec!["--policy", "{not json"], "--policy is not valid JSON"),
+            (
+                vec!["--policy-file", missing],
+                "could not read --policy-file",
+            ),
+            (
+                vec!["--policy-values", "{not json"],
+                "--policy-values is not valid JSON",
+            ),
+            (
+                vec!["--policy-values", "[1]"],
+                "--policy-values must be a JSON object",
+            ),
+            (
+                vec!["--policy-values-file", missing],
+                "could not read --policy-values-file",
+            ),
+        ] {
+            let err = parse(&args).resolve().expect_err("must not resolve");
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+    }
+
+    /// Every flag reaches the headers, parsed once.
+    #[test]
+    fn headers_carry_every_flag() {
+        let policy = resolved(&[
+            "--as",
+            "ex:alice",
+            "--policy-class",
+            "ex:A",
+            "--policy-class",
+            "ex:B",
+            "--policy",
+            r#"{"@id": "ex:p"}"#,
+            "--policy-values",
+            r#"{"?$dept": "eng"}"#,
+            "--no-default-allow",
+        ]);
+        assert_eq!(
+            policy.headers(),
+            vec![
+                ("fluree-identity", "ex:alice".to_string()),
+                ("fluree-policy-class", "ex:A".to_string()),
+                ("fluree-policy-class", "ex:B".to_string()),
+                ("fluree-policy", r#"{"@id":"ex:p"}"#.to_string()),
+                ("fluree-policy-values", r#"{"?$dept":"eng"}"#.to_string()),
+                ("fluree-default-allow", "false".to_string()),
+            ]
+        );
+        assert!(resolved(&[]).headers().is_empty());
     }
 }
 

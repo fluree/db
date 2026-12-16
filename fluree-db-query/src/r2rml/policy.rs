@@ -341,11 +341,16 @@ impl R2rmlPolicyGate {
         mapping: &CompiledR2rmlMapping,
         graph_source_id: &str,
     ) -> Result<Option<Self>> {
-        // The source's own graph in a dataset carries the snapshot its policy
-        // was built against: targets and classes are encoded there, which a
-        // context switched to the source from another graph does not share.
+        // The source's own graph in a dataset carries the snapshot its own
+        // policy was built against: targets and classes are encoded there,
+        // which a context switched to the source from another graph does not
+        // share. A source that inherits the query's policy reads it as encoded
+        // for the query.
         let (enforcer, encoder) = match ctx.dataset.and_then(|ds| ds.named_graph(graph_source_id)) {
-            Some(graph) => (graph.policy_enforcer.clone(), Some(graph.snapshot.clone())),
+            Some(graph) => (
+                ctx.member_policy(graph).0.cloned(),
+                graph.policy.own().map(|_| graph.snapshot.clone()),
+            ),
             None => {
                 // Outside a dataset the context's policy is the source's own
                 // only where the context was built for it. A source a query
