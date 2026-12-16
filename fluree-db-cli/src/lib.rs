@@ -252,6 +252,9 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
             let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::insert::run(
@@ -276,6 +279,9 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
             let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::update::run(
@@ -323,6 +329,9 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
             let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::upsert::run(
@@ -351,6 +360,9 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
             let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::graph_sync::run(commands::graph_sync::SyncArgs {
@@ -394,6 +406,9 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             max_fuel,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir_or_global(config_path)?;
             let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::query::run(
@@ -435,6 +450,9 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir_or_global(config_path)?;
             let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::multi_query::run(

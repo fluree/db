@@ -465,7 +465,9 @@ pub use provider::FlureeIndexProvider;
 pub use r2rml::FlureeR2rmlProvider;
 
 #[cfg(feature = "iceberg")]
-pub use r2rml_materialize::{MaterializeResult, PersistedMaterializeJob};
+pub use r2rml_materialize::{
+    validate_materialize_target, MaterializeResult, PersistedMaterializeJob,
+};
 
 // Helper functions are used internally by bm25.rs via direct module path
 

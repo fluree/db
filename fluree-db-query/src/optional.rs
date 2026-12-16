@@ -189,7 +189,7 @@ pub trait OptionalBuilder: Send + Sync {
 /// binding has none.
 fn resolve_subject_id(binding: &Binding, ctx: &ExecutionContext<'_>) -> Result<Option<u64>> {
     match binding {
-        Binding::EncodedSid { s_id, .. } => Ok(ctx.binary_store.is_some().then_some(*s_id)),
+        Binding::EncodedSid { s_id, .. } => Ok(ctx.binary_store().is_some().then_some(*s_id)),
         // Subjects minted after the last index resolve to novelty s_ids, the
         // same id space the overlay ops are translated into. The dictionaries
         // are read only for a decoded subject.
@@ -432,7 +432,7 @@ impl PatternOptionalBuilder {
         if ctx.is_multi_ledger() || ctx.eager_materialization {
             return Ok(None);
         }
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return Ok(None);
         };
         let Some(pred_sid) = try_normalize_pred_sid(store, &self.pattern.p) else {
@@ -766,7 +766,7 @@ impl OptionalBuilder for PatternOptionalBuilder {
         {
             return false;
         }
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return false;
         };
         let Some(pred_sid) = try_normalize_pred_sid(store, &self.pattern.p) else {
@@ -840,7 +840,7 @@ impl OptionalBuilder for PatternOptionalBuilder {
         {
             return Ok(None);
         }
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return Ok(None);
         };
         let Some(subject_left_col) = self.subject_left_col() else {
@@ -1187,7 +1187,7 @@ impl OptionalBuilder for GroupedPatternOptionalBuilder {
         if ctx.is_multi_ledger() || self.triples.iter().any(|tp| tp.dtc.is_some()) {
             return false;
         }
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return false;
         };
         self.triples.iter().all(|triple| {
@@ -1229,7 +1229,7 @@ impl OptionalBuilder for GroupedPatternOptionalBuilder {
             );
             return Ok(None);
         }
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             tracing::debug!(
                 predicate_count = self.triples.len(),
                 start_row,

@@ -1152,7 +1152,7 @@ impl CrossLedgerShapesModel {
     /// into the model's term space.
     pub(crate) fn membership<'a>(
         &'a self,
-        data_ns_map: &'a HashMap<u16, String>,
+        data_ns_map: &'a fluree_db_core::NamespaceTable,
     ) -> fluree_db_shacl::CrossLedgerMembership<'a> {
         fluree_db_shacl::CrossLedgerMembership {
             model_db: fluree_db_core::GraphDbRef::new(
@@ -1172,18 +1172,6 @@ impl CrossLedgerShapesModel {
             _ => None,
         }
     }
-}
-
-/// Namespace code → IRI prefix for every code `ns_registry` knows, including
-/// codes the transaction allocated — which the staged base snapshot alone
-/// cannot decode.
-#[cfg(feature = "shacl")]
-pub(crate) fn namespace_prefix_map(ns_registry: &NamespaceRegistry) -> HashMap<u16, String> {
-    ns_registry
-        .all_codes()
-        .into_iter()
-        .filter_map(|code| ns_registry.get_prefix(code).map(|p| (code, p.to_string())))
-        .collect()
 }
 
 /// Resolve a cross-ledger `f:shapesSource` (if the config carries one) and
@@ -1296,13 +1284,12 @@ pub(crate) async fn resolve_cross_ledger_schema_for_tx(
 /// ASTs) with zero re-query of M. The commit is what tells a recreated or
 /// rebased M apart from the one cached at the same `t`.
 ///
-/// `data_namespace_count` is the size of D's namespace table the wire was
-/// translated against. An IRI of M's whose namespace D has no code for
-/// translates to a term that matches no data; once D registers the namespace
-/// the same IRI translates to the term D's data uses. Along committed history
-/// the table only grows, so its size names it; an entry is only stored for a
-/// write staged on the governing state's own table, never on one holding a
-/// multi-operation request's uncommitted namespaces.
+/// `data_namespaces` names D's namespace table the wire was translated
+/// against. An IRI of M's whose namespace D has no code for translates to a
+/// term that matches no data; once D registers the namespace the same IRI
+/// translates to the term D's data uses. An entry is only stored for a write
+/// staged on the governing state's own table: one holding a multi-operation
+/// request's uncommitted namespaces is no later write's.
 #[cfg(feature = "shacl")]
 #[derive(Clone, PartialEq, Eq)]
 enum CachedShapeSource {
@@ -1313,7 +1300,7 @@ enum CachedShapeSource {
         graph_iri: String,
         resolved_t: i64,
         commit_id: Option<fluree_db_core::ContentId>,
-        data_namespace_count: usize,
+        data_namespaces: fluree_db_core::NamespaceTableId,
     },
 }
 
@@ -1617,15 +1604,12 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     // Cross-ledger `sh:class` value-sets: the model's shapes graph (where the
     // controlled vocabulary lives alongside the shapes) is consulted on
     // demand after a local membership miss, translating D's Sids through the
-    // staged namespace map.
-    let model_ns_map = shapes_model
-        .as_ref()
-        .and(ctx.staged_ns)
-        .map(namespace_prefix_map);
+    // staged registry's table, which holds the codes the transaction
+    // allocated beside the snapshot's.
     let cross_ledger_membership = shapes_model
         .as_ref()
-        .zip(model_ns_map.as_ref())
-        .map(|(model, ns_map)| model.membership(ns_map));
+        .zip(ctx.staged_ns)
+        .map(|(model, staged_ns)| model.membership(staged_ns.table()));
 
     // Current (novelty-aware) RDFS hierarchy: subclass targeting must see
     // relations committed since the last index build. Cached on the ledger
@@ -1691,79 +1675,74 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             // steady-state cross-ledger cost is then just the head-`t` lookup
             // that produced `resolved_t`.
             let mut precompiled: Option<std::sync::Arc<fluree_db_shacl::ShaclCache>> = None;
-            let shape_dbs: Vec<fluree_db_core::GraphDbRef<'_>> = if let (
-                Some(wire),
-                Some(staged_ns),
-            ) = (
-                shapes_model.as_ref().and_then(CrossLedgerShapesModel::wire),
-                ctx.staged_ns,
-            ) {
-                // Cross-ledger shapes: compile the threaded
-                // `ShapesArtifactWire` against the staged
-                // `NamespaceRegistry` (D's snapshot namespaces PLUS any IRIs
-                // the in-flight transaction registered), so IRIs the
-                // transaction introduces (e.g. the very `ex:Person` instance
-                // being validated) are encodable. An IRI in a namespace D
-                // has no code for encodes to a term that matches no data
-                // in D. The wire is the authoritative shape
-                // source; the same-ledger `f:shapesSource` resolution is
-                // skipped.
-                membership_g_ids = vec![0];
-                // Reuse is only sound when the staged registry is the
-                // governing state's own table: the wire compiles against
-                // it, and a namespace delta changes how M's IRIs
-                // translate. An operation after the first in a
-                // multi-operation request stages on a table holding the
-                // earlier operations' namespaces, which the request may
-                // never commit.
-                let no_new_namespaces = ctx.uncommitted_namespaces.is_some_and(HashMap::is_empty)
-                    && view.base().snapshot.namespaces().len() == base.snapshot.namespaces().len();
-                if no_new_namespaces && cross_ledger_schema.is_none() {
-                    let source = CachedShapeSource::CrossLedger {
-                        model_ledger_id: wire.origin.model_ledger_id.clone(),
-                        model_instance: wire.model_instance,
-                        graph_iri: wire.origin.graph_iri.clone(),
-                        resolved_t: wire.origin.resolved_t,
-                        commit_id: wire.origin.commit_id.clone(),
-                        data_namespace_count: staged_ns.code_count(),
-                    };
-                    precompiled = probe_shacl_compile_cache(base, &source);
-                    cache_source = Some(source);
-                }
-                if precompiled.is_some() {
-                    Vec::new()
+            let shape_dbs: Vec<fluree_db_core::GraphDbRef<'_>> =
+                if let (Some(wire), Some(staged_ns)) = (
+                    shapes_model.as_ref().and_then(CrossLedgerShapesModel::wire),
+                    ctx.staged_ns,
+                ) {
+                    // Cross-ledger shapes: compile the threaded
+                    // `ShapesArtifactWire` against the staged
+                    // `NamespaceRegistry` (D's snapshot namespaces PLUS any IRIs
+                    // the in-flight transaction registered), so IRIs the
+                    // transaction introduces (e.g. the very `ex:Person` instance
+                    // being validated) are encodable. An IRI in a namespace D
+                    // has no code for encodes to a term that matches no data
+                    // in D. The wire is the authoritative shape
+                    // source; the same-ledger `f:shapesSource` resolution is
+                    // skipped.
+                    membership_g_ids = vec![0];
+                    // The wire compiles against the staged table, and the
+                    // compile is kept only when that is the governing state's
+                    // own: one holding namespaces this request registered,
+                    // here or in an earlier operation, may never be committed.
+                    let data_namespaces = staged_ns.table().id();
+                    let governing_table = data_namespaces == base.snapshot.namespaces().id();
+                    if governing_table && cross_ledger_schema.is_none() {
+                        let source = CachedShapeSource::CrossLedger {
+                            model_ledger_id: wire.origin.model_ledger_id.clone(),
+                            model_instance: wire.model_instance,
+                            graph_iri: wire.origin.graph_iri.clone(),
+                            resolved_t: wire.origin.resolved_t,
+                            commit_id: wire.origin.commit_id.clone(),
+                            data_namespaces,
+                        };
+                        precompiled = probe_shacl_compile_cache(base, &source);
+                        cache_source = Some(source);
+                    }
+                    if precompiled.is_some() {
+                        Vec::new()
+                    } else {
+                        let bundle =
+                            wire.translate_to_schema_bundle_flakes(staged_ns)
+                                .map_err(|e| {
+                                    fluree_db_transact::TransactError::Parse(format!(
+                                        "cross-ledger shapes wire translation failed: {e}"
+                                    ))
+                                })?;
+                        cl_overlay_holder =
+                            Some(fluree_db_query::schema_bundle::SchemaBundleOverlay::new(
+                                base.novelty.as_ref(),
+                                bundle,
+                            ));
+                        vec![fluree_db_core::GraphDbRef::new(
+                            &base.snapshot,
+                            0,
+                            cl_overlay_holder.as_ref().expect("just set above"),
+                            base.t(),
+                        )]
+                    }
                 } else {
-                    let bundle =
-                        wire.translate_to_schema_bundle_flakes(staged_ns)
-                            .map_err(|e| {
-                                fluree_db_transact::TransactError::Parse(format!(
-                                    "cross-ledger shapes wire translation failed: {e}"
-                                ))
-                            })?;
-                    cl_overlay_holder =
-                        Some(fluree_db_query::schema_bundle::SchemaBundleOverlay::new(
-                            base.novelty.as_ref(),
-                            bundle,
-                        ));
-                    vec![fluree_db_core::GraphDbRef::new(
-                        &base.snapshot,
-                        0,
-                        cl_overlay_holder.as_ref().expect("just set above"),
-                        base.t(),
-                    )]
-                }
-            } else {
-                // Same-ledger path. Resolve `f:shapesSource` into concrete
-                // graph IDs; default to `[0]` when unset.
-                let base_t = base.t();
-                let shapes_g_ids = resolve_shapes_source_g_ids(config, &base.snapshot, base_t)?;
-                membership_g_ids = shapes_g_ids.clone();
-                cache_source = Some(CachedShapeSource::Local(shapes_g_ids.clone()));
-                shapes_g_ids
-                    .iter()
-                    .map(|g_id| base.as_graph_db_ref(*g_id))
-                    .collect()
-            };
+                    // Same-ledger path. Resolve `f:shapesSource` into concrete
+                    // graph IDs; default to `[0]` when unset.
+                    let base_t = base.t();
+                    let shapes_g_ids = resolve_shapes_source_g_ids(config, &base.snapshot, base_t)?;
+                    membership_g_ids = shapes_g_ids.clone();
+                    cache_source = Some(CachedShapeSource::Local(shapes_g_ids.clone()));
+                    shapes_g_ids
+                        .iter()
+                        .map(|g_id| base.as_graph_db_ref(*g_id))
+                        .collect()
+                };
 
             // Cross-transaction compile reuse: skip the ~40 predicate scans of
             // ShapeCompiler (and, for cross-ledger sources, the wire
@@ -1861,13 +1840,15 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     let view: &StagedLedger = view;
 
     // 6. Validate each pass over its own graphs, in their own modes.
-    // sh:sparql constraint queries lower against the staged registry when
-    // the caller threads one — snapshot namespaces plus this transaction's
-    // allocations — so a constraint over a namespace the in-flight
-    // transaction introduced still matches its staged data.
-    let sparql_iri_encoder = ctx
+    // sh:sparql constraint queries name terms through the staged registry's
+    // table when the caller threads one — snapshot namespaces plus this
+    // transaction's allocations — so a constraint over a namespace the
+    // in-flight transaction introduced matches its staged data and reads
+    // its IRIs.
+    let staged_terms = ctx
         .staged_ns
-        .map(|r| r as &(dyn fluree_db_query::parse::IriEncoder + Sync));
+        .and_then(|r| r.table().staged_over(view.base().snapshot.namespaces()));
+    let staged_terms = staged_terms.as_ref();
     let mut warn_violations = Vec::new();
     let mut reject_violations = Vec::new();
     if let (Some(cache), Some(policy)) = (stored_cache, &stored_policy) {
@@ -1879,7 +1860,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &membership_g_ids,
             cross_ledger_membership,
-            sparql_iri_encoder,
+            staged_terms,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);
@@ -1904,7 +1885,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &[fluree_db_core::DEFAULT_GRAPH_ID],
             inline_membership,
-            sparql_iri_encoder,
+            staged_terms,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);
@@ -1950,18 +1931,15 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
 fn violation_namespaces(
     view: &StagedLedger,
     ctx: &StagedShaclContext<'_>,
-) -> std::sync::Arc<std::collections::HashMap<u16, String>> {
+) -> std::sync::Arc<fluree_db_core::NamespaceTable> {
     let base = view.base().snapshot.shared_namespaces();
     match ctx.uncommitted_namespaces {
-        Some(uncommitted) if !uncommitted.is_empty() => {
-            let mut merged = (*base).clone();
-            merged.extend(
-                uncommitted
-                    .iter()
-                    .map(|(code, prefix)| (*code, prefix.clone())),
-            );
-            std::sync::Arc::new(merged)
-        }
+        // A namespace that contradicts the snapshot's names nothing the
+        // snapshot can report; its identifiers keep their codes.
+        Some(uncommitted) if !uncommitted.is_empty() => base
+            .extended(uncommitted)
+            .map(std::sync::Arc::new)
+            .unwrap_or(base),
         _ => base,
     }
 }
