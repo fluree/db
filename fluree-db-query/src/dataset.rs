@@ -48,6 +48,52 @@ pub enum MemberKind {
     GraphSource,
 }
 
+/// The view policy a dataset member is read under.
+///
+/// Each state has one meaning, which the execution context resolves the same
+/// way at any `GRAPH` scope depth (`ExecutionContext::member_policy`), so no
+/// reader decides for itself what a member without an enforcer reads under.
+#[derive(Clone, Default)]
+pub enum MemberPolicy {
+    /// The query's own policy: the one the query was built with, never an
+    /// enclosing `GRAPH` scope's. What a member a caller adds without deciding
+    /// its policy reads under ([`GraphRef::new`]).
+    #[default]
+    Inherit,
+    /// This enforcer, built for the member.
+    Own(Arc<QueryPolicyEnforcer>),
+    /// No view policy governs the member: it is read unfiltered, whatever
+    /// policy the query or an enclosing scope runs under. For a builder that
+    /// applied the member's governance and found no policy.
+    Unrestricted,
+}
+
+impl MemberPolicy {
+    /// A member whose governance its builder applied: its enforcer, or
+    /// [`Unrestricted`](Self::Unrestricted) when that found none.
+    pub fn governed(enforcer: Option<Arc<QueryPolicyEnforcer>>) -> Self {
+        enforcer.map_or(Self::Unrestricted, Self::Own)
+    }
+
+    /// The member's own enforcer, if it has one.
+    pub fn own(&self) -> Option<&Arc<QueryPolicyEnforcer>> {
+        match self {
+            Self::Own(enforcer) => Some(enforcer),
+            Self::Inherit | Self::Unrestricted => None,
+        }
+    }
+}
+
+impl fmt::Debug for MemberPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inherit => f.write_str("Inherit"),
+            Self::Own(enforcer) => write!(f, "Own(root: {})", enforcer.is_root()),
+            Self::Unrestricted => f.write_str("Unrestricted"),
+        }
+    }
+}
+
 /// Reference to a single graph view (borrowed, for execution)
 ///
 /// Contains all the information needed to scan a single graph:
@@ -81,12 +127,9 @@ pub struct GraphRef<'a> {
     /// which ledger a SID came from. This enables correct re-encoding when
     /// joining across ledgers with different namespace tables.
     pub ledger_id: Arc<str>,
-    /// Optional per-graph policy enforcer
-    ///
-    /// When present, this graph's data is filtered by the enforcer's policy.
-    /// Enables per-graph policy in datasets (e.g., different policies for
-    /// different named graphs).
-    pub policy_enforcer: Option<Arc<QueryPolicyEnforcer>>,
+    /// The view policy this graph is read under ([`MemberPolicy`]), so the
+    /// members of one dataset can each carry their own.
+    pub policy: MemberPolicy,
     /// What this graph reads, when the caller that loaded it knows.
     pub kind: MemberKind,
 }
@@ -113,7 +156,7 @@ impl<'a> GraphRef<'a> {
             overlay,
             to_t,
             ledger_id: ledger_id.into(),
-            policy_enforcer: None,
+            policy: MemberPolicy::Inherit,
             kind: MemberKind::Unclassified,
         }
     }
@@ -141,7 +184,7 @@ impl<'a> GraphRef<'a> {
             overlay,
             to_t,
             ledger_id: ledger_id.into(),
-            policy_enforcer: Some(policy_enforcer),
+            policy: MemberPolicy::Own(policy_enforcer),
             kind: MemberKind::Unclassified,
         }
     }
@@ -160,7 +203,7 @@ impl<'a> GraphRef<'a> {
             overlay,
             to_t,
             ledger_id: Arc::from(snapshot.ledger_id.as_str()),
-            policy_enforcer: None,
+            policy: MemberPolicy::Inherit,
             kind: MemberKind::Unclassified,
         }
     }
@@ -171,12 +214,17 @@ impl<'a> GraphRef<'a> {
         self
     }
 
-    /// Check if this graph has a policy enforcer attached
+    /// Record the view policy this graph is read under (see [`MemberPolicy`]).
+    pub fn with_member_policy(mut self, policy: MemberPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Whether this graph carries a non-root view policy of its own. A member
+    /// that inherits the query's policy answers no: the query's own enforcer
+    /// reports that one.
     pub fn has_policy(&self) -> bool {
-        self.policy_enforcer
-            .as_ref()
-            .map(|e| !e.is_root())
-            .unwrap_or(false)
+        self.policy.own().is_some_and(|e| !e.is_root())
     }
 }
 
@@ -187,7 +235,7 @@ impl fmt::Debug for GraphRef<'_> {
             .field("overlay", &"<dyn OverlayProvider>")
             .field("to_t", &self.to_t)
             .field("ledger_id", &self.ledger_id)
-            .field("has_policy", &self.policy_enforcer.is_some())
+            .field("policy", &self.policy)
             .field("kind", &self.kind)
             .finish()
     }
@@ -395,8 +443,10 @@ impl<'a> DataSet<'a> {
                 && graph.to_t == to_t;
             // A graph that reads derived facts judges class policies by
             // its subjects' reasoned classes.
-            let policy_enforcer = match &graph.policy_enforcer {
-                Some(enforcer) if matches => Some(Arc::new(enforcer.for_reasoned_view())),
+            let policy = match &graph.policy {
+                MemberPolicy::Own(enforcer) if matches => {
+                    MemberPolicy::Own(Arc::new(enforcer.for_reasoned_view()))
+                }
                 other => other.clone(),
             };
             GraphRef {
@@ -405,7 +455,7 @@ impl<'a> DataSet<'a> {
                 overlay: if matches { overlay } else { graph.overlay },
                 to_t: graph.to_t,
                 ledger_id: Arc::clone(&graph.ledger_id),
-                policy_enforcer,
+                policy,
                 kind: graph.kind,
             }
         };

@@ -15,7 +15,7 @@
 //!    metadata is present at all). This is the natural counterpart to
 //!    `fluree query` running locally without a server.
 
-use crate::cli::PolicyArgs;
+use crate::cli::{PolicyOrigin, RequestPolicy};
 use crate::context;
 use crate::error::{CliError, CliResult};
 use crate::input;
@@ -97,7 +97,7 @@ pub async fn run(
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
     direct: bool,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     // Reject unknown --format / --output values **before** the network
     // round-trip so a typo like `--format jzon` doesn't burn the
@@ -130,6 +130,7 @@ pub async fn run(
             "multi-query envelope must be a JSON object".to_string(),
         ));
     }
+    check_policy_against_envelope(&envelope, policy)?;
 
     // Resolve transport. Priority:
     //   1. --remote <name> -> named HTTP remote
@@ -219,7 +220,7 @@ async fn run_in_process(
     dirs: &FlureeDir,
     envelope_json: JsonValue,
     formatter_config: Option<FormatterConfig>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<JsonValue> {
     let mut envelope: MultiQueryRequest = serde_json::from_value(envelope_json).map_err(|e| {
         CliError::Input(format!(
@@ -240,21 +241,66 @@ async fn run_in_process(
         .map_err(|e| CliError::Input(format!("failed to serialize multi-query response: {e}")))
 }
 
+/// Refuse a policy flag that disagrees with a policy option the envelope names
+/// for itself: its own `opts`, a sub-query's `opts`, a JSON-LD sub-query body's
+/// `opts`, or a SPARQL sub-query's `# PRAGMA` lines. Those layers override one
+/// another (the inner one wins); the flags are checked against every layer, on
+/// every transport, so no layer can silently replace a flag.
+fn check_policy_against_envelope(envelope: &JsonValue, policy: &RequestPolicy) -> CliResult<()> {
+    if !policy.is_set() {
+        return Ok(());
+    }
+    let check_opts = |opts: Option<&JsonValue>, what: &str| -> CliResult<()> {
+        match opts {
+            Some(opts) => policy
+                .reconcile_jsonld(&serde_json::json!({ "opts": opts }), what)
+                .map(drop)
+                .map_err(CliError::Usage),
+            None => Ok(()),
+        }
+    };
+    check_opts(envelope.get("opts"), "the multi-query envelope")?;
+    let Some(queries) = envelope.get("queries").and_then(JsonValue::as_object) else {
+        return Ok(());
+    };
+    for (alias, sub) in queries {
+        let what = format!("sub-query '{alias}'");
+        check_opts(sub.get("opts"), &what)?;
+        match sub.get("query") {
+            Some(JsonValue::String(sparql)) => {
+                policy
+                    .reconcile_sparql(sparql, &what)
+                    .map_err(CliError::Usage)?;
+            }
+            Some(body @ JsonValue::Object(_)) => {
+                policy
+                    .reconcile_jsonld(body, &what)
+                    .map_err(CliError::Usage)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn inject_policy_into_envelope(
     envelope: &mut MultiQueryRequest,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     if !policy.is_set() {
         return Ok(());
     }
+    // Merge into a copy, so a refusal leaves the envelope as it was.
     let mut opts = envelope
         .opts
-        .take()
+        .clone()
         .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
     let obj = opts
         .as_object_mut()
         .ok_or_else(|| CliError::Input("envelope opts must be a JSON object".to_string()))?;
-    policy.inject_into_opts(obj).map_err(CliError::Input)?;
+    policy
+        .merge_into_opts(obj, PolicyOrigin::Opts("the multi-query envelope"))
+        .map_err(CliError::Usage)?;
     envelope.opts = Some(opts);
     Ok(())
 }
@@ -348,6 +394,11 @@ fn print_per_alias(response: &JsonValue) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::PolicyArgs;
+
+    fn resolved(args: PolicyArgs) -> RequestPolicy {
+        args.resolve().expect("flags resolve")
+    }
 
     fn envelope_with_dummy_query() -> MultiQueryRequest {
         // Construct via deserialize so the test doesn't need to know
@@ -372,10 +423,10 @@ mod tests {
         // sharing the same opts key; the dedup-on-insert loop dropped
         // 'B'. Direct injection from the typed Vec preserves both.
         let mut envelope = envelope_with_dummy_query();
-        let policy = PolicyArgs {
+        let policy = resolved(PolicyArgs {
             policy_class: vec!["ex:Admin".into(), "ex:Reader".into()],
             ..Default::default()
-        };
+        });
         inject_policy_into_envelope(&mut envelope, &policy).unwrap();
         let opts = envelope.opts.unwrap();
         let arr = opts["policy-class"].as_array().unwrap();
@@ -384,26 +435,134 @@ mod tests {
     }
 
     #[test]
-    fn inject_policy_envelope_opts_win_over_cli_flags() {
-        // Explicit envelope opts take precedence over CLI flags, same
-        // default-vs-override rule the server-side header injection
-        // uses.
+    fn inject_policy_refuses_envelope_opts_that_disagree_with_a_flag() {
+        // Envelope opts that name a policy option differently from a flag
+        // are refused, naming both. (They used to win, silently dropping
+        // the flag.)
         let mut envelope = envelope_with_dummy_query();
         envelope.opts = Some(serde_json::json!({
             "policy-class": ["env:Override"],
             "identity":     "env:Identity"
         }));
-        let policy = PolicyArgs {
+        let policy = resolved(PolicyArgs {
             identity: Some("cli:Identity".into()),
-            policy_class: vec!["cli:Admin".into()],
             ..Default::default()
-        };
+        });
+        let err = inject_policy_into_envelope(&mut envelope, &policy)
+            .expect_err("disagreement must be refused")
+            .to_string();
+        assert!(err.contains("--as"), "{err}");
+        assert!(err.contains("opts.identity"), "{err}");
+
+        // Agreeing values combine with what only the envelope names.
+        let policy = resolved(PolicyArgs {
+            identity: Some("env:Identity".into()),
+            no_default_allow: true,
+            ..Default::default()
+        });
         inject_policy_into_envelope(&mut envelope, &policy).unwrap();
         let opts = envelope.opts.unwrap();
-        let arr = opts["policy-class"].as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0].as_str().unwrap(), "env:Override");
-        assert_eq!(opts["identity"].as_str().unwrap(), "env:Identity");
+        assert_eq!(opts["policy-class"], serde_json::json!(["env:Override"]));
+        assert_eq!(opts["identity"], serde_json::json!("env:Identity"));
+        assert_eq!(opts["default-allow"], serde_json::json!(false));
+    }
+
+    /// The flags are checked against every layer of the envelope before any
+    /// transport runs: a sub-query's opts, a JSON-LD body's opts, and a SPARQL
+    /// sub-query's pragmas.
+    #[test]
+    fn check_policy_covers_every_envelope_layer() {
+        let policy = resolved(PolicyArgs {
+            identity: Some("cli:Identity".into()),
+            ..Default::default()
+        });
+        for (envelope, needle) in [
+            (
+                serde_json::json!({"queries": {"a": {"language": "jsonld",
+                    "query": {"from": "x", "select": ["?s"], "where": {"@id": "?s"}},
+                    "opts": {"identity": "sub:Identity"}}}}),
+                "sub-query 'a''s opts.identity",
+            ),
+            (
+                serde_json::json!({"queries": {"b": {"language": "jsonld",
+                    "query": {"from": "x", "select": ["?s"], "where": {"@id": "?s"},
+                              "opts": {"identity": "body:Identity"}}}}}),
+                "sub-query 'b''s opts.identity",
+            ),
+            (
+                serde_json::json!({"queries": {"c": {"language": "sparql",
+                    "query": "# PRAGMA identity <sparql:Identity>\nSELECT ?s FROM <x> WHERE { ?s ?p ?o }"}}}),
+                "sub-query 'c''s `# PRAGMA identity`",
+            ),
+        ] {
+            let err = check_policy_against_envelope(&envelope, &policy)
+                .expect_err("disagreement must be refused")
+                .to_string();
+            assert!(err.contains(needle), "{err}");
+        }
+        // No flags: nothing to check.
+        let envelope = serde_json::json!({"opts": {"identity": "x"}, "queries": {}});
+        check_policy_against_envelope(&envelope, &RequestPolicy::default()).unwrap();
+    }
+
+    /// A `null` below the envelope cannot clear a flag. The dispatcher lays a
+    /// sub-query's `opts`, and then its JSON-LD body's, over the envelope's
+    /// (where the flags go), key by key, so a null there replaced the flag; a
+    /// body `"opts": null` replaced all of them. The check read either as
+    /// "unset" and let it through.
+    #[test]
+    fn a_null_below_the_envelope_cannot_clear_a_flag() {
+        let policy = resolved(PolicyArgs {
+            no_default_allow: true,
+            ..Default::default()
+        });
+        let body = serde_json::json!({"from": "x", "select": ["?s"], "where": {"@id": "?s"}});
+        let with_opts = |opts: JsonValue| {
+            let mut body = body.clone();
+            body["opts"] = opts;
+            body
+        };
+        for (layer, sub) in [
+            (
+                "sub-query opts",
+                serde_json::json!({"language": "jsonld", "query": body,
+                    "opts": {"default-allow": null}}),
+            ),
+            (
+                "sub-query opts, another spelling",
+                serde_json::json!({"language": "jsonld", "query": body,
+                    "opts": {"defaultAllow": null}}),
+            ),
+            (
+                "SPARQL sub-query opts",
+                serde_json::json!({"language": "sparql",
+                    "query": "SELECT ?s FROM <x> WHERE { ?s ?p ?o }",
+                    "opts": {"default-allow": null}}),
+            ),
+            (
+                "body opts",
+                serde_json::json!({"language": "jsonld",
+                    "query": with_opts(serde_json::json!({"default-allow": null}))}),
+            ),
+            (
+                "body opts null",
+                serde_json::json!({"language": "jsonld",
+                    "query": with_opts(JsonValue::Null)}),
+            ),
+        ] {
+            let envelope = serde_json::json!({"queries": {"q": sub}});
+            let err = check_policy_against_envelope(&envelope, &policy)
+                .expect_err(layer)
+                .to_string();
+            assert!(err.contains("--no-default-allow"), "{layer}: {err}");
+            assert!(err.contains("sub-query 'q''s opts"), "{layer}: {err}");
+            assert!(err.contains("null"), "{layer}: {err}");
+        }
+
+        // A null for an option no flag sets is the envelope's own business.
+        let envelope = serde_json::json!({"queries": {"q": {"language": "jsonld",
+            "query": body, "opts": {"identity": null}}}});
+        check_policy_against_envelope(&envelope, &policy).unwrap();
     }
 
     #[test]
@@ -411,10 +570,10 @@ mod tests {
         // Single --policy-class value also emits an array (matches the
         // server-side FlureeHeaders::inject_into_opts shape).
         let mut envelope = envelope_with_dummy_query();
-        let policy = PolicyArgs {
+        let policy = resolved(PolicyArgs {
             policy_class: vec!["ex:Admin".into()],
             ..Default::default()
-        };
+        });
         inject_policy_into_envelope(&mut envelope, &policy).unwrap();
         let opts = envelope.opts.unwrap();
         assert!(opts["policy-class"].is_array());
@@ -425,23 +584,23 @@ mod tests {
     fn inject_policy_default_allow_only_when_explicitly_set() {
         // Neither flag: nothing injected, so the ledger's f:defaultAllow governs.
         let mut envelope = envelope_with_dummy_query();
-        let policy = PolicyArgs {
+        let policy = resolved(PolicyArgs {
             // Without other flags this would be is_set() == false; add
             // an identity so injection runs.
             identity: Some("ex:alice".into()),
             ..Default::default()
-        };
+        });
         inject_policy_into_envelope(&mut envelope, &policy).unwrap();
         let opts = envelope.opts.unwrap();
         assert!(opts.as_object().unwrap().get("default-allow").is_none());
 
         // `--no-default-allow`: the explicit fail-closed value rides along.
         let mut envelope = envelope_with_dummy_query();
-        let policy = PolicyArgs {
+        let policy = resolved(PolicyArgs {
             identity: Some("ex:alice".into()),
             no_default_allow: true,
             ..Default::default()
-        };
+        });
         inject_policy_into_envelope(&mut envelope, &policy).unwrap();
         let opts = envelope.opts.unwrap();
         assert_eq!(opts["default-allow"], serde_json::Value::Bool(false));
@@ -450,7 +609,7 @@ mod tests {
     #[test]
     fn inject_policy_skips_entirely_when_no_flags_set() {
         let mut envelope = envelope_with_dummy_query();
-        let policy = PolicyArgs::default();
+        let policy = RequestPolicy::default();
         inject_policy_into_envelope(&mut envelope, &policy).unwrap();
         assert!(envelope.opts.is_none());
     }
