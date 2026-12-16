@@ -3404,3 +3404,72 @@ async fn a_count_through_graph_folds_an_ungoverned_source_on_the_raw_entry_point
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A `COUNT` over one source of a dataset is decided by that source's own
+/// policy, whatever else the dataset holds. Beside a ledger, an ungoverned
+/// source folds and counts its five rows; a governed one, alone, beside the
+/// ledger or beside the ungoverned source, never folds and counts what its
+/// own query shows; and the ungoverned source still counts five beside it.
+/// SPARQL and JSON-LD twins on the connection path.
+#[tokio::test]
+async fn a_count_over_one_source_of_a_dataset_follows_that_sources_policy() {
+    const FUSED: &str = "fused_r2rml_aggregate";
+    let fluree = setup().await;
+    let governed = graph_governed_sources(&fluree).await;
+    // The default graph, the named sources, the one counted, its rows, and
+    // whether the fold must run (`None`: either lane may answer).
+    type Case<'c> = (Option<&'c str>, Vec<&'c str>, &'c str, usize, Option<bool>);
+    let mut cases: Vec<Case<'_>> = vec![(Some(NATIVE), vec![GS], GS, 5, Some(true))];
+    for &source in &governed {
+        let own = direct_rows(&fluree, source, &None).await;
+        cases.push((None, vec![source], source, own, Some(false)));
+        cases.push((Some(NATIVE), vec![source], source, own, Some(false)));
+        cases.push((Some(NATIVE), vec![GS, source], source, own, Some(false)));
+        cases.push((Some(NATIVE), vec![GS, source], GS, 5, None));
+    }
+    let (store, _guard) = span_capture::init_test_tracing();
+    let mut wrong = Vec::new();
+    for (default, named, counted, want, fold) in cases {
+        let mut jsonld = json!({
+            "@context": context(),
+            "from-named": named,
+            "select": ["(count ?n)"],
+            "where": [["graph", counted, { "@id": "?s", "ex:name": "?n" }]],
+        });
+        let mut clauses = String::new();
+        if let Some(default) = default {
+            jsonld["from"] = json!(default);
+            clauses.push_str(&format!("FROM <{default}> "));
+        }
+        for name in &named {
+            clauses.push_str(&format!("FROM NAMED <{name}> "));
+        }
+        let sparql = format!(
+            "SELECT (COUNT(?n) AS ?c) {clauses}\
+             WHERE {{ GRAPH <{counted}> {{ ?s <http://example.org/name> ?n }} }}"
+        );
+        for surface in ["JSON-LD", "SPARQL"] {
+            let label = format!("{counted} of {default:?} + {named:?}, {surface}");
+            let before = store.find_events("fast-path outcome").len();
+            let query = match surface {
+                "JSON-LD" => fluree.query_from().jsonld(&jsonld),
+                _ => fluree.query_from().sparql(&sparql),
+            };
+            let got = query.execute_formatted().await;
+            let outcomes: Vec<String> = store.find_events("fast-path outcome")[before..]
+                .iter()
+                .filter(|e| e.fields.get("site").map(String::as_str) == Some(FUSED))
+                .filter_map(|e| e.fields.get("outcome").cloned())
+                .collect();
+            let folded = outcomes.iter().any(|o| o == "proceed");
+            if fold.is_some_and(|fold| fold != folded) {
+                wrong.push(format!("{label}: stamps {outcomes:?}, want fold {fold:?}"));
+            }
+            match got {
+                Ok(json) if first_number(&json) == i64::try_from(want).ok() => {}
+                other => wrong.push(format!("{label}: {other:?}, want {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
