@@ -135,8 +135,10 @@ pub fn refuse_trig_body(command: &str, content: &str) -> CliResult<()> {
 }
 
 fn sniff_data_format(content: &str) -> CliResult<DataFormat> {
-    // Attempt JSON parse for robust detection (not just first-char)
-    if serde_json::from_str::<serde_json::Value>(content).is_ok() {
+    // Attempt JSON parse for robust detection (not just first-char). A
+    // validating pass builds nothing, so a large body is not parsed into a
+    // value only to be thrown away.
+    if serde_json::from_str::<serde::de::IgnoredAny>(content).is_ok() {
         Ok(DataFormat::JsonLd)
     } else {
         Ok(DataFormat::Turtle)

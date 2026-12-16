@@ -28,8 +28,9 @@ use std::sync::Arc;
 
 use fluree_db_core::{DatatypeConstraint, FlakeValue, LedgerSnapshot};
 use fluree_db_r2rml::mapping::{
-    extract_template_columns, CompiledR2rmlMapping, ConstantValue, ObjectMap, PredicateMap,
-    TermType, TriplesMap,
+    constant_prefix, extract_template_columns, push_template_escaped, template_parts,
+    CompiledR2rmlMapping, ConstantValue, ObjectMap, PredicateMap, TemplatePart, TermType,
+    TriplesMap,
 };
 use fluree_db_r2rml::materialize::{reverse_subject_template, template_is_injective};
 use fluree_db_r2rml::{RdfTerm, TableKeys};
@@ -1878,7 +1879,7 @@ impl<'a> Lowerer<'a> {
                     let at = slots(alias, &sm.template_columns)?;
                     format!(
                         "subject template {} {:?} {at:?}",
-                        template_skeleton(t),
+                        template_skeleton(t)?,
                         sm.term_type
                     )
                 }
@@ -1910,7 +1911,7 @@ impl<'a> Lowerer<'a> {
                         let at = slots(alias, columns)?;
                         format!(
                             "template {} {datatype:?} {language:?} {term_type:?} {at:?}",
-                            template_skeleton(template)
+                            template_skeleton(template)?
                         )
                     }
                     ObjectMap::Constant { value } => format!("constant {value:?}"),
@@ -1959,8 +1960,7 @@ impl<'a> Lowerer<'a> {
                 if *term_type != TermType::Iri {
                     return Ok(None);
                 }
-                let prefix = template.split('{').next().unwrap_or_default();
-                if !class.starts_with(prefix) {
+                if !class.starts_with(constant_prefix(template)) {
                     return Ok(None);
                 }
                 match reverse_subject_template(template, class).as_deref() {
@@ -2078,8 +2078,7 @@ impl<'a> Lowerer<'a> {
         let (mut allowed, mut denied) = (Vec::new(), Vec::new());
         for (subject, ok) in subjects {
             let key = if let Some(template) = &sm.template {
-                let prefix = template.split('{').next().unwrap_or_default();
-                if !subject.starts_with(prefix) {
+                if !subject.starts_with(constant_prefix(template)) {
                     continue;
                 }
                 let Some(keys) = reverse_subject_template(template, subject) else {
@@ -2618,7 +2617,11 @@ impl<'a> Lowerer<'a> {
                 // and their placeholders carry equal values, whatever the
                 // columns are called: `order/{id}` and `order/{order_ref}`
                 // join on `id = order_ref`.
-                if template_skeleton(ta) != template_skeleton(tb) || ca.len() != cb.len() {
+                let same = matches!(
+                    (template_skeleton(ta), template_skeleton(tb)),
+                    (Some(a), Some(b)) if a == b
+                );
+                if !same || ca.len() != cb.len() {
                     return decline("repeated variable joins two different templates");
                 }
                 for (i, (l, r)) in ca.iter().zip(cb).enumerate() {
@@ -3959,30 +3962,17 @@ fn parts_of<'a>(
 }
 
 /// A template with its placeholders anonymized: two templates of one
-/// skeleton mint one IRI exactly when their placeholder values agree.
-fn template_skeleton(template: &str) -> String {
+/// skeleton mint one IRI exactly when their placeholder values agree. `None`
+/// for an invalid template, which mints nothing.
+fn template_skeleton(template: &str) -> Option<String> {
     let mut out = String::with_capacity(template.len());
-    let mut chars = template.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '{' => {
-                out.push_str("{}");
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        break;
-                    }
-                }
-            }
-            '\\' => {
-                out.push(c);
-                if let Some(n) = chars.next() {
-                    out.push(n);
-                }
-            }
-            _ => out.push(c),
+    for part in template_parts(template) {
+        match part.ok()? {
+            TemplatePart::Literal(text) => push_template_escaped(&mut out, text),
+            TemplatePart::Column(_) => out.push_str("{}"),
         }
     }
-    out
+    Some(out)
 }
 
 /// Whether two triples maps mint subjects in one space, so a subject
@@ -3992,8 +3982,10 @@ fn same_subject(a: &TriplesMap, b: &TriplesMap) -> bool {
     let (sa, sb) = (&a.subject_map, &b.subject_map);
     match (&sa.template, &sb.template) {
         (Some(ta), Some(tb)) => {
-            template_skeleton(ta) == template_skeleton(tb)
-                && sa.template_columns.len() == sb.template_columns.len()
+            matches!(
+                (template_skeleton(ta), template_skeleton(tb)),
+                (Some(a), Some(b)) if a == b
+            ) && sa.template_columns.len() == sb.template_columns.len()
         }
         (None, None) => sa.column.is_some() && sb.column.is_some(),
         _ => false,
@@ -4008,9 +4000,7 @@ fn subjects_disjoint(a: &TriplesMap, b: &TriplesMap) -> bool {
     let (Some(ta), Some(tb)) = (&a.subject_map.template, &b.subject_map.template) else {
         return false;
     };
-    let prefix = |t: &str| t.split('{').next().unwrap_or("").to_string();
-    let (pa, pb) = (prefix(ta), prefix(tb));
-    !pa.starts_with(&pb) && !pb.starts_with(&pa)
+    fluree_db_r2rml::mapping::templates_provably_disjoint(ta, tb)
 }
 
 /// Whether a reference joins `parent` on its subject's columns alone, so
@@ -4574,6 +4564,34 @@ mod tests {
             union_null_is_typed: true,
             timestamp_is_text: false,
         }
+    }
+
+    /// Two templates share a skeleton when their text agrees and their
+    /// placeholders fall in the same places, an escaped brace being text.
+    /// An invalid template has none, so it relates to no other.
+    #[test]
+    fn template_skeletons_read_escaped_braces_as_text() {
+        let skeleton = template_skeleton;
+        assert_eq!(
+            skeleton("http://ex/order/{id}"),
+            skeleton("http://ex/order/{order_ref}")
+        );
+        assert_ne!(
+            skeleton(r"http://ex/\{p\}/{id}"),
+            skeleton(r"http://ex/\{q\}/{id}")
+        );
+        assert_ne!(
+            skeleton(r"http://ex/\{p\}/{id}"),
+            skeleton("http://ex/{p}/{id}")
+        );
+        assert_eq!(skeleton("http://ex/{id}/{abc"), None);
+
+        let tm = |template: &str| TriplesMap::new("#T", "t").with_subject_template(template);
+        let (escaped, plain) = (tm(r"http://ex/\{v\}/{id}"), tm("http://ex/{v}/{id}"));
+        assert!(!same_subject(&escaped, &plain));
+        // An unclosed `{` mints nothing: no subject space to share.
+        let (a, b) = (tm("http://ex/{id}/{abc"), tm("http://ex/{id}/{xyz"));
+        assert!(!same_subject(&a, &b));
     }
 
     /// The database orders a column as the engine orders its terms only when
