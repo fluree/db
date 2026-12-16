@@ -117,8 +117,9 @@ pub struct LedgerSnapshot {
     /// classes (millions on a class-per-subject ledger) and snapshots are
     /// cloned on per-query paths.
     pub stats: Option<Arc<IndexStats>>,
-    /// Schema (class/property hierarchy)
-    pub schema: Option<IndexSchema>,
+    /// Schema (class/property hierarchy). Shared for the same reason as
+    /// `stats`: it holds an entry per class and property in a hierarchy.
+    pub schema: Option<Arc<IndexSchema>>,
 
     /// Cached schema hierarchy for reasoning (lazily computed)
     schema_hierarchy_cache: OnceCell<SchemaHierarchy>,
@@ -309,7 +310,7 @@ impl LedgerSnapshot {
             version: 3,
             namespaces: Arc::new(namespaces),
             stats: None,
-            schema: meta.schema,
+            schema: meta.schema.map(Arc::new),
             schema_hierarchy_cache: OnceCell::new(),
             subject_watermarks: meta.subject_watermarks,
             string_watermark: meta.string_watermark,
@@ -2005,7 +2006,8 @@ mod tests {
     fn with_uncommitted_namespaces_reads_through_the_staged_table() {
         const FRESH: &str = "http://fresh.example/";
         let code = fluree_vocab::namespaces::USER_START + 7;
-        let snapshot = LedgerSnapshot::genesis("test:main");
+        let mut snapshot = LedgerSnapshot::genesis("test:main");
+        snapshot.schema = Some(Arc::new(IndexSchema::default()));
         let term = Sid::new(code, "x");
 
         let own = snapshot
@@ -2029,6 +2031,13 @@ mod tests {
             snapshot.decode_sid(&term),
             None,
             "the snapshot itself is untouched"
+        );
+        assert!(
+            Arc::ptr_eq(
+                read.schema.as_ref().unwrap(),
+                snapshot.schema.as_ref().unwrap()
+            ),
+            "the read shares the schema rather than copying it"
         );
 
         let mut other = NamespaceTable::empty(snapshot.ns_split_mode());
