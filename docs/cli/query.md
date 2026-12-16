@@ -129,7 +129,7 @@ Note: on a tracked or remote ledger, and through a local server, `--format csv` 
 
 - a SPARQL query with its own `FROM` / `FROM NAMED`;
 - a JSON-LD query with a history range (`to`), `fromNamed`, a `from` list, or a `from` object that names a graph, an alias or a time;
-- a query run under an identity or a policy (policy headers on a SPARQL query, an identity or policy class in a JSON-LD query's `opts`);
+- a query run under an identity or a policy (`--as`, `--policy*` or `--no-default-allow`, or the same in a JSON-LD query's `opts` or a SPARQL query's `# PRAGMA` lines); locally, CSV and TSV are answered under the policy;
 - a query on a mapped graph source.
 
 With `--track` (or `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`), CSV and TSV are written to stdout exactly as without it, and the tally goes to the stderr footer, locally and against a server:
