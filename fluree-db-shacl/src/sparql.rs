@@ -529,21 +529,21 @@ fn materialize_binding(
 /// `focus`) becomes one violation. `fallback_path` is the owning property
 /// shape's predicate path, reported when the solution does not bind `?path`.
 ///
-/// `iri_encoder`, when provided, overrides the lowering term resolver —
-/// staging passes the staged namespace registry (snapshot + this
-/// transaction's allocations) so a constraint over a namespace the in-flight
-/// transaction introduced matches its staged data. Either way, an IRI whose
-/// namespace the ledger has never seen lowers to a never-matching Sid: a
-/// constraint over vocabulary with no data is silently inert, never an error.
+/// `staged_terms`, when provided, is the table the query names terms through
+/// in place of the snapshot's: staging passes its registry's table (snapshot +
+/// this transaction's allocations) so a constraint over a namespace the
+/// in-flight transaction introduced matches its staged data and reads its
+/// IRIs. Either way, an IRI whose namespace the ledger has never seen lowers
+/// to a never-matching Sid: a constraint over vocabulary with no data is
+/// silently inert, never an error.
 /// The two per-request inputs a constraint query needs beyond the shape
 /// itself: how IRIs lower, and what bounds the query.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SparqlConstraintCtx<'a> {
-    /// Lowering-time IRI resolver override. Staging passes the staged
-    /// namespace registry so a constraint over a namespace the in-flight
-    /// transaction introduced matches its staged data; `None` falls back to
-    /// the data snapshot's registry.
-    pub iri_encoder: Option<&'a (dyn fluree_db_query::parse::IriEncoder + Sync)>,
+    /// The table a write in flight staged on, where it is not the
+    /// snapshot's: the query lowers and runs against it. `None` reads the
+    /// data snapshot's.
+    pub staged_terms: Option<&'a Arc<fluree_db_core::NamespaceTable>>,
     /// Request deadline and per-query memory ceiling. `None` leaves the
     /// constraint body unbounded — see [`crate::ShaclEngine::with_cancellation`].
     pub cancellation: Option<&'a fluree_db_core::QueryCancellation>,
@@ -697,8 +697,8 @@ async fn run_sparql_constraint(
     // snapshot-independent (the shapes cache can outlive namespace
     // allocations on the data ledger).
     let mut vars = VarRegistry::new();
-    let lowered = match exec.iri_encoder {
-        Some(encoder) => fluree_db_sparql::lower_sparql(ast, &encoder, &mut vars),
+    let lowered = match exec.staged_terms {
+        Some(terms) => fluree_db_sparql::lower_sparql(ast, terms.as_ref(), &mut vars),
         None => fluree_db_sparql::lower_sparql(ast, db.snapshot, &mut vars),
     };
     let mut query =
@@ -767,6 +767,7 @@ async fn run_sparql_constraint(
             // body without one walks as far as it likes. Pre-binding `$this`
             // bounds where the query starts, not how much it reads.
             cancellation: exec.cancellation.cloned(),
+            namespaces: exec.staged_terms.cloned(),
             ..Default::default()
         },
     )
@@ -788,6 +789,10 @@ async fn run_sparql_constraint(
 
     // Decode context for late-materialized (encoded) bindings.
     let ctx = ExecutionContext::from_graph_db_ref(db, &vars);
+    let ctx = match exec.staged_terms {
+        Some(terms) => ctx.with_namespaces(Arc::clone(terms)),
+        None => ctx,
+    };
 
     let mut results = Vec::new();
     for batch in &batches {

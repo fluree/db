@@ -772,6 +772,12 @@ watermark per source table** (in the state ledger) regardless of how many ledger
 it writes. A placeholder-free `target` is the ordinary single-ledger case,
 unchanged.
 
+A templated `target` takes [`rr:template`](r2rml.md#basic-mapping) syntax: a
+brace or backslash meant as text is written `\{`, `\}` or `\\`. A target that
+is not valid template syntax, such as `orders_{tenant_id:main`, is refused with
+HTTP `400`: by `materialize` before the source is read, and by `track` before
+the job is registered.
+
 This is the way to give each partition its **own** ledger for per-partition
 access isolation: Fluree's read policy is graph-blind, so separate access regimes
 are separate ledgers (isolated by the per-ledger read gate) rather than named

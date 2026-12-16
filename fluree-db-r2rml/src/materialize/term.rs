@@ -18,7 +18,10 @@ use fluree_db_tabular::{Column, ColumnBatch};
 use fluree_vocab::UnresolvedDatatypeConstraint;
 
 use crate::error::{R2rmlError, R2rmlResult};
-use crate::mapping::{ConstantValue, GraphMap, ObjectMap, PredicateMap, SubjectMap, TermType};
+use crate::mapping::{
+    template_parts, ConstantValue, GraphMap, ObjectMap, PredicateMap, SubjectMap, TemplateError,
+    TemplatePart, TermType,
+};
 use crate::vocab::R2RML;
 
 /// Materialized RDF term
@@ -128,22 +131,35 @@ pub fn expand_template(
     template: &str,
     values: &HashMap<String, Option<String>>,
 ) -> R2rmlResult<String> {
+    expand_with(template, |out, column| match values.get(column) {
+        Some(Some(value)) => {
+            push_iri_escaped(out, value);
+            Ok(())
+        }
+        Some(None) | None => Err(R2rmlError::Materialization(format!(
+            "Column '{column}' is null, cannot expand template"
+        ))),
+    })
+}
+
+/// Expand `template`, writing each literal piece as is and each placeholder
+/// through `column`.
+fn expand_with(
+    template: &str,
+    mut column: impl FnMut(&mut String, &str) -> R2rmlResult<()>,
+) -> R2rmlResult<String> {
     let mut out = String::with_capacity(template.len() + 16);
-    for part in TemplateParts::new(template) {
-        match part {
+    for part in template_parts(template) {
+        match part.map_err(|e| invalid_template(template, &e))? {
             TemplatePart::Literal(text) => out.push_str(text),
-            TemplatePart::Column(column) => match values.get(column) {
-                Some(Some(value)) => push_iri_escaped(&mut out, value),
-                // Column is null or not present - this produces no term
-                Some(None) | None => {
-                    return Err(R2rmlError::Materialization(format!(
-                        "Column '{column}' is null, cannot expand template"
-                    )));
-                }
-            },
+            TemplatePart::Column(name) => column(&mut out, &name)?,
         }
     }
     Ok(out)
+}
+
+fn invalid_template(template: &str, error: &TemplateError) -> R2rmlError {
+    R2rmlError::InvalidTemplate(format!("{template:?}: {error}"))
 }
 
 /// Append `value` to `out`, IRI-escaped for use in a template: characters
@@ -208,25 +224,17 @@ fn is_hard_separator(c: char) -> bool {
 /// also write inside a value (`-`, `.`, `_`, `~`, the sub-delimiters, `:`,
 /// `@`, and `%`) are not injective: `{a}-{b}` expands `("x-y", "z")` and
 /// `("x", "y-z")` alike. A template with at most one placeholder is
-/// injective.
+/// injective; an invalid one, which mints nothing, is not.
 pub fn template_is_injective(template: &str) -> bool {
-    // The literal text since the last placeholder, once there is one. A
-    // template's literal pieces are maximal, so the text between two
-    // placeholders is one piece, or none when they are adjacent.
-    let mut since_placeholder: Option<&str> = None;
-    for part in TemplateParts::new(template) {
+    // Whether the literal text since the last placeholder holds a hard
+    // separator (vacuously, before the first).
+    let mut separated = true;
+    for part in template_parts(template) {
         match part {
-            TemplatePart::Literal(text) => {
-                if since_placeholder.is_some() {
-                    since_placeholder = Some(text);
-                }
-            }
-            TemplatePart::Column(_) => {
-                if since_placeholder.is_some_and(|sep| !sep.chars().any(is_hard_separator)) {
-                    return false;
-                }
-                since_placeholder = Some("");
-            }
+            Err(_) => return false,
+            Ok(TemplatePart::Literal(text)) => separated |= text.chars().any(is_hard_separator),
+            Ok(TemplatePart::Column(_)) if !separated => return false,
+            Ok(TemplatePart::Column(_)) => separated = false,
         }
     }
     true
@@ -275,9 +283,10 @@ pub fn reverse_subject_template(template: &str, iri: &str) -> Option<Vec<(String
 /// Reversal is unambiguous only when every placeholder is either the final
 /// token at end-of-template, or is followed by a literal separator whose first
 /// character is always percent-encoded by `push_iri_escaped` (a "hard"
-/// delimiter that can never appear literally inside an encoded value). This admits the common
-/// `.../{key}` and `.../{a}/{b}` shapes and rejects ambiguous ones like
-/// `.../{a};{b}` (`;` is not escaped) or `.../{a}{b}` (adjacent placeholders).
+/// delimiter that can never appear literally inside an encoded value). This
+/// admits the common `.../{key}` and `.../{a}/{b}` shapes and rejects ambiguous
+/// ones like `.../{a};{b}` (`;` is not escaped) or `.../{a}{b}` (adjacent
+/// placeholders).
 ///
 /// Building one decides the template once, and [`Self::reverse`] then decides
 /// each IRI. The split is what lets a caller conclude anything from an IRI that
@@ -299,29 +308,28 @@ impl TemplateReverser {
     /// The reverser of `template`, or `None` when it has no placeholder or its
     /// shape is not unambiguously reversible.
     pub fn new(template: &str) -> Option<Self> {
-        // The literal text before the first placeholder, and each placeholder's
-        // column with the literal text after it. A template's literal pieces are
-        // maximal, so a placeholder is followed by one piece, or by none when
-        // another placeholder or the end follows it.
-        let mut prefix = "";
-        let mut pieces: Vec<(&str, &str)> = Vec::new();
-        for part in TemplateParts::new(template) {
-            match (part, pieces.last_mut()) {
-                (TemplatePart::Literal(text), Some((_, sep))) => *sep = text,
-                (TemplatePart::Literal(text), None) => prefix = text,
-                (TemplatePart::Column(col), _) => pieces.push((col, "")),
+        // The literal text before the first placeholder, then each
+        // placeholder's column with the literal text after it.
+        let mut prefix = String::new();
+        let mut parts: Vec<(String, String)> = Vec::new();
+        for part in template_parts(template) {
+            match part.ok()? {
+                TemplatePart::Literal(text) => match parts.last_mut() {
+                    Some((_, sep)) => sep.push_str(text),
+                    None => prefix.push_str(text),
+                },
+                TemplatePart::Column(name) => parts.push((name.into_owned(), String::new())),
             }
         }
-        if pieces.is_empty() {
+        if parts.is_empty() {
             return None; // constant subject — nothing to reverse
         }
-
-        let mut parts = Vec::with_capacity(pieces.len());
-        for (i, (col, sep)) in pieces.iter().enumerate() {
+        let last = parts.len() - 1;
+        for (i, (_, sep)) in parts.iter().enumerate() {
             if sep.is_empty() {
                 // Only the final placeholder may run to end-of-string; two
                 // adjacent placeholders have no boundary and are ambiguous.
-                if i + 1 < pieces.len() {
+                if i < last {
                     return None;
                 }
             } else if !sep
@@ -339,12 +347,8 @@ impl TemplateReverser {
                 // to a full scan — correct, just unpruned).
                 return None;
             }
-            parts.push((col.to_string(), sep.to_string()));
         }
-        Some(Self {
-            prefix: prefix.to_string(),
-            parts,
-        })
+        Some(Self { prefix, parts })
     }
 
     /// The template's columns, in placeholder order (a column used twice is
@@ -809,32 +813,18 @@ pub fn expand_template_from_batch(
     batch: &ColumnBatch,
     row_idx: usize,
 ) -> R2rmlResult<String> {
-    // Single-pass build from the original template's literal/placeholder segments
-    // (O4). The previous body did `result.replace(full_match, ..)` once PER
-    // placeholder, each a full re-scan + re-alloc of the whole (growing) string —
-    // O(placeholders x len) allocations per row on the hot path — and could even
-    // double-expand a value that happened to contain another placeholder's text.
-    // Expanding each placeholder positionally from the ORIGINAL template into one
-    // reserved String is one pass, one allocation, and exact R2RML semantics.
-    //
-    // The placeholders are found by hand (`TemplateParts`), not with a regex:
-    // this runs once per row, from every thread of a materialize window, and a
-    // regex there is most of the row's cost and, shared by the window's threads,
-    // serializes them on its cache pool.
-    let mut out = String::with_capacity(template.len() + 16);
-    for part in TemplateParts::new(template) {
-        match part {
-            TemplatePart::Literal(text) => out.push_str(text),
-            TemplatePart::Column(column) => {
-                if !push_column_escaped(&mut out, batch, column, row_idx) {
-                    return Err(R2rmlError::Materialization(format!(
-                        "Column '{column}' is null or not found at row {row_idx}, cannot expand template"
-                    )));
-                }
-            }
+    // One pass over the template's pieces into one reserved String: each
+    // placeholder expands positionally, so a value holding another
+    // placeholder's text is never expanded again.
+    expand_with(template, |out, column| {
+        if push_column_escaped(out, batch, column, row_idx) {
+            Ok(())
+        } else {
+            Err(R2rmlError::Materialization(format!(
+                "Column '{column}' is null or not found at row {row_idx}, cannot expand template"
+            )))
         }
-    }
-    Ok(out)
+    })
 }
 
 /// Append a column's value at `row_idx`, as [`column_value_as_string`] reads it
@@ -866,68 +856,6 @@ fn push_column_escaped(
         _ => column_to_string(col, row_idx)
             .map(|value| push_iri_escaped(out, &value))
             .is_some(),
-    }
-}
-
-/// One piece of a template, in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TemplatePart<'t> {
-    /// Text copied as is.
-    Literal(&'t str),
-    /// A `{column}` placeholder's column.
-    Column(&'t str),
-}
-
-/// A template's pieces: the placeholders the pattern `\{([^}]+)\}` matches, and
-/// the literal text around them. Exactly the regex's leftmost matches: `{` not
-/// followed by a column (`{}`), and a `{` no `}` follows, are literal text.
-/// Literal pieces are maximal: two are never adjacent.
-///
-/// The one reading of a template's placeholders. The expanders
-/// ([`expand_template`], [`expand_template_from_batch`]), the reverser
-/// ([`TemplateReverser`]), [`template_is_injective`] and the column list
-/// ([`crate::mapping::extract_template_columns`]) all split a template here, so
-/// they cannot disagree on what a placeholder is.
-pub(crate) struct TemplateParts<'t> {
-    rest: &'t str,
-}
-
-impl<'t> TemplateParts<'t> {
-    pub(crate) fn new(template: &'t str) -> Self {
-        Self { rest: template }
-    }
-}
-
-impl<'t> Iterator for TemplateParts<'t> {
-    type Item = TemplatePart<'t>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        // The leftmost `{` that opens a placeholder, skipping each that does not.
-        let mut from = 0;
-        while let Some(offset) = self.rest[from..].find('{') {
-            let open = from + offset;
-            let Some(len) = self.rest[open + 1..].find('}') else {
-                // No `}` after it: the rest is literal.
-                break;
-            };
-            if len == 0 {
-                from = open + 1;
-                continue;
-            }
-            if open > 0 {
-                let (literal, rest) = self.rest.split_at(open);
-                self.rest = rest;
-                return Some(TemplatePart::Literal(literal));
-            }
-            let close = open + 1 + len;
-            let column = &self.rest[1..close];
-            self.rest = &self.rest[close + 1..];
-            return Some(TemplatePart::Column(column));
-        }
-        Some(TemplatePart::Literal(std::mem::take(&mut self.rest)))
     }
 }
 
@@ -1443,49 +1371,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// The hand-written splitter finds exactly the pieces the regex
-    /// `\{([^}]+)\}` does, over every string of up to seven of the characters
-    /// that matter to it. Every reader of a template's placeholders splits it
-    /// with [`TemplateParts`], so this pins all of them to the regex they used.
-    #[test]
-    fn template_parts_split_where_the_regex_matches() {
-        let re = regex::Regex::new(r"\{([^}]+)\}").unwrap();
-        let by_regex = |template: &str| -> Vec<(String, bool)> {
-            let mut parts = Vec::new();
-            let mut last = 0;
-            for cap in re.captures_iter(template) {
-                let m = cap.get(0).unwrap();
-                if m.start() > last {
-                    parts.push((template[last..m.start()].to_string(), false));
-                }
-                parts.push((cap[1].to_string(), true));
-                last = m.end();
-            }
-            if last < template.len() {
-                parts.push((template[last..].to_string(), false));
-            }
-            parts
-        };
-        let mut strings = vec![String::new()];
-        let mut frontier = strings.clone();
-        for _ in 0..7 {
-            frontier = frontier
-                .iter()
-                .flat_map(|s| ['{', '}', 'a'].into_iter().map(move |c| format!("{s}{c}")))
-                .collect();
-            strings.extend(frontier.iter().cloned());
-        }
-        for template in &strings {
-            let parts: Vec<(String, bool)> = TemplateParts::new(template)
-                .map(|part| match part {
-                    TemplatePart::Literal(text) => (text.to_string(), false),
-                    TemplatePart::Column(column) => (column.to_string(), true),
-                })
-                .collect();
-            assert_eq!(parts, by_regex(template), "template {template:?}");
-        }
-    }
-
     /// A cell expands to its escaped text ([`column_value_as_string`],
     /// [`iri_escape`]) whatever its column's type, and a NULL or absent one to no
     /// term, with nothing of it written.
@@ -1756,6 +1641,9 @@ mod tests {
             "http://ex/{a}/{b}",
             "http://ex/{a}/x/{b}/detail",
             "http://ex/{a}#{b}",
+            r"http://ex/\{v\}/{a}/{b}",
+            r"http://ex/{a}\{{b}\}",
+            r"http://ex/{a}\\{b}",
         ] {
             let reverser = TemplateReverser::new(template).expect("reversible");
             for row in 0..batch.num_rows {
@@ -1774,6 +1662,8 @@ mod tests {
             "http://ex/{a}{b}",
             "http://ex/static",
             "http://ex/{a}%20{b}",
+            r"http://ex/\{static\}",
+            "http://ex/{a",
         ] {
             assert!(TemplateReverser::new(template).is_none(), "{template}");
         }
@@ -1960,6 +1850,9 @@ mod tests {
             "http://ex/{a}\u{e9}{b}",
             "http://ex/{a}",
             "http://ex/{a}/x",
+            r"http://ex/{a}\{{b}",
+            r"http://ex/{a}-\\{b}",
+            r"http://ex/\{x\}{a}/{b}",
         ];
         for t in injective {
             assert!(template_is_injective(t), "{t}");
@@ -1973,10 +1866,61 @@ mod tests {
             "http://ex/{a};{b}",
             "http://ex/{a}%2F{b}",
             "http://ex/{a}a{b}",
+            r"\{{a}-{b}\}",
         ];
         for t in merging {
             assert!(!template_is_injective(t), "{t}");
             assert!(collides(t), "{t} refused, and two pairs do collide");
+        }
+        // An invalid template mints nothing, and is not called injective.
+        assert!(!template_is_injective("http://ex/{a}/{b"));
+    }
+
+    /// `\{`, `\}` and `\\` write the character they escape, in literal text
+    /// and in a column name, through both expanders; an invalid template
+    /// expands to no term.
+    #[test]
+    fn template_escapes_expand_to_the_character() {
+        let batch = sample_batch();
+        for (template, want) in [
+            (r"http://ex/\{v\}/{id}", "http://ex/{v}/1"),
+            (r"http://ex/{id}\}", "http://ex/1}"),
+            (r"http://ex/\\{id}", "http://ex/\\1"),
+            (r"http://ex/{name}/{id}", "http://ex/Alice/1"),
+        ] {
+            assert_eq!(
+                expand_template_from_batch(template, &batch, 0).unwrap(),
+                want
+            );
+            assert!(
+                want.starts_with(crate::mapping::constant_prefix(template)),
+                "{template}"
+            );
+        }
+        let row: HashMap<String, Option<String>> = [("a}b".to_string(), Some("v w".to_string()))]
+            .into_iter()
+            .collect();
+        assert_eq!(expand_template(r"x/{a\}b}", &row).unwrap(), "x/v%20w");
+        for template in [
+            "http://ex/{id",
+            "http://ex/{}",
+            "http://ex/}{id}",
+            r"http://ex/\x{id}",
+        ] {
+            assert!(
+                matches!(
+                    expand_template_from_batch(template, &batch, 0),
+                    Err(R2rmlError::InvalidTemplate(_))
+                ),
+                "{template}"
+            );
+            assert!(
+                matches!(
+                    expand_template(template, &row),
+                    Err(R2rmlError::InvalidTemplate(_))
+                ),
+                "{template}"
+            );
         }
     }
 }

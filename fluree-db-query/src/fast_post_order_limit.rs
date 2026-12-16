@@ -126,7 +126,7 @@ pub fn post_order_desc_limit_operator(
         move |ctx| {
             // Single-ledger, no from_t, root policy. (Overlay & to_t are handled
             // below: this gate, unlike `fast_path_store`, permits novelty.)
-            let Some(store) = ctx.binary_store.as_ref() else {
+            let Some(store) = ctx.binary_store() else {
                 return Ok(None);
             };
             if !allow_cursor_fast_path(ctx) {

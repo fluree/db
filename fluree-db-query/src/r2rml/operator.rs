@@ -1752,10 +1752,10 @@ impl R2rmlScanOperator {
                     // subject_constant prune: a bound subject IRI can only come
                     // from a TriplesMap whose template subject can PRODUCE it, and
                     // every IRI a template yields starts with the template's
-                    // constant prefix (the text before the first `{`, emitted
-                    // verbatim by `expand_template`). So a subject IRI that does
-                    // not start with this TM's constant prefix provably cannot be
-                    // produced here — skip it. This turns a bound-subject inspect
+                    // constant prefix (the text before its first brace or
+                    // backslash, emitted verbatim by `expand_template`). So a
+                    // subject IRI that does not start with this TM's constant
+                    // prefix provably cannot be produced here — skip it. This turns a bound-subject inspect
                     // (`<iri> ?p ?o`) from a fan-out over every table into a scan
                     // of just the subject's own table (the per-row match at
                     // `subject_term_matches_iri` already enforces equality, so
@@ -8750,7 +8750,24 @@ mod tests {
             assert_eq!(key(&filters, "C"), want("7"), "star={star}");
             assert_eq!(key(&filters, "A"), want("4242"), "star={star}");
 
+            // An escape stands for its character: in the literal text the
+            // constant must hold, and in the name of the column to filter.
+            let filters = pushed(
+                vec![template(OF, r"http://ex/\{v\}/{A\}B}", &["A}B"])],
+                OF,
+                "http://ex/{v}/4242",
+                star,
+            );
+            assert_eq!(filters.len(), 1, "star={star}: {filters:?}");
+            assert_eq!(key(&filters, "A}B"), want("4242"), "star={star}");
+
             for (pom, pred, iri) in [
+                // Not valid R2RML: the placeholder is never closed.
+                (
+                    vec![template(OF, "http://ex/account/{ACCT_ID", &["ACCT_ID"])],
+                    OF,
+                    "http://ex/account/4242",
+                ),
                 // The constant is not an IRI the template mints.
                 (
                     vec![template(OF, ACCT, &["ACCT_ID"])],

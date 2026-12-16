@@ -56,7 +56,7 @@ pub fn property_path_plus_count_all_operator(
             if !allow_cursor_fast_path(ctx) {
                 return Ok(None);
             }
-            let Some(store) = ctx.binary_store.as_ref() else {
+            let Some(store) = ctx.binary_store() else {
                 return Ok(None);
             };
             let count = count_reachable_plus_from_fixed_subject(
@@ -171,7 +171,7 @@ pub fn transitive_path_plus_count_all_operator(
             if !allow_cursor_fast_path(ctx) {
                 return Ok(None);
             }
-            let Some(store) = ctx.binary_store.as_ref() else {
+            let Some(store) = ctx.binary_store() else {
                 return Ok(None);
             };
             let Some(count) = count_p1_then_p2_plus(store, ctx, ctx.binary_g_id, &p1, &p2)? else {
