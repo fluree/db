@@ -354,13 +354,17 @@ The `fluree` CLI supports policy-enforced queries so you can verify that the pol
 
 ### Flags
 
-Available on `fluree query` (and on `fluree insert`, `upsert`, `update` for write-time enforcement):
+Available on `fluree query` and `fluree multi-query` (and on `fluree insert`, `upsert`, `update` and `sync` for write-time enforcement):
 
 | Flag | Purpose |
 |------|---------|
 | `--as <IRI>` | Execute as this identity. Resolves `f:policyClass` on the identity subject to collect applicable policies, and binds `?$identity`. |
 | `--policy-class <IRI>` | Apply stored policies of the given class IRI. Repeatable. Narrows to the intersection with the identity's policies, or applies directly without `--as`. |
-| `--default-allow` | Allow when no matching policy exists for the operation. Defaults to `false` (deny-by-default). |
+| `--policy <JSON>` / `--policy-file <PATH>` | Inline JSON-LD policy document(s) for this request only, to try rules before storing them. |
+| `--policy-values <JSON>` / `--policy-values-file <PATH>` | Bindings for parameterized policies, as a JSON object whose keys begin with `?$`. |
+| `--default-allow` / `--no-default-allow` | Allow, or deny, when no matching policy exists for the operation. With neither, the ledger's `f:defaultAllow` governs. |
+
+The flags apply to every query the command can run: one that reads a single ledger, one whose `FROM` / `FROM NAMED` or JSON-LD `from` names other ledgers (or uses `--connection`), a history range, and a query of a graph source. A query or transaction can also select policy itself, in its JSON-LD `opts` or SPARQL `# PRAGMA` lines; a flag that names the same option with a different value is refused with an error naming both (a `null` for that option, or a null `opts`, counts as a different value), and agreeing or separate options combine. A malformed `--policy` / `--policy-values`, or a file that cannot be read, fails the command before it runs.
 
 ### Workflow
 
@@ -385,7 +389,7 @@ fluree query --as ex:engineerIdentity --policy-class ex:CorpPolicy \
 The flags work in both modes:
 
 - **Local** (default, or with `--direct`): the CLI loads the ledger directly and applies policy via the in-process query engine.
-- **Remote** (with `--remote <name>`, or auto-routed through a running local server): the CLI sends the flags to the server as HTTP headers (`fluree-identity`, `fluree-policy-class`, `fluree-default-allow`) and, for JSON-LD bodies, also injects them into `opts`. Multi-value `--policy-class` rides through the body opts only; SPARQL transport is single-valued via the header.
+- **Remote** (with `--remote <name>`, or auto-routed through a running local server): the CLI sends the flags to the server as HTTP headers (`fluree-identity`, one `fluree-policy-class` per class, `fluree-policy`, `fluree-policy-values`, `fluree-default-allow`) and, for JSON-LD bodies, also injects them into `opts`. This holds on the ledger's route (`/query/{ledger}`) and on the connection route (`/query`) alike.
 
 ### Remote impersonation: how it's authorized
 
