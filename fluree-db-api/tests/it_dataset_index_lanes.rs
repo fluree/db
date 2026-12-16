@@ -10,7 +10,9 @@
 //! query surfaces.
 
 use crate::support::{assert_index_defaults, genesis_ledger, MemoryFluree};
-use fluree_db_api::{FlureeBuilder, FormatterConfig};
+use fluree_db_api::{
+    CommitOpts, DataSetDb, FlureeBuilder, FormatterConfig, GovernanceOptions, IndexConfig, TxnOpts,
+};
 use fluree_db_query::analyze::QueryProfile;
 use serde_json::{json, Value as JsonValue};
 use std::collections::BTreeMap;
@@ -57,6 +59,28 @@ enum Query {
     JsonLd(JsonValue),
 }
 
+/// [`run`] over a dataset of views, which names its own members: the answer,
+/// and every fast-path stamp of the operators that produced it.
+async fn run_on(
+    fluree: &MemoryFluree,
+    dataset: &DataSetDb,
+    query: &Query,
+) -> (BTreeMap<String, usize>, Vec<String>) {
+    let profile = QueryProfile::new();
+    let result = match query {
+        Query::Sparql(q) => profile.scope(fluree.query_dataset(dataset, q)).await,
+        Query::JsonLd(q) => profile.scope(fluree.query_dataset(dataset, q)).await,
+    }
+    .unwrap_or_else(|e| panic!("{query:?}: {e}"));
+    let primary = dataset.primary().expect("a default graph");
+    let result = result
+        .to_sparql_json(&primary.snapshot)
+        .unwrap_or_else(|e| panic!("{query:?}: {e}"));
+    let report = profile.report();
+    let roots: Vec<&JsonValue> = report["roots"].as_array().into_iter().flatten().collect();
+    (answer(&result), stamps_under(&roots))
+}
+
 /// A query's answer as a multiset of rows (each variable's value, by name),
 /// and the operator tree that produced it.
 async fn run(fluree: &MemoryFluree, query: &Query) -> (BTreeMap<String, usize>, JsonValue) {
@@ -85,6 +109,11 @@ async fn run(fluree: &MemoryFluree, query: &Query) -> (BTreeMap<String, usize>, 
         }
     }
     .unwrap_or_else(|e| panic!("{query:?}: {e}"));
+    (answer(&result), profile.report())
+}
+
+/// A SPARQL JSON result's rows, as a multiset.
+fn answer(result: &JsonValue) -> BTreeMap<String, usize> {
     let mut rows = BTreeMap::new();
     for b in result["results"]["bindings"].as_array().expect("bindings") {
         let row: BTreeMap<&String, &str> = b
@@ -95,7 +124,7 @@ async fn run(fluree: &MemoryFluree, query: &Query) -> (BTreeMap<String, usize>, 
             .collect();
         *rows.entry(row_key(row)).or_default() += 1;
     }
-    (rows, profile.report())
+    rows
 }
 
 /// One row of an answer, as `var=value` pairs in variable order.
@@ -797,4 +826,237 @@ async fn a_graph_block_binds_what_its_parent_row_left_unbound() {
             assert_eq!(rows, expected, "{query:?}");
         }
     }
+}
+
+/// Values of `ex:note` each subject of `labels` has in
+/// [`a_graph_reads_under_each_dataset_entrys_own_policy`]: enough that a
+/// block over every subject hands on more rows than a batch holds.
+const NOTES: usize = 6;
+
+/// One graph, three times in a dataset that spans ledgers: under a policy of
+/// its own that hides `ex:labelClass`; with no governance applied, so under
+/// the query's policy, which hides `ex:note`; and unrestricted. The entries
+/// share the ledger's snapshot, overlay, graph and `t`, which is all that the
+/// memos a block's join keeps for its member are keyed by, and each shows what
+/// its own policy shows wherever the others are read: in a block before it, in
+/// the block around it, or in the block inside it. SPARQL and JSON-LD twins.
+///
+/// Run with the graph in another ledger than the default graph's, and in the
+/// same one. A block's join takes the batched lanes, over an overlay it has to
+/// translate, for an unrestricted entry; for a governed one only where its
+/// policy leaves the predicate alone and is coded as the query is, which is
+/// the default graph's ledger.
+#[tokio::test]
+async fn a_graph_reads_under_each_dataset_entrys_own_policy() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    // Half of the notes indexed, half in novelty.
+    let no_background = IndexConfig {
+        reindex_min_bytes: 1_000_000_000,
+        reindex_max_bytes: 1_000_000_000,
+    };
+    for (half, indexed) in [(0..NOTES / 2, true), (NOTES / 2..NOTES, false)] {
+        let notes: Vec<String> = half.map(|n| format!("n{n}")).collect();
+        let nodes: Vec<JsonValue> = (0..N)
+            .map(|i| json!({"@id": format!("ex:c{i}"), "ex:note": notes}))
+            .collect();
+        let ledger = fluree.ledger(LABELS).await.expect("load labels");
+        fluree
+            .insert_with_opts(
+                ledger,
+                &json!({"@context": {"ex": EX}, "@graph": nodes}),
+                TxnOpts::default(),
+                CommitOpts::default(),
+                &no_background,
+            )
+            .await
+            .expect("insert notes");
+        if indexed {
+            crate::support::build_and_publish_index(&fluree, LABELS).await;
+        }
+    }
+
+    let hiding = |property: &str| GovernanceOptions {
+        policy: Some(json!([{
+            "@id": format!("{EX}hide"),
+            "f:action": "f:view",
+            "f:required": true,
+            "f:onProperty": [{"@id": format!("{EX}{property}")}],
+            "f:allow": false
+        }])),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let entry = |name: &str| format!("http://example.org/entry/{name}");
+    let shows = |name: &str, property: &str| match name {
+        "own" => property != "labelClass",
+        "inherits" => property != "note",
+        _ => true,
+    };
+    let values = |property: &str, i: usize| -> Vec<String> {
+        match property {
+            "labelClass" => vec![label_of(i).0],
+            _ => (0..NOTES).map(|n| format!("n{n}")).collect(),
+        }
+    };
+
+    let mut wrong = Vec::new();
+    for (default, all, selective, modulus, residue) in [
+        (CASES, "status", "kind", 20, 7),
+        (LABELS, "labelRank", "labelRank", 7, 3),
+    ] {
+        let dataset = DataSetDb::new()
+            .with_default(
+                fluree
+                    .db_with_policy(default, &hiding("note"))
+                    .await
+                    .expect("the default graph, under the query's policy"),
+            )
+            .with_named(
+                entry("own"),
+                fluree
+                    .db_with_policy(LABELS, &hiding("labelClass"))
+                    .await
+                    .expect("labels under its own policy"),
+            )
+            .with_named(
+                entry("inherits"),
+                fluree.db(LABELS).await.expect("labels, no governance"),
+            )
+            .with_named(
+                entry("open"),
+                fluree
+                    .wrap_policy_defaults(fluree.db(LABELS).await.expect("labels"))
+                    .await
+                    .expect("labels, unrestricted"),
+            )
+            .with_named(
+                entry("cases"),
+                fluree
+                    .db(CASES)
+                    .await
+                    .expect("so the dataset spans ledgers"),
+            );
+
+        // One block: what it shows, and through which lane. The notes of every
+        // subject, and the class of a few (of every subject it is a scan).
+        for name in ["own", "inherits", "open"] {
+            for property in ["labelClass", "note"] {
+                let shown = shows(name, property);
+                let every = property == "note";
+                let expected: BTreeMap<String, usize> = (0..N)
+                    .filter(|i| shown && (every || i % modulus == residue))
+                    .flat_map(|i| {
+                        values(property, i)
+                            .into_iter()
+                            .map(move |x| (row_key([("c", format!("{EX}c{i}")), ("x", x)]), 1))
+                    })
+                    .collect();
+                let (graph, pred) = (entry(name), format!("ex:{property}"));
+                let (driving, of, of_jsonld) = if every {
+                    (format!("ex:{all}"), "?s".to_string(), json!("?s"))
+                } else {
+                    (
+                        format!("ex:{selective}"),
+                        residue.to_string(),
+                        json!(residue),
+                    )
+                };
+                for query in [
+                    sparql(
+                        "",
+                        "?c ?x",
+                        &format!("?c {driving} {of} . GRAPH <{graph}> {{ ?c {pred} ?x }}"),
+                        "",
+                    ),
+                    jsonld(
+                        &json!({}),
+                        json!({"select": ["?c", "?x"],
+                               "where": [{"@id": "?c", (driving.as_str()): of_jsonld},
+                                         ["graph", graph, {"@id": "?c", (pred.as_str()): "?x"}]]}),
+                    ),
+                ] {
+                    let label = format!("over {default}, {property} in {name}: {query:?}");
+                    let (rows, stamps) = run_on(&fluree, &dataset, &query).await;
+                    if rows != expected {
+                        wrong.push(format!(
+                            "{label}: {} rows, want {}",
+                            rows.values().sum::<usize>(),
+                            expected.values().sum::<usize>()
+                        ));
+                    }
+                    let probed = stamps.iter().any(|s| s == "nested-loop-batched=proceed");
+                    if probed != (name == "open" || (shown && default == LABELS)) {
+                        wrong.push(format!("{label}: batched probe {probed}: {stamps:?}"));
+                    }
+                }
+            }
+        }
+
+        // Two blocks over two of the entries, one after the other and nested.
+        for (a, b) in [
+            ("own", "inherits"),
+            ("inherits", "own"),
+            ("own", "open"),
+            ("open", "own"),
+            ("inherits", "open"),
+            ("open", "inherits"),
+        ] {
+            for (p, q) in [
+                ("labelClass", "note"),
+                ("note", "labelClass"),
+                ("labelClass", "labelClass"),
+            ] {
+                let mut expected: BTreeMap<String, usize> = BTreeMap::new();
+                for i in (0..N).filter(|i| i % modulus == residue) {
+                    if !(shows(a, p) && shows(b, q)) {
+                        break;
+                    }
+                    for x in values(p, i) {
+                        for y in values(q, i) {
+                            let row = [("c", format!("{EX}c{i}")), ("x", x.clone()), ("y", y)];
+                            *expected.entry(row_key(row)).or_default() += 1;
+                        }
+                    }
+                }
+                let (ga, gb) = (entry(a), entry(b));
+                let (p_iri, q_iri) = (format!("ex:{p}"), format!("ex:{q}"));
+                let driving = format!("ex:{selective}");
+                let in_a = json!({"@id": "?c", (p_iri.as_str()): "?x"});
+                let block_b = json!(["graph", gb, {"@id": "?c", (q_iri.as_str()): "?y"}]);
+                let select = |blocks: String| {
+                    let body = format!("?c {driving} {residue} . {blocks}");
+                    sparql("", "?c ?x ?y", &body, "")
+                };
+                let select_jsonld = |mut blocks: Vec<JsonValue>| {
+                    blocks.insert(0, json!({"@id": "?c", (driving.as_str()): residue}));
+                    jsonld(
+                        &json!({}),
+                        json!({"select": ["?c", "?x", "?y"], "where": blocks}),
+                    )
+                };
+                for query in [
+                    select(format!(
+                        "GRAPH <{ga}> {{ ?c {p_iri} ?x }} GRAPH <{gb}> {{ ?c {q_iri} ?y }}"
+                    )),
+                    select(format!(
+                        "GRAPH <{ga}> {{ ?c {p_iri} ?x . GRAPH <{gb}> {{ ?c {q_iri} ?y }} }}"
+                    )),
+                    select_jsonld(vec![json!(["graph", ga, in_a]), block_b.clone()]),
+                    select_jsonld(vec![json!(["graph", ga, in_a, block_b])]),
+                ] {
+                    let (rows, _) = run_on(&fluree, &dataset, &query).await;
+                    if rows != expected {
+                        wrong.push(format!(
+                            "over {default}, {p} in {a}, {q} in {b}: {} rows, want {}: {query:?}",
+                            rows.values().sum::<usize>(),
+                            expected.values().sum::<usize>()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

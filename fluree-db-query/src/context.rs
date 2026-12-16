@@ -321,6 +321,18 @@ type TermViewKey = (Option<usize>, Option<usize>);
 /// ([`ExecutionContext::keeping_caches`]). Each memo is keyed by what it
 /// resolves within its store, so it is shared only between contexts over the
 /// same snapshot, overlay, store, graph and `t`.
+///
+/// The view policy a graph is read under ([`MemberPolicy`]) is not part of
+/// that identity, because no memo holds anything a policy decided. Three are
+/// dictionary lookups (a constant's id, an id's IRI, a language id's tag). The
+/// other two hold the overlay's own facts, translated: every assertion and
+/// retraction of the graph, whoever reads it, as the caches that share those
+/// translations across queries hold them. A context's policy is its own,
+/// never taken from here, and it is applied after the memos, each time: a lane
+/// that emits unfiltered rows clears its predicates per call
+/// (`fast_path_common::probe_lane_admission`), and every other read filters
+/// the facts it returns. A memo whose contents a policy shapes may join these
+/// only with that policy in the key.
 pub(crate) struct MemberCaches {
     key: MemberKey,
     const_sid: ConstSidCache,
