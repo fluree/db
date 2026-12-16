@@ -17,14 +17,16 @@ use fluree_db_policy::{
 use fluree_vocab::namespaces::{EMPTY, RDF, XSD};
 use fluree_vocab::{rdf_names, xsd_names};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Policy query executor that runs queries against a database
 ///
 /// This executor converts `PolicyQuery` to the query engine's IR and
 /// executes with a root context (no policy filtering).
 pub struct QueryPolicyExecutor<'a> {
-    /// The database snapshot to query
+    /// The database snapshot to query. Conditions are lowered, and their
+    /// bound terms named, through its namespace table: for a write being
+    /// judged, the snapshot as the write sees it
+    /// ([`LedgerSnapshot::with_uncommitted_namespaces`]).
     pub snapshot: &'a LedgerSnapshot,
     /// Optional overlay provider (for staged flakes)
     pub overlay: Option<&'a dyn OverlayProvider>,
@@ -45,10 +47,6 @@ pub struct QueryPolicyExecutor<'a> {
     /// the very subjects the transaction is introducing. Falls back to
     /// `snapshot` when absent.
     pub post_snapshot: Option<&'a LedgerSnapshot>,
-    /// The terms of the write being judged, when it registers namespaces
-    /// `snapshot` has no code for. Conditions are lowered, and their
-    /// bound values named, through these.
-    pub staged_terms: Option<&'a Arc<fluree_db_core::NamespaceTable>>,
 }
 
 impl<'a> QueryPolicyExecutor<'a> {
@@ -62,7 +60,6 @@ impl<'a> QueryPolicyExecutor<'a> {
             post_overlay: None,
             post_to_t: snapshot.t,
             post_snapshot: None,
-            staged_terms: None,
         }
     }
 
@@ -80,7 +77,6 @@ impl<'a> QueryPolicyExecutor<'a> {
             post_overlay: None,
             post_to_t: to_t,
             post_snapshot: None,
-            staged_terms: None,
         }
     }
 
@@ -108,27 +104,16 @@ impl<'a> QueryPolicyExecutor<'a> {
         self
     }
 
-    /// Name conditions' terms as the write being judged encodes them.
-    pub fn with_staged_terms(mut self, terms: &'a Arc<fluree_db_core::NamespaceTable>) -> Self {
-        self.staged_terms = Some(terms);
-        self
-    }
-
     /// The encoder conditions are lowered with.
     fn terms(&self) -> &(dyn crate::parse::IriEncoder + Sync) {
-        match self.staged_terms {
-            Some(terms) => &**terms,
-            None => self.snapshot,
-        }
+        self.snapshot
     }
 
     /// The IRI a bound term is passed to a condition as.
     fn term_iri(&self, sid: &fluree_db_core::Sid) -> String {
-        match self.staged_terms {
-            Some(terms) => terms.decode_sid(sid),
-            None => self.snapshot.decode_sid(sid),
-        }
-        .unwrap_or_else(|| sid.name.to_string())
+        self.snapshot
+            .decode_sid(sid)
+            .unwrap_or_else(|| sid.name.to_string())
     }
 }
 
@@ -618,12 +603,6 @@ impl QueryPolicyExecutor<'_> {
                 .with_graph_id(self.g_id)
         } else {
             ExecutionContext::with_time(snapshot, vars, to_t, None).with_graph_id(self.g_id)
-        };
-        // A bound term may sit in a namespace the write registers, which
-        // neither state's snapshot spells.
-        let ctx = match self.staged_terms {
-            Some(terms) => ctx.with_namespaces(Arc::clone(terms)),
-            None => ctx,
         };
 
         // Build the where clause operators (VALUES is now part of the patterns).

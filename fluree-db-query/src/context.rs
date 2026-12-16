@@ -1365,19 +1365,12 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// The namespace table this context's `Sid`s are read through: the
-    /// active snapshot's, unless the context reads a write in flight
-    /// ([`Self::with_namespaces`]).
+    /// active snapshot's. A context reading a write in flight reads it
+    /// through the snapshot as the write sees it
+    /// ([`LedgerSnapshot::with_uncommitted_namespaces`]).
     #[inline]
     pub fn namespaces(&self) -> &fluree_db_core::NamespaceTable {
         self.terms.namespaces()
-    }
-
-    /// Read `Sid`s through `namespaces`, the table a write in flight staged
-    /// on, instead of the active snapshot's.
-    pub fn with_namespaces(mut self, namespaces: Arc<fluree_db_core::NamespaceTable>) -> Self {
-        self.terms = self.terms.with_namespaces(namespaces);
-        self.term_view_once = TermViewMemo::default();
-        self
     }
 
     /// Encode an IRI to a SID using this context's namespace table
@@ -2696,7 +2689,8 @@ mod dataset_scope_tests {
         let code = fluree_vocab::namespaces::USER_START + 7;
         let mut staged = snapshot.namespaces().clone();
         assert!(staged.insert(code, FRESH).unwrap());
-        let staged_ctx = ExecutionContext::new(&snapshot, &vars).with_namespaces(Arc::new(staged));
+        let staged = snapshot.with_uncommitted_namespaces(&staged).unwrap();
+        let staged_ctx = ExecutionContext::new(&staged, &vars);
         let graphs = agrees(&staged_ctx);
         assert!(
             graphs
