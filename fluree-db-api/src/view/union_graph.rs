@@ -47,7 +47,7 @@ fn member(view: &GraphDb, g_id: GraphId) -> GraphRef<'_> {
         Arc::clone(&view.ledger_id),
     )
     .with_kind(MemberKind::Native);
-    graph.policy_enforcer = view.policy_enforcer().cloned();
+    graph.policy = view.member_policy();
     graph
 }
 
