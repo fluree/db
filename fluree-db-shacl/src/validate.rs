@@ -3371,6 +3371,63 @@ mod tests {
         assert_eq!(report.results.len(), 0);
     }
 
+    /// A string facet on an IRI whose namespace code the snapshot's table does
+    /// not hold is an error, not a result: on the focus itself, under a
+    /// shape that only warns, and nested where a result would be inverted.
+    #[tokio::test]
+    async fn a_string_facet_on_an_iri_the_table_cannot_name_is_an_error() {
+        use crate::compile::CompiledShape;
+        use crate::error::ShaclError;
+
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let focus = Sid::new(fluree_vocab::namespaces::USER_START + 7, "page");
+        assert_eq!(snapshot.decode_sid(&focus), None);
+
+        let facets = [
+            Constraint::Pattern("^http://x/".to_string(), None),
+            Constraint::MinLength(3),
+            Constraint::MaxLength(300),
+        ];
+        for facet in facets {
+            for severity in [Severity::Violation, Severity::Warning] {
+                for nested in [false, true] {
+                    let not = NodeConstraint::Not(Arc::new(NestedShape {
+                        id: Sid::new(100, "Member"),
+                        property_constraints: vec![],
+                        node_constraints: vec![],
+                        value_constraints: vec![facet.clone()],
+                        message: None,
+                    }));
+                    let shape = CompiledShape {
+                        id: Sid::new(100, "FacetShape"),
+                        targets: vec![TargetType::Node(vec![focus.clone()])],
+                        property_shapes: vec![],
+                        node_constraints: if nested { vec![] } else { vec![facet.clone()] },
+                        structural_constraints: if nested { vec![not] } else { vec![] },
+                        severity,
+                        name: None,
+                        description: None,
+                        message: None,
+                        deactivated: false,
+                        sparql_constraints: vec![],
+                    };
+                    let cache = ShaclCache::new(ShaclCacheKey::new("test", 1), vec![shape], None);
+                    let outcome = ShaclEngine::new(cache)
+                        .validate_node_no_overlay(&snapshot, 0, &focus, &[])
+                        .await;
+                    assert!(
+                        matches!(
+                            &outcome,
+                            Err(ShaclError::UnresolvableTerm { value, .. }) if *value == focus
+                        ),
+                        "{}, {severity:?}, nested: {nested}: {outcome:?}",
+                        facet.description()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_validation_report_conforming() {
         let report = ValidationReport::conforming();
