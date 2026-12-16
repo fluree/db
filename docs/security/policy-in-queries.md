@@ -222,9 +222,38 @@ JSON-LD queries put policy in `opts`:
 
 ## Multi-graph queries
 
-Policies apply per-flake, regardless of which named graph the flake came from. A query that pulls from multiple `from-named` graphs sees a uniformly filtered result — there's no per-graph policy override.
+Policies apply per-flake, regardless of which named graph the flake came from. A query that pulls from multiple `from-named` graphs sees a uniformly filtered result, unless a JSON-LD source carries a `policy` of its own (see [Several ledgers](#several-ledgers)).
 
 If different graphs need different policy regimes, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, use separate ledgers.
+
+### Several ledgers
+
+A request's `policy-class` applies to every ledger the query names, as a default graph or a named one. If any of them has no record of the class's namespace at the time read, the whole query is refused with a 400, even when it never reads that ledger. A ledger that knows the namespace but has no policy of that class selects none, and `default-allow` decides there.
+
+To query ledgers that don't share policy classes, a JSON-LD query can give each ledger its own `policy` in `from`, instead of one selection in `opts`:
+
+```json
+{
+  "@context": {"ex": "http://example.org/"},
+  "from": [
+    {
+      "@id": "hr:main",
+      "policy": {
+        "policy-class": ["http://example.com/policies/CorpPolicy"],
+        "default-allow": false
+      }
+    },
+    {
+      "@id": "directory:main",
+      "policy": {"default-allow": true}
+    }
+  ],
+  "select": ["?name"],
+  "where": {"@id": "?person", "ex:name": "?name"}
+}
+```
+
+This reads `hr:main` under its stored policies, and `directory:main`, which has none, unrestricted. A source's `policy` replaces the `opts` selection for that source; see [Per-Source Policy Override](../query/datasets.md#per-source-policy-override). SPARQL has no per-ledger form. On an authenticated server request, the credential's policy selection covers every ledger, and a source `policy` that differs from it is refused with a 403.
 
 ### Commit metadata (`#txn-meta`)
 
