@@ -479,8 +479,8 @@ a Turtle `( … )` in a transaction or a bulk import, and any flat list written
 by 4.2.5 or later. These were stored as their `rdf:first`/`rdf:rest` triples:
 
 - a list in a SPARQL update, or spelled out as `rdf:first`/`rdf:rest` triples,
-  written before 4.2.5, and a spelled-out list from a bulk import of any
-  release;
+  written before 4.2.5, and a spelled-out list from a bulk import before
+  this release;
 - the inner lists of a list of lists, such as a Turtle or SPARQL
   `( ( 1 2 ) 3 )`.
 

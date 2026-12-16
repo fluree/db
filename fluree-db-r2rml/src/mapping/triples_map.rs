@@ -562,20 +562,17 @@ impl SubjectMap {
     }
 }
 
-/// Extract column names from a template string
-///
-/// Finds all `{column_name}` placeholders and returns the column names.
-/// For example, `"http://example.org/{namespace}/{id}"` returns `["namespace", "id"]`.
+/// The column names of a template's placeholders, in order
+/// ([`template_parts`](super::template_parts)): `"http://example.org/{namespace}/{id}"`
+/// gives `["namespace", "id"]`. Of an invalid template, the columns before the
+/// fault.
 pub fn extract_template_columns(template: &str) -> Vec<String> {
-    use once_cell::sync::Lazy;
-    use regex::Regex;
-
-    static PLACEHOLDER_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
-
-    PLACEHOLDER_RE
-        .captures_iter(template)
-        .map(|cap| cap[1].to_string())
+    super::template_parts(template)
+        .map_while(Result::ok)
+        .filter_map(|part| match part {
+            super::TemplatePart::Column(name) => Some(name.into_owned()),
+            super::TemplatePart::Literal(_) => None,
+        })
         .collect()
 }
 
@@ -596,6 +593,11 @@ mod tests {
 
         let cols = extract_template_columns("{a}{b}{c}");
         assert_eq!(cols, vec!["a", "b", "c"]);
+
+        // An escaped brace is text, not a placeholder; inside a column name
+        // it is part of the name.
+        let cols = extract_template_columns(r"http://example.org/\{v\}/{id}/{a\}b}");
+        assert_eq!(cols, vec!["id", "a}b"]);
     }
 
     #[test]

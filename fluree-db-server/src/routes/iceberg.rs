@@ -357,6 +357,9 @@ async fn iceberg_track_local(state: Arc<AppState>, request: Request) -> Result<i
             "poll_interval_secs must be greater than 0",
         ));
     }
+    // Refused before the job is registered or persisted: every poll of it
+    // would fail.
+    fluree_db_api::validate_materialize_target(&req.target).map_err(ServerError::Api)?;
 
     let worker = state.materialize_worker.as_ref().ok_or_else(|| {
         ServerError::bad_request(
