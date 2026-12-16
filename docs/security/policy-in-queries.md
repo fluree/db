@@ -211,14 +211,14 @@ JSON-LD queries put policy in `opts`:
     ["optional", {"@id": "?p", "ex:salary": "?salary"}]
   ],
   "opts": {
-    "identity": "ex:aliceIdentity",
-    "policy-class": ["ex:CorpPolicy"],
+    "identity": "http://example.org/aliceIdentity",
+    "policy-class": ["http://example.org/CorpPolicy"],
     "default-allow": false
   }
 }
 ```
 
-`identity` and `policy-class` expand against the request's `@context`, so `ex:CorpPolicy` here is `http://example.org/CorpPolicy`. A class the ledger has no record of is refused rather than selecting no policies. Inline policies, additional `policy-values`, and multiple `policy-class` entries all live under `opts`. The full vocabulary is in the [policy model reference](policy-model.md#request-time-options).
+`identity` and `policy-class` are full IRIs: the request's `@context` does not apply to `opts`. A class whose namespace the ledger has no record of, such as an unexpanded `ex:CorpPolicy`, is refused with a 400 rather than selecting no policies. Inline policies, additional `policy-values`, and multiple `policy-class` entries all live under `opts`. The full vocabulary is in the [policy model reference](policy-model.md#request-time-options).
 
 ## Multi-graph queries
 
@@ -391,7 +391,7 @@ Available on `fluree query` and `fluree multi-query` (and on `fluree insert`, `u
 
 The flags apply to every query the command can run: one that reads a single ledger, one whose `FROM` / `FROM NAMED` or JSON-LD `from` names other ledgers (or uses `--connection`), a history range, and a query of a graph source. A query or transaction can also select policy itself, in its JSON-LD `opts` or SPARQL `# PRAGMA` lines; a flag that names the same option with a different value is refused with an error naming both (a `null` for that option, or a null `opts`, counts as a different value), and agreeing or separate options combine. A malformed `--policy` / `--policy-values`, or a file that cannot be read, fails the command before it runs.
 
-A compact IRI in `--as` or `--policy-class` expands with the prefixes `fluree prefix` stores.
+A compact IRI in `--as` or `--policy-class` expands with the prefixes `fluree prefix` stores (`fluree prefix add ex http://example.org/` for the examples here), before the flags are compared with the request's own `opts` or pragmas.
 
 ### Workflow
 

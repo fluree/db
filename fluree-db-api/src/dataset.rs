@@ -821,6 +821,11 @@ pub(crate) fn names_history_range(body: &serde_json::Map<String, JsonValue>) -> 
 /// - `policy-values`
 /// - `default-allow`
 ///
+/// The IRIs among them are read as written: the request's `@context` does not
+/// apply to `opts`. A host installs the identity and classes it has verified
+/// in the same `opts`, and they must mean what it wrote whatever else the
+/// request says.
+///
 /// Tracking-related opts keys (`meta`, `max-fuel`) live on a separate
 /// [`TrackingOptions`] path; they are parsed and propagated by the
 /// transaction route, not by this type.
@@ -869,25 +874,6 @@ pub struct GovernanceOptions {
     pub default_allow: Option<bool>,
 }
 
-/// `value`, trimmed, with a `prefix:local` whose prefix `context` defines
-/// expanded, and anything else (a full IRI, a DID, a URN, a bare name) as
-/// written. A term or `@vocab` does not apply: like the SPARQL pragmas, only a
-/// declared prefix expands.
-fn expand_compact_iri(
-    value: &str,
-    context: Option<&fluree_graph_json_ld::ParsedContext>,
-) -> String {
-    let value = value.trim();
-    context
-        .zip(value.split_once(':'))
-        .filter(|(_, (_, local))| !local.starts_with("//"))
-        .and_then(|(context, (prefix, local))| {
-            let namespace = context.get(prefix)?.prefix_iri()?;
-            Some(format!("{namespace}{local}"))
-        })
-        .unwrap_or_else(|| value.to_string())
-}
-
 impl GovernanceOptions {
     pub fn from_json(query: &JsonValue) -> Result<Self, DatasetParseError> {
         let obj = match query.as_object() {
@@ -906,17 +892,9 @@ impl GovernanceOptions {
             }
         };
 
-        // `identity` and `policy-class` are IRIs, so a compact IRI in them
-        // expands against the request's `@context`, as the SPARQL pragmas
-        // expand a prefix the request declares.
-        let context = obj
-            .get("@context")
-            .and_then(|ctx| fluree_graph_json_ld::ParsedContext::parse(None, ctx).ok());
-        let expand = |value: &str| expand_compact_iri(value, context.as_ref());
-
         let identity = match opts.get("identity") {
             None | Some(JsonValue::Null) => None,
-            Some(JsonValue::String(value)) => Some(expand(value)),
+            Some(JsonValue::String(value)) => Some(value.clone()),
             Some(_) => {
                 return Err(DatasetParseError::InvalidOptions(
                     "'identity' must be a string".into(),
@@ -930,7 +908,7 @@ impl GovernanceOptions {
             .or_else(|| opts.get("policyClass"));
         let policy_class = match policy_class_val {
             None | Some(JsonValue::Null) => None,
-            Some(JsonValue::String(s)) => Some(vec![expand(s)]),
+            Some(JsonValue::String(s)) => Some(vec![s.to_string()]),
             Some(JsonValue::Array(arr)) => {
                 let mut out = Vec::with_capacity(arr.len());
                 for v in arr {
@@ -939,7 +917,7 @@ impl GovernanceOptions {
                             "'policy-class' must be a string or array of strings".to_string(),
                         ));
                     };
-                    out.push(expand(s));
+                    out.push(s.to_string());
                 }
                 Some(out)
             }

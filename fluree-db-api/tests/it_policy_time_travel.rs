@@ -311,7 +311,7 @@ async fn bare_name_policy_class_selects_its_policies() {
     assert_eq!(rows(q("NoSuchReader")).await, Ok(Some(0)));
 }
 
-/// The ledger for the compact-IRI tests: two documents, one view grant typed
+/// The ledger for the compact-IRI test: two documents, one view grant typed
 /// `ex:CorpPolicy`, and an identity assigned that class.
 async fn corp_policy_ledger(fluree: &fluree_db_api::Fluree, ledger_id: &str) {
     let ledger0 = genesis_ledger(fluree, ledger_id).await;
@@ -355,12 +355,13 @@ async fn jsonld_count_with_opts(
         .map_err(|e| e.status_code())
 }
 
-/// `identity` and `policy-class` in JSON-LD `opts` expand against the request's
-/// `@context`, as a SPARQL pragma's prefixed name expands against the query's
-/// `PREFIX` declarations. A compact IRI whose prefix nothing defines is
-/// refused rather than read as a class with no policies.
+/// A policy class written as a compact IRI is resolved or refused, never read
+/// as a class with no policies. JSON-LD `opts` take IRIs as written, so one
+/// there is refused even when the request's `@context` defines its prefix. A
+/// SPARQL pragma's prefixed name expands against the query's `PREFIX`
+/// declarations, and is refused when nothing declares it.
 #[tokio::test]
-async fn compact_policy_opts_expand_against_the_request_context() {
+async fn a_compact_policy_class_is_resolved_or_refused() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "policy/compact-opts:main";
@@ -369,14 +370,19 @@ async fn compact_policy_opts_expand_against_the_request_context() {
     // (case, opts, expected doc count or refusal status)
     let cases = [
         (
-            "compact policy-class",
-            json!({"policy-class": ["ex:CorpPolicy"], "default-allow": false}),
+            "full policy-class",
+            json!({"policy-class": [format!("{EX}CorpPolicy")], "default-allow": false}),
             Ok(2),
         ),
         (
-            "compact policy-class as a string",
-            json!({"policy-class": "ex:CorpPolicy", "default-allow": false}),
-            Ok(2),
+            "compact policy-class, default-allow false",
+            json!({"policy-class": ["ex:CorpPolicy"], "default-allow": false}),
+            Err(400),
+        ),
+        (
+            "compact policy-class as a string, default-allow true",
+            json!({"policy-class": "ex:CorpPolicy", "default-allow": true}),
+            Err(400),
         ),
         (
             "full policy-class with surrounding whitespace",
@@ -384,8 +390,8 @@ async fn compact_policy_opts_expand_against_the_request_context() {
             Ok(2),
         ),
         (
-            "compact identity",
-            json!({"identity": "ex:aliceIdentity", "default-allow": false}),
+            "full identity",
+            json!({"identity": format!("{EX}aliceIdentity"), "default-allow": false}),
             Ok(2),
         ),
         (

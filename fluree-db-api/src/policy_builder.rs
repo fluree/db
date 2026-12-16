@@ -1529,7 +1529,7 @@ fn resolve_identity_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Result<S
 /// A class whose namespace this snapshot has no record of is refused: no
 /// policy can have it, so selecting nothing would hand the request to
 /// `default-allow` on the strength of a class it could not read. That covers a
-/// compact IRI whose prefix was never expanded, a namespace the ledger never
+/// compact IRI where a full one belongs, a namespace the ledger never
 /// saw, and a read pinned before the class's namespace was first written.
 /// Once the namespace table is full every IRI encodes as the write path stores
 /// it, under its prefix's code or `OVERFLOW`, so there is nothing to refuse.
@@ -1547,7 +1547,7 @@ fn resolve_policy_class_iri_to_sid(snapshot: &LedgerSnapshot, iri: &str) -> Resu
     if sid.namespace_code == fluree_vocab::namespaces::EMPTY && !prefix.is_empty() {
         return Err(ApiError::invalid_query(format!(
             "policy-class '{iri}' is in a namespace this ledger has no record of at the \
-             time read, so no policy can have it"
+             time read, so no policy can have it (a class is named by its full IRI)"
         )));
     }
     Ok(sid)

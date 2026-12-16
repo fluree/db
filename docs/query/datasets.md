@@ -367,7 +367,7 @@ Each graph source can have its own policy, enabling fine-grained access control 
       "@id": "sensitive:main",
       "policy": {
         "identity": "did:fluree:alice",
-        "policy-class": ["ex:EmployeePolicy"],
+        "policy-class": ["http://example.org/EmployeePolicy"],
         "default-allow": false
       }
     }

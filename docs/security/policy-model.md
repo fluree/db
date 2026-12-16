@@ -302,7 +302,7 @@ Identities tag themselves with `f:policyClass`:
 }
 ```
 
-When `opts.identity = "ex:aliceIdentity"`, every `f:AccessPolicy` whose `@type` includes `ex:CorpPolicy` is loaded for the request — no per-request policy listing needed. Stored policies are versioned, time-travelable, branchable, and consistent across all callers.
+When `opts.identity = "http://example.org/aliceIdentity"`, every `f:AccessPolicy` whose `@type` includes `ex:CorpPolicy` is loaded for the request — no per-request policy listing needed. Stored policies are versioned, time-travelable, branchable, and consistent across all callers.
 
 ### Inline policies
 
@@ -340,7 +340,7 @@ Each request can supply these `opts` fields (JSON-LD form). Over SPARQL, the equ
 | `policy` | `fluree-policy` | Inline policy array (full JSON-LD). |
 | `default-allow` | `fluree-default-allow` | `true` / `false`. Fallback decision for flakes that no policy targets. |
 
-In JSON-LD `opts`, `identity` and `policy-class` may be compact IRIs whose prefix the request's `@context` defines, the way a SPARQL pragma's prefixed name expands against the query's `PREFIX` declarations. A header takes the IRI as written.
+Give `identity` and `policy-class` as full IRIs. `opts` and headers take them as written, and the request's `@context` does not apply to `opts`: a host puts the identity and classes it has verified there too, and they mean what it wrote whatever the request's context says. Only a SPARQL pragma's prefixed name expands, against the query's `PREFIX` declarations.
 
 When the server is configured with `data_auth_default_policy_class`, a verified bearer token's identity claim is auto-applied to `policy-values` and the configured class to `policy-class` — no client-side opts needed. See [Configuration](../operations/configuration.md) and [Authentication](authentication.md) for the bearer-token flow.
 
