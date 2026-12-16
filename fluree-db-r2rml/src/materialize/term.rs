@@ -12,6 +12,7 @@
 //!    avoiding per-row allocations.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use fluree_db_tabular::{Column, ColumnBatch};
 use fluree_vocab::UnresolvedDatatypeConstraint;
@@ -132,7 +133,7 @@ pub fn expand_template(
 ) -> R2rmlResult<String> {
     expand_with(template, |out, column| match values.get(column) {
         Some(Some(value)) => {
-            out.push_str(&iri_escape(value));
+            push_iri_escaped(out, value);
             Ok(())
         }
         Some(None) | None => Err(R2rmlError::Materialization(format!(
@@ -161,45 +162,37 @@ fn invalid_template(template: &str, error: &TemplateError) -> R2rmlError {
     R2rmlError::InvalidTemplate(format!("{template:?}: {error}"))
 }
 
-/// IRI-escape a string value for use in templates
-///
-/// Escapes characters that are not allowed in IRIs according to RFC 3987.
-fn iri_escape(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-
+/// Append `value` to `out`, IRI-escaped for use in a template: characters
+/// not allowed in IRIs according to RFC 3987 are percent-encoded.
+fn push_iri_escaped(out: &mut String, value: &str) {
     for c in value.chars() {
         match c {
             // Safe characters that don't need escaping
             'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '.' | '_' | '~' => {
-                result.push(c);
+                out.push(c);
             }
             // Sub-delims that are often allowed
             '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' => {
-                result.push(c);
+                out.push(c);
             }
             // Colon and @ are allowed in path segments
             ':' | '@' => {
-                result.push(c);
+                out.push(c);
             }
-            // Encode space as %20
-            ' ' => {
-                result.push_str("%20");
-            }
-            // Percent-encode other characters
+            // Percent-encode other characters (a space as %20)
             _ => {
-                for byte in c.to_string().as_bytes() {
-                    result.push_str(&format!("%{byte:02X}"));
+                for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                    // Writing to a `String` cannot fail.
+                    let _ = write!(out, "%{byte:02X}");
                 }
             }
         }
     }
-
-    result
 }
 
-/// Whether `iri_escape` always percent-encodes `c` (i.e. `c` can never appear
-/// literally inside an escaped template value). This is exactly the complement of
-/// the "safe" set in [`iri_escape`] — keep the two in sync.
+/// Whether [`push_iri_escaped`] always percent-encodes `c` (i.e. `c` can never
+/// appear literally inside an escaped template value). This is exactly the
+/// complement of its "safe" set — keep the two in sync.
 ///
 /// A "hard" delimiter (every char always-escaped) between placeholders is what
 /// makes [`reverse_subject_template`] unambiguous.
@@ -211,7 +204,7 @@ fn is_always_escaped(c: char) -> bool {
         | ':' | '@')
 }
 
-/// Whether `c` never appears in the output of [`iri_escape`]: it is always
+/// Whether `c` never appears in the output of [`push_iri_escaped`]: it is always
 /// percent-encoded, and it is not `%`, which starts every encoding the escape
 /// writes. A template's literal text holding one between two placeholders
 /// marks exactly where the first value's encoding ends.
@@ -247,7 +240,7 @@ pub fn template_is_injective(template: &str) -> bool {
     true
 }
 
-/// Percent-decode a value produced by [`iri_escape`] back to its raw bytes.
+/// Percent-decode a value produced by [`push_iri_escaped`] back to its raw bytes.
 /// Inverse of the `%XX` encoding; returns `None` on a malformed escape or on
 /// bytes that are not valid UTF-8.
 fn percent_decode(s: &str) -> Option<String> {
@@ -273,7 +266,7 @@ fn percent_decode(s: &str) -> Option<String> {
 
 /// Reverse a subject template against a concrete IRI, recovering the raw column
 /// value for each `{placeholder}`. This is the inverse of [`expand_template`] +
-/// [`iri_escape`]: `("http://ex/store/{store_key}", "http://ex/store/5")` yields
+/// [`push_iri_escaped`]: `("http://ex/store/{store_key}", "http://ex/store/5")` yields
 /// `[("store_key", "5")]`.
 ///
 /// Returns `None` — and the caller falls back to a full scan, which is always
@@ -285,14 +278,15 @@ pub fn reverse_subject_template(template: &str, iri: &str) -> Option<Vec<(String
 }
 
 /// The inverse of a template's expansion ([`expand_template`] +
-/// [`iri_escape`]), for a template whose shape is *unambiguously* reversible.
+/// [`push_iri_escaped`]), for a template whose shape is *unambiguously* reversible.
 ///
 /// Reversal is unambiguous only when every placeholder is either the final
 /// token at end-of-template, or is followed by a literal separator whose first
-/// character is always percent-encoded by `iri_escape` (a "hard" delimiter that
-/// can never appear literally inside an encoded value). This admits the common
-/// `.../{key}` and `.../{a}/{b}` shapes and rejects ambiguous ones like
-/// `.../{a};{b}` (`;` is not escaped) or `.../{a}{b}` (adjacent placeholders).
+/// character is always percent-encoded by `push_iri_escaped` (a "hard"
+/// delimiter that can never appear literally inside an encoded value). This
+/// admits the common `.../{key}` and `.../{a}/{b}` shapes and rejects ambiguous
+/// ones like `.../{a};{b}` (`;` is not escaped) or `.../{a}{b}` (adjacent
+/// placeholders).
 ///
 /// Building one decides the template once, and [`Self::reverse`] then decides
 /// each IRI. The split is what lets a caller conclude anything from an IRI that
@@ -348,9 +342,9 @@ impl TemplateReverser {
                 // is always-escaped yet also introduces every `%XX` byte
                 // *inside* an encoded value, so a `%`-led separator (e.g. `%20`)
                 // can match a false boundary within a value. `%` is the only
-                // always-escaped char in `iri_escape`'s output, so excluding it
-                // fully closes the hole (such templates fall back to a full
-                // scan — correct, just unpruned).
+                // always-escaped char in `push_iri_escaped`'s output, so
+                // excluding it fully closes the hole (such templates fall back
+                // to a full scan — correct, just unpruned).
                 return None;
             }
         }
@@ -823,16 +817,46 @@ pub fn expand_template_from_batch(
     // placeholder expands positionally, so a value holding another
     // placeholder's text is never expanded again.
     expand_with(template, |out, column| {
-        match column_value_as_string(batch, column, row_idx) {
-            Some(value) => {
-                out.push_str(&iri_escape(&value));
-                Ok(())
-            }
-            None => Err(R2rmlError::Materialization(format!(
+        if push_column_escaped(out, batch, column, row_idx) {
+            Ok(())
+        } else {
+            Err(R2rmlError::Materialization(format!(
                 "Column '{column}' is null or not found at row {row_idx}, cannot expand template"
-            ))),
+            )))
         }
     })
+}
+
+/// Append a column's value at `row_idx`, as [`column_value_as_string`] reads it
+/// and escaped ([`push_iri_escaped`]), to `out`. Returns `false`, appending
+/// nothing, when the column is not found or the value is null.
+fn push_column_escaped(
+    out: &mut String,
+    batch: &ColumnBatch,
+    column: &str,
+    row_idx: usize,
+) -> bool {
+    let Some(col) = batch.column_by_name(column) else {
+        return false;
+    };
+    match col {
+        // An integer's digits and sign need no escaping: write them in place.
+        Column::Int32(v) => {
+            let cell = v.get(row_idx).and_then(|v| *v);
+            cell.is_some_and(|n| write!(out, "{n}").is_ok())
+        }
+        Column::Int64(v) => {
+            let cell = v.get(row_idx).and_then(|v| *v);
+            cell.is_some_and(|n| write!(out, "{n}").is_ok())
+        }
+        Column::String(v) => {
+            let cell = v.get(row_idx).and_then(Option::as_deref);
+            cell.map(|value| push_iri_escaped(out, value)).is_some()
+        }
+        _ => column_to_string(col, row_idx)
+            .map(|value| push_iri_escaped(out, &value))
+            .is_some(),
+    }
 }
 
 /// Materialize a subject term from a SubjectMap and a ColumnBatch row
@@ -1078,6 +1102,13 @@ pub fn fill_join_key_from_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`push_iri_escaped`] into a new string.
+    fn iri_escape(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        push_iri_escaped(&mut out, value);
+        out
+    }
 
     /// A timestamp renders on its own day, before 1970 too, and keeps the
     /// sign of its fraction: the microsecond a nanosecond reader rounds
@@ -1338,6 +1369,103 @@ mod tests {
         // Row 2: name is null - should error
         let result = expand_template_from_batch("http://example.org/{name}", &batch, 2);
         assert!(result.is_err());
+    }
+
+    /// A cell expands to its escaped text ([`column_value_as_string`],
+    /// [`iri_escape`]) whatever its column's type, and a NULL or absent one to no
+    /// term, with nothing of it written.
+    #[test]
+    fn a_template_expands_each_column_type_to_its_escaped_text() {
+        let text = [
+            "plain",
+            "",
+            "a/b",
+            "100%",
+            "x y",
+            "\u{e9}\u{65e5}",
+            "(a+b)=c;d@e:f!",
+            "\"<>\"",
+        ];
+        let columns = vec![
+            (
+                FieldType::Int32,
+                Column::Int32(vec![
+                    Some(i32::MIN),
+                    Some(-1),
+                    Some(0),
+                    Some(i32::MAX),
+                    None,
+                ]),
+            ),
+            (
+                FieldType::Int64,
+                Column::Int64(vec![
+                    Some(i64::MIN),
+                    Some(-42),
+                    Some(0),
+                    Some(i64::MAX),
+                    None,
+                ]),
+            ),
+            (
+                FieldType::String,
+                Column::String(
+                    text.iter()
+                        .map(|t| Some((*t).to_string()))
+                        .chain([None])
+                        .collect(),
+                ),
+            ),
+            (
+                FieldType::Boolean,
+                Column::Boolean(vec![Some(true), Some(false), None]),
+            ),
+            (
+                FieldType::Float64,
+                Column::Float64(vec![Some(-0.0), Some(1e21), Some(f64::NAN), None]),
+            ),
+            (
+                FieldType::Date,
+                Column::Date(vec![Some(-1), Some(19_000), None]),
+            ),
+            (
+                FieldType::Timestamp,
+                Column::Timestamp(vec![Some(-1), Some(1_700_000_000_000_001), None]),
+            ),
+            (
+                FieldType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Column::Decimal {
+                    values: vec![Some(-5), Some(4200), None],
+                    precision: 10,
+                    scale: 2,
+                },
+            ),
+        ];
+        for (field_type, column) in columns {
+            let rows = column.len();
+            let field = FieldInfo {
+                name: "c".to_string(),
+                field_type,
+                nullable: true,
+                field_id: 1,
+            };
+            let batch =
+                ColumnBatch::new(Arc::new(BatchSchema::new(vec![field])), vec![column]).unwrap();
+            for row in 0..rows {
+                let expanded = expand_template_from_batch("http://ex/{c}/x{c}", &batch, row);
+                match column_value_as_string(&batch, "c", row) {
+                    Some(value) => {
+                        let value = iri_escape(&value);
+                        assert_eq!(expanded.unwrap(), format!("http://ex/{value}/x{value}"));
+                    }
+                    None => assert!(expanded.is_err(), "row {row}"),
+                }
+                assert!(expand_template_from_batch("http://ex/{c}/{nope}", &batch, row).is_err());
+            }
+        }
     }
 
     #[test]
