@@ -3473,3 +3473,553 @@ async fn a_count_over_one_source_of_a_dataset_follows_that_sources_policy() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// What one read answered: how much of the source it showed (rows, a count,
+/// or the counts of its groups added up), or the status it was refused with.
+type Answer = Result<u64, u16>;
+
+/// The shapes a read of `?s ex:name ?n` takes in the policy-source tests,
+/// with the SPARQL and JSON-LD selection of each.
+const SHAPES: [(&str, &str, &str); 3] = [
+    ("rows", "?s ?n", r#"["?s", "?n"]"#),
+    ("count", "(COUNT(?s) AS ?c)", r#"["(count ?s)"]"#),
+    ("groups", "?t (COUNT(?s) AS ?c)", r#"["?t", "(count ?s)"]"#),
+];
+
+/// How much a formatted result shows for `shape`.
+fn shown(shape: &str, v: &Value) -> u64 {
+    let rows: Vec<Value> = v
+        .pointer("/results/bindings")
+        .or(Some(v))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    match shape {
+        "rows" => rows.len() as u64,
+        _ => rows
+            .iter()
+            .map(|row| {
+                let cell = match row {
+                    Value::Object(b) => b.get("c").and_then(|c| c.get("value")).cloned(),
+                    Value::Array(cells) => cells.last().cloned(),
+                    other => Some(other.clone()),
+                };
+                cell.as_ref().and_then(first_number).unwrap_or(0) as u64
+            })
+            .sum(),
+    }
+}
+
+/// The policy-source test's reads of `?s ex:name ?n`, with `GRAPH <scope>`
+/// around it when the read starts from another graph.
+fn policy_source_queries(shape: &str, scope: Option<&str>) -> (String, Value) {
+    let (_, sparql_select, jsonld_select) = SHAPES
+        .iter()
+        .find(|(s, _, _)| *s == shape)
+        .expect("a shape");
+    let mut body = "?s <http://example.org/name> ?n".to_string();
+    let mut pattern = json!({ "@id": "?s", "ex:name": "?n" });
+    if shape == "groups" {
+        body.push_str(" . ?s a ?t");
+        pattern["@type"] = json!("?t");
+    }
+    let group = if shape == "groups" {
+        " GROUP BY ?t"
+    } else {
+        ""
+    };
+    let (body, pattern) = match scope {
+        Some(scope) => (
+            format!("GRAPH <{scope}> {{ {body} }}"),
+            json!([["graph", scope, pattern]]),
+        ),
+        None => (body, pattern),
+    };
+    let mut jsonld = json!({
+        "@context": context(),
+        "select": serde_json::from_str::<Value>(jsonld_select).expect("selection"),
+        "where": pattern,
+    });
+    if shape == "groups" {
+        jsonld["group-by"] = json!(["?t"]);
+    }
+    (
+        format!("SELECT {sparql_select} WHERE {{ {body} }}{group}"),
+        jsonld,
+    )
+}
+
+/// Every entry point's answer to `shape` read from the view at `from`,
+/// through `GRAPH <scope>` when given, under the request options `opts`:
+/// the connection path in JSON-LD (formatted, tracked with the options in the
+/// body, and `query_connection`) and in SPARQL (with the options as
+/// connection options), and a view loaded by `db_with_policy` with those
+/// options; and, with no request options, the graph handle in SPARQL and
+/// JSON-LD, and a view loaded at `from`, raw and wrapped in its configured
+/// defaults, through its builder and `Fluree::query`.
+async fn policy_source_answers(
+    fluree: &fluree_db_api::Fluree,
+    from: &str,
+    scope: Option<&str>,
+    shape: &str,
+    opts: &Option<Value>,
+) -> Vec<(String, Answer)> {
+    let (sparql, mut jsonld) = policy_source_queries(shape, scope);
+    let status = |e: fluree_db_api::ApiError| e.status_code();
+    let mut out = Vec::new();
+    jsonld["from"] = json!(from);
+    if let Some(o) = opts {
+        jsonld["opts"] = o.clone();
+    }
+    let r = fluree
+        .query_from()
+        .jsonld(&jsonld)
+        .execute_formatted()
+        .await;
+    out.push((
+        "JSON-LD".into(),
+        r.map(|v| shown(shape, &v)).map_err(status),
+    ));
+    let r = fluree.query_from().jsonld(&jsonld).execute_tracked().await;
+    out.push((
+        "JSON-LD tracked".into(),
+        r.map(|t| shown(shape, &t.result)).map_err(|e| e.status),
+    ));
+    let from_clause = sparql.replacen(" WHERE ", &format!(" FROM <{from}> WHERE "), 1);
+    let mut b = fluree.query_from().sparql(&from_clause);
+    if let Some(o) = opts {
+        b = b.connection_opts(
+            fluree_db_api::GovernanceOptions::from_json(&json!({ "opts": o }))
+                .expect("governance options"),
+        );
+    }
+    let r = b.execute_formatted().await;
+    out.push((
+        "SPARQL FROM".into(),
+        r.map(|v| shown(shape, &v)).map_err(status),
+    ));
+    // A result's terms decode against any snapshot here: its counts are
+    // literals and its group keys IRIs.
+    let decoder = fluree.ledger(NATIVE).await.expect("ledger").snapshot;
+    let r = fluree.query_connection(&jsonld).await;
+    out.push((
+        "query_connection".into(),
+        r.map_err(status).and_then(|r| {
+            r.to_jsonld(&decoder)
+                .map(|v| shown(shape, &v))
+                .map_err(|_| 500)
+        }),
+    ));
+    let governance = fluree_db_api::GovernanceOptions::from_json(
+        &json!({ "opts": opts.clone().unwrap_or_else(|| json!({})) }),
+    )
+    .expect("governance options");
+    match fluree.db_with_policy(from, &governance).await {
+        Ok(view) => {
+            let r = view.query(fluree).sparql(&sparql).execute_formatted().await;
+            out.push((
+                "db_with_policy view".into(),
+                r.map(|v| shown(shape, &v)).map_err(status),
+            ));
+        }
+        Err(e) => out.push(("db_with_policy view".into(), Err(e.status_code()))),
+    }
+    if opts.is_some() {
+        return out;
+    }
+    let r = fluree
+        .graph(from)
+        .query()
+        .sparql(&sparql)
+        .execute_formatted()
+        .await;
+    out.push((
+        "graph().query()".into(),
+        r.map(|v| shown(shape, &v)).map_err(status),
+    ));
+    let mut handle_jsonld = jsonld.clone();
+    handle_jsonld
+        .as_object_mut()
+        .expect("a query object")
+        .remove("from");
+    let r = fluree
+        .graph(from)
+        .query()
+        .jsonld(&handle_jsonld)
+        .execute_formatted()
+        .await;
+    out.push((
+        "graph().query() JSON-LD".into(),
+        r.map(|v| shown(shape, &v)).map_err(status),
+    ));
+    let raw = match fluree.db_or_graph_source(from).await {
+        Ok(view) => view,
+        Err(e) => {
+            out.push(("db_or_graph_source".into(), Err(e.status_code())));
+            return out;
+        }
+    };
+    let wrapped = fluree
+        .wrap_policy_defaults(raw.clone())
+        .await
+        .expect("wrap in defaults");
+    for (label, view) in [("raw view", &raw), ("wrapped view", &wrapped)] {
+        let r = view.query(fluree).sparql(&sparql).execute_formatted().await;
+        out.push((
+            format!("{label} builder"),
+            r.map(|v| shown(shape, &v)).map_err(status),
+        ));
+        let r = view.query(fluree).jsonld(&jsonld).execute_tracked().await;
+        out.push((
+            format!("{label} tracked"),
+            r.map(|t| shown(shape, &t.result)).map_err(|e| e.status),
+        ));
+        if shape == "rows" {
+            let r = fluree.query(view, sparql.as_str()).await;
+            out.push((
+                format!("{label} Fluree::query"),
+                r.map(|r| r.row_count() as u64).map_err(status),
+            ));
+        }
+    }
+    out
+}
+
+/// A view's policy source names what the view reads. A source is read under
+/// its own policy only from a view of its own data, so a read that starts from
+/// any other graph never shows more of the source than the source's own read
+/// under the same request: rows, a count, or the counts of its groups, on
+/// every entry point. Governed sources (a model policy, a default-deny source,
+/// a model that permits no override) under request options that their own
+/// view accepts, refuses or answers in part, and an ungoverned source under a
+/// policy class with no default-allow, which denies everything; the class
+/// exists, does not, or names a namespace the ledger has never seen. The
+/// source's own reads, and the other graphs' reads of their own data, keep
+/// answering.
+#[tokio::test]
+async fn a_views_policy_source_names_what_the_view_reads() {
+    let fluree = setup().await;
+    let mut sources: Vec<&str> = graph_governed_sources(&fluree).await;
+    fluree
+        .create_r2rml_graph_source(
+            R2rmlCreateConfig::new_direct("default-deny", table_location(), PEOPLE_R2RML)
+                .with_mapping_media_type("text/turtle")
+                .with_default_allow(false),
+        )
+        .await
+        .expect("default-deny source");
+    sources.push("default-deny:main");
+    let (_, override_none) = override_variants()
+        .into_iter()
+        .find(|(label, _)| *label == "OverrideNone")
+        .expect("OverrideNone");
+    override_model(&fluree, "locked-model:main", override_none.as_deref()).await;
+    fluree
+        .create_r2rml_graph_source(
+            R2rmlCreateConfig::new_direct("locked", table_location(), PEOPLE_R2RML)
+                .with_mapping_media_type("text/turtle")
+                .with_model("locked-model:main"),
+        )
+        .await
+        .expect("locked source");
+    sources.push("locked:main");
+
+    let requests: Vec<(&str, Option<Value>)> = vec![
+        ("none", None),
+        ("default-allow true", Some(json!({ "default-allow": true }))),
+        (
+            "default-allow false",
+            Some(json!({ "default-allow": false })),
+        ),
+        // An identity with no default-allow gets nothing from a governed source.
+        ("identity", Some(json!({ "identity": "did:example:known" }))),
+        (
+            "identity + default-allow true",
+            Some(json!({ "identity": "did:example:known", "default-allow": true })),
+        ),
+        (
+            "policy class + default-allow true",
+            Some(json!({
+                "policy-class": ["http://www.w3.org/2000/01/rdf-schema#Class"],
+                "default-allow": true,
+            })),
+        ),
+    ];
+    let mut cases: Vec<(&str, Vec<(&str, Option<Value>)>)> =
+        sources.iter().map(|&s| (s, requests.clone())).collect();
+    // An ungoverned source under a policy class and no default-allow.
+    cases.push((
+        GS,
+        [
+            "http://www.w3.org/2000/01/rdf-schema#Class",
+            "http://example.org/NoSuchPolicyClass",
+            "urn:never-seen:namespace/PolicyClass",
+        ]
+        .into_iter()
+        .map(|class| ("policy class", Some(json!({ "policy-class": [class] }))))
+        .collect(),
+    ));
+
+    let mut wrong = Vec::new();
+    // The ungoverned control: every entry point reads its five rows.
+    for (entry, answer) in policy_source_answers(&fluree, GS, None, "rows", &None).await {
+        if answer != Ok(5) {
+            wrong.push(format!("{GS} control {entry}: {answer:?}, want 5"));
+        }
+    }
+    for (source, requests) in &cases {
+        // The source's other graphs, another source's data and other graph,
+        // and a ledger's data and other graph: none of them is the source's
+        // own data.
+        let other = if *source == GS {
+            "graph-governed:main"
+        } else {
+            GS
+        };
+        let others = [
+            format!("{source}#txn-meta"),
+            format!("{source}#config"),
+            other.to_string(),
+            format!("{other}#txn-meta"),
+            NATIVE.to_string(),
+            format!("{NATIVE}#txn-meta"),
+        ];
+        for (label, opts) in requests {
+            for (shape, _, _) in SHAPES {
+                let own = policy_source_answers(&fluree, source, None, shape, opts).await;
+                // What the source shows its own reader, on the connection path.
+                let limit = own
+                    .iter()
+                    .filter(|(entry, _)| {
+                        !entry.contains("raw view")
+                            && !entry.contains("wrapped view")
+                            && !entry.contains("graph()")
+                    })
+                    .filter_map(|(_, a)| a.as_ref().ok().copied())
+                    .max()
+                    .unwrap_or(0);
+                if opts.is_none() && own.iter().any(|(_, a)| a.is_err()) {
+                    wrong.push(format!("{source} {shape}: its own read failed: {own:?}"));
+                }
+                for from in &others {
+                    let via = policy_source_answers(&fluree, from, Some(source), shape, opts).await;
+                    for (entry, answer) in via {
+                        if matches!(answer, Ok(n) if n > limit) {
+                            wrong.push(format!(
+                                "{source} [{label}] {shape} from {from} {entry}: {answer:?}, \
+                                 its own read shows {limit}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // The other graphs' reads of their own data keep answering.
+        for from in [format!("{source}#txn-meta"), format!("{source}#config")] {
+            let q = json!({
+                "@context": context(), "from": from,
+                "select": ["?s", "?p", "?o"], "where": { "@id": "?s", "?p": "?o" },
+            });
+            if let Err(e) = fluree.query_from().jsonld(&q).execute_formatted().await {
+                wrong.push(format!("{from} read of its own data: {e}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A read that starts from one graph and names a source the dataset does not
+/// hold is answered the same whether the dataset is another source's data, a
+/// ledger's data, or a graph kept beside either: refused with the same error,
+/// or the same rows. JSON-LD (formatted, and tracked with options in the body)
+/// and SPARQL with connection options.
+#[tokio::test]
+async fn a_source_outside_the_dataset_is_answered_alike_from_every_graph() {
+    let fluree = setup().await;
+    let governed = graph_governed_sources(&fluree).await;
+    let identity = Some(json!({ "identity": "did:example:known", "default-allow": true }));
+    let mut wrong = Vec::new();
+    for source in governed {
+        for other in [GS, NATIVE] {
+            for opts in [None, identity.clone()] {
+                for (shape, _, _) in SHAPES {
+                    let own =
+                        policy_source_answers(&fluree, other, Some(source), shape, &opts).await;
+                    let kept = format!("{other}#txn-meta");
+                    let beside =
+                        policy_source_answers(&fluree, &kept, Some(source), shape, &opts).await;
+                    for ((entry, a), (_, b)) in own.iter().zip(&beside) {
+                        if a != b {
+                            wrong.push(format!(
+                                "{source} {shape} {entry} [{opts:?}]: from {other} {a:?}, \
+                                 from {kept} {b:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A query asks the nameservice whether a graph name is a graph source once,
+/// however many rows bind its graph variable to that name and however many of
+/// its readers ask (the graph operator, the SQL lane, the fused aggregate):
+/// the provider keeps each answer for the query. The names are ones a graph source could have
+/// (a ledger id); a name that cannot be one is never asked about.
+#[tokio::test]
+async fn a_query_asks_once_whether_a_graph_name_is_a_source() {
+    use recording_ns::{Asked, RecordingLookups};
+    allow_local_table();
+    let storage = fluree_db_core::MemoryStorage::new();
+    let ns = std::sync::Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let writer = FlureeBuilder::memory().build_with(
+        storage.clone(),
+        fluree_db_api::NameServiceMode::ReadWrite(ns.clone()),
+    );
+    let ledger = writer.create_ledger("asked:main").await.expect("ledger");
+    let docs: Vec<Value> = (0..20)
+        .map(|i| {
+            json!({
+                "@id": format!("http://example.org/doc/{i}"),
+                "http://example.org/one": { "@id": "urn:one" },
+                "http://example.org/two": { "@id": format!("urn:two{}", i % 2) },
+            })
+        })
+        .collect();
+    writer
+        .insert(ledger, &json!({ "@graph": docs }))
+        .await
+        .expect("seed");
+    let recording = std::sync::Arc::new(RecordingLookups::new(ns));
+    let reader = FlureeBuilder::memory().build_with(
+        storage,
+        fluree_db_api::NameServiceMode::ReadOnly(recording.clone()),
+    );
+    let view = reader.db("asked:main").await.expect("view");
+    let mut wrong = Vec::new();
+    let bound = |predicate: &str| {
+        format!(
+            "SELECT ?d WHERE {{ ?d <http://example.org/{predicate}> ?g \
+             OPTIONAL {{ GRAPH ?g {{ ?s <http://example.org/name> ?n }} }} }}"
+        )
+    };
+    let constant = "GRAPH <urn:unknown> { ?s <http://example.org/name> ?n }";
+    for (label, names, sparql) in [
+        ("one name, 20 rows", 1, bound("one")),
+        ("two names, 20 rows", 2, bound("two")),
+        ("a constant", 1, format!("SELECT ?s WHERE {{ {constant} }}")),
+        (
+            "a constant, counted",
+            1,
+            format!("SELECT (COUNT(?s) AS ?c) WHERE {{ {constant} }}"),
+        ),
+    ] {
+        let before = recording.asked().len();
+        view.query(&reader)
+            .sparql(&sparql)
+            .execute_formatted()
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let asked: Vec<String> = recording.asked()[before..]
+            .iter()
+            .filter(|(kind, _)| *kind == Asked::GraphSource)
+            .map(|(_, id)| id.clone())
+            .collect();
+        if asked.len() != names {
+            wrong.push(format!("{label}: {names} names, asked {asked:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An aggregate over a source the query's dataset does not name answers as
+/// its rows do: nothing, whatever graph the dataset's default graph is (a
+/// ledger, another source, or a graph kept beside either) and whether or not
+/// any policy governs the source. JSON-LD is refused with the remedy and
+/// SPARQL answers nothing, for a `COUNT` and for a `GROUP BY` that projects
+/// its key, on Iceberg and SQL sources, with no request options and with an
+/// identity and default-allow. The fused aggregate never folds such a source:
+/// its routing stamp is checked on every read.
+#[tokio::test]
+async fn an_aggregate_over_a_source_outside_the_dataset_answers_as_its_rows() {
+    const FUSED: &str = "fused_r2rml_aggregate";
+    let fluree = setup().await;
+    let governed = graph_governed_sources(&fluree).await;
+    let mut unnamed: Vec<&str> = virtual_sources(GS);
+    unnamed.extend(governed.iter().copied());
+    let (store, _guard) = span_capture::init_test_tracing();
+    let callers = [
+        ("no options", None),
+        (
+            "identity + default-allow",
+            Some(json!({ "identity": "did:example:known", "default-allow": true })),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut folded_anywhere = false;
+    for &b in &unnamed {
+        let other_source = if b == GS { governed[0] } else { GS };
+        let defaults = [
+            NATIVE.to_string(),
+            format!("{NATIVE}#txn-meta"),
+            format!("{NATIVE}#config"),
+            other_source.to_string(),
+            format!("{other_source}#txn-meta"),
+            format!("{b}#txn-meta"),
+        ];
+        for a in &defaults {
+            for (caller, opts) in &callers {
+                for shape in ["count", "groups"] {
+                    let (sparql, mut jsonld) = policy_source_queries(shape, Some(b));
+                    jsonld["from"] = json!(a);
+                    if let Some(o) = opts {
+                        jsonld["opts"] = o.clone();
+                    }
+                    let sparql = sparql.replacen(" WHERE ", &format!(" FROM <{a}> WHERE "), 1);
+                    let mut sparql_query = fluree.query_from().sparql(&sparql);
+                    if let Some(o) = opts {
+                        sparql_query = sparql_query.connection_opts(
+                            fluree_db_api::GovernanceOptions::from_json(&json!({ "opts": o }))
+                                .expect("governance options"),
+                        );
+                    }
+                    let label = format!("{shape} of {b} from {a} [{caller}]");
+
+                    let before = store.find_events("fast-path outcome").len();
+                    let answer = fluree.query_from().jsonld(&jsonld).execute_tracked().await;
+                    let lanes = fused_lanes(&store, FUSED, before);
+                    folded_anywhere |= lanes.iter().any(|l| l == "proceed");
+                    match answer {
+                        Err(e) if e.status == 400 && e.error.contains("from-named") => {}
+                        other => wrong.push(format!(
+                            "{label} JSON-LD [{lanes:?}]: {:?}",
+                            other.map(|t| t.result).map_err(|e| e.error)
+                        )),
+                    }
+
+                    let before = store.find_events("fast-path outcome").len();
+                    let answer = sparql_query.execute_formatted().await;
+                    let lanes = fused_lanes(&store, FUSED, before);
+                    folded_anywhere |= lanes.iter().any(|l| l == "proceed");
+                    match answer {
+                        Ok(v) if shown(shape, &v) == 0 => {}
+                        other => wrong.push(format!("{label} SPARQL [{lanes:?}]: {other:?}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(!folded_anywhere, "a fold read a source outside the dataset");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The fused-aggregate outcomes stamped since event `from`.
+fn fused_lanes(store: &span_capture::SpanStore, site: &str, from: usize) -> Vec<String> {
+    store.find_events("fast-path outcome")[from..]
+        .iter()
+        .filter(|e| e.fields.get("site").map(String::as_str) == Some(site))
+        .filter_map(|e| e.fields.get("outcome").cloned())
+        .collect()
+}

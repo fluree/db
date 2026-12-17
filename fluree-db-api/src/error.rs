@@ -1470,13 +1470,24 @@ mod tests {
             .into_iter()
             .map(|(error, _, _)| error)
             .chain(forms);
+        let mut flattened: Vec<String> = Vec::new();
         for original in originals {
             let handed = original.handed_on();
             assert_eq!(handed.status_code(), original.status_code(), "{original:?}");
             assert_eq!(handed.to_string(), original.to_string(), "{original:?}");
-            let flattened = matches!(handed, ApiError::Http { .. })
+            let rebuilt_as_http = matches!(handed, ApiError::Http { .. })
                 && !matches!(original, ApiError::Http { .. });
-            if !flattened {
+            if rebuilt_as_http {
+                let variant = format!("{original:?}");
+                let variant = variant
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                if !flattened.contains(&variant) {
+                    flattened.push(variant);
+                }
+            } else {
                 assert_eq!(handed.error_type(), original.error_type(), "{original:?}");
             }
             assert_eq!(
@@ -1496,12 +1507,72 @@ mod tests {
                 "{original:?}"
             );
         }
+        // The variants handed on as `Http`, keeping only status and message.
+        // Each is one whose payload is not plain data; a variant that keeps
+        // its variant today and stops doing so (losing its `@type`) shows up
+        // here.
+        flattened.sort();
+        assert_eq!(
+            flattened,
+            flattened_variants(),
+            "the variants handed on as Http"
+        );
         // Any other kind is handed on as `Http`, with its status and message.
         let original = ApiError::invalid_query("no such thing");
         let handed = original.handed_on();
         assert!(matches!(handed, ApiError::Http { .. }), "{handed:?}");
         assert_eq!(handed.status_code(), original.status_code());
         assert_eq!(handed.to_string(), original.to_string());
+    }
+
+    /// The `ApiError` variants `handed_on` rebuilds as `Http` (in at least one
+    /// of their forms), sorted.
+    fn flattened_variants() -> Vec<&'static str> {
+        #[allow(unused_mut)]
+        let mut variants = vec![
+            "AwaitTNotReached",
+            "Batch",
+            "Bm25Builder",
+            "Bm25Serialize",
+            "Builder",
+            "CatalogCredentialsNotVended",
+            "CommitContention",
+            "Connection",
+            "Core",
+            "CrossLedger",
+            "Cypher",
+            "CypherLower",
+            "CypherUpdateLower",
+            "Format",
+            "Indexer",
+            "InvalidLedgerId",
+            "Json",
+            "Ledger",
+            "MaterializeMemoryBudget",
+            "MaterializePartial",
+            "NameService",
+            "Novelty",
+            "NoveltyDeferred",
+            "Parse",
+            "Policy",
+            "PolicyOverrideRefused",
+            "Query",
+            "ReasoningIndexNotReady",
+            "ReindexConflict",
+            "Sparql",
+            "SparqlLower",
+            "StorageAccessDenied",
+            "Transact",
+            "Turtle",
+        ];
+        #[cfg(feature = "credential")]
+        variants.push("Credential");
+        #[cfg(feature = "iceberg")]
+        variants.extend(["GraphSourceInput", "Iceberg"]);
+        #[cfg(feature = "vector")]
+        variants.push("Vector");
+        variants.sort_unstable();
+        variants
     }
 
     /// Distinct `ApiError` variants `every_variant` must cover. Adding a

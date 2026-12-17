@@ -1855,6 +1855,25 @@ async fn resolve_historical_by_value(view: &mut GraphDb) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A result formatted over an id that names neither a ledger nor a graph
+    /// source gets the ledger's own not-found, as every other resolver of a
+    /// missing id answers.
+    #[tokio::test]
+    async fn a_formatting_view_of_a_missing_id_keeps_the_ledgers_not_found() {
+        let fluree = crate::FlureeBuilder::memory().build_memory();
+        let source = crate::dataset::GraphSource::parse("nope:main").expect("an address");
+        let Err(e) = fluree.formatting_view(&source).await else {
+            panic!("no ledger or graph source is named nope");
+        };
+        assert!(
+            matches!(
+                e,
+                ApiError::Ledger(fluree_db_ledger::LedgerError::NotFound(_))
+            ),
+            "{e:?}"
+        );
+    }
+
     use super::*;
     use crate::FlureeBuilder;
 
