@@ -505,6 +505,16 @@ impl BinaryCursor {
                             ColumnBatch::empty()
                         };
 
+                        // Row-level filter, before any replay. It tests only what
+                        // identifies a fact, which is also what replay matches rows to
+                        // history on, so filtering both sides first leaves the rows that
+                        // filtering the replayed leaflet would. Replay hashes every row
+                        // it is given: without this, a point read below the index `t`
+                        // hashes a whole leaflet to return one row.
+                        if !self.filter.is_empty() && !batch.is_empty() {
+                            batch = filter_batch(&self.filter, &batch, self.order);
+                        }
+
                         // Time-travel replay: if to_t < index_t, reconstruct leaflet state
                         // at to_t using the history sidecar.
                         if self.need_replay() {
@@ -514,22 +524,21 @@ impl BinaryCursor {
                             let needs_leaflet_replay = entry.history_max_t > to_t_u32
                                 || batch_has_rows_above_t(&batch, to_t_u32);
 
-                            if needs_leaflet_replay && entry.history_len > 0 {
-                                let history = leaf
-                                    .handle
-                                    .load_sidecar_segment(self.current_leaflet_idx - 1)?;
-                                // An encoded sidecar segment can contain no
-                                // events. Base assertions newer than `to_t`
-                                // still need to be undone in that case.
+                            if needs_leaflet_replay {
+                                // An encoded sidecar segment can contain no events, and a
+                                // leaflet can have no segment. Base assertions newer than
+                                // `to_t` still need to be undone in either case.
+                                let mut history = if entry.history_len > 0 {
+                                    leaf.handle
+                                        .load_sidecar_segment(self.current_leaflet_idx - 1)?
+                                } else {
+                                    Vec::new()
+                                };
+                                if !self.filter.is_empty() {
+                                    history.retain(|e| self.filter.matches_event(e));
+                                }
                                 if let Some(replayed) =
                                     replay_leaflet(&batch, &history, self.to_t, self.order)
-                                {
-                                    batch = replayed;
-                                }
-                            } else if needs_leaflet_replay {
-                                // No sidecar but base rows have t > to_t: filter them out.
-                                if let Some(replayed) =
-                                    replay_leaflet(&batch, &[], self.to_t, self.order)
                                 {
                                     batch = replayed;
                                 }
@@ -544,13 +553,6 @@ impl BinaryCursor {
                             self.current_leaf = Some(leaf);
                             return Err(err);
                         }
-                    };
-
-                    // Apply row-level filter.
-                    let batch = if self.filter.is_empty() || batch.is_empty() {
-                        batch
-                    } else {
-                        filter_batch(&self.filter, &batch, self.order)
                     };
 
                     // Apply overlay merge if we have overlay ops.
