@@ -266,10 +266,12 @@ fn iri_lane_ran(report: &JsonValue) -> bool {
     report.to_string().contains("values_iri_lane")
 }
 
-/// Over a dataset spanning ledgers the rows reaching the VALUES carry their
-/// IRIs, which the id lane cannot key; the IRI lane keys them, one lookup per
-/// row instead of a comparison with every value row. The same query over one
-/// ledger keys by id and never builds it.
+/// Over a default graph merging ledgers the rows reaching the VALUES carry
+/// their IRIs, which the id lane cannot key; the IRI lane keys them, one
+/// lookup per row instead of a comparison with every value row. The same
+/// query over one ledger keys by id and never builds it, and so does a
+/// default graph of one ledger beside another ledger's named graph, whose
+/// rows are that ledger's own terms (#2549).
 #[tokio::test]
 async fn values_join_over_rows_from_a_dataset_spanning_ledgers_keys_by_iri() {
     assert_index_defaults();
@@ -277,8 +279,8 @@ async fn values_join_over_rows_from_a_dataset_spanning_ledgers_keys_by_iri() {
     seed(&fluree).await;
     let expected = linked_to_values();
 
-    let spanning = values_query(&format!("FROM <{CASES}> FROM NAMED <{LABELS}>"));
-    let spanning_jsonld = values_jsonld(json!({"from": CASES, "fromNamed": [LABELS]}));
+    let spanning = values_query(&format!("FROM <{CASES}> FROM <{LABELS}>"));
+    let spanning_jsonld = values_jsonld(json!({"from": [CASES, LABELS]}));
     for query in [Query::Sparql(&spanning), Query::JsonLd(&spanning_jsonld)] {
         let (rows, report) = run(&fluree, &query).await;
         assert_eq!(rows, expected, "{query:?}");
@@ -287,7 +289,14 @@ async fn values_join_over_rows_from_a_dataset_spanning_ledgers_keys_by_iri() {
 
     let single = values_query(&format!("FROM <{CASES}>"));
     let single_jsonld = values_jsonld(json!({"from": CASES}));
-    for query in [Query::Sparql(&single), Query::JsonLd(&single_jsonld)] {
+    let beside = values_query(&format!("FROM <{CASES}> FROM NAMED <{LABELS}>"));
+    let beside_jsonld = values_jsonld(json!({"from": CASES, "fromNamed": [LABELS]}));
+    for query in [
+        Query::Sparql(&single),
+        Query::JsonLd(&single_jsonld),
+        Query::Sparql(&beside),
+        Query::JsonLd(&beside_jsonld),
+    ] {
         let (rows, report) = run(&fluree, &query).await;
         assert_eq!(rows, expected, "{query:?}");
         assert!(!iri_lane_ran(&report), "{query:?}: {report:#}");

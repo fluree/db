@@ -1282,7 +1282,7 @@ impl SqlBlockSource {
                     tracing::debug!(var = ?seed.var, "sql pushdown: unbound outer value, no key set");
                     return Ok(vec![None]);
                 }
-                let materialized = if matches!(b, Binding::EncodedLit { .. }) {
+                let materialized = if b.is_encoded() {
                     crate::group_aggregate::materialize_encoded(b, gv.as_ref())?
                 } else {
                     b.clone()
@@ -1500,8 +1500,11 @@ impl SqlBlockSource {
                 filter_then_fill(batch, residuals, outer, ctx)?
             };
             let Some(batch) = kept else { continue };
+            // The block's rows hold the outer rows' values, and its own terms
+            // coded in the primary's ledger: a scope that holds the primary's
+            // own terms takes them as they are.
             let stamp_ledger_id = match ctx.dataset {
-                Some(ds) if ds.spans_multiple_ledgers() => ds
+                Some(ds) if ds.spans_multiple_ledgers() && !ctx.holds_primary_terms() => ds
                     .named_graph(self.graph_iri.as_ref())
                     .map(|g| Arc::clone(&g.ledger_id)),
                 _ => None,
@@ -1521,6 +1524,17 @@ impl SqlBlockSource {
 /// outer ledger value joins the block's raw IRI; anything else uses the
 /// engine's normalized key.
 fn join_key(b: &Binding, ctx: &ExecutionContext<'_>) -> Result<GroupKeyOwned> {
+    // An outer row read through the store binds an IRI by its id: key it by
+    // the IRI it names, as the block's own rows are keyed.
+    let decoded;
+    let b = if matches!(b, Binding::EncodedSid { .. } | Binding::EncodedPid { .. }) {
+        decoded = ctx
+            .with_term_view(|gv| crate::group_aggregate::materialize_encoded(b, Some(gv)))
+            .transpose()?;
+        decoded.as_ref().unwrap_or(b)
+    } else {
+        b
+    };
     match terms::iri_of_binding(b, Some(ctx.active_snapshot)) {
         Some(iri) => Ok(GroupKeyOwned::MaterializedSid(0, iri.into())),
         None => {

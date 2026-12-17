@@ -824,20 +824,10 @@ impl Fluree {
 
         reject_reasoning_in_history_mode(history_mode, executable).map_err(ApiError::query)?;
 
-        // Binary scans rely on a ledger-specific binary index store. For datasets that span
-        // multiple ledgers, using only the primary view's store will silently drop results.
-        //
-        // In multi-ledger mode we disable binary scans (and associated provider maps) so
-        // execution falls back to per-snapshot range scans which are correctly ledger-scoped.
-        let primary_ledger_id: &str = primary.ledger_id.as_ref();
-        let is_single_ledger_dataset = dataset
-            .default
-            .iter()
-            .all(|v| v.ledger_id.as_ref() == primary_ledger_id)
-            && dataset
-                .named
-                .values()
-                .all(|v| v.ledger_id.as_ref() == primary_ledger_id);
+        // The primary's binary index serves the scopes that read the primary
+        // ledger alone (`DatasetIndex::of`); the geo search, whose rewrite
+        // reaches every scope, runs only over a dataset of one ledger.
+        let is_single_ledger_dataset = dataset_is_one_ledger(dataset, primary);
         reject_rdf_lists_beyond_one_snapshot(dataset, primary, executable)
             .map_err(ApiError::invalid_query)?;
 
@@ -867,38 +857,13 @@ impl Fluree {
         // for queries that don't actually call `fulltext(...)`. Spatial
         // providers keep their current eager-build semantics.
         let uses_fulltext = executable.uses_fulltext();
-        let (binary_store, dict_novelty, spatial_map, fulltext_map, english_lang_id) =
-            if is_single_ledger_dataset {
-                let spatial_map = primary
-                    .binary_store
-                    .as_ref()
-                    .map(|s| s.spatial_provider_map());
-                let fulltext_map = if uses_fulltext {
-                    primary
-                        .binary_store
-                        .as_ref()
-                        .map(|s| s.fulltext_provider_map())
-                } else {
-                    None
-                };
-                let english_lang_id = if uses_fulltext {
-                    primary
-                        .binary_store
-                        .as_ref()
-                        .and_then(|s| s.resolve_lang_id("en"))
-                } else {
-                    None
-                };
-                (
-                    primary.binary_store.clone(),
-                    primary.dict_novelty.clone(),
-                    spatial_map,
-                    fulltext_map,
-                    english_lang_id,
-                )
-            } else {
-                (None, None, None, None, None)
-            };
+        let DatasetIndex {
+            binary_store,
+            dict_novelty,
+            spatial_map,
+            fulltext_map,
+            english_lang_id,
+        } = DatasetIndex::of(dataset, primary, uses_fulltext, history_mode);
 
         // Wire the BM25 index provider so embedded `f:searchText` graph-source
         // queries execute in-process over the standard query route.
@@ -1039,17 +1004,8 @@ impl Fluree {
         reject_reasoning_in_history_mode(history_mode, executable)
             .map_err(fluree_db_query::QueryError::InvalidQuery)?;
 
-        // See `execute_dataset_into_with_r2rml`: a multi-ledger dataset runs
-        // without binary scans.
-        let primary_ledger_id: &str = primary.ledger_id.as_ref();
-        let is_single_ledger_dataset = dataset
-            .default
-            .iter()
-            .all(|v| v.ledger_id.as_ref() == primary_ledger_id)
-            && dataset
-                .named
-                .values()
-                .all(|v| v.ledger_id.as_ref() == primary_ledger_id);
+        // See `execute_dataset_into_with_r2rml`.
+        let is_single_ledger_dataset = dataset_is_one_ledger(dataset, primary);
         reject_rdf_lists_beyond_one_snapshot(dataset, primary, executable)
             .map_err(fluree_db_query::QueryError::InvalidQuery)?;
 
@@ -1081,38 +1037,13 @@ impl Fluree {
         // for queries that don't actually call `fulltext(...)`. Spatial
         // providers keep their current eager-build semantics.
         let uses_fulltext = executable.uses_fulltext();
-        let (binary_store, dict_novelty, spatial_map, fulltext_map, english_lang_id) =
-            if is_single_ledger_dataset {
-                let spatial_map = primary
-                    .binary_store
-                    .as_ref()
-                    .map(|s| s.spatial_provider_map());
-                let fulltext_map = if uses_fulltext {
-                    primary
-                        .binary_store
-                        .as_ref()
-                        .map(|s| s.fulltext_provider_map())
-                } else {
-                    None
-                };
-                let english_lang_id = if uses_fulltext {
-                    primary
-                        .binary_store
-                        .as_ref()
-                        .and_then(|s| s.resolve_lang_id("en"))
-                } else {
-                    None
-                };
-                (
-                    primary.binary_store.clone(),
-                    primary.dict_novelty.clone(),
-                    spatial_map,
-                    fulltext_map,
-                    english_lang_id,
-                )
-            } else {
-                (None, None, None, None, None)
-            };
+        let DatasetIndex {
+            binary_store,
+            dict_novelty,
+            spatial_map,
+            fulltext_map,
+            english_lang_id,
+        } = DatasetIndex::of(dataset, primary, uses_fulltext, history_mode);
 
         // Wire the BM25 index provider so embedded `f:searchText` graph-source
         // queries execute in-process over the standard query route.
@@ -1170,6 +1101,88 @@ impl Fluree {
         let derived = prepared.derived_overlay.clone();
         let batches = execute_prepared(exec_db, vars, prepared, config).await?;
         Ok((batches, derived))
+    }
+}
+
+/// Whether every graph of `dataset` is a graph of `primary`'s ledger.
+fn dataset_is_one_ledger(dataset: &DataSetDb, primary: &GraphDb) -> bool {
+    dataset
+        .default
+        .iter()
+        .chain(dataset.named.values())
+        .all(|v| v.ledger_id == primary.ledger_id)
+}
+
+type SpatialProviderMap = std::collections::HashMap<
+    String,
+    std::sync::Arc<dyn fluree_db_binary_index::wasm_compat::SpatialIndexProvider>,
+>;
+type FulltextProviderMap = fluree_db_query::context::FulltextProviders;
+
+/// What a dataset query's execution context reads the primary's binary index
+/// through.
+struct DatasetIndex {
+    binary_store: Option<std::sync::Arc<fluree_db_binary_index::BinaryIndexStore>>,
+    dict_novelty: Option<std::sync::Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+    spatial_map: Option<SpatialProviderMap>,
+    fulltext_map: Option<FulltextProviderMap>,
+    english_lang_id: Option<u16>,
+}
+
+impl DatasetIndex {
+    /// A dataset of one ledger reads every scope through the primary's
+    /// index, as a query of that ledger alone does.
+    ///
+    /// A dataset that spans ledgers reads through it the scopes whose
+    /// bindings are the primary ledger's own terms
+    /// (`ExecutionContext::holds_primary_terms`): its default graph, when that
+    /// is the primary ledger's alone. Every other scope (a `GRAPH` or
+    /// `SERVICE` body over another ledger, a default graph merging ledgers)
+    /// carries namespace-neutral bindings and reads its members through the
+    /// range scan, which the query engine decides per scope. The spatial and
+    /// fulltext providers are keyed by the primary store's graph and
+    /// predicate ids, which another ledger's scope does not share, so such a
+    /// dataset reads without them, and a history range reads as before,
+    /// without the store.
+    fn of(dataset: &DataSetDb, primary: &GraphDb, uses_fulltext: bool, history_mode: bool) -> Self {
+        let none = || DatasetIndex {
+            binary_store: None,
+            dict_novelty: None,
+            spatial_map: None,
+            fulltext_map: None,
+            english_lang_id: None,
+        };
+        if !dataset_is_one_ledger(dataset, primary) {
+            let default_is_primary_ledger = !dataset.default.is_empty()
+                && dataset
+                    .default
+                    .iter()
+                    .all(|v| v.ledger_id == primary.ledger_id);
+            if history_mode || !default_is_primary_ledger {
+                return none();
+            }
+            return DatasetIndex {
+                binary_store: primary.binary_store.clone(),
+                dict_novelty: primary.dict_novelty.clone(),
+                ..none()
+            };
+        }
+        let store = primary.binary_store.as_ref();
+        DatasetIndex {
+            binary_store: primary.binary_store.clone(),
+            dict_novelty: primary.dict_novelty.clone(),
+            spatial_map: store.map(|s| s.spatial_provider_map()),
+            fulltext_map: if uses_fulltext {
+                store.map(|s| s.fulltext_provider_map())
+            } else {
+                None
+            },
+            english_lang_id: if uses_fulltext {
+                store.and_then(|s| s.resolve_lang_id("en"))
+            } else {
+                None
+            },
+        }
     }
 }
 
