@@ -528,15 +528,14 @@ impl BinaryCursor {
                                 // An encoded sidecar segment can contain no events, and a
                                 // leaflet can have no segment. Base assertions newer than
                                 // `to_t` still need to be undone in either case.
-                                let mut history = if entry.history_len > 0 {
-                                    leaf.handle
-                                        .load_sidecar_segment(self.current_leaflet_idx - 1)?
+                                let history = if entry.history_len > 0 {
+                                    leaf.handle.load_sidecar_segment_filtered(
+                                        self.current_leaflet_idx - 1,
+                                        &self.filter,
+                                    )?
                                 } else {
                                     Vec::new()
                                 };
-                                if !self.filter.is_empty() {
-                                    history.retain(|e| self.filter.matches_event(e));
-                                }
                                 if let Some(replayed) =
                                     replay_leaflet(&batch, &history, self.to_t, self.order)
                                 {
