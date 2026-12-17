@@ -258,6 +258,10 @@ async fn the_ledger_stream_route_reads_a_graph_source() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A request's label, its policy headers, and the identity the MCP tool
+/// takes for them.
+type RequestHeaders<'a> = (&'a str, Vec<(&'a str, &'a str)>, Option<&'a str>);
+
 /// How much a response body shows for `shape`: rows, or the counts in its
 /// rows (a SPARQL results document, a JSON-LD array, or the MCP tool's
 /// `rows`) added up. `None` when the body is not a result.
@@ -406,7 +410,7 @@ async fn a_views_policy_source_names_what_the_view_reads_on_every_route() {
             .expect("register source");
     }
     let tools = FlureeToolService::new(state.clone());
-    let headers: [(&str, Vec<(&str, &str)>, Option<&str>); 5] = [
+    let headers: [RequestHeaders<'_>; 5] = [
         ("none", vec![], None),
         ("identity", vec![IDENTITY], Some(IDENTITY.1)),
         (
