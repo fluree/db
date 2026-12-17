@@ -3474,6 +3474,9 @@ async fn a_count_over_one_source_of_a_dataset_follows_that_sources_policy() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Named request options: the label a failure reports, and the options.
+type Requests<'a> = Vec<(&'a str, Option<Value>)>;
+
 /// What one read answered: how much of the source it showed (rows, a count,
 /// or the counts of its groups added up), or the status it was refused with.
 type Answer = Result<u64, u16>;
@@ -3724,7 +3727,7 @@ async fn a_views_policy_source_names_what_the_view_reads() {
         .expect("locked source");
     sources.push("locked:main");
 
-    let requests: Vec<(&str, Option<Value>)> = vec![
+    let requests: Requests<'_> = vec![
         ("none", None),
         ("default-allow true", Some(json!({ "default-allow": true }))),
         (
@@ -3745,7 +3748,7 @@ async fn a_views_policy_source_names_what_the_view_reads() {
             })),
         ),
     ];
-    let mut cases: Vec<(&str, Vec<(&str, Option<Value>)>)> =
+    let mut cases: Vec<(&str, Requests<'_>)> =
         sources.iter().map(|&s| (s, requests.clone())).collect();
     // An ungoverned source under a policy class and no default-allow.
     cases.push((
