@@ -436,15 +436,6 @@ impl Fluree {
         options: QueryExecutionOptions,
     ) -> Result<QueryResult> {
         let input = q.into();
-        // A graph source's view reads through its R2RML provider; without one
-        // the query would match nothing and answer empty.
-        #[cfg(feature = "iceberg")]
-        if db.graph_source_id.is_some() {
-            let provider = crate::graph_source::FlureeR2rmlProvider::new(self);
-            return self
-                .query_view_with_r2rml_options(db, input, &provider, &provider, options)
-                .await;
-        }
         match self.lower_view_query(db, input, &options)? {
             LoweredViewQuery::Dataset { dataset, ast } => {
                 // query_dataset_with_prepared_ast returns a concrete boxed future
@@ -1198,26 +1189,6 @@ impl Fluree {
         options: QueryExecutionOptions,
     ) -> crate::query::TrackedOutcome {
         let input = q.into();
-        // A graph source's view reads through its R2RML provider, as in
-        // `query_with_options`.
-        #[cfg(feature = "iceberg")]
-        if db.graph_source_id.is_some() {
-            let provider = crate::graph_source::FlureeR2rmlProvider::new(self);
-            return self
-                .query_tracked_with_r2rml_options(
-                    db,
-                    input,
-                    format_config,
-                    tracking_override,
-                    crate::R2rmlProviders {
-                        provider: &provider,
-                        table_provider: &provider,
-                    },
-                    options,
-                )
-                .await;
-        }
-
         // #1473: parse SPARQL once. Within-ledger SPARQL dataset (see
         // `query_with_options`) on the tracked path: delegate (threading the
         // already-parsed AST) before charging the floor (the dataset method
