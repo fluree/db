@@ -221,7 +221,7 @@ pub(crate) async fn validate_staged_config(
         refuse_config_subject_fields_outside_config_graph(view, &names)?;
     }
     if asserts_modes {
-        validate_reasoning_modes(view, &modes_p)?;
+        validate_reasoning_modes(view, ns, &modes_p)?;
     }
     Ok(retention)
 }
@@ -856,9 +856,25 @@ async fn graph_flakes(
 /// with no signal. Handles the same value shapes as the config reader — a
 /// direct string literal, a direct mode IRI, and an RDF collection of either —
 /// collected from this transaction's own staged flakes.
-fn validate_reasoning_modes(view: &StagedLedger, modes_p: &Sid) -> Result<(), GuardError> {
+///
+/// A mode IRI is read through `ns`, the table this write staged on, so a mode
+/// in a namespace the write introduces is checked like any other; one that
+/// table still cannot name is refused rather than left out of the check.
+fn validate_reasoning_modes(
+    view: &StagedLedger,
+    ns: &NamespaceRegistry,
+    modes_p: &Sid,
+) -> Result<(), GuardError> {
     let snapshot = &view.base().snapshot;
     let flakes = view.staged_flakes();
+    let iri = |sid: &Sid| {
+        ns.table().decode_sid(sid).ok_or_else(|| {
+            GuardError::Refused(format!(
+                "f:reasoningModes in ledger #config names {sid}, whose namespace code \
+                 has no IRI"
+            ))
+        })
+    };
 
     let mut candidates: Vec<String> = Vec::new();
     let mut list_heads: Vec<Sid> = Vec::new();
@@ -899,20 +915,14 @@ fn validate_reasoning_modes(view: &StagedLedger, modes_p: &Sid) -> Result<(), Gu
             for head in list_heads {
                 // A ref that is not a list node is a direct mode IRI object.
                 if !first_of.contains_key(&head) {
-                    if let Some(iri) = snapshot.decode_sid(&head) {
-                        candidates.push(iri);
-                    }
+                    candidates.push(iri(&head)?);
                     continue;
                 }
                 let mut node = head;
                 for _ in 0..MAX_STAGED_REASONING_LIST_LEN {
                     match first_of.get(&node) {
                         Some(FlakeValue::String(s)) => candidates.push(s.to_string()),
-                        Some(FlakeValue::Ref(sid)) => {
-                            if let Some(iri) = snapshot.decode_sid(sid) {
-                                candidates.push(iri);
-                            }
-                        }
+                        Some(FlakeValue::Ref(sid)) => candidates.push(iri(sid)?),
                         _ => {}
                     }
                     match rest_of.get(&node) {
