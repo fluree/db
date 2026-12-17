@@ -8,7 +8,7 @@
 //! source (R2RML over Iceberg / CSV / Excel) is one new variant here, not a
 //! new command or endpoint.
 
-use crate::cli::PolicyArgs;
+use crate::cli::RequestPolicy;
 use crate::commands::insert::{build_policy_ctx, resolve_inputs};
 use crate::context::{self, LedgerMode};
 use crate::detect;
@@ -34,7 +34,7 @@ pub struct SyncArgs<'a> {
     pub json: bool,
     pub remote: Option<&'a str>,
     pub direct: bool,
-    pub policy: &'a PolicyArgs,
+    pub policy: &'a RequestPolicy,
     pub dirs: &'a FlureeDir,
 }
 
@@ -228,7 +228,9 @@ pub async fn run(a: SyncArgs<'_>) -> CliResult<()> {
             }
         }
         LedgerMode::Local { fluree, alias } => {
-            let policy_ctx = build_policy_ctx(&fluree, &alias, a.policy).await?;
+            // A sync payload is the graph's contents, not a request with
+            // `opts` of its own: the flags are the whole policy.
+            let policy_ctx = build_policy_ctx(&fluree, &alias, &a.policy.to_options()).await?;
             let graph = match a.graph {
                 Some(iri) => GraphSel::Graph(iri.to_string()),
                 None => GraphSel::Default,

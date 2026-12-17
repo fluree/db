@@ -23,6 +23,8 @@ mod it_policy_graph_builder;
 mod it_policy_graph_routes;
 #[path = "it_policy_identity_based.rs"]
 mod it_policy_identity_based;
+#[path = "it_policy_identity_binding.rs"]
+mod it_policy_identity_binding;
 #[path = "it_policy_indexed.rs"]
 mod it_policy_indexed;
 #[path = "it_policy_named_graphs.rs"]

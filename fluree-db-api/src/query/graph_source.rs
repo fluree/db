@@ -122,16 +122,21 @@ impl Fluree {
     /// query is (a source as [`Self::build_dataset_view`] loads it, a graph
     /// of `ledger` with its configured defaults), so a read inside a `GRAPH`
     /// scope applies the policy that governs that graph: a source's own
-    /// model's, a ledger graph's own. A graph reached only through a graph
-    /// variable is no member, and is refused rather than read under another
-    /// graph's policy. With no source named, the query runs over `ledger`
-    /// alone, which resolves its own graphs.
+    /// model's, a ledger graph's own. A graph source reached only through a
+    /// graph variable is no member, and is refused rather than read under
+    /// another graph's policy. With no source named, the query runs over
+    /// `ledger` alone, which resolves its own graphs.
+    ///
+    /// A query that names a source and can also read a graph it does not name
+    /// (`GRAPH ?g`, `SERVICE`, a union default graph, or reasoning) is refused:
+    /// over this dataset those would range over its members only, not over the
+    /// ledger's other graphs as they do with no source named.
     async fn graph_source_dataset(
         &self,
         ledger: &LedgerState,
         parsed: &fluree_db_query::ir::Query,
     ) -> Result<DataSetDb> {
-        let names = GraphReads::of(parsed).named;
+        let GraphReads { named: names, any } = GraphReads::of(parsed);
         let mut sources = DatasetSpec::new();
         for name in &names {
             // A graph IRI or keyword is no graph source's address.
@@ -150,6 +155,19 @@ impl Fluree {
             .await?;
         if sources.is_empty() {
             return Ok(DataSetDb::single(native));
+        }
+        if any {
+            return Err(crate::ApiError::Query(
+                fluree_db_query::QueryError::InvalidQuery(format!(
+                    "This query names a graph source and also reads graphs it does not \
+                     name (GRAPH with a graph variable, SERVICE, a union default graph, \
+                     or reasoning). On this entry point those would reach only the \
+                     graphs the query names, not the rest of ledger '{}'. Name each \
+                     graph in GRAPH, or run the query over a dataset whose from-named \
+                     (SPARQL: FROM NAMED) lists every graph it reads.",
+                    ledger.ledger_id()
+                )),
+            ));
         }
         let mut dataset = self.build_dataset_view(&sources).await?;
         for name in &names {

@@ -144,7 +144,7 @@ pub fn predicate_scalar_agg_operator(
     FastPathOperator::new(
         out_var,
         move |ctx| {
-            let Some(store) = ctx.binary_store.as_ref() else {
+            let Some(store) = ctx.binary_store() else {
                 return Ok(None);
             };
             // O1: keep the cursor fast path when the scanned predicate is provably

@@ -30,12 +30,6 @@ thiserror.workspace = true
 # Logging
 tracing.workspace = true
 
-# Regex for template parsing
-regex = "1"
-
-# Lazy initialization for compiled regexes
-once_cell.workspace = true
-
 # Serialization (for config)
 serde = { workspace = true, features = ["derive"] }
 

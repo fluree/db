@@ -17,7 +17,7 @@ report records its hardware, dataset, query set and configuration, and can be
 reproduced from pinned S3 snapshots. The figures below are for Fluree v4.2.8,
 measured in November 2026, except WGPB, which was measured with v4.2.7.
 Comparisons with other engines are summarized in the
-[README](../../README.md#performance).
+[README](../../README.md#benchmarks).
 
 **SPARQLoscope on DBLP-core** (561 M triples, 105 queries, m7a.4xlarge 16c/64 GB,
 180-second timeout): all 105 queries complete, with a 16.1 ms geometric mean and

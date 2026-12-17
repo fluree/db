@@ -409,11 +409,12 @@ fn pairwise_distinct(emitted: &[Emitted<'_>]) -> bool {
         .all(|(i, a)| emitted[i + 1..].iter().all(|b| !a.same_term(b)))
 }
 
-/// The constant prefix of an `rr:template`: everything before the first `{`
-/// placeholder (the whole string when there is none). The expansion writes it
-/// verbatim, so every term the template mints starts with it.
+/// A constant prefix of an `rr:template`: the text before its first brace or
+/// backslash (the whole string when there is none). The expansion writes it
+/// verbatim, so every term the template mints starts with it. An escaped
+/// brace ends it early, which keeps it a prefix.
 pub fn constant_prefix(template: &str) -> &str {
-    match template.find('{') {
+    match template.find(['{', '}', '\\']) {
         Some(i) => &template[..i],
         None => template,
     }
@@ -817,5 +818,8 @@ mod tests {
         ));
         assert_eq!(constant_prefix("http://ex/p/{id}"), "http://ex/p/");
         assert_eq!(constant_prefix("http://ex/p"), "http://ex/p");
+        // `http://ex/\{v\}/{id}` mints `http://ex/{v}/…`: the escape is not
+        // part of any term, so the prefix stops before it.
+        assert_eq!(constant_prefix(r"http://ex/\{v\}/{id}"), "http://ex/");
     }
 }

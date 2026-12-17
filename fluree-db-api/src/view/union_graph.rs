@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID;
 use fluree_db_core::{GraphId, TargetLedger, DEFAULT_GRAPH_ID, DEFAULT_GRAPH_IRI};
-use fluree_db_query::{DataSet, ExecutableQuery, GraphPolicies, GraphRef, MemberKind};
+use fluree_db_query::{
+    DataSet, ExecutableQuery, GraphPolicies, GraphRef, MemberKind, MemberPolicy,
+};
 
 use crate::view::{DataSetDb, GraphDb};
 use crate::{Fluree, Result};
@@ -47,9 +49,9 @@ fn member<'a>(view: &'a GraphDb, g_id: GraphId, policies: Option<&GraphPolicies>
         Arc::clone(&view.ledger_id),
     )
     .with_kind(MemberKind::Native);
-    graph.policy_enforcer = match policies {
-        Some(policies) => policies.of(g_id).cloned(),
-        None => view.policy_enforcer().cloned(),
+    graph.policy = match policies {
+        Some(policies) => MemberPolicy::governed(policies.of(g_id).cloned()),
+        None => view.member_policy(),
     };
     graph
 }

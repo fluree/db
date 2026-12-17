@@ -4,7 +4,7 @@
 //! needed by operators during execution.
 
 use crate::bm25::{Bm25IndexProvider, Bm25SearchProvider};
-use crate::dataset::{ActiveGraph, ActiveGraphs, DataSet, GraphRef, MemberKind};
+use crate::dataset::{ActiveGraph, ActiveGraphs, DataSet, GraphRef, MemberKind, MemberPolicy};
 use crate::error::QueryError;
 use crate::index_scope::{IndexMember, IndexScope, MemberSet, ScopeKind};
 use crate::policy::{GraphPolicies, QueryPolicyEnforcer};
@@ -20,7 +20,7 @@ use fluree_db_core::{
     RuntimeSmallDicts, Sid, Tracker, FIRST_USER_GRAPH_ID,
 };
 
-use crate::binary_range::BinaryRangeProvider;
+use crate::term_source::{binary_range_provider, TermSource};
 use fluree_db_binary_index::wasm_compat::SpatialIndexProvider;
 use fluree_vocab::namespaces::{FLUREE_DB, JSON_LD, OGC_GEO, RDF, XSD};
 use fluree_vocab::{geo_names, xsd_names};
@@ -372,6 +372,16 @@ pub struct ExecutionContext<'a> {
     /// config governs some apart from the view's own ([`GraphPolicies`]).
     /// `None` when one policy governs them all, which is `policy_enforcer`.
     pub graph_policies: Option<Arc<GraphPolicies>>,
+    /// In a dataset, the view policy the query itself runs under, and the
+    /// graph it is: what a member that inherits its policy
+    /// ([`MemberPolicy::Inherit`]) reads under, at any scope depth. Taken
+    /// from this context's own when the query's context is built (its
+    /// policy and dataset builders); a `GRAPH` scope sets `policy_enforcer`
+    /// and `policy_source` for the graph it reads, never this. `None` outside
+    /// a dataset, where nothing inherits and a context's policy is the
+    /// query's, so a single-graph context carries one word and no reference
+    /// count for it.
+    query_policy: Option<Arc<QueryPolicy>>,
     /// Optional BM25 index provider for `Pattern::IndexSearch` (legacy, returns raw index)
     pub bm25_provider: Option<&'a dyn Bm25IndexProvider>,
     /// Optional BM25 search provider for `Pattern::IndexSearch` (preferred, returns search results)
@@ -448,12 +458,11 @@ pub struct ExecutionContext<'a> {
     /// leaves only the per-traversal visited-node cap. Datalog sets it for a
     /// transitive-closure rule, which iterates instead when the path hits it.
     pub path_pair_limit: Option<usize>,
-    /// Optional binary columnar index store for fast local-file scans.
-    ///
-    /// When present, scan operators use the binary cursor path for queries
-    /// against the binary columnar indexes. When absent, scans fall back
-    /// to `range_with_overlay()`.
-    pub binary_store: Option<Arc<BinaryIndexStore>>,
+    /// What this context's ids and `Sid`s are read through: the active
+    /// snapshot's namespace table, and its index store and dictionary
+    /// novelty. With a store, scan operators read the binary columnar
+    /// indexes; without one they fall back to `range_with_overlay()`.
+    terms: TermSource,
     /// Graph ID for binary index scans (typically 0 for default graph).
     ///
     /// Under a default graph of several graphs this names one member only,
@@ -463,15 +472,6 @@ pub struct ExecutionContext<'a> {
     /// private, #2075).
     #[deprecated(note = "take the graph from `ExecutionContext::index_scope()` (#2075)")]
     pub binary_g_id: GraphId,
-    /// Dictionary novelty layer for subject/string lookups in binary scans.
-    ///
-    /// When present, `DictOverlay` delegates subject/string lookups to this
-    /// shared layer (populated during commit). When absent, an uninitialized
-    /// `DictNovelty` is used as fallback (routes everything to persisted tree).
-    pub dict_novelty: Option<Arc<DictNovelty>>,
-    /// Snapshot-derived namespace codes used when a novelty subject resolves to
-    /// a namespace introduced after the attached binary store was loaded.
-    pub namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
     /// Ledger-scoped runtime IDs for predicates and datatypes.
     pub runtime_small_dicts: Option<&'a RuntimeSmallDicts>,
     /// Optional spatial index providers for `Pattern::S2Search`.
@@ -626,9 +626,17 @@ pub enum ScopePolicy<'c> {
     /// The graph is read under this non-root enforcer.
     Enforced(&'c Arc<QueryPolicyEnforcer>),
     /// No one policy can be named: the scope reads no graph or several, or a
-    /// dataset spanning ledgers, whose members' policies are keyed in their
-    /// own ledgers' namespace codes. A reader that does not filter declines.
+    /// member of a dataset spanning ledgers under a policy, which is keyed in
+    /// its own ledger's namespace codes. A reader that does not filter
+    /// declines.
     Unresolved,
+}
+
+/// The view policy a query runs under and the graph it is, as the query was
+/// built ([`ExecutionContext`]'s `query_policy`).
+struct QueryPolicy {
+    enforcer: Option<Arc<QueryPolicyEnforcer>>,
+    source: Option<Arc<str>>,
 }
 
 /// Re-encode a `Sid` from the primary/lowering snapshot into `target`'s
@@ -661,6 +669,17 @@ pub(crate) fn reencode_sid(
 /// SID in either needs re-coding to cross ledgers.
 pub(crate) fn namespace_code_is_shared(ns_code: u16) -> bool {
     ns_code != fluree_vocab::namespaces::EMPTY && ns_code < fluree_vocab::namespaces::USER_START
+}
+
+/// A user graph an unbound `GRAPH ?g` ranges over on one ledger
+/// ([`ExecutionContext::single_db_user_graphs`]).
+#[derive(Debug, Clone)]
+pub struct UserGraph {
+    pub g_id: GraphId,
+    /// The name that reads the graph back.
+    pub iri: Arc<str>,
+    /// What `?g` binds for this graph ([`ExecutionContext::iri_binding`]).
+    pub binding: crate::binding::Binding,
 }
 
 /// What `GRAPH <iri>` reads in a view of one ledger with no dataset, as of
@@ -758,6 +777,7 @@ impl<'a> ExecutionContext<'a> {
             policy_enforcer: None,
             policy_source: None,
             graph_policies: None,
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -776,10 +796,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store: None,
+            terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
-            dict_novelty: None,
-            namespace_codes_fallback: None,
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
@@ -808,11 +826,7 @@ impl<'a> ExecutionContext<'a> {
     /// If the snapshot carries a `RangeProvider`, the binary store is extracted
     /// via a single `TypeId` downcast so that `BinaryScanOperator` can use it.
     pub fn from_graph_db_ref(db: GraphDbRef<'a>, vars: &'a VarRegistry) -> Self {
-        let binary_store = Self::extract_binary_store(db.snapshot);
-        let dict_novelty = Self::extract_dict_novelty(db.snapshot);
-        let namespace_codes_fallback = binary_store
-            .as_ref()
-            .map(|_| db.snapshot.shared_namespaces());
+        let terms = TermSource::of(db.snapshot);
         let runtime_small_dicts = db
             .runtime_small_dicts
             .or_else(|| Self::extract_runtime_small_dicts(db.snapshot));
@@ -827,6 +841,7 @@ impl<'a> ExecutionContext<'a> {
             policy_enforcer: None,
             policy_source: None,
             graph_policies: None,
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -845,10 +860,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store,
+            terms,
             binary_g_id: db.g_id,
-            dict_novelty,
-            namespace_codes_fallback,
             runtime_small_dicts,
             spatial_providers: None,
             fulltext_providers: None,
@@ -881,11 +894,7 @@ impl<'a> ExecutionContext<'a> {
         vars: &'a VarRegistry,
         from_t: Option<i64>,
     ) -> Self {
-        let binary_store = Self::extract_binary_store(db.snapshot);
-        let dict_novelty = Self::extract_dict_novelty(db.snapshot);
-        let namespace_codes_fallback = binary_store
-            .as_ref()
-            .map(|_| db.snapshot.shared_namespaces());
+        let terms = TermSource::of(db.snapshot);
         let runtime_small_dicts = db
             .runtime_small_dicts
             .or_else(|| Self::extract_runtime_small_dicts(db.snapshot));
@@ -900,6 +909,7 @@ impl<'a> ExecutionContext<'a> {
             policy_enforcer: None,
             policy_source: None,
             graph_policies: None,
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -918,10 +928,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store,
+            terms,
             binary_g_id: db.g_id,
-            dict_novelty,
-            namespace_codes_fallback,
             runtime_small_dicts,
             spatial_providers: None,
             fulltext_providers: None,
@@ -962,6 +970,7 @@ impl<'a> ExecutionContext<'a> {
             policy_enforcer: None,
             policy_source: None,
             graph_policies: None,
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -980,10 +989,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store: None,
+            terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
-            dict_novelty: None,
-            namespace_codes_fallback: None,
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
@@ -1023,6 +1030,7 @@ impl<'a> ExecutionContext<'a> {
             policy_enforcer: None,
             policy_source: None,
             graph_policies: None,
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -1041,10 +1049,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store: None,
+            terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
-            dict_novelty: None,
-            namespace_codes_fallback: None,
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
@@ -1086,6 +1092,7 @@ impl<'a> ExecutionContext<'a> {
             policy_enforcer: None,
             policy_source: None,
             graph_policies: None,
+            query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
             vector_provider: None,
@@ -1104,10 +1111,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: false,
             deterministic_scans: false,
             path_pair_limit: None,
-            binary_store: None,
+            terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
-            dict_novelty: None,
-            namespace_codes_fallback: None,
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
@@ -1198,7 +1203,29 @@ impl<'a> ExecutionContext<'a> {
     /// Access the raw PolicyContext via `enforcer.policy()` if needed.
     pub fn with_policy_enforcer(mut self, enforcer: Arc<QueryPolicyEnforcer>) -> Self {
         self.policy_enforcer = Some(enforcer);
+        self.capture_query_policy();
         self
+    }
+
+    /// Name the graph whose view policy this query's enforcer is (see
+    /// [`Self::policy_source`]). Set in place: a by-value builder would move
+    /// the whole context for one field.
+    pub fn set_policy_source(&mut self, source: Option<Arc<str>>) {
+        self.policy_source = source;
+        self.capture_query_policy();
+    }
+
+    /// Record this context's policy as the query's own (`query_policy`), for
+    /// the members of its dataset that inherit it. Each builder of the
+    /// query's context that sets its policy or its dataset calls this, so the
+    /// order they run in does not matter.
+    fn capture_query_policy(&mut self) {
+        if self.dataset.is_some() {
+            self.query_policy = Some(Arc::new(QueryPolicy {
+                enforcer: self.policy_enforcer.clone(),
+                source: self.policy_source.clone(),
+            }));
+        }
     }
 
     /// Attach an execution tracker to this context.
@@ -1336,10 +1363,10 @@ impl<'a> ExecutionContext<'a> {
 
     /// Check if this context has an active (non-root) policy.
     ///
-    /// Accounts for dataset mode: the top-level context may carry no enforcer
-    /// while a constituent graph does (the enforcer lives on the `GraphRef`,
-    /// applied via `member_policy` when a context for
-    /// that graph is entered). Likewise outside a dataset, where the ledger
+    /// Accounts for dataset mode: the scope's context may carry no enforcer
+    /// while another graph of the dataset is filtered, by its own policy
+    /// ([`MemberPolicy::Own`]) or by the query's, which a member that
+    /// inherits reads under. Likewise outside a dataset, where the ledger
     /// governs some graph apart from the view's own (`graph_policies`).
     /// Reporting policy here whenever *any* graph the query can read is
     /// filtered keeps `allow_unfiltered` sound as the single
@@ -1347,13 +1374,16 @@ impl<'a> ExecutionContext<'a> {
     /// per-graph context first. Which policy governs the one graph a scope
     /// reads is [`scope_policy`](Self::scope_policy).
     pub fn has_policy(&self) -> bool {
-        let top_level = self
-            .policy_enforcer
-            .as_ref()
-            .map(|e| !e.is_root())
-            .unwrap_or(false);
-        top_level
-            || self.dataset.map(DataSet::has_any_policy).unwrap_or(false)
+        let restricts = |enforcer: Option<&Arc<QueryPolicyEnforcer>>| {
+            enforcer.is_some_and(|enforcer| !enforcer.is_root())
+        };
+        restricts(self.policy_enforcer.as_ref())
+            || self.dataset.is_some_and(|ds| {
+                self.query_policy
+                    .as_ref()
+                    .is_some_and(|query| restricts(query.enforcer.as_ref()))
+                    || ds.has_any_policy()
+            })
             || self.graph_policies.is_some()
     }
 
@@ -1380,26 +1410,35 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// The view policy that governs a read of `graph`, a member of this
-    /// context's dataset, with the graph that policy belongs to: the member's
-    /// own enforcer, else this context's.
+    /// context's dataset, with the graph that policy belongs to, as
+    /// [`MemberPolicy`] says: the member's own enforcer, none for an
+    /// unrestricted member, or the query's own policy for one that inherits.
     ///
-    /// The one resolver for every context that reads a single dataset member:
-    /// a `GRAPH` scope ([`Self::with_active_graph`]), a per-member context
-    /// ([`Self::with_graph_ref`]) and a path traversal ([`Self::path_graphs`]).
-    /// A lane that reads the member's index from the scope's context and the
-    /// generic scan that reads it from a per-member context therefore filter
-    /// by the same policy.
-    fn member_policy(
-        &self,
-        graph: &GraphRef<'a>,
-    ) -> (Option<Arc<QueryPolicyEnforcer>>, Option<Arc<str>>) {
-        match &graph.policy_enforcer {
+    /// The fallback is the query's policy, never the enclosing scope's, so a
+    /// member reads under the same policy at any `GRAPH` depth: inside
+    /// `GRAPH <a> { GRAPH <b> { … } }`, `b` does not take `a`'s.
+    ///
+    /// The one resolver for every reader of a single dataset member: a `GRAPH`
+    /// scope ([`Self::with_active_graph`]), a per-member context
+    /// ([`Self::with_graph_ref`]), a path traversal ([`Self::path_graphs`]),
+    /// the raw-row lanes' gate ([`Self::scope_policy`]) and the graph-source
+    /// readers. A lane that reads the member's index from the scope's context
+    /// and the generic scan that reads it from a per-member context therefore
+    /// filter by the same policy.
+    pub(crate) fn member_policy<'s>(
+        &'s self,
+        graph: &'s GraphRef<'a>,
+    ) -> (Option<&'s Arc<QueryPolicyEnforcer>>, Option<&'s Arc<str>>) {
+        match &graph.policy {
             // A graph's own enforcer is built for that graph.
-            Some(enforcer) => (
-                Some(Arc::clone(enforcer)),
-                Some(Arc::clone(&graph.ledger_id)),
-            ),
-            None => (self.policy_enforcer.clone(), self.policy_source.clone()),
+            MemberPolicy::Own(enforcer) => (Some(enforcer), Some(&graph.ledger_id)),
+            MemberPolicy::Unrestricted => (None, Some(&graph.ledger_id)),
+            MemberPolicy::Inherit => match &self.query_policy {
+                Some(query) => (query.enforcer.as_ref(), query.source.as_ref()),
+                // No dataset was ever attached: this context's policy is the
+                // query's.
+                None => (self.policy_enforcer.as_ref(), self.policy_source.as_ref()),
+            },
         }
     }
 
@@ -1425,13 +1464,14 @@ impl<'a> ExecutionContext<'a> {
     /// Outside a dataset that is this context's own. In a dataset it is the
     /// active member's (`member_policy`): the named graph a `GRAPH`
     /// scope reads, or a default graph of one. A policy elsewhere in the
-    /// dataset, or the primary's, does not decide what this graph shows.
-    /// [`ScopePolicy::Unresolved`] where no one policy governs the scope (no
-    /// member, several, or a dataset spanning ledgers).
+    /// dataset, or an enclosing scope's, does not decide what this graph
+    /// shows. [`ScopePolicy::Unresolved`] where no one policy governs the
+    /// scope (no member, or several), and for a member under a policy in a
+    /// dataset spanning ledgers, whose policy is keyed in its own ledger's
+    /// namespace codes.
     pub fn scope_policy(&self) -> ScopePolicy<'_> {
-        let enforcer = match self.dataset {
-            None => self.policy_enforcer.as_ref(),
-            Some(ds) if ds.spans_multiple_ledgers() => return ScopePolicy::Unresolved,
+        let (enforcer, foreign_codes) = match self.dataset {
+            None => (self.policy_enforcer.as_ref(), false),
             Some(ds) => {
                 let member = match &self.active_graph {
                     ActiveGraph::Named(iri) => ds.named_graph(iri),
@@ -1443,14 +1483,17 @@ impl<'a> ExecutionContext<'a> {
                 let Some(graph) = member else {
                     return ScopePolicy::Unresolved;
                 };
-                graph
-                    .policy_enforcer
-                    .as_ref()
-                    .or(self.policy_enforcer.as_ref())
+                (self.member_policy(graph).0, ds.spans_multiple_ledgers())
             }
         };
         match enforcer {
-            Some(enforcer) if !enforcer.is_root() => ScopePolicy::Enforced(enforcer),
+            Some(enforcer) if !enforcer.is_root() => {
+                if foreign_codes {
+                    ScopePolicy::Unresolved
+                } else {
+                    ScopePolicy::Enforced(enforcer)
+                }
+            }
             _ => ScopePolicy::Unrestricted,
         }
     }
@@ -1466,9 +1509,49 @@ impl<'a> ExecutionContext<'a> {
         self
     }
 
-    /// Encode an IRI to a SID using the database's namespace codes
+    /// What this context's ids and `Sid`s are read through.
+    #[inline]
+    pub fn terms(&self) -> &TermSource {
+        &self.terms
+    }
+
+    /// The index store this context's scans read, when one is attached.
+    #[inline]
+    pub fn binary_store(&self) -> Option<&Arc<BinaryIndexStore>> {
+        self.terms.store()
+    }
+
+    /// The dictionary novelty ids past the store's are read through.
+    #[inline]
+    pub fn dict_novelty(&self) -> Option<&Arc<DictNovelty>> {
+        self.terms.dict_novelty()
+    }
+
+    /// Read no index from here on: scans take `range_with_overlay()`.
+    pub fn drop_binary_store(&mut self) {
+        self.terms.drop_index();
+    }
+
+    /// The namespace table this context's `Sid`s are read through: the
+    /// active snapshot's, unless the context reads a write in flight
+    /// ([`Self::with_namespaces`]).
+    #[inline]
+    pub fn namespaces(&self) -> &fluree_db_core::NamespaceTable {
+        self.terms.namespaces()
+    }
+
+    /// Read `Sid`s through `namespaces`, the table a write in flight staged
+    /// on, instead of the active snapshot's.
+    pub fn with_namespaces(mut self, namespaces: Arc<fluree_db_core::NamespaceTable>) -> Self {
+        self.terms = self.terms.with_namespaces(namespaces);
+        self.term_view_once = TermViewMemo::default();
+        self
+    }
+
+    /// Encode an IRI to a SID using this context's namespace table
+    /// ([`LedgerSnapshot::encode_iri`]).
     pub fn encode_iri(&self, iri: &str) -> Option<Sid> {
-        self.active_snapshot.encode_iri(iri)
+        Some(self.namespaces().encode_iri(iri))
     }
 
     /// Encode an IRI to a SID, returning `None` if no registered namespace
@@ -1477,12 +1560,32 @@ impl<'a> ExecutionContext<'a> {
     /// Use this for runtime IRI resolution where unknown namespaces should
     /// remain as IRI strings rather than silently mapping to namespace 0.
     pub fn encode_iri_strict(&self, iri: &str) -> Option<Sid> {
-        self.active_snapshot.encode_iri_strict(iri)
+        self.namespaces().encode_iri_strict(iri)
     }
 
-    /// Decode a SID to an IRI using the database's namespace codes
+    /// Decode a SID to an IRI using this context's namespace table
     pub fn decode_sid(&self, sid: &Sid) -> Option<String> {
-        self.active_snapshot.decode_sid(sid)
+        self.namespaces().decode_sid(sid)
+    }
+
+    /// The binding of an IRI no scan read from a flake, such as a graph's
+    /// name. Where one ledger answers the query it is that ledger's `Sid`,
+    /// the form a triple binds the same IRI in, so the two meet at every
+    /// equality surface with or without an index. Across ledgers no one
+    /// table encodes it, and it stays the IRI.
+    pub fn iri_binding(&self, iri: &Arc<str>) -> crate::binding::Binding {
+        use crate::binding::Binding;
+        if self.binds_iris_unencoded() {
+            Binding::Iri(Arc::clone(iri))
+        } else {
+            Binding::sid(self.namespaces().encode_iri(iri))
+        }
+    }
+
+    /// Whether several ledgers answer the query, so no one table encodes an
+    /// IRI for all of them.
+    fn binds_iris_unencoded(&self) -> bool {
+        self.is_multi_ledger() || self.dataset.is_some_and(DataSet::spans_multiple_ledgers)
     }
 
     /// Check if we're in multi-ledger (dataset) mode.
@@ -1542,7 +1645,7 @@ impl<'a> ExecutionContext<'a> {
             }
         }
         // Fallback to primary db
-        self.active_snapshot.decode_sid(sid)
+        self.decode_sid(sid)
     }
 
     /// Encode an IRI to a SID using a specific ledger's namespace table
@@ -1558,7 +1661,7 @@ impl<'a> ExecutionContext<'a> {
             }
         }
         // Fallback to primary db
-        self.active_snapshot.encode_iri(iri)
+        self.encode_iri(iri)
     }
 
     /// Get the ledger ID for the currently active graph (if in dataset mode)
@@ -1589,6 +1692,7 @@ impl<'a> ExecutionContext<'a> {
         self.multi_ledger = Self::compute_multi_ledger(Some(dataset), &self.active_graph);
         self.dataset = Some(dataset);
         self.term_view_once = TermViewMemo::default();
+        self.capture_query_policy();
         self
     }
 
@@ -1639,7 +1743,7 @@ impl<'a> ExecutionContext<'a> {
                     overlay: g.overlay,
                     to_t: g.to_t,
                     g_id: g.g_id,
-                    policy_enforcer: self.member_policy(g).0,
+                    policy_enforcer: self.member_policy(g).0.cloned(),
                 })
                 .collect()),
         }
@@ -1715,7 +1819,7 @@ impl<'a> ExecutionContext<'a> {
     /// `to_t >= base_t`).
     pub fn has_binary_store(&self) -> bool {
         self.scope_kind().reads_one_graph_index(
-            self.binary_store.is_some(),
+            self.terms.store().is_some(),
             self.dataset.is_some_and(DataSet::spans_multiple_ledgers),
         )
     }
@@ -1746,7 +1850,7 @@ impl<'a> ExecutionContext<'a> {
     /// reads returned `Allow` (`cursor_fast_path_for_predicate`,
     /// `policy_lane_for_predicates`).
     pub fn index_scope_policy_cleared(&self) -> Option<IndexScope<'_>> {
-        let store = self.binary_store.as_ref()?;
+        let store = self.terms.store()?;
         if self.is_history_range() {
             return None;
         }
@@ -1768,13 +1872,13 @@ impl<'a> ExecutionContext<'a> {
             // The union lanes read each member's own tree, which a pooled
             // graph does not have: they would read one as empty.
             ScopeKind::Union => {
-                let dict_novelty = self.dict_novelty.as_ref()?;
+                let dict_novelty = self.terms.dict_novelty()?;
                 let members = self
                     .dataset?
                     .default_graphs()
                     .iter()
                     .map(|g| {
-                        let provider = Self::binary_range_provider(g.snapshot)?;
+                        let provider = binary_range_provider(g.snapshot)?;
                         (Arc::ptr_eq(provider.store(), store)
                             && Arc::ptr_eq(provider.dict_novelty(), dict_novelty)
                             && !store.is_pooled(g.g_id))
@@ -1800,10 +1904,9 @@ impl<'a> ExecutionContext<'a> {
         if !self.has_binary_store() {
             return None;
         }
-        let store = self.binary_store.as_ref()?;
-        let view = store
-            .graph_with_novelty(self.binary_g_id, self.dict_novelty.clone())
-            .with_namespace_codes_fallback(self.namespace_codes_fallback.clone())
+        let view = self
+            .terms
+            .graph_view(self.binary_g_id)?
             .with_tracker(self.tracker.clone())
             .with_key_read_errors(Arc::clone(&self.key_read_errors))
             .with_shard_pins(Arc::clone(&self.vector_shard_pins));
@@ -1829,12 +1932,12 @@ impl<'a> ExecutionContext<'a> {
         if !self.has_binary_store() && !union() {
             return None;
         }
-        let store = self.binary_store.as_ref()?;
         // Keys built through it record the reads they can't return in the
         // query's slot, which the operators that key rows check, and pin the
         // shards their comparisons read in the query's pins.
-        let terms = TermView::new(Arc::clone(store), self.dict_novelty.clone())
-            .with_namespace_codes_fallback(self.namespace_codes_fallback.clone())
+        let terms = self
+            .terms
+            .term_view()?
             .with_tracker(self.tracker.clone())
             .with_key_read_errors(Arc::clone(&self.key_read_errors))
             .with_shard_pins(Arc::clone(&self.vector_shard_pins));
@@ -1846,14 +1949,8 @@ impl<'a> ExecutionContext<'a> {
     /// subject id of this context's store whatever graphs are active (a path
     /// endpoint). `None` with no store.
     pub(crate) fn store_term_view(&self) -> Option<TermView> {
-        self.term_view().or_else(|| {
-            let store = self.binary_store.as_ref()?;
-            Some(
-                TermView::new(Arc::clone(store), self.dict_novelty.clone())
-                    .with_namespace_codes_fallback(self.namespace_codes_fallback.clone())
-                    .with_tracker(self.tracker.clone()),
-            )
-        })
+        self.term_view()
+            .or_else(|| Some(self.terms.term_view()?.with_tracker(self.tracker.clone())))
     }
 
     /// `f` over this scope's decoder ([`Self::term_view`]), built once per
@@ -1874,10 +1971,7 @@ impl<'a> ExecutionContext<'a> {
 
     /// The store and dictionary novelty [`Self::term_view`] reads, by address.
     fn term_view_key(&self) -> TermViewKey {
-        (
-            self.binary_store.as_ref().map(|s| Arc::as_ptr(s) as usize),
-            self.dict_novelty.as_ref().map(|d| Arc::as_ptr(d) as usize),
-        )
+        self.terms.id_key()
     }
 
     /// Decode an `EncodedLit` binding value using DictNovelty-aware routing.
@@ -1945,8 +2039,8 @@ impl<'a> ExecutionContext<'a> {
             return hit.clone();
         }
         let resolved: Option<Arc<str>> = self
-            .binary_store
-            .as_deref()
+            .terms
+            .store()
             .and_then(|s| s.decode_meta(lang_id, fluree_db_core::list_index::NONE))
             .and_then(|m| m.lang)
             .map(Arc::from);
@@ -1970,7 +2064,7 @@ impl<'a> ExecutionContext<'a> {
         s_id: u64,
         resolve: impl FnOnce() -> Option<Arc<str>>,
     ) -> Option<Arc<str>> {
-        let store_id = self.binary_store.as_deref()?.store_id();
+        let store_id = self.terms.store()?.store_id();
         memoize_subject_iri(&self.subject_iri_cache, (store_id, s_id), resolve)
     }
 
@@ -2068,20 +2162,38 @@ impl<'a> ExecutionContext<'a> {
     /// its IRI, or `L#<iri>` for a graph registered under the ledger's own
     /// address. Excludes the default and reserved system graphs, and a graph
     /// no name reads back; empty when the query names a dataset.
-    pub fn single_db_user_graph_iris(&self) -> Vec<Arc<str>> {
+    ///
+    /// Each comes with the binding of its name ([`Self::iri_binding`]). The
+    /// snapshot keeps the names and their `Sid`s
+    /// ([`LedgerSnapshot::user_graph_names`]), so listing the graphs encodes
+    /// nothing unless this context reads terms through another table.
+    pub fn single_db_user_graphs(&self) -> Vec<UserGraph> {
         if self.explicit_dataset().is_some() {
             return Vec::new();
         }
+        let names = self.active_snapshot.user_graph_names();
         let registry = &self.active_snapshot.graph_registry;
-        let target = fluree_db_core::TargetLedger::new(&self.active_snapshot.ledger_id, registry);
-        registry
-            .iter_visible_entries(self.to_t)
-            .filter(|(g, _)| *g >= FIRST_USER_GRAPH_ID)
-            .filter_map(|(g, iri)| {
-                target
-                    .enumeration_name(iri, g)
-                    .map(|name| Arc::from(name.as_ref()))
+        let snapshot_encodes = self.namespaces().id() == names.table();
+        names
+            .iter()
+            .filter(|graph| registry.visible_at(graph.g_id, self.to_t))
+            .map(|graph| UserGraph {
+                g_id: graph.g_id,
+                binding: if snapshot_encodes && !self.binds_iris_unencoded() {
+                    crate::binding::Binding::sid(graph.sid.clone())
+                } else {
+                    self.iri_binding(&graph.name)
+                },
+                iri: Arc::clone(&graph.name),
             })
+            .collect()
+    }
+
+    /// The names of [`Self::single_db_user_graphs`].
+    pub fn single_db_user_graph_iris(&self) -> Vec<Arc<str>> {
+        self.single_db_user_graphs()
+            .into_iter()
+            .map(|graph| graph.iri)
             .collect()
     }
 
@@ -2091,11 +2203,11 @@ impl<'a> ExecutionContext<'a> {
     /// Used by `GraphOperator` to switch graph context during GRAPH pattern execution.
     ///
     /// A read inside the scope applies the policy that governs the graph it
-    /// names, resolved here, once, so every reader of this context sees it. A
-    /// dataset member's comes from the resolver the generic per-member scan
-    /// uses (`member_policy`); a graph of the ledger outside a dataset from
-    /// `ledger_graph_policy`. In a dataset a graph that is not a member keeps
-    /// this context's, and no single-graph reader reads it
+    /// names, resolved here, once, so every reader of this context sees it, at
+    /// any scope depth. A dataset member's comes from the resolver the generic
+    /// per-member scan uses (`member_policy`); a graph of the ledger outside a
+    /// dataset from `ledger_graph_policy`. In a dataset a graph that is not a
+    /// member keeps this context's, and no single-graph reader reads it
     /// ([`ScopeKind::None`]).
     pub fn with_active_graph(&self, iri: Arc<str>) -> Self {
         let member = self.dataset.and_then(|ds| ds.named_graph(&iri));
@@ -2107,7 +2219,10 @@ impl<'a> ExecutionContext<'a> {
             .or_else(|| self.single_db_user_graph_id(&iri))
             .unwrap_or(self.binary_g_id);
         let (policy_enforcer, policy_source) = match member {
-            Some(graph) => self.member_policy(graph),
+            Some(graph) => {
+                let (enforcer, source) = self.member_policy(graph);
+                (enforcer.cloned(), source.cloned())
+            }
             None => self.ledger_graph_policy(binary_g_id),
         };
         let active_graph = ActiveGraph::Named(iri);
@@ -2122,6 +2237,7 @@ impl<'a> ExecutionContext<'a> {
             policy_enforcer,
             policy_source,
             graph_policies: self.graph_policies.clone(),
+            query_policy: self.query_policy.clone(),
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
             vector_provider: self.vector_provider,
@@ -2140,10 +2256,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: self.trust_fk_refs,
             deterministic_scans: self.deterministic_scans,
             path_pair_limit: self.path_pair_limit,
-            binary_store: self.binary_store.clone(),
+            terms: self.terms.clone(),
             binary_g_id,
-            dict_novelty: self.dict_novelty.clone(),
-            namespace_codes_fallback: self.namespace_codes_fallback.clone(),
             runtime_small_dicts: self.runtime_small_dicts,
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
@@ -2169,8 +2283,15 @@ impl<'a> ExecutionContext<'a> {
 
     /// Create a new context with the default graph(s) active
     ///
-    /// Returns to querying the default graph(s) after a GRAPH pattern.
+    /// Returns to querying the default graph(s) after a GRAPH pattern. In a
+    /// dataset that is under the query's own policy, not the policy of the
+    /// graph scope it leaves; a per-member context (no dataset) keeps its
+    /// member's.
     pub fn with_default_graph(&self) -> Self {
+        let (policy_enforcer, policy_source) = match (&self.query_policy, self.dataset) {
+            (Some(query), Some(_)) => (query.enforcer.clone(), query.source.clone()),
+            _ => (self.policy_enforcer.clone(), self.policy_source.clone()),
+        };
         // In dataset mode, ensure binary scans route back to the default graph's g_id.
         // When multiple default graphs are active, binary scans can't represent a union;
         // in those cases, operators should fall back to range scans (dataset-aware).
@@ -2191,9 +2312,10 @@ impl<'a> ExecutionContext<'a> {
             from_t: self.from_t,
             overlay: self.overlay,
             batch_size: self.batch_size,
-            policy_enforcer: self.policy_enforcer.clone(),
-            policy_source: self.policy_source.clone(),
+            policy_enforcer,
+            policy_source,
             graph_policies: self.graph_policies.clone(),
+            query_policy: self.query_policy.clone(),
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
             vector_provider: self.vector_provider,
@@ -2212,10 +2334,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: self.trust_fk_refs,
             deterministic_scans: self.deterministic_scans,
             path_pair_limit: self.path_pair_limit,
-            binary_store: self.binary_store.clone(),
+            terms: self.terms.clone(),
             binary_g_id,
-            dict_novelty: self.dict_novelty.clone(),
-            namespace_codes_fallback: self.namespace_codes_fallback.clone(),
             runtime_small_dicts: self.runtime_small_dicts,
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
@@ -2244,26 +2364,16 @@ impl<'a> ExecutionContext<'a> {
     /// Used by SERVICE operator to execute patterns against a specific ledger.
     /// The new context uses the graph's db, overlay, and to_t settings.
     pub fn with_graph_ref(&self, graph: &GraphRef<'a>) -> Self {
-        let binary_store = Self::extract_binary_store(graph.snapshot);
-        let dict_novelty = Self::extract_dict_novelty(graph.snapshot);
-        let binary_store_namespaces = binary_store
-            .as_ref()
-            .map(|_| graph.snapshot.shared_namespaces());
+        let terms = TermSource::of(graph.snapshot);
         // An id names a term in one store and one dictionary novelty. A graph
         // read through others than this context's (the ledger at another
         // time) binds ids this context's readers cannot decode, so its scans
         // decode.
-        fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
-            match (a, b) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-        }
-        let foreign_terms = binary_store.is_some()
-            && !(same(binary_store.as_ref(), self.binary_store.as_ref())
-                && same(dict_novelty.as_ref(), self.dict_novelty.as_ref()));
-        let (policy_enforcer, policy_source) = self.member_policy(graph);
+        let foreign_terms = terms.store().is_some() && !terms.shares_ids_with(&self.terms);
+        let (policy_enforcer, policy_source) = {
+            let (enforcer, source) = self.member_policy(graph);
+            (enforcer.cloned(), source.cloned())
+        };
         // A per-graph context represents a single specific graph — NOT a
         // dataset. Clear the dataset and multi_ledger flag so inner operators
         // (BinaryScanOperator, etc.) take the single-graph path. Provenance
@@ -2279,6 +2389,7 @@ impl<'a> ExecutionContext<'a> {
             policy_enforcer,
             policy_source,
             graph_policies: None,
+            query_policy: self.query_policy.clone(),
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
             vector_provider: self.vector_provider,
@@ -2297,10 +2408,8 @@ impl<'a> ExecutionContext<'a> {
             trust_fk_refs: self.trust_fk_refs,
             deterministic_scans: self.deterministic_scans,
             path_pair_limit: self.path_pair_limit,
-            binary_store,
+            terms,
             binary_g_id: graph.g_id,
-            dict_novelty,
-            namespace_codes_fallback: binary_store_namespaces,
             runtime_small_dicts: Self::extract_runtime_small_dicts(graph.snapshot),
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
@@ -2345,45 +2454,21 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
-    /// Extract `BinaryIndexStore` from a snapshot's `RangeProvider` via downcast.
-    ///
-    /// Cost: one `TypeId` comparison. Returns `None` when no range provider is
-    /// attached (e.g. genesis / metadata-only snapshot).
+    /// The store of a snapshot's range provider, when it has one.
     pub(crate) fn extract_binary_store(snapshot: &LedgerSnapshot) -> Option<Arc<BinaryIndexStore>> {
-        Self::binary_range_provider(snapshot).map(|brp| Arc::clone(brp.store()))
+        binary_range_provider(snapshot).map(|brp| Arc::clone(brp.store()))
     }
 
-    /// The snapshot's `RangeProvider` as a [`BinaryRangeProvider`]: the store
-    /// and dictionary novelty a per-graph context reads it through.
-    fn binary_range_provider(snapshot: &LedgerSnapshot) -> Option<&BinaryRangeProvider> {
-        snapshot
-            .range_provider
-            .as_ref()
-            .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
-    }
-
-    /// Extract `DictNovelty` from a snapshot's `RangeProvider` via downcast.
-    ///
-    /// This is critical for decoding novelty-only subject/string IDs when executing via
-    /// `BinaryScanOperator`. Without it, decoding falls back to persisted forward packs and
-    /// fails for novelty IDs (e.g. "string id N not found in forward packs").
+    /// The dictionary novelty of a snapshot's range provider, when it has one.
     pub(crate) fn extract_dict_novelty(snapshot: &LedgerSnapshot) -> Option<Arc<DictNovelty>> {
-        snapshot
-            .range_provider
-            .as_ref()
-            .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
-            .map(|brp| Arc::clone(brp.dict_novelty()))
+        binary_range_provider(snapshot).map(|brp| Arc::clone(brp.dict_novelty()))
     }
 
     /// Extract `RuntimeSmallDicts` from a snapshot's `RangeProvider` via downcast.
     pub(crate) fn extract_runtime_small_dicts(
         snapshot: &'a LedgerSnapshot,
     ) -> Option<&'a RuntimeSmallDicts> {
-        snapshot
-            .range_provider
-            .as_ref()
-            .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
-            .map(|brp| brp.runtime_small_dicts().as_ref())
+        binary_range_provider(snapshot).map(|brp| brp.runtime_small_dicts().as_ref())
     }
 
     /// Attach a binary columnar index store for fast local-file scans.
@@ -2391,10 +2476,7 @@ impl<'a> ExecutionContext<'a> {
     /// When set, `BinaryScanOperator` uses the binary cursor path instead of
     /// the `range_with_overlay` fallback for reading from binary columnar indexes.
     pub fn with_binary_store(mut self, store: Arc<BinaryIndexStore>, g_id: GraphId) -> Self {
-        self.binary_store = Some(store);
-        // A namespace registered since the store was built is spelled from the
-        // snapshot's table: the term view decodes ids the scan hands out.
-        self.namespace_codes_fallback = Some(self.active_snapshot.shared_namespaces());
+        self.terms = self.terms.with_store(store);
         self.term_view_once = TermViewMemo::default();
         self.binary_g_id = g_id;
         // Store identity is part of the overlay-ops cache binding.
@@ -2405,7 +2487,7 @@ impl<'a> ExecutionContext<'a> {
 
     /// Attach a dictionary novelty layer for binary scan subject/string lookups.
     pub fn with_dict_novelty(mut self, dict_novelty: Arc<DictNovelty>) -> Self {
-        self.dict_novelty = Some(dict_novelty);
+        self.terms = self.terms.with_dict_novelty(dict_novelty);
         self.term_view_once = TermViewMemo::default();
         // Dict-novelty identity is part of the overlay-ops cache binding.
         self.overlay_ops_cache = SharedOverlayOpsCache::default();
@@ -2767,6 +2849,52 @@ mod dataset_scope_tests {
 
     const G1: &str = "http://example.org/g1";
 
+    /// A listed user graph carries the binding its name has in this context
+    /// and the id its name resolves to, whether the context reads terms
+    /// through the snapshot's table or through one a write staged on it.
+    #[test]
+    fn a_listed_user_graph_binds_as_its_name_does() {
+        const FRESH: &str = "http://fresh.example/";
+        let mut snapshot = LedgerSnapshot::genesis("test:main");
+        snapshot
+            .graph_registry
+            .apply_delta([G1, "http://fresh.example/g2"]);
+        let vars = VarRegistry::new();
+        let sid_of = |binding: &crate::binding::Binding| match binding {
+            crate::binding::Binding::Sid { sid, .. } => sid.clone(),
+            other => panic!("a graph name on one ledger binds as a Sid, got {other:?}"),
+        };
+        let agrees = |ctx: &ExecutionContext<'_>| {
+            let graphs = ctx.single_db_user_graphs();
+            assert_eq!(graphs.len(), 2);
+            for graph in &graphs {
+                assert_eq!(
+                    sid_of(&graph.binding),
+                    sid_of(&ctx.iri_binding(&graph.iri)),
+                    "{}",
+                    graph.iri
+                );
+                assert_eq!(ctx.single_db_user_graph_id(&graph.iri), Some(graph.g_id));
+            }
+            graphs
+        };
+
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        agrees(&ctx);
+
+        let code = fluree_vocab::namespaces::USER_START + 7;
+        let mut staged = snapshot.namespaces().clone();
+        assert!(staged.insert(code, FRESH).unwrap());
+        let staged_ctx = ExecutionContext::new(&snapshot, &vars).with_namespaces(Arc::new(staged));
+        let graphs = agrees(&staged_ctx);
+        assert!(
+            graphs
+                .iter()
+                .any(|graph| sid_of(&graph.binding) == Sid::new(code, "g2")),
+            "a name in the staged namespace is encoded under it"
+        );
+    }
+
     /// A union default graph is scanned as a dataset but names graphs as a
     /// single ledger does: a named graph resolves through the ledger's
     /// registry, as with no dataset at all. A dataset the query named scopes
@@ -2854,14 +2982,17 @@ mod term_view_once_tests {
         );
 
         // A dictionary novelty set after the decoder was built.
-        ctx.dict_novelty = Some(Arc::new(DictNovelty::new_uninitialized()));
+        ctx.terms = ctx
+            .terms
+            .clone()
+            .with_dict_novelty(Arc::new(DictNovelty::new_uninitialized()));
         let key = ctx.term_view_key();
         assert_ne!(ctx.term_view_once.0.get().map(|(k, _)| *k), Some(key));
         assert!(
             ctx.with_term_view(|terms| {
                 terms
                     .dict_novelty()
-                    .zip(ctx.dict_novelty.as_ref())
+                    .zip(ctx.dict_novelty())
                     .is_some_and(|(read, set)| Arc::ptr_eq(read, set))
             })
             .expect("a decoder"),
@@ -2869,7 +3000,7 @@ mod term_view_once_tests {
         );
 
         // A store dropped after it was built (the range fallback does).
-        ctx.binary_store = None;
+        ctx.drop_binary_store();
         assert!(built(&ctx).is_none(), "no store, no decoder");
     }
 }
