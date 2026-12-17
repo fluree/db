@@ -2043,6 +2043,12 @@ struct QueryState {
     /// over names bound from data asks once per row, so each name costs one
     /// nameservice lookup per query, not one per row.
     mapped: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    /// Each graph name this query looked up in the nameservice, with the live
+    /// record it found. Whichever reader asks first (the graph operator, the
+    /// SQL lane's dispatch), a name costs one lookup per query.
+    records: std::sync::Mutex<
+        std::collections::HashMap<String, Option<fluree_db_nameservice::GraphSourceRecord>>,
+    >,
 }
 
 /// A [`TableContext`] a provider resolved, when, and under which pin.
@@ -2362,8 +2368,9 @@ impl<'a> FlureeR2rmlProvider<'a> {
         }))
     }
 
-    /// The record a per-family dispatch probe ([`Self::sql_source`],
-    /// [`Self::delta_source`]) decides on.
+    /// The live record `graph_source_id` names, looked up once per query:
+    /// what [`Self::has_r2rml_mapping`] and the per-family dispatch probes
+    /// ([`Self::sql_source`], [`Self::delta_source`]) decide on.
     ///
     /// The probes receive a GRAPH IRI as the query wrote it: the SQL lane asks
     /// about every constant `GRAPH <iri>` that names a dataset member, and a
@@ -2372,20 +2379,37 @@ impl<'a> FlureeR2rmlProvider<'a> {
     /// source, so it is `Ok(None)` without a lookup. A failed lookup of a
     /// well-formed id still fails the query, so a nameservice outage cannot
     /// quietly send a real source down another plan.
-    #[cfg(any(feature = "sql", feature = "delta"))]
     async fn dispatch_record(
         &self,
         graph_source_id: &str,
     ) -> QueryResult<Option<fluree_db_nameservice::GraphSourceRecord>> {
-        let Ok(id) = fluree_db_core::LedgerId::parse(graph_source_id) else {
-            return Ok(None);
+        if let Some(record) = self
+            .state()
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(graph_source_id)
+        {
+            return Ok(record.clone());
+        }
+        let record = match fluree_db_core::LedgerId::parse(graph_source_id) {
+            Ok(id) => self
+                .fluree
+                .nameservice()
+                .lookup_graph_source(&id)
+                .await
+                .map_err(|e| QueryError::Nameservice(e.to_string()))?
+                // A drop leaves the record as a tombstone.
+                .filter(|record| !record.retracted),
+            // Not a name a graph source can have.
+            Err(_) => None,
         };
-        self.fluree
-            .nameservice()
-            .lookup_graph_source(&id)
-            .await
-            .map(|record| record.filter(|record| !record.retracted))
-            .map_err(|e| QueryError::Nameservice(e.to_string()))
+        self.state()
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(graph_source_id.to_string(), record.clone());
+        Ok(record)
     }
 
     /// The SQL source behind `graph_source_id`, or `None` when it is
@@ -3427,19 +3451,9 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         {
             return Ok(*known);
         }
-        let Ok(id) = fluree_db_core::LedgerId::parse(graph_source_id) else {
-            return Ok(false);
-        };
-        let record = self
-            .fluree
-            .nameservice()
-            .lookup_graph_source(&id)
-            .await
-            .map_err(|e| QueryError::Nameservice(e.to_string()))?;
-        let mapped = match record {
-            // A drop leaves the record as a tombstone.
-            Some(record) if !record.retracted => served_mapping_of(&record)?.is_some(),
-            _ => false,
+        let mapped = match self.dispatch_record(graph_source_id).await? {
+            Some(record) => served_mapping_of(&record)?.is_some(),
+            None => false,
         };
         self.state()
             .mapped
