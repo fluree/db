@@ -2792,6 +2792,20 @@ mod tests {
         assert_eq!(decoded.index_t, minimal_root_v6().index_t);
     }
 
+    /// A full rebuild takes the namespaces no commit defines from the
+    /// previous root, and on a ledger restored from an earlier release that
+    /// root is `main`'s: its namespace table decodes whole.
+    #[test]
+    fn fir6_reads_a_main_roots_namespace_table() {
+        let mut root = minimal_root_v6();
+        root.namespace_codes
+            .insert(13, "http://example.org/id/".to_string());
+        root.namespace_codes
+            .insert(14, "http://example.org/vocab#".to_string());
+        let decoded = IndexRoot::decode(&root.encode_main_layout()).unwrap();
+        assert_eq!(decoded.namespace_codes, root.namespace_codes);
+    }
+
     #[test]
     fn fir6_unknown_version_refused() {
         let mut bytes = minimal_root_v6().encode();
