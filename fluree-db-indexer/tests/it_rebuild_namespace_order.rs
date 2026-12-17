@@ -4,7 +4,8 @@
 //! imported that way keep those commits. Every mapping is in the chain,
 //! just late. An index build must resolve such a commit's terms against
 //! the chain's namespaces, not rewrite them to bare local names. A code no
-//! commit publishes comes from the previous index root.
+//! commit publishes comes from the previous index root, if that has it,
+//! and is otherwise an error rather than an empty prefix.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use fluree_db_core::commit::codec::write_commit;
 use fluree_db_core::{
     Commit, ContentId, ContentKind, ContentStore, Flake, FlakeValue, MemoryContentStore, Sid,
 };
-use fluree_db_indexer::IndexerConfig;
+use fluree_db_indexer::{IndexerConfig, IndexerError};
 use fluree_db_nameservice::NsRecord;
 use fluree_vocab::namespaces::{USER_START, XSD};
 
@@ -211,4 +212,31 @@ async fn incremental_build_resolves_a_namespace_published_later_in_its_window() 
     assert_eq!(built.index_t, 3);
 
     assert_name_kept(&predicate_iris(&store, &built.root_id).await);
+}
+
+/// A code that no commit publishes cannot be resolved to an IRI: the build
+/// refuses the commit instead of writing the term under an empty prefix, and
+/// says which ledger and how to repair it.
+#[tokio::test]
+async fn rebuild_refuses_a_namespace_code_no_commit_publishes() {
+    let store = MemoryContentStore::new();
+    let c1 = put_commit(&store, 1, None, &[(SUBJECTS, SUBJECTS_NS)]).await;
+
+    let staging = tempfile::TempDir::new().expect("tempdir");
+    let err = fluree_db_indexer::rebuild_index_from_commits(
+        Arc::new(store) as Arc<dyn ContentStore>,
+        LEDGER,
+        &record_at(&c1, 1),
+        config(&staging),
+    )
+    .await
+    .expect_err("an unpublished namespace code is not indexable");
+    let IndexerError::Unindexable(msg) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert!(msg.contains(&format!("namespace code {VOCAB}")), "{msg}");
+    // It names the ledger and the way out, and none of the data.
+    assert!(msg.contains(&format!("ledger {LEDGER}")), "{msg}");
+    assert!(msg.contains("Re-import the ledger"), "{msg}");
+    assert!(!msg.contains("v1") && !msg.contains("s1"), "{msg}");
 }
