@@ -10,7 +10,7 @@ When a transaction is staged against a `PolicyContext`:
 
 1. The engine resolves the request's policy set: identity-driven `f:policyClass` lookups + any inline `opts.policy` array, restricted to policies whose `f:action` includes `f:modify`.
 2. The transaction is staged into novelty (assertions and retractions are computed from `insert` / `delete` / `where` clauses).
-3. Each staged flake is checked against the matching policies.
+3. Each staged flake is checked against the matching policies. An `f:query` condition reads the ledger as it stood before the transaction unless the policy declares `f:queryState f:postState` (see [Conditions on the subject being created](#conditions-on-the-subject-being-created)).
 4. If any required policy denies a flake (or any non-required allow is missing where one would be needed), the **entire transaction is rejected**. Transactions are atomic — a partial write is never persisted.
 5. On rejection, the response carries the policy's `f:exMessage` (when supplied), the offending flake, and the policy's `@id`.
 
@@ -167,6 +167,28 @@ Verb policies get **exact** semantics on two axes where bare `f:modify` keeps it
 
 With `default-allow: false`, the holder can insert new `ex:Lead` subjects (any of their properties — typing the new subject as `ex:Lead` in the same transaction is what brings it under the grant) and nothing else: no other class can be minted, existing Leads can't be edited or removed. Pair with a SHACL shape (`sh:closed`, required properties) to constrain *what a valid Lead looks like* — the shape is identity-invariant; the policy is who may create. Because of that, SHACL reads the written graph, the shapes graph and any [`f:additionalDataSource`](../guides/cookbook-shacl.md#validating-against-other-graphs) graph in full, whatever the writer's policy allows, so a violation can show a writer a value their policy hides. List only graphs every writer may see, or accept that.
 
+### Conditions on the subject being created
+
+An `f:query` condition reads **pre-transaction state** by default: the committed data as it stood before the write. A subject the transaction creates is not there yet, so a condition about the new subject itself, such as "its `ex:owner` is the requester", finds nothing and denies the create. A condition that reads only data the transaction does not write, such as the identity's role or a parent record's status, works for a create as it does for an edit.
+
+To check the subject being created, declare `f:queryState f:postState`. The condition then reads the committed data plus the flakes this transaction stages, so it sees the values the create asserts:
+
+```json
+{
+  "@id": "ex:create-own-records",
+  "@type": ["f:AccessPolicy", "ex:CorpPolicy"],
+  "f:required": true,
+  "f:action": {"@id": "f:create"},
+  "f:queryState": {"@id": "f:postState"},
+  "f:query": {
+    "@type": "f:sparql",
+    "@value": "ASK { $identity <http://example.org/user> ?user . $this <http://example.org/owner> ?user }"
+  }
+}
+```
+
+A post-state condition is satisfied by anything the transaction writes, including facts written only to pass it. The policy above trusts the identity's `ex:user` link: a writer who could change that link in the same transaction could point it at another user and create records in that user's name. Write-protect every fact a post-state condition relies on. Keep conditions on edits and deletes in pre-state, where a writer cannot pass an owner check by rewriting the record's `ex:owner` in the same transaction. [Owner-only edits](#owner-only-edits) puts these pieces together.
+
 ### Lifecycle edge cases
 
 - A subject can be hollowed out by an `f:update` holder — values removed one by one — but never fully removed: retracting its last flakes classifies as `f:delete`. Use SHACL `sh:minCount` on required properties to prevent degrading below the shape's minimum.
@@ -208,16 +230,41 @@ Combined with `default-allow: true` (or a permissive default `f:modify` policy),
 ### Owner-only edits
 
 ```json
-{
-  "@id": "ex:owner-edit",
-  "@type": ["f:AccessPolicy", "ex:CorpPolicy"],
-  "f:required": true,
-  "f:action": [{"@id": "f:modify"}],
-  "f:query": "{\"where\": [{\"@id\": \"?$identity\", \"http://example.org/user\": {\"@id\": \"?user\"}}, {\"@id\": \"?$this\", \"http://example.org/owner\": {\"@id\": \"?user\"}}]}"
-}
+[
+  {
+    "@id": "ex:owner-edit",
+    "@type": ["f:AccessPolicy", "ex:CorpPolicy"],
+    "f:required": true,
+    "f:action": [{"@id": "f:update"}, {"@id": "f:delete"}],
+    "f:exMessage": "Only the owner may change or remove a record.",
+    "f:query": "{\"where\": [{\"@id\": \"?$identity\", \"http://example.org/user\": {\"@id\": \"?user\"}}, {\"@id\": \"?$this\", \"http://example.org/owner\": {\"@id\": \"?user\"}}]}"
+  },
+  {
+    "@id": "ex:owner-create",
+    "@type": ["f:AccessPolicy", "ex:CorpPolicy"],
+    "f:required": true,
+    "f:action": [{"@id": "f:create"}],
+    "f:queryState": {"@id": "f:postState"},
+    "f:exMessage": "New records must name their creator as owner.",
+    "f:query": "{\"where\": [{\"@id\": \"?$identity\", \"http://example.org/user\": {\"@id\": \"?user\"}}, {\"@id\": \"?$this\", \"http://example.org/owner\": {\"@id\": \"?user\"}}]}"
+  },
+  {
+    "@id": "ex:user-link-locked",
+    "@type": ["f:AccessPolicy", "ex:CorpPolicy"],
+    "f:required": true,
+    "f:onProperty": [{"@id": "http://example.org/user"}],
+    "f:action": [{"@id": "f:modify"}],
+    "f:exMessage": "Identity links are managed by administrators.",
+    "f:allow": false
+  }
+]
 ```
 
-The `f:query` resolves the identity's user and verifies that `?$this` (the entity being modified) has that user as its owner.
+Each `f:query` resolves the identity's user and checks that `?$this`, the subject being written, has that user as its owner.
+
+- `ex:owner-edit` checks edits and deletes against the owner the record has before the transaction, so a writer cannot take over someone else's record by rewriting its `ex:owner` in the same write.
+- `ex:owner-create` checks creates against the state after the transaction, because a new record's `ex:owner` is asserted in that same write. A create that names the writer's user as owner is allowed; one that names another user, or no owner, is denied. A single `f:modify` policy with this condition denies every create, since in pre-state the new subject has no owner.
+- `ex:user-link-locked` keeps holders of the class from writing `ex:user` at all, even on an identity record they own. Both conditions trust that link, and `ex:owner-create` would accept a link written in the same transaction. Manage identity links under a different policy class.
 
 ### Status-based gates
 

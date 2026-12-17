@@ -5,6 +5,7 @@ members = [
     "fluree-graph-ir",
     "fluree-graph-format",
     "fluree-graph-turtle",
+    "fluree-graph-rdfxml",
     "fluree-graph-json-ld",
     "fluree-db-core",
     "fluree-db-crypto",

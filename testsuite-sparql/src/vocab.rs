@@ -111,6 +111,8 @@ pub mod rdft {
         "http://www.w3.org/ns/rdftest#TestTrigNegativeSyntax";
     pub const TEST_TRIG_EVAL: &str = "http://www.w3.org/ns/rdftest#TestTrigEval";
     pub const TEST_TRIG_NEGATIVE_EVAL: &str = "http://www.w3.org/ns/rdftest#TestTrigNegativeEval";
+    pub const TEST_XML_EVAL: &str = "http://www.w3.org/ns/rdftest#TestXMLEval";
+    pub const TEST_XML_NEGATIVE_SYNTAX: &str = "http://www.w3.org/ns/rdftest#TestXMLNegativeSyntax";
 }
 
 /// Standard RDF vocabulary
