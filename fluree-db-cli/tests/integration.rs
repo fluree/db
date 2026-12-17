@@ -9366,6 +9366,158 @@ fn a_flag_disagreeing_with_the_query_is_refused() {
         .stderr(predicate::str::contains("the transaction's opts.identity"));
 }
 
+/// A compact IRI in `--as` or `--policy-class` is expanded with the stored
+/// prefixes before the flags are compared with the request's own options, so a
+/// class the two spell differently is one class, and two classes are still a
+/// disagreement.
+#[test]
+fn a_compact_policy_flag_is_expanded_before_it_is_compared() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+    fluree_cmd(&tmp)
+        .args(["create", "bug-repro"])
+        .assert()
+        .success();
+    fluree_cmd(&tmp)
+        .args(["insert", "-l", "bug-repro", "-e", BUG_REPRO])
+        .assert()
+        .success();
+
+    const COMPACT: [&str; 4] = ["--as", "ex:userIdentity", "--policy-class", "ex:TestPolicy"];
+    let jsonld = |from: &str, opts: &str| {
+        format!(
+            r#"{{"@context":{{"ex":"http://example.org/"}},{from}"select":["?name","?secret"],"where":[{{"@id":"?s","ex:name":"?name"}},["optional",{{"@id":"?s","ex:secret":"?secret"}}]]{opts}}}"#
+        )
+    };
+    let sparql = |pragmas: &str, from: &str| {
+        format!(
+            "{pragmas}PREFIX ex: <http://example.org/>\nSELECT ?name ?secret {from} \
+             WHERE {{ ?s ex:name ?name . OPTIONAL {{ ?s ex:secret ?secret }} }}"
+        )
+    };
+    let query = |format: &str, text: &str, flags: &[&str]| {
+        fluree_cmd(&tmp)
+            .args(["query", "bug-repro", format, "--format", "json", "-e", text])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let multi = |opts: &str, flags: &[&str]| {
+        let envelope = format!(
+            r#"{{{opts}"queries":{{"q":{{"language":"jsonld","query":{}}}}}}}"#,
+            jsonld(r#""from":"bug-repro:main","#, "")
+        );
+        fluree_cmd(&tmp)
+            .args(["--direct", "multi-query", "--output", "json", "-e"])
+            .arg(&envelope)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+
+    // No stored prefix: the class cannot be resolved, so the query is refused.
+    let out = query("--sparql", &sparql("", ""), &COMPACT);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("ex:TestPolicy"),
+        "no stored prefix: {stderr}"
+    );
+
+    fluree_cmd(&tmp)
+        .args(["prefix", "add", "ex", "http://example.org/"])
+        .assert()
+        .success();
+
+    let own_class = |class: &str| format!(r#""opts":{{"policy-class":["{class}"]}}"#);
+    let full = own_class("http://example.org/TestPolicy");
+    let other = own_class("http://example.org/OtherPolicy");
+    let both = "FROM <bug-repro:main> FROM <people:main>";
+    let both_list = r#""from":["bug-repro:main","people:main"],"#;
+
+    let same = [
+        (
+            "no options of its own",
+            query("--sparql", &sparql("", ""), &COMPACT),
+        ),
+        (
+            "JSON-LD opts, full IRIs",
+            query(
+                "--jsonld",
+                &jsonld(
+                    "",
+                    r#","opts":{"identity":"http://example.org/userIdentity","policy-class":"http://example.org/TestPolicy"}"#,
+                ),
+                &COMPACT,
+            ),
+        ),
+        (
+            "JSON-LD opts, from list",
+            query(
+                "--jsonld",
+                &jsonld(both_list, &format!(",{full}")),
+                &COMPACT,
+            ),
+        ),
+        (
+            "pragma, prefixed name",
+            query(
+                "--sparql",
+                &sparql("# PRAGMA policy-class: ex:TestPolicy\n", ""),
+                &COMPACT,
+            ),
+        ),
+        (
+            "pragma, full IRI, FROM both ledgers",
+            query(
+                "--sparql",
+                &sparql(
+                    "# PRAGMA policy-class: <http://example.org/TestPolicy>\n",
+                    both,
+                ),
+                &COMPACT,
+            ),
+        ),
+        ("multi-query envelope", multi(&format!("{full},"), &COMPACT)),
+    ];
+    for (case, out) in same {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("Alice") && !stdout.contains("ssn-"),
+            "{case}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let different = [
+        (
+            "JSON-LD opts",
+            query("--jsonld", &jsonld("", &format!(",{other}")), &COMPACT),
+        ),
+        (
+            "pragma",
+            query(
+                "--sparql",
+                &sparql("# PRAGMA policy-class: ex:OtherPolicy\n", ""),
+                &COMPACT,
+            ),
+        ),
+        (
+            "multi-query envelope",
+            multi(&format!("{other},"), &COMPACT),
+        ),
+    ];
+    for (case, out) in different {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && stderr.contains("disagrees with")
+                && stderr.contains("http://example.org/TestPolicy")
+                && stderr.contains("http://example.org/OtherPolicy"),
+            "{case}: {stderr}"
+        );
+    }
+}
+
 /// A `null` in a multi-query cannot clear a policy flag. The dispatcher lays a
 /// sub-query's `opts`, and then its body's, over the envelope's, where the flags
 /// go, so a null there replaced the flag: with `--no-default-allow`, a sub-query
