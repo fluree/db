@@ -8,7 +8,9 @@
 
 use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
 use crate::ir::triple::{Ref, Term, TriplePattern};
-use crate::ir::{Expression, FlakeValue, Function, GeoSearchCenter, GeoSearchPattern, Pattern};
+use crate::ir::{
+    Expression, FlakeValue, Function, GeoSearchCenter, GeoSearchPattern, GraphName, Pattern,
+};
 use crate::var_registry::VarId;
 use fluree_db_core::geo::try_extract_point;
 use fluree_db_core::Sid;
@@ -31,25 +33,27 @@ pub fn rewrite_geo_patterns<F>(patterns: Vec<Pattern>, encode_iri: &F) -> Vec<Pa
 where
     F: Fn(&str) -> Option<Sid>,
 {
-    rewrite_recursive(patterns, encode_iri, true, &mut false)
+    rewrite_recursive(patterns, encode_iri, &|_| true, None, &mut Found::default())
 }
 
-/// [`rewrite_geo_patterns`] when `index_covers` — the binary index the
-/// GeoSearch operator reads covers the query's `t` — and the patterns as
-/// written otherwise, stamping the `geo_search` routing site either way when
-/// the query has a shape to rewrite.
+/// [`rewrite_geo_patterns`] in each scope `index_covers` — the binary index
+/// the GeoSearch operator reads there covers that scope's `t` — and the
+/// patterns as written in any other, stamping the `geo_search` routing site
+/// either way when the query has a shape to rewrite. `index_covers` is asked
+/// for the query's own scope (`None`) and for each `GRAPH` block, whose graph
+/// can be read at another `t`, through an index of its own or none.
 pub fn rewrite_geo_patterns_if_indexed<F>(
     patterns: Vec<Pattern>,
     encode_iri: &F,
-    index_covers: bool,
+    index_covers: &dyn Fn(Option<&GraphName>) -> bool,
 ) -> Vec<Pattern>
 where
     F: Fn(&str) -> Option<Sid>,
 {
-    let mut found = false;
-    let patterns = rewrite_recursive(patterns, encode_iri, index_covers, &mut found);
-    if found {
-        let outcome = if index_covers {
+    let mut found = Found::default();
+    let patterns = rewrite_recursive(patterns, encode_iri, index_covers, None, &mut found);
+    if found.shape {
+        let outcome = if found.rewritten {
             FastPathOutcome::Proceed
         } else {
             FastPathOutcome::Fallback(FastPathFallback::GateDeclined)
@@ -59,11 +63,19 @@ where
     patterns
 }
 
+/// What a rewrite met: a shape it handles, and one it rewrote.
+#[derive(Default)]
+struct Found {
+    shape: bool,
+    rewritten: bool,
+}
+
 fn rewrite_recursive<F>(
     patterns: Vec<Pattern>,
     encode_iri: &F,
-    apply: bool,
-    found: &mut bool,
+    index_covers: &dyn Fn(Option<&GraphName>) -> bool,
+    scope: Option<&GraphName>,
+    found: &mut Found,
 ) -> Vec<Pattern>
 where
     F: Fn(&str) -> Option<Sid>,
@@ -79,9 +91,14 @@ where
         .into_iter()
         .map(|p| match p {
             Pattern::Service(_) | Pattern::Subquery(_) => p,
-            other => {
-                other.map_subpatterns(&mut |xs| rewrite_recursive(xs, encode_iri, apply, found))
+            Pattern::Graph { name, patterns } => {
+                let patterns =
+                    rewrite_recursive(patterns, encode_iri, index_covers, Some(&name), found);
+                Pattern::Graph { name, patterns }
             }
+            other => other.map_subpatterns(&mut |xs| {
+                rewrite_recursive(xs, encode_iri, index_covers, scope, found)
+            }),
         })
         .collect();
 
@@ -89,12 +106,15 @@ where
     let candidates = find_geo_candidates(&patterns, encode_iri);
 
     // 3. Apply rewrites
-    *found |= !candidates.is_empty();
-    if candidates.is_empty() || !apply {
-        patterns
-    } else {
-        apply_rewrites(patterns, candidates)
+    if candidates.is_empty() {
+        return patterns;
     }
+    found.shape = true;
+    if !index_covers(scope) {
+        return patterns;
+    }
+    found.rewritten = true;
+    apply_rewrites(patterns, candidates)
 }
 
 /// A candidate for geo rewrite
@@ -699,5 +719,79 @@ mod tests {
             }
             _ => panic!("Expected Optional pattern"),
         }
+    }
+
+    /// Each `GRAPH` block is rewritten by its own graph's index, not the
+    /// query's: a block whose graph's index does not cover its `t` keeps its
+    /// patterns, beside one whose does, and whatever it is nested in.
+    #[test]
+    fn a_graph_block_is_rewritten_only_where_its_own_index_covers_it() {
+        let mut vars = VarRegistry::new();
+        let mut near = |place: &str, loc: &str, dist: &str| {
+            let (place, loc, dist) = (
+                vars.get_or_insert(place),
+                vars.get_or_insert(loc),
+                vars.get_or_insert(dist),
+            );
+            vec![
+                Pattern::Triple(TriplePattern::new(
+                    Ref::Var(place),
+                    Ref::Sid(Sid::new(1, "location")),
+                    Term::Var(loc),
+                )),
+                Pattern::Bind {
+                    var: dist,
+                    expr: Expression::Call {
+                        func: Function::GeofDistance,
+                        args: vec![
+                            Expression::Var(loc),
+                            Expression::Const(FlakeValue::String("POINT(2.35 48.86)".to_string())),
+                        ],
+                    },
+                },
+                Pattern::Filter(Expression::lt(
+                    Expression::Var(dist),
+                    Expression::Const(FlakeValue::Long(1000)),
+                )),
+            ]
+        };
+        let graph = |name: &str, patterns| Pattern::Graph {
+            name: GraphName::Iri(name.into()),
+            patterns,
+        };
+        let mut patterns = near("?a", "?al", "?ad");
+        patterns.push(graph("covered", near("?b", "?bl", "?bd")));
+        patterns.push(graph("uncovered", near("?c", "?cl", "?cd")));
+        patterns.push(graph(
+            "covered",
+            vec![graph("uncovered", near("?d", "?dl", "?dd"))],
+        ));
+
+        let rewritten = rewrite_geo_patterns_if_indexed(
+            patterns,
+            &mock_encoder,
+            &|scope| !matches!(scope, Some(GraphName::Iri(iri)) if iri.as_ref() == "uncovered"),
+        );
+
+        let searches = |patterns: &[Pattern]| match patterns {
+            [Pattern::GeoSearch(_)] => true,
+            [Pattern::Triple(_), Pattern::Bind { .. }, Pattern::Filter(_)] => false,
+            other => panic!("neither rewritten nor as written: {other:?}"),
+        };
+        let mut blocks = Vec::new();
+        let mut own = Vec::new();
+        for pattern in rewritten {
+            match pattern {
+                Pattern::Graph { patterns, .. } => blocks.push(patterns),
+                other => own.push(other),
+            }
+        }
+        assert!(searches(&own), "the query's own scope is covered");
+        assert!(searches(&blocks[0]), "a covered graph");
+        assert!(!searches(&blocks[1]), "an uncovered graph");
+        let [Pattern::Graph { patterns, .. }] = blocks[2].as_slice() else {
+            panic!("a nested block: {:?}", blocks[2]);
+        };
+        assert!(!searches(patterns), "an uncovered graph in a covered one");
     }
 }

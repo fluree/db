@@ -300,6 +300,17 @@ impl Operator for S2SearchOperator {
             return Ok(Some(Batch::empty(self.in_schema.clone())?));
         }
 
+        // The providers index the query's own store. A graph read through
+        // another (the ledger at another time) is refused rather than answered
+        // from that one.
+        if ctx.spatial_providers.is_some() && !ctx.reads_query_store() {
+            return Err(QueryError::UnsupportedFeature(
+                "S2Search reads the spatial index of the query's own graph; this GRAPH scope \
+                 reads the ledger at another time"
+                    .to_string(),
+            ));
+        }
+
         // Get spatial index provider from context based on predicate
         let providers = match ctx.spatial_providers {
             Some(p) => p,
