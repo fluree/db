@@ -221,9 +221,19 @@ Inline policies, additional `policy-values`, and multiple `policy-class` entries
 
 ## Multi-graph queries
 
-Policies apply per-flake, regardless of which named graph the flake came from. A query that pulls from multiple `from-named` graphs sees a uniformly filtered result — there's no per-graph policy override.
+Each graph is read under the policy that governs it. With one policy configuration for the whole ledger, that is the same policy for every graph.
 
-If different graphs need different policy regimes, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, use separate ledgers.
+A ledger's config can give a graph `f:policyDefaults` of its own ([Different policy per graph](../ledger-config/README.md#different-policy-per-graph)). That graph is then read under them however a query reaches it:
+
+- a view of the graph (`mydb:main#<graph>`), or `from` / `from-named` naming it
+- a `GRAPH` pattern, including one with a graph variable
+- the [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph)
+
+A request's own policy options are merged with each graph's config in turn. A graph whose config does not let the request override keeps its configured policy, and a request option that graph refuses fails the query.
+
+A query that can read a graph governed this way runs under a view policy as a whole, so what needs an unrestricted view (query-time rules, `EXPLAIN ANALYZE`) is refused.
+
+Within one graph, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, separate ledgers stay the simplest model.
 
 ## Graph sources (Iceberg / SQL)
 
