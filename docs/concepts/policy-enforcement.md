@@ -69,7 +69,7 @@ When a request hits a flake, the engine collects every policy that targets it:
 
 Two delivery channels, often mixed:
 
-- **Stored** — write policies into the ledger as data. Tag each policy with a class (e.g. `ex:CorpPolicy`), and tag each identity entity with `f:policyClass` linking to that class. At request time, pass `policy-class: ["ex:CorpPolicy"]` and the engine pulls the matching policy set from the ledger automatically. Stored policies are versioned, time-travelable, and consistent across all callers — the right approach for production.
+- **Stored** — write policies into the ledger as data. Tag each policy with a class (e.g. `ex:CorpPolicy`), and tag each identity entity with `f:policyClass` linking to that class. At request time, pass its full IRI in `policy-class` (e.g. `["http://example.org/CorpPolicy"]`) and the engine pulls the matching policy set from the ledger automatically. Stored policies are versioned, time-travelable, and consistent across all callers — the right approach for production.
 - **Inline** — pass policies in `opts.policy` (an array of policy nodes) or via the `fluree-policy` HTTP header. Useful for ad-hoc queries, automated tests, and admin scripts.
 
 The two can be combined: a query can carry a `policy-class` *and* an additional inline `policy`.
