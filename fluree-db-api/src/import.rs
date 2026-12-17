@@ -4727,6 +4727,12 @@ where
         None
     };
 
+    // Codes the ledger already has, which earlier commits published. The
+    // prelude's below are new to this import even though the registry holds
+    // them: they stay in its pending delta, so the shared allocator counts
+    // them as still to publish, and the first commit to use each publishes it.
+    let mut published_codes: FxHashSet<u16> = state.ns_registry.all_codes();
+
     // For streaming: pre-register prelude prefixes so the shared allocator
     // includes them (they won't appear as @prefix directives in chunk data).
     if let Some(ref prelude) = streaming_prelude {
@@ -4739,7 +4745,6 @@ where
     }
 
     let shared_alloc = Arc::new(SharedNamespaceAllocator::from_registry(&state.ns_registry));
-    let mut published_codes: FxHashSet<u16> = state.ns_registry.all_codes();
 
     // Create shared allocators for the spool pipeline (Tier 2).
     // These are the same seed values as GlobalDicts::new(), but wrapped in

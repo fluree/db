@@ -431,6 +431,28 @@ mod inner {
         pub spool_result: Option<crate::import_sink::BufferedSpoolResult>,
     }
 
+    /// Record in the registry's pending delta, for this commit's
+    /// `namespace_delta`, the import-new codes its chunk used that no earlier
+    /// commit published. A worker reports every import-new code it uses;
+    /// those an earlier commit published are in the registry already.
+    fn adopt_unpublished_codes(
+        registry: &mut NamespaceRegistry,
+        shared_ns: &SharedNamespaceAllocator,
+        new_codes: FxHashSet<u16>,
+    ) -> Result<()> {
+        let unpublished: FxHashSet<u16> = new_codes
+            .into_iter()
+            .filter(|code| registry.get_prefix(*code).is_none())
+            .collect();
+        if !unpublished.is_empty() {
+            let adopted = shared_ns.lookup_codes(&unpublished);
+            registry
+                .adopt_delta_for_persistence(&adopted)
+                .map_err(|e| TransactError::Parse(format!("namespace adopt conflict: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// Import a single TTL chunk as a v2 commit blob.
     ///
     /// Parses the Turtle input, streams flakes through the commit-v2 writer,
@@ -516,14 +538,11 @@ mod inner {
 
             // Adopt this commit's shared-allocator codes into the registry so
             // take_delta() includes them in the commit's namespace_delta.
-            let new_codes = worker_cache.into_new_codes();
-            if !new_codes.is_empty() {
-                let adopted = shared_ns.lookup_codes(&new_codes);
-                state
-                    .ns_registry
-                    .adopt_delta_for_persistence(&adopted)
-                    .map_err(|e| TransactError::Parse(format!("namespace adopt conflict: {e}")))?;
-            }
+            adopt_unpublished_codes(
+                &mut state.ns_registry,
+                &shared_ns,
+                worker_cache.into_new_codes(),
+            )?;
             let ns_delta = state.ns_registry.take_delta();
             let ns_codes_after = state.ns_registry.code_count();
 
@@ -682,14 +701,11 @@ mod inner {
             let spool_result = spool_ctx.map(crate::import_sink::SpoolContext::finish_buffered);
             let op_count = writer.op_count();
 
-            let new_codes = worker_cache.into_new_codes();
-            if !new_codes.is_empty() {
-                let adopted = shared_ns.lookup_codes(&new_codes);
-                state
-                    .ns_registry
-                    .adopt_delta_for_persistence(&adopted)
-                    .map_err(|e| TransactError::Parse(format!("namespace adopt conflict: {e}")))?;
-            }
+            adopt_unpublished_codes(
+                &mut state.ns_registry,
+                &shared_ns,
+                worker_cache.into_new_codes(),
+            )?;
             let ns_delta = state.ns_registry.take_delta();
             let ns_codes_after = state.ns_registry.code_count();
 
@@ -940,14 +956,11 @@ mod inner {
         // Adopt codes this commit allocated in the shared allocator into the
         // registry, recording them for persistence so take_delta() below
         // includes them in this commit's namespace_delta.
-        let new_codes = worker_cache.into_new_codes();
-        if !new_codes.is_empty() {
-            let adopted = shared_ns.lookup_codes(&new_codes);
-            state
-                .ns_registry
-                .adopt_delta_for_persistence(&adopted)
-                .map_err(|e| TransactError::Parse(format!("namespace adopt conflict: {e}")))?;
-        }
+        adopt_unpublished_codes(
+            &mut state.ns_registry,
+            &shared_ns,
+            worker_cache.into_new_codes(),
+        )?;
 
         // 4. Resolve txn-meta if present
         let txn_meta = if let Some(ref raw_meta) = phase1.raw_meta {
@@ -1181,11 +1194,10 @@ mod inner {
         pub writer: StreamingCommitWriter,
         /// Number of flakes (ops) encoded.
         pub op_count: u32,
-        /// Namespace codes first observed after this worker's snapshot
-        /// (code >= snapshot_next_code). Includes codes allocated by this
-        /// worker AND codes allocated by other workers that this chunk uses.
-        /// The serial finalizer uses this to determine which codes need to
-        /// be "published" in this commit's namespace_delta.
+        /// Namespace codes new to the import that this chunk uses
+        /// (code >= the allocator's publish floor), whichever worker
+        /// allocated them. The serial finalizer publishes in this commit's
+        /// namespace_delta those that no earlier commit has.
         pub new_codes: FxHashSet<u16>,
         /// Turtle @prefix short names from this chunk: IRI → short prefix.
         pub prefix_map: HashMap<String, String>,
