@@ -109,10 +109,14 @@ fn reached_the_source((status, body): &(StatusCode, String)) {
     );
 }
 
-/// The missing ledger's own not-found, typed.
+/// The missing ledger's own not-found, typed and worded as its load wrote it.
 fn ledger_not_found((status, body): &(StatusCode, String)) {
     assert_eq!(*status, StatusCode::NOT_FOUND, "{body}");
     assert!(body.contains("err:db/LedgerNotFound"), "{body}");
+    assert!(
+        body.contains("Ledger error: Ledger not found: nope:main"),
+        "{body}"
+    );
 }
 
 const SPARQL: &str = "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1";
@@ -169,8 +173,27 @@ async fn jsonld_with_policy_on_the_ledger_route_reaches_a_graph_source() {
         )
         .await,
     );
-    let (status, body) = post(&state, "/v1/fluree/query/nope:main", &[ct], query).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    ledger_not_found(&post(&state, "/v1/fluree/query/nope:main", &[ct], query).await);
+}
+
+/// An id that names neither a ledger nor a graph source keeps its load's own
+/// not-found on the ledger route, with no policy and in each body: SPARQL,
+/// JSON-LD, and JSON-LD naming it in `from`.
+#[tokio::test]
+async fn a_missing_ledger_keeps_its_loads_not_found_on_the_ledger_route() {
+    let (_tmp, state) = state_with_graph_source().await;
+    let sparql = ("content-type", "application/sparql-query");
+    let jsonld = ("content-type", "application/json");
+    let query = json!({"select": ["?s"], "where": {"@id": "?s", "?p": "?o"}, "limit": 1});
+    let mut from = query.clone();
+    from["from"] = json!("nope:main");
+    for (headers, body) in [
+        (sparql, SPARQL.to_string()),
+        (jsonld, query.to_string()),
+        (jsonld, from.to_string()),
+    ] {
+        ledger_not_found(&post(&state, "/v1/fluree/query/nope:main", &[headers], body).await);
+    }
 }
 
 /// A policy class the graph source's view cannot name is refused alike on
