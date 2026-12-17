@@ -2249,10 +2249,46 @@ impl<'a> ExecutionContext<'a> {
     /// in, which is the primary ledger's.
     pub fn with_active_graph(&self, iri: Arc<str>) -> Self {
         let member = self.dataset.and_then(|ds| ds.named_graph(&iri));
-        let member_state = member
-            .filter(|graph| !self.reads_state_of(graph))
-            .filter(|_| !self.dataset.is_some_and(DataSet::spans_multiple_ledgers))
-            .map(Self::graph_state);
+        if let Some(graph) = member {
+            if !self.reads_state_of(graph) {
+                return self.scope_reading(iri, graph);
+            }
+        }
+        self.scope_over(iri, member)
+    }
+
+    /// [`Self::with_active_graph`] over `graph`, a member read at another
+    /// state than this context's: its own, with memos of its own, since
+    /// theirs leave out the store, the novelty and the `t`. Apart from the
+    /// common scope, so a scope over what this context already reads runs
+    /// no more than it did.
+    ///
+    /// In a dataset that spans ledgers the scope stays in the query's terms,
+    /// as its graphs are read through per-member contexts.
+    #[inline(never)]
+    fn scope_reading(&self, iri: Arc<str>, graph: &GraphRef<'a>) -> Self {
+        let mut scope = self.scope_over(iri, Some(graph));
+        if self.dataset.is_some_and(DataSet::spans_multiple_ledgers) {
+            return scope;
+        }
+        let state = Self::graph_state(graph);
+        scope.active_snapshot = state.snapshot;
+        scope.overlay = Some(state.overlay);
+        scope.to_t = state.to_t;
+        scope.terms = state.terms;
+        scope.runtime_small_dicts = state.runtime_small_dicts;
+        scope.const_sid_cache = ConstSidCache::default();
+        scope.lang_tag_cache = LangTagCache::default();
+        scope.subject_iri_cache = SubjectIriCache::default();
+        scope.overlay_ops_cache = SharedOverlayOpsCache::default();
+        scope.translated_overlay_cache = TranslatedOverlayCache::default();
+        scope
+    }
+
+    /// The scope over `iri` (dataset member `member`, if it is one) that
+    /// reads through this context's own state.
+    #[inline(always)]
+    fn scope_over(&self, iri: Arc<str>, member: Option<&GraphRef<'a>>) -> Self {
         // Route binary scans to the active graph's g_id: an explicit FROM NAMED
         // entry, else a registered user graph (single-db), else inherit (the
         // ledger alias addresses the default graph).
@@ -2269,7 +2305,7 @@ impl<'a> ExecutionContext<'a> {
         };
         let active_graph = ActiveGraph::Named(iri);
         let multi_ledger = Self::compute_multi_ledger(self.dataset, &active_graph);
-        let mut scope = Self {
+        Self {
             active_snapshot: self.active_snapshot,
             vars: self.vars,
             to_t: self.to_t,
@@ -2319,25 +2355,29 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: self.overlay_ops_cache.clone(),
             translated_overlay_cache: self.translated_overlay_cache.clone(),
-        };
-        if let Some(state) = member_state {
-            scope.read_through(state);
         }
-        scope
     }
 
     /// Whether this context already reads what `graph` is read through: the
     /// ledger at one `t`, one novelty, and one set of ids. Two graphs of a
     /// ledger loaded together do, though a named graph's view has its own copy
     /// of the snapshot.
+    #[inline(always)]
     fn reads_state_of(&self, graph: &GraphRef<'a>) -> bool {
         self.to_t == graph.to_t
             && self
                 .overlay
                 .is_some_and(|overlay| std::ptr::addr_eq(overlay, graph.overlay))
             && (std::ptr::eq(self.active_snapshot, graph.snapshot)
-                || (self.active_snapshot.ledger_id == graph.snapshot.ledger_id
-                    && self.terms.shares_ids_with_snapshot(graph.snapshot)))
+                || self.reads_copy_of(graph.snapshot))
+    }
+
+    /// Whether `snapshot`, a copy of a snapshot that is not this context's
+    /// own, reads the same ledger through the same ids.
+    #[inline(never)]
+    fn reads_copy_of(&self, snapshot: &LedgerSnapshot) -> bool {
+        self.active_snapshot.ledger_id == snapshot.ledger_id
+            && self.terms.shares_ids_with_snapshot(snapshot)
     }
 
     /// What `graph` is read through. The one place a derived context takes it
@@ -2351,23 +2391,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::of(graph.snapshot),
             runtime_small_dicts: Self::extract_runtime_small_dicts(graph.snapshot),
         }
-    }
-
-    /// Read through `state` from here on, with none of the memos kept for what
-    /// this context read before: their keys leave out the store, the novelty
-    /// or the `t`, which are the context's.
-    fn read_through(&mut self, state: GraphState<'a>) {
-        self.active_snapshot = state.snapshot;
-        self.overlay = Some(state.overlay);
-        self.to_t = state.to_t;
-        self.terms = state.terms;
-        self.runtime_small_dicts = state.runtime_small_dicts;
-        self.const_sid_cache = ConstSidCache::default();
-        self.lang_tag_cache = LangTagCache::default();
-        self.subject_iri_cache = SubjectIriCache::default();
-        self.term_view_once = TermViewMemo::default();
-        self.overlay_ops_cache = SharedOverlayOpsCache::default();
-        self.translated_overlay_cache = TranslatedOverlayCache::default();
     }
 
     /// Create a new context targeting a specific graph reference
@@ -2463,7 +2486,7 @@ impl<'a> ExecutionContext<'a> {
             // rebuilt across a `with_graph_ref` boundary (SERVICE / multi-source
             // default R2RML), the one path `with_active_graph`'s clone doesn't
             // cover. (`with_active_graph` shares BOTH while it reads what this
-            // context does; see `read_through`.)
+            // context does.)
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),

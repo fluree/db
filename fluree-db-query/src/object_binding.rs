@@ -948,14 +948,18 @@ impl ScopeCrossing {
         scope: &crate::context::ExecutionContext<'_>,
     ) -> Self {
         let (outer_view, scope_view) = (outer.term_view(), scope.term_view());
+        if outer_view.is_some()
+            && scope_view.is_some()
+            && !outer.terms().shares_ids_with(scope.terms())
+        {
+            return Self {
+                enter: outer_view,
+                leave: scope_view,
+            };
+        }
         let (enter, leave) = match (outer_view, scope_view) {
             (Some(outer_view), None) => (Some(outer_view), None),
             (None, Some(scope_view)) => (None, Some(scope_view)),
-            (Some(outer_view), Some(scope_view))
-                if !outer.terms().shares_ids_with(scope.terms()) =>
-            {
-                (Some(outer_view), Some(scope_view))
-            }
             _ => (None, None),
         };
         Self { enter, leave }
