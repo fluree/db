@@ -3179,13 +3179,16 @@ impl FusedR2rmlAggregateOperator {
         // that is (the precomputed set or a probe says so), a failed load fails
         // the query instead of reading the source through the native fallback.
         // A graph loaded as a ledger graph is never probed.
+        // The source is read by its own id, whatever name the graph scope
+        // gave it (`ExecutionContext::source_id_for`).
+        let source = ctx.source_id_for(&self.graph_iri);
         let mapping = match ctx.r2rml_provider {
             Some(provider)
                 if ctx.r2rml_graph_ids.contains(self.graph_iri.as_ref())
                     || (!ctx.graph_is_native(&self.graph_iri)
-                        && provider.has_r2rml_mapping(&self.graph_iri).await?) =>
+                        && provider.has_r2rml_mapping(&source).await?) =>
             {
-                Some(provider.compiled_mapping(&self.graph_iri, as_of_t).await?)
+                Some(provider.compiled_mapping(&source, as_of_t).await?)
             }
             _ => None,
         };
@@ -3197,7 +3200,7 @@ impl FusedR2rmlAggregateOperator {
         // it.
         if let Some(m) = mapping.as_deref() {
             let graph_ctx = ctx.with_active_graph(Arc::clone(&self.graph_iri));
-            if crate::r2rml::policy::R2rmlPolicyGate::build(&graph_ctx, m, &self.graph_iri)
+            if crate::r2rml::policy::R2rmlPolicyGate::build(&graph_ctx, m, &source)
                 .await?
                 .is_some()
             {
@@ -3211,7 +3214,7 @@ impl FusedR2rmlAggregateOperator {
         let rr = crate::r2rml::rewrite_patterns_for_r2rml_source(
             ctx,
             &self.inner_patterns,
-            &self.graph_iri,
+            &source,
             mapping.as_deref(),
             // Count/aggregate path never merges a projected type-var (it folds
             // scalar columns and materializes no type rows); keep the two-scan
@@ -3231,21 +3234,17 @@ impl FusedR2rmlAggregateOperator {
         let Some(m) = mapping.as_deref() else {
             return Ok(None);
         };
-        let fold_dedupe = if crate::r2rml::set_semantics::rows_are_solutions(
-            ctx,
-            &rr.patterns,
-            &self.graph_iri,
-            m,
-        )
-        .await?
-        {
-            None
-        } else {
-            match Self::fold_dedupe_plan(&rr.patterns, m) {
-                Some(plan) => Some(plan),
-                None => return Ok(None),
-            }
-        };
+        let fold_dedupe =
+            if crate::r2rml::set_semantics::rows_are_solutions(ctx, &rr.patterns, &source, m)
+                .await?
+            {
+                None
+            } else {
+                match Self::fold_dedupe_plan(&rr.patterns, m) {
+                    Some(plan) => Some(plan),
+                    None => return Ok(None),
+                }
+            };
         // The single-`R2rml` shape gate below also keeps this path decline-safe
         // against non-lowered sub-scopes (`rr.unsupported`): a surviving
         // PropertyPath/Subquery breaks the shape, so we fall back to the normal

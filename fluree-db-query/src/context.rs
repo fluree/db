@@ -2094,6 +2094,26 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
+    /// The id a graph source's readers ask the provider with for the graph
+    /// `name` names. A dataset member is read by its own identity: the source
+    /// its view was loaded from, whose pin the query pushed under that id, so
+    /// every name the dataset gives it (a pinned address, a `urn:fluree:`
+    /// spelling, an alias) reads the same source. With no dataset, a name that
+    /// spells a source's address at head is read by the source's id; any other
+    /// name is its own key.
+    pub fn source_id_for(&self, name: &Arc<str>) -> Arc<str> {
+        if let Some(ds) = self.explicit_dataset() {
+            if let Some(graph) = ds.named_graph(name).filter(|g| g.may_be_mapped()) {
+                return Arc::clone(&graph.ledger_id);
+            }
+            return Arc::clone(name);
+        }
+        match crate::dataset::addressed_source(name) {
+            Some((id, false)) => Arc::from(id.as_str()),
+            _ => Arc::clone(name),
+        }
+    }
+
     /// What `GRAPH <iri>` reads in this single-ledger view
     /// ([`single_ledger_graph`]). `None` when the query names a dataset, whose
     /// members are the named graphs (a union default graph names graphs as no

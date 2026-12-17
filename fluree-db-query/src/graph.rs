@@ -428,16 +428,48 @@ impl GraphOperator {
     /// The provider keeps each name's answer for the query, so a name costs
     /// one lookup however many batches or rows reach it, and a name that
     /// cannot be a graph source's id is never looked up.
-    async fn refuse_source_outside_dataset(ctx: &ExecutionContext<'_>, iri: &str) -> Result<()> {
+    ///
+    /// Any spelling of a source's address names it (`addressed_source`). A
+    /// constant naming a source no query reads as a graph is refused with that
+    /// source's own reason, as on a query over one graph; a graph variable that
+    /// took such a name reads nothing for that binding.
+    async fn refuse_source_outside_dataset(
+        ctx: &ExecutionContext<'_>,
+        iri: &str,
+        bound: bool,
+    ) -> Result<()> {
         let Some(provider) = ctx.r2rml_provider else {
             return Ok(());
         };
-        match provider.has_r2rml_mapping(iri).await {
+        let Some((id, _)) = crate::dataset::addressed_source(iri) else {
+            return Ok(());
+        };
+        match provider.has_r2rml_mapping(id.as_str()).await {
             Ok(true) => Err(crate::r2rml::policy::outside_dataset(iri)),
             Ok(false) => Ok(()),
-            Err(e) if e.is_unreadable_graph_source() => Ok(()),
+            Err(e) if bound && e.is_unreadable_graph_source() => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether `GRAPH <name>`, with no dataset, reads a graph source through
+    /// the provider. A name that spells a source's address is asked about by
+    /// the source's id (`addressed_source`), so every spelling answers alike.
+    /// One that pins a time is read only as a dataset member, whose pin the
+    /// query pushes, so it is refused with the remedy rather than read at
+    /// another state. A name that is no address is no source.
+    async fn names_mapped_source(ctx: &ExecutionContext<'_>, name: &str) -> Result<bool> {
+        let Some(provider) = ctx.r2rml_provider else {
+            return Ok(false);
+        };
+        let Some((id, pinned)) = crate::dataset::addressed_source(name) else {
+            return Ok(false);
+        };
+        let mapped = provider.has_r2rml_mapping(id.as_str()).await?;
+        if mapped && pinned {
+            return Err(crate::r2rml::policy::outside_dataset(name));
+        }
+        Ok(mapped)
     }
 
     /// Execute inner patterns in a specific graph, seeded with parent row
@@ -498,20 +530,20 @@ impl GraphOperator {
             // A registered graph, or a graph loaded as a ledger graph: never
             // R2RML, so skip the per-graph probe.
             false
-        } else if let Some(provider) = ctx.r2rml_provider {
-            provider.has_r2rml_mapping(&graph_iri).await?
         } else {
-            false
+            Self::names_mapped_source(ctx, &graph_iri).await?
         };
 
         // Determine which patterns to use (rewritten for R2RML or original)
         let patterns_to_execute: std::borrow::Cow<'_, [Pattern]> = if is_r2rml_gs {
-            // Rewrite triple patterns to R2RML patterns
-            let mapping = r2rml_mapping_for_rewrite(ctx, &graph_iri).await?;
+            // Rewrite triple patterns to R2RML patterns, read by the source's
+            // id whatever name the graph scope gave it.
+            let source = ctx.source_id_for(&graph_iri);
+            let mapping = r2rml_mapping_for_rewrite(ctx, &source).await?;
             let rewrite_result = rewrite_patterns_for_r2rml_source(
                 ctx,
                 &crate::list_view::without_list_view(&self.inner_patterns),
-                &graph_iri,
+                &source,
                 mapping.as_deref(),
                 ctx.trust_fk_refs,
             )
@@ -660,11 +692,12 @@ impl GraphOperator {
             graph_ctx.eager_materialization = true;
         }
 
-        let mapping = r2rml_mapping_for_rewrite(ctx, &graph_iri).await?;
+        let source = ctx.source_id_for(&graph_iri);
+        let mapping = r2rml_mapping_for_rewrite(ctx, &source).await?;
         let rewrite_result = rewrite_patterns_for_r2rml_source(
             ctx,
             &crate::list_view::without_list_view(&self.inner_patterns),
-            &graph_iri,
+            &source,
             mapping.as_deref(),
             ctx.trust_fk_refs,
         )
@@ -972,10 +1005,8 @@ impl Operator for GraphOperator {
                         && !is_alias
                         && if ctx.r2rml_graph_ids.contains(iri.as_ref()) {
                             true
-                        } else if let Some(provider) = ctx.r2rml_provider {
-                            provider.has_r2rml_mapping(iri).await?
                         } else {
-                            false
+                            Self::names_mapped_source(ctx, iri).await?
                         };
                     if is_r2rml_gs {
                         self.open_graph_batched(ctx, &parent_batch, iri.clone())
@@ -991,7 +1022,7 @@ impl Operator for GraphOperator {
                 (GraphName::Iri(iri), Some(ds)) => {
                     let held = ds.has_named_graph(iri);
                     if !held {
-                        Self::refuse_source_outside_dataset(ctx, iri).await?;
+                        Self::refuse_source_outside_dataset(ctx, iri, false).await?;
                     }
                     held
                 }
@@ -1026,10 +1057,8 @@ impl Operator for GraphOperator {
                                 && !is_alias
                                 && if ctx.r2rml_graph_ids.contains(iri.as_ref()) {
                                     true
-                                } else if let Some(provider) = ctx.r2rml_provider {
-                                    provider.has_r2rml_mapping(iri).await?
                                 } else {
-                                    false
+                                    Self::names_mapped_source(ctx, iri).await?
                                 };
 
                             if is_user_graph || is_alias || is_r2rml_gs {
@@ -1063,7 +1092,7 @@ impl Operator for GraphOperator {
                                     } else {
                                         // Not a member: no output, unless it
                                         // names a graph source.
-                                        Self::refuse_source_outside_dataset(ctx, &bound_iri)
+                                        Self::refuse_source_outside_dataset(ctx, &bound_iri, true)
                                             .await?;
                                     }
                                 } else {
@@ -1080,13 +1109,11 @@ impl Operator for GraphOperator {
                                         && !is_alias
                                         && if ctx.r2rml_graph_ids.contains(bound_iri.as_ref()) {
                                             true
-                                        } else if let Some(provider) = ctx.r2rml_provider {
-                                            match provider.has_r2rml_mapping(&bound_iri).await {
+                                        } else {
+                                            match Self::names_mapped_source(ctx, &bound_iri).await {
                                                 Err(e) if e.is_unreadable_graph_source() => false,
                                                 probed => probed?,
                                             }
-                                        } else {
-                                            false
                                         };
 
                                     if is_user_graph || is_alias || is_r2rml_gs {

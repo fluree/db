@@ -341,10 +341,7 @@ fn unroutable_top_level_error(
     ))
 }
 
-/// [`guard_graph_source_patterns`] for a dataset query, after refusing a
-/// member whose name and data disagree about a graph source
-/// ([`DataSetDb::refuse_misnamed_graph_sources`]): every dataset query passes
-/// here, however its dataset was built.
+/// [`guard_graph_source_patterns`] for a dataset query.
 ///
 /// Gated on *every* default graph being a graph source. A dataset that mixes a
 /// graph source with a native ledger (`from: ["sales:main", "warehouse-gs"]`)
@@ -374,7 +371,6 @@ pub(crate) fn guard_dataset_graph_source_patterns(
     parsed: &fluree_db_query::ir::Query,
     syntax: QuerySyntax,
 ) -> Result<()> {
-    dataset.refuse_misnamed_graph_sources()?;
     if dataset.default.is_empty() {
         return Ok(());
     }
@@ -396,6 +392,37 @@ pub(crate) fn guard_dataset_graph_source_patterns(
 // ============================================================================
 // Query Execution
 // ============================================================================
+
+impl Fluree {
+    /// Refuse a dataset member whose name and data disagree about a graph
+    /// source ([`DataSetDb::misnamed_graph_sources`]), looking up each name
+    /// that spells another ledger's address: one lookup per such name per
+    /// query, and none for a dataset whose members are named by their own
+    /// addresses.
+    pub(crate) async fn refuse_misnamed_graph_sources(&self, dataset: &DataSetDb) -> Result<()> {
+        for (name, id) in dataset.misnamed_graph_sources()? {
+            if self.is_graph_source(id.as_str()).await? {
+                return Err(super::dataset::misnamed_source(&name, id.as_str()));
+            }
+        }
+        Ok(())
+    }
+
+    /// What every dataset query is checked against before it is planned, however
+    /// its dataset was built: its members' names
+    /// ([`Self::refuse_misnamed_graph_sources`]), then the patterns a default
+    /// graph of graph sources cannot evaluate
+    /// ([`guard_dataset_graph_source_patterns`]).
+    pub(crate) async fn guard_dataset(
+        &self,
+        dataset: &DataSetDb,
+        parsed: &fluree_db_query::ir::Query,
+        syntax: QuerySyntax,
+    ) -> Result<()> {
+        self.refuse_misnamed_graph_sources(dataset).await?;
+        guard_dataset_graph_source_patterns(dataset, parsed, syntax)
+    }
+}
 
 impl Fluree {
     /// Execute a query against a GraphDb.

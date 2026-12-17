@@ -65,6 +65,21 @@ impl MemberKind {
     }
 }
 
+/// The graph source a graph name spells the address of, as the source's id,
+/// and whether the name pins a time. `None` for a name that is no ledger
+/// address (an `http` IRI), or that selects a graph other than a ledger's
+/// default one. One parse for every reader that turns a written graph name
+/// into a source id, so each spelling of a source's address (`gs`, `gs:main`,
+/// `urn:fluree:gs:main`, `gs@snapshot:…`) names the same source.
+pub fn addressed_source(name: &str) -> Option<(LedgerId, bool)> {
+    let address = fluree_db_core::LedgerRef::parse(name).ok()?;
+    if !address.graph().is_default() {
+        return None;
+    }
+    let pinned = address.at().is_some();
+    Some((address.into_id(), pinned))
+}
+
 /// The graph a view policy was built for, named by what that graph reads.
 ///
 /// An id alone does not say it: a graph source and the system graphs beside it

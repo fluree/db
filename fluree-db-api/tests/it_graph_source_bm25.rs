@@ -2481,5 +2481,35 @@ async fn an_index_source_is_refused_as_a_graph_and_searched_through_its_ledger()
             &gs,
             "F JSON-LD graph in a ledger query",
         );
+
+        // G: the same over a dataset that does not name the index. A graph
+        // name the query writes is refused as on the ledger's own query; a
+        // graph variable that takes the index's name reads nothing for that
+        // binding, as SPARQL answers a graph outside the dataset.
+        assert_not_a_graph(
+            fluree
+                .query_from()
+                .sparql(&format!(
+                    "SELECT * FROM <{ledger_id}> WHERE {{ GRAPH <{gs}> {{ ?s ?p ?o }} }}"
+                ))
+                .execute_formatted()
+                .await,
+            &gs,
+            "G SPARQL FROM + GRAPH",
+        );
+        let bound = fluree
+            .query_from()
+            .sparql(&format!(
+                "SELECT ?s FROM <{ledger_id}> WHERE {{ VALUES ?g {{ <{gs}> }} \
+                 GRAPH ?g {{ ?s ?p ?o }} }}"
+            ))
+            .execute_formatted()
+            .await
+            .expect("a graph variable bound to the index reads nothing");
+        assert_eq!(
+            bound["results"]["bindings"].as_array().map(Vec::len),
+            Some(0),
+            "G SPARQL FROM + VALUES ?g + GRAPH ?g: {bound}"
+        );
     }
 }

@@ -389,10 +389,23 @@ impl R2rmlPolicyGate {
         // which a context switched to the source from another graph does not
         // share. A source that inherits the query's policy reads it as encoded
         // for the query.
-        let member = ctx
-            .dataset
-            .and_then(|ds| ds.named_graph(graph_source_id))
-            .filter(|graph| graph.policy_source().is_graph_source(graph_source_id));
+        //
+        // The scan runs in the graph scope of the member it reads, which the
+        // dataset may name by any spelling of the source's address, so that
+        // member is the one taken: the source id is the provider's key, not a
+        // member's name.
+        let reads_source = |graph: &&crate::dataset::GraphRef<'_>| {
+            graph.policy_source().is_graph_source(graph_source_id)
+        };
+        let member = ctx.dataset.and_then(|ds| {
+            match &ctx.active_graph {
+                crate::dataset::ActiveGraph::Named(name) => {
+                    ds.named_graph(name).filter(reads_source)
+                }
+                crate::dataset::ActiveGraph::Default => None,
+            }
+            .or_else(|| ds.named_graph(graph_source_id).filter(reads_source))
+        });
         let (enforcer, encoder) = match member {
             Some(graph) => (
                 ctx.member_policy(graph).cloned(),

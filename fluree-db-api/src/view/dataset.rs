@@ -81,6 +81,15 @@ fn ambiguous_graph_name(name: &str, members: &[Arc<str>]) -> crate::ApiError {
     ))
 }
 
+/// The 400 for a dataset member named by graph source `id`'s address that
+/// does not read that source's data.
+pub(crate) fn misnamed_source(name: &str, id: &str) -> crate::ApiError {
+    crate::ApiError::invalid_query(format!(
+        "graph '{name}' names graph source '{id}', but does not read that source's \
+         data: name it by the address of what it reads, or name the source itself"
+    ))
+}
+
 /// A dataset view composed of multiple `GraphDb`s.
 ///
 /// This mirrors SPARQL dataset semantics:
@@ -194,46 +203,69 @@ impl DataSetDb {
             .filter_map(|member| member.graph_source_id.as_ref())
     }
 
-    /// Refuse a named graph whose name and data disagree about a graph source.
+    /// The named graphs whose name and data may disagree about a graph source.
     ///
-    /// A graph scope reads a graph source by the name it is given, so a member
-    /// that reads a source's data is named by the source's own address, with no
-    /// graph selected (`gs`, never `gs#default` or an alias); and a member named
-    /// by a source's address reads that source's data, not a graph kept beside
-    /// it. Either way round, the name would read something other than what it
-    /// names: the query is refused, with a 400 saying how to name the member.
-    pub(crate) fn refuse_misnamed_graph_sources(&self) -> crate::Result<()> {
+    /// A dataset names a graph source's data by the source's address, so a
+    /// member that reads a source's data is named by that address, with no
+    /// graph selected and no other time than the one it reads (`gs`, `gs:main`,
+    /// `urn:fluree:gs:main`, its own pin; not `gs#default`, an alias, or
+    /// another pin); and a member named by a source's address reads that
+    /// source's data. A member that breaks either rule is refused here, with a
+    /// 400 saying how to name it, where the members alone decide it.
+    ///
+    /// What the members cannot decide is whether a name spelling another
+    /// ledger's address names a graph source: those names are returned, with
+    /// the address's id, for the caller to look up
+    /// ([`crate::Fluree::refuse_misnamed_graph_sources`]). Only a name that
+    /// spells an address other than its member's own is returned, so a
+    /// dataset of ledgers named by their own addresses looks nothing up.
+    pub(crate) fn misnamed_graph_sources(
+        &self,
+    ) -> crate::Result<Vec<(Arc<str>, fluree_db_core::LedgerId)>> {
         let names = self.named.iter().chain(
             self.named_aliases
                 .iter()
                 .filter_map(|(alias, member)| Some((alias, self.named.get(member)?))),
         );
+        let mut elsewhere = Vec::new();
         for (name, view) in names {
+            let address = LedgerRef::parse(name).ok();
             if let Some(gs_id) = view.graph_source_id.as_deref() {
-                let named_so = !name.contains('#')
-                    && LedgerRef::parse(name).is_ok_and(|a| a.id().as_str() == gs_id);
-                if !named_so {
+                let Some(address) =
+                    address.filter(|a| !name.contains('#') && a.id().as_str() == gs_id)
+                else {
                     return Err(crate::ApiError::invalid_query(format!(
-                        "graph '{name}' reads graph source '{gs_id}', which a graph scope \
-                         reads only by the source's own address, with no graph selected: \
+                        "graph '{name}' reads graph source '{gs_id}', which a dataset \
+                         names by the source's own address, with no graph selected: \
                          name it '{gs_id}' (SPARQL: FROM NAMED <{gs_id}> and GRAPH \
                          <{gs_id}>)"
                     )));
+                };
+                if let Some(at) = address.at() {
+                    if crate::graph_source::source_time_for(at)? != view.graph_source_time {
+                        return Err(crate::ApiError::invalid_query(format!(
+                            "graph '{name}' names graph source '{gs_id}' at another state \
+                             than the one it reads: name it by the address it was loaded \
+                             from"
+                        )));
+                    }
                 }
-            } else if view.over_graph_source
-                && LedgerRef::parse(name).is_ok_and(|a| {
-                    a.id().as_str() == view.ledger_id.as_ref() && a.graph().is_default()
-                })
-            {
-                return Err(crate::ApiError::invalid_query(format!(
-                    "graph '{name}' names graph source '{}', but reads a graph kept beside \
-                     the source, not its data: name that graph by its own address, or \
-                     name the source itself",
-                    view.ledger_id
-                )));
+                continue;
+            }
+            let Some(address) = address.filter(|a| a.graph().is_default()) else {
+                continue;
+            };
+            if address.id().as_str() == view.ledger_id.as_ref() {
+                // Its own ledger's address: a source only for a graph of that
+                // source that is not its data.
+                if view.over_graph_source {
+                    return Err(misnamed_source(name, &view.ledger_id));
+                }
+            } else {
+                elsewhere.push((Arc::clone(name), address.into_id()));
             }
         }
-        Ok(())
+        Ok(elsewhere)
     }
 
     /// Add a view as a named graph.

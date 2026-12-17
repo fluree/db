@@ -1718,6 +1718,92 @@ async fn a_governed_source_in_a_dataset_keeps_its_own_policy() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A source in a dataset is read under its own policy whatever name the
+/// dataset gives it. In a dataset assembled by hand beside a ledger, with no
+/// other spelling of its name to reach it by, a governed source named by its
+/// `urn:fluree:` spelling or its bare id shows what its own view shows, rows
+/// and a count.
+#[tokio::test]
+async fn a_source_named_by_any_spelling_is_read_under_its_own_policy() {
+    use fluree_db_api::GovernanceOptions;
+    let fluree = setup().await;
+    let mut wrong = Vec::new();
+    // With no request options the source's model denies everything; with
+    // default-allow its class rule hides the people, which the source's own
+    // policy names by its own encoding of the class.
+    let allow = GovernanceOptions {
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let mut cases = Vec::new();
+    for source in graph_governed_sources(&fluree).await {
+        let view = fluree.db_or_graph_source(source).await.expect("view");
+        let ledger = fluree.db(NATIVE).await.expect("ledger");
+        cases.push((
+            source,
+            "no options",
+            fluree
+                .wrap_policy_defaults(view.clone())
+                .await
+                .expect("source policy"),
+            fluree
+                .wrap_policy_defaults(ledger.clone())
+                .await
+                .expect("ledger policy"),
+        ));
+        cases.push((
+            source,
+            "default-allow",
+            fluree
+                .wrap_policy(view, &allow)
+                .await
+                .expect("source policy"),
+            fluree
+                .wrap_policy(ledger, &allow)
+                .await
+                .expect("ledger policy"),
+        ));
+    }
+    for (source, label, own, native) in cases {
+        for (shape, select) in [("rows", "?s ?n"), ("count", "(COUNT(?s) AS ?c)")] {
+            let body = "?s <http://example.org/name> ?n";
+            let expected = fluree
+                .query(&own, format!("SELECT {select} WHERE {{ {body} }}").as_str())
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.to_sparql_json(&own.snapshot).map_err(|e| e.to_string()));
+            for name in [format!("urn:fluree:{source}"), source.to_string()] {
+                let dataset = fluree_db_api::DataSetDb::new()
+                    .with_default(native.clone())
+                    .with_named(name.as_str(), own.clone());
+                let got = fluree
+                    .query_dataset(
+                        &dataset,
+                        format!("SELECT {select} WHERE {{ GRAPH <{name}> {{ {body} }} }}").as_str(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.to_sparql_json(&own.snapshot).map_err(|e| e.to_string()));
+                let counted = |v: &Result<Value, String>| match v {
+                    Ok(v) if shape == "count" => v["results"]["bindings"][0]["c"]["value"]
+                        .as_str()
+                        .map(str::to_string),
+                    Ok(v) => Some(result_len(v).to_string()),
+                    Err(e) => Some(e.clone()),
+                };
+                if counted(&got) != counted(&expected) {
+                    wrong.push(format!(
+                        "{source} as {name} [{label}] ({shape}): {:?}, its own view {:?}",
+                        counted(&got),
+                        counted(&expected)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A graph source is read through a graph scope only as a named graph of the
 /// query's dataset. A query over one ledger that names one in a graph scope,
 /// or gives it to the scope's graph variable, without naming it in

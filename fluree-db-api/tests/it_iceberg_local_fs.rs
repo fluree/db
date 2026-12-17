@@ -1986,6 +1986,8 @@ async fn a_graph_sources_name_and_data_go_together_in_a_dataset() {
         }
     }
 
+    let urn = format!("urn:fluree:{GS}");
+    let at_t = format!("{GS}@t:5");
     // The JSON-LD twins: the source outside a dataset (one with named graphs,
     // so it is not read as one graph), a graph beside the source named as the
     // source, and the source's data named otherwise.
@@ -2015,6 +2017,24 @@ async fn a_graph_sources_name_and_data_go_together_in_a_dataset() {
             "people",
             reads_source.clone(),
         ),
+        (
+            "a ledger, aliased as the source",
+            serde_json::json!([{"@id": NATIVE, "alias": GS}]),
+            GS,
+            names_source.clone(),
+        ),
+        (
+            "a ledger, aliased as the source's urn",
+            serde_json::json!([{"@id": NATIVE, "alias": urn}]),
+            urn.as_str(),
+            names_source.clone(),
+        ),
+        (
+            "the source, aliased with a transaction time",
+            serde_json::json!([{"@id": GS, "alias": at_t}]),
+            at_t.as_str(),
+            "no transaction numbers".to_string(),
+        ),
     ] {
         let q = serde_json::json!({
             "from": NATIVE,
@@ -2028,17 +2048,237 @@ async fn a_graph_sources_name_and_data_go_together_in_a_dataset() {
         }
     }
 
-    // A dataset assembled by hand, a graph beside the source named as the source.
+    // Datasets assembled by hand: a graph beside the source, and a ledger,
+    // each named as the source.
     let beside_view = fluree
         .db_or_graph_source(&beside)
         .await
         .expect("view of a graph beside the source");
-    let dataset = fluree_db_api::DataSetDb::new().with_named(GS, beside_view);
+    let ledger_view = fluree.db(NATIVE).await.expect("ledger view");
     let q = sparql(String::new(), in_graph(GS, pattern));
-    match fluree.query_dataset(&dataset, q.as_str()).await {
-        Err(e) if e.status_code() == 400 && e.to_string().contains(&names_source) => {}
-        Err(e) => wrong.push(format!("by hand: {} {e}", e.status_code())),
-        Ok(r) => wrong.push(format!("by hand: answered {} rows", r.row_count())),
+    for (label, member) in [
+        ("a graph beside the source", beside_view),
+        ("a ledger", ledger_view),
+    ] {
+        let dataset = fluree_db_api::DataSetDb::new().with_named(GS, member);
+        match fluree.query_dataset(&dataset, q.as_str()).await {
+            Err(e) if e.status_code() == 400 && e.to_string().contains(&names_source) => {}
+            Err(e) => wrong.push(format!("by hand, {label}: {} {e}", e.status_code())),
+            Ok(r) => wrong.push(format!("by hand, {label}: answered {} rows", r.row_count())),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every spelling of a graph source's address that a dataset accepts reads
+/// the source: the member is read by its own identity (the source and the
+/// time it was loaded at), not by re-reading its name. A `urn:fluree:` name
+/// and a pinned name answered a 500; the pinned member now answers its
+/// snapshot's rows, by its own name, by the source's bare id and through a
+/// graph variable. Outside the dataset, those spellings are refused with the
+/// remedy, as the bare id is, where they answered no rows.
+#[tokio::test]
+async fn every_spelling_of_a_sources_address_reads_it() {
+    const GS: &str = "spelled-people:main";
+    const NATIVE: &str = "spelled-crm:main";
+    let location = table_location();
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let config = R2rmlCreateConfig::new_direct("spelled-people", &location, PEOPLE_R2RML)
+        .with_mapping_media_type("text/turtle");
+    fluree
+        .create_r2rml_graph_source(config)
+        .await
+        .expect("create graph source");
+    let ledger = fluree.create_ledger(NATIVE).await.expect("ledger");
+    fluree
+        .insert(
+            ledger,
+            &serde_json::json!({"@id": "http://example.org/crm/1",
+                                "http://example.org/name": "zed"}),
+        )
+        .await
+        .expect("insert");
+    // The fixture's first snapshot, which holds 3 of its 5 rows.
+    let first = {
+        use fluree_db_iceberg::catalog::{SendCatalogClient, TableIdentifier};
+        use fluree_db_iceberg::io::FileIcebergStorage;
+        use fluree_db_iceberg::metadata::TableMetadata;
+        use fluree_db_iceberg::{SendDirectCatalogClient, SendIcebergStorage};
+
+        let storage = std::sync::Arc::new(FileIcebergStorage::new());
+        let client =
+            SendDirectCatalogClient::new(location.clone(), std::sync::Arc::clone(&storage));
+        let resp = client
+            .load_table(&TableIdentifier::new("silver", "people"), false)
+            .await
+            .expect("load table");
+        let bytes = SendIcebergStorage::read(storage.as_ref(), &resp.metadata_location)
+            .await
+            .expect("read metadata");
+        let meta = TableMetadata::from_json_str(std::str::from_utf8(&bytes).expect("utf8"))
+            .expect("parse metadata");
+        let current = meta.current_snapshot().expect("current snapshot");
+        current.parent_snapshot_id.expect("two snapshots")
+    };
+    let urn = format!("urn:fluree:{GS}");
+    let pinned = format!("{GS}@snapshot:{first}");
+    let pattern = "?s <http://example.org/name> ?name";
+    let in_graph = |g: &str| format!("GRAPH {g} {{ {pattern} }}");
+    let remedy = "is not in the query's dataset";
+
+    // What an answer showed: its rows, a count, or a refusal's status and
+    // message.
+    fn shown(shape: &str, answer: Result<serde_json::Value, ApiError>) -> String {
+        match answer {
+            Ok(v) if shape == "count" => {
+                let n = v
+                    .pointer("/results/bindings/0/c/value")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| v.pointer("/0/0").map(serde_json::Value::to_string))
+                    .unwrap_or_else(|| format!("? {v}"));
+                format!("{n} rows")
+            }
+            Ok(v) => {
+                let rows = v
+                    .pointer("/results/bindings")
+                    .or(Some(&v))
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len);
+                format!("{rows} rows")
+            }
+            Err(e) => format!("{} {}", e.status_code(), e),
+        }
+    }
+    let sparql = [
+        (
+            "FROM NAMED urn, GRAPH urn",
+            format!("FROM NAMED <{urn}>"),
+            in_graph(&format!("<{urn}>")),
+            "5 rows",
+        ),
+        (
+            "FROM NAMED urn, GRAPH id",
+            format!("FROM NAMED <{urn}>"),
+            in_graph(&format!("<{GS}>")),
+            "5 rows",
+        ),
+        (
+            "FROM NAMED pinned, GRAPH pinned",
+            format!("FROM NAMED <{pinned}>"),
+            in_graph(&format!("<{pinned}>")),
+            "3 rows",
+        ),
+        (
+            "FROM NAMED pinned, GRAPH id",
+            format!("FROM NAMED <{pinned}>"),
+            in_graph(&format!("<{GS}>")),
+            "3 rows",
+        ),
+        (
+            "FROM NAMED pinned, GRAPH ?g",
+            format!("FROM NAMED <{pinned}>"),
+            in_graph("?g"),
+            "3 rows",
+        ),
+        (
+            "urn outside the dataset",
+            format!("FROM <{NATIVE}>"),
+            in_graph(&format!("<{urn}>")),
+            remedy,
+        ),
+        (
+            "pinned outside the dataset",
+            format!("FROM <{NATIVE}>"),
+            in_graph(&format!("<{pinned}>")),
+            remedy,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, clause, body, expected) in &sparql {
+        for shape in ["rows", "count"] {
+            let select = if shape == "count" {
+                "(COUNT(?s) AS ?c)"
+            } else {
+                "?s ?name"
+            };
+            let q = format!("SELECT {select} {clause} WHERE {{ {body} }}");
+            let answer = shown(
+                shape,
+                fluree.query_from().sparql(&q).execute_formatted().await,
+            );
+            if !answer.contains(expected) {
+                wrong.push(format!(
+                    "SPARQL {label} ({shape}): {answer}, expected {expected}"
+                ));
+            }
+        }
+    }
+
+    // The JSON-LD twins. With `from` alone the query runs on the ledger's
+    // view; with `from-named` it runs on the dataset.
+    let graph = |g: &str| serde_json::json!([["graph", g, {"@id": "?s", "http://example.org/name": "?name"}]]);
+    let jsonld = [
+        (
+            "from-named urn, graph urn",
+            serde_json::json!({"from-named": [&urn], "where": graph(&urn)}),
+            "5 rows",
+        ),
+        (
+            "from-named pinned, graph pinned",
+            serde_json::json!({"from-named": [&pinned], "where": graph(&pinned)}),
+            "3 rows",
+        ),
+        (
+            "from a ledger, graph urn",
+            serde_json::json!({"from": NATIVE, "where": graph(&urn)}),
+            remedy,
+        ),
+        (
+            "from a ledger, graph pinned",
+            serde_json::json!({"from": NATIVE, "where": graph(&pinned)}),
+            remedy,
+        ),
+    ];
+    for (label, mut q, expected) in jsonld {
+        q["select"] = serde_json::json!(["?s", "?name"]);
+        let answer = shown(
+            "rows",
+            fluree.query_from().jsonld(&q).execute_formatted().await,
+        );
+        if !answer.contains(expected) {
+            wrong.push(format!("JSON-LD {label}: {answer}, expected {expected}"));
+        }
+    }
+
+    // The source's own view: a graph scope pinning it to another state is
+    // read only as a dataset member, so it is refused with the remedy rather
+    // than read at the view's state.
+    let view = fluree.db_or_graph_source(GS).await.expect("source view");
+    let q = format!(
+        "SELECT ?s ?name WHERE {{ {} }}",
+        in_graph(&format!("<{pinned}>"))
+    );
+    let answer = shown(
+        "rows",
+        fluree
+            .query(&view, q.as_str())
+            .await
+            .map(|r| serde_json::json!(vec![serde_json::Value::Null; r.row_count()])),
+    );
+    if !answer.contains(remedy) {
+        wrong.push(format!("view, GRAPH pinned: {answer}, expected {remedy}"));
+    }
+    // Its dataset clause naming it by its urn.
+    let q = format!(
+        "SELECT ?s ?name FROM NAMED <{urn}> WHERE {{ {} }}",
+        in_graph(&format!("<{GS}>"))
+    );
+    match fluree.query(&view, q.as_str()).await {
+        Ok(r) if r.row_count() == 5 => {}
+        Ok(r) => wrong.push(format!("view, FROM NAMED urn: {} rows", r.row_count())),
+        Err(e) => wrong.push(format!("view, FROM NAMED urn: {} {e}", e.status_code())),
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

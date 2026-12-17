@@ -203,6 +203,37 @@ async fn the_mcp_sparql_tool_reads_a_graph_source_its_query_names() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A dataset that names a graph source by its `urn:fluree:` address reads it
+/// on the connection route, in SPARQL and JSON-LD, by that name or by the
+/// source's id. The member was read by re-reading its name as a source id,
+/// which that spelling is not, and the route answered a 500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dataset_naming_a_source_by_its_urn_reads_it() {
+    let (_tmp, state) = server().await;
+    let urn = format!("urn:fluree:{GS}");
+    let body = "?s <http://example.org/name> ?name";
+    let mut wrong = Vec::new();
+    for scope in [urn.as_str(), GS] {
+        let sparql =
+            format!("SELECT ?name FROM NAMED <{urn}> WHERE {{ GRAPH <{scope}> {{ {body} }} }}");
+        let (status, answer) = post(&state, "/v1/fluree/query", &[SQ, SRJ], sparql).await;
+        if status != StatusCode::OK || rows(&answer) != Some(5) {
+            wrong.push(format!("SPARQL GRAPH <{scope}>: {status} {answer}"));
+        }
+        let jsonld = json!({
+            "@context": {"ex": "http://example.org/"},
+            "from-named": [urn],
+            "select": ["?name"],
+            "where": [["graph", scope, {"@id": "?s", "ex:name": "?name"}]],
+        });
+        let (status, answer) = post(&state, "/v1/fluree/query", &[JL], jsonld.to_string()).await;
+        if status != StatusCode::OK || rows(&answer) != Some(5) {
+            wrong.push(format!("JSON-LD graph {scope}: {status} {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A graph scope naming a graph source inside a query on a native ledger's
 /// route ran without the R2RML provider, so the source read as an empty graph:
 /// no rows and a 200. A source outside the query's dataset is not read through
