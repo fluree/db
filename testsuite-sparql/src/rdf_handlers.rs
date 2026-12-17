@@ -82,9 +82,10 @@ pub fn register_rdf_tests(evaluator: &mut TestEvaluator) {
 }
 
 /// Register every RDF syntax test type against `fluree_db_api::rdf`: the
-/// strict line reader for N-Triples and N-Quads, and the Turtle parser in
+/// strict line reader for N-Triples and N-Quads, the Turtle parser in
 /// its conformant shape (`rdf:first`/`rdf:rest` collections, numeric lexical
-/// forms kept) for Turtle and TriG. Expected results are read the same way,
+/// forms kept) for Turtle and TriG, and the RDF/XML reader with
+/// `rdf:first`/`rdf:rest` collections. Expected results are read the same way,
 /// and C14N tests write with `rdf::serialize`.
 pub fn register_reader_tests(evaluator: &mut TestEvaluator) {
     use RdfFormat::*;
@@ -121,6 +122,10 @@ pub fn register_reader_tests(evaluator: &mut TestEvaluator) {
     });
     evaluator.register(rdft::TEST_TURTLE_EVAL, |t| reader_eval(t, Turtle, NTriples));
     evaluator.register(rdft::TEST_TRIG_EVAL, |t| reader_eval(t, TriG, NQuads));
+    evaluator.register(rdft::TEST_XML_NEGATIVE_SYNTAX, |t| {
+        reader_syntax(t, RdfXml, false)
+    });
+    evaluator.register(rdft::TEST_XML_EVAL, |t| reader_eval(t, RdfXml, NTriples));
     for (c14n, format) in [
         (rdft::TEST_NTRIPLES_POSITIVE_C14N, NTriples),
         (rdft::TEST_NQUADS_POSITIVE_C14N, NQuads),
@@ -132,8 +137,8 @@ pub fn register_reader_tests(evaluator: &mut TestEvaluator) {
     }
 }
 
-/// The document at `url`, read as `format`; Turtle and TriG resolve
-/// relative IRIs against `url`.
+/// The document at `url`, read as `format`; Turtle, TriG and RDF/XML
+/// resolve relative IRIs against `url`.
 fn read(url: &str, format: RdfFormat) -> Result<Dataset> {
     let content = read_file_to_string(url).with_context(|| format!("Reading {url}"))?;
     rdf::parse(&content, format, Some(url)).with_context(|| format!("Parsing {url}"))
