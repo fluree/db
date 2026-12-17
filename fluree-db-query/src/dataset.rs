@@ -582,14 +582,12 @@ impl<'a> DataSet<'a> {
     ///
     /// # Invariant
     ///
-    /// Ledger IDs should be unique within a dataset. If multiple graphs
-    /// have the same ledger ID, this method returns the first match
-    /// (checking default graphs before named graphs). This could lead to
-    /// incorrect encoding/decoding if the invariant is violated.
-    ///
-    /// The dataset construction code should ensure uniqueness, or the caller
-    /// should be aware that duplicate addresses may cause ambiguous behavior.
-    /// A SERVICE reads [`DataSet::service_member`] instead.
+    /// A dataset can hold one ledger several times: several of its graphs,
+    /// or the ledger at several times. Any of them answers for its encoding,
+    /// provided they share one namespace table, as the members of a
+    /// `DataSetDb` (fluree-db-api) do.
+    /// The entry returned says nothing about which `t` to read: a SERVICE
+    /// reads [`DataSet::service_member`] instead.
     pub fn find_by_ledger_id(&self, ledger_id: &str) -> Option<&GraphRef<'a>> {
         // Check default graphs first
         self.default_graphs
