@@ -1721,9 +1721,10 @@ async fn a_governed_source_in_a_dataset_keeps_its_own_policy() {
 /// A graph source is read through a graph scope only as a named graph of the
 /// query's dataset. A query over one ledger that names one in a graph scope,
 /// or gives it to the scope's graph variable, without naming it in
-/// `from-named` / `FROM NAMED` does not read it, governed or not: JSON-LD
-/// refuses with a 400 that names the source and the remedy, and SPARQL, whose
-/// `FROM` builds a dataset with no such named graph, answers no rows.
+/// `from-named` / `FROM NAMED` does not read it, governed or not: it is
+/// refused with a 400 that names the source and the remedy. JSON-LD's `from`
+/// runs on the ledger's view, and SPARQL's `FROM` on a dataset with no such
+/// named graph, which answered no rows.
 #[tokio::test]
 async fn a_source_named_by_graph_outside_the_dataset_is_not_read() {
     let fluree = setup().await;
@@ -1774,8 +1775,9 @@ async fn a_source_named_by_graph_outside_the_dataset_is_not_read() {
         for (label, body) in sparql {
             let q = format!("SELECT ?s ?n FROM <{NATIVE}> WHERE {{ {body} }}");
             match fluree.query_from().sparql(&q).execute_formatted().await {
-                Ok(v) if result_len(&v) == 0 => {}
-                other => wrong.push(format!("{source} {label}: {other:?}")),
+                Err(e) if e.status_code() == 400 && e.to_string().contains(&remedy) => {}
+                Err(e) => wrong.push(format!("{source} {label}: {} {e}", e.status_code())),
+                Ok(v) => wrong.push(format!("{source} {label}: answered {v}")),
             }
         }
     }
@@ -3110,8 +3112,8 @@ async fn an_aggregate_over_a_source_counts_only_the_rows_its_policy_shows() {
         for l in &lane {
             *lanes.entry(l.clone()).or_default() += 1;
         }
-        match got.as_ref().map(count_of) {
-            Ok(Some(0)) => {}
+        match &got {
+            Err(e) if e.status_code() == 400 && e.to_string().contains(&remedy) => {}
             _ => wrong.push(format!(
                 "{} [{lane:?}]: {got:?}",
                 label("SPARQL FROM ledger + GRAPH outside the dataset")
@@ -3938,13 +3940,13 @@ async fn a_query_asks_once_whether_a_graph_name_is_a_source() {
 }
 
 /// An aggregate over a source the query's dataset does not name answers as
-/// its rows do: nothing, whatever graph the dataset's default graph is (a
-/// ledger, another source, or a graph kept beside either) and whether or not
-/// any policy governs the source. JSON-LD is refused with the remedy and
-/// SPARQL answers nothing, for a `COUNT` and for a `GROUP BY` that projects
-/// its key, on Iceberg and SQL sources, with no request options and with an
-/// identity and default-allow. The fused aggregate never folds such a source:
-/// its routing stamp is checked on every read.
+/// its rows do, whatever graph the dataset's default graph is (a ledger,
+/// another source, or a graph kept beside either) and whether or not any
+/// policy governs the source: refused with the remedy, in JSON-LD and SPARQL
+/// alike, for a `COUNT` and for a `GROUP BY` that projects its key, on Iceberg
+/// and SQL sources, with no request options and with an identity and
+/// default-allow. The fused aggregate never folds such a source: its routing
+/// stamp is checked on every read.
 #[tokio::test]
 async fn an_aggregate_over_a_source_outside_the_dataset_answers_as_its_rows() {
     const FUSED: &str = "fused_r2rml_aggregate";
@@ -4007,7 +4009,8 @@ async fn an_aggregate_over_a_source_outside_the_dataset_answers_as_its_rows() {
                     let lanes = fused_lanes(&store, FUSED, before);
                     folded_anywhere |= lanes.iter().any(|l| l == "proceed");
                     match answer {
-                        Ok(v) if shown(shape, &v) == 0 => {}
+                        Err(e)
+                            if e.status_code() == 400 && e.to_string().contains("from-named") => {}
                         other => wrong.push(format!("{label} SPARQL [{lanes:?}]: {other:?}")),
                     }
                 }

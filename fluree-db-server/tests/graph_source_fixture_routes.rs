@@ -156,6 +156,53 @@ async fn a_dataset_query_on_a_graph_sources_route_reads_its_rows() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The MCP SPARQL tool reads a graph source whose query names it in a dataset
+/// clause, as its plain query does. The tool runs the query on the source's
+/// view, whose dataset held the source only as its default graph, so a
+/// query naming it answered `rowCount: 0` with no error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mcp_sparql_tool_reads_a_graph_source_its_query_names() {
+    use fluree_db_server::mcp::tools::FlureeToolService;
+    let (_tmp, state) = server().await;
+    let tools = FlureeToolService::new(state.clone());
+    let body = "?s <http://example.org/name> ?name";
+    let queries = [
+        ("plain", "rows", format!("SELECT ?name WHERE {{ {body} }}")),
+        (
+            "FROM",
+            "rows",
+            format!("SELECT ?name FROM <{GS}> WHERE {{ {body} }}"),
+        ),
+        (
+            "FROM, urn",
+            "rows",
+            format!("SELECT ?name FROM <urn:fluree:{GS}> WHERE {{ {body} }}"),
+        ),
+        (
+            "FROM + GRAPH ?g",
+            "rows",
+            format!("SELECT ?name FROM <{GS}> WHERE {{ GRAPH ?g {{ {body} }} }}"),
+        ),
+        (
+            "COUNT FROM",
+            "count",
+            format!("SELECT (COUNT(?s) AS ?c) FROM <{GS}> WHERE {{ {body} }}"),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, shape, query) in queries {
+        match tools
+            .execute_sparql_agent_json(GS, &query, None, None, 1 << 20)
+            .await
+        {
+            Ok(v) if shown(shape, &v) == Some(5) => {}
+            Ok(v) => wrong.push(format!("{label}: {v}")),
+            Err(e) => wrong.push(format!("{label}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A graph scope naming a graph source inside a query on a native ledger's
 /// route ran without the R2RML provider, so the source read as an empty graph:
 /// no rows and a 200. A source outside the query's dataset is not read through

@@ -1708,6 +1708,388 @@ async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
     assert_eq!(from.to_string(), e.to_string(), "FROM");
 }
 
+/// A SPARQL dataset clause naming a graph source's own view reads the
+/// source's rows, as a connection query's `from` does: the view's dataset
+/// makes the source a named graph as well as its default graph, which is
+/// where a query over a source reads it. Holding it only in the default
+/// graph, the query answered no rows. Raw, with the source's policy defaults,
+/// and under a request policy, through `Fluree::query`, the view's builder and
+/// its tracked twin; JSON-LD's `from` is the twin.
+#[tokio::test]
+async fn a_dataset_clause_on_a_graph_sources_view_reads_its_rows() {
+    use fluree_db_api::GovernanceOptions;
+    const GS: &str = "clause-people:main";
+    let location = table_location();
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let config = R2rmlCreateConfig::new_direct("clause-people", &location, PEOPLE_R2RML)
+        .with_mapping_media_type("text/turtle");
+    fluree
+        .create_r2rml_graph_source(config)
+        .await
+        .expect("create graph source");
+    let raw = fluree.db_or_graph_source(GS).await.expect("view");
+    let defaults = fluree
+        .wrap_policy_defaults(raw.clone())
+        .await
+        .expect("defaults");
+    let reader = fluree
+        .wrap_policy(
+            raw.clone(),
+            &GovernanceOptions {
+                policy_class: Some(vec![
+                    "http://www.w3.org/2000/01/rdf-schema#Class".to_string()
+                ]),
+                default_allow: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reader");
+
+    let pattern = "?s <http://example.org/name> ?name";
+    let select = |clause: &str, body: &str| format!("SELECT ?s ?name {clause} WHERE {{ {body} }}");
+    let in_graph = |g: &str| format!("GRAPH {g} {{ {pattern} }}");
+    let sparql = [
+        ("plain", select("", pattern)),
+        ("FROM", select(&format!("FROM <{GS}>"), pattern)),
+        ("FROM, short id", select("FROM <clause-people>", pattern)),
+        (
+            "FROM, urn",
+            select(&format!("FROM <urn:fluree:{GS}>"), pattern),
+        ),
+        (
+            "FROM + GRAPH ?g",
+            select(&format!("FROM <{GS}>"), &in_graph("?g")),
+        ),
+        (
+            "FROM NAMED + GRAPH",
+            select(&format!("FROM NAMED <{GS}>"), &in_graph(&format!("<{GS}>"))),
+        ),
+        (
+            "FROM + FROM NAMED",
+            select(&format!("FROM <{GS}> FROM NAMED <{GS}>"), pattern),
+        ),
+    ];
+    let count = format!("SELECT (COUNT(?s) AS ?c) FROM <{GS}> WHERE {{ {pattern} }}");
+    let jsonld = serde_json::json!({
+        "from": GS,
+        "select": ["?s", "?name"],
+        "where": {"@id": "?s", "http://example.org/name": "?name"},
+    });
+
+    let mut wrong = Vec::new();
+    for (view_label, view) in [("raw", &raw), ("defaults", &defaults), ("reader", &reader)] {
+        let mut answers: Vec<(String, Result<usize, String>)> = Vec::new();
+        for (label, q) in &sparql {
+            let direct = fluree
+                .query(view, q.as_str())
+                .await
+                .map(|r| r.row_count())
+                .map_err(|e| e.to_string());
+            answers.push((format!("{label}, Fluree::query"), direct));
+            let built = view
+                .query(&fluree)
+                .sparql(q)
+                .execute()
+                .await
+                .map(|r| r.row_count())
+                .map_err(|e| e.to_string());
+            answers.push((format!("{label}, builder"), built));
+            let tracked = view
+                .query(&fluree)
+                .sparql(q)
+                .execute_tracked()
+                .await
+                .map(|t| {
+                    t.result["results"]["bindings"]
+                        .as_array()
+                        .map_or(0, Vec::len)
+                })
+                .map_err(|e| e.error.to_string());
+            answers.push((format!("{label}, tracked"), tracked));
+        }
+        let counted = view
+            .query(&fluree)
+            .sparql(&count)
+            .execute_formatted()
+            .await
+            .map(|v| {
+                v.pointer("/results/bindings/0/c/value")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0)
+            })
+            .map_err(|e| e.to_string());
+        answers.push(("COUNT FROM".to_string(), counted));
+        let from = fluree
+            .query(view, &jsonld)
+            .await
+            .map(|r| r.row_count())
+            .map_err(|e| e.to_string());
+        answers.push(("JSON-LD from".to_string(), from));
+        let from_tracked = view
+            .query(&fluree)
+            .jsonld(&jsonld)
+            .execute_tracked()
+            .await
+            .map(|t| t.result.as_array().map_or(0, Vec::len))
+            .map_err(|e| e.error.to_string());
+        answers.push(("JSON-LD from, tracked".to_string(), from_tracked));
+        for (label, answer) in answers {
+            if answer != Ok(5) {
+                wrong.push(format!("{view_label} {label}: {answer:?}"));
+            }
+        }
+    }
+    // A graph source shares the default graph with nothing else, as in a
+    // connection query's `from`.
+    let shared = select(&format!("FROM <{GS}> FROM <{GS}#txn-meta>"), pattern);
+    match fluree.query(&raw, shared.as_str()).await {
+        Err(e) if e.to_string().contains("cannot share the default graph") => {}
+        other => wrong.push(format!("FROM the source and a graph beside it: {other:?}")),
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A graph source's name and its data go together in a dataset.
+///
+/// A graph kept beside a source, named as that graph, reads as that graph,
+/// through `GRAPH` by its name or a graph variable: empty, never the source's
+/// rows and never an error. Named by the source's address instead (a JSON-LD
+/// alias, or a dataset assembled by hand), it is refused with a 400, and so is
+/// the source's data named by anything but its address (`gs#default`, an
+/// alias), which answered a 500. A graph scope naming the source outside the
+/// dataset is refused with the remedy, in SPARQL as in JSON-LD; named beside
+/// it, the source answers its rows.
+#[tokio::test]
+async fn a_graph_sources_name_and_data_go_together_in_a_dataset() {
+    const GS: &str = "together-people:main";
+    const NATIVE: &str = "together-crm:main";
+    let location = table_location();
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let config = R2rmlCreateConfig::new_direct("together-people", &location, PEOPLE_R2RML)
+        .with_mapping_media_type("text/turtle");
+    fluree
+        .create_r2rml_graph_source(config)
+        .await
+        .expect("create graph source");
+    let ledger = fluree.create_ledger(NATIVE).await.expect("ledger");
+    fluree
+        .insert(
+            ledger,
+            &serde_json::json!({"@id": "http://example.org/crm/1",
+                                "http://example.org/name": "zed"}),
+        )
+        .await
+        .expect("insert");
+
+    // What an answer showed: its rows, or a refusal's status and the start of
+    // its message.
+    fn shown(answer: Result<serde_json::Value, ApiError>) -> String {
+        match answer {
+            Ok(v) => {
+                let rows = v
+                    .pointer("/results/bindings")
+                    .or(Some(&v))
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len);
+                format!("{rows} rows")
+            }
+            Err(e) => format!("{} {}", e.status_code(), e),
+        }
+    }
+    let pattern = "?s <http://example.org/name> ?name";
+    let sparql =
+        |clause: String, body: String| format!("SELECT ?s ?name {clause} WHERE {{ {body} }}");
+    let in_graph = |g: &str, body: &str| format!("GRAPH <{g}> {{ {body} }}");
+    let beside = format!("{GS}#txn-meta");
+    let remedy = format!("Name it in from-named (SPARQL: FROM NAMED <{GS}>)");
+    let names_source = format!("names graph source '{GS}'");
+    let reads_source = format!("reads graph source '{GS}'");
+    let cases: Vec<(&str, String, String)> = vec![
+        (
+            "a graph beside the source, by its name",
+            sparql(format!("FROM NAMED <{beside}>"), in_graph(&beside, pattern)),
+            "0 rows".into(),
+        ),
+        (
+            "a graph beside the source, by a graph variable",
+            sparql(
+                format!("FROM <{NATIVE}> FROM NAMED <{beside}>"),
+                format!("GRAPH ?g {{ {pattern} }}"),
+            ),
+            "0 rows".into(),
+        ),
+        (
+            "the source named beside it",
+            sparql(
+                format!("FROM NAMED <{beside}> FROM NAMED <{GS}>"),
+                in_graph(&beside, &in_graph(GS, pattern)),
+            ),
+            "5 rows".into(),
+        ),
+        (
+            "the source outside the dataset, inside a graph beside it",
+            sparql(
+                format!("FROM NAMED <{beside}>"),
+                in_graph(&beside, &in_graph(GS, pattern)),
+            ),
+            remedy.clone(),
+        ),
+        (
+            "the source outside the dataset",
+            sparql(format!("FROM NAMED <{beside}>"), in_graph(GS, pattern)),
+            remedy.clone(),
+        ),
+        (
+            "the source outside the dataset, by VALUES",
+            sparql(
+                format!("FROM <{NATIVE}>"),
+                format!("VALUES ?g {{ <{GS}> }} GRAPH ?g {{ {pattern} }}"),
+            ),
+            remedy.clone(),
+        ),
+        (
+            "the source's data as gs#default",
+            sparql(
+                format!("FROM NAMED <{GS}#default>"),
+                in_graph(&format!("{GS}#default"), pattern),
+            ),
+            reads_source.clone(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, q, expected) in cases {
+        for shape in ["rows", "count"] {
+            let q = if shape == "count" {
+                q.replacen("SELECT ?s ?name", "SELECT (COUNT(?s) AS ?c)", 1)
+            } else {
+                q.clone()
+            };
+            let answer = fluree.query_from().sparql(&q).execute_formatted().await;
+            let answer = match (shape, answer) {
+                ("count", Ok(v)) => {
+                    let n = v
+                        .pointer("/results/bindings/0/c/value")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?")
+                        .to_string();
+                    format!("{n} rows")
+                }
+                (_, answer) => shown(answer),
+            };
+            if !answer.contains(&expected) {
+                wrong.push(format!("{label} ({shape}): {answer}, expected {expected}"));
+            }
+        }
+    }
+
+    // The JSON-LD twins: the source outside a dataset (one with named graphs,
+    // so it is not read as one graph), a graph beside the source named as the
+    // source, and the source's data named otherwise.
+    let graph_pattern = |g: &str| serde_json::json!([["graph", g, {"@id": "?s", "http://example.org/name": "?name"}]]);
+    for (label, from_named, scope, expected) in [
+        (
+            "the source outside the dataset",
+            serde_json::json!([beside]),
+            GS,
+            remedy.clone(),
+        ),
+        (
+            "a graph beside the source, by its name",
+            serde_json::json!([beside]),
+            beside.as_str(),
+            "0 rows".to_string(),
+        ),
+        (
+            "a graph beside the source, aliased as the source",
+            serde_json::json!([{"@id": beside, "alias": GS}]),
+            GS,
+            names_source.clone(),
+        ),
+        (
+            "the source, aliased",
+            serde_json::json!([{"@id": GS, "alias": "people"}]),
+            "people",
+            reads_source.clone(),
+        ),
+    ] {
+        let q = serde_json::json!({
+            "from": NATIVE,
+            "from-named": from_named,
+            "select": ["?s", "?name"],
+            "where": graph_pattern(scope),
+        });
+        let answer = shown(fluree.query_from().jsonld(&q).execute_formatted().await);
+        if !answer.contains(&expected) {
+            wrong.push(format!("JSON-LD {label}: {answer}, expected {expected}"));
+        }
+    }
+
+    // A dataset assembled by hand, a graph beside the source named as the source.
+    let beside_view = fluree
+        .db_or_graph_source(&beside)
+        .await
+        .expect("view of a graph beside the source");
+    let dataset = fluree_db_api::DataSetDb::new().with_named(GS, beside_view);
+    let q = sparql(String::new(), in_graph(GS, pattern));
+    match fluree.query_dataset(&dataset, q.as_str()).await {
+        Err(e) if e.status_code() == 400 && e.to_string().contains(&names_source) => {}
+        Err(e) => wrong.push(format!("by hand: {} {e}", e.status_code())),
+        Ok(r) => wrong.push(format!("by hand: answered {} rows", r.row_count())),
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A view's dataset clause selects only what the view reads. A clause naming
+/// a graph source on a view that is not the source's own, in `FROM` or in
+/// `FROM NAMED`, or counted, is refused with a 400 that says what to query
+/// instead.
+#[tokio::test]
+async fn a_views_dataset_clause_selects_only_what_the_view_reads() {
+    const GS: &str = "beside-people:main";
+    let location = table_location();
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let config = R2rmlCreateConfig::new_direct("beside-people", &location, PEOPLE_R2RML)
+        .with_mapping_media_type("text/turtle");
+    fluree
+        .create_r2rml_graph_source(config)
+        .await
+        .expect("create graph source");
+    let pattern = "?s <http://example.org/name> ?name";
+    let queries = [
+        format!("SELECT ?s ?name FROM <{GS}> WHERE {{ {pattern} }}"),
+        format!("SELECT ?s ?name FROM NAMED <{GS}> WHERE {{ GRAPH <{GS}> {{ {pattern} }} }}"),
+        format!("SELECT (COUNT(?s) AS ?c) FROM <{GS}> WHERE {{ {pattern} }}"),
+    ];
+    let refusal = format!("reads a system graph of graph source '{GS}'");
+    let mut wrong = Vec::new();
+    for graph in ["txn-meta", "config"] {
+        let view = fluree
+            .db_or_graph_source(&format!("{GS}#{graph}"))
+            .await
+            .expect("view of a graph beside the source");
+        for q in &queries {
+            let direct = fluree.query(&view, q.as_str()).await;
+            let built = view.query(&fluree).sparql(q).execute().await;
+            for (entry, answer) in [("Fluree::query", direct), ("builder", built)] {
+                match answer {
+                    Err(e) if e.status_code() == 400 && e.to_string().contains(&refusal) => {}
+                    Err(e) => wrong.push(format!("#{graph} {entry} {q}: {e}")),
+                    Ok(r) => wrong.push(format!(
+                        "#{graph} {entry} {q}: answered {} rows",
+                        r.row_count()
+                    )),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `ORDER BY ... LIMIT k` hands `k = LIMIT + OFFSET` to the scan-side top-k,
 /// whose heap starts at a capped capacity: a `LIMIT` far beyond the table's
 /// rows answers from the rows there are, on SPARQL and JSON-LD.
@@ -6602,37 +6984,36 @@ async fn a_graph_scope_naming_a_source_outside_the_dataset_is_refused_on_a_ledge
     // A COUNT over a graph scope may be folded from the source's columns or
     // its manifest without a scan; the fold keeps the scan's rules. Under an
     // explicit dataset a graph scope reads only the dataset's named graphs:
-    // the source counts nothing until the dataset names it. The source's own
-    // view still counts its rows.
+    // the source is refused, with the remedy, until the dataset names it. The
+    // source's own view still counts its rows.
     let count_of = |v: &serde_json::Value| {
         v["results"]["bindings"][0]["n"]["value"]
             .as_str()
             .map(str::to_owned)
     };
     let counted = format!("{{ GRAPH <{gs}> {{ ?s <http://example.org/name> ?name }} }}");
-    for (label, q, want) in [
-        (
-            "FROM ledger, GRAPH source",
-            format!("SELECT (COUNT(*) AS ?n) FROM <scope-crm:main> WHERE {counted}"),
-            "0",
-        ),
-        (
-            "FROM ledger FROM NAMED source, GRAPH source",
-            format!(
-                "SELECT (COUNT(*) AS ?n) FROM <scope-crm:main> FROM NAMED <{gs}> WHERE {counted}"
-            ),
-            "5",
-        ),
-    ] {
-        let got = fluree
-            .query_from()
-            .sparql(&q)
-            .execute_formatted()
-            .await
-            .map(|v| count_of(&v));
-        if !matches!(&got, Ok(Some(n)) if n == want) {
-            wrong.push(format!("{label}: want {want}, got {got:?}"));
-        }
+    let outside = format!("SELECT (COUNT(*) AS ?n) FROM <scope-crm:main> WHERE {counted}");
+    match fluree
+        .query_from()
+        .sparql(&outside)
+        .execute_formatted()
+        .await
+    {
+        Err(e) if e.status_code() == 400 && e.to_string().contains(&remedy) => {}
+        other => wrong.push(format!("FROM ledger, GRAPH source: {other:?}")),
+    }
+    let named =
+        format!("SELECT (COUNT(*) AS ?n) FROM <scope-crm:main> FROM NAMED <{gs}> WHERE {counted}");
+    let got = fluree
+        .query_from()
+        .sparql(&named)
+        .execute_formatted()
+        .await
+        .map(|v| count_of(&v));
+    if !matches!(&got, Ok(Some(n)) if n == "5") {
+        wrong.push(format!(
+            "FROM ledger FROM NAMED source, GRAPH source: want 5, got {got:?}"
+        ));
     }
     let source_view = fluree.db_or_graph_source(gs).await.expect("source view");
     let own_count = source_view

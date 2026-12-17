@@ -341,7 +341,10 @@ fn unroutable_top_level_error(
     ))
 }
 
-/// [`guard_graph_source_patterns`] for a dataset query.
+/// [`guard_graph_source_patterns`] for a dataset query, after refusing a
+/// member whose name and data disagree about a graph source
+/// ([`DataSetDb::refuse_misnamed_graph_sources`]): every dataset query passes
+/// here, however its dataset was built.
 ///
 /// Gated on *every* default graph being a graph source. A dataset that mixes a
 /// graph source with a native ledger (`from: ["sales:main", "warehouse-gs"]`)
@@ -371,6 +374,7 @@ pub(crate) fn guard_dataset_graph_source_patterns(
     parsed: &fluree_db_query::ir::Query,
     syntax: QuerySyntax,
 ) -> Result<()> {
+    dataset.refuse_misnamed_graph_sources()?;
     if dataset.default.is_empty() {
         return Ok(());
     }
@@ -1577,7 +1581,6 @@ impl Fluree {
             return Err(history_range_dataset_error());
         }
 
-        let mut dataset = DataSetDb::new();
         // A default graph named more than once (e.g. `FROM <g> FROM <g>`, or two
         // aliases of the same graph) contributes a single member: the default
         // union is a set (SPARQL §13.2). All within-ledger graphs share the one
@@ -1587,16 +1590,22 @@ impl Fluree {
         // distinct members that happen to share triples are still deduplicated at
         // scan time by the `DatasetOperator`.
         let mut seen_default_g_ids = std::collections::HashSet::new();
+        let mut defaults = Vec::with_capacity(clause.default_graphs.len());
         for iri in &clause.default_graphs {
             let graph = self.resolve_within_ledger_graph(db, iri)?;
             if seen_default_g_ids.insert(graph.graph_id) {
-                dataset = dataset.with_default(graph);
+                defaults.push(graph);
             }
         }
+        // The default graph's members, as a connection query's `from` makes
+        // them: a graph source's view in `FROM` is also its named graph.
+        let mut dataset = DataSetDb::new().with_default_graph(defaults)?;
         // Two names of one graph (`FROM NAMED <g> FROM NAMED <L#g>`) are one
         // member, named as the first is written, so `GRAPH ?g` binds each
-        // solution once, as for one IRI written twice.
-        let mut seen_named_g_ids = std::collections::HashSet::new();
+        // solution once, as for one IRI written twice. A graph source named by
+        // the default graph is that first name.
+        let mut seen_named_g_ids: std::collections::HashSet<_> =
+            dataset.named.values().map(|graph| graph.graph_id).collect();
         for iri in &clause.named_graphs {
             let graph = self.resolve_within_ledger_graph(db, iri)?;
             if seen_named_g_ids.insert(graph.graph_id) {

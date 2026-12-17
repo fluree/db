@@ -324,6 +324,22 @@ fn derived_class_prefixes(
     derives.then_some(Some(prefixes))
 }
 
+/// The refusal of a graph scope that reaches graph source `graph_source_id`
+/// from outside the query's dataset, with the remedy. One answer whichever
+/// reader meets it: the scan's policy gate on a query over one graph, and the
+/// graph operator over a dataset that does not name the source.
+pub(crate) fn outside_dataset(graph_source_id: &str) -> QueryError {
+    QueryError::InvalidQuery(format!(
+        "Graph source '{graph_source_id}' is reached through a graph scope but \
+         is not in the query's dataset, so the view policy in force is not the \
+         source's own. Name it in from-named \
+         (SPARQL: FROM NAMED <{graph_source_id}>) and use GRAPH \
+         <{graph_source_id}> or VALUES ?g {{ <{graph_source_id}> }}. A ledger's own \
+         SPARQL endpoint takes only that ledger's graphs in FROM NAMED: send the \
+         query to the connection endpoint, which names its ledgers in FROM."
+    ))
+}
+
 impl R2rmlPolicyGate {
     /// Refuse a read of `graph_source_id` under a policy that is not its own.
     ///
@@ -348,15 +364,7 @@ impl R2rmlPolicyGate {
         {
             return Ok(());
         }
-        Err(QueryError::InvalidQuery(format!(
-            "Graph source '{graph_source_id}' is reached through a graph scope but \
-             is not in the query's dataset, so the view policy in force is not the \
-             source's own. Name it in from-named \
-             (SPARQL: FROM NAMED <{graph_source_id}>) and use GRAPH \
-             <{graph_source_id}> or VALUES ?g {{ <{graph_source_id}> }}. A ledger's own \
-             SPARQL endpoint takes only that ledger's graphs in FROM NAMED: send the \
-             query to the connection endpoint, which names its ledgers in FROM."
-        )))
+        Err(outside_dataset(graph_source_id))
     }
 
     /// Build the gate for this scan of `graph_source_id`, or `None` when no

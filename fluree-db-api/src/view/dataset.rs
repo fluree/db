@@ -153,6 +153,89 @@ impl DataSetDb {
         self
     }
 
+    /// The default graph of a dataset clause, one view per member: the one
+    /// place a dataset builder (a connection query's `from`, a view's
+    /// within-ledger `FROM`) turns its default graph into members, so the two
+    /// cannot disagree on what a member is.
+    ///
+    /// A graph source is read by its own scan, which a query reaches through
+    /// `GRAPH <id>` (a query over a graph source is scoped so), so a graph
+    /// source in the default graph is also the named graph its id names.
+    /// That scan does not union in other members, so a graph source shares the
+    /// default graph with nothing else: refused, rather than answered from only
+    /// some of them.
+    pub(crate) fn with_default_graph(mut self, members: Vec<GraphDb>) -> crate::Result<Self> {
+        if let Some(gs_id) = members.iter().find_map(|m| m.graph_source_id.as_deref()) {
+            if members
+                .iter()
+                .any(|m| m.graph_source_id.as_deref() != Some(gs_id))
+            {
+                return Err(crate::ApiError::invalid_query(format!(
+                    "graph source {gs_id} cannot share the default graph with other \
+                     sources; name it with FROM NAMED and read it inside \
+                     GRAPH <{gs_id}> {{ ... }} (JSON-LD: \"fromNamed\" and \
+                     [\"graph\", \"{gs_id}\", ...])"
+                )));
+            }
+        }
+        for member in members {
+            if let Some(gs_id) = &member.graph_source_id {
+                self = self.with_named(Arc::clone(gs_id), member.clone());
+            }
+            self.default.push(member);
+        }
+        Ok(self)
+    }
+
+    /// The ids of the graph sources in the default graph, in member order.
+    pub(crate) fn default_graph_sources(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.default
+            .iter()
+            .filter_map(|member| member.graph_source_id.as_ref())
+    }
+
+    /// Refuse a named graph whose name and data disagree about a graph source.
+    ///
+    /// A graph scope reads a graph source by the name it is given, so a member
+    /// that reads a source's data is named by the source's own address, with no
+    /// graph selected (`gs`, never `gs#default` or an alias); and a member named
+    /// by a source's address reads that source's data, not a graph kept beside
+    /// it. Either way round, the name would read something other than what it
+    /// names: the query is refused, with a 400 saying how to name the member.
+    pub(crate) fn refuse_misnamed_graph_sources(&self) -> crate::Result<()> {
+        let names = self.named.iter().chain(
+            self.named_aliases
+                .iter()
+                .filter_map(|(alias, member)| Some((alias, self.named.get(member)?))),
+        );
+        for (name, view) in names {
+            if let Some(gs_id) = view.graph_source_id.as_deref() {
+                let named_so = !name.contains('#')
+                    && LedgerRef::parse(name).is_ok_and(|a| a.id().as_str() == gs_id);
+                if !named_so {
+                    return Err(crate::ApiError::invalid_query(format!(
+                        "graph '{name}' reads graph source '{gs_id}', which a graph scope \
+                         reads only by the source's own address, with no graph selected: \
+                         name it '{gs_id}' (SPARQL: FROM NAMED <{gs_id}> and GRAPH \
+                         <{gs_id}>)"
+                    )));
+                }
+            } else if view.over_graph_source
+                && LedgerRef::parse(name).is_ok_and(|a| {
+                    a.id().as_str() == view.ledger_id.as_ref() && a.graph().is_default()
+                })
+            {
+                return Err(crate::ApiError::invalid_query(format!(
+                    "graph '{name}' names graph source '{}', but reads a graph kept beside \
+                     the source, not its data: name that graph by its own address, or \
+                     name the source itself",
+                    view.ledger_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Add a view as a named graph.
     pub fn with_named(mut self, name: impl Into<Arc<str>>, view: GraphDb) -> Self {
         let key: Arc<str> = name.into();

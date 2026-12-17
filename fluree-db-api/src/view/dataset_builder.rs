@@ -34,36 +34,19 @@ macro_rules! build_dataset_view_from_spec {
             let view = ($history_transform)(view).await?;
             Ok(DataSetDb::single(view).with_history_range(from_t, to_t))
         } else {
-            let mut dataset_db = DataSetDb::new();
-            let mut members = Vec::with_capacity(spec.default_graphs.len());
-
-            // Load default graphs, applying per-source policy
+            // Load default graphs, applying per-source policy. They become
+            // members as a view's within-ledger `FROM` does
+            // (`DataSetDb::with_default_graph`).
+            let mut defaults = Vec::with_capacity(spec.default_graphs.len());
             for source in &spec.default_graphs {
                 let view = $self.load_dataset_source(source, &mut loads).await?;
                 let view = ($apply_policy)(view, source).await?;
                 loads.keep_model_heads(&view);
-                members.push(view.graph_source_id.clone());
-                // If this is a graph source, also register as a named graph
-                // so GRAPH <gs_id> patterns can resolve it during execution.
-                if let Some(ref gs_id) = view.graph_source_id {
-                    dataset_db = dataset_db.with_named(gs_id.as_ref(), view.clone());
-                }
-                dataset_db = dataset_db.with_default(view);
+                defaults.push(view);
             }
-
-            // A graph source is read by its own scan, which a default graph shared
-            // with other sources does not union in: refuse rather than silently
-            // answer from only some of them.
-            if let Some(gs_id) = members.iter().flatten().next() {
-                if members.iter().any(|m| m.as_ref() != Some(gs_id)) {
-                    return Err(ApiError::invalid_query(format!(
-                        "graph source {gs_id} cannot share the default graph with other \
-                         sources; name it with FROM NAMED and read it inside \
-                         GRAPH <{gs_id}> {{ ... }} (JSON-LD: \"fromNamed\" and \
-                         [\"graph\", \"{gs_id}\", ...])"
-                    )));
-                }
-            }
+            let mut dataset_db = DataSetDb::new().with_default_graph(defaults)?;
+            let default_sources: Vec<Arc<str>> =
+                dataset_db.default_graph_sources().cloned().collect();
 
             // Load named graphs, applying per-source policy. Two members that
             // read one address at one time under one policy, however each
@@ -110,7 +93,7 @@ macro_rules! build_dataset_view_from_spec {
             let named_by_address =
                 named_by_address
                     .into_iter()
-                    .chain(members.iter().flatten().filter_map(|gs_id| {
+                    .chain(default_sources.iter().filter_map(|gs_id| {
                         Some((
                             fluree_db_core::LedgerRef::parse(gs_id).ok()?,
                             gs_id.as_ref(),

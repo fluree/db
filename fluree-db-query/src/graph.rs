@@ -416,6 +416,30 @@ impl GraphOperator {
         })
     }
 
+    /// Refuse a graph scope over a dataset that reaches `iri`, a graph the
+    /// dataset does not hold, where `iri` names a graph source. A source is
+    /// read only as a named graph of the query's dataset; where the query shows
+    /// it reaching for one from outside (a constant graph name, or a graph
+    /// variable bound when the scope reads), it is told why, with the remedy,
+    /// as a query over one graph is by the scan's policy gate. Any other graph
+    /// outside the dataset reads nothing, as SPARQL defines it, and so does a
+    /// source that no query reads as a graph.
+    ///
+    /// The provider keeps each name's answer for the query, so a name costs
+    /// one lookup however many batches or rows reach it, and a name that
+    /// cannot be a graph source's id is never looked up.
+    async fn refuse_source_outside_dataset(ctx: &ExecutionContext<'_>, iri: &str) -> Result<()> {
+        let Some(provider) = ctx.r2rml_provider else {
+            return Ok(());
+        };
+        match provider.has_r2rml_mapping(iri).await {
+            Ok(true) => Err(crate::r2rml::policy::outside_dataset(iri)),
+            Ok(false) => Ok(()),
+            Err(e) if e.is_unreadable_graph_source() => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Execute inner patterns in a specific graph, seeded with parent row
     async fn open_in_graph(
         &mut self,
@@ -964,7 +988,13 @@ impl Operator for GraphOperator {
             // A concrete graph is a dataset member, or not, for every row alike:
             // look it up once per batch.
             let iri_in_dataset = match (&graph_name, ctx.explicit_dataset()) {
-                (GraphName::Iri(iri), Some(ds)) => ds.has_named_graph(iri),
+                (GraphName::Iri(iri), Some(ds)) => {
+                    let held = ds.has_named_graph(iri);
+                    if !held {
+                        Self::refuse_source_outside_dataset(ctx, iri).await?;
+                    }
+                    held
+                }
                 _ => false,
             };
 
@@ -1030,8 +1060,12 @@ impl Operator for GraphOperator {
                                             bind_graph: None,
                                             unreadable_is_empty: false,
                                         });
+                                    } else {
+                                        // Not a member: no output, unless it
+                                        // names a graph source.
+                                        Self::refuse_source_outside_dataset(ctx, &bound_iri)
+                                            .await?;
                                     }
-                                    // else: graph not found → no output
                                 } else {
                                     // Single-db: same resolution as the concrete arm,
                                     // except for an IRI the data supplied that names a

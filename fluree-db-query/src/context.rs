@@ -2910,6 +2910,39 @@ mod dataset_scope_tests {
         assert!(from.single_db_user_graph_iris().is_empty());
     }
 
+    /// Only a member that may be a graph source's data is asked about as one:
+    /// the default graph of a kind that leaves it open. Any other graph a
+    /// caller loaded, whatever its kind, is read from its snapshot.
+    #[test]
+    fn only_a_default_graph_of_an_open_kind_may_be_mapped() {
+        let mut snapshot = LedgerSnapshot::genesis("test:main");
+        let g1 = snapshot.graph_registry.apply_delta([G1])[0].0;
+        let vars = VarRegistry::new();
+        let graph = |g_id, kind| {
+            GraphRef::new(&snapshot, g_id, &NoOverlay, 0, Arc::from("test:main")).with_kind(kind)
+        };
+        let dataset = DataSet::new()
+            .with_named_graph("unclassified", graph(0, MemberKind::Unclassified))
+            .with_named_graph("source", graph(0, MemberKind::GraphSource))
+            .with_named_graph("unclassified-g1", graph(g1, MemberKind::Unclassified))
+            .with_named_graph("source-g1", graph(g1, MemberKind::GraphSource))
+            .with_named_graph("beside", graph(0, MemberKind::SourceSystemGraph))
+            .with_named_graph("native", graph(0, MemberKind::Native));
+        let ctx = ExecutionContext::new(&snapshot, &vars).with_dataset(&dataset);
+        let native: Vec<bool> = [
+            "unclassified",
+            "source",
+            "unclassified-g1",
+            "source-g1",
+            "beside",
+            "native",
+        ]
+        .iter()
+        .map(|name| ctx.graph_is_native(name))
+        .collect();
+        assert_eq!(native, [false, false, true, true, true, true]);
+    }
+
     /// A path traverses every graph of a one-ledger default graph, and refuses
     /// one spanning ledgers, whose SIDs are not comparable.
     #[test]
