@@ -158,7 +158,20 @@ impl Fluree {
     ///
     /// A graph dropped as of the view is not there to select: a 404, saying
     /// so when the view is from before the drop, whose history it took.
+    ///
+    /// A graph source's data is selected only from the source's own view,
+    /// which carries the source's policy; from a view of one of its system
+    /// graphs it is refused.
     pub(crate) fn select_graph_id(mut view: GraphDb, g_id: GraphId) -> Result<GraphDb> {
+        if g_id == DEFAULT_GRAPH_ID
+            && view.member_kind() == fluree_db_query::MemberKind::SourceSystemGraph
+        {
+            return Err(ApiError::invalid_query(format!(
+                "this view reads a system graph of graph source '{0}', not its data: \
+                 query '{0}' itself",
+                view.ledger_id
+            )));
+        }
         let registry = &view.snapshot.graph_registry;
         if g_id != DEFAULT_GRAPH_ID && !registry.visible_at(g_id, view.t) {
             let iri = registry.iri_for_graph_id(g_id).unwrap_or_default();

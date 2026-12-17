@@ -3140,7 +3140,7 @@ impl FusedR2rmlAggregateOperator {
                     (
                         g.ledger_id.as_ref(),
                         g.to_t,
-                        ctx.member_policy(g).0.map(|p| Arc::as_ptr(p) as usize),
+                        ctx.member_policy(g).map(|p| Arc::as_ptr(p) as usize),
                     )
                 }),
         )
@@ -8358,7 +8358,7 @@ mod tests {
     /// the dataset is filtered, which would hide either rule failing.
     #[tokio::test]
     async fn a_dataset_member_folds_only_where_the_scans_gate_reads_it_unfiltered() {
-        use crate::dataset::{DataSet, GraphRef, MemberPolicy};
+        use crate::dataset::{DataSet, GraphRef, MemberKind, MemberPolicy, PolicySource};
         use crate::policy::QueryPolicyEnforcer;
         use crate::r2rml::policy::R2rmlPolicyGate;
         use crate::seed::EmptyOperator;
@@ -8435,7 +8435,10 @@ mod tests {
                     .with_dataset(dataset);
                 if *query_has_policy {
                     ctx = ctx.with_policy_enforcer(Arc::clone(&query));
-                    ctx.set_policy_source(Some(Arc::from("test:main")));
+                    ctx.set_policy_source(Some(PolicySource::new(
+                        MemberKind::Native,
+                        Arc::from("test:main"),
+                    )));
                 }
                 let gate =
                     R2rmlPolicyGate::build(&ctx.with_active_graph(Arc::from(GS)), &mapping, GS)

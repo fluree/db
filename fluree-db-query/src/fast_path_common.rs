@@ -5836,8 +5836,7 @@ mod tests {
         let member = one_ledger.named_graph(MEMBER).expect("member");
         let per_member = ctx.with_graph_ref(member);
         assert_eq!(
-            per_member.policy_source.as_deref(),
-            scope.policy_source.as_deref(),
+            per_member.policy_source, scope.policy_source,
             "the scope and the per-member scan resolve the same policy"
         );
         assert_eq!(
@@ -5880,7 +5879,7 @@ mod tests {
     /// leaving the scopes restores the query's policy.
     #[test]
     fn a_member_reads_under_the_same_policy_at_any_scope_depth() {
-        use crate::dataset::{DataSet, GraphRef, MemberPolicy};
+        use crate::dataset::{DataSet, GraphRef, MemberKind, MemberPolicy, PolicySource};
         use crate::policy::QueryPolicyEnforcer;
         use crate::var_registry::VarRegistry;
         use fluree_db_core::{LedgerSnapshot, NoOverlay};
@@ -5924,7 +5923,10 @@ mod tests {
         let mut ctx = ExecutionContext::new(&snapshot, &vars)
             .with_dataset(&dataset)
             .with_policy_enforcer(Arc::clone(&query_policy));
-        ctx.set_policy_source(Some(Arc::from("test:main")));
+        ctx.set_policy_source(Some(PolicySource::new(
+            MemberKind::Native,
+            Arc::from("test:main"),
+        )));
         let in_a = ctx.with_active_graph(Arc::from(A));
         let is = |ctx: &ExecutionContext<'_>, enforcer: &Arc<QueryPolicyEnforcer>| {
             ctx.policy_enforcer

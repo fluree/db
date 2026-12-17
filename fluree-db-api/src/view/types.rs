@@ -364,8 +364,8 @@ pub struct GraphDb {
     pub(crate) graph_source_time: Option<fluree_db_query::r2rml::SourceTime>,
     /// The snapshot is a graph source's empty genesis. Set together with
     /// `graph_source_id`, and kept when a system graph is selected (which
-    /// drops `graph_source_id`), because the view's own id still names the
-    /// graph source: see [`Self::member_kind`].
+    /// drops `graph_source_id`), so the view still says what it reads: see
+    /// [`Self::member_kind`].
     pub(crate) over_graph_source: bool,
     /// A view of an earlier point than its ledger's head: built from a
     /// historical snapshot, or moved back with [`Self::as_of`]. Retention
@@ -1184,13 +1184,24 @@ impl GraphDb {
     }
 
     /// What this view reads, for the executor's graph-source classification:
-    /// a view over a ledger is never looked up as a graph source.
+    /// a ledger's graph, a graph source's own data, or a system graph beside
+    /// it. Only a source's own data is looked up as a graph source.
     pub(crate) fn member_kind(&self) -> fluree_db_query::MemberKind {
-        if self.graph_source_id.is_some() || self.over_graph_source {
+        if self.graph_source_id.is_some() {
             fluree_db_query::MemberKind::GraphSource
+        } else if self.over_graph_source {
+            fluree_db_query::MemberKind::SourceSystemGraph
         } else {
             fluree_db_query::MemberKind::Native
         }
+    }
+
+    /// The graph this view's policy governs, for a query this view is the
+    /// primary of: what the view reads, with its id. Every executor names its
+    /// policy's graph with this.
+    pub(crate) fn policy_source(&self) -> fluree_db_query::PolicySource {
+        let id = self.graph_source_id.as_ref().unwrap_or(&self.ledger_id);
+        fluree_db_query::PolicySource::new(self.member_kind(), Arc::clone(id))
     }
 
     /// Check if this is a root/unrestricted policy view.

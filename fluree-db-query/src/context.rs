@@ -4,7 +4,9 @@
 //! needed by operators during execution.
 
 use crate::bm25::{Bm25IndexProvider, Bm25SearchProvider};
-use crate::dataset::{ActiveGraph, ActiveGraphs, DataSet, GraphRef, MemberKind, MemberPolicy};
+use crate::dataset::{
+    ActiveGraph, ActiveGraphs, DataSet, GraphRef, MemberKind, MemberPolicy, PolicySource,
+};
 use crate::error::QueryError;
 use crate::index_scope::{IndexMember, IndexScope, MemberSet, ScopeKind};
 use crate::policy::QueryPolicyEnforcer;
@@ -363,11 +365,12 @@ pub struct ExecutionContext<'a> {
     /// When present, scan operators should use this for per-leaf batch filtering
     /// via `filter_flakes`. This provides full f:query support without deadlocks.
     pub policy_enforcer: Option<Arc<QueryPolicyEnforcer>>,
-    /// The graph whose view policy `policy_enforcer` is: the query's primary
-    /// (a ledger or a graph source) when the caller resolves policy per
-    /// graph, `None` when it does not. A graph-source scan outside a dataset
-    /// reads this context's policy only when it is that source's own.
-    pub policy_source: Option<Arc<str>>,
+    /// The graph whose view policy `policy_enforcer` is: the query's primary,
+    /// named by what it reads ([`PolicySource`]), when the caller resolves
+    /// policy per graph, `None` when it does not. A graph-source scan outside
+    /// a dataset reads this context's policy only when it is that source's
+    /// own.
+    pub policy_source: Option<PolicySource>,
     /// In a dataset, the view policy the query itself runs under, and the
     /// graph it is: what a member that inherits its policy
     /// ([`MemberPolicy::Inherit`]) reads under, at any scope depth. Taken
@@ -632,7 +635,7 @@ pub enum ScopePolicy<'c> {
 /// built ([`ExecutionContext`]'s `query_policy`).
 struct QueryPolicy {
     enforcer: Option<Arc<QueryPolicyEnforcer>>,
-    source: Option<Arc<str>>,
+    source: Option<PolicySource>,
 }
 
 /// Re-encode a `Sid` from the primary/lowering snapshot into `target`'s
@@ -1200,7 +1203,7 @@ impl<'a> ExecutionContext<'a> {
     /// Name the graph whose view policy this query's enforcer is (see
     /// [`Self::policy_source`]). Set in place: a by-value builder would move
     /// the whole context for one field.
-    pub fn set_policy_source(&mut self, source: Option<Arc<str>>) {
+    pub fn set_policy_source(&mut self, source: Option<PolicySource>) {
         self.policy_source = source;
         self.capture_query_policy();
     }
@@ -1397,9 +1400,9 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// The view policy that governs a read of `graph`, a member of this
-    /// context's dataset, with the graph that policy belongs to, as
-    /// [`MemberPolicy`] says: the member's own enforcer, none for an
-    /// unrestricted member, or the query's own policy for one that inherits.
+    /// context's dataset, as [`MemberPolicy`] says: the member's own enforcer,
+    /// none for an unrestricted member, or the query's own policy for one that
+    /// inherits. [`Self::member_policy_source`] names the graph it belongs to.
     ///
     /// The fallback is the query's policy, never the enclosing scope's, so a
     /// member reads under the same policy at any `GRAPH` depth: inside
@@ -1415,16 +1418,28 @@ impl<'a> ExecutionContext<'a> {
     pub(crate) fn member_policy<'s>(
         &'s self,
         graph: &'s GraphRef<'a>,
-    ) -> (Option<&'s Arc<QueryPolicyEnforcer>>, Option<&'s Arc<str>>) {
+    ) -> Option<&'s Arc<QueryPolicyEnforcer>> {
         match &graph.policy {
-            // A graph's own enforcer is built for that graph.
-            MemberPolicy::Own(enforcer) => (Some(enforcer), Some(&graph.ledger_id)),
-            MemberPolicy::Unrestricted => (None, Some(&graph.ledger_id)),
+            MemberPolicy::Own(enforcer) => Some(enforcer),
+            MemberPolicy::Unrestricted => None,
             MemberPolicy::Inherit => match &self.query_policy {
-                Some(query) => (query.enforcer.as_ref(), query.source.as_ref()),
+                Some(query) => query.enforcer.as_ref(),
                 // No dataset was ever attached: this context's policy is the
                 // query's.
-                None => (self.policy_enforcer.as_ref(), self.policy_source.as_ref()),
+                None => self.policy_enforcer.as_ref(),
+            },
+        }
+    }
+
+    /// The graph the policy [`Self::member_policy`] resolves for `graph`
+    /// belongs to: the member itself, whose builder governed it, or the
+    /// query's own for a member that inherits.
+    fn member_policy_source(&self, graph: &GraphRef<'a>) -> Option<PolicySource> {
+        match &graph.policy {
+            MemberPolicy::Own(_) | MemberPolicy::Unrestricted => Some(graph.policy_source()),
+            MemberPolicy::Inherit => match &self.query_policy {
+                Some(query) => query.source.clone(),
+                None => self.policy_source.clone(),
             },
         }
     }
@@ -1455,7 +1470,7 @@ impl<'a> ExecutionContext<'a> {
                 let Some(graph) = member else {
                     return ScopePolicy::Unresolved;
                 };
-                (self.member_policy(graph).0, ds.spans_multiple_ledgers())
+                (self.member_policy(graph), ds.spans_multiple_ledgers())
             }
         };
         match enforcer {
@@ -1715,7 +1730,7 @@ impl<'a> ExecutionContext<'a> {
                     overlay: g.overlay,
                     to_t: g.to_t,
                     g_id: g.g_id,
-                    policy_enforcer: self.member_policy(g).0.cloned(),
+                    policy_enforcer: self.member_policy(g).cloned(),
                 })
                 .collect()),
         }
@@ -2063,15 +2078,16 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
-    /// Whether `iri` names a graph the caller loaded as a ledger graph: a
-    /// dataset member (or member alias) of kind [`MemberKind::Native`], or,
-    /// with no dataset, a native primary's default graph by its own address.
+    /// Whether `iri` names a graph the caller loaded as one read from a
+    /// snapshot: a dataset member (or member alias) no provider reads
+    /// ([`GraphRef::may_be_mapped`]), or, with no dataset, a native primary's
+    /// default graph by its own address.
     /// Such a graph is never asked about as a graph source.
     pub fn graph_is_native(&self, iri: &str) -> bool {
         match self.dataset {
             Some(ds) => ds
                 .named_graph(iri)
-                .is_some_and(|graph| graph.kind == MemberKind::Native),
+                .is_some_and(|graph| !graph.may_be_mapped()),
             None => {
                 self.primary_kind == MemberKind::Native && self.single_db_names_default_graph(iri)
             }
@@ -2191,10 +2207,10 @@ impl<'a> ExecutionContext<'a> {
             .or_else(|| self.single_db_user_graph_id(&iri))
             .unwrap_or(self.binary_g_id);
         let (policy_enforcer, policy_source) = match member {
-            Some(graph) => {
-                let (enforcer, source) = self.member_policy(graph);
-                (enforcer.cloned(), source.cloned())
-            }
+            Some(graph) => (
+                self.member_policy(graph).cloned(),
+                self.member_policy_source(graph),
+            ),
             None => (self.policy_enforcer.clone(), self.policy_source.clone()),
         };
         let active_graph = ActiveGraph::Named(iri);
@@ -2340,10 +2356,8 @@ impl<'a> ExecutionContext<'a> {
         // time) binds ids this context's readers cannot decode, so its scans
         // decode.
         let foreign_terms = terms.store().is_some() && !terms.shares_ids_with(&self.terms);
-        let (policy_enforcer, policy_source) = {
-            let (enforcer, source) = self.member_policy(graph);
-            (enforcer.cloned(), source.cloned())
-        };
+        let policy_enforcer = self.member_policy(graph).cloned();
+        let policy_source = self.member_policy_source(graph);
         // A per-graph context represents a single specific graph — NOT a
         // dataset. Clear the dataset and multi_ledger flag so inner operators
         // (BinaryScanOperator, etc.) take the single-graph path. Provenance
