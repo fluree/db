@@ -202,8 +202,12 @@ async fn an_unnameable_policy_class_is_refused_alike_on_both_surfaces() {
         .to_string(),
     )
     .await;
-    assert_ne!(sparql.0, StatusCode::NOT_FOUND, "{}", sparql.1);
-    assert!(sparql.1.contains("for policy-class"), "{}", sparql.1);
+    assert_eq!(sparql.0, StatusCode::BAD_REQUEST, "{}", sparql.1);
+    assert!(
+        sparql.1.contains(&format!("policy-class '{class}'")),
+        "{}",
+        sparql.1
+    );
     assert_eq!(sparql, jsonld);
 }
 
