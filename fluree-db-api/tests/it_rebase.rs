@@ -2162,3 +2162,41 @@ async fn a_peer_follows_a_rebase_sent_while_it_loads_the_branch() {
         ["alice", "alice-main", "dave"]
     );
 }
+
+/// A commit published while a peer loads the ledger, after the load read the
+/// nameservice: a refresh the peer runs meanwhile waits for the load and
+/// applies the record, so a read after the commit returned sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_during_a_load_applies_the_commit_the_load_missed() {
+    let name = |n: &str| {
+        json!({"@context": {"ex": "http://example.org/ns/"},
+               "@graph": [{"@id": format!("ex:{n}"), "ex:name": n}]})
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let writer = file_fluree(&dir);
+    let ledger = writer.create_ledger("ryw").await.unwrap();
+    writer.insert(ledger, &name("alice")).await.unwrap();
+
+    let (peer, lookup) = peer_with_paused_lookup(&dir, "ryw:main", true);
+    let loading = {
+        let peer = peer.clone();
+        tokio::spawn(async move { peer.ledger_cached("ryw:main").await.map(drop) })
+    };
+    lookup.entered.notified().await;
+    let ledger = writer.ledger("ryw:main").await.unwrap();
+    writer.insert(ledger, &name("bob")).await.unwrap();
+    let refreshing = {
+        let peer = peer.clone();
+        tokio::spawn(async move { peer.refresh("ryw:main", Default::default()).await })
+    };
+    // The refresh reads the record and meets the load still in flight.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    lookup.release.notify_one();
+    loading.await.unwrap().unwrap();
+
+    assert_eq!(refreshing.await.unwrap().unwrap().unwrap().t, 2);
+    assert_eq!(
+        query_cached_names(&peer, "ryw:main").await,
+        ["alice", "bob"]
+    );
+}
