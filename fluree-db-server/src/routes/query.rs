@@ -3294,7 +3294,7 @@ async fn execute_query(
                     return execute_dataset_query(state, ledger_id, query_json, &span).await;
                 }
                 report_missing_ledger(&span, &e);
-                return Err(ServerError::Api(ApiError::NotFound(ledger_id.to_string())));
+                return Err(e);
             }
         };
         let graph = state
@@ -4233,7 +4233,7 @@ async fn execute_sparql_ledger(
                         .into_response());
                 }
                 report_missing_ledger(&span, &e);
-                return Err(ServerError::Api(ApiError::NotFound(ledger_id.to_string())));
+                return Err(e);
             }
         };
         let graph = attach_default_context_to_graph(
