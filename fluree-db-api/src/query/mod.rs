@@ -670,7 +670,16 @@ impl QueryResult {
     }
 
     /// This result as one that read `view`.
+    ///
+    /// A result that read a graph source advertises no `t`: the genesis view's
+    /// 0 is a placeholder, and advertising it would have a client (the MCP
+    /// pagination protocol) pin the next page to `@t:0`, which a graph source
+    /// refuses. Every single-view result is built through here, so every
+    /// entry point answers alike.
     pub(crate) fn reading(mut self, view: ReadView) -> Self {
+        if view.over_graph_source {
+            self.t = None;
+        }
         self.novelty = Some(Arc::clone(&view.overlay));
         self.read_view = Some(view);
         self

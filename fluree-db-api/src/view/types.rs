@@ -807,6 +807,9 @@ pub struct ReadView {
     binary_store: Option<Arc<BinaryIndexStore>>,
     dict_novelty: Option<Arc<DictNovelty>>,
     runtime_small_dicts: Option<Arc<RuntimeSmallDicts>>,
+    /// The view read a graph source or a graph kept beside one, which has no
+    /// `t`: the genesis view's 0 is a placeholder.
+    pub(crate) over_graph_source: bool,
 }
 
 impl ReadView {
@@ -823,6 +826,7 @@ impl ReadView {
             binary_store: db.binary_store.clone(),
             dict_novelty: db.dict_novelty.clone(),
             runtime_small_dicts: db.runtime_small_dicts.clone(),
+            over_graph_source: db.member_kind() != fluree_db_query::MemberKind::Native,
         }
     }
 

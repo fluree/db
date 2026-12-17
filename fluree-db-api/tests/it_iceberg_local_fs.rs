@@ -1619,6 +1619,8 @@ async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
         .expect("db_or_graph_source");
     let direct = fluree.query(&view, sparql).await.expect("query");
     assert_eq!(direct.row_count(), 5, "query");
+    // A graph source has no `t`: its genesis view's 0 is not one to pin to.
+    assert_eq!(direct.t, None, "query");
     let built = view
         .query(&fluree)
         .sparql(sparql)
@@ -1626,6 +1628,7 @@ async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
         .await
         .expect("view builder");
     assert_eq!(built.row_count(), 5, "view builder");
+    assert_eq!(built.t, None, "view builder");
     let tracked = view
         .query(&fluree)
         .sparql(sparql)
@@ -1647,6 +1650,7 @@ async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
     });
     let jsonld_rows = fluree.query(&view, &jsonld).await.expect("JSON-LD query");
     assert_eq!(jsonld_rows.row_count(), 5, "JSON-LD query");
+    assert_eq!(jsonld_rows.t, None, "JSON-LD query");
     let jsonld_tracked = view
         .query(&fluree)
         .jsonld(&jsonld)
@@ -1664,6 +1668,7 @@ async fn a_graph_source_view_reads_its_rows_however_it_is_queried() {
         .await
         .expect("cypher");
     assert_eq!(cypher_rows.row_count(), 5, "cypher");
+    assert_eq!(cypher_rows.t, None, "cypher");
 
     let governed = fluree
         .db_with_policy("view-people:main", &GovernanceOptions::default())

@@ -888,7 +888,6 @@ impl Fluree {
             db.binary_graph(),
         );
         result = result.with_read_view(db, reasoned_overlay);
-        mark_graph_source_result(&mut result, db);
         Ok(result)
     }
 
@@ -1028,7 +1027,6 @@ impl Fluree {
             db.binary_graph(),
         );
         result = result.with_read_view(db, read);
-        mark_graph_source_result(&mut result, db);
         Ok(result)
     }
 
@@ -1492,7 +1490,6 @@ impl Fluree {
             db.binary_graph(),
         );
         query_result = query_result.with_read_view(db, read);
-        mark_graph_source_result(&mut query_result, db);
 
         if query_result.output.construct_template().is_some()
             && format_config.format != crate::format::OutputFormat::JsonLd
@@ -3080,20 +3077,6 @@ fn quoted_list(items: &[&str]) -> String {
 // ============================================================================
 // Error Conversion Helpers
 // ============================================================================
-
-/// Mark a result produced on the R2RML / graph-source execution path, tracked or
-/// not. The resolved view of a genuine graph source carries `graph_source_id =
-/// Some` (set by `load_view`); a native ledger reached with `.with_r2rml()`
-/// attached but no mapping stays `None` → unchanged.
-///
-/// A virtual source has no `t`: the genesis view's 0 is a placeholder, and
-/// advertising it would have a client (the MCP pagination protocol) pin the
-/// next page to `@t:0`, which a graph source refuses.
-fn mark_graph_source_result(result: &mut QueryResult, db: &GraphDb) {
-    if db.graph_source_id.is_some() {
-        result.t = None;
-    }
-}
 
 fn query_error_to_api_error(err: fluree_db_query::QueryError) -> ApiError {
     ApiError::Query(err)
