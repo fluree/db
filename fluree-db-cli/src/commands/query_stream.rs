@@ -41,6 +41,9 @@ pub struct StreamOutcome {
     /// server reported one (policy tracking requested and a non-root policy
     /// context governed the query).
     pub policy_enforcement: Option<fluree_db_api::PolicyEnforcement>,
+    /// The reasoning outcome from the terminal `end` record, when a reasoning
+    /// mode ran: `capped` says the rows may be missing entailments.
+    pub reasoning: Option<fluree_db_api::ReasoningTally>,
     /// True when stdout closed mid-stream (e.g. piped into `head`). The caller
     /// suppresses the footer and exits 0.
     pub broken_pipe: bool,
@@ -142,6 +145,9 @@ impl<W: Write> NdjsonConsumer<W> {
                                 )
                                 .ok()
                             });
+                        self.outcome.reasoning = value.get("reasoning").and_then(|v| {
+                            serde_json::from_value::<fluree_db_api::ReasoningTally>(v.clone()).ok()
+                        });
                     }
                     "error" => {
                         self.saw_terminal = true;
