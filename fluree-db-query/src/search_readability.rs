@@ -79,7 +79,6 @@ fn conservative_multi_graph<'a>(
 ) -> Result<bool> {
     Ok(!graphs.iter().any(|g| {
         ctx.member_policy(g)
-            .0
             .is_some_and(|enforcer| !enforcer.is_root())
     }))
 }

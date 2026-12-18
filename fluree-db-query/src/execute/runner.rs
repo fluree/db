@@ -4,7 +4,7 @@
 
 use crate::binding::Batch;
 use crate::context::{ExecutionContext, FulltextProviders};
-use crate::dataset::{DataSet, MemberKind};
+use crate::dataset::{DataSet, MemberKind, PolicySource};
 use crate::error::{QueryError, Result};
 use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::Pattern;
@@ -954,7 +954,7 @@ pub struct ContextConfig<'a, 'b> {
     pub policy_enforcer: Option<Arc<crate::policy::QueryPolicyEnforcer>>,
     /// The graph whose view policy `policy_enforcer` is (see
     /// [`ExecutionContext::policy_source`]).
-    pub policy_source: Option<Arc<str>>,
+    pub policy_source: Option<PolicySource>,
     pub dataset: Option<&'a DataSet<'a>>,
     pub r2rml: Option<(
         &'b dyn crate::r2rml::R2rmlProvider,
@@ -1296,14 +1296,14 @@ async fn execute_prepared_into<'a, S: BatchSink>(
         let mut r2rml_ids = std::collections::HashSet::new();
         if let Some(dataset) = ctx.explicit_dataset() {
             for graph_ref in dataset.default_graphs() {
-                if graph_ref.kind != MemberKind::Native
+                if graph_ref.may_be_mapped()
                     && provider.has_r2rml_mapping(&graph_ref.ledger_id).await?
                 {
                     r2rml_ids.insert(Arc::clone(&graph_ref.ledger_id));
                 }
             }
             for (iri, graph_ref) in dataset.named_graphs_iter() {
-                if graph_ref.kind != MemberKind::Native
+                if graph_ref.may_be_mapped()
                     && provider.has_r2rml_mapping(&graph_ref.ledger_id).await?
                 {
                     // Insert the graph IRI (not ledger_id) since graph.rs
@@ -1311,7 +1311,7 @@ async fn execute_prepared_into<'a, S: BatchSink>(
                     r2rml_ids.insert(Arc::clone(iri));
                 }
             }
-        } else if config.primary_kind != MemberKind::Native
+        } else if config.primary_kind.may_be_mapped()
             && provider.has_r2rml_mapping(&db.snapshot.ledger_id).await?
         {
             r2rml_ids.insert(Arc::from(db.snapshot.ledger_id.as_str()));

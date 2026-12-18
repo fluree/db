@@ -1324,14 +1324,19 @@ native twin of the same data):
 
 A source read through a graph scope is filtered by its own policy (the
 request's and the source's model), whatever governs the graph the query
-reads by default. A graph scope reads a source only as a named graph of the
-query's dataset: name it in `from-named` (SPARQL: `FROM NAMED <iri>`) and use
-`GRAPH <iri>`, `VALUES ?g { <iri> }`, or an unbound `GRAPH ?g` ranging over
-the named graphs. A query over one ledger that reaches a source through a
-graph scope without naming it in the dataset does not read it, governed
-source or not: JSON-LD answers `400` `err:db/InvalidQuery` with that remedy,
-and a SPARQL query with `FROM` and no `FROM NAMED` answers no rows, as for
-any graph outside its dataset.
+reads by default. A graph scope reads a source only from the source's own
+view or as a named graph of the query's dataset: name it in `from-named`
+(SPARQL: `FROM NAMED <iri>`) and use `GRAPH <iri>`, `VALUES ?g { <iri> }`, or
+an unbound `GRAPH ?g` ranging over the named graphs. Any spelling of the
+source's address names it (`gs`, `gs:main`, `urn:fluree:gs:main`, a pinned
+`gs@snapshot:<id>`). A query that reaches a source through a graph scope
+without naming it in the dataset does not read it, governed source or not:
+SPARQL and JSON-LD alike answer `400` `err:db/InvalidQuery` with that remedy.
+That covers a graph name the query writes and a graph variable bound to the
+source's name when the scope reads; a graph variable bound only afterwards,
+or left to range over the named graphs, never reaches the source, so the
+answer is empty. A graph that is not a graph source keeps SPARQL's answer for
+a graph outside the dataset: no rows.
 
 Not supported: **`f:query`** policies. A virtual source has no graph to run the
 policy query against, so a targeted `f:query` evaluates as "no rows" and

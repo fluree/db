@@ -43,7 +43,7 @@ use crate::routes::query::{
     await_query_min_t_requirements, collect_jsonld_min_t_requirements,
     collect_sparql_min_t_requirements, enforce_bearer_dataset_scope, get_ledger_id,
     has_policy_opts, inject_default_context_if_requested, inject_headers_into_query,
-    is_sparql_request, load_ledger_for_query, normalize_ledger_scoped_from,
+    is_sparql_request, load_ledger_or_graph_source, normalize_ledger_scoped_from,
     requires_dataset_features, resolve_sparql_text, PathLedger, SparqlParams,
 };
 use crate::state::AppState;
@@ -346,10 +346,20 @@ async fn stream_query_inner(
         );
         await_query_min_t_requirements(state.as_ref(), min_t).await?;
 
-        if qc_opts.has_any_policy_inputs() || has_dataset {
-            // Policy and/or FROM → connection/dataset streaming path (enforces
-            // policy exactly like /query). History range FROM..TO is a distinct
-            // path neither streaming path implements.
+        // The path's ledger, made fresh before its views load; `None` when the
+        // id names a graph source, which streams through the dataset path.
+        let ledger_state = load_ledger_or_graph_source(state.as_ref(), &ledger, &span).await?;
+        let plain = ledger_state.filter(|_| !(qc_opts.has_any_policy_inputs() || has_dataset));
+        if let Some(ledger_state) = plain {
+            // Plain single-ledger SPARQL (no policy, no FROM).
+            let input = OwnedStreamQuery::Sparql(sparql);
+            let plan =
+                plan_with_ledger_defaults(&state, ledger_state, &input, &plan_options).await?;
+            (plan, stream_tracker_from_headers(&headers))
+        } else {
+            // Policy, FROM, or a graph source → connection/dataset streaming
+            // path (enforces policy exactly like /query). History range
+            // FROM..TO is a distinct path neither streaming path implements.
             if dataset_clause.and_then(|d| d.to_graph.as_ref()).is_some() {
                 return Err(ServerError::bad_request(
                     "SPARQL history range (FROM <...> TO <...>) is not supported on the \
@@ -371,8 +381,6 @@ async fn stream_query_inner(
                     fluree_db_api::LedgerRef::parse(&ledger)?,
                 ))
             };
-            // Ensure the head is fresh before view loading.
-            let _ = load_ledger_for_query(state.as_ref(), &ledger, &span).await?;
             let dataset = fluree
                 .build_stream_dataset_from_spec(&spec, &qc_opts)
                 .await
@@ -386,13 +394,6 @@ async fn stream_query_inner(
                 StreamPlan::Dataset { dataset, plan },
                 stream_tracker_from_headers(&headers),
             )
-        } else {
-            // Plain single-ledger SPARQL (no policy, no FROM).
-            let input = OwnedStreamQuery::Sparql(sparql);
-            let ledger_state = load_ledger_for_query(state.as_ref(), &ledger, &span).await?;
-            let plan =
-                plan_with_ledger_defaults(&state, ledger_state, &input, &plan_options).await?;
-            (plan, stream_tracker_from_headers(&headers))
         }
     } else {
         let mut query_json: JsonValue = credential.body_json()?;
@@ -448,7 +449,20 @@ async fn stream_query_inner(
 
         let tracker = stream_tracker(Some(&query_json));
 
-        if requires_dataset_features(&query_json) || has_policy_opts(&query_json) {
+        // The path's ledger for a plain query; `None` for a dataset or policy
+        // query, or when the id names a graph source, which streams through
+        // the dataset path with the path id as its default graph.
+        let plain = if requires_dataset_features(&query_json) || has_policy_opts(&query_json) {
+            None
+        } else {
+            load_ledger_or_graph_source(state.as_ref(), &ledger, &span).await?
+        };
+        if let Some(ledger_state) = plain {
+            let input = OwnedStreamQuery::JsonLd(query_json);
+            let plan =
+                plan_with_ledger_defaults(&state, ledger_state, &input, &plan_options).await?;
+            (plan, tracker)
+        } else {
             // Dataset path: give the spec the path ledger as its default graph
             // when the body named no dataset at all, then build the
             // policy-wrapped dataset and plan against it. A `fromNamed`-only
@@ -471,12 +485,6 @@ async fn stream_query_inner(
                 .await
                 .map_err(ServerError::Api)?;
             (StreamPlan::Dataset { dataset, plan }, tracker)
-        } else {
-            let input = OwnedStreamQuery::JsonLd(query_json);
-            let ledger_state = load_ledger_for_query(state.as_ref(), &ledger, &span).await?;
-            let plan =
-                plan_with_ledger_defaults(&state, ledger_state, &input, &plan_options).await?;
-            (plan, tracker)
         }
     };
 

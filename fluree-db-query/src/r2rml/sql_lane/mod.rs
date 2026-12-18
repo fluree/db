@@ -318,7 +318,10 @@ pub(super) async fn resolve_block(
     else {
         return Ok(None);
     };
-    let Some(caps) = table_provider.pushdown_capabilities(iri).await? else {
+    // The source is read by its own id, whatever name the graph scope gave
+    // it (`ExecutionContext::source_id_for`).
+    let source = ctx.source_id_for(iri);
+    let Some(caps) = table_provider.pushdown_capabilities(&source).await? else {
         return Ok(None);
     };
     let as_of_t = if ctx.explicit_dataset().is_some() {
@@ -326,9 +329,9 @@ pub(super) async fn resolve_block(
     } else {
         Some(ctx.to_t)
     };
-    let mapping = provider.compiled_mapping(iri, as_of_t).await?;
+    let mapping = provider.compiled_mapping(&source, as_of_t).await?;
     let graph_ctx = ctx.with_active_graph(Arc::clone(iri));
-    let verdicts = match R2rmlPolicyGate::build(&graph_ctx, &mapping, iri).await? {
+    let verdicts = match R2rmlPolicyGate::build(&graph_ctx, &mapping, &source).await? {
         None => None,
         Some(mut gate) => match gate
             .static_verdicts(&graph_ctx, &mapping, caps.keyset_max_rows)
@@ -354,7 +357,7 @@ pub(super) async fn resolve_block(
     let mut schemas: HashMap<RelSource, Arc<BatchSchema>> = HashMap::new();
     let sources = lower::candidate_sources(patterns, ctx.active_snapshot, &mapping);
     for src in &sources {
-        if let Some(schema) = table_provider.source_schema(iri, src).await? {
+        if let Some(schema) = table_provider.source_schema(&source, src).await? {
             schemas.insert(src.clone(), schema);
         }
     }
@@ -373,7 +376,7 @@ pub(super) async fn resolve_block(
             continue;
         }
         let table_keys =
-            crate::r2rml::effective_table_keys(table_provider, &mapping, iri, table, as_of_t)
+            crate::r2rml::effective_table_keys(table_provider, &mapping, &source, table, as_of_t)
                 .await?;
         keys.insert(table.to_string(), table_keys);
     }
@@ -956,7 +959,7 @@ impl SqlBlockSource {
         // transient failure, leaves the branch seeded rather than failing a
         // query the seeded path answers.
         let (sql, mut stream) = match table_provider
-            .execute_plan(&self.graph_iri, &count_plan)
+            .execute_plan(&ctx.source_id_for(&self.graph_iri), &count_plan)
             .await
         {
             Ok(started) => started,
@@ -1027,7 +1030,10 @@ impl SqlBlockSource {
         use futures::StreamExt;
         let lowered = self.lowered(branch);
         let plan = self.plan_for_cache(branch);
-        let (sql, mut stream) = match table_provider.execute_plan(&self.graph_iri, &plan).await {
+        let (sql, mut stream) = match table_provider
+            .execute_plan(&ctx.source_id_for(&self.graph_iri), &plan)
+            .await
+        {
             Ok(started) => started,
             Err(e) => {
                 tracing::debug!(branch, error = %e, "sql pushdown: block fetch failed, staying seeded");
@@ -1779,7 +1785,9 @@ impl Operator for SqlBlockSource {
                     let table_provider = graph_ctx.r2rml_table_provider.ok_or_else(|| {
                         QueryError::InvalidQuery("R2RML table provider not configured".into())
                     })?;
-                    let (sql, stream) = table_provider.execute_plan(&self.graph_iri, &plan).await?;
+                    let (sql, stream) = table_provider
+                        .execute_plan(&graph_ctx.source_id_for(&self.graph_iri), &plan)
+                        .await?;
                     graph_ctx.tracker.record_statement(&self.graph_iri, &sql);
                     inflight.stream = Some((group, stream));
                     self.inflight = Some(inflight);

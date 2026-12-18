@@ -81,6 +81,15 @@ fn ambiguous_graph_name(name: &str, members: &[Arc<str>]) -> crate::ApiError {
     ))
 }
 
+/// The 400 for a dataset member named by graph source `id`'s address that
+/// does not read that source's data.
+pub(crate) fn misnamed_source(name: &str, id: &str) -> crate::ApiError {
+    crate::ApiError::invalid_query(format!(
+        "graph '{name}' names graph source '{id}', but does not read that source's \
+         data: name it by the address of what it reads, or name the source itself"
+    ))
+}
+
 /// A dataset view composed of multiple `GraphDb`s.
 ///
 /// This mirrors SPARQL dataset semantics:
@@ -118,6 +127,10 @@ pub struct DataSetDb {
     pub named_aliases: HashMap<Arc<str>, Arc<str>>,
     /// Which other spellings of a member's name reach it.
     spellings: Spellings,
+    /// The named graphs [`Self::with_default`] registered for a graph source in
+    /// the default graph, which do not make the dataset more than its one view
+    /// ([`Self::is_single_ledger`]).
+    default_sources_named: Vec<Arc<str>>,
     /// Optional history range (from_t, to_t) for history/changes queries.
     ///
     /// When set, query execution runs in history mode (`@op` support) and applies
@@ -135,27 +148,138 @@ impl DataSetDb {
             named_order: Vec::new(),
             named_aliases: HashMap::new(),
             spellings: Spellings::None,
+            default_sources_named: Vec::new(),
             history_range: None,
         }
     }
 
     /// Create a dataset view with a single default graph.
     pub fn single(view: GraphDb) -> Self {
-        Self {
-            default: vec![view],
-            ..Self::new()
-        }
+        Self::new().with_default(view)
     }
 
-    /// Add a view to the default graph.
+    /// Add a view to the default graph: the one place a dataset, whoever
+    /// builds it (a connection query's `from`, a view's within-ledger `FROM`,
+    /// an embedder), takes a default member.
+    ///
+    /// A graph source is read by its own scan, which a query reaches through
+    /// `GRAPH <id>` (a query over a graph source is scoped so), so a graph
+    /// source in the default graph is also the named graph its id names, unless
+    /// a member is already named so. That scan does not union in other
+    /// members, so a graph source shares the default graph with nothing else:
+    /// a query over such a dataset is refused
+    /// ([`Self::refuse_shared_default_graph`]).
     pub fn with_default(mut self, view: GraphDb) -> Self {
+        if let Some(gs_id) = view.graph_source_id.clone() {
+            if !self.named.contains_key(&gs_id) {
+                self = self.with_named(Arc::clone(&gs_id), view.clone());
+                self.default_sources_named.push(gs_id);
+            }
+        }
         self.default.push(view);
         self
+    }
+
+    /// Refuse a dataset whose default graph holds a graph source beside any
+    /// other member. A graph source is read by its own scan, which does not
+    /// union in the default graph's other members, so the query would answer
+    /// from only some of them. Every dataset query is checked here, however its
+    /// dataset was built.
+    pub(crate) fn refuse_shared_default_graph(&self) -> crate::Result<()> {
+        let Some(gs_id) = self.default_graph_sources().next() else {
+            return Ok(());
+        };
+        if self
+            .default
+            .iter()
+            .any(|m| m.graph_source_id.as_deref() != Some(gs_id.as_ref()))
+        {
+            return Err(crate::ApiError::invalid_query(format!(
+                "graph source {gs_id} cannot share the default graph with other \
+                 sources; name it with FROM NAMED and read it inside \
+                 GRAPH <{gs_id}> {{ ... }} (JSON-LD: \"fromNamed\" and \
+                 [\"graph\", \"{gs_id}\", ...])"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The ids of the graph sources in the default graph, in member order.
+    pub(crate) fn default_graph_sources(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.default
+            .iter()
+            .filter_map(|member| member.graph_source_id.as_ref())
+    }
+
+    /// The named graphs whose name and data may disagree about a graph source.
+    ///
+    /// A dataset names a graph source's data by the source's address, so a
+    /// member that reads a source's data is named by that address, with no
+    /// graph selected and no other time than the one it reads (`gs`, `gs:main`,
+    /// `urn:fluree:gs:main`, its own pin; not `gs#default`, an alias, or
+    /// another pin); and a member named by a source's address reads that
+    /// source's data. A member that breaks either rule is refused here, with a
+    /// 400 saying how to name it, where the members alone decide it.
+    ///
+    /// What the members cannot decide is whether a name spelling another
+    /// ledger's address names a graph source: those names are returned, with
+    /// the address's id, for the caller to look up
+    /// ([`crate::Fluree::refuse_misnamed_graph_sources`]). Only a name that
+    /// spells an address other than its member's own is returned, so a
+    /// dataset of ledgers named by their own addresses looks nothing up.
+    pub(crate) fn misnamed_graph_sources(
+        &self,
+    ) -> crate::Result<Vec<(Arc<str>, fluree_db_core::LedgerId)>> {
+        let names = self.named.iter().chain(
+            self.named_aliases
+                .iter()
+                .filter_map(|(alias, member)| Some((alias, self.named.get(member)?))),
+        );
+        let mut elsewhere = Vec::new();
+        for (name, view) in names {
+            let address = LedgerRef::parse(name).ok();
+            if let Some(gs_id) = view.graph_source_id.as_deref() {
+                let Some(address) =
+                    address.filter(|a| !name.contains('#') && a.id().as_str() == gs_id)
+                else {
+                    return Err(crate::ApiError::invalid_query(format!(
+                        "graph '{name}' reads graph source '{gs_id}', which a dataset \
+                         names by the source's own address, with no graph selected: \
+                         name it '{gs_id}' (SPARQL: FROM NAMED <{gs_id}> and GRAPH \
+                         <{gs_id}>)"
+                    )));
+                };
+                if let Some(at) = address.at() {
+                    if crate::graph_source::source_time_for(at)? != view.graph_source_time {
+                        return Err(crate::ApiError::invalid_query(format!(
+                            "graph '{name}' names graph source '{gs_id}' at another state \
+                             than the one it reads: name it by the address it was loaded \
+                             from"
+                        )));
+                    }
+                }
+                continue;
+            }
+            let Some(address) = address.filter(|a| a.graph().is_default()) else {
+                continue;
+            };
+            if address.id().as_str() == view.ledger_id.as_ref() {
+                // Its own ledger's address: a source only for a graph of that
+                // source that is not its data.
+                if view.over_graph_source {
+                    return Err(misnamed_source(name, &view.ledger_id));
+                }
+            } else {
+                elsewhere.push((Arc::clone(name), address.into_id()));
+            }
+        }
+        Ok(elsewhere)
     }
 
     /// Add a view as a named graph.
     pub fn with_named(mut self, name: impl Into<Arc<str>>, view: GraphDb) -> Self {
         let key: Arc<str> = name.into();
+        self.default_sources_named.retain(|named| *named != key);
         if !self.named.contains_key(&key) {
             self.named_order.push(Arc::clone(&key));
         }
@@ -587,7 +711,12 @@ impl DataSetDb {
     ///
     /// Returns `true` if there's exactly one default graph and no named graphs.
     pub fn is_single_ledger(&self) -> bool {
-        self.default.len() == 1 && self.named.is_empty() && self.history_range.is_none()
+        self.default.len() == 1
+            && self
+                .named
+                .keys()
+                .all(|name| self.default_sources_named.contains(name))
+            && self.history_range.is_none()
     }
 
     /// Unwrap a single-ledger dataset into its view.

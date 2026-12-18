@@ -324,7 +324,62 @@ fn derived_class_prefixes(
     derives.then_some(Some(prefixes))
 }
 
+/// The refusal of a graph scope that reaches graph source `graph_source_id`
+/// from outside the query's dataset, with the remedy. One answer whichever
+/// reader meets it: the scan's policy gate on a query over one graph, and the
+/// graph operator over a dataset that does not name the source.
+pub(crate) fn outside_dataset(graph_source_id: &str) -> QueryError {
+    QueryError::InvalidQuery(format!(
+        "Graph source '{graph_source_id}' is reached through a graph scope but \
+         is not in the query's dataset, so the view policy in force is not the \
+         source's own. Name it in from-named \
+         (SPARQL: FROM NAMED <{graph_source_id}>) and use GRAPH \
+         <{graph_source_id}> or VALUES ?g {{ <{graph_source_id}> }}. A ledger's own \
+         SPARQL endpoint takes only that ledger's graphs in FROM NAMED: send the \
+         query to the connection endpoint, which names its ledgers in FROM."
+    ))
+}
+
+/// The refusal of a graph scope whose name, `written`, spells the address of a
+/// graph source that the query's dataset holds under another name, `member`.
+/// A dataset reaches its members by the names it gives them (and, for one
+/// built from a dataset clause, every spelling of a member's address), so the
+/// scope is told the name to use rather than to add the source again.
+pub(crate) fn named_otherwise(written: &str, member: &str) -> QueryError {
+    QueryError::InvalidQuery(format!(
+        "Graph source <{written}> is in the query's dataset as <{member}>, but not \
+         under this name: a graph scope reads a dataset member by the name the \
+         dataset gives it. Use GRAPH <{member}> or VALUES ?g {{ <{member}> }}."
+    ))
+}
+
 impl R2rmlPolicyGate {
+    /// Refuse a read of `graph_source_id` under a policy that is not its own.
+    ///
+    /// A source is read under its own policy where the context was built for
+    /// the source's own data, or where the query's dataset holds the source as
+    /// a named graph. A source that a query over any other graph reaches
+    /// through `GRAPH` (or a graph variable bound to its IRI) would be read
+    /// under that graph's policy, or under none, so it is refused with the
+    /// remedy. What the context was built for is [`PolicySource`]'s answer, not
+    /// a comparison of ids.
+    ///
+    /// Every reader of a source applies this through [`Self::build`] before it
+    /// reads: the scan, the SQL lane, and the fused aggregate, which folds a
+    /// source without a scan.
+    ///
+    /// [`PolicySource`]: crate::dataset::PolicySource
+    fn refuse_outside_dataset(ctx: &ExecutionContext<'_>, graph_source_id: &str) -> Result<()> {
+        if ctx
+            .policy_source
+            .as_ref()
+            .is_none_or(|source| source.is_graph_source(graph_source_id))
+        {
+            return Ok(());
+        }
+        Err(outside_dataset(graph_source_id))
+    }
+
     /// Build the gate for this scan of `graph_source_id`, or `None` when no
     /// view policy governs the source and the scan may run unfiltered.
     ///
@@ -332,7 +387,8 @@ impl R2rmlPolicyGate {
     /// a graph with its own enforcer (built from the request and the source's
     /// model), and a scan reached through `GRAPH` runs in a context switched
     /// from another graph, whose enforcer is that graph's: the dataset's entry
-    /// for the source is taken first. Outside a dataset the context's enforcer
+    /// for the source is taken first, if that entry reads the source and not
+    /// another graph under its name. Outside a dataset the context's enforcer
     /// is the source's own. Where filtering is required and no enforcer can be
     /// resolved for the source, the scan is refused rather than run
     /// unfiltered.
@@ -346,34 +402,30 @@ impl R2rmlPolicyGate {
         // which a context switched to the source from another graph does not
         // share. A source that inherits the query's policy reads it as encoded
         // for the query.
-        let (enforcer, encoder) = match ctx.dataset.and_then(|ds| ds.named_graph(graph_source_id)) {
+        //
+        // The scan runs in the graph scope of the member it reads, which the
+        // dataset may name by any spelling of the source's address, so that
+        // member is the one taken: the source id is the provider's key, not a
+        // member's name.
+        let reads_source = |graph: &&crate::dataset::GraphRef<'_>| {
+            graph.policy_source().is_graph_source(graph_source_id)
+        };
+        let member = ctx.dataset.and_then(|ds| {
+            match &ctx.active_graph {
+                crate::dataset::ActiveGraph::Named(name) => {
+                    ds.named_graph(name).filter(reads_source)
+                }
+                crate::dataset::ActiveGraph::Default => None,
+            }
+            .or_else(|| ds.named_graph(graph_source_id).filter(reads_source))
+        });
+        let (enforcer, encoder) = match member {
             Some(graph) => (
-                ctx.member_policy(graph).0.cloned(),
+                ctx.member_policy(graph).cloned(),
                 graph.policy.own().map(|_| graph.snapshot.clone()),
             ),
             None => {
-                // Outside a dataset the context's policy is the source's own
-                // only where the context was built for it. A source a query
-                // over another graph reaches through `GRAPH` (a graph variable
-                // bound to its IRI) would be read under that graph's policy,
-                // or none: refuse it.
-                let in_graph_scope = matches!(
-                    &ctx.active_graph,
-                    crate::dataset::ActiveGraph::Named(iri) if iri.as_ref() == graph_source_id
-                );
-                let other_policy = ctx
-                    .policy_source
-                    .as_deref()
-                    .is_some_and(|source| source != graph_source_id);
-                if in_graph_scope && other_policy {
-                    return Err(QueryError::InvalidQuery(format!(
-                        "Graph source '{graph_source_id}' is reached through a graph scope but \
-                         is not in the query's dataset, so the view policy in force is not the \
-                         source's own. Name it in from-named \
-                         (SPARQL: FROM NAMED <{graph_source_id}>) and use GRAPH \
-                         <{graph_source_id}> or VALUES ?g {{ <{graph_source_id}> }}."
-                    )));
-                }
+                Self::refuse_outside_dataset(ctx, graph_source_id)?;
                 if ctx.allow_unfiltered() {
                     return Ok(None);
                 }
