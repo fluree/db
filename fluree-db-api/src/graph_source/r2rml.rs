@@ -8,6 +8,7 @@
 use super::lazy_storage::LazyS3Storage;
 use crate::graph_source::cache::{CachedScanFiles, R2rmlCache};
 use crate::graph_source::config::R2rmlCreateConfig;
+use crate::graph_source::content_key::{MetadataKey, SnapshotFilesKey};
 use crate::graph_source::iceberg_catalog::storage_query_error;
 use crate::graph_source::iceberg_validate::{keyless_map_diagnostics, KeyRemedy, QueryTables};
 use crate::graph_source::result::{ConnectionCheck, R2rmlCreateResult};
@@ -194,6 +195,37 @@ fn check_query_maps_against_tables(
             .map_err(|refusal| crate::ApiError::Config(refusal.message))?;
     }
     Ok(())
+}
+
+/// Refuse a mapping that reads a column its table does not have
+/// ([`missing_mapped_columns`](super::iceberg_validate::missing_mapped_columns)),
+/// checked against the schema an unpinned read of each loaded table reads
+/// now. Such a column maps to no triples, so every query and materialization
+/// of the source would silently lack what it was mapped to make. A table that
+/// did not load is left to its read.
+fn refuse_missing_mapped_columns(
+    compiled: &CompiledR2rmlMapping,
+    loaded: &HashMap<String, Arc<TableMetadata>>,
+) -> Result<()> {
+    use super::iceberg_validate::{missing_columns_message, missing_mapped_columns};
+    let columns: HashMap<String, Vec<String>> = loaded
+        .iter()
+        .filter_map(|(table, metadata)| {
+            let schema = unpinned_read_schema(metadata)?;
+            Some((
+                table.clone(),
+                schema.fields.iter().map(|f| f.name.clone()).collect(),
+            ))
+        })
+        .collect();
+    let missing = missing_mapped_columns(compiled, &columns);
+    match missing_columns_message(&missing, &columns) {
+        Some(message) => Err(crate::ApiError::Config(format!(
+            "Refusing the mapping: {message}. Fix the mapping (or the table) and map the \
+             source again"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The schema an unpinned read of a table reads: its current snapshot's, under
@@ -1582,6 +1614,7 @@ impl crate::Fluree {
             .await;
         if let Some(compiled) = &registered.compiled {
             check_query_maps_against_tables(compiled, &probe.loaded)?;
+            refuse_missing_mapped_columns(compiled, &probe.loaded)?;
         }
 
         self.publisher()?
@@ -2065,9 +2098,6 @@ struct SelectedSnapshot<'m> {
     is_current: bool,
 }
 
-/// Key for the per-snapshot file-list caches. `metadata_location` alone names
-/// the current snapshot's files (the key every pre-existing entry was written
-/// under); a historical snapshot's list is just as immutable and gets its own.
 /// The flat type a mapping reads an Iceberg field as: `None` for a nested
 /// field, or one of a type the reader does not decode.
 pub(crate) fn iceberg_flat_type(
@@ -2201,15 +2231,43 @@ pub(crate) fn identifier_fields_key(
     (!reported.is_empty()).then(|| reported.iter().map(<[String]>::to_vec).collect())
 }
 
-fn snapshot_cache_key(metadata_location: &str, selected: SelectedSnapshot<'_>) -> String {
-    if selected.is_current {
-        metadata_location.to_string()
-    } else {
-        format!(
-            "{metadata_location}#snapshot={}",
-            selected.snapshot.snapshot_id
-        )
+/// Warn, once per process for each `(source, table, column)`, that a read of
+/// `table` maps `column`, which its schema lacks.
+fn warn_missing_column_once(
+    graph_source_id: &str,
+    table: &str,
+    column: &str,
+    schema: &fluree_db_iceberg::metadata::Schema,
+) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let key = format!("{graph_source_id}\u{1f}{table}\u{1f}{column}");
+    let first = WARNED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key);
+    if first {
+        warn!(
+            graph_source_id,
+            table,
+            column,
+            available = ?schema.field_names(),
+            "The mapping reads a column this table does not have; it maps to no triples"
+        );
     }
+}
+
+/// Key for the per-snapshot file-list caches. The metadata's key alone names
+/// the current snapshot's files (for a unique name, the key every pre-existing
+/// entry was written under); a historical snapshot's list is just as immutable
+/// and gets its own.
+fn snapshot_cache_key(metadata: &MetadataKey, selected: SelectedSnapshot<'_>) -> SnapshotFilesKey {
+    SnapshotFilesKey::new(
+        metadata,
+        (!selected.is_current).then_some(selected.snapshot.snapshot_id),
+    )
 }
 
 impl<'a> FlureeR2rmlProvider<'a> {
@@ -2424,7 +2482,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
         &self,
         graph_source_id: &str,
         table_name: &str,
-    ) -> QueryResult<(Arc<IcebergStorageBackend>, Arc<TableMetadata>, String)> {
+    ) -> QueryResult<(Arc<IcebergStorageBackend>, Arc<TableMetadata>, MetadataKey)> {
         // The materialization reads here apply no row filter, so an
         // `rr:sqlQuery` logical table must never reach them (the tracking
         // materializer refuses such a mapping up front).
@@ -2478,7 +2536,11 @@ impl<'a> FlureeR2rmlProvider<'a> {
         // The effective Direct table location, captured for the relocated-table
         // remap inference below (None for REST).
         let mut direct_location: Option<String> = None;
-        let (load_response, storage, scope) = match &iceberg_config.catalog {
+        // The metadata the Direct location cache recorded (bounded by its TTL),
+        // and whether this call resolved the location itself instead.
+        let mut known_key: Option<MetadataKey> = None;
+        let mut direct_resolved = false;
+        let (mut load_response, storage, scope) = match &iceberg_config.catalog {
             CatalogConfig::Rest { .. }
             | CatalogConfig::Glue { .. }
             | CatalogConfig::S3Tables { .. } => {
@@ -2558,16 +2620,18 @@ impl<'a> FlureeR2rmlProvider<'a> {
                     session_storage(&self.session, &lt_key, &plan, &CatalogGrant::direct()).await?;
                 let scope = plan.scope();
                 let cache = self.fluree.r2rml_cache();
-                let load_response = if let Some(metadata_location) = cache
+                let load_response = if let Some(metadata) = cache
                     .get_direct_metadata_location(scope, table_location)
                     .await
                 {
-                    fluree_db_iceberg::catalog::LoadTableResponse {
-                        metadata_location,
+                    let load_response = fluree_db_iceberg::catalog::LoadTableResponse {
+                        metadata_location: metadata.location().to_string(),
                         config: std::collections::HashMap::default(),
                         credentials: None,
                         metadata: None,
-                    }
+                    };
+                    known_key = Some(metadata);
+                    load_response
                 } else {
                     let direct_catalog =
                         SendDirectCatalogClient::new(table_location.clone(), Arc::clone(&storage));
@@ -2580,45 +2644,42 @@ impl<'a> FlureeR2rmlProvider<'a> {
                                     "Failed to resolve table metadata from {table_location}: {e}"
                                 ))
                             })?;
-                    cache
-                        .put_direct_metadata_location(
-                            scope,
-                            table_location,
-                            load_response.metadata_location.clone(),
-                        )
-                        .await;
+                    // Cached below, once the content read there is known.
+                    direct_resolved = true;
                     load_response
                 };
                 (load_response, storage, scope.clone())
             }
         };
 
+        // The same resolution a query makes, through the same caches, keyed by
+        // the content read at the location.
         let cache = self.fluree.r2rml_cache();
-        let metadata_location = load_response.metadata_location.clone();
-        let metadata = if let Some(cached) = cache.get_metadata(&scope, &metadata_location).await {
-            cached
-        } else {
-            let metadata_bytes = storage
-                .as_ref()
-                .read(&metadata_location)
-                .await
-                .map_err(|e| QueryError::Internal(format!("Failed to read table metadata: {e}")))?;
-            let parsed = TableMetadata::from_json(&metadata_bytes).map_err(|e| {
-                QueryError::Internal(format!("Failed to parse table metadata: {e}"))
-            })?;
-            let metadata = Arc::new(parsed);
-            cache
-                .put_metadata(&scope, &metadata_location, Arc::clone(&metadata))
-                .await;
-            metadata
-        };
+        let inline_metadata = load_response.metadata.take();
+        let (metadata, metadata_key) = resolve_table_metadata(
+            cache,
+            storage.as_ref(),
+            &load_response.metadata_location,
+            known_key.as_ref(),
+            inline_metadata,
+            &self.catalog_disk_cache(),
+            &scope,
+        )
+        .await?;
+        if direct_resolved {
+            if let Some(table_location) = &direct_location {
+                cache
+                    .put_direct_metadata_location(&scope, table_location, metadata_key.clone())
+                    .await;
+            }
+        }
 
         // Relocated local table (copied/moved after writing): remap manifest
         // file references from the metadata's declared root to the configured
         // location. No-op for REST, S3, and locally-written tables.
         let storage = remap_local_storage(storage, &metadata, direct_location.as_deref());
 
-        Ok((storage, metadata, metadata_location))
+        Ok((storage, metadata, metadata_key))
     }
 
     /// Stream a set of scan tasks as column batches, with bounded parallelism,
@@ -2631,6 +2692,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
     fn stream_scan_tasks(
         &self,
         storage: &Arc<IcebergStorageBackend>,
+        table_uuid: Option<&str>,
         tasks: Vec<FileScanTask>,
     ) -> ColumnBatchStream {
         if tasks.is_empty() {
@@ -2643,6 +2705,9 @@ impl<'a> FlureeR2rmlProvider<'a> {
             concurrency, "streaming Parquet files (bounded parallel)"
         );
         let storage = Arc::clone(storage);
+        // The footer cache keeps a file whose name is not unique only under
+        // its table (`fluree_db_iceberg::TableFileKey`).
+        let table_uuid: Option<Arc<str>> = table_uuid.map(Arc::from);
         read_files_in_order(
             tasks,
             EmitOrder::AsListed,
@@ -2651,8 +2716,10 @@ impl<'a> FlureeR2rmlProvider<'a> {
             move |task| {
                 let storage = Arc::clone(&storage);
                 let footers = Arc::clone(&footers);
+                let table_uuid = table_uuid.clone();
                 async move {
-                    let reader = SendParquetReader::with_cache(storage.as_ref(), footers.as_ref());
+                    let reader = SendParquetReader::with_cache(storage.as_ref(), footers.as_ref())
+                        .in_table(table_uuid.as_deref());
                     reader.read_task(&task).await.map_err(|e| {
                         QueryError::Internal(format!(
                             "Failed to read Parquet file '{}': {e}",
@@ -2672,10 +2739,13 @@ impl<'a> FlureeR2rmlProvider<'a> {
     async fn read_scan_tasks(
         &self,
         storage: &Arc<IcebergStorageBackend>,
+        table_uuid: Option<&str>,
         tasks: Vec<FileScanTask>,
     ) -> QueryResult<Vec<ColumnBatch>> {
         use futures::stream::TryStreamExt;
-        self.stream_scan_tasks(storage, tasks).try_collect().await
+        self.stream_scan_tasks(storage, table_uuid, tasks)
+            .try_collect()
+            .await
     }
 
     /// The source table's current snapshot id (the materialization "to" point),
@@ -2865,7 +2935,8 @@ impl<'a> FlureeR2rmlProvider<'a> {
             "Iceberg incremental scan plan created"
         );
 
-        self.read_scan_tasks(&storage, plan.added_tasks).await
+        self.read_scan_tasks(&storage, metadata.table_uuid.as_deref(), plan.added_tasks)
+            .await
     }
 
     /// Read the rows to materialize for the window ending at `to_snapshot_id`
@@ -3335,7 +3406,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
             .and_then(|from| metadata.snapshot(from).map(|s| s.timestamp_ms))
             .map(|from_ms| head_snapshot.timestamp_ms.saturating_sub(from_ms));
 
-        let stream = self.stream_scan_tasks(&storage, tasks);
+        let stream = self.stream_scan_tasks(&storage, metadata.table_uuid.as_deref(), tasks);
         Ok(MaterializeScan {
             to_snapshot_id: Some(to_snapshot_id),
             incremental,
@@ -3456,9 +3527,41 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         let mapping_source = &mapping_config.source;
         let media_type = mapping_config.media_type.as_deref();
 
+        // A CID names its content, so it keys the compiled mapping alone. An
+        // address (a legacy address-based mapping) names a place whose content
+        // can be replaced, so its bytes are read on every resolution and the
+        // compiled mapping is keyed by them too: a mapping rewritten at its
+        // address is compiled again, never served from the old one.
+        enum Mapping {
+            Stored(fluree_db_core::ContentId),
+            Read(Vec<u8>),
+        }
+        let mapping = match mapping_source.parse::<fluree_db_core::ContentId>() {
+            Ok(cid) => Mapping::Stored(cid),
+            Err(_) => {
+                let storage = self.fluree.admin_storage().ok_or_else(|| {
+                    QueryError::InvalidQuery(format!(
+                        "Cannot load R2RML mapping from address '{mapping_source}': address-based reads are not supported on this backend",
+                    ))
+                })?;
+                Mapping::Read(storage.read_bytes(mapping_source).await.map_err(|e| {
+                    QueryError::InvalidQuery(format!(
+                        "Failed to load R2RML mapping from '{mapping_source}': {e}"
+                    ))
+                })?)
+            }
+        };
+        let identity = match &mapping {
+            Mapping::Stored(_) => std::borrow::Cow::Borrowed(mapping_source.as_str()),
+            Mapping::Read(bytes) => std::borrow::Cow::Owned(format!(
+                "{mapping_source}#xxh64={:016x}",
+                xxhash_rust::xxh64::xxh64(bytes, 0)
+            )),
+        };
+
         // Check cache first
         let cache = self.fluree.r2rml_cache();
-        let cache_key = R2rmlCache::mapping_cache_key(graph_source_id, mapping_source, media_type);
+        let cache_key = R2rmlCache::mapping_cache_key(graph_source_id, &identity, media_type);
 
         if let Some(cached) = cache.get_mapping(&cache_key).await {
             debug!(
@@ -3477,33 +3580,24 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
             "R2RML mapping cache miss - loading from storage"
         );
 
-        // Cache miss - load the mapping content.
-        // Try CID-based content store first (CAS-stored mappings),
-        // fall back to raw storage read (legacy address-based mappings).
-        let mapping_bytes = if let Ok(cid) = mapping_source.parse::<fluree_db_core::ContentId>() {
-            let cs = self
-                .fluree
-                .graph_source_store(graph_source_id)
-                .map_err(|e| QueryError::Internal(e.to_string()))?;
-            cs.get(&cid)
-                .await
-                .map_err(|e| {
-                    QueryError::InvalidQuery(format!(
-                        "Failed to load R2RML mapping (CID {mapping_source}): {e}"
-                    ))
-                })?
-                .into_vec()
-        } else {
-            let storage = self.fluree.admin_storage().ok_or_else(|| {
-                QueryError::InvalidQuery(format!(
-                    "Cannot load R2RML mapping from address '{mapping_source}': address-based reads are not supported on this backend",
-                ))
-            })?;
-            storage.read_bytes(mapping_source).await.map_err(|e| {
-                QueryError::InvalidQuery(format!(
-                    "Failed to load R2RML mapping from '{mapping_source}': {e}"
-                ))
-            })?
+        // Cache miss - load the mapping content: from the source's content
+        // store for a CAS-stored mapping, else the address's bytes read above.
+        let mapping_bytes = match mapping {
+            Mapping::Stored(cid) => {
+                let cs = self
+                    .fluree
+                    .graph_source_store(graph_source_id)
+                    .map_err(|e| QueryError::Internal(e.to_string()))?;
+                cs.get(&cid)
+                    .await
+                    .map_err(|e| {
+                        QueryError::InvalidQuery(format!(
+                            "Failed to load R2RML mapping (CID {mapping_source}): {e}"
+                        ))
+                    })?
+                    .into_vec()
+            }
+            Mapping::Read(bytes) => bytes,
         };
 
         let mapping_content = String::from_utf8(mapping_bytes).map_err(|e| {
@@ -3831,6 +3925,34 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         .map_err(|e| QueryError::InvalidQuery(format!("Graph source '{graph_source_id}': {e}")))
     }
 
+    /// The schema of the snapshot a scan of the table reads, resolved as the
+    /// scan resolves it (the table's pin, else its current snapshot): its
+    /// metadata only.
+    async fn read_columns(
+        &self,
+        graph_source_id: &str,
+        table_name: &str,
+    ) -> QueryResult<Option<Vec<String>>> {
+        #[cfg(feature = "sql")]
+        if self.sql_source(graph_source_id).await?.is_some() {
+            return Ok(None);
+        }
+        #[cfg(feature = "delta")]
+        if self.delta_source(graph_source_id).await?.is_some() {
+            return Ok(None);
+        }
+        let logical = self.logical_scan(graph_source_id, table_name).await?;
+        let table_name = logical.table.as_str();
+        let TableContext { metadata, .. } =
+            self.load_table_context(graph_source_id, table_name).await?;
+        // The schema of the snapshot a scan reads, as a scan resolves it.
+        let schema = match self.select_snapshot(graph_source_id, table_name, &metadata)? {
+            Some(selected) => metadata.read_schema_for_snapshot(selected.snapshot),
+            None => metadata.current_schema().map(std::borrow::Cow::Borrowed),
+        };
+        Ok(schema.map(|schema| schema.fields.iter().map(|f| f.name.clone()).collect()))
+    }
+
     /// The pinned snapshot's row count from what is already at hand, never
     /// reading manifests to find out: the snapshot's kept file list (in
     /// memory, from a scan of the table earlier in this process, then on
@@ -3856,14 +3978,14 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         let table_name = logical.table.as_str();
         let TableContext {
             metadata,
-            metadata_location,
+            metadata_key,
             scope,
             ..
         } = self.load_table_context(graph_source_id, table_name).await?;
         let Some(selected) = self.select_snapshot(graph_source_id, table_name, &metadata)? else {
             return Ok(Some(0));
         };
-        let cache_key = snapshot_cache_key(&metadata_location, selected);
+        let cache_key = snapshot_cache_key(&metadata_key, selected);
         if let Some(files) = self
             .fluree
             .r2rml_cache()
@@ -3910,7 +4032,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         let TableContext {
             storage,
             metadata,
-            metadata_location,
+            metadata_key,
             scope,
         } = self.load_table_context(graph_source_id, table_name).await?;
         let Some(selected) = self.select_snapshot(graph_source_id, table_name, &metadata)? else {
@@ -3929,14 +4051,20 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
                 pruned: 0,
             }));
         };
-        let cache_key = snapshot_cache_key(&metadata_location, selected);
+        let cache_key = snapshot_cache_key(&metadata_key, selected);
         let planner = SendScanPlanner::new(
             storage.as_ref(),
             &metadata,
             ScanConfig::new().with_filter(filter),
         );
         let plan = self
-            .plan_from_kept_files(&planner, snapshot, &scope, &cache_key, &metadata_location)
+            .plan_from_kept_files(
+                &planner,
+                snapshot,
+                &scope,
+                &cache_key,
+                metadata_key.location(),
+            )
             .await?;
         Ok(Some(ScanFileCounts {
             selected: plan.files_selected as u64,
@@ -4342,7 +4470,9 @@ async fn resolve_catalog_load_and_storage(
 struct TableContext {
     storage: Arc<LazyS3Storage<'static>>,
     metadata: Arc<TableMetadata>,
-    metadata_location: String,
+    /// The metadata's location and, for a name that is not unique, the
+    /// content read there: what every cache of the table's layers is keyed by.
+    metadata_key: MetadataKey,
     scope: StorageScope,
 }
 
@@ -4404,7 +4534,7 @@ impl FlureeR2rmlProvider<'_> {
         let TableContext {
             storage,
             metadata,
-            metadata_location,
+            metadata_key,
             scope,
         } = self.load_table_context(graph_source_id, table_name).await?;
 
@@ -4425,13 +4555,13 @@ impl FlureeR2rmlProvider<'_> {
         logical.row_filter(schema).map_err(|e| {
             QueryError::InvalidQuery(format!("Graph source '{graph_source_id}': {e}"))
         })?;
-        let cache_key = snapshot_cache_key(&metadata_location, selected);
+        let cache_key = snapshot_cache_key(&metadata_key, selected);
 
         // Manifest-only read (never a Parquet/data file): the live data files, and
         // whether the snapshot carries merge-on-read delete manifests.
         //
         // PR-8 slice 2: this manifest read (the COUNT(*) path's, ~450ms cold) is
-        // keyed by the content-addressed `metadata_location`, so persist it to the
+        // keyed by the metadata's content (`MetadataKey`), so persist it to the
         // disk catalog cache and serve it from there on a warm-catalog cold
         // process (no S3 read, no `r2rml.count_manifest_read` span).
         //
@@ -4531,22 +4661,15 @@ impl FlureeR2rmlProvider<'_> {
     async fn metadata_from_caches(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &MetadataKey,
     ) -> Option<Arc<TableMetadata>> {
-        let cache = self.fluree.r2rml_cache();
-        if let Some(m) = cache.get_metadata(scope, metadata_location).await {
-            return Some(m);
-        }
-        if let Some(m) = self
-            .catalog_disk_cache()
-            .get_metadata(scope, metadata_location)
-        {
-            cache
-                .put_metadata(scope, metadata_location, Arc::clone(&m))
-                .await;
-            return Some(m);
-        }
-        None
+        cached_metadata(
+            self.fluree.r2rml_cache(),
+            &self.catalog_disk_cache(),
+            scope,
+            key,
+        )
+        .await
     }
 
     /// Resolve the effective table location for a Direct-mode scan. When
@@ -4730,7 +4853,7 @@ impl FlureeR2rmlProvider<'_> {
         planner: &SendScanPlanner<'_, S>,
         snapshot: &fluree_db_iceberg::metadata::Snapshot,
         scope: &StorageScope,
-        cache_key: &str,
+        cache_key: &SnapshotFilesKey,
         metadata_location: &str,
     ) -> QueryResult<ScanPlan> {
         let cache = self.fluree.r2rml_cache();
@@ -4767,12 +4890,12 @@ impl FlureeR2rmlProvider<'_> {
                 .await
                 .map_err(|e| storage_query_error("Failed to plan scan", e))?;
             let cached = Arc::new(CachedScanFiles::new(files, plan.has_delete_manifests));
-            // Persist to the disk catalog cache (content-addressed, immutable),
+            // Persist to the disk catalog cache (keyed by content, immutable),
             // also when the list is too large for the in-memory cache. Written
             // off this query's path: thousands of files are megabytes of JSON.
             self.catalog_disk_cache().put_scan_files_in_background(
                 scope.clone(),
-                cache_key.to_string(),
+                cache_key.clone(),
                 Arc::clone(&cached),
             );
             cache.put_scan_files(scope, cache_key, cached).await;
@@ -4948,17 +5071,25 @@ impl FlureeR2rmlProvider<'_> {
             // when its metadata can answer the pin, so bounded staleness never
             // downgrades a time-travel request; otherwise it falls through to a
             // fresh `loadTable`.
-            let session_loc = self.session.pinned_metadata_location(&lt_key);
-            let from_session = session_loc.is_some();
-            let candidate = session_loc
-                .or_else(|| disk.get_metadata_location(&xq_key, pin_min_snapshot_ms(source_time)));
-            if let Some(loc) = candidate {
+            //
+            // The pin and the pointer name the metadata by its `MetadataKey`, so a
+            // location whose name is not unique still names the content they saw
+            // there. A session pin of such a name that recorded no content names
+            // nothing; the eager path below reads it again.
+            let from_session = self.session.pinned_metadata_location(&lt_key).is_some();
+            let candidate = if from_session {
+                self.session.pinned_metadata_key(&lt_key)
+            } else {
+                disk.get_metadata_location(&xq_key, pin_min_snapshot_ms(source_time))
+            };
+            if let Some(key) = candidate {
+                let loc = key.location().to_string();
                 // The storage decision comes first: the policy applies and a
                 // Google identity is proven before anything cached is served, and
                 // its scope is what every cache below is keyed by.
                 let plan = plan_for(self.fluree, iceberg_config, &loc).await?;
                 let cached = self
-                    .metadata_from_caches(plan.scope(), &loc)
+                    .metadata_from_caches(plan.scope(), &key)
                     .await
                     .filter(|md| from_session || cached_metadata_serves_pin(source_time, md));
                 if let Some(md) = cached {
@@ -4969,7 +5100,7 @@ impl FlureeR2rmlProvider<'_> {
                     // this, the never-forced metadata path could read two snapshots
                     // in one query (the pin contract, `catalog_session.rs`).
                     self.session
-                        .pin_metadata_location(lt_key.clone(), loc.clone());
+                        .pin_metadata_location(lt_key.clone(), key.clone());
                     // Build/get the process-wide catalog client. Client construction
                     // does NO network; the REST OAuth token exchange rides the first
                     // catalog op (the loadTable GET, deferred) — a property ENFORCED
@@ -5000,7 +5131,7 @@ impl FlureeR2rmlProvider<'_> {
                     return Ok(TableContext {
                         storage: Arc::new(LazyS3Storage::deferred(builder)),
                         metadata: md,
-                        metadata_location: loc,
+                        metadata_key: key,
                         scope: plan.scope().clone(),
                     });
                 }
@@ -5011,6 +5142,11 @@ impl FlureeR2rmlProvider<'_> {
         // `mut` so we can move the REST catalog's inline metadata out of the
         // response below (see the metadata resolution) without cloning it.
         let mut direct_location: Option<String> = None;
+        // The metadata a recent resolution of this table recorded: the Direct
+        // location cache's entry (bounded by its TTL), else this query's pin.
+        // Its caches are asked for it before the file is read.
+        let mut known_key: Option<MetadataKey> = None;
+        let mut direct_resolved = false;
         let (mut load_response, storage, plan) = match &iceberg_config.catalog {
             CatalogConfig::Rest { .. }
             | CatalogConfig::Glue { .. }
@@ -5180,24 +5316,25 @@ impl FlureeR2rmlProvider<'_> {
                 // need storage (the scan reads data files; the miss arm also reads
                 // version-hint/metadata via the direct catalog), so this is a
                 // reordering — the session cache covers it, not an elision.
-                let (load_response, storage) = if let Some(metadata_location) = cache
+                let (load_response, storage) = if let Some(metadata) = cache
                     .get_direct_metadata_location(plan.scope(), table_location)
                     .await
                 {
                     debug!(
                         table_location = %table_location,
-                        metadata_location = %metadata_location,
+                        metadata_location = %metadata.location(),
                         "Direct metadata-location cache hit"
                     );
                     let storage =
                         session_storage(&self.session, &lt_key, &plan, &CatalogGrant::direct())
                             .await?;
                     let load_response = fluree_db_iceberg::catalog::LoadTableResponse {
-                        metadata_location,
+                        metadata_location: metadata.location().to_string(),
                         config: std::collections::HashMap::default(),
                         credentials: None,
                         metadata: None,
                     };
+                    known_key = Some(metadata);
                     (load_response, storage)
                 } else {
                     debug!(table_location = %table_location, "Direct metadata-location cache miss");
@@ -5223,13 +5360,8 @@ impl FlureeR2rmlProvider<'_> {
                                     e,
                                 )
                             })?;
-                    cache
-                        .put_direct_metadata_location(
-                            plan.scope(),
-                            table_location,
-                            load_response.metadata_location.clone(),
-                        )
-                        .await;
+                    // Cached below, once the content read there is known.
+                    direct_resolved = true;
                     (load_response, storage)
                 };
 
@@ -5254,22 +5386,45 @@ impl FlureeR2rmlProvider<'_> {
         // intact. It seeds BOTH cache layers — the disk write is what lets the pointer
         // rung above serve the NEXT process with zero REST (see the fn doc).
         let inline_metadata = load_response.metadata.take();
-        let metadata = resolve_table_metadata(
+        // A catalog-mode table this query already pinned keeps the content the
+        // pin recorded (one snapshot per query).
+        if known_key.is_none() {
+            known_key = self
+                .session
+                .pinned_metadata_key(&lt_key)
+                .filter(|pin| pin.location() == load_response.metadata_location);
+        }
+        let (metadata, metadata_key) = resolve_table_metadata(
             self.fluree.r2rml_cache(),
             storage.as_ref(),
             &load_response.metadata_location,
+            known_key.as_ref(),
             inline_metadata,
             &disk,
             plan.scope(),
         )
         .await?;
+        self.session
+            .pin_metadata_location(lt_key.clone(), metadata_key.clone());
+        if direct_resolved {
+            if let Some(table_location) = &direct_location {
+                self.fluree
+                    .r2rml_cache()
+                    .put_direct_metadata_location(
+                        plan.scope(),
+                        table_location,
+                        metadata_key.clone(),
+                    )
+                    .await;
+            }
+        }
         // Persist the credential-free pointer so the NEXT process resolves this
         // table's `metadata_location` without a loadTable GET. `snapshot_ms` feeds
         // the as_of_t rider (grep r2rml-as-of-t). The eager `storage` is already
         // built (a pointer/metadata miss forced the GET), so it wraps in `ready`.
         disk.put_metadata_location(
             &xq_key,
-            &load_response.metadata_location,
+            &metadata_key,
             metadata
                 .current_snapshot()
                 .map(|s| s.timestamp_ms)
@@ -5281,7 +5436,7 @@ impl FlureeR2rmlProvider<'_> {
         Ok(TableContext {
             storage: Arc::new(LazyS3Storage::ready(storage)),
             metadata,
-            metadata_location: load_response.metadata_location.clone(),
+            metadata_key,
             scope: plan.scope().clone(),
         })
     }
@@ -5356,7 +5511,7 @@ impl FlureeR2rmlProvider<'_> {
         let TableContext {
             storage,
             metadata,
-            metadata_location,
+            metadata_key,
             scope,
         } = self.load_table_context(graph_source_id, table_name).await?;
 
@@ -5375,7 +5530,7 @@ impl FlureeR2rmlProvider<'_> {
                 table_name,
             ),
             fluree_db_query::r2rml::TableWatermark {
-                metadata_location: metadata_location.clone(),
+                metadata_location: metadata_key.location().to_string(),
                 snapshot_id: snapshot.map(|s| s.snapshot_id),
                 sequence_number: snapshot.map(|s| s.sequence_number),
             },
@@ -5397,7 +5552,7 @@ impl FlureeR2rmlProvider<'_> {
         let snapshot = selected.snapshot;
         // The scan-files caches describe one snapshot's live file set, so a
         // historical pin gets its own key and warms like the current snapshot.
-        let cache_key = snapshot_cache_key(&metadata_location, selected);
+        let cache_key = snapshot_cache_key(&metadata_key, selected);
 
         // Shared on-disk cache for data files (one global byte budget, deduped per
         // directory). Threaded into the Parquet readers, which apply a
@@ -5405,6 +5560,9 @@ impl FlureeR2rmlProvider<'_> {
         // Scan-only: the COUNT shortcut reads no data files, so it never builds it.
         let cache_dir = self.fluree.binary_store_cache_dir();
         let disk_cache = fluree_db_iceberg::DiskArtifactCache::for_dir(&cache_dir);
+        // The table the files belong to: the readers' caches keep a file whose
+        // name is not unique only under it (`fluree_db_iceberg::TableFileKey`).
+        let table_uuid: Option<Arc<str>> = metadata.table_uuid.as_deref().map(Arc::from);
 
         let cache = self.fluree.r2rml_cache();
 
@@ -5451,6 +5609,15 @@ impl FlureeR2rmlProvider<'_> {
                 schema.field_names()
             )));
         }
+        // A mapped column the table lacks (one dropped after the source was
+        // mapped) maps to no triples. A live read degrades as it would for a
+        // NULL rather than failing every query of the source; registration and
+        // materialization refuse it instead. Said once per column per process.
+        for column in projection {
+            if schema.field_by_name(column).is_none() {
+                warn_missing_column_once(graph_source_id, table_name, column, schema);
+            }
+        }
         // The reader enforces the row filter on decoded columns, so it decodes
         // every column the filter tests, whether or not a term map reads it.
         if let Some(filter) = &row_filter {
@@ -5474,7 +5641,13 @@ impl FlureeR2rmlProvider<'_> {
         // manifests once and kept, and every scan of the snapshot plans from it
         // (see `plan_from_kept_files`).
         let plan = self
-            .plan_from_kept_files(&planner, snapshot, &scope, &cache_key, &metadata_location)
+            .plan_from_kept_files(
+                &planner,
+                snapshot,
+                &scope,
+                &cache_key,
+                metadata_key.location(),
+            )
             .await?;
         let ScanPlan {
             tasks,
@@ -5588,6 +5761,7 @@ impl FlureeR2rmlProvider<'_> {
                         &cache_dir,
                         &scope,
                     )
+                    .in_table(table_uuid.as_deref())
                     .read_task(&tasks[orig])
                     .instrument(read_span)
                     .await
@@ -5673,6 +5847,7 @@ impl FlureeR2rmlProvider<'_> {
                         let disk_cache = Arc::clone(&disk_cache);
                         let cache_dir = cache_dir.clone();
                         let scope = scope.clone();
+                        let table_uuid = table_uuid.clone();
                         let read_span = tracing::debug_span!(
                             "iceberg.parquet_read",
                             path = %task.data_file.file_path,
@@ -5685,7 +5860,8 @@ impl FlureeR2rmlProvider<'_> {
                                 &disk_cache,
                                 &cache_dir,
                                 &scope,
-                            );
+                            )
+                            .in_table(table_uuid.as_deref());
                             reader
                                 .read_task(&task)
                                 .instrument(read_span)
@@ -5732,6 +5908,7 @@ impl FlureeR2rmlProvider<'_> {
                 let disk_cache = Arc::clone(&disk_cache);
                 let cache_dir = cache_dir.clone();
                 let scope = scope.clone();
+                let table_uuid = table_uuid.clone();
                 // Create the per-file span HERE, before the read is spawned, so it is
                 // parented under the consumer's current span: `tokio::spawn` does
                 // NOT propagate the current span into the spawned task, but a span
@@ -5752,6 +5929,7 @@ impl FlureeR2rmlProvider<'_> {
                         &cache_dir,
                         &scope,
                     )
+                    .in_table(table_uuid.as_deref())
                     .with_rowgroup_concurrency(rowgroup_concurrency);
                     reader
                         .read_task(&task)
@@ -6016,40 +6194,14 @@ fn sound_manifest_row_count(
     Some(total)
 }
 
-/// Resolve a table's [`TableMetadata`] from the cheapest available source.
-///
-/// Order, cheapest first:
-/// 1. the in-memory moka cache (`cache`);
-/// 2. `inline_metadata` — the parsed `metadata` a real REST `loadTable` already
-///    handed us in `LoadTableResponse` (populated in `catalog/rest.rs`). It is
-///    `None` for Direct mode and for cache-reconstructed responses (per-query pin
-///    / cross-query cache), which carry only a metadata location;
-/// 3. the persistent disk catalog cache (`disk`);
-/// 4. a fresh S3 GET of the metadata JSON, timed under the `r2rml.read_metadata`
-///    span.
-///
-/// The inline short-circuit is §1 of fluree/db#1500: a REST catalog that vends
-/// metadata inline never re-fetches it from S3, and emits NO `r2rml.read_metadata`
-/// span (that span must fire only on a real S3 read; the live gate asserts n=0 for
-/// inline-vending REST catalogs).
-///
-/// The inline result seeds BOTH cache layers, and the disk write is LOAD-BEARING —
-/// not bookkeeping. The pointer rung in `load_table_context` serves a cross-process
-/// zero-REST resolve only when it finds BOTH a persisted `metadata_location` pointer
-/// AND the metadata itself via `metadata_from_caches`, which reads the in-memory
-/// cache then **this disk layer**. A fresh process has an empty in-memory cache, so
-/// skipping the disk write here would starve the pointer rung for exactly the
-/// catalogs that vend inline metadata (Snowflake Horizon / Polaris) — silently
-/// converting their zero-REST first-ask back into a ~1–3 s `loadTable` GET, with the
-/// regression visible only in the cache gate's `load_table.n` counter. Seeding from
-/// the free inline copy is strictly better than the pre-§1 behaviour, where this
-/// layer could only be populated by first paying an S3 GET.
 /// The table metadata a catalog `loadTable` named, for a reader outside the query
 /// path (the `/info` row counts): the inline copy (a REST catalog's), else the
 /// in-memory and disk caches the query path fills, and only on a full miss an S3
 /// read, through storage built with the source's own §2 decision and seeding both
 /// caches as a query would. AWS Glue and S3 Tables return no inline copy, so this
-/// is how they are counted at all.
+/// is how they are counted at all. The caches answer without a read only for a
+/// location whose name identifies its content ([`MetadataKey::by_name`]); any
+/// other is read, as a query reads it.
 pub(crate) async fn catalog_table_metadata(
     fluree: &crate::Fluree,
     cfg: &IcebergGsConfig,
@@ -6063,28 +6215,26 @@ pub(crate) async fn catalog_table_metadata(
     let plan = plan_for(fluree, cfg, &load.metadata_location).await?;
     let scope = plan.scope();
     let cache = fluree.r2rml_cache();
-    if let Some(cached) = cache.get_metadata(scope, &load.metadata_location).await {
-        return Ok(cached);
-    }
     let disk = super::disk_catalog_cache::DiskCatalogCache::for_dir(
         &super::disk_catalog_cache::catalog_cache_dir(&fluree.binary_store_cache_dir()),
     );
-    if let Some(cached) = disk.get_metadata(scope, &load.metadata_location) {
-        cache
-            .put_metadata(scope, &load.metadata_location, Arc::clone(&cached))
-            .await;
-        return Ok(cached);
+    if let Some(key) = MetadataKey::by_name(&load.metadata_location) {
+        if let Some(cached) = cached_metadata(cache, &disk, scope, &key).await {
+            return Ok(cached);
+        }
     }
     let storage = fresh_storage(&plan, &CatalogGrant::from_load(load, None)).await?;
-    resolve_table_metadata(
+    let (metadata, _) = resolve_table_metadata(
         cache,
         storage.as_ref(),
         &load.metadata_location,
         None,
+        None,
         &disk,
         scope,
     )
-    .await
+    .await?;
+    Ok(metadata)
 }
 
 /// The storage plan a reader outside the query path (the `/info` row counts)
@@ -6193,17 +6343,75 @@ where
     }
 }
 
+/// The metadata the in-memory and disk caches hold for `key`, read under
+/// `scope`, with no storage read. A disk hit is promoted into memory.
+async fn cached_metadata(
+    cache: &R2rmlCache,
+    disk: &super::disk_catalog_cache::DiskCatalogCache,
+    scope: &StorageScope,
+    key: &MetadataKey,
+) -> Option<Arc<TableMetadata>> {
+    if let Some(m) = cache.get_metadata(scope, key).await {
+        return Some(m);
+    }
+    let m = disk.get_metadata(scope, key)?;
+    cache.put_metadata(scope, key, Arc::clone(&m)).await;
+    Some(m)
+}
+
+/// Resolve a table's [`TableMetadata`] at `metadata_location`, and the
+/// [`MetadataKey`] every cache of its layers is keyed by, from the cheapest
+/// available source.
+///
+/// Order, cheapest first:
+/// 1. the in-memory moka cache (`cache`), under the key known without a read:
+///    `known` (what a pointer or this query's pin recorded the location held),
+///    else the location itself when its name is unique;
+/// 2. `inline_metadata` — the parsed `metadata` a real REST `loadTable` already
+///    handed us in `LoadTableResponse` (populated in `catalog/rest.rs`). It is
+///    `None` for Direct mode and for cache-reconstructed responses (per-query pin
+///    / cross-query cache), which carry only a metadata location;
+/// 3. the persistent disk catalog cache (`disk`), under the same key as (1);
+/// 4. a fresh S3 GET of the metadata JSON, timed under the `r2rml.read_metadata`
+///    span. A location whose name is not unique (a path-based table's
+///    `v1.metadata.json`) and that no pointer recorded comes here every time:
+///    the bytes read are what identify its content. The parse is still
+///    skipped when that content is cached in memory.
+///
+/// The inline short-circuit is §1 of fluree/db#1500: a REST catalog that vends
+/// metadata inline never re-fetches it from S3, and emits NO `r2rml.read_metadata`
+/// span (that span must fire only on a real S3 read; the live gate asserts n=0 for
+/// inline-vending REST catalogs).
+///
+/// The inline result seeds BOTH cache layers, and the disk write is LOAD-BEARING —
+/// not bookkeeping. The pointer rung in `load_table_context` serves a cross-process
+/// zero-REST resolve only when it finds BOTH a persisted `metadata_location` pointer
+/// AND the metadata itself via `metadata_from_caches`, which reads the in-memory
+/// cache then **this disk layer**. A fresh process has an empty in-memory cache, so
+/// skipping the disk write here would starve the pointer rung for exactly the
+/// catalogs that vend inline metadata (Snowflake Horizon / Polaris) — silently
+/// converting their zero-REST first-ask back into a ~1–3 s `loadTable` GET, with the
+/// regression visible only in the cache gate's `load_table.n` counter. Seeding from
+/// the free inline copy is strictly better than the pre-§1 behaviour, where this
+/// layer could only be populated by first paying an S3 GET.
 async fn resolve_table_metadata<S: SendIcebergStorage>(
     cache: &R2rmlCache,
     storage: &S,
     metadata_location: &str,
+    known: Option<&MetadataKey>,
     inline_metadata: Option<TableMetadata>,
     disk: &super::disk_catalog_cache::DiskCatalogCache,
     scope: &StorageScope,
-) -> QueryResult<Arc<TableMetadata>> {
-    if let Some(cached) = cache.get_metadata(scope, metadata_location).await {
-        debug!(metadata_location = %metadata_location, "Table metadata cache hit");
-        return Ok(cached);
+) -> QueryResult<(Arc<TableMetadata>, MetadataKey)> {
+    let named = known
+        .filter(|k| k.location() == metadata_location)
+        .cloned()
+        .or_else(|| MetadataKey::by_name(metadata_location));
+    if let Some(key) = &named {
+        if let Some(cached) = cache.get_metadata(scope, key).await {
+            debug!(metadata_location = %metadata_location, "Table metadata cache hit");
+            return Ok((cached, key.clone()));
+        }
     }
 
     if let Some(inline) = inline_metadata {
@@ -6211,53 +6419,59 @@ async fn resolve_table_metadata<S: SendIcebergStorage>(
             metadata_location = %metadata_location,
             "Table metadata used inline from loadTable response (no S3 fetch)"
         );
+        let key = MetadataKey::of_metadata(metadata_location, &inline);
         let metadata = Arc::new(inline);
         // Seed the disk layer too: this is what the next process's pointer rung
-        // reads (see the fn doc). Content-addressed by `metadata_location`, so the
-        // entry is immutable and always current for that snapshot.
-        disk.put_metadata(scope, metadata_location, metadata.as_ref());
-        cache
-            .put_metadata(scope, metadata_location, Arc::clone(&metadata))
-            .await;
-        return Ok(metadata);
+        // reads (see the fn doc). Keyed by the content, so the entry is
+        // immutable and always current for that snapshot.
+        disk.put_metadata(scope, &key, metadata.as_ref());
+        cache.put_metadata(scope, &key, Arc::clone(&metadata)).await;
+        return Ok((metadata, key));
     }
 
     debug!(metadata_location = %metadata_location, "Table metadata cache miss");
 
     // PR-8 slice 2: on the in-memory miss, try the persistent disk catalog cache
-    // before hitting S3. `metadata_location` is content-addressed, so a hit is
-    // always current for that snapshot. A cold process with a warm catalog dir
-    // serves the parsed metadata from local disk (no S3 GET, no
-    // `r2rml.read_metadata` span).
-    let metadata = if let Some(cached) = disk.get_metadata(scope, metadata_location) {
-        debug!(metadata_location = %metadata_location, "Table metadata disk-cache hit");
-        cached
-    } else {
-        // Measurement sub-span (PR-8 cold decomposition): isolate the metadata-JSON
-        // S3 GET + parse — the `load_table_context` component between the loadTable
-        // REST GET (`r2rml.load_table`) and the manifest read (`iceberg.scan_plan` /
-        // `r2rml.count_manifest_read`). Allowlisted in `fluree-bench-virtual::spans`.
-        let metadata = async {
-            let metadata_bytes = storage
-                .read(metadata_location)
-                .await
-                .map_err(|e| storage_query_error("Failed to read table metadata", e))?;
-            let parsed = TableMetadata::from_json(&metadata_bytes).map_err(|e| {
-                QueryError::Internal(format!("Failed to parse table metadata: {e}"))
-            })?;
-            Ok::<_, QueryError>(Arc::new(parsed))
+    // before hitting S3. The key identifies the content, so a hit is always
+    // current for that snapshot. A cold process with a warm catalog dir serves
+    // the parsed metadata from local disk (no S3 GET, no `r2rml.read_metadata`
+    // span).
+    if let Some(key) = &named {
+        if let Some(cached) = disk.get_metadata(scope, key) {
+            debug!(metadata_location = %metadata_location, "Table metadata disk-cache hit");
+            cache.put_metadata(scope, key, Arc::clone(&cached)).await;
+            return Ok((cached, key.clone()));
         }
-        .instrument(tracing::debug_span!(
-            "r2rml.read_metadata",
-            metadata_location = %metadata_location,
-        ))
-        .await?;
-        disk.put_metadata(scope, metadata_location, metadata.as_ref());
-        metadata
-    };
-    cache
-        .put_metadata(scope, metadata_location, Arc::clone(&metadata))
-        .await;
+    }
+
+    // Measurement sub-span (PR-8 cold decomposition): isolate the metadata-JSON
+    // S3 GET + parse — the `load_table_context` component between the loadTable
+    // REST GET (`r2rml.load_table`) and the manifest read (`iceberg.scan_plan` /
+    // `r2rml.count_manifest_read`). Allowlisted in `fluree-bench-virtual::spans`.
+    let (metadata, key, parsed) = async {
+        let metadata_bytes = storage
+            .read(metadata_location)
+            .await
+            .map_err(|e| storage_query_error("Failed to read table metadata", e))?;
+        let key = MetadataKey::of_bytes(metadata_location, &metadata_bytes);
+        if let Some(cached) = cache.get_metadata(scope, &key).await {
+            return Ok::<_, QueryError>((cached, key, false));
+        }
+        let parsed = TableMetadata::from_json(&metadata_bytes)
+            .map_err(|e| QueryError::Internal(format!("Failed to parse table metadata: {e}")))?;
+        Ok((Arc::new(parsed), key, true))
+    }
+    .instrument(tracing::debug_span!(
+        "r2rml.read_metadata",
+        metadata_location = %metadata_location,
+    ))
+    .await?;
+    if !parsed {
+        debug!(metadata_location = %metadata_location, "Table metadata read; its content was cached");
+        return Ok((metadata, key));
+    }
+    disk.put_metadata(scope, &key, metadata.as_ref());
+    cache.put_metadata(scope, &key, Arc::clone(&metadata)).await;
 
     info!(
         metadata_location = %metadata_location,
@@ -6265,7 +6479,7 @@ async fn resolve_table_metadata<S: SendIcebergStorage>(
         "Loaded and cached table metadata"
     );
 
-    Ok(metadata)
+    Ok((metadata, key))
 }
 
 /// Infer the location remap for a RELOCATED local Direct table — one copied or
@@ -7526,16 +7740,24 @@ mod tests {
         // without §1's inline branch this would fall through to the disk miss and
         // then a storage read, which panics here.
         let shared = StorageScope::shared();
-        let out =
-            resolve_table_metadata(&cache, &NeverReadStorage, loc, Some(inline), &disk, &shared)
-                .await
-                .expect("inline metadata resolves without any storage read");
+        let (out, key) = resolve_table_metadata(
+            &cache,
+            &NeverReadStorage,
+            loc,
+            None,
+            Some(inline),
+            &disk,
+            &shared,
+        )
+        .await
+        .expect("inline metadata resolves without any storage read");
         assert_eq!(out.location, "s3://bucket/warehouse/t");
+        assert_eq!(key.location(), loc);
 
         // The inline result seeds the in-memory cache so a later cache-reconstructed
         // load (which carries `metadata: None`) hits it instead of re-fetching.
         assert!(
-            cache.get_metadata(&shared, loc).await.is_some(),
+            cache.get_metadata(&shared, &key).await.is_some(),
             "inline metadata must be cached in-memory for later loads"
         );
 
@@ -7547,7 +7769,7 @@ mod tests {
         // caching is enabled; `put_metadata` is a no-op when the env switch is off.
         if crate::graph_source::disk_catalog_cache::disk_catalog_cache_enabled() {
             assert!(
-                disk.get_metadata(&shared, loc).is_some(),
+                disk.get_metadata(&shared, &key).is_some(),
                 "inline metadata must seed the disk layer for the pointer rung"
             );
         }
@@ -8130,16 +8352,180 @@ mod tests {
         // no-op when disk caching is disabled), so the resolution proceeds to the
         // object read regardless of the ambient disk-cache setting.
         let (disk, dir) = tmp_disk_cache("fallback");
-        let out =
-            resolve_table_metadata(&cache, &storage, loc, None, &disk, &StorageScope::shared())
-                .await
-                .expect("fallback resolves via the storage read");
+        let (out, _) = resolve_table_metadata(
+            &cache,
+            &storage,
+            loc,
+            None,
+            None,
+            &disk,
+            &StorageScope::shared(),
+        )
+        .await
+        .expect("fallback resolves via the storage read");
         assert_eq!(out.location, "s3://bucket/warehouse/u");
         assert_eq!(
             reads.load(Ordering::SeqCst),
             1,
             "fallback path must perform exactly one storage read"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Metadata storage whose body can be replaced (the table written again at
+    /// its location), counting reads.
+    #[derive(Debug)]
+    struct ReplaceableStorage {
+        body: std::sync::Mutex<bytes::Bytes>,
+        reads: AtomicUsize,
+    }
+
+    impl ReplaceableStorage {
+        fn holding(location: &str) -> Self {
+            Self {
+                body: std::sync::Mutex::new(sample_metadata_json(location).into()),
+                reads: AtomicUsize::new(0),
+            }
+        }
+        fn replace(&self, location: &str) {
+            *self.body.lock().unwrap() = sample_metadata_json(location).into();
+        }
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SendIcebergStorage for ReplaceableStorage {
+        async fn read(&self, _path: &str) -> IcebergResult<bytes::Bytes> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.body.lock().unwrap().clone())
+        }
+        async fn read_range(
+            &self,
+            _path: &str,
+            _range: std::ops::Range<u64>,
+        ) -> IcebergResult<bytes::Bytes> {
+            unreachable!("resolve_table_metadata reads whole objects, not ranges")
+        }
+        async fn file_size(&self, _path: &str) -> IcebergResult<u64> {
+            unreachable!("resolve_table_metadata does not stat")
+        }
+    }
+
+    /// A catalog's metadata name is unique, so a warm resolution reads
+    /// nothing: in this process from memory, in a new one from disk.
+    #[tokio::test]
+    async fn a_unique_metadata_name_is_served_warm_without_a_read() {
+        let loc = "s3://bucket/warehouse/w/metadata/00003-8702ccae-5df6-4e60-885e-6598cec45671.metadata.json";
+        let storage = ReplaceableStorage::holding("s3://bucket/warehouse/w");
+        let (disk, dir) = tmp_disk_cache("unique-warm");
+        let shared = StorageScope::shared();
+        let cache = R2rmlCache::new(4, 4);
+        let (first, key) =
+            resolve_table_metadata(&cache, &storage, loc, None, None, &disk, &shared)
+                .await
+                .unwrap();
+        assert_eq!(storage.reads(), 1);
+        assert_eq!(key.as_key(), loc, "keyed by the location alone");
+        let (warm, _) = resolve_table_metadata(&cache, &storage, loc, None, None, &disk, &shared)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &warm));
+        assert_eq!(storage.reads(), 1, "a warm read reads nothing");
+        if crate::graph_source::disk_catalog_cache::disk_catalog_cache_enabled() {
+            let fresh = R2rmlCache::new(4, 4);
+            let (cold, _) =
+                resolve_table_metadata(&fresh, &storage, loc, None, None, &disk, &shared)
+                    .await
+                    .unwrap();
+            assert_eq!(cold.location, "s3://bucket/warehouse/w");
+            assert_eq!(storage.reads(), 1, "a new process is served from disk");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path-based table's metadata name (`v1.metadata.json`) is reused when
+    /// the table is written again at its location. Every resolution reads it,
+    /// and the caches key it by what it holds: the parse is skipped while the
+    /// content is the same, and the new table is never served the old one's
+    /// metadata, in this process or the next.
+    #[tokio::test]
+    async fn a_reused_metadata_name_is_read_every_time_and_keyed_by_what_it_holds() {
+        let loc = "file:///w/db/people/metadata/v1.metadata.json";
+        let storage = ReplaceableStorage::holding("file:///w/first");
+        let (disk, dir) = tmp_disk_cache("reused-name");
+        let shared = StorageScope::shared();
+        let cache = R2rmlCache::new(4, 4);
+
+        let (first, first_key) =
+            resolve_table_metadata(&cache, &storage, loc, None, None, &disk, &shared)
+                .await
+                .unwrap();
+        assert_eq!(first.location, "file:///w/first");
+        let (again, again_key) =
+            resolve_table_metadata(&cache, &storage, loc, None, None, &disk, &shared)
+                .await
+                .unwrap();
+        assert_eq!(storage.reads(), 2, "the name alone cannot be trusted");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the same content is not parsed again"
+        );
+        assert_eq!(first_key, again_key);
+
+        storage.replace("file:///w/second");
+        let (second, second_key) =
+            resolve_table_metadata(&cache, &storage, loc, None, None, &disk, &shared)
+                .await
+                .unwrap();
+        assert_eq!(
+            second.location, "file:///w/second",
+            "the table written again was served the metadata of the one it replaced"
+        );
+        assert_ne!(first_key, second_key);
+
+        // A new process with the same cache directory reads the new table too.
+        let (cold, _) = resolve_table_metadata(
+            &R2rmlCache::new(4, 4),
+            &storage,
+            loc,
+            None,
+            None,
+            &disk,
+            &shared,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold.location, "file:///w/second");
+
+        // What a pointer recorded is served as recorded (its TTL bounds that),
+        // and a key for another location is not taken for this one.
+        let (pinned, _) = resolve_table_metadata(
+            &cache,
+            &storage,
+            loc,
+            Some(&first_key),
+            None,
+            &disk,
+            &shared,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pinned.location, "file:///w/first");
+        let elsewhere = MetadataKey::for_test("file:///w/other/metadata/v1.metadata.json");
+        let (unpinned, _) = resolve_table_metadata(
+            &cache,
+            &storage,
+            loc,
+            Some(&elsewhere),
+            None,
+            &disk,
+            &shared,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unpinned.location, "file:///w/second");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8924,7 +9310,10 @@ mod tests {
         .to_json()
         .unwrap();
 
-        let old_loc = format!("s3://b/t-{nanos}/metadata/00001.metadata.json");
+        let old_loc = format!(
+            "s3://b/t-{nanos}/metadata/00001-8702ccae-5df6-4e60-885e-6598cec45671.metadata.json"
+        );
+        let old_key = MetadataKey::by_name(&old_loc).unwrap();
         let old_metadata = TableMetadata::from_json_str(
             &json!({
                 "format-version": 2,
@@ -8965,7 +9354,7 @@ mod tests {
         .unwrap();
         fluree
             .r2rml_cache()
-            .put_metadata(plan.scope(), &old_loc, Arc::new(old_metadata))
+            .put_metadata(plan.scope(), &old_key, Arc::new(old_metadata))
             .await;
 
         let mut sources = Vec::new();
@@ -8991,7 +9380,7 @@ mod tests {
         let provider = FlureeR2rmlProvider::new(&fluree);
         provider
             .catalog_disk_cache()
-            .put_metadata_location(pointer_key, &old_loc, 1000);
+            .put_metadata_location(pointer_key, &old_key, 1000);
         fluree.r2rml_cache().put_rest_load_table(
             loadtable_key.clone(),
             Arc::new(CachedLoadTable::from_response(&vended_response(
@@ -9010,7 +9399,7 @@ mod tests {
                 provider
                     .load_table_context(&gs_id, "ns.t")
                     .await
-                    .map(|ctx| ctx.metadata_location)
+                    .map(|ctx| ctx.metadata_key.location().to_string())
                     .map_err(|e| e.to_string())
             }
         };
@@ -9087,7 +9476,8 @@ mod tests {
             .to_json()
             .unwrap()
         };
-        let loc = format!("s3://b/shared-{nanos}/metadata/00001.metadata.json");
+        let loc = format!("s3://b/shared-{nanos}/metadata/00001-8702ccae-5df6-4e60-885e-6598cec45671.metadata.json");
+        let key = MetadataKey::by_name(&loc).unwrap();
         let metadata = Arc::new(
             TableMetadata::from_json_str(
                 &json!({
@@ -9141,7 +9531,7 @@ mod tests {
             // Both catalogs point at the same metadata.
             provider
                 .catalog_disk_cache()
-                .put_metadata_location(&xq_key, &loc, 1000);
+                .put_metadata_location(&xq_key, &key, 1000);
             let parsed = IcebergGsConfig::from_json(&config).unwrap();
             let plan = plan_storage(
                 &parsed.catalog,
@@ -9161,11 +9551,11 @@ mod tests {
         // her identity.
         fluree
             .r2rml_cache()
-            .put_metadata(alice_plan.scope(), &loc, Arc::clone(&metadata))
+            .put_metadata(alice_plan.scope(), &key, Arc::clone(&metadata))
             .await;
         provider.catalog_disk_cache().put_count_stats(
             alice_plan.scope(),
-            &loc,
+            &SnapshotFilesKey::new(&key, None),
             &[count_data_file(7, None)],
             false,
         );
@@ -9177,7 +9567,7 @@ mod tests {
                 FlureeR2rmlProvider::new(fluree)
                     .load_table_context(&gs_id, "ns.t")
                     .await
-                    .map(|ctx| ctx.metadata_location)
+                    .map(|ctx| ctx.metadata_key.location().to_string())
                     .map_err(|e| e.to_string())
             }
         };
@@ -9191,7 +9581,7 @@ mod tests {
         // them himself rather than take Alice's stats.
         fluree
             .r2rml_cache()
-            .put_metadata(bob_plan.scope(), &loc, Arc::clone(&metadata))
+            .put_metadata(bob_plan.scope(), &key, Arc::clone(&metadata))
             .await;
         let count = |gs_id: &str| {
             let fluree = &fluree;
