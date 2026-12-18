@@ -2252,6 +2252,31 @@ async fn every_spelling_of_a_sources_address_reads_it() {
         }
     }
 
+    // A dataset assembled by hand reaches its members by the names it gives
+    // them. A graph scope naming the source by another spelling is told the
+    // member's name, not to add the source to the dataset again.
+    let source_view = fluree.db_or_graph_source(GS).await.expect("source view");
+    for (member, scope) in [(GS, urn.as_str()), (urn.as_str(), GS)] {
+        let dataset = fluree_db_api::DataSetDb::new().with_named(member, source_view.clone());
+        let q = format!(
+            "SELECT ?s ?name WHERE {{ {} }}",
+            in_graph(&format!("<{scope}>"))
+        );
+        let expected = format!("is in the query's dataset as <{member}>");
+        let answer = shown(
+            "rows",
+            fluree
+                .query_dataset(&dataset, q.as_str())
+                .await
+                .map(|r| serde_json::json!(vec![serde_json::Value::Null; r.row_count()])),
+        );
+        if !answer.contains(&expected) {
+            wrong.push(format!(
+                "by hand as {member}, GRAPH {scope}: {answer}, expected {expected}"
+            ));
+        }
+    }
+
     // The source's own view: a graph scope pinning it to another state is
     // read only as a dataset member, so it is refused with the remedy rather
     // than read at the view's state.
@@ -2279,6 +2304,92 @@ async fn every_spelling_of_a_sources_address_reads_it() {
         Ok(r) if r.row_count() == 5 => {}
         Ok(r) => wrong.push(format!("view, FROM NAMED urn: {} rows", r.row_count())),
         Err(e) => wrong.push(format!("view, FROM NAMED urn: {} {e}", e.status_code())),
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A graph source shares a dataset's default graph with nothing else, however
+/// the dataset was built. Its own scan does not union in the default graph's
+/// other members, so a dataset assembled by hand with the source beside a
+/// ledger in its default graph answered from the ledger alone; it is refused
+/// as a connection query's `from` is. Alone in the default graph, the source
+/// is also the named graph its id names, so a graph scope naming it reads it
+/// beside a ledger named in the dataset.
+#[tokio::test]
+async fn a_graph_source_shares_the_default_graph_with_nothing_however_the_dataset_is_built() {
+    const GS: &str = "shared-people:main";
+    const NATIVE: &str = "shared-crm:main";
+    let location = table_location();
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let config = R2rmlCreateConfig::new_direct("shared-people", &location, PEOPLE_R2RML)
+        .with_mapping_media_type("text/turtle");
+    fluree
+        .create_r2rml_graph_source(config)
+        .await
+        .expect("create graph source");
+    let ledger = fluree.create_ledger(NATIVE).await.expect("ledger");
+    fluree
+        .insert(
+            ledger,
+            &serde_json::json!({"@id": "http://example.org/crm/1",
+                                "http://example.org/name": "zed"}),
+        )
+        .await
+        .expect("insert");
+    let source = fluree.db_or_graph_source(GS).await.expect("source view");
+    let native = fluree.db(NATIVE).await.expect("ledger view");
+    let pattern = "?s <http://example.org/name> ?name";
+    let top = format!("SELECT ?s ?name WHERE {{ {pattern} }}");
+    let scoped = format!("SELECT ?s ?name WHERE {{ GRAPH <{GS}> {{ {pattern} }} }}");
+    let mut wrong = Vec::new();
+
+    for (label, dataset) in [
+        (
+            "the source beside a ledger",
+            fluree_db_api::DataSetDb::new()
+                .with_default(native.clone())
+                .with_default(source.clone()),
+        ),
+        (
+            "a ledger beside the source",
+            fluree_db_api::DataSetDb::new()
+                .with_default(source.clone())
+                .with_default(native.clone()),
+        ),
+    ] {
+        for q in [&top, &scoped] {
+            match fluree.query_dataset(&dataset, q.as_str()).await {
+                Err(e)
+                    if e.status_code() == 400
+                        && e.to_string().contains("cannot share the default graph") => {}
+                Err(e) => wrong.push(format!("{label}, {q}: {} {e}", e.status_code())),
+                Ok(r) => wrong.push(format!("{label}, {q}: answered {} rows", r.row_count())),
+            }
+        }
+    }
+
+    let beside = fluree_db_api::DataSetDb::new()
+        .with_default(source.clone())
+        .with_named(NATIVE, native.clone());
+    for q in [&top, &scoped] {
+        match fluree.query_dataset(&beside, q.as_str()).await {
+            Ok(r) if r.row_count() == 5 => {}
+            Ok(r) => wrong.push(format!(
+                "the source, a ledger named, {q}: {} rows",
+                r.row_count()
+            )),
+            Err(e) => wrong.push(format!(
+                "the source, a ledger named, {q}: {} {e}",
+                e.status_code()
+            )),
+        }
+    }
+    let alone = fluree_db_api::DataSetDb::single(source);
+    match fluree.query_dataset(&alone, top.as_str()).await {
+        Ok(r) if r.row_count() == 5 => {}
+        Ok(r) => wrong.push(format!("the source alone: {} rows", r.row_count())),
+        Err(e) => wrong.push(format!("the source alone: {} {e}", e.status_code())),
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

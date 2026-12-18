@@ -445,11 +445,27 @@ impl GraphOperator {
             return Ok(());
         };
         match provider.has_r2rml_mapping(id.as_str()).await {
-            Ok(true) => Err(crate::r2rml::policy::outside_dataset(iri)),
+            // The source may be in the dataset under another name: then the
+            // name to use is the answer, not adding the source again.
+            Ok(true) => Err(match Self::member_reading(ctx, id.as_str()) {
+                Some(member) => crate::r2rml::policy::named_otherwise(iri, &member),
+                None => crate::r2rml::policy::outside_dataset(iri),
+            }),
             Ok(false) => Ok(()),
             Err(e) if bound && e.is_unreadable_graph_source() => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// The name of the dataset member (or member alias) that reads graph
+    /// source `id`'s data, the first in name order when several do.
+    fn member_reading(ctx: &ExecutionContext<'_>, id: &str) -> Option<Arc<str>> {
+        let ds = ctx.explicit_dataset()?;
+        ds.named_graphs_iter()
+            .chain(ds.named_graph_aliases_iter())
+            .filter(|(_, graph)| graph.may_be_mapped() && graph.ledger_id.as_ref() == id)
+            .map(|(name, _)| Arc::clone(name))
+            .min()
     }
 
     /// Whether `GRAPH <name>`, with no dataset, reads a graph source through

@@ -36,7 +36,7 @@ macro_rules! build_dataset_view_from_spec {
         } else {
             // Load default graphs, applying per-source policy. They become
             // members as a view's within-ledger `FROM` does
-            // (`DataSetDb::with_default_graph`).
+            // (`DataSetDb::with_default`).
             let mut defaults = Vec::with_capacity(spec.default_graphs.len());
             for source in &spec.default_graphs {
                 let view = $self.load_dataset_source(source, &mut loads).await?;
@@ -44,7 +44,9 @@ macro_rules! build_dataset_view_from_spec {
                 loads.keep_model_heads(&view);
                 defaults.push(view);
             }
-            let mut dataset_db = DataSetDb::new().with_default_graph(defaults)?;
+            let mut dataset_db = defaults
+                .into_iter()
+                .fold(DataSetDb::new(), DataSetDb::with_default);
             let default_sources: Vec<Arc<str>> =
                 dataset_db.default_graph_sources().cloned().collect();
 

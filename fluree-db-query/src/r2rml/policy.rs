@@ -340,6 +340,19 @@ pub(crate) fn outside_dataset(graph_source_id: &str) -> QueryError {
     ))
 }
 
+/// The refusal of a graph scope whose name, `written`, spells the address of a
+/// graph source that the query's dataset holds under another name, `member`.
+/// A dataset reaches its members by the names it gives them (and, for one
+/// built from a dataset clause, every spelling of a member's address), so the
+/// scope is told the name to use rather than to add the source again.
+pub(crate) fn named_otherwise(written: &str, member: &str) -> QueryError {
+    QueryError::InvalidQuery(format!(
+        "Graph source <{written}> is in the query's dataset as <{member}>, but not \
+         under this name: a graph scope reads a dataset member by the name the \
+         dataset gives it. Use GRAPH <{member}> or VALUES ?g {{ <{member}> }}."
+    ))
+}
+
 impl R2rmlPolicyGate {
     /// Refuse a read of `graph_source_id` under a policy that is not its own.
     ///

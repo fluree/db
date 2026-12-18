@@ -409,7 +409,8 @@ impl Fluree {
     }
 
     /// What every dataset query is checked against before it is planned, however
-    /// its dataset was built: its members' names
+    /// its dataset was built: a default graph a graph source shares
+    /// ([`DataSetDb::refuse_shared_default_graph`]), its members' names
     /// ([`Self::refuse_misnamed_graph_sources`]), then the patterns a default
     /// graph of graph sources cannot evaluate
     /// ([`guard_dataset_graph_source_patterns`]).
@@ -419,6 +420,7 @@ impl Fluree {
         parsed: &fluree_db_query::ir::Query,
         syntax: QuerySyntax,
     ) -> Result<()> {
+        dataset.refuse_shared_default_graph()?;
         self.refuse_misnamed_graph_sources(dataset).await?;
         guard_dataset_graph_source_patterns(dataset, parsed, syntax)
     }
@@ -1626,7 +1628,9 @@ impl Fluree {
         }
         // The default graph's members, as a connection query's `from` makes
         // them: a graph source's view in `FROM` is also its named graph.
-        let mut dataset = DataSetDb::new().with_default_graph(defaults)?;
+        let mut dataset = defaults
+            .into_iter()
+            .fold(DataSetDb::new(), DataSetDb::with_default);
         // Two names of one graph (`FROM NAMED <g> FROM NAMED <L#g>`) are one
         // member, named as the first is written, so `GRAPH ?g` binds each
         // solution once, as for one IRI written twice. A graph source named by

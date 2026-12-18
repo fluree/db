@@ -258,6 +258,26 @@ Query across the default graph and user-defined named graphs:
 - Time-travel is specified via the `t`, `iso`, or `sha` field in the object form
 - Object keys in `fromNamed` serve as dataset-local aliases for use in GRAPH patterns
 
+**A graph IRI that is also a graph source's address.** A dataset name that
+spells a [graph source](../graph-sources/README.md)'s address names that source,
+so a dataset member under that name must read the source's data. A named graph
+whose IRI happens to equal a source's address (for example a graph
+`<sales:main>` in ledger `mydb:main`, beside a graph source `sales:main`)
+cannot be named by its bare IRI: `FROM NAMED <sales:main>` (JSON-LD
+`fromNamed` or an alias with that name) is refused with `400`
+`err:db/InvalidQuery`, as any name that could mean two members is. Name it
+through its ledger instead, which leaves no doubt which graph it is:
+
+```sparql
+SELECT ?s ?p ?o
+FROM NAMED <mydb:main#sales:main>
+WHERE { GRAPH <mydb:main#sales:main> { ?s ?p ?o } }
+```
+
+Inside a query over the ledger alone, with no dataset clause, `GRAPH
+<sales:main>` reads the ledger's own graph: a graph the ledger registers comes
+first.
+
 ## Graph Source Object Schema
 
 ### `fromNamed` (named graphs) — preferred format
