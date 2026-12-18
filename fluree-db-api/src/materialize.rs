@@ -100,6 +100,14 @@ pub enum MaterializeError {
          anomaly."
     )]
     DuplicateParentKeys { summary: String },
+    /// The mapping reads a column its table does not have. Such a column maps
+    /// to no triples, so the twin would silently lack every triple it was
+    /// mapped to make; nothing is built.
+    #[error(
+        "materialize refused: {0}. Map the source again without them, or restore the columns, \
+         then run materialize again"
+    )]
+    MappedColumnsMissing(String),
 }
 
 /// Columns a scan of `tm` must project: the TriplesMap's own referenced columns
@@ -739,6 +747,31 @@ async fn pin_all_tables(
     Ok(())
 }
 
+/// Refuse a build whose mapping reads a column its table does not have
+/// ([`missing_mapped_columns`](crate::graph_source::missing_mapped_columns)),
+/// checked against the schema each table's scan reads
+/// ([`R2rmlTableProvider::read_columns`]). A table whose provider cannot say is
+/// not checked.
+#[cfg(feature = "iceberg")]
+async fn refuse_missing_mapped_columns(
+    provider: &dyn R2rmlBuildProvider,
+    graph_source_id: &str,
+    mapping: &CompiledR2rmlMapping,
+) -> Result<(), MaterializeError> {
+    use crate::graph_source::{mapped_tables, missing_columns_message, missing_mapped_columns};
+    let mut columns = HashMap::new();
+    for table in mapped_tables(mapping) {
+        if let Some(names) = provider.read_columns(graph_source_id, &table).await? {
+            columns.insert(table, names);
+        }
+    }
+    let missing = missing_mapped_columns(mapping, &columns);
+    match missing_columns_message(&missing, &columns) {
+        Some(message) => Err(MaterializeError::MappedColumnsMissing(message)),
+        None => Ok(()),
+    }
+}
+
 /// Sum one worker's [`MaterializeStats`] into the running total (O1 aggregation).
 fn merge_stats(acc: &mut MaterializeStats, other: MaterializeStats) {
     acc.subjects += other.subjects;
@@ -992,6 +1025,9 @@ pub async fn drive_virtual_import(
         pin_ms = pin_start.elapsed().as_millis() as u64,
         "materialize.phase pin_all_tables"
     );
+    // Against the schemas of the snapshots just pinned, before anything is built.
+    #[cfg(feature = "iceberg")]
+    refuse_missing_mapped_columns(provider, graph_source_id, &mapping).await?;
 
     // Pass 1 (fallback) — pre-index ONLY the parents that cannot be indexed during
     // a single forward emit scan: cyclic and self-referential tables. O5(c) keeps

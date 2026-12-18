@@ -532,6 +532,20 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// The column names of the schema a scan of `table_name` reads (the
+    /// snapshot this provider has pinned for it), from its metadata alone: no
+    /// data file is read. A materialization checks its mapping against them
+    /// before it builds anything, since a column the table lacks maps to no
+    /// triples. `Ok(None)` when the provider cannot tell (the default).
+    async fn read_columns(
+        &self,
+        graph_source_id: &str,
+        table_name: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let _ = (graph_source_id, table_name);
+        Ok(None)
+    }
+
     /// How many data files a scan of `table_name` with `filters` would read and
     /// skip, from its scan plan alone: no data file is read. A caller pushing
     /// keys asks before paying for a keyed read whether it skips anything.
