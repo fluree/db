@@ -440,12 +440,9 @@ mod inner {
         shared_ns: &SharedNamespaceAllocator,
         new_codes: FxHashSet<u16>,
     ) -> Result<()> {
-        let unpublished: FxHashSet<u16> = new_codes
-            .into_iter()
-            .filter(|code| registry.get_prefix(*code).is_none())
-            .collect();
-        if !unpublished.is_empty() {
-            let adopted = shared_ns.lookup_codes(&unpublished);
+        let adopted =
+            shared_ns.unpublished_delta(&new_codes, |code| registry.get_prefix(code).is_none());
+        if !adopted.is_empty() {
             registry
                 .adopt_delta_for_persistence(&adopted)
                 .map_err(|e| TransactError::Parse(format!("namespace adopt conflict: {e}")))?;

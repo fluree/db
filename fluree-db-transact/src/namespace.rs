@@ -392,6 +392,25 @@ impl SharedNamespaceAllocator {
         Sid::new(BLANK_NODE, local)
     }
 
+    /// The namespaces a commit publishes: the codes its chunk `used` that
+    /// `publish` reports as not yet published, with their prefixes.
+    /// `publish` is asked once per code below `OVERFLOW`.
+    pub fn unpublished_delta(
+        &self,
+        used: &FxHashSet<u16>,
+        mut publish: impl FnMut(u16) -> bool,
+    ) -> HashMap<u16, String> {
+        let unpublished: FxHashSet<u16> = used
+            .iter()
+            .copied()
+            .filter(|&code| code < OVERFLOW && publish(code))
+            .collect();
+        if unpublished.is_empty() {
+            return HashMap::new();
+        }
+        self.lookup_codes(&unpublished)
+    }
+
     /// Batch lookup of code→prefix mappings for publication.
     ///
     /// Returns mappings for all requested codes. Debug-asserts that every

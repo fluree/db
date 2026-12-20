@@ -4189,14 +4189,9 @@ mod inner {
             let deltas: Vec<HashMap<u16, String>> = [&first, &second]
                 .into_iter()
                 .map(|chunk| {
-                    let unpublished: rustc_hash::FxHashSet<u16> = chunk
-                        .new_codes
-                        .iter()
-                        .copied()
-                        .filter(|code| !published.contains(code))
-                        .collect();
-                    published.extend(&unpublished);
-                    config.ns_alloc.lookup_codes(&unpublished)
+                    config
+                        .ns_alloc
+                        .unpublished_delta(&chunk.new_codes, |code| published.insert(code))
                 })
                 .collect();
 

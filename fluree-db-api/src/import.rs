@@ -4715,7 +4715,6 @@ where
     // spool output concurrently. For streaming, register prelude prefixes first
     // so the shared allocator knows about the data's namespace IRIs.
     use fluree_db_transact::SharedNamespaceAllocator;
-    use fluree_vocab::namespaces::OVERFLOW;
     use rustc_hash::FxHashSet;
 
     let streaming_prelude = if is_streaming {
@@ -4832,18 +4831,7 @@ where
     let compute_ns_delta = |new_codes: &FxHashSet<u16>,
                             published: &mut FxHashSet<u16>|
      -> std::collections::HashMap<u16, String> {
-        let unpublished: FxHashSet<u16> = new_codes
-            .iter()
-            .copied()
-            .filter(|c| *c < OVERFLOW && !published.contains(c))
-            .collect();
-        let delta = if unpublished.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            shared_alloc.lookup_codes(&unpublished)
-        };
-        published.extend(&unpublished);
-        delta
+        shared_alloc.unpublished_delta(new_codes, |code| published.insert(code))
     };
 
     /// Shared context for parsing TTL chunks.
