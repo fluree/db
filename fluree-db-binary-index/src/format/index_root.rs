@@ -411,6 +411,15 @@ pub fn decode_list_meta_flags(flags_ext: u8, tracked_bit: u8, has_bit: u8) -> Op
 }
 
 impl IndexRoot {
+    /// Whether this index holds data in named graph `g_id`: in branches of
+    /// its own or as a member of the pooled tree. A reserved graph no commit
+    /// wrote to (the config graph of a ledger never configured) holds none,
+    /// though `graph_iris` names it.
+    pub fn holds_named_graph(&self, g_id: GraphId) -> bool {
+        self.named_graphs.iter().any(|g| g.g_id == g_id)
+            || self.pool.as_ref().is_some_and(|p| p.contains(g_id))
+    }
+
     /// Build the `o_type_table` from custom datatype IRIs and language tags.
     ///
     /// Includes all built-in OType constants plus customer-defined and

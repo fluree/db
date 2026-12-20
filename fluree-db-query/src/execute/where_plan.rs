@@ -3347,6 +3347,7 @@ pub fn build_where_operators_seeded_with_needed(
 
                 operator = Some(Box::new(
                     crate::unwind::UnwindOperator::new(child, *var, list.clone())
+                        .with_planning(*planning)
                         .with_out_schema(augmented_ref),
                 ));
                 i += 1;
