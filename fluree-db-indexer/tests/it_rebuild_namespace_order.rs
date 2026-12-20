@@ -161,6 +161,76 @@ async fn rebuild_takes_a_namespace_no_commit_publishes_from_the_previous_root() 
     assert_name_kept(&predicate_iris(&store, &built.root_id).await);
 }
 
+/// Reads of one blob fail with a storage error; everything else passes through.
+#[derive(Debug)]
+struct FailsReading(Arc<dyn ContentStore>, ContentId);
+
+#[async_trait::async_trait]
+impl ContentStore for FailsReading {
+    async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
+        self.0.has(id).await
+    }
+
+    async fn get(&self, id: &ContentId) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
+        if *id == self.1 {
+            return Err(fluree_db_core::Error::storage("injected read failure"));
+        }
+        self.0.get(id).await
+    }
+
+    async fn put(&self, kind: ContentKind, bytes: &[u8]) -> fluree_db_core::Result<ContentId> {
+        self.0.put(kind, bytes).await
+    }
+
+    async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
+        self.0.put_with_id(id, bytes).await
+    }
+
+    async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+        self.0.release(id).await
+    }
+}
+
+/// When the previous root holds a namespace no commit publishes and cannot
+/// be read, the rebuild fails with an error it can retry. Refusing the
+/// namespace as `Unindexable` would halt the ledger's indexing over a
+/// transient read.
+#[tokio::test]
+async fn rebuild_retries_when_the_previous_root_cannot_be_read() {
+    let store = MemoryContentStore::new();
+    let staging = tempfile::TempDir::new().expect("tempdir");
+
+    let published = put_commit(
+        &store,
+        1,
+        None,
+        &[(SUBJECTS, SUBJECTS_NS), (VOCAB, VOCAB_NS)],
+    )
+    .await;
+    let prev = fluree_db_indexer::rebuild_index_from_commits(
+        Arc::new(store.clone()) as Arc<dyn ContentStore>,
+        LEDGER,
+        &record_at(&published, 1),
+        config(&staging),
+    )
+    .await
+    .expect("previous root");
+
+    let unpublished = put_commit(&store, 1, None, &[(SUBJECTS, SUBJECTS_NS)]).await;
+    let mut record = record_at(&unpublished, 1);
+    record.index_head_id = Some(prev.root_id.clone());
+    record.index_t = 1;
+    let failing = Arc::new(FailsReading(
+        Arc::new(store) as Arc<dyn ContentStore>,
+        prev.root_id.clone(),
+    )) as Arc<dyn ContentStore>;
+    let err =
+        fluree_db_indexer::rebuild_index_from_commits(failing, LEDGER, &record, config(&staging))
+            .await
+            .expect_err("the previous root cannot be read");
+    assert!(err.is_retryable(), "{err:?}");
+}
+
 /// The same chain inside an incremental window: the base index holds t=1,
 /// which uses only namespaces it publishes; t=2 uses the vocabulary
 /// namespace and t=3 publishes it.

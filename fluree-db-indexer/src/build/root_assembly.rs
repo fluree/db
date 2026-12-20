@@ -171,10 +171,10 @@ pub(crate) async fn attach_garbage_manifest(
 
 /// Load and decode the previous index root.
 ///
-/// Best-effort: any load/decode failure degrades to `None`, and the caller
-/// does without it (the garbage manifest is omitted rather than written
-/// empty) instead of failing the rebuild.
-pub(crate) async fn load_prev_root(
+/// Best-effort: any load/decode failure degrades to `None`, and the garbage
+/// manifest is omitted rather than written empty, instead of failing the
+/// rebuild.
+async fn load_prev_root(
     content_store: &dyn ContentStore,
     prev_root_id: &ContentId,
 ) -> Option<IndexRoot> {

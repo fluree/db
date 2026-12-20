@@ -330,14 +330,27 @@ where
             // that registered a Turtle prelude's prefixes before parsing wrote
             // them to its root and to no commit. The chain's own definitions
             // come first and are never replaced.
+            // A read that fails for any reason but absence fails the build
+            // as retryable: skipping the seed would refuse those codes as
+            // `Unindexable`, which halts the ledger's indexing.
             if let Some(prev) = prev_index.as_ref() {
-                match super::root_assembly::load_prev_root(&content_store, &prev.id).await {
+                let root = match content_store.get(&prev.id).await {
+                    Ok(bytes) => fluree_db_binary_index::IndexRoot::decode(&bytes).ok(),
+                    Err(fluree_db_core::Error::NotFound(_)) => None,
+                    Err(e) => {
+                        return Err(IndexerError::StorageRead(format!(
+                            "read previous index root {}: {e}",
+                            prev.id
+                        )))
+                    }
+                };
+                match root {
                     Some(root) => {
                         shared.apply_namespace_delta(&root.namespace_codes.into_iter().collect());
                     }
                     None => tracing::warn!(
                         prev_root = %prev.id,
-                        "previous index root unreadable; its namespaces are not seeded"
+                        "previous index root missing or undecodable; its namespaces are not seeded"
                     ),
                 }
             }
