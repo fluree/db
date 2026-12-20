@@ -15,7 +15,7 @@ aws = ["dep:fluree-db-storage-aws", "dep:aws-config", "fluree-db-connection/aws"
 fluree-db-api = { path = "../fluree-db-api" }
 fluree-db-binary-index = { path = "../fluree-db-binary-index" }
 fluree-db-connection = { path = "../fluree-db-connection" }
-fluree-db-consensus = { path = "../fluree-db-consensus", features = ["raft"] }
+fluree-db-consensus = { path = "../fluree-db-consensus", features = ["checkpoint"] }
 fluree-db-core = { path = "../fluree-db-core" }
 fluree-db-indexer = { path = "../fluree-db-indexer" }
 fluree-db-nameservice = { path = "../fluree-db-nameservice" }
