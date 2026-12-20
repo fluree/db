@@ -256,6 +256,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             // chosen: every route consumes this value.
             let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::insert::run(
                 &args,
                 ledger.as_deref(),
@@ -282,6 +283,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             // chosen: every route consumes this value.
             let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::update::run(
                 &args,
                 ledger.as_deref(),
@@ -331,6 +333,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             // chosen: every route consumes this value.
             let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::upsert::run(
                 &args,
                 ledger.as_deref(),
@@ -361,6 +364,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             // chosen: every route consumes this value.
             let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::graph_sync::run(commands::graph_sync::SyncArgs {
                 args: &args,
                 ledger: ledger.as_deref(),
@@ -406,6 +410,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             // chosen: every route consumes this value.
             let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir_or_global(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::query::run(
                 &args,
                 ledger.as_deref(),
@@ -449,6 +454,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             // chosen: every route consumes this value.
             let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir_or_global(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::multi_query::run(
                 &args,
                 expr.as_deref(),

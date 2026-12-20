@@ -213,6 +213,23 @@ impl PolicyOption {
 }
 
 impl RequestPolicy {
+    /// These flags with a compact IRI in `--as` or `--policy-class` expanded
+    /// by the prefixes `fluree prefix` stores, as other commands expand one.
+    ///
+    /// Before any route or comparison reads them: [`Self::reconcile`] compares
+    /// IRIs, so a flag still written compactly would disagree with a request
+    /// that names the same class in full.
+    pub fn with_stored_prefixes(mut self, data_dir: &std::path::Path) -> Self {
+        let expand = |iri: &mut String| *iri = crate::config::expand_iri(data_dir, iri);
+        self.options.identity.iter_mut().for_each(expand);
+        self.options
+            .policy_class
+            .iter_mut()
+            .flatten()
+            .for_each(expand);
+        self
+    }
+
     /// Whether any policy flag was given. Then the transport carries the flags
     /// and they are checked against what the request names for itself. Whether
     /// they engage a request policy is a separate question, [`Self::engages`].
