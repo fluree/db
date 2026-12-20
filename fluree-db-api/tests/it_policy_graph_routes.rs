@@ -89,9 +89,15 @@ async fn ledger_with_a_governed_graph(ledger_id: &str, placement: Placement) -> 
 }
 
 /// How a query is handed to the engine.
+#[derive(Clone, Copy)]
 enum Via<'a> {
     /// `Fluree::query` on a view.
     View(&'a GraphDb),
+    /// A tracked query on a view, which resolves a `FROM` on its own path.
+    Tracked(&'a GraphDb),
+    /// `Fluree::sparql_dataset_within_ledger` on a view, then the dataset
+    /// queried.
+    DatasetWithinLedger(&'a GraphDb),
     /// A connection query, which builds its dataset from the query text.
     Connection,
     /// `Fluree::sparql_graph_source` over the ledger's state.
@@ -139,6 +145,28 @@ async fn run(fluree: &Fluree, ledger_id: &str, via: &Via<'_>, sparql: &str) -> J
         Via::View(view) => {
             let result = fluree
                 .query(view, sparql)
+                .await
+                .unwrap_or_else(|e| fail(&e));
+            result
+                .to_jsonld(&view.snapshot)
+                .unwrap_or_else(|e| fail(&e))
+        }
+        Via::Tracked(view) => {
+            view.query(fluree)
+                .sparql(sparql)
+                .execute_tracked()
+                .await
+                .unwrap_or_else(|e| fail(&e.error))
+                .result
+        }
+        Via::DatasetWithinLedger(view) => {
+            let dataset = fluree
+                .sparql_dataset_within_ledger(view, sparql)
+                .await
+                .unwrap_or_else(|e| fail(&e))
+                .unwrap_or_else(|| fail(&"no dataset clause"));
+            let result = fluree
+                .query_dataset(&dataset, sparql)
                 .await
                 .unwrap_or_else(|e| fail(&e));
             result
@@ -201,18 +229,32 @@ async fn check_routes(
                 route.ssns,
             ),
         ];
-        for (reader, sparql, want) in readers {
-            let result = run(fluree, ledger_id, &route.via, &sparql).await;
-            let got = if reader == "ssn count" {
-                first_integer(&result).unwrap_or(0) as usize
-            } else {
-                rows(&result).len()
-            };
-            if got != want {
-                wrong.push(format!(
-                    "{} / {reader}: {got}, want {want}\n    {sparql}\n    {result}",
-                    route.label
-                ));
+        // A `FROM` within a view is resolved on each entry's own path.
+        let vias = match route.via {
+            Via::View(view) if route.dataset.starts_with("FROM") => vec![
+                ("", route.via),
+                (" (tracked)", Via::Tracked(view)),
+                (
+                    " (dataset within the ledger)",
+                    Via::DatasetWithinLedger(view),
+                ),
+            ],
+            via => vec![("", via)],
+        };
+        for (reader, sparql, want) in &readers {
+            for (entry, via) in &vias {
+                let result = run(fluree, ledger_id, via, sparql).await;
+                let got = if *reader == "ssn count" {
+                    first_integer(&result).unwrap_or(0) as usize
+                } else {
+                    rows(&result).len()
+                };
+                if got != *want {
+                    wrong.push(format!(
+                        "{}{entry} / {reader}: {got}, want {want}\n    {sparql}\n    {result}",
+                        route.label
+                    ));
+                }
             }
         }
     }
