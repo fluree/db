@@ -468,6 +468,248 @@ async fn every_route_reads_a_dedicated_graph_under_a_request_policy() {
     every_route_reads_the_graph_under_its_own_policy(Placement::Dedicated, true).await;
 }
 
+/// The inverse of [`ledger_with_a_governed_graph`]: the default graph is
+/// governed apart, by `ex:HrPolicy`, and `OPEN` has no policy. One subject in
+/// each, with a name and an `ex:ssn`.
+async fn ledger_with_a_governed_default_graph(ledger_id: &str, placement: Placement) -> Fluree {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    let config_iri = format!("urn:fluree:{ledger_id}#config");
+    let indexing = match placement {
+        Placement::Pooled => "",
+        Placement::Dedicated => "f:indexingDefaults [ f:graphPlacement f:PlacementDedicated ] ;",
+    };
+    let trig = format!(
+        r#"
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        @prefix ex: <{EX}> .
+
+        ex:denySsn rdf:type f:AccessPolicy , ex:HrPolicy ;
+                   f:action f:view ;
+                   f:required true ;
+                   f:onProperty ex:ssn ;
+                   f:allow false .
+        ex:pub ex:name "Public" ; ex:ssn "000" .
+
+        GRAPH <{OPEN}> {{
+            ex:dave ex:name "Dave" ; ex:ssn "999" .
+        }}
+
+        GRAPH <{config_iri}> {{
+            <urn:config:main> rdf:type f:LedgerConfig ;
+                              {indexing}
+                              f:graphOverrides <urn:config:default> .
+            <urn:config:default> rdf:type f:GraphConfig ;
+                                 f:targetGraph f:defaultGraph ;
+                                 f:policyDefaults <urn:config:default-policy> .
+            <urn:config:default-policy> f:defaultAllow true ;
+                                        f:policyClass ex:HrPolicy .
+        }}
+    "#
+    );
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("seed graphs and config");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    fluree
+}
+
+/// A graph with no policy, on a ledger that governs its default graph apart,
+/// is read unfiltered on every route, as a view of it is: never under the
+/// default graph's policy, which a view of the ledger carries.
+async fn every_route_reads_an_ungoverned_graph_unfiltered(placement: Placement, request: bool) {
+    let ledger_id = match (placement, request) {
+        (Placement::Pooled, false) => "policy/graph-routes-inverse-pooled:main",
+        (Placement::Dedicated, false) => "policy/graph-routes-inverse-dedicated:main",
+        (Placement::Pooled, true) => "policy/graph-routes-inverse-pooled-request:main",
+        (Placement::Dedicated, true) => "policy/graph-routes-inverse-dedicated-request:main",
+    };
+    let fluree = ledger_with_a_governed_default_graph(ledger_id, placement).await;
+    let open_address = format!("{ledger_id}#{OPEN}");
+    let governed = |view: GraphDb| {
+        let fluree = &fluree;
+        async move {
+            if request {
+                let opts = GovernanceOptions {
+                    default_allow: Some(true),
+                    ..Default::default()
+                };
+                fluree.wrap_policy(view, &opts).await.expect("wrap policy")
+            } else {
+                fluree
+                    .wrap_policy_defaults(view)
+                    .await
+                    .expect("wrap defaults")
+            }
+        }
+    };
+    let ledger_view = governed(fluree.db(ledger_id).await.expect("ledger view")).await;
+    let open_view = governed(fluree.db(&open_address).await.expect("graph view")).await;
+
+    let mut routes = vec![
+        Route {
+            label: "a view of the graph",
+            via: Via::View(&open_view),
+            dataset: String::new(),
+            scope: no_scope(),
+            names: 1,
+            ssns: 1,
+        },
+        Route {
+            label: "the default graph on a view of the ledger",
+            via: Via::View(&ledger_view),
+            dataset: String::new(),
+            scope: no_scope(),
+            names: 1,
+            ssns: 0,
+        },
+        Route {
+            label: "GRAPH <iri> on a view of the ledger",
+            via: Via::View(&ledger_view),
+            dataset: String::new(),
+            scope: graph_scope(format!("<{OPEN}>")),
+            names: 1,
+            ssns: 1,
+        },
+        Route {
+            label: "GRAPH ?g on a view of the ledger",
+            via: Via::View(&ledger_view),
+            dataset: String::new(),
+            scope: graph_scope("?g".to_string()),
+            names: 1,
+            ssns: 1,
+        },
+        Route {
+            label: "the union default graph on a view of the ledger",
+            via: Via::View(&ledger_view),
+            dataset: "# PRAGMA union-default-graph: true".to_string(),
+            scope: no_scope(),
+            names: 2,
+            ssns: 1,
+        },
+        Route {
+            label: "GRAPH <iri> beside the union default graph",
+            via: Via::View(&ledger_view),
+            dataset: "# PRAGMA union-default-graph: true".to_string(),
+            scope: graph_scope(format!("<{OPEN}>")),
+            names: 1,
+            ssns: 1,
+        },
+        Route {
+            label: "FROM <graph> on a view of the ledger",
+            via: Via::View(&ledger_view),
+            dataset: format!("FROM <{OPEN}>"),
+            scope: no_scope(),
+            names: 1,
+            ssns: 1,
+        },
+        Route {
+            label: "FROM NAMED <graph> on a view of the ledger",
+            via: Via::View(&ledger_view),
+            dataset: format!("FROM NAMED <{OPEN}>"),
+            scope: graph_scope(format!("<{OPEN}>")),
+            names: 1,
+            ssns: 1,
+        },
+        Route {
+            label: "FROM <ledger> FROM NAMED <graph> on a view of the ledger",
+            via: Via::View(&ledger_view),
+            dataset: format!("FROM <{ledger_id}> FROM NAMED <{OPEN}>"),
+            scope: graph_scope(format!("<{OPEN}>")),
+            names: 1,
+            ssns: 1,
+        },
+        Route {
+            label: "FROM <ledger> FROM <graph> on a view of the ledger",
+            via: Via::View(&ledger_view),
+            dataset: format!("FROM <{ledger_id}> FROM <{OPEN}>"),
+            scope: no_scope(),
+            names: 2,
+            ssns: 1,
+        },
+    ];
+    if !request {
+        routes.extend([
+            Route {
+                label: "a connection query FROM the graph",
+                via: Via::Connection,
+                dataset: format!("FROM <{open_address}>"),
+                scope: no_scope(),
+                names: 1,
+                ssns: 1,
+            },
+            Route {
+                label: "a connection query FROM <ledger> FROM NAMED the graph",
+                via: Via::Connection,
+                dataset: format!("FROM <{ledger_id}> FROM NAMED <{open_address}>"),
+                scope: graph_scope(format!("<{open_address}>")),
+                names: 1,
+                ssns: 1,
+            },
+            Route {
+                label: "a connection query FROM <ledger> FROM the graph",
+                via: Via::Connection,
+                dataset: format!("FROM <{ledger_id}> FROM <{open_address}>"),
+                scope: no_scope(),
+                names: 2,
+                ssns: 1,
+            },
+            Route {
+                label: "GRAPH <iri> on the raw graph-source entry point",
+                via: Via::RawEntry,
+                dataset: String::new(),
+                scope: graph_scope(format!("<{OPEN}>")),
+                names: 1,
+                ssns: 1,
+            },
+            Route {
+                label: "GRAPH ?g on the raw graph-source entry point",
+                via: Via::RawEntry,
+                dataset: String::new(),
+                scope: graph_scope("?g".to_string()),
+                names: 1,
+                ssns: 1,
+            },
+        ]);
+    }
+
+    let mut wrong = Vec::new();
+    check_routes(&fluree, ledger_id, &routes, &mut wrong).await;
+    assert!(
+        wrong.is_empty(),
+        "{placement:?}, request policy {request}: {} cells differ from a view of the graph\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_route_reads_an_ungoverned_pooled_graph_unfiltered() {
+    every_route_reads_an_ungoverned_graph_unfiltered(Placement::Pooled, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_route_reads_an_ungoverned_dedicated_graph_unfiltered() {
+    every_route_reads_an_ungoverned_graph_unfiltered(Placement::Dedicated, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_route_reads_an_ungoverned_pooled_graph_unfiltered_under_a_request_policy() {
+    every_route_reads_an_ungoverned_graph_unfiltered(Placement::Pooled, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_route_reads_an_ungoverned_dedicated_graph_unfiltered_under_a_request_policy() {
+    every_route_reads_an_ungoverned_graph_unfiltered(Placement::Dedicated, true).await;
+}
+
 /// A view of the ledger carries no policy of its own, but a query on it can
 /// read the governed graph, so it is a query under a view policy: what only
 /// an unrestricted caller may ask for is refused as it is on a view of the
