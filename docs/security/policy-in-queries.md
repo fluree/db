@@ -288,7 +288,7 @@ Commit subjects in a ledger's [`#txn-meta` graph](../query/datasets.md#ledger-na
 
 This shows each commit's `t`, time, address and parent commit, and nothing else. Who committed (`f:identity`, `f:author`), the commit message, and any metadata a transaction attached stay hidden unless a policy grants those properties too. The grant covers these properties in every graph, which matters only if your own data uses them.
 
-Don't open `#txn-meta` with an untargeted allow (`f:action f:view`, `f:allow true`, and no `f:onClass`, `f:onProperty` or `f:onSubject`). An untargeted policy applies to every flake in every graph, so it opens the whole ledger, not only its commit metadata: every subject the class grants leave out becomes visible. Only required policies still hold.
+Don't open `#txn-meta` with an untargeted allow (`f:action f:view`, `f:allow true`, and no `f:onClass`, `f:onProperty` or `f:onSubject`). An untargeted policy applies to every flake in every graph it governs, so it opens those graphs, not only the commit metadata: every subject the class grants leave out becomes visible. Only required policies still hold.
 
 ## Graph sources (Iceberg / SQL)
 
