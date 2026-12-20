@@ -624,7 +624,7 @@ impl std::fmt::Debug for DataSetDb {
 /// graph is enforced and denies, since a single readable graph is enough for
 /// the request to return data. Order-independent by construction: `any` is an
 /// OR and `all` an AND over the same pass.
-fn aggregate_policy_enforcement(
+pub(crate) fn aggregate_policy_enforcement(
     states: impl IntoIterator<Item = Option<fluree_db_core::PolicyEnforcement>>,
 ) -> Option<fluree_db_core::PolicyEnforcement> {
     let (any_enforced, all_deny) = states.into_iter().fold(
