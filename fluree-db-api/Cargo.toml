@@ -92,6 +92,7 @@ fluree-search-protocol = { path = "../fluree-search-protocol" }
 fluree-graph-ir = { path = "../fluree-graph-ir" }
 fluree-graph-format = { path = "../fluree-graph-format" }
 fluree-graph-turtle = { path = "../fluree-graph-turtle" }
+fluree-graph-rdfxml = { path = "../fluree-graph-rdfxml" }
 flate2 = { workspace = true }
 zstd = { workspace = true }
 fluree-db-credential = { path = "../fluree-db-credential", optional = true }
@@ -282,6 +283,13 @@ required-features = ["iceberg", "native"]
 [[test]]
 name = "it_r2rml_class_policy"
 path = "tests/it_r2rml_class_policy.rs"
+required-features = ["iceberg", "native"]
+
+# An IRI constant on a templated object answers as the plan that pushes nothing
+# does. Own binary: it sets FLUREE_ICEBERG_LOCAL_ROOTS and reads scan spans.
+[[test]]
+name = "it_r2rml_iri_constant"
+path = "tests/it_r2rml_iri_constant.rs"
 required-features = ["iceberg", "native"]
 
 # Patterns over tables whose rows mint the same triple more than once answer

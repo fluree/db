@@ -13,8 +13,10 @@ use std::collections::HashMap;
 use anyhow::{bail, Context, Result};
 use fluree_graph_ir::{Dataset as IrDataset, Graph as IrGraph, GraphCollectorSink, Term as IrTerm};
 use fluree_graph_turtle::parse as parse_turtle;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 
 use crate::files::read_file_to_string;
 use crate::vocab::{rdf, rs};
@@ -95,7 +97,7 @@ pub fn parse_expected_results(url: &str) -> Result<SparqlResults> {
     } else if url.ends_with(".ttl") {
         parse_ttl_result(&content, url).with_context(|| format!("Parsing .ttl: {url}"))
     } else if url.ends_with(".rdf") {
-        parse_rdf_dawg_result_set(&content)
+        parse_rdf_dawg_result_set(&content, url)
             .with_context(|| format!("Parsing .rdf DAWG result set: {url}"))
     } else if url.ends_with(".csv") {
         parse_csv_results(&content).with_context(|| format!("Parsing .csv: {url}"))
@@ -397,6 +399,14 @@ fn unescape_turtle_string(s: &str) -> String {
 // SPARQL Results XML (.srx) parser
 // ---------------------------------------------------------------------------
 
+/// An attribute's value with its references resolved, or as written when it
+/// holds one this file does not declare.
+fn attr_text(attr: &Attribute<'_>) -> String {
+    attr.normalized_value(XmlVersion::Implicit1_0)
+        .map(|v| v.into_owned())
+        .unwrap_or_else(|_| attr.value.to_string())
+}
+
 /// Parse SPARQL Results XML format.
 ///
 /// Handles both SELECT results (`<results>` with `<result>` children)
@@ -448,7 +458,7 @@ pub fn parse_srx(xml: &str) -> Result<SparqlResults> {
     /// so its completion must never wait for one). Returns `Some` when the
     /// element terminates parsing (`<boolean>`).
     fn complete_element(
-        local_name: &[u8],
+        local_name: &str,
         text_buf: &str,
         solutions: &mut Vec<HashMap<String, RdfTerm>>,
         current_binding_name: &mut Option<String>,
@@ -457,29 +467,29 @@ pub fn parse_srx(xml: &str) -> Result<SparqlResults> {
         frames: &mut Vec<TripleFrame>,
     ) -> Option<SparqlResults> {
         match local_name {
-            b"result" => {
+            "result" => {
                 if let Some(solution) = current_solution.take() {
                     solutions.push(solution);
                 }
             }
-            b"binding" => {
+            "binding" => {
                 *current_binding_name = None;
             }
-            b"uri" => {
+            "uri" => {
                 if let Some(TermKind::Uri) = current_term {
                     let term = RdfTerm::Iri(text_buf.to_string());
                     place(term, frames, current_binding_name, current_solution);
                 }
                 *current_term = None;
             }
-            b"bnode" => {
+            "bnode" => {
                 if let Some(TermKind::Bnode) = current_term {
                     let term = RdfTerm::BlankNode(text_buf.to_string());
                     place(term, frames, current_binding_name, current_solution);
                 }
                 *current_term = None;
             }
-            b"literal" => {
+            "literal" => {
                 if let Some(TermKind::Literal { datatype, language }) = current_term.clone() {
                     let term = RdfTerm::Literal {
                         value: text_buf.to_string(),
@@ -490,7 +500,7 @@ pub fn parse_srx(xml: &str) -> Result<SparqlResults> {
                 }
                 *current_term = None;
             }
-            b"triple" => {
+            "triple" => {
                 if let Some(TripleFrame {
                     parts: [Some(subject), Some(predicate), Some(object)],
                     ..
@@ -504,7 +514,7 @@ pub fn parse_srx(xml: &str) -> Result<SparqlResults> {
                     place(term, frames, current_binding_name, current_solution);
                 }
             }
-            b"boolean" => {
+            "boolean" => {
                 let val = text_buf.trim();
                 return Some(SparqlResults::Boolean(val == "true" || val == "1"));
             }
@@ -524,65 +534,63 @@ pub fn parse_srx(xml: &str) -> Result<SparqlResults> {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let local_name = e.local_name();
                 match local_name.as_ref() {
-                    b"variable" => {
+                    "variable" => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"name" {
-                                let name = String::from_utf8_lossy(&attr.value).to_string();
+                            if attr.key.local_name().as_ref() == "name" {
+                                let name = attr_text(&attr);
                                 variables.push(name);
                             }
                         }
                     }
-                    b"result" => {
+                    "result" => {
                         current_solution = Some(HashMap::new());
                     }
-                    b"binding" => {
+                    "binding" => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"name" {
-                                current_binding_name =
-                                    Some(String::from_utf8_lossy(&attr.value).to_string());
+                            if attr.key.local_name().as_ref() == "name" {
+                                current_binding_name = Some(attr_text(&attr));
                             }
                         }
                         text_buf.clear();
                     }
-                    b"uri" => {
+                    "uri" => {
                         current_term = Some(TermKind::Uri);
                         text_buf.clear();
                     }
-                    b"bnode" => {
+                    "bnode" => {
                         current_term = Some(TermKind::Bnode);
                         text_buf.clear();
                     }
-                    b"literal" => {
+                    "literal" => {
                         let mut datatype = None;
                         let mut language = None;
                         for attr in e.attributes().flatten() {
                             let key = attr.key.local_name();
-                            if key.as_ref() == b"datatype" {
-                                datatype = Some(String::from_utf8_lossy(&attr.value).to_string());
-                            } else if key.as_ref() == b"lang" {
-                                language = Some(String::from_utf8_lossy(&attr.value).to_string());
+                            if key.as_ref() == "datatype" {
+                                datatype = Some(attr_text(&attr));
+                            } else if key.as_ref() == "lang" {
+                                language = Some(attr_text(&attr));
                             }
                         }
                         // Also check for xml:lang
                         for attr in e.attributes().flatten() {
-                            let key_bytes = attr.key.0;
-                            if key_bytes == b"xml:lang" {
-                                language = Some(String::from_utf8_lossy(&attr.value).to_string());
+                            if attr.key.as_ref() == "xml:lang" {
+                                language = Some(attr_text(&attr));
                             }
                         }
                         current_term = Some(TermKind::Literal { datatype, language });
                         text_buf.clear();
                     }
-                    b"boolean" => {
+                    "boolean" => {
                         in_boolean = true;
                         text_buf.clear();
                     }
-                    b"triple" => frames.push(TripleFrame::default()),
-                    slot @ (b"subject" | b"predicate" | b"object") => {
+                    "triple" => frames.push(TripleFrame::default()),
+                    slot @ ("subject" | "predicate" | "object") => {
                         if let Some(frame) = frames.last_mut() {
                             frame.slot = match slot {
-                                b"subject" => 0,
-                                b"predicate" => 1,
+                                "subject" => 0,
+                                "predicate" => 1,
                                 _ => 2,
                             };
                         }
@@ -620,10 +628,21 @@ pub fn parse_srx(xml: &str) -> Result<SparqlResults> {
                 }
             }
             Ok(Event::Text(ref e)) if current_term.is_some() || in_boolean => {
-                text_buf.push_str(
-                    &e.unescape()
-                        .context("Failed to unescape XML text content")?,
-                );
+                text_buf.push_str(&e.xml10_content());
+            }
+            Ok(Event::CData(ref e)) if current_term.is_some() || in_boolean => {
+                text_buf.push_str(&e.xml10_content());
+            }
+            // References in text (`&amp;`, `&#x41;`) arrive as their own
+            // events; without this arm a literal would lose them.
+            Ok(Event::GeneralRef(ref r)) if current_term.is_some() || in_boolean => {
+                match r.resolve_char_ref() {
+                    Ok(Some(c)) => text_buf.push(c),
+                    _ => match resolve_predefined_entity(r) {
+                        Some(text) => text_buf.push_str(text),
+                        None => bail!("undeclared entity '&{};'", &**r),
+                    },
+                }
             }
             Ok(Event::Eof) => break,
             Err(e) => bail!("XML parse error: {e}"),
@@ -1027,195 +1046,21 @@ fn parse_dawg_result_set_from_graph(graph: &IrGraph) -> Result<SparqlResults> {
 }
 
 // ---------------------------------------------------------------------------
-// RDF/XML DAWG Result Set parser (.rdf files)
+// RDF/XML DAWG Result Set (.rdf files)
 // ---------------------------------------------------------------------------
 
 /// Parse an RDF/XML DAWG Result Set file into [`SparqlResults`].
 ///
-/// Used for `.rdf` files in SPARQL 1.0 test suites (primarily `sort/`).
-/// These encode SELECT results using the DAWG Result Set vocabulary in
-/// RDF/XML format. This is a purpose-built parser for this constrained
-/// format, not a general RDF/XML parser.
-fn parse_rdf_dawg_result_set(content: &str) -> Result<SparqlResults> {
-    let mut reader = Reader::from_str(content);
-
-    let mut variables: Vec<String> = Vec::new();
-    let mut solutions: Vec<HashMap<String, RdfTerm>> = Vec::new();
-    let mut current_solution: Option<HashMap<String, RdfTerm>> = None;
-    let mut current_var_name: Option<String> = None;
-    let mut current_value: Option<RdfTerm> = None;
-
-    #[derive(Clone, Debug)]
-    enum State {
-        Root,
-        ResultSet,
-        ResultVariable,
-        Solution,
-        Binding,
-        BindingVariable,
-        BindingValue { datatype: Option<String> },
-        Boolean,
-        Ignored,
-    }
-
-    /// Complete a finished element state — popped off the stack on a real
-    /// `Event::End`, or applied directly for a self-closing `Event::Empty`
-    /// (which emits NO matching End event and therefore must never be pushed
-    /// onto the state stack: pushing it skews every subsequent pop, which is
-    /// how bound solutions after a `<rs:value rdf:resource=…/>` used to get
-    /// dropped while the unbound-variable solution before it survived).
-    /// Returns `Some` when the element terminates parsing (`<rs:boolean>`).
-    fn complete_state(
-        state: State,
-        text_buf: &str,
-        variables: &mut Vec<String>,
-        solutions: &mut Vec<HashMap<String, RdfTerm>>,
-        current_solution: &mut Option<HashMap<String, RdfTerm>>,
-        current_var_name: &mut Option<String>,
-        current_value: &mut Option<RdfTerm>,
-    ) -> Option<SparqlResults> {
-        match state {
-            State::ResultVariable => {
-                let var = text_buf.trim().to_string();
-                if !var.is_empty() {
-                    variables.push(var);
-                }
-            }
-            State::Boolean => {
-                let val = text_buf.trim();
-                return Some(SparqlResults::Boolean(val == "true" || val == "1"));
-            }
-            State::Solution => {
-                if let Some(sol) = current_solution.take() {
-                    solutions.push(sol);
-                }
-            }
-            State::Binding => {
-                if let (Some(name), Some(term)) = (current_var_name.take(), current_value.take()) {
-                    if let Some(sol) = current_solution.as_mut() {
-                        sol.insert(name, term);
-                    }
-                }
-            }
-            State::BindingVariable => {
-                *current_var_name = Some(text_buf.trim().to_string());
-            }
-            // Only set if not already set by an rdf:resource/rdf:nodeID attribute
-            State::BindingValue { datatype } if current_value.is_none() => {
-                let val = text_buf.trim().to_string();
-                if !val.is_empty() {
-                    *current_value = Some(RdfTerm::Literal {
-                        value: val,
-                        datatype,
-                        language: None,
-                    });
-                }
-            }
-            _ => {}
-        }
-        None
-    }
-
-    let mut state_stack: Vec<State> = vec![State::Root];
-    let mut text_buf = String::new();
-
-    loop {
-        let event = reader.read_event();
-        match event {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                let local_name = e.local_name();
-                let local = std::str::from_utf8(local_name.as_ref()).unwrap_or("");
-                text_buf.clear();
-
-                let new_state = match (state_stack.last().unwrap_or(&State::Root), local) {
-                    (State::Root, "ResultSet") => State::ResultSet,
-                    (State::Root, _) => State::Root, // stay in Root for rdf:RDF wrapper
-                    (State::ResultSet, "resultVariable") => State::ResultVariable,
-                    (State::ResultSet, "solution") => {
-                        current_solution = Some(HashMap::new());
-                        State::Solution
-                    }
-                    (State::ResultSet, "boolean") => State::Boolean,
-                    (State::Solution, "binding") => {
-                        current_var_name = None;
-                        current_value = None;
-                        State::Binding
-                    }
-                    (State::Binding, "variable") => State::BindingVariable,
-                    (State::Binding, "value") => {
-                        // Term-as-attribute forms: rdf:resource carries an IRI
-                        // value, rdf:nodeID a blank-node label (both typically
-                        // appear on self-closing elements).
-                        for attr in e.attributes().flatten() {
-                            let key = std::str::from_utf8(attr.key.0).unwrap_or("");
-                            if key == "rdf:resource" || key.ends_with(":resource") {
-                                let iri = String::from_utf8_lossy(&attr.value).to_string();
-                                current_value = Some(RdfTerm::Iri(iri));
-                            } else if key == "rdf:nodeID" || key.ends_with(":nodeID") {
-                                let label = String::from_utf8_lossy(&attr.value).to_string();
-                                current_value = Some(RdfTerm::BlankNode(label));
-                            }
-                        }
-                        let datatype = e.attributes().flatten().find_map(|attr| {
-                            let key = std::str::from_utf8(attr.key.0).unwrap_or("");
-                            if key == "rdf:datatype" || key.ends_with(":datatype") {
-                                Some(String::from_utf8_lossy(&attr.value).to_string())
-                            } else {
-                                None
-                            }
-                        });
-                        State::BindingValue { datatype }
-                    }
-                    _ => State::Ignored,
-                };
-
-                if matches!(&event, Ok(Event::Empty(_))) {
-                    // Self-closing element: complete it immediately instead of
-                    // pushing expectation state that no End event will pop.
-                    if let Some(result) = complete_state(
-                        new_state,
-                        &text_buf,
-                        &mut variables,
-                        &mut solutions,
-                        &mut current_solution,
-                        &mut current_var_name,
-                        &mut current_value,
-                    ) {
-                        return Ok(result);
-                    }
-                } else {
-                    state_stack.push(new_state);
-                }
-            }
-            Ok(Event::End(_)) => {
-                let finished_state = state_stack.pop().unwrap_or(State::Root);
-                if let Some(result) = complete_state(
-                    finished_state,
-                    &text_buf,
-                    &mut variables,
-                    &mut solutions,
-                    &mut current_solution,
-                    &mut current_var_name,
-                    &mut current_value,
-                ) {
-                    return Ok(result);
-                }
-            }
-            Ok(Event::Text(ref e)) => {
-                if let Ok(unescaped) = e.unescape() {
-                    text_buf.push_str(&unescaped);
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => bail!("RDF/XML parse error: {e}"),
-            _ => {}
-        }
-    }
-
-    Ok(SparqlResults::Solutions {
-        variables,
-        solutions,
-    })
+/// Used for `.rdf` files in SPARQL 1.0 test suites (primarily `sort/`). The
+/// file is read with the production RDF/XML reader and its result-set
+/// vocabulary interpreted as a `.ttl` result set's is, so the two encodings
+/// of one result cannot drift apart.
+fn parse_rdf_dawg_result_set(content: &str, base: &str) -> Result<SparqlResults> {
+    let mut sink = GraphCollectorSink::new();
+    let options = fluree_graph_rdfxml::RdfXmlOptions::new().with_base(base);
+    fluree_graph_rdfxml::parse_with_options(content, &mut sink, &options)
+        .context("RDF/XML parse error")?;
+    parse_dawg_result_set_from_graph(&sink.into_graph())
 }
 
 /// Convert a `fluree_graph_ir::Term` to our local [`RdfTerm`].
@@ -1932,7 +1777,7 @@ ex:bob ex:name "Bob" .
     </rs:solution>
   </rs:ResultSet>
 </rdf:RDF>"#;
-        let result = parse_rdf_dawg_result_set(xml).unwrap();
+        let result = parse_rdf_dawg_result_set(xml, "http://example.org/").unwrap();
         match result {
             SparqlResults::Solutions {
                 variables,
@@ -1953,6 +1798,30 @@ ex:bob ex:name "Bob" .
         }
     }
 
+    /// quick-xml 0.41+ hands text references to the reader as their own
+    /// events; a literal must keep them.
+    #[test]
+    fn srx_literal_keeps_its_references() {
+        let xml = r#"<?xml version="1.0"?>
+<sparql xmlns="http://www.w3.org/2005/sparql-results#">
+  <head><variable name="v"/></head>
+  <results>
+    <result><binding name="v"><literal xml:lang="en">a &amp; b &#x41;&lt;</literal></binding></result>
+  </results>
+</sparql>"#;
+        let SparqlResults::Solutions { solutions, .. } = parse_srx(xml).unwrap() else {
+            panic!("expected solutions");
+        };
+        assert_eq!(
+            solutions[0]["v"],
+            RdfTerm::Literal {
+                value: "a & b A<".into(),
+                datatype: None,
+                language: Some("en".into()),
+            }
+        );
+    }
+
     #[test]
     fn test_parse_rdf_dawg_iri_values() {
         let xml = r#"<?xml version="1.0"?>
@@ -1968,7 +1837,7 @@ ex:bob ex:name "Bob" .
     </rs:solution>
   </rs:ResultSet>
 </rdf:RDF>"#;
-        let result = parse_rdf_dawg_result_set(xml).unwrap();
+        let result = parse_rdf_dawg_result_set(xml, "http://example.org/").unwrap();
         match result {
             SparqlResults::Solutions { solutions, .. } => {
                 assert_eq!(solutions.len(), 1);
@@ -2026,7 +1895,7 @@ ex:bob ex:name "Bob" .
     </rs:solution>
   </rs:ResultSet>
 </rdf:RDF>"#;
-        let result = parse_rdf_dawg_result_set(xml).unwrap();
+        let result = parse_rdf_dawg_result_set(xml, "http://example.org/").unwrap();
         match result {
             SparqlResults::Solutions {
                 variables,
@@ -2092,7 +1961,7 @@ ex:bob ex:name "Bob" .
     </rs:solution>
   </rs:ResultSet>
 </rdf:RDF>"#;
-        let result = parse_rdf_dawg_result_set(xml).unwrap();
+        let result = parse_rdf_dawg_result_set(xml, "http://example.org/").unwrap();
         match result {
             SparqlResults::Solutions { solutions, .. } => {
                 assert_eq!(solutions.len(), 2);

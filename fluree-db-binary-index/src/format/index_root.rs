@@ -411,6 +411,15 @@ pub fn decode_list_meta_flags(flags_ext: u8, tracked_bit: u8, has_bit: u8) -> Op
 }
 
 impl IndexRoot {
+    /// Whether this index holds data in named graph `g_id`: in branches of
+    /// its own or as a member of the pooled tree. A reserved graph no commit
+    /// wrote to (the config graph of a ledger never configured) holds none,
+    /// though `graph_iris` names it.
+    pub fn holds_named_graph(&self, g_id: GraphId) -> bool {
+        self.named_graphs.iter().any(|g| g.g_id == g_id)
+            || self.pool.as_ref().is_some_and(|p| p.contains(g_id))
+    }
+
     /// Build the `o_type_table` from custom datatype IRIs and language tags.
     ///
     /// Includes all built-in OType constants plus customer-defined and
@@ -2790,6 +2799,20 @@ mod tests {
             fluree_db_core::DecimalEncoding::ArenaOnly
         );
         assert_eq!(decoded.index_t, minimal_root_v6().index_t);
+    }
+
+    /// A full rebuild takes the namespaces no commit defines from the
+    /// previous root, and on a ledger restored from an earlier release that
+    /// root is `main`'s: its namespace table decodes whole.
+    #[test]
+    fn fir6_reads_a_main_roots_namespace_table() {
+        let mut root = minimal_root_v6();
+        root.namespace_codes
+            .insert(13, "http://example.org/id/".to_string());
+        root.namespace_codes
+            .insert(14, "http://example.org/vocab#".to_string());
+        let decoded = IndexRoot::decode(&root.encode_main_layout()).unwrap();
+        assert_eq!(decoded.namespace_codes, root.namespace_codes);
     }
 
     #[test]

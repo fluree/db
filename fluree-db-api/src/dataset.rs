@@ -821,6 +821,11 @@ pub(crate) fn names_history_range(body: &serde_json::Map<String, JsonValue>) -> 
 /// - `policy-values`
 /// - `default-allow`
 ///
+/// The IRIs among them are read as written: the request's `@context` does not
+/// apply to `opts`. A host installs the identity and classes it has verified
+/// in the same `opts`, and they must mean what it wrote whatever else the
+/// request says.
+///
 /// Tracking-related opts keys (`meta`, `max-fuel`) live on a separate
 /// [`TrackingOptions`] path; they are parsed and propagated by the
 /// transaction route, not by this type.

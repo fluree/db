@@ -449,7 +449,8 @@ impl ExplainScope<'_> {
         if !self.reads_union(requested_union) {
             return None;
         }
-        self.union_view.map(crate::view::union_default_graph_of)
+        self.union_view
+            .map(|view| crate::view::union_default_graph_of(view, None))
     }
 }
 

@@ -57,6 +57,11 @@
 - `sets.customers_us`, `sets.customers_eu`: two tables, each keyed by `id`,
   minting customers with one template; customer 7 has a row in each, so a
   same-subject star over the two pairs each name with each city.
+- `sets.keys`: template key columns of every type, for IRI constants on
+  templated objects, in two files: `id` (the subject's only column) repeats, so
+  a star over it pairs values across rows, and `text` holds the characters an
+  IRI template escapes or does not (separators, `%`, spaces, non-ASCII, digits
+  with a leading zero, two spellings that differ only by case).
 - `silver.tombstones`: two snapshots for a materialize with a delete
   convention and no ordering column. The first is a large file of 200,000
   live revisions of subjects 1..=10 (`op` = "u"); the second a one-row file
@@ -533,6 +538,70 @@ for table_name, rows in [
     }, schema=regional_schema))
     regional = catalog.load_table(table_name)
     print(table_name, "table_location:", regional.location())
+
+# ---------------------------------------------------------------------------
+# sets.keys: values that stress reversing an IRI template into column filters.
+# ---------------------------------------------------------------------------
+# A constant IRI reversed through `.../{column}` gives the raw text of the
+# column, typed against the column: "042" reads as 42 in an integer column, and
+# no row mints it. Extremes and values outside i64 (`dec0`) must not wrap or
+# drop rows. Each `id` is in two rows or more, so `?s ex:a <const> ; ex:b ?o`
+# must pair a row holding the constant with the values of the subject's others.
+# `seq` numbers the rows, so each file holds its own range of it.
+keys_schema = pa.schema([
+    pa.field("id", pa.int64()),
+    pa.field("seq", pa.int64()),
+    pa.field("i32", pa.int32()),
+    pa.field("i64", pa.int64()),
+    pa.field("dec0", pa.decimal128(20, 0)),
+    pa.field("dec2", pa.decimal128(10, 2)),
+    pa.field("f64", pa.float64()),
+    pa.field("flag", pa.bool_()),
+    pa.field("day", pa.date32()),
+    pa.field("ts", pa.timestamp("us")),
+    pa.field("text", pa.string()),
+    pa.field("c", pa.string()),
+    pa.field("a", pa.int64()),
+    pa.field("label", pa.string()),
+])
+keys_text = [
+    "plain", "a/b", "a%2Fb", "a b", "\u00e9", "", "100%", "a+b", "A", "a", "01",
+    "1", "x-y", "x", "#frag", "q?x=1", "{brace}", '"quote"', "back\\slash",
+    "\u65e5\u672c", " lead", "trail ", "%", "%41", ":colon@at", "'apostrophe'",
+    "a&b=c;d", "<lt>", "a//b", "e\u0301", "42", None,
+]
+keys_ints = [
+    0, 1, -1, 42, 4242, 10, -42, 7, 100, 9007199254740993, 2**63 - 1, -(2**63),
+    2147483647, -2147483648, 2147483648, None,
+]
+keys_decs = ["0", "1", "-1", "42", "4242", "10", "12345678901234567890", "9223372036854775808"]
+keys_dec2 = ["1.00", "1.50", "-0.05", "42.00", "0.00", "42.10", "99999999.99", "-1.00"]
+keys_pairs = [("x", 1), ("x-y", 1), ("a/b", 42), ("7", 42), ("x", -1), ("", 0), ("a", 11), ("a1", 1)]
+keys_rows = []
+for i, text in enumerate(keys_text):
+    n = keys_ints[i % len(keys_ints)]
+    c, a = keys_pairs[i % len(keys_pairs)]
+    keys_rows.append({
+        "id": None if i == 13 else i % 11,
+        "seq": i,
+        "i32": n if n is not None and -(2**31) <= n < 2**31 else None,
+        "i64": n,
+        "dec0": None if i == 21 else Decimal(keys_decs[i % len(keys_decs)]),
+        "dec2": Decimal(keys_dec2[i % len(keys_dec2)]),
+        "f64": float(i) if i % 3 else i + 0.5,
+        "flag": None if i == 9 else i % 2 == 0,
+        "day": date(2024, 1, 1 + i % 5),
+        "ts": datetime(2024, 1, 1, i % 4, 0, 0, i % 2),
+        "text": text,
+        "c": None if i == 17 else c,
+        "a": a,
+        "label": f"l{i % 5}",
+    })
+keys = catalog.create_table("sets.keys", schema=keys_schema)
+keys.append(pa.Table.from_pylist(keys_rows[:16], schema=keys_schema))
+keys.append(pa.Table.from_pylist(keys_rows[16:], schema=keys_schema))
+keys = catalog.load_table("sets.keys")
+print("sets.keys table_location:", keys.location())
 
 # ---------------------------------------------------------------------------
 # silver.customers_history + silver.orders: a filtered logical table and a

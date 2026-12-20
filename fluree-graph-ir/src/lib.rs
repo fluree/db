@@ -54,7 +54,8 @@ pub use graph::{Graph, Reification};
 pub use json_canonical::{canonicalize_json, canonicalize_json_value};
 pub use json_number::{json_integer, JsonNumber};
 pub use sink::{
-    GraphCollectorSink, GraphSink, OrderedDataset, SinkError, SinkResult, StatementPosition, TermId,
+    CollectionStyle, GraphCollectorSink, GraphSink, OrderedDataset, SinkError, SinkResult,
+    StatementPosition, TermId,
 };
 pub use term::{BlankId, LiteralValue, Term};
 pub use triple::Triple;

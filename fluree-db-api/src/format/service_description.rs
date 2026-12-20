@@ -3,9 +3,9 @@
 //! draft's versioned languages).
 
 use super::config::{FormatterConfig, OutputFormat};
-use super::{rdf_xml, FormatError, Result};
+use super::{FormatError, Result};
 use fluree_graph_format::{
-    format_jsonld, format_ntriples, format_turtle, JsonLdFormatConfig, PrefixMap,
+    format_jsonld, format_ntriples, format_rdf_xml, format_turtle, JsonLdFormatConfig, PrefixMap,
 };
 use fluree_graph_ir::{Graph, Term};
 
@@ -82,6 +82,12 @@ pub fn sparql_service_description(
     );
     graph.canonicalize();
 
+    // The prefixes every graph format that declares any writes under.
+    let prefixes = PrefixMap::from_context(&serde_json::json!({
+        "sd": SD,
+        "formats": FORMATS,
+        "sparql": SPARQL
+    }));
     match config.format {
         OutputFormat::JsonLd => {
             let json = format_jsonld(&graph, &JsonLdFormatConfig::new())
@@ -89,17 +95,13 @@ pub fn sparql_service_description(
             Ok(serde_json::to_string(&json)?)
         }
         OutputFormat::Turtle => {
-            let prefixes = PrefixMap::from_context(&serde_json::json!({
-                "sd": SD,
-                "formats": FORMATS,
-                "sparql": SPARQL
-            }));
             format_turtle(&graph, &prefixes).map_err(|e| FormatError::InvalidBinding(e.to_string()))
         }
         OutputFormat::NTriples => {
             format_ntriples(&graph).map_err(|e| FormatError::InvalidBinding(e.to_string()))
         }
-        OutputFormat::RdfXml => rdf_xml::format_graph(&graph),
+        OutputFormat::RdfXml => format_rdf_xml(&graph, &prefixes)
+            .map_err(|e| FormatError::InvalidBinding(e.to_string())),
         other => Err(FormatError::InvalidBinding(format!(
             "a service description is an RDF graph; {other:?} is not a graph format"
         ))),
@@ -130,6 +132,11 @@ mod tests {
         ] {
             let doc = sparql_service_description(endpoint, false, &config).unwrap();
             assert!(doc.contains(endpoint), "{:?}\n{doc}", config.format);
+            // Every format that declares prefixes declares the same ones.
+            if config.format != OutputFormat::JsonLd {
+                assert!(doc.contains(SD), "{:?}\n{doc}", config.format);
+                assert!(!doc.contains("ns0"), "{:?}\n{doc}", config.format);
+            }
         }
     }
 
