@@ -933,7 +933,9 @@ impl<S> TieredStorage<S> {
     }
 }
 
-fn tier_routes_to_commit(address: &str) -> bool {
+/// Whether a [`TieredStorage`] keeps `address` (or a bare storage key) in its
+/// commit tier.
+pub fn tier_routes_to_commit(address: &str) -> bool {
     // Extract the path portion after :// if present (fluree:*://path)
     let path = address.split("://").nth(1).unwrap_or(address);
 

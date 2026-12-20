@@ -1,0 +1,334 @@
+//! What a checkpoint reaches: per branch, the namespaces its objects are
+//! found in and the roots a backup copies from.
+//!
+//! A branch is keyed `name:branch`, and a soft-dropped ledger's branch
+//! `name:branch@instance`, so a dropped ledger and a live ledger of the same
+//! name stay apart.
+
+use fluree_db_consensus::raft::state_machine::RefKey;
+use fluree_db_consensus::raft::state_machine::{CanonicalValue, NameServiceCheckpoint, RefEntry};
+use fluree_db_core::reasoning_index::{HeadPointer, ReasoningIndexes};
+use fluree_db_core::{ContentId, ContentKind, LedgerId, StorageNamespace, StorageRoot};
+use fluree_db_nameservice::{ConfigValue, DroppedLedger, GraphSourceRecord, NameBinding, NsRecord};
+use std::collections::{BTreeMap, HashMap};
+
+use crate::{Error, Result};
+
+#[derive(Debug, Clone)]
+pub(crate) struct Plan {
+    pub branches: Vec<BranchPlan>,
+    pub graph_sources: Vec<GraphSourcePlan>,
+    /// Objects the checkpoint names that a backup does not copy.
+    pub not_copied: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BranchPlan {
+    pub key: String,
+    pub ledger: String,
+    pub branch: String,
+    /// The instance of a soft-dropped ledger.
+    pub dropped: Option<String>,
+    /// The branch's own namespace first, then its ancestors', in the order
+    /// a branched store falls back through them.
+    pub chain: Vec<StorageNamespace>,
+    pub commit: ContentId,
+    pub t: i64,
+    pub index: Option<(ContentId, i64)>,
+    /// Configuration and default-context objects.
+    pub configs: Vec<ContentId>,
+    pub retention: Option<RetentionRoots>,
+    /// Reasoning indexes with a published generation, by index id.
+    pub reasoning: Vec<(String, HeadPointer)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RetentionRoots {
+    /// Registration chunks, by the SHA-256 of their bytes.
+    pub chunks: Vec<String>,
+    pub schedule: Option<ContentId>,
+    /// Keys the removal journal's checkpoint objects.
+    pub lineage: Option<ContentId>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GraphSourcePlan {
+    pub id: String,
+    pub source_type: String,
+    pub namespace: StorageNamespace,
+    /// An R2RML mapping stored by content id in the graph source's folder.
+    pub mapping: Option<ContentId>,
+}
+
+/// The longest branch ancestry a plan follows; only a corrupt record
+/// could make one longer.
+const MAX_ANCESTRY: usize = 256;
+
+pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
+    let data = &checkpoint.data;
+    let corrupt = |what: String| Error::Unsupported(format!("checkpoint: {what}"));
+
+    let mut roots: HashMap<&str, StorageRoot> = HashMap::new();
+    for (name, versioned) in &data.bindings {
+        if let Some(json) = &versioned.json {
+            let binding: NameBinding = serde_json::from_str(json)
+                .map_err(|e| corrupt(format!("name binding of {name}: {e}")))?;
+            roots.insert(name.as_str(), binding.root);
+        }
+    }
+    let configs: HashMap<&str, ConfigPayloadRoots> = data
+        .config
+        .iter()
+        .filter_map(|(id, stored)| {
+            let payload = stored.payload.as_ref()?;
+            Some((
+                id.as_str(),
+                ConfigPayloadRoots {
+                    default_context: payload.default_context.clone(),
+                    config_id: payload.config_id.clone(),
+                    retention: payload
+                        .extra
+                        .get(fluree_db_api::retention::registry::EXTRA_KEY)
+                        .map(|v: &CanonicalValue| serde_json::Value::from(v)),
+                },
+            ))
+        })
+        .collect();
+    let mut reasoning: HashMap<&str, ReasoningIndexes> = HashMap::new();
+    for (id, stored) in &data.reasoning_indexes {
+        let indexes: ReasoningIndexes = serde_json::from_str(&stored.json)
+            .map_err(|e| corrupt(format!("reasoning indexes of {id}: {e}")))?;
+        reasoning.insert(id.as_str(), indexes);
+    }
+
+    let refs: HashMap<&RefKey, &RefEntry> = data.refs.iter().map(|(k, v)| (k, v)).collect();
+    let mut branches = Vec::new();
+    for (key, entry) in &data.refs {
+        let namespace = |branch: &str| -> Result<StorageNamespace> {
+            Ok(match roots.get(key.ledger_name.as_str()) {
+                Some(root) => root.namespace(branch),
+                None => StorageNamespace::legacy(
+                    &LedgerId::from_persisted_parts(&key.ledger_name, branch)
+                        .map_err(|e| corrupt(e.to_string()))?,
+                ),
+            })
+        };
+        let mut chain = vec![namespace(&key.branch)?];
+        let mut source = entry.source_branch.clone();
+        while let Some(parent) = source.take() {
+            if chain.len() > MAX_ANCESTRY {
+                return Err(corrupt(format!("branch ancestry of {}", key.ledger_id())));
+            }
+            chain.push(namespace(&parent)?);
+            source = refs
+                .get(&RefKey::new(key.ledger_name.clone(), parent))
+                .and_then(|p| p.source_branch.clone());
+        }
+        let ledger_id = key.ledger_id();
+        let config = configs.get(ledger_id.as_str());
+        branches.push(BranchPlan {
+            key: ledger_id.clone(),
+            ledger: key.ledger_name.clone(),
+            branch: key.branch.clone(),
+            dropped: None,
+            chain,
+            commit: entry.head.clone(),
+            t: entry.t,
+            index: entry.index.as_ref().map(|i| (i.head.clone(), i.t)),
+            configs: config.map(ConfigPayloadRoots::objects).unwrap_or_default(),
+            retention: config
+                .and_then(|c| c.retention.as_ref())
+                .map(retention_roots)
+                .transpose()?,
+            reasoning: reasoning
+                .get(ledger_id.as_str())
+                .map(published_heads)
+                .unwrap_or_default(),
+        });
+    }
+
+    for (key, versioned) in &data.dropped {
+        let Some(json) = &versioned.json else {
+            continue;
+        };
+        let dropped: DroppedLedger = serde_json::from_str(json)
+            .map_err(|e| corrupt(format!("dropped ledger {key}: {e}")))?;
+        branches.extend(dropped_branches(&dropped)?);
+    }
+
+    let mut graph_sources = Vec::new();
+    let mut not_copied = Vec::new();
+    for (id, record) in &data.graph_sources {
+        let (mapping, external) = mapping_of(record);
+        if let Some(address) = external {
+            not_copied.push(format!(
+                "graph source {id}: mapping at {address} (copy it separately)"
+            ));
+        }
+        graph_sources.push(GraphSourcePlan {
+            id: id.clone(),
+            source_type: format!("{:?}", record.source_type),
+            namespace: record.storage_namespace(),
+            mapping,
+        });
+    }
+
+    Ok(Plan {
+        branches,
+        graph_sources,
+        not_copied,
+    })
+}
+
+struct ConfigPayloadRoots {
+    default_context: Option<ContentId>,
+    config_id: Option<ContentId>,
+    retention: Option<serde_json::Value>,
+}
+
+impl ConfigPayloadRoots {
+    fn objects(&self) -> Vec<ContentId> {
+        self.default_context
+            .iter()
+            .chain(&self.config_id)
+            .cloned()
+            .collect()
+    }
+
+    fn of(config: &ConfigValue) -> Option<Self> {
+        let payload = config.payload.as_ref()?;
+        Some(Self {
+            default_context: payload.default_context.clone(),
+            config_id: payload.config_id.clone(),
+            retention: payload
+                .extra
+                .get(fluree_db_api::retention::registry::EXTRA_KEY)
+                .cloned(),
+        })
+    }
+}
+
+fn retention_roots(stored: &serde_json::Value) -> Result<RetentionRoots> {
+    let cid = |field: &str| -> Result<Option<ContentId>> {
+        match stored.get(field).and_then(|v| v.as_str()) {
+            Some(s) => s.parse().map(Some).map_err(|_| {
+                Error::Unsupported(format!("retention registration: {field} {s} is not an id"))
+            }),
+            None => Ok(None),
+        }
+    };
+    Ok(RetentionRoots {
+        chunks: fluree_db_api::retention::registry::named_chunks(stored)
+            .into_iter()
+            .collect(),
+        schedule: cid("schedule")?,
+        lineage: cid("lineage")?,
+    })
+}
+
+fn published_heads(indexes: &ReasoningIndexes) -> Vec<(String, HeadPointer)> {
+    indexes
+        .indexes
+        .iter()
+        .filter_map(|(id, entry)| Some((id.as_str().to_string(), entry.head.clone()?)))
+        .collect()
+}
+
+fn dropped_branches(dropped: &DroppedLedger) -> Result<Vec<BranchPlan>> {
+    let instance = dropped.instance.to_string();
+    let by_branch: BTreeMap<&str, &NsRecord> = dropped
+        .branches
+        .iter()
+        .map(|r| (r.branch.as_str(), r))
+        .collect();
+    let configs = dropped.configs.clone().unwrap_or_default();
+    let mut out = Vec::new();
+    for record in &dropped.branches {
+        let Some(commit) = record.commit_head_id.clone() else {
+            continue;
+        };
+        let mut chain = vec![dropped.root.namespace(&record.branch)];
+        let mut source = record.source_branch.clone();
+        while let Some(parent) = source.take() {
+            if chain.len() > MAX_ANCESTRY {
+                return Err(Error::Unsupported(format!(
+                    "checkpoint: branch ancestry of dropped ledger {}",
+                    dropped.name
+                )));
+            }
+            chain.push(dropped.root.namespace(&parent));
+            source = by_branch
+                .get(parent.as_str())
+                .and_then(|p| p.source_branch.clone());
+        }
+        let config = configs.get(&record.branch).and_then(ConfigPayloadRoots::of);
+        let mut objects: Vec<ContentId> = config
+            .as_ref()
+            .map(ConfigPayloadRoots::objects)
+            .unwrap_or_default();
+        objects.extend(record.default_context.iter().cloned());
+        objects.extend(record.config_id.iter().cloned());
+        objects.sort();
+        objects.dedup();
+        out.push(BranchPlan {
+            key: format!("{}:{}@{instance}", dropped.name, record.branch),
+            ledger: dropped.name.clone(),
+            branch: record.branch.clone(),
+            dropped: Some(instance.clone()),
+            chain,
+            commit,
+            t: record.commit_t,
+            index: record.index_head_id.clone().map(|id| (id, record.index_t)),
+            configs: objects,
+            retention: config
+                .as_ref()
+                .and_then(|c| c.retention.as_ref())
+                .map(retention_roots)
+                .transpose()?,
+            reasoning: dropped
+                .reasoning_indexes
+                .get(&record.branch)
+                .map(published_heads)
+                .unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
+/// A graph source's mapping: stored by content id (copied), or at an
+/// address of the store (reported, not copied). A URL or an inline mapping
+/// is neither.
+fn mapping_of(record: &GraphSourceRecord) -> (Option<ContentId>, Option<String>) {
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(&record.config) else {
+        return (None, None);
+    };
+    let Some(source) = find_mapping_source(&config) else {
+        return (None, None);
+    };
+    if let Some(id) = ContentId::parse_canonical(source) {
+        if id.content_kind() == Some(ContentKind::GraphSourceMapping) {
+            return (Some(id), None);
+        }
+    }
+    if source.starts_with("fluree:") {
+        return (None, Some(source.to_string()));
+    }
+    (None, None)
+}
+
+fn find_mapping_source(value: &serde_json::Value) -> Option<&str> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(source) = map
+                .get("mapping")
+                .and_then(|m| m.get("source"))
+                .and_then(|s| s.as_str())
+            {
+                return Some(source);
+            }
+            map.values().find_map(find_mapping_source)
+        }
+        serde_json::Value::Array(values) => values.iter().find_map(find_mapping_source),
+        _ => None,
+    }
+}

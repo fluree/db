@@ -57,6 +57,7 @@ members = [
     "fluree-bench-virtual",
     "fluree-test-support",
     "fluree-db-consensus",
+    "fluree-db-backup",
     "fluree-raft-core",
     "fluree-db-wasm",
     "fluree-db-python",

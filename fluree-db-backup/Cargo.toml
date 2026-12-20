@@ -1,0 +1,42 @@
+[package]
+name = "fluree-db-backup"
+description = "Online, incremental backups of a Fluree deployment, and whole-deployment restore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# S3 stores, for the live deployment and for the backup repository.
+aws = ["dep:fluree-db-storage-aws", "dep:aws-config", "fluree-db-connection/aws"]
+
+[dependencies]
+fluree-db-api = { path = "../fluree-db-api" }
+fluree-db-binary-index = { path = "../fluree-db-binary-index" }
+fluree-db-connection = { path = "../fluree-db-connection" }
+fluree-db-consensus = { path = "../fluree-db-consensus", features = ["raft"] }
+fluree-db-core = { path = "../fluree-db-core" }
+fluree-db-indexer = { path = "../fluree-db-indexer" }
+fluree-db-nameservice = { path = "../fluree-db-nameservice" }
+fluree-db-storage-aws = { path = "../fluree-db-storage-aws", optional = true }
+aws-config = { workspace = true, optional = true }
+
+async-trait = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

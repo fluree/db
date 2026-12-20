@@ -35,6 +35,7 @@ pub mod writer;
 
 pub(crate) use engine::carries_retention_input;
 pub use engine::PassReport;
+pub use lineage::journal_key_prefix;
 pub use registry::Registration;
 pub use removal::{FactSelector, OccurrenceRef, RemovalReceipt, RemovalRequest};
 pub use worker::RetentionOptions;
