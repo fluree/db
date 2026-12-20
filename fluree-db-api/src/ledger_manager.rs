@@ -1775,7 +1775,7 @@ async fn attach_binary_store_only(
             tracing::debug!("loaded stats from FIR6 root");
         }
         if root.schema.is_some() && snap.schema.is_none() {
-            snap.schema = root.schema;
+            snap.schema = root.schema.map(Arc::new);
             tracing::debug!("loaded schema from FIR6 root");
         }
     }

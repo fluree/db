@@ -64,7 +64,7 @@ impl Fluree {
         tracker: Option<&Tracker>,
     ) -> Result<Explanation> {
         let db = &self.wrap_policy_defaults(db.clone()).await?;
-        if !db.is_root() {
+        if !self.ledger_is_unrestricted(db).await? {
             return Err(ApiError::invalid_query(
                 "an explanation shows its premises whatever a policy would hide; ask with an \
                  unrestricted view",
