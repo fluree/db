@@ -325,7 +325,7 @@ until then it answers `503`, and the client retries.
 
 ## Admin HTTP surface
 
-All four `fluree cluster` actions map 1:1 to a single HTTP call. Useful when scripting in environments where the CLI isn't available.
+All four `fluree cluster` actions map 1:1 to a single HTTP call. Useful when scripting in environments where the CLI isn't available. The checkpoint and restore routes below are what `fluree backup` uses.
 
 When `--admin-auth-mode` is set on a node, these endpoints require an admin token. The CLI does not currently mint admin tokens itself — operators either disable admin auth on the Raft port (acceptable when the listener is behind a trusted network boundary) or front it with a proxy that injects the token.
 
@@ -396,6 +396,32 @@ Returns JSON:
   "learners": []
 }
 ```
+
+### `GET /cluster/checkpoint`
+
+Against the leader. Returns the cluster's nameservice state as a checkpoint file (JSON): every ledger and branch with its commit and index heads, name bindings, configuration, graph sources, dropped ledgers and idempotency answers. Queued transactions, membership and per-node progress are left out. The leader first confirms with a quorum that it still leads and has applied everything committed, so the checkpoint holds every write acknowledged before the request. The file's `source` names the log entry it was taken at.
+
+```bash
+curl -o checkpoint.json http://node-1-private:9090/cluster/checkpoint
+```
+
+`421 Misdirected Request` from a member that does not lead (the body names the leader). `409 Conflict` while permanent erasure has reached any branch, which checkpoints do not carry yet, or while a restore is staged.
+
+A checkpoint names objects in the shared store; it does not contain them. On its own it is not a backup.
+
+### `POST /cluster/restore?operation=<id>`
+
+Against the leader of a **new** cluster that holds no data. Installs a checkpoint file taken from another cluster:
+
+```bash
+curl -X POST 'http://new-1-private:9090/cluster/restore?operation=restore-2026-12-20' \
+  -H 'Content-Type: application/json' \
+  --data-binary @checkpoint.json
+```
+
+Returns `{"log_index": N}`, the log entry that installed it. The new cluster keeps its own membership; ledgers, branches and their heads arrive at once, nothing before. The objects the checkpoint names must already be in the new cluster's store.
+
+The install is resumable: if it stops, post the same file with the same `operation` again, and it sends only what the cluster has not staged. Once installed, the same request answers with the same `log_index`. `409 Conflict` if the cluster holds data, if another operation is restoring, or if this operation is restoring a different file. `400 Bad Request` for a file this release cannot read. Every member of a cluster being restored must run a release that has this route.
 
 ## Client traffic and follower forwarding
 

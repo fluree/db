@@ -31,7 +31,7 @@
 
 use crate::raft::erasure::ErasureNode;
 use crate::raft::{
-    admin as raft_admin,
+    admin as raft_admin, checkpoint,
     forward::LeaderForwarder,
     index_fence::{index_fence_router, RaftIndexFence},
     log_adapter::LogAdapter,
@@ -656,13 +656,17 @@ impl RaftIntegration {
     }
 
     /// Cluster admin router — bootstrap and membership-change
-    /// endpoints. Mount under `/cluster` on the private listener and
-    /// wrap with operator-credential middleware before serving. The
-    /// router itself carries no auth; layering happens at the mount
-    /// site so callers can pick their own mechanism (the in-tree
-    /// server applies `routes::admin_auth::require_admin_token`).
+    /// endpoints, and the checkpoint and restore routes
+    /// ([`checkpoint::admin_router`]). Mount under `/cluster` on the
+    /// private listener and wrap with operator-credential middleware
+    /// before serving. The router itself carries no auth; layering
+    /// happens at the mount site so callers can pick their own mechanism
+    /// (the in-tree server applies `routes::admin_auth::require_admin_token`).
     pub fn cluster_admin_router(&self) -> Router {
-        raft_admin::router(Arc::clone(&self.raft))
+        raft_admin::router(Arc::clone(&self.raft)).merge(checkpoint::admin_router(
+            Arc::clone(&self.raft),
+            self.shared_state.clone(),
+        ))
     }
 
     /// Combined unauthenticated private-listener router — `/raft/*`

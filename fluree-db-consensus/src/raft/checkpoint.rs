@@ -20,9 +20,18 @@ use super::state_machine::{
     CaptureRefusal, CheckpointData, CheckpointSource, Command, Response, RestoreCommand,
     RestoreRefusal,
 };
-use super::TypeConfig;
+use super::{NodeId, TypeConfig};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response as HttpResponse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use openraft::error::{CheckIsLeaderError, ClientWriteError, RaftError};
 use openraft::Raft;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Most bytes of a checkpoint file one restore part carries.
 pub const PART_BYTES: usize = 128 * 1024;
@@ -46,8 +55,12 @@ pub enum InstallError {
     OperationTooLong(usize),
     #[error(transparent)]
     Unreadable(#[from] UnreadableCheckpoint),
-    #[error("restore refused: {0:?}")]
+    #[error("restore refused: {0}")]
     Refused(RestoreRefusal),
+    /// This node stopped leading, or never led. A run on the leader
+    /// resumes the restore.
+    #[error("not leader{}", leader_hint(*leader))]
+    NotLeader { leader: Option<NodeId> },
     #[error("restore proposal failed: {0}")]
     Propose(String),
     #[error("unexpected response to a restore command: {0}")]
@@ -141,13 +154,129 @@ async fn propose(
     raft.client_write(Command::Restore(command))
         .await
         .map(|written| written.data)
-        .map_err(|e| InstallError::Propose(e.to_string()))
+        .map_err(|e| match e {
+            RaftError::APIError(ClientWriteError::ForwardToLeader(to)) => InstallError::NotLeader {
+                leader: to.leader_id,
+            },
+            other => InstallError::Propose(other.to_string()),
+        })
+}
+
+fn leader_hint(leader: Option<NodeId>) -> String {
+    leader.map_or_else(String::new, |id| format!(" — try node {id}"))
 }
 
 fn refused(response: Response) -> InstallError {
     match response {
         Response::RestoreRefused { reason } => InstallError::Refused(reason),
         other => InstallError::Unexpected(format!("{other:?}")),
+    }
+}
+
+/// Path of the checkpoint route under the cluster admin router.
+pub const CHECKPOINT_PATH: &str = "/checkpoint";
+
+/// Path of the restore route under the cluster admin router.
+pub const RESTORE_PATH: &str = "/restore";
+
+/// Largest checkpoint file the restore route accepts, as an install
+/// snapshot body may be.
+pub const RESTORE_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
+
+/// The restore route's query: the operation the install runs as.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreQuery {
+    pub operation: String,
+}
+
+/// The restore route's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    /// The log index of the commit that installed the checkpoint.
+    pub log_index: u64,
+}
+
+#[derive(Clone)]
+struct CheckpointAdmin {
+    raft: Arc<Raft<TypeConfig>>,
+    state: SharedState,
+}
+
+/// Checkpoint routes, for the cluster admin router and its operator
+/// credentials:
+///
+/// - `GET` [`CHECKPOINT_PATH`]: on the leader, after a linearizable read,
+///   its applied state as a checkpoint file, so the checkpoint holds every
+///   write acknowledged before the request.
+/// - `POST` [`RESTORE_PATH`]`?operation=<id>`: [`install`] the posted
+///   checkpoint file into this group, which must hold no data, answered
+///   with [`Restored`]. Posting again resumes the operation.
+///
+/// Both need the leader: a follower answers 421 naming it, as the other
+/// cluster routes do.
+pub fn admin_router(raft: Arc<Raft<TypeConfig>>, state: SharedState) -> Router {
+    Router::new()
+        .route(CHECKPOINT_PATH, get(handle_checkpoint))
+        .route(
+            RESTORE_PATH,
+            post(handle_restore).layer(DefaultBodyLimit::max(RESTORE_MAX_BODY_BYTES)),
+        )
+        .with_state(CheckpointAdmin { raft, state })
+}
+
+fn not_leader(leader: Option<NodeId>) -> HttpResponse {
+    (
+        StatusCode::MISDIRECTED_REQUEST,
+        format!("not leader{}", leader_hint(leader)),
+    )
+        .into_response()
+}
+
+async fn handle_checkpoint(State(admin): State<CheckpointAdmin>) -> HttpResponse {
+    if let Err(e) = admin.raft.ensure_linearizable().await {
+        return match e {
+            RaftError::APIError(CheckIsLeaderError::ForwardToLeader(to)) => {
+                not_leader(to.leader_id)
+            }
+            RaftError::APIError(other) => {
+                (StatusCode::SERVICE_UNAVAILABLE, other.to_string()).into_response()
+            }
+            RaftError::Fatal(fatal) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, fatal.to_string()).into_response()
+            }
+        };
+    }
+    match capture(&admin.state).await {
+        Ok(checkpoint) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            checkpoint.to_json(),
+        )
+            .into_response(),
+        Err(e @ CaptureError::Refused(_)) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+        Err(e @ CaptureError::NothingApplied) => {
+            (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
+        }
+    }
+}
+
+async fn handle_restore(
+    State(admin): State<CheckpointAdmin>,
+    Query(query): Query<RestoreQuery>,
+    file: Bytes,
+) -> HttpResponse {
+    match install(&admin.raft, &query.operation, &file).await {
+        Ok(log_index) => Json(Restored { log_index }).into_response(),
+        Err(InstallError::NotLeader { leader }) => not_leader(leader),
+        Err(e @ (InstallError::OperationTooLong(_) | InstallError::Unreadable(_))) => {
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
+        Err(e @ InstallError::Refused(_)) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+        Err(e @ InstallError::Propose(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
+        }
+        Err(e @ InstallError::Unexpected(_)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
     }
 }
 

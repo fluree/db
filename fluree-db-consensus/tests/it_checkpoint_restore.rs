@@ -38,6 +38,8 @@ struct Node {
     id: NodeId,
     integration: Arc<RaftIntegration>,
     member: ClusterNode,
+    /// Base URL of the node's cluster admin routes.
+    admin: String,
     server: tokio::task::JoinHandle<()>,
     dir: tempfile::TempDir,
 }
@@ -57,7 +59,7 @@ async fn start_in(id: NodeId, capped: bool, dir: tempfile::TempDir) -> Node {
             .append_entries_max_body_bytes = APPEND_LIMIT;
     }
     let integration = Arc::new(RaftIntegration::bootstrap(config).await.expect("bootstrap"));
-    let app = axum::Router::new().nest("/raft", integration.raft_rpc_router());
+    let app = integration.private_router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -73,6 +75,7 @@ async fn start_in(id: NodeId, capped: bool, dir: tempfile::TempDir) -> Node {
         id,
         integration,
         member,
+        admin: format!("http://127.0.0.1:{port}/cluster"),
         server,
         dir,
     }
@@ -417,4 +420,79 @@ async fn a_restore_resumes_on_the_next_leader() {
             node.id
         );
     }
+}
+
+/// The admin routes take a checkpoint on the leader and install it into an
+/// empty group; a member that does not lead names the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_admin_routes_take_a_checkpoint_and_restore_it() {
+    use fluree_db_consensus::raft::checkpoint::{Restored, CHECKPOINT_PATH, RESTORE_PATH};
+    let http = reqwest::Client::new();
+    let source = start(51, false).await;
+    lead_alone(&source).await;
+    for name in ["first/db", "second/db"] {
+        source
+            .integration
+            .raft
+            .client_write(create_ledger(name))
+            .await
+            .expect("create ledger");
+    }
+    let learner = start(52, false).await;
+    source
+        .integration
+        .raft
+        .add_learner(52, learner.member.clone(), true)
+        .await
+        .expect("add learner");
+
+    let taken = http
+        .get(format!("{}{CHECKPOINT_PATH}", source.admin))
+        .send()
+        .await
+        .expect("checkpoint");
+    assert_eq!(taken.status(), reqwest::StatusCode::OK);
+    let file = taken.bytes().await.expect("body").to_vec();
+    let checkpoint = NameServiceCheckpoint::from_json(&file).expect("a checkpoint file");
+    let ledgers: Vec<&str> = checkpoint
+        .data
+        .ledgers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(ledgers, ["first/db", "second/db"]);
+
+    let elsewhere = http
+        .get(format!("{}{CHECKPOINT_PATH}", learner.admin))
+        .send()
+        .await
+        .expect("checkpoint from a learner");
+    assert_eq!(elsewhere.status(), reqwest::StatusCode::MISDIRECTED_REQUEST);
+    assert!(elsewhere.text().await.unwrap().contains("try node 51"));
+
+    let target = start(61, false).await;
+    lead_alone(&target).await;
+    let restore = |node: &Node| {
+        http.post(format!("{}{RESTORE_PATH}?operation=restore-1", node.admin))
+            .body(file.clone())
+            .send()
+    };
+    let answer = restore(&target).await.expect("restore");
+    assert_eq!(answer.status(), reqwest::StatusCode::OK);
+    let Restored { log_index } = answer.json().await.expect("answer");
+    let again: Restored = restore(&target)
+        .await
+        .expect("restore again")
+        .json()
+        .await
+        .expect("answer");
+    assert_eq!(
+        again.log_index, log_index,
+        "a repeat reports the first commit"
+    );
+    assert!(installed(&target).await == Some(installed_at(&file, log_index)));
+
+    let refused = restore(&source).await.expect("restore into the source");
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+    assert!(refused.text().await.unwrap().contains("holds data"));
 }
