@@ -77,6 +77,31 @@ impl GraphPolicies {
                 .collect(),
         }
     }
+
+    /// Hash the policy of each graph the ledger governs apart, for keying a
+    /// query-result cache; the view's own policy is keyed with the view.
+    /// Returns `false` when one cannot be keyed
+    /// ([`PolicyContext::hash_view_policy`](fluree_db_policy::PolicyContext::hash_view_policy)).
+    pub fn hash_own_policies<H: std::hash::Hasher>(&self, h: &mut H) -> bool {
+        use std::hash::Hash;
+        let Self { view: _, own } = self;
+        let mut own: Vec<_> = own.iter().collect();
+        own.sort_unstable_by_key(|(g_id, _)| *g_id);
+        own.len().hash(h);
+        own.into_iter().all(|(g_id, enforcer)| {
+            g_id.hash(h);
+            match enforcer {
+                None => {
+                    0u8.hash(h);
+                    true
+                }
+                Some(enforcer) => {
+                    1u8.hash(h);
+                    enforcer.policy().hash_view_policy(h)
+                }
+            }
+        })
+    }
 }
 
 impl std::fmt::Debug for GraphPolicies {

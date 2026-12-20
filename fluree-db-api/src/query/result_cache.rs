@@ -20,6 +20,7 @@ use crate::{Fluree, QueryExecutionOptions, QueryResult, Result};
 #[cfg(target_arch = "wasm32")]
 use fluree_db_core::wasm_cache::Cache;
 use fluree_db_query::ir::result_cache::result_cache_bypass;
+use fluree_db_query::ExecutableQuery;
 #[cfg(not(target_arch = "wasm32"))]
 use moka::sync::Cache;
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -210,6 +211,35 @@ fn hash_input<H: Hasher>(
     Ok(())
 }
 
+/// What the executable settles beyond the view, options and query text the
+/// key already covers. Every field is named, so a new one must be keyed or
+/// say why it need not be.
+fn hash_executable<H: Hasher>(
+    executable: &ExecutableQuery,
+    h: &mut H,
+) -> std::result::Result<(), &'static str> {
+    let ExecutableQuery {
+        query,
+        reasoning,
+        graph_policies,
+    } = executable;
+    if reasoning.modes.has_any_enabled() {
+        return Err("reasoning");
+    }
+    // Lowered from the query text, but for the switch config settles.
+    query.union_default_graph.hash(h);
+    match graph_policies {
+        None => 0u8.hash(h),
+        Some(policies) => {
+            1u8.hash(h);
+            if !policies.hash_own_policies(h) {
+                return Err("f:query policy");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Hash `value`'s JSON text, written straight into `h`.
 pub(crate) fn hash_json<H: Hasher>(value: &impl Serialize, h: &mut H) -> serde_json::Result<()> {
     struct Writer<'a, H>(&'a mut H);
@@ -320,16 +350,15 @@ impl Fluree {
         }
 
         let pool = self.result_cache.pool();
-        let mut reasoning = false;
+        let mut bypass = None;
         let mut key = 0;
         let run = self
             .run_lowered_view_query(db, lowered, &options, |executable| {
-                reasoning = executable.reasoning.modes.has_any_enabled();
-                if reasoning {
+                let mut h = h.clone();
+                bypass = hash_executable(executable, &mut h).err();
+                if bypass.is_some() {
                     return None;
                 }
-                let mut h = h.clone();
-                executable.query.union_default_graph.hash(&mut h);
                 key = h.digest128();
                 pool.get(&key)
             })
@@ -346,16 +375,16 @@ impl Fluree {
                 }
                 (ViewAnswer::Cached(bytes), ResultCacheStatus::Hit)
             }
-            ViewRun::Executed(result) if reasoning => {
-                (fresh(result), ResultCacheStatus::Bypass("reasoning"))
-            }
-            ViewRun::Executed(result) => (
-                ViewAnswer::Fresh {
-                    result: Box::new(result),
-                    insert: Some(PendingInsert { key }),
-                },
-                ResultCacheStatus::Miss,
-            ),
+            ViewRun::Executed(result) => match bypass {
+                Some(reason) => (fresh(result), ResultCacheStatus::Bypass(reason)),
+                None => (
+                    ViewAnswer::Fresh {
+                        result: Box::new(result),
+                        insert: Some(PendingInsert { key }),
+                    },
+                    ResultCacheStatus::Miss,
+                ),
+            },
         })
     }
 

@@ -1496,7 +1496,9 @@ impl GraphDb {
             policy_schema_heads: _,
             // Serves `f:query` restrictions, which the policy hash refuses.
             policy_enforcer: _,
-            // Read only when a `rulesFrom` runs, which reasons.
+            // Read when a `rulesFrom` runs, which reasons, and to build the
+            // policy of each graph the ledger governs apart, which the caller
+            // keys from the executable's `graph_policies`.
             governance: _,
         } = self;
         if graph_source_id.is_some() || graph_source_time.is_some() || *over_graph_source {

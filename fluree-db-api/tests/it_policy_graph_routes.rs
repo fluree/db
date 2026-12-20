@@ -12,6 +12,7 @@
 use crate::support::genesis_ledger;
 use fluree_db_api::{
     Fluree, FlureeBuilder, GovernanceOptions, GraphDb, QueryExecutionOptions, ReindexOptions,
+    ResultCacheOutcome, ResultCacheStatus,
 };
 use serde_json::{json, Value as JsonValue};
 
@@ -518,4 +519,111 @@ async fn a_governed_graph_puts_a_ledger_query_under_a_view_policy() {
             .contains("not available under a policy"),
         "{measured}"
     );
+}
+
+/// A ledger whose `HR` graph reads its policies from a graph of their own and
+/// lets a request choose among them; no other graph has a policy source. Two
+/// requests that select different policy classes then differ only in `HR`.
+async fn ledger_whose_graph_takes_request_classes(ledger_id: &str) -> Fluree {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = genesis_ledger(&fluree, ledger_id).await;
+    let config_iri = format!("urn:fluree:{ledger_id}#config");
+    let trig = format!(
+        r#"
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        @prefix ex: <{EX}> .
+
+        ex:pub ex:name "Public" ; ex:ssn "000" .
+
+        GRAPH <{EX}policies> {{
+            ex:denySsn rdf:type f:AccessPolicy , ex:HrPolicy ;
+                       f:action f:view ;
+                       f:required true ;
+                       f:onProperty ex:ssn ;
+                       f:allow false .
+        }}
+
+        GRAPH <{HR}> {{
+            ex:alice ex:name "Alice" ; ex:ssn "111" .
+            ex:bob ex:name "Bob" ; ex:ssn "222" .
+            ex:carol ex:name "Carol" ; ex:ssn "333" .
+        }}
+
+        GRAPH <{config_iri}> {{
+            <urn:config:main> rdf:type f:LedgerConfig ;
+                              f:graphOverrides <urn:config:hr> .
+            <urn:config:hr> rdf:type f:GraphConfig ;
+                            f:targetGraph <{HR}> ;
+                            f:policyDefaults <urn:config:hr-policy> .
+            <urn:config:hr-policy> f:defaultAllow true ;
+                                   f:policySource [
+                                       rdf:type f:GraphRef ;
+                                       f:graphSource [ f:graphSelector <{EX}policies> ]
+                                   ] ;
+                                   f:overrideControl f:OverrideAll .
+        }}
+    "#
+    );
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("seed graphs and config");
+    fluree
+}
+
+/// A cached answer is keyed by the policy of each graph the query reads, not
+/// only the view's: requests whose policies differ only in a graph the ledger
+/// governs apart never share an entry, whichever runs first.
+#[tokio::test(flavor = "current_thread")]
+async fn the_result_cache_keys_the_policy_of_each_graph_read() {
+    let sparql = format!("SELECT ?v WHERE {{ GRAPH <{HR}> {{ ?s {SSN} ?v }} }}");
+    let request = |class: &str| GovernanceOptions {
+        policy_class: Some(vec![format!("{EX}{class}")]),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    for (n, order) in [["Unselected", "HrPolicy"], ["HrPolicy", "Unselected"]]
+        .into_iter()
+        .enumerate()
+    {
+        let ledger_id = format!("policy/graph-routes-cached-{n}:main");
+        let fluree = ledger_whose_graph_takes_request_classes(&ledger_id).await;
+        for class in order {
+            let view = fluree
+                .wrap_policy(fluree.db(&ledger_id).await.expect("view"), &request(class))
+                .await
+                .expect("wrap policy");
+            let uncached: JsonValue = serde_json::from_str(
+                &view
+                    .query(&fluree)
+                    .sparql(&sparql)
+                    .execute_formatted_string()
+                    .await
+                    .expect("uncached"),
+            )
+            .expect("json");
+            let want = if class == "HrPolicy" { 0 } else { 3 };
+            assert_eq!(rows(&uncached).len(), want, "{class}: {uncached}");
+
+            let outcome = ResultCacheOutcome::new();
+            let cached: JsonValue = serde_json::from_str(
+                &view
+                    .query(&fluree)
+                    .sparql(&sparql)
+                    .result_cache(&outcome)
+                    .execute_formatted_string()
+                    .await
+                    .expect("cached"),
+            )
+            .expect("json");
+            assert_eq!(
+                (rows(&cached).len(), outcome.status()),
+                (want, Some(ResultCacheStatus::Miss)),
+                "{order:?}, {class}: {cached}"
+            );
+        }
+    }
 }
