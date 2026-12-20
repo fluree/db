@@ -389,6 +389,56 @@ async fn live_install_and_boot_restore_are_distinguishable() {
     assert_eq!(restarted.shared_state().read().await.value, 42);
 }
 
+#[tokio::test]
+async fn the_state_is_read_with_the_entry_it_was_reduced_through() {
+    let storage = Arc::new(MemoryRaftStorage::new());
+    let mut sm = adapter_with(Arc::new(Recorder::default()), Arc::clone(&storage)).await;
+    let shared = sm.shared_state();
+    {
+        let (state, applied) = shared.read_applied().await;
+        assert_eq!((state.value, applied), (0, None), "nothing applied yet");
+    }
+
+    sm.apply(vec![add(1, 2), add(2, 3)]).await.expect("apply");
+    {
+        let (state, applied) = shared.read_applied().await;
+        assert_eq!(
+            (state.value, applied),
+            (5, Some(fluree_raft_core::storage::LogId::new(1, 2)))
+        );
+    }
+
+    let mut b = sm.get_snapshot_builder().await;
+    let snap = openraft::storage::RaftSnapshotBuilder::build_snapshot(&mut b)
+        .await
+        .expect("build");
+    let (meta, bytes) = (snap.meta.clone(), snap.snapshot.into_inner());
+
+    // A live install moves both together.
+    let target_storage = Arc::new(MemoryRaftStorage::new());
+    let mut target = adapter_with(Arc::new(Recorder::default()), Arc::clone(&target_storage)).await;
+    target
+        .install_snapshot(&meta, Box::new(Cursor::new(bytes)))
+        .await
+        .expect("install");
+    let target_shared = target.shared_state();
+    let (state, applied) = target_shared.read_applied().await;
+    assert_eq!(
+        (state.value, applied),
+        (5, Some(fluree_raft_core::storage::LogId::new(1, 2)))
+    );
+    drop(state);
+
+    // So does a restart from that snapshot.
+    let restarted = adapter_with(Arc::new(Recorder::default()), target_storage).await;
+    let restarted_shared = restarted.shared_state();
+    let (state, applied) = restarted_shared.read_applied().await;
+    assert_eq!(
+        (state.value, applied),
+        (5, Some(fluree_raft_core::storage::LogId::new(1, 2)))
+    );
+}
+
 // ============================================================================
 // Snapshot codec
 // ============================================================================
