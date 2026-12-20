@@ -1640,8 +1640,13 @@ impl SharedResolverState {
         let walked = commit_ops.for_each_op(|raw_op: RawOp<'_>| {
             // An op a later drop took feeds nothing: no record, no schema,
             // no spatial or full-text entry.
-            if self.dropped_later(&raw_op, t)? {
-                return Ok(());
+            match self.dropped_later(&raw_op, t) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    unindexable = Some(e.to_string());
+                    return Err(e);
+                }
             }
             // Schema extraction (rebuild only): capture class/property hierarchy
             // directly from commit ops before dict remap.

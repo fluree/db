@@ -310,3 +310,59 @@ async fn rebuild_refuses_a_namespace_code_no_commit_publishes() {
     assert!(msg.contains("Re-import the ledger"), "{msg}");
     assert!(!msg.contains("v1") && !msg.contains("s1"), "{msg}");
 }
+
+/// On a ledger that drops a graph, an op's graph is resolved first, to tell
+/// whether the drop took it. A graph namespace no commit publishes fails
+/// there too, and is refused as unindexable rather than retried.
+#[tokio::test]
+async fn rebuild_refuses_an_unpublished_graph_namespace_on_a_ledger_with_drops() {
+    const GRAPHS: u16 = USER_START + 2;
+    let store = MemoryContentStore::new();
+    let mut first = Commit::new(
+        1,
+        vec![Flake::new_in_graph(
+            Sid::new(GRAPHS, "g"),
+            Sid::new(SUBJECTS, "s1"),
+            Sid::new(VOCAB, "name"),
+            FlakeValue::String("v1".to_string()),
+            Sid::new(XSD, "string"),
+            1,
+            true,
+            None,
+        )],
+    );
+    first.namespace_delta = HashMap::from([
+        (SUBJECTS, SUBJECTS_NS.to_string()),
+        (VOCAB, VOCAB_NS.to_string()),
+    ]);
+    let c1 = store
+        .put(
+            ContentKind::Commit,
+            &write_commit(&first, false, None).expect("write").bytes,
+        )
+        .await
+        .expect("store commit");
+    let mut second = Commit::new(2, vec![name_flake("s2", "v2", 2)]).with_parent(c1);
+    second.graph_drops = vec!["http://example.org/other-graph".to_string()];
+    let c2 = store
+        .put(
+            ContentKind::Commit,
+            &write_commit(&second, false, None).expect("write").bytes,
+        )
+        .await
+        .expect("store commit");
+
+    let staging = tempfile::TempDir::new().expect("tempdir");
+    let err = fluree_db_indexer::rebuild_index_from_commits(
+        Arc::new(store) as Arc<dyn ContentStore>,
+        LEDGER,
+        &record_at(&c2, 2),
+        config(&staging),
+    )
+    .await
+    .expect_err("an unpublished graph namespace is not indexable");
+    let IndexerError::Unindexable(msg) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert!(msg.contains(&format!("namespace code {GRAPHS}")), "{msg}");
+}
