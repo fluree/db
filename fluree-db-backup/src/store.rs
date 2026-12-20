@@ -61,6 +61,12 @@ pub trait ObjectStore: Debug + Send + Sync {
 
     /// Remove the object at `key`; removing an absent object succeeds.
     async fn delete(&self, key: &str) -> StoreResult<()>;
+
+    /// Put every write made so far on the device, before something that
+    /// names those objects is published.
+    async fn sync(&self) -> StoreResult<()> {
+        Ok(())
+    }
 }
 
 /// An [`ObjectStore`] over one of the storage backends (file, S3, memory).
@@ -160,6 +166,13 @@ where
             Err(e) => Err(StoreError::new(key, e)),
         }
     }
+
+    async fn sync(&self) -> StoreResult<()> {
+        self.storage
+            .sync()
+            .await
+            .map_err(|e| StoreError::new("", e))
+    }
 }
 
 /// A live store whose commit history sits apart from its indexes, routed
@@ -222,6 +235,11 @@ impl ObjectStore for TieredStore {
 
     async fn delete(&self, key: &str) -> StoreResult<()> {
         self.route(key).delete(key).await
+    }
+
+    async fn sync(&self) -> StoreResult<()> {
+        self.commit.sync().await?;
+        self.index.sync().await
     }
 }
 

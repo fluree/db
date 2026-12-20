@@ -203,6 +203,7 @@ async fn restore(
             CopyError::Fatal(e) => e,
         })?;
 
+    target.sync().await?;
     let (file, reindex, resync) = install_file(checkpoint, &covered)?;
     lease.check()?;
     let log_index = cluster.restore(&operation, &file).await?;

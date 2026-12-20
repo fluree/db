@@ -3615,6 +3615,7 @@ dependencies = [
  "dirs 5.0.1",
  "flate2",
  "fluree-db-api",
+ "fluree-db-backup",
  "fluree-db-binary-index",
  "fluree-db-core",
  "fluree-db-credential",

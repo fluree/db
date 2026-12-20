@@ -12,11 +12,14 @@
 //! - [`backup`]: one backup run, resumable.
 //! - [`restore`]: restore of a checkpoint into an empty deployment.
 //! - [`cluster`]: the deployment's checkpoint and restore routes.
+//! - [`open`]: opening stores from a folder, an S3 location or a
+//!   connection config.
 
 pub mod backup;
 pub mod cluster;
 mod collect;
 mod copy;
+pub mod open;
 mod plan;
 pub mod repo;
 pub mod restore;

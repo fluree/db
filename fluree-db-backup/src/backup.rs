@@ -403,6 +403,7 @@ async fn publish(
     }
     repo.create_json(&manifest_key(&checkpoint.id), &manifest(checkpoint, plan))
         .await?;
+    repo.store().sync().await?;
     let published = Published {
         id: checkpoint.id.clone(),
         term: checkpoint.term,

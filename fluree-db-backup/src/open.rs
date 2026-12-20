@@ -1,0 +1,130 @@
+//! Opening the stores a backup reads and writes, from the settings an
+//! operator gives: a folder, an `s3://bucket/prefix` location, or the
+//! server's connection config.
+
+use fluree_db_connection::config::{ConnectionConfig, StorageConfig, StorageType};
+use fluree_db_core::FileStorage;
+use std::sync::Arc;
+
+use crate::store::{ObjectStore, StorageStore, TieredStore};
+use crate::{Error, Result};
+
+/// How an opened store is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// The live store of a running deployment, which the backup only reads.
+    /// A file store's write-ahead log stays with the server that writes it.
+    ReadLive,
+    /// A store the caller writes: a repository, or a restore's target.
+    Write,
+}
+
+/// The store under a folder.
+pub fn file_store(path: &str, access: Access) -> Arc<dyn ObjectStore> {
+    let storage = FileStorage::new(path);
+    match access {
+        Access::ReadLive => Arc::new(StorageStore::new(storage.without_wal_replay())),
+        Access::Write => Arc::new(StorageStore::new(storage)),
+    }
+}
+
+/// The store a repository location names: `s3://bucket[/prefix]`, or a
+/// folder. `endpoint` points S3 at a compatible service.
+pub async fn location_store(
+    location: &str,
+    endpoint: Option<&str>,
+) -> Result<Arc<dyn ObjectStore>> {
+    match location.strip_prefix("s3://") {
+        Some(rest) => {
+            let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+            if bucket.is_empty() {
+                return Err(Error::Unsupported(format!("{location} names no bucket")));
+            }
+            s3_store(
+                bucket,
+                Some(prefix.trim_end_matches('/')).filter(|p| !p.is_empty()),
+                endpoint,
+            )
+            .await
+        }
+        None => Ok(file_store(location, Access::Write)),
+    }
+}
+
+#[cfg(feature = "aws")]
+async fn s3_store(
+    bucket: &str,
+    prefix: Option<&str>,
+    endpoint: Option<&str>,
+) -> Result<Arc<dyn ObjectStore>> {
+    s3_from(fluree_db_storage_aws::S3Config {
+        bucket: bucket.to_string(),
+        prefix: prefix.map(str::to_string),
+        endpoint: endpoint.map(str::to_string),
+        force_path_style: endpoint.map(|_| true),
+        ..Default::default()
+    })
+    .await
+}
+
+#[cfg(feature = "aws")]
+async fn s3_from(config: fluree_db_storage_aws::S3Config) -> Result<Arc<dyn ObjectStore>> {
+    let sdk = fluree_db_connection::aws::get_or_init_sdk_config()
+        .await
+        .map_err(|e| Error::Unsupported(format!("AWS configuration: {e}")))?;
+    let storage = fluree_db_storage_aws::S3Storage::new(sdk, config)
+        .await
+        .map_err(|e| Error::Unsupported(format!("S3: {e}")))?;
+    Ok(Arc::new(StorageStore::new(storage)))
+}
+
+#[cfg(not(feature = "aws"))]
+async fn s3_store(_: &str, _: Option<&str>, _: Option<&str>) -> Result<Arc<dyn ObjectStore>> {
+    Err(Error::Unsupported(
+        "this build has no S3 support".to_string(),
+    ))
+}
+
+/// The store a server's connection config (JSON-LD) describes, with its
+/// commit storage routed apart when it has one.
+pub async fn config_store(
+    config: &serde_json::Value,
+    access: Access,
+) -> Result<Arc<dyn ObjectStore>> {
+    let config = ConnectionConfig::from_json_ld(config)
+        .map_err(|e| Error::Unsupported(format!("connection config: {e}")))?;
+    let index = storage_store(&config.index_storage, access).await?;
+    match &config.commit_storage {
+        Some(commit) => Ok(Arc::new(TieredStore::new(
+            storage_store(commit, access).await?,
+            index,
+        ))),
+        None => Ok(index),
+    }
+}
+
+async fn storage_store(config: &StorageConfig, access: Access) -> Result<Arc<dyn ObjectStore>> {
+    if config.aes256_key.is_some() || !config.aes256_keys.is_empty() {
+        return Err(Error::Unsupported(
+            "the store is encrypted; backups of encrypted stores are not supported yet".to_string(),
+        ));
+    }
+    match &config.storage_type {
+        StorageType::File => {
+            let path = config.path.as_deref().ok_or_else(|| {
+                Error::Unsupported("file storage in the connection config has no path".to_string())
+            })?;
+            Ok(file_store(path, access))
+        }
+        #[cfg(feature = "aws")]
+        StorageType::S3(s3) => s3_from(fluree_db_connection::aws::s3_config_from(s3)).await,
+        #[cfg(not(feature = "aws"))]
+        StorageType::S3(_) => s3_store("", None, None).await,
+        StorageType::Memory => Err(Error::Unsupported(
+            "a memory store holds nothing to back up".to_string(),
+        )),
+        StorageType::Unsupported { type_iri, .. } => {
+            Err(Error::Unsupported(format!("storage type {type_iri}")))
+        }
+    }
+}

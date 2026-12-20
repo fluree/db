@@ -21,13 +21,13 @@ path = "src/lib.rs"
 # connection config. Dormant unless configured; ~+2 MB over the AWS SDK that
 # `iceberg` already pulls in.
 default = ["server", "iceberg", "sql", "delta", "shacl", "aws", "graphql", "mimalloc"]
-server = ["dep:fluree-db-server"]
+server = ["dep:fluree-db-server", "dep:fluree-db-backup"]
 iceberg = ["fluree-db-api/iceberg"]
 # SQL graph sources (R2RML over a Trino-protocol endpoint)
 sql = ["iceberg", "fluree-db-api/sql", "fluree-db-server?/sql"]
 # Delta Lake graph sources (R2RML over Delta tables)
 delta = ["iceberg", "fluree-db-api/delta", "fluree-db-server?/delta"]
-aws = ["fluree-db-server/aws", "fluree-db-nameservice-sync/aws"]
+aws = ["fluree-db-server/aws", "fluree-db-nameservice-sync/aws", "fluree-db-backup?/aws"]
 # SHACL constraint validation at transaction time
 shacl = ["fluree-db-api/shacl"]
 # GraphQL over the schema derived from a ledger's data
@@ -87,6 +87,8 @@ fluree-db-mcp = { path = "../fluree-db-mcp" }
 
 # Server embedding (optional — enables `fluree server` subcommands)
 fluree-db-server = { path = "../fluree-db-server", optional = true }
+# Backup and restore of a Raft cluster (behind `server`, with `cluster`)
+fluree-db-backup = { path = "../fluree-db-backup", optional = true }
 
 clap = { workspace = true }
 chrono.workspace = true

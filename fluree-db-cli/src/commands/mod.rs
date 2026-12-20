@@ -1,5 +1,7 @@
 pub mod api;
 pub mod auth;
+#[cfg(feature = "server")]
+pub mod backup;
 pub mod bm25;
 pub mod branch;
 pub mod cache;
