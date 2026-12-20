@@ -232,6 +232,8 @@ A ledger's config can give a graph `f:policyDefaults` of its own ([Different pol
 
 A request's own policy options are merged with each graph's config in turn. A graph whose config does not let the request override keeps its configured policy, and a request option that graph refuses fails the query.
 
+A policy the Rust API sets on a view directly (`GraphDb::with_policy`) is not merged with any graph's config: it governs every graph of the ledger alike, including a graph whose config gives it `f:policyDefaults` of its own.
+
 A query that can read a graph governed this way runs under a view policy as a whole, so query-time rules are refused. The explain features check the whole ledger instead of the graphs one query reads: where a policy that filters governs any graph, `EXPLAIN ANALYZE` and [derived-fact explanations](../query/datalog-rules.md#explaining-a-derived-fact) are refused, and a plain `EXPLAIN` plans without statistics, even for a query that reads only unfiltered graphs.
 
 Within one graph, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, separate ledgers stay the simplest model.
