@@ -9,6 +9,7 @@ Coverage:
 - [Per-node configuration](#per-node-configuration)
 - [Bootstrapping a 3-node cluster](#bootstrapping-a-3-node-cluster)
 - [Day-2 operations](#day-2-operations)
+- [Backup and restore](#backup-and-restore)
 - [Admin HTTP surface](#admin-http-surface)
 - [Client traffic and follower forwarding](#client-traffic-and-follower-forwarding)
 - [Failure modes](#failure-modes)
@@ -322,6 +323,64 @@ endpoints, archive restores and named-graph drops are checked and accepted.
 A member hands out a ledger's raw history (clones, pulls, commit pages, object requests,
 `fluree show`) only once it holds what the cluster committed and has installed the erasures among it;
 until then it answers `503`, and the client retries.
+
+## Backup and restore
+
+`fluree backup` backs up a running cluster into a repository and restores a new cluster from it. The repository can be a folder or an S3 location, and its storage does not have to match the cluster's. See [`fluree backup`](../cli/backup.md) for every option and for what a backup holds.
+
+### How a backup stays consistent without pausing the cluster
+
+A backup asks the leader for a checkpoint (`GET /cluster/checkpoint`). The leader first confirms with a quorum that it still leads, so the checkpoint holds every write acknowledged before the request. The checkpoint names commits and index files by content id, and those never change once written, so copying them afterwards reproduces the state as of the checkpoint while the cluster keeps writing.
+
+The one hazard is a file that goes away before the run copies it: an index file that garbage collection reclaimed, or commits a rebase replaced. The run notices the missing file, takes a new checkpoint and goes on, reusing what it already copied. A checkpoint is published only once every file it needs is in the repository, so a run that stops partway publishes nothing and the next run resumes it.
+
+### Taking backups
+
+1. Pick a machine that can reach the admin listeners, read the cluster's store and write the repository, then create the repository once:
+
+   ```bash
+   fluree backup init --repo s3://fluree-backups/prod --keep-days 30
+   ```
+
+2. Run backups on a schedule, from cron or any job runner:
+
+   ```bash
+   fluree backup run \
+     --repo s3://fluree-backups/prod \
+     --connection-config /etc/fluree/s3.jsonld \
+     --cluster http://node-1-private:9090 \
+     --cluster http://node-2-private:9090 \
+     --cluster http://node-3-private:9090
+   ```
+
+   List every member: whichever one leads answers. Pass `--admin-token` (or set `FLUREE_ADMIN_TOKEN`) when the nodes run with `--admin-auth-mode`.
+
+3. Check the run's report. A branch whose index could not be copied is restored without one, and items held outside the store are listed for you to copy separately.
+
+`fluree backup list --repo ...` shows the checkpoints a restore can choose from.
+
+### Restoring into a new cluster
+
+A restore brings back the whole deployment as of one checkpoint, into a new cluster. To get back a ledger that was dropped with `--hard`, restore a checkpoint taken before the drop into a separate cluster.
+
+1. Start the new nodes over an **empty** store, each with its own `--raft-storage-path`, on a release that has the restore route.
+2. Initialize the seed node: `fluree cluster init --addr http://new-1-private:9090 ...`.
+3. Restore. Point `--storage-path` or `--connection-config` at the new cluster's store:
+
+   ```bash
+   fluree backup restore \
+     --repo s3://fluree-backups/prod \
+     --connection-config /etc/fluree/s3-restored.jsonld \
+     --cluster http://new-1-private:9090
+   ```
+
+   This takes the newest checkpoint; pass `--checkpoint <id>` for an earlier one. If the restore stops, run the same command again to resume it.
+
+4. Add the other members with `fluree cluster add` and `fluree cluster promote`. They catch up from the leader like any new member.
+5. Reindex each ledger the restore lists, and rebuild each graph source it lists: `fluree bm25 sync --index <name>` for BM25, and `resync_vector_index` in the Rust API for vector indexes. Until a ledger is reindexed, its queries read from commits.
+6. Point clients at the new cluster.
+
+The new cluster keeps its own membership. Ledgers and branches appear all at once at their checkpoint heads, with their full commit history; the new cluster's log starts at the restore. The restore refuses a store that already holds data, and a cluster that does.
 
 ## Admin HTTP surface
 

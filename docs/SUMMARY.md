@@ -10,6 +10,7 @@
   - [info](cli/info.md)
   - [branch](cli/branch.md)
   - [cluster](cli/cluster.md)
+  - [backup](cli/backup.md)
   - [drop](cli/drop.md)
   - [dropped](cli/dropped.md)
   - [graph](cli/graph.md)

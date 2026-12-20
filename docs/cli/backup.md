@@ -1,0 +1,144 @@
+# fluree backup
+
+Back up a Raft cluster into a repository while it keeps running, and restore a new cluster from one.
+
+A backup asks the cluster's leader for a checkpoint of its replicated nameservice: every ledger and branch with its heads, as of one log entry. It then copies every object that checkpoint names from the cluster's store into the repository, checks each object against its content id, and publishes the checkpoint once all of them are there. The cluster is not paused. If an object disappears while the run is reading it, the run takes a new checkpoint and carries on. Each run copies only what the repository does not already hold, so after the first backup a run costs about as much as the writes since the last one.
+
+For the procedure in context, see [Backup and restore](../operations/raft-clusters.md#backup-and-restore) in the Raft clusters guide.
+
+## Where it runs
+
+Run `fluree backup` from any machine that can:
+
+- reach the admin listener (`--raft-listen-addr`) of the cluster's members,
+- read the cluster's store: the shared folder the nodes use as `--storage-path`, or the S3 storage their `--connection-config` names, with credentials to read it,
+- read and write the repository.
+
+The repository can be a folder or an S3 location, and it does not have to use the same kind of storage as the cluster. A common setup is a bucket in another region or account.
+
+## What a backup holds
+
+- Every ledger and branch, with its full commit history and transaction payloads. Soft-dropped ledgers are included until they are purged.
+- Each branch's index, when every file of it can be copied as it stands at the checkpoint. When one cannot, the branch is restored without an index and the restore lists its ledger to reindex.
+- Reasoning indexes, ledger configuration, and retention registrations and schedules.
+- Graph-source definitions, and the R2RML mapping documents stored with them. BM25 and vector indexes are not copied; they are rebuilt from their ledgers after a restore.
+
+Not included:
+
+- Data that lives outside the store, such as the Iceberg tables a graph source reads.
+- A mapping document stored at a `fluree:` address of its own. The run reports each one; copy them separately.
+- The cluster's membership, Raft log and queued transactions. A restored cluster keeps its own membership.
+
+A backup refuses an encrypted store, and the cluster refuses a checkpoint while permanent erasure has reached any branch.
+
+## Common options
+
+| Option | Description |
+|--------|-------------|
+| `--repo <LOCATION>` | The repository: a folder, or `s3://bucket/prefix`. |
+| `--repo-endpoint <URL>` | Endpoint of an S3-compatible service that holds the repository. |
+| `--storage-path <DIR>` | The cluster's store, as the nodes' `--storage-path`. |
+| `--connection-config <PATH>` | The nodes' connection config (JSON-LD), for S3 storage. Use this or `--storage-path`. |
+| `--cluster <URL>` | Admin URL of a cluster member (e.g. `http://node-1-private:9090`). Repeat it for each member; the leader answers. |
+| `--admin-token <TOKEN>` | Bearer token for the admin routes when the nodes require one. Also read from `FLUREE_ADMIN_TOKEN`. |
+
+S3 credentials come from the standard AWS environment (environment variables, profile, or instance role).
+
+## fluree backup init
+
+Create an empty repository.
+
+```bash
+fluree backup init --repo s3://fluree-backups/prod [--keep-days 30]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--keep-days <N>` | Expire checkpoints older than `N` days. The newest checkpoint is always kept. Default: keep every checkpoint. |
+
+Fails if a repository already exists at that location.
+
+## fluree backup policy
+
+Change how long the repository keeps checkpoints.
+
+```bash
+fluree backup policy --repo s3://fluree-backups/prod --keep-days 14
+fluree backup policy --repo s3://fluree-backups/prod --keep-all
+```
+
+The policy takes effect at the end of the next run.
+
+## fluree backup run
+
+Take a checkpoint, copy what changed, publish it, then expire and collect according to the repository's policy.
+
+```bash
+fluree backup run \
+  --repo s3://fluree-backups/prod \
+  --connection-config /etc/fluree/s3.jsonld \
+  --cluster http://node-1-private:9090 \
+  --cluster http://node-2-private:9090 \
+  --cluster http://node-3-private:9090
+```
+
+| Option | Description |
+|--------|-------------|
+| `--no-collect` | Publish without expiring or collecting. |
+| `--json` | Print the report as JSON. |
+
+The report gives the published checkpoint's id, term and log index, and what the run copied. It also flags:
+
+- each branch whose index could not be copied,
+- each item it did not copy, such as data held outside the store.
+
+A checkpoint identical to the newest one is not published again. One that differs only in its log position is published without copying anything.
+
+One backup runs against a repository at a time; a second run while one is going fails and says how long the first one's lease has left. If a run is stopped partway, its lease ends within 10 minutes, and the next run picks up where it left off instead of starting over.
+
+Expiry runs at the end of each successful run. Collection then deletes index files that no remaining checkpoint uses, along with the folders of ledgers and branches that no remaining checkpoint names. Commit history is kept as long as any remaining checkpoint names its ledger, so for a ledger that stays in every checkpoint the repository grows with its history.
+
+Run it on a schedule, for example from cron:
+
+```bash
+# Every hour
+0 * * * * fluree backup run --repo s3://fluree-backups/prod --connection-config /etc/fluree/s3.jsonld --cluster http://node-1-private:9090 --cluster http://node-2-private:9090 --cluster http://node-3-private:9090
+```
+
+## fluree backup list
+
+List the repository's checkpoints, newest first, with any running jobs and the policy.
+
+```bash
+fluree backup list --repo s3://fluree-backups/prod [--json]
+```
+
+A checkpoint marked `PINNED` is being read by a restore and will not expire until that restore finishes.
+
+## fluree backup restore
+
+Restore a checkpoint into a new cluster whose store is empty.
+
+```bash
+fluree backup restore \
+  --repo s3://fluree-backups/prod \
+  --connection-config /etc/fluree/s3-restored.jsonld \
+  --cluster http://new-1-private:9090 \
+  [--checkpoint <ID>]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--checkpoint <ID>` | The checkpoint to restore, as `list` shows it. Default: the newest. |
+| `--json` | Print the report as JSON. |
+
+Here `--storage-path` or `--connection-config` names the **new** cluster's store, and `--cluster` names its members. The new cluster must already be initialized (`fluree cluster init`), with its leader running, and every member must run a release with the restore route.
+
+The restore copies the checkpoint's objects into the new store, then installs the checkpoint through the leader. Ledgers and branches appear all at once, at their heads as of the checkpoint.
+
+A restore refuses a store that already holds data. If it stops partway, run the same command again: it resumes in the store it started, and once installed it reports the same result.
+
+The report lists what needs attention afterwards:
+
+- **Ledgers to reindex.** Their index was not in the backup, so queries read from commits until a reindex runs: `fluree reindex <ledger> --remote <name>`, or `POST /v1/fluree/reindex`.
+- **Graph sources to rebuild.** BM25 indexes rebuild with `fluree bm25 sync --index <name>` or `POST /v1/fluree/bm25/sync`. Vector indexes rebuild with `resync_vector_index` in the Rust API.
