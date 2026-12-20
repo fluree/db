@@ -295,6 +295,12 @@ pub struct SharedNamespaceAllocator {
     /// Atomic split mode — can be set once via `set_split_mode` before
     /// workers start parsing.
     split_mode: AtomicU8,
+    /// The first code no commit has published yet: the lowest code in the
+    /// seeding registry's pending delta (allocated, not yet taken into a
+    /// commit), or else the first code this allocator can hand out. Codes
+    /// below it earlier commits published; codes at or above it are new to
+    /// this import and still to publish.
+    publish_floor: u16,
 }
 
 impl SharedNamespaceAllocator {
@@ -303,7 +309,16 @@ impl SharedNamespaceAllocator {
     /// Used after chunk 0 has been parsed serially to establish the initial
     /// namespace mappings.
     pub fn from_registry(reg: &NamespaceRegistry) -> Self {
+        let next_code = reg.codes.next_code();
+        let publish_floor = reg
+            .delta()
+            .keys()
+            .copied()
+            .filter(|&code| code < OVERFLOW)
+            .min()
+            .map_or(next_code, |pending| pending.min(next_code));
         Self {
+            publish_floor,
             inner: RwLock::new(reg.codes.clone()),
             split_mode: AtomicU8::new(
                 reg.split_mode()
@@ -377,6 +392,25 @@ impl SharedNamespaceAllocator {
         Sid::new(BLANK_NODE, local)
     }
 
+    /// The namespaces a commit publishes: the codes its chunk `used` that
+    /// `publish` reports as not yet published, with their prefixes.
+    /// `publish` is asked once per code below `OVERFLOW`.
+    pub fn unpublished_delta(
+        &self,
+        used: &FxHashSet<u16>,
+        mut publish: impl FnMut(u16) -> bool,
+    ) -> HashMap<u16, String> {
+        let unpublished: FxHashSet<u16> = used
+            .iter()
+            .copied()
+            .filter(|&code| code < OVERFLOW && publish(code))
+            .collect();
+        if unpublished.is_empty() {
+            return HashMap::new();
+        }
+        self.lookup_codes(&unpublished)
+    }
+
     /// Batch lookup of code→prefix mappings for publication.
     ///
     /// Returns mappings for all requested codes. Debug-asserts that every
@@ -421,15 +455,11 @@ impl SharedNamespaceAllocator {
         inner.merge_delta(&delta)
     }
 
-    /// Take a snapshot of the current state for worker initialization.
-    ///
-    /// Returns `(prefix_to_code, next_code)`. Workers use the map for local
-    /// lookups and `next_code` to identify which codes were allocated after
-    /// the snapshot.
-    pub fn snapshot(&self) -> (FxHashMap<String, u16>, u16) {
+    /// Take a snapshot of the current prefix→code map for worker
+    /// initialization. Workers use it for lock-free local lookups.
+    pub fn snapshot(&self) -> FxHashMap<String, u16> {
         let inner = self.inner.read();
-        let codes: FxHashMap<String, u16> = inner.prefix_to_code_map().into_iter().collect();
-        (codes, inner.next_code())
+        inner.prefix_to_code_map().into_iter().collect()
     }
 }
 
@@ -443,34 +473,36 @@ impl SharedNamespaceAllocator {
 /// All `sid_for_iri()` calls use the local map (no lock). Only genuinely
 /// new prefix allocations touch the shared allocator.
 ///
-/// Tracks `new_codes`: codes first observed by this worker that were not in
-/// the initial snapshot (`code >= snapshot_next_code`). This includes codes
-/// allocated by OTHER workers if this worker uses them — because if this
-/// chunk's ops reference a code, the commit must publish it if not already
-/// published by a prior commit.
+/// Tracks `new_codes`: every code this worker uses that is new to the
+/// import (`code >= publish_floor`), whichever worker allocated it and
+/// whether or not it was in the snapshot. If this chunk's ops reference a
+/// code, its commit must publish it unless an earlier commit did: another
+/// worker may have allocated it for a later chunk before this one started.
 pub struct WorkerCache {
     alloc: Arc<SharedNamespaceAllocator>,
     /// Local copy of prefix→code map (for exact lookups).
     local_codes: FxHashMap<String, u16>,
     /// Split mode (copied from allocator, immutable).
     split_mode: NsSplitMode,
-    /// The allocator's `next_code` at snapshot time. Any code >= this value
-    /// was allocated after the snapshot and might need publishing.
-    snapshot_next_code: u16,
-    /// Codes first observed after snapshot (code >= snapshot_next_code, < OVERFLOW).
+    /// The allocator's [`publish_floor`](SharedNamespaceAllocator): any code
+    /// at or above it is new to the import and might need publishing.
+    publish_floor: u16,
+    /// Codes new to the import that this worker used (code >= publish_floor,
+    /// < OVERFLOW).
     new_codes: FxHashSet<u16>,
 }
 
 impl WorkerCache {
     /// Create a new worker cache from a snapshot of the shared allocator.
     pub fn new(alloc: Arc<SharedNamespaceAllocator>) -> Self {
-        let (local_codes, snapshot_next_code) = alloc.snapshot();
+        let local_codes = alloc.snapshot();
         let split_mode = alloc.split_mode();
+        let publish_floor = alloc.publish_floor;
         Self {
             alloc,
             local_codes,
             split_mode,
-            snapshot_next_code,
+            publish_floor,
             new_codes: FxHashSet::default(),
         }
     }
@@ -521,17 +553,17 @@ impl WorkerCache {
         self.alloc.get_prefix(code)
     }
 
-    /// Consume the cache and return the set of codes first observed after
-    /// the snapshot. The serial finalizer uses these for commit-order publication.
+    /// Consume the cache and return the codes new to the import that this
+    /// worker used. The serial finalizer publishes those no earlier commit has.
     pub fn into_new_codes(self) -> FxHashSet<u16> {
         self.new_codes
     }
 
-    /// Track a code as potentially needing publication if it was allocated
-    /// after our snapshot.
+    /// Track a code as potentially needing publication if it is new to the
+    /// import.
     #[inline]
     fn track_code(&mut self, code: u16) {
-        if code >= self.snapshot_next_code && code < OVERFLOW {
+        if code >= self.publish_floor && code < OVERFLOW {
             self.new_codes.insert(code);
         }
     }
@@ -930,5 +962,78 @@ mod tests {
             8,
             "8 threads should allocate 8 distinct prefix codes"
         );
+    }
+
+    /// Parse workers start at different times. When the worker of a later
+    /// chunk allocates a namespace before the worker of an earlier chunk
+    /// starts, the earlier chunk still uses a code no commit has published:
+    /// it must report it, so its commit, the first to use it, publishes it.
+    #[test]
+    fn worker_reports_a_namespace_another_worker_allocated_before_it_started() {
+        use std::sync::Arc;
+
+        let alloc = Arc::new(SharedNamespaceAllocator::from_registry(
+            &NamespaceRegistry::new(),
+        ));
+
+        let mut later_chunk = WorkerCache::new(Arc::clone(&alloc));
+        let code = later_chunk
+            .sid_for_iri("http://example.org/vocab#name")
+            .namespace_code;
+
+        let mut earlier_chunk = WorkerCache::new(Arc::clone(&alloc));
+        assert_eq!(
+            earlier_chunk
+                .sid_for_iri("http://example.org/vocab#name")
+                .namespace_code,
+            code
+        );
+
+        assert!(later_chunk.into_new_codes().contains(&code));
+        assert!(
+            earlier_chunk.into_new_codes().contains(&code),
+            "a chunk reports every unpublished code it uses, whoever allocated it"
+        );
+    }
+
+    /// Codes earlier commits published are not reported again.
+    #[test]
+    fn worker_does_not_report_namespaces_earlier_commits_published() {
+        use std::sync::Arc;
+
+        let mut registry = NamespaceRegistry::new();
+        let published = registry.get_or_allocate("http://example.org/vocab#");
+        registry.take_delta(); // the commit that published it
+        let alloc = Arc::new(SharedNamespaceAllocator::from_registry(&registry));
+
+        let mut worker = WorkerCache::new(alloc);
+        assert_eq!(
+            worker
+                .sid_for_iri("http://example.org/vocab#name")
+                .namespace_code,
+            published
+        );
+        assert!(worker.into_new_codes().is_empty());
+    }
+
+    /// A code the registry holds but no commit has published yet, such as a
+    /// Turtle prelude's prefix registered before the import parses its
+    /// chunks, is new to the import: a chunk that uses it reports it.
+    #[test]
+    fn worker_reports_a_registered_namespace_no_commit_published() {
+        use std::sync::Arc;
+
+        let mut registry = NamespaceRegistry::new();
+        let pending = registry.get_or_allocate("http://example.org/vocab#");
+        let alloc = Arc::new(SharedNamespaceAllocator::from_registry(&registry));
+
+        let mut worker = WorkerCache::new(alloc);
+        assert_eq!(
+            worker
+                .sid_for_iri("http://example.org/vocab#name")
+                .namespace_code,
+            pending
+        );
+        assert!(worker.into_new_codes().contains(&pending));
     }
 }
