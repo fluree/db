@@ -15,6 +15,11 @@
 //!
 //! Commit history in a folder still named is kept, including commits a
 //! rebase left behind.
+//!
+//! What collection cannot read it keeps: everything beneath an index a
+//! retained checkpoint covers but collection cannot walk, and everything at
+//! all when a retained checkpoint's file cannot be read. A damaged index
+//! never stops a collection, so it never stands in the way of a restore.
 
 use fluree_db_binary_index::{ChainCasIds, IndexRoot};
 use fluree_db_consensus::raft::checkpoint::NameServiceCheckpoint;
@@ -23,9 +28,10 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::copy::ChainStore;
-use crate::plan::{plan, Plan};
+use crate::plan::{plan, BranchPlan, Plan};
 use crate::repo::{
-    checkpoint_file_key, JobKind, RepoState, Repository, CHECKPOINTS, JOBS, OBJECTS, SEALS,
+    checkpoint_file_key, JobKind, LeaseKeeper, RepoState, Repository, CHECKPOINTS, JOBS, OBJECTS,
+    SEALS,
 };
 use crate::store::Area;
 use crate::{now_ms, Error, Result};
@@ -36,24 +42,35 @@ pub struct CollectReport {
     pub objects_deleted: u64,
     pub seals_deleted: u64,
     pub checkpoints_removed: Vec<String>,
+    /// What a retained checkpoint names that collection could not read;
+    /// what it might reach was kept.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
 }
 
 /// Remove checkpoints past the policy's window from the published list.
-/// The newest and pinned checkpoints stay. Returns the ids removed.
+///
+/// A checkpoint is the restore point for every moment until the next one
+/// was captured, however long backups found nothing new to publish, so it
+/// expires once that next capture is older than the window. The newest and
+/// pinned checkpoints stay. Returns the ids removed.
 pub(crate) async fn expire(repo: &Repository) -> Result<Vec<String>> {
     repo.update(|state| {
         let Some(days) = state.policy.keep_days else {
             return Ok(Vec::new());
         };
         let cutoff = now_ms() - i64::from(days) * 24 * 60 * 60 * 1000;
-        let newest = state.checkpoints.last().map(|c| c.id.clone());
         let pinned: HashSet<&str> = state.pins.iter().map(|p| p.checkpoint.as_str()).collect();
-        let (gone, kept): (Vec<_>, Vec<_>) = state.checkpoints.iter().cloned().partition(|c| {
-            c.published_at_ms < cutoff
-                && Some(&c.id) != newest.as_ref()
-                && !pinned.contains(c.id.as_str())
-        });
-        let gone: Vec<String> = gone.into_iter().map(|c| c.id).collect();
+        let mut gone = Vec::new();
+        let mut kept = Vec::new();
+        for (i, c) in state.checkpoints.iter().enumerate() {
+            let replaced_at = state.checkpoints.get(i + 1).map(|n| n.captured_at_ms);
+            if replaced_at.is_some_and(|t| t < cutoff) && !pinned.contains(c.id.as_str()) {
+                gone.push(c.id.clone());
+            } else {
+                kept.push(c.clone());
+            }
+        }
         state.checkpoints = kept;
         state.expired.extend(gone.iter().cloned());
         Ok(gone)
@@ -97,12 +114,22 @@ pub(crate) async fn collect(repo: &Repository, holder: &str) -> Result<Option<Co
         }
         Err(e) => return Err(e),
     };
-    let lease = crate::repo::LeaseKeeper::start(repo.clone(), job.clone());
+    let lease = LeaseKeeper::start(repo.clone(), job.clone());
     let state = repo.state().await?;
-    let report = sweep(repo, &state).await?;
-    lease.check()?;
-    let expired: HashSet<String> = state.expired.iter().cloned().collect();
+    let (report, swept) = sweep(repo, &state, &lease).await?;
+    let expired: HashSet<String> = if swept {
+        state.expired.iter().cloned().collect()
+    } else {
+        HashSet::new()
+    };
     repo.update(|state| {
+        if !state
+            .jobs
+            .iter()
+            .any(|j| j.id == job.id && j.holder == job.holder)
+        {
+            return Err(Error::LeaseLost(job.id.clone()));
+        }
         state.expired.retain(|id| !expired.contains(id));
         state.jobs.retain(|j| j.id != job.id);
         Ok(())
@@ -118,6 +145,42 @@ struct Marks {
     /// Address digests of index and reasoning artifacts.
     digests: HashSet<String>,
     chunks: HashSet<String>,
+    /// Index and reasoning prefixes beneath an index collection could not
+    /// walk.
+    kept_prefixes: BTreeSet<String>,
+    /// A retained checkpoint could not be read, so what it names is
+    /// unknown.
+    keep_all: bool,
+    unreadable: Vec<String>,
+}
+
+impl Marks {
+    /// Keep every index and reasoning artifact `branch` could reach.
+    fn keep_indexes(&mut self, branch: &BranchPlan, why: String) {
+        self.unreadable.push(why);
+        for ns in &branch.chain {
+            self.kept_prefixes.extend(swept_prefixes(ns));
+        }
+        for (index_id, _) in &branch.reasoning {
+            self.kept_prefixes
+                .extend(swept_prefixes(&branch.chain[0].reasoning_index(index_id)));
+        }
+    }
+}
+
+/// The prefixes collection sweeps index and reasoning artifacts from in a
+/// namespace whose folder is still named.
+fn swept_prefixes(ns: &StorageNamespace) -> [String; 3] {
+    [
+        format!("{}/index/", ns.branch_prefix()),
+        format!("{}/@reasoning/", ns.branch_prefix()),
+        format!("{}/dicts/", ns.shared_prefix()),
+    ]
+}
+
+/// Whether `e` says something about the object read rather than the store.
+fn unreadable(e: &Error) -> bool {
+    !matches!(e, Error::Store(_))
 }
 
 async fn load_plan(repo: &Repository, id: &str) -> Result<Option<Plan>> {
@@ -143,10 +206,22 @@ async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
     let mut marks = Marks::default();
     let mut roots_read: HashSet<ContentId> = HashSet::new();
     for id in retained {
-        let plan = load_plan(repo, id).await?.ok_or_else(|| Error::Corrupt {
-            key: checkpoint_file_key(id),
-            message: "a retained checkpoint's file is missing".to_string(),
-        })?;
+        let plan = match load_plan(repo, id).await {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                marks.keep_all = true;
+                marks
+                    .unreadable
+                    .push(format!("checkpoint {id}: its file is missing"));
+                continue;
+            }
+            Err(e) if unreadable(&e) => {
+                marks.keep_all = true;
+                marks.unreadable.push(format!("checkpoint {id}: {e}"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         for branch in &plan.branches {
             for ns in &branch.chain {
                 marks.roots.insert(ns.root().to_string());
@@ -154,13 +229,27 @@ async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
             if let Some(retention) = &branch.retention {
                 marks.chunks.extend(retention.chunks.iter().cloned());
             }
-            let Some(coverage) = repo.coverage(id, &branch.key).await? else {
-                continue;
+            let coverage = match repo.coverage(id, &branch.key).await {
+                Ok(Some(coverage)) => coverage,
+                Ok(None) => continue,
+                Err(e) if unreadable(&e) => {
+                    marks.keep_indexes(branch, format!("checkpoint {id}, {}: {e}", branch.key));
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             let store = ChainStore::new(objects.clone(), branch.chain.clone());
             if let Some(root) = coverage.index.and_then(|r| r.parse::<ContentId>().ok()) {
-                if roots_read.insert(root.clone()) {
-                    mark_index(&store, &root, &mut marks.digests).await?;
+                if !roots_read.contains(&root) {
+                    match mark_index(&store, &root, &mut marks.digests).await {
+                        Ok(()) => {
+                            roots_read.insert(root);
+                        }
+                        Err(e) => marks.keep_indexes(
+                            branch,
+                            format!("checkpoint {id}, {}: index {root}: {e}", branch.key),
+                        ),
+                    }
                 }
             }
             for index_id in &coverage.reasoning {
@@ -170,7 +259,15 @@ async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
                 let mut chain = vec![branch.chain[0].reasoning_index(index_id)];
                 chain.extend(branch.chain.iter().cloned());
                 let store = ChainStore::new(objects.clone(), chain);
-                mark_reasoning(&store, head, &mut marks.digests).await?;
+                if let Err(e) = mark_reasoning(&store, head, &mut marks.digests).await {
+                    marks.keep_indexes(
+                        branch,
+                        format!(
+                            "checkpoint {id}, {}: reasoning index {index_id}: {e}",
+                            branch.key
+                        ),
+                    );
+                }
             }
         }
     }
@@ -238,18 +335,42 @@ fn in_kept_folder(key: &str, root: &str, kept: &BTreeSet<String>) -> bool {
     })
 }
 
-async fn sweep(repo: &Repository, state: &RepoState) -> Result<CollectReport> {
+/// Delete what no retained checkpoint needs. Returns whether the expired
+/// checkpoints were looked at; when not, they stay listed for a later
+/// collection.
+async fn sweep(
+    repo: &Repository,
+    state: &RepoState,
+    lease: &LeaseKeeper,
+) -> Result<(CollectReport, bool)> {
     let store = repo.store();
     let objects = Area::new(Arc::clone(store), OBJECTS);
     let seals = Area::new(Arc::clone(store), SEALS);
     let marks = mark(repo, state).await?;
-    let mut report = CollectReport::default();
+    let mut report = CollectReport {
+        unreadable: marks.unreadable.clone(),
+        ..CollectReport::default()
+    };
+    if marks.keep_all {
+        tracing::warn!(unreadable = ?report.unreadable, "collection deleted nothing");
+        return Ok((report, false));
+    }
 
     // Folders the expired checkpoints named.
     let mut folders: BTreeSet<String> = BTreeSet::new();
     let mut namespaces: Vec<StorageNamespace> = Vec::new();
     for id in &state.expired {
-        if let Some(plan) = load_plan(repo, id).await? {
+        let plan = match load_plan(repo, id).await {
+            Ok(plan) => plan,
+            Err(e) if unreadable(&e) => {
+                report
+                    .unreadable
+                    .push(format!("expired checkpoint {id}: {e}"));
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(plan) = plan {
             for branch in &plan.branches {
                 for ns in &branch.chain {
                     folders.insert(ns.root().to_string());
@@ -274,6 +395,7 @@ async fn sweep(repo: &Repository, state: &RepoState) -> Result<CollectReport> {
                 if in_kept_folder(&key, folder, &marks.roots) {
                     continue;
                 }
+                lease.confirm().await?;
                 store.delete(&area.key(&key)).await?;
                 *count += 1;
             }
@@ -285,15 +407,14 @@ async fn sweep(repo: &Repository, state: &RepoState) -> Result<CollectReport> {
         if !marks.roots.contains(&ns.root().to_string()) {
             continue;
         }
-        prefixes.insert(format!("{}/index/", ns.branch_prefix()));
-        prefixes.insert(format!("{}/@reasoning/", ns.branch_prefix()));
-        prefixes.insert(format!("{}/dicts/", ns.shared_prefix()));
+        prefixes.extend(swept_prefixes(ns));
     }
-    for prefix in &prefixes {
+    for prefix in prefixes.difference(&marks.kept_prefixes) {
         for key in objects.list(prefix).await? {
             if marks.digests.contains(stem(&key)) {
                 continue;
             }
+            lease.confirm().await?;
             if seals.exists(&key).await? {
                 store.delete(&seals.key(&key)).await?;
                 report.seals_deleted += 1;
@@ -306,6 +427,7 @@ async fn sweep(repo: &Repository, state: &RepoState) -> Result<CollectReport> {
     let chunk_dir = format!("{}/", fluree_db_api::retention::registry::OBJECTS_DIR);
     for key in objects.list(&chunk_dir).await? {
         if !marks.chunks.contains(stem(&key)) {
+            lease.confirm().await?;
             store.delete(&objects.key(&key)).await?;
             report.objects_deleted += 1;
         }
@@ -329,6 +451,7 @@ async fn sweep(repo: &Repository, state: &RepoState) -> Result<CollectReport> {
         if published.contains(id) {
             continue;
         }
+        lease.confirm().await?;
         store.delete(&key).await?;
         removed.insert(id.to_string());
     }
@@ -343,8 +466,109 @@ async fn sweep(repo: &Repository, state: &RepoState) -> Result<CollectReport> {
             continue;
         };
         if !registered.contains(id) {
+            lease.confirm().await?;
             store.delete(&key).await?;
         }
     }
-    Ok(report)
+    Ok((report, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::{Pin, Policy, Published};
+    use crate::store::tests::memory;
+
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+
+    fn published(id: &str, captured_at_ms: i64) -> Published {
+        Published {
+            id: id.to_string(),
+            term: 1,
+            index: 1,
+            digest: id.to_string(),
+            captured_at_ms,
+            published_at_ms: captured_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_expires_once_the_one_after_it_leaves_the_window() {
+        let repo = Repository::init(memory(), Policy { keep_days: Some(7) })
+            .await
+            .unwrap();
+        let now = now_ms();
+        repo.update(|state| {
+            state.checkpoints = vec![
+                published("x", now - 40 * DAY),
+                published("y", now - 30 * DAY),
+                // Unchanged for 19 days, until a drop changed the deployment.
+                published("a", now - 19 * DAY),
+                published("b", now - 1000),
+            ];
+            state.pins.push(Pin {
+                job: "j".to_string(),
+                checkpoint: "y".to_string(),
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(expire(&repo).await.unwrap(), ["x"]);
+        let kept: Vec<String> = repo
+            .state()
+            .await
+            .unwrap()
+            .checkpoints
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            kept,
+            ["y", "a", "b"],
+            "a still restores the moment before b"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_collection_whose_job_was_taken_over_deletes_nothing() {
+        let repo = Repository::init(memory(), Policy { keep_days: Some(0) })
+            .await
+            .unwrap();
+        let leftovers = ["checkpoints/gone/manifest.json", "jobs/old.json"];
+        for key in leftovers {
+            repo.store().put(key, b"{}").await.unwrap();
+        }
+        let admit = |_: &RepoState, _: i64| Ok(());
+        let (stale, _) = repo
+            .claim_job(JobKind::Collect, "run-a", admit)
+            .await
+            .unwrap();
+        let stale = LeaseKeeper::start(repo.clone(), stale);
+        repo.update(|state| {
+            state.expired.push("gone".to_string());
+            state.jobs[0].lease_until_ms = 0;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (current, _) = repo
+            .claim_job(JobKind::Collect, "run-b", admit)
+            .await
+            .unwrap();
+        let state = repo.state().await.unwrap();
+
+        stale.forget_confirmation();
+        let swept = sweep(&repo, &state, &stale).await;
+        assert!(matches!(swept, Err(Error::LeaseLost(_))), "{swept:?}");
+        for key in leftovers {
+            assert!(repo.store().exists(key).await.unwrap(), "{key}");
+        }
+
+        let current = LeaseKeeper::start(repo.clone(), current);
+        sweep(&repo, &state, &current).await.unwrap();
+        for key in leftovers {
+            assert!(!repo.store().exists(key).await.unwrap(), "{key}");
+        }
+    }
 }

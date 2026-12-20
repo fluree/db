@@ -2,7 +2,7 @@
 //! built from the file nameservice's records.
 
 use async_trait::async_trait;
-use fluree_db_api::{Fluree, FlureeBuilder, ReindexOptions};
+use fluree_db_api::{ConflictStrategy, Fluree, FlureeBuilder, ReindexOptions};
 use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, CHECKPOINT_FORMAT};
 use fluree_db_consensus::raft::state_machine::{
     CheckpointData, CheckpointSource, IndexState, LedgerRecord, NameServiceState, RefEntry, RefKey,
@@ -131,9 +131,13 @@ async fn fixture(dir: &Path) -> Fluree {
 
 /// The checkpoint a Raft group holding `fluree`'s nameservice would give.
 async fn checkpoint(dir: &Path, fluree: &Fluree, index: u64) -> Vec<u8> {
+    checkpoint_of(dir, fluree, index, &["main", "dev"]).await
+}
+
+async fn checkpoint_of(dir: &Path, fluree: &Fluree, index: u64, of: &[&str]) -> Vec<u8> {
     let mut state = NameServiceState::default();
     let mut branches = Vec::new();
-    for branch in ["main", "dev"] {
+    for &branch in of {
         let id = format!("{LEDGER}:{branch}");
         let record = fluree.nameservice().lookup(&id).await.unwrap().unwrap();
         state.refs.insert(
@@ -265,6 +269,81 @@ async fn a_backup_restores_into_an_empty_store_and_reads_the_same() {
     assert_eq!(
         names(&restored_fluree, "bk:dev").await,
         ["dev 0", "main 0", "main 1", "main 2", "main 3"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_target_restores_with_its_own_copy_of_the_merged_history() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = open(live_dir.path()).await;
+    fluree.create_ledger(LEDGER).await.unwrap();
+    insert(&fluree, "bk:main", "m0", "main 0").await;
+    // Both sources sort after main, so the walk reaches their commits first.
+    fluree
+        .create_branch(LEDGER, "next", None, None)
+        .await
+        .unwrap();
+    for i in 0..3 {
+        insert(&fluree, "bk:next", &format!("n{i}"), &format!("next {i}")).await;
+    }
+    let merged = fluree
+        .merge_branch(LEDGER, "next", None, ConflictStrategy::default())
+        .await
+        .unwrap();
+    assert!(merged.fast_forward);
+    fluree
+        .create_branch(LEDGER, "work", None, None)
+        .await
+        .unwrap();
+    insert(&fluree, "bk:work", "w0", "work 0").await;
+    insert(&fluree, "bk:main", "m1", "main 1").await;
+    let merged = fluree
+        .merge_branch(LEDGER, "work", None, ConflictStrategy::default())
+        .await
+        .unwrap();
+    assert!(!merged.fast_forward);
+
+    let file = checkpoint_of(live_dir.path(), &fluree, 10, &["main", "next", "work"]).await;
+    let cluster = FakeCluster::with([file.clone()]);
+    let repo = Repository::init(memory(), Policy { keep_days: None })
+        .await
+        .unwrap();
+    run_backup(file_store(live_dir.path()), &repo, &cluster, &options())
+        .await
+        .unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let target = file_store(target_dir.path());
+    run_restore(
+        &repo,
+        Arc::clone(&target),
+        &cluster,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // Every commit main holds in its own folder, the merged ones included.
+    let plan = crate::plan::plan(&NameServiceCheckpoint::from_json(&file).unwrap()).unwrap();
+    let main = plan.branches.iter().find(|b| b.key == "bk:main").unwrap();
+    let commits = format!("{}/commit/", main.chain[0].branch_prefix());
+    let mut live_commits = file_store(live_dir.path()).list(&commits).await.unwrap();
+    let mut restored_commits = target.list(&commits).await.unwrap();
+    live_commits.sort();
+    restored_commits.sort();
+    assert!(live_commits.len() >= 6, "{live_commits:?}");
+    assert_eq!(restored_commits, live_commits);
+
+    // With its sources dropped, main still reads its whole history.
+    copy_nameservice(live_dir.path(), target_dir.path());
+    let restored = open(target_dir.path()).await;
+    for source in ["next", "work"] {
+        restored.drop_branch(LEDGER, source).await.unwrap();
+    }
+    drop(restored);
+    let reopened = open(target_dir.path()).await;
+    assert_eq!(
+        names(&reopened, "bk:main").await,
+        ["main 0", "main 1", "next 0", "next 1", "next 2", "work 0"]
     );
 }
 
@@ -685,3 +764,245 @@ async fn a_restore_stopped_before_its_install_resumes_in_its_store_and_installs_
         "the finished restore removes its marker"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_index_in_the_repository_stops_neither_collection_nor_a_restore() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = fixture(live_dir.path()).await;
+    let repo_store = memory();
+    let repo = Repository::init(Arc::clone(&repo_store), Policy { keep_days: Some(0) })
+        .await
+        .unwrap();
+    let live = file_store(live_dir.path());
+    let cluster = FakeCluster::with([checkpoint(live_dir.path(), &fluree, 10).await]);
+    run_backup(Arc::clone(&live), &repo, &cluster, &options())
+        .await
+        .unwrap();
+    insert(&fluree, "bk:main", "m4", "main 4").await;
+    fluree
+        .reindex("bk:main", ReindexOptions::default())
+        .await
+        .unwrap();
+    let file = checkpoint(live_dir.path(), &fluree, 11).await;
+    cluster.set(file.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let second = run_backup(Arc::clone(&live), &repo, &cluster, &options())
+        .await
+        .unwrap();
+    let second = second.published.unwrap().id;
+
+    // Main's index root in the repository no longer holds what its id says.
+    let root: fluree_db_core::ContentId = repo
+        .coverage(&second, "bk:main")
+        .await
+        .unwrap()
+        .unwrap()
+        .index
+        .unwrap()
+        .parse()
+        .unwrap();
+    let plan = crate::plan::plan(&NameServiceCheckpoint::from_json(&file).unwrap()).unwrap();
+    let main = plan.branches.iter().find(|b| b.key == "bk:main").unwrap();
+    let mut damaged = false;
+    for key in crate::copy::candidate_keys(&root, &main.chain[0]) {
+        let key = format!("{}{key}", crate::repo::OBJECTS);
+        if repo_store.exists(&key).await.unwrap() {
+            repo_store.put(&key, b"damaged").await.unwrap();
+            damaged = true;
+        }
+    }
+    assert!(damaged);
+
+    // The next run expires the first checkpoint and collects around it.
+    let third = run_backup(
+        Arc::clone(&live),
+        &repo,
+        &cluster,
+        &BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(third.expired.len(), 1);
+    let collected = third.collected.expect("collection ran");
+    assert_eq!(collected.unreadable.len(), 1, "{collected:?}");
+    assert_eq!(collected.checkpoints_removed, third.expired);
+    let state = repo.state().await.unwrap();
+    assert!(state.jobs.is_empty() && state.expired.is_empty());
+
+    let target_dir = tempfile::tempdir().unwrap();
+    let restored = run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &cluster,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.reindex, ["bk:main"]);
+    let installed = cluster.installed.lock().unwrap().clone();
+    let installed = NameServiceCheckpoint::from_json(&installed[0].1).unwrap();
+    for (key, entry) in &installed.data.refs {
+        assert_eq!(entry.index.is_some(), key.branch == "dev", "{key:?}");
+    }
+    copy_nameservice(live_dir.path(), target_dir.path());
+    let restored = open(target_dir.path()).await;
+    assert_eq!(
+        names(&restored, "bk:dev").await,
+        names(&fluree, "bk:dev").await
+    );
+}
+
+#[tokio::test]
+async fn an_abandoned_restore_is_aborted_and_collection_goes_on() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = fixture(live_dir.path()).await;
+    let repo = Repository::init(memory(), Policy { keep_days: Some(0) })
+        .await
+        .unwrap();
+    let live = file_store(live_dir.path());
+    let cluster = FakeCluster::with([checkpoint(live_dir.path(), &fluree, 10).await]);
+    run_backup(Arc::clone(&live), &repo, &cluster, &options())
+        .await
+        .unwrap();
+    insert(&fluree, "bk:main", "m4", "main 4").await;
+    cluster.set(checkpoint(live_dir.path(), &fluree, 11).await);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    run_backup(Arc::clone(&live), &repo, &cluster, &options())
+        .await
+        .unwrap();
+
+    let failing = InstallFails {
+        inner: &cluster,
+        attempted: Mutex::default(),
+    };
+    let abandoned_dir = tempfile::tempdir().unwrap();
+    run_restore(
+        &repo,
+        file_store(abandoned_dir.path()),
+        &failing,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    let job = repo.state().await.unwrap().jobs[0].clone();
+
+    // While the restore stays registered, nothing is collected.
+    let blocked = run_backup(
+        Arc::clone(&live),
+        &repo,
+        &cluster,
+        &BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked.expired.len(), 1);
+    assert!(blocked.collected.is_none());
+
+    assert!(matches!(repo.abort_job(&job.id).await, Err(Error::Busy(_))));
+    repo.update(|state| {
+        state.jobs[0].lease_until_ms = 0;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    repo.abort_job(&job.id).await.unwrap();
+    let state = repo.state().await.unwrap();
+    assert!(state.jobs.is_empty() && state.pins.is_empty());
+
+    let collected = run_backup(
+        Arc::clone(&live),
+        &repo,
+        &cluster,
+        &BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(collected.collected.is_some());
+    assert!(repo.state().await.unwrap().expired.is_empty());
+
+    let target_dir = tempfile::tempdir().unwrap();
+    run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &cluster,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    copy_nameservice(live_dir.path(), target_dir.path());
+    let restored = open(target_dir.path()).await;
+    assert_eq!(
+        names(&restored, "bk:main").await,
+        names(&fluree, "bk:main").await
+    );
+}
+
+#[tokio::test]
+async fn graph_source_indexes_are_reported_by_how_they_come_back() {
+    use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = fixture(live_dir.path()).await;
+    let mut file =
+        NameServiceCheckpoint::from_json(&checkpoint(live_dir.path(), &fluree, 10).await).unwrap();
+    let index = fluree_db_core::ContentId::new(
+        fluree_db_core::ContentKind::GraphSourceSnapshot,
+        b"an index snapshot",
+    );
+    for (name, source_type, indexed) in [
+        ("search", GraphSourceType::Bm25, true),
+        ("near", GraphSourceType::Vector, true),
+        ("places", GraphSourceType::Geo, true),
+        ("tables", GraphSourceType::Iceberg, false),
+    ] {
+        let mut record = GraphSourceRecord::new(name, "main", source_type, "{}", vec![]);
+        if indexed {
+            record.index_id = Some(index.clone());
+            record.index_t = 3;
+        }
+        file.data
+            .graph_sources
+            .push((format!("{name}:main"), record));
+    }
+    file.data.graph_sources.sort_by(|a, b| a.0.cmp(&b.0));
+    let cluster = FakeCluster::with([file.to_json()]);
+    let repo = Repository::init(memory(), Policy { keep_days: None })
+        .await
+        .unwrap();
+
+    let backup = run_backup(file_store(live_dir.path()), &repo, &cluster, &options())
+        .await
+        .unwrap();
+    assert_eq!(backup.not_copied.len(), 1, "{:?}", backup.not_copied);
+    assert!(backup.not_copied[0].contains("places:main"));
+
+    let target_dir = tempfile::tempdir().unwrap();
+    let restored = run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &cluster,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    let ids = |sources: &[crate::GraphSourceRef]| -> Vec<String> {
+        sources
+            .iter()
+            .map(|s| format!("{} {}", s.id, s.source_type))
+            .collect()
+    };
+    assert_eq!(
+        ids(&restored.resync),
+        ["near:main Vector", "search:main Bm25"]
+    );
+    assert_eq!(ids(&restored.cannot_rebuild), ["places:main Geo"]);
+    let installed = cluster.installed.lock().unwrap().clone();
+    let installed = NameServiceCheckpoint::from_json(&installed[0].1).unwrap();
+    assert!(installed
+        .data
+        .graph_sources
+        .iter()
+        .all(|(_, r)| r.index_id.is_none()));
+}
+
+#[cfg(feature = "aws-testcontainers")]
+mod s3;

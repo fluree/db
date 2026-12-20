@@ -341,21 +341,30 @@ impl Copier {
 
     /// Copy every commit reachable from `frontier` and its transaction,
     /// stopping at sealed commits and at commits in `done`.
+    ///
+    /// A commit is done at the key it was found at, not by its id: a merge
+    /// copies the source's commits into the target's folder, and the
+    /// target, which does not look in the source's folder, needs its own
+    /// copy even when the source's walk reached the commit first.
     pub async fn walk_commits(
         &self,
         mut frontier: Vec<(ContentId, String)>,
         chains: &HashMap<String, Vec<StorageNamespace>>,
-        mut done: HashSet<ContentId>,
+        mut done: HashSet<String>,
         sink: &mut dyn ProgressSink,
     ) -> CopyResult<()> {
         let mut finished = Vec::new();
         while let Some((id, branch)) = frontier.pop() {
-            if !done.insert(id.clone()) {
-                continue;
-            }
             let chain = chains.get(&branch).ok_or_else(|| {
                 CopyError::Missing(format!("branch {branch} left the checkpoint"))
             })?;
+            if chain
+                .iter()
+                .flat_map(|ns| candidate_keys(&id, ns))
+                .any(|key| done.contains(&key))
+            {
+                continue;
+            }
             if self.commit_sealed(&id, chain).await? {
                 continue;
             }
@@ -363,6 +372,7 @@ impl Copier {
             let (key, bytes) = self.find(&id, chain).await?.ok_or_else(|| {
                 CopyError::Missing(format!("commit {id} of {branch} is not in the store"))
             })?;
+            done.insert(key.clone());
             self.stats.commits_read.fetch_add(1, Ordering::Relaxed);
             self.check(&id, &key, &bytes)?;
             let envelope = read_commit_envelope(&bytes)
@@ -378,7 +388,7 @@ impl Copier {
                 self.write(&key, &bytes).await?;
             }
             frontier.extend(envelope.parents.into_iter().map(|p| (p, branch.clone())));
-            finished.push(id.to_string());
+            finished.push(key);
             if finished.len() >= self.segment_commits {
                 sink.segment(Progress {
                     done: std::mem::take(&mut finished),

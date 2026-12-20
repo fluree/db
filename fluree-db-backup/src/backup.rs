@@ -152,7 +152,7 @@ async fn run(
     let newest = repo.state().await?.checkpoints.last().cloned();
     let mut recaptures = 0;
     loop {
-        lease.check()?;
+        lease.confirm().await?;
         let (checkpoint_ref, bytes) = match &record.checkpoint {
             Some(checkpoint_ref) => {
                 let key = checkpoint_file_key(&checkpoint_ref.id);
@@ -192,7 +192,7 @@ async fn run(
                     }
                 }
                 record.checkpoint = Some(checkpoint_ref.clone());
-                repo.put_json(&job_key(&job.id), &record).await?;
+                lease.put_json(&job_key(&job.id), &record).await?;
                 (checkpoint_ref, bytes)
             }
         };
@@ -238,7 +238,7 @@ async fn run(
                 }
                 record.checkpoint = None;
                 record.recaptures += 1;
-                repo.put_json(&job_key(&job.id), &record).await?;
+                lease.put_json(&job_key(&job.id), &record).await?;
             }
             Err(CopyError::Fatal(e)) => return Err(e),
         }
@@ -286,7 +286,7 @@ async fn copy_checkpoint(
 
     // Indexes first: the live system releases superseded ones.
     for branch in &plan.branches {
-        lease.check()?;
+        lease.confirm().await?;
         let mut coverage = Coverage {
             key: branch.key.clone(),
             index: None,
@@ -332,6 +332,7 @@ async fn copy_checkpoint(
     // Commit history, resuming from the job's progress.
     let mut sink = JobProgress {
         repo,
+        lease,
         job,
         checkpoint: &checkpoint.id,
         next: 0,
@@ -351,7 +352,7 @@ async fn copy_checkpoint(
         .await?;
 
     for branch in &plan.branches {
-        lease.check()?;
+        lease.confirm().await?;
         for config in &branch.configs {
             copier.ensure(config, &branch.chain).await?;
         }
@@ -468,6 +469,7 @@ fn manifest(checkpoint: &CheckpointRef, plan: &Plan) -> Manifest {
 /// A backup job's walk progress, as segments in the repository.
 struct JobProgress<'a> {
     repo: &'a Repository,
+    lease: &'a LeaseKeeper,
     job: &'a str,
     checkpoint: &'a str,
     next: u32,
@@ -475,7 +477,7 @@ struct JobProgress<'a> {
 
 impl JobProgress<'_> {
     /// The frontier and finished commits the job's segments record.
-    async fn load(&mut self) -> Result<Option<(Vec<(ContentId, String)>, HashSet<ContentId>)>> {
+    async fn load(&mut self) -> Result<Option<(Vec<(ContentId, String)>, HashSet<String>)>> {
         let mut keys = self
             .repo
             .store()
@@ -494,9 +496,7 @@ impl JobProgress<'_> {
                     message: format!("{id} is not an id"),
                 })
             };
-            for id in &progress.done {
-                done.insert(parse(id)?);
-            }
+            done.extend(progress.done);
             frontier = Some(
                 progress
                     .frontier
@@ -514,7 +514,7 @@ impl JobProgress<'_> {
 impl ProgressSink for JobProgress<'_> {
     async fn segment(&mut self, progress: Progress) -> Result<()> {
         let key = progress_key(self.job, self.checkpoint, self.next);
-        self.repo.put_json(&key, &progress).await?;
+        self.lease.put_json(&key, &progress).await?;
         self.next += 1;
         Ok(())
     }

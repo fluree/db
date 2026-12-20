@@ -11,8 +11,8 @@ use colored::Colorize;
 use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
 use fluree_db_backup::{
-    run_backup, run_restore, AdminClient, BackupOptions, BackupReport, ObjectStore, Policy,
-    Repository, RestoreOptions, RestoreReport,
+    run_backup, run_restore, AdminClient, BackupOptions, BackupReport, JobKind, ObjectStore,
+    Policy, Repository, RestoreOptions, RestoreReport,
 };
 use std::sync::Arc;
 
@@ -68,6 +68,23 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             }
         }
         BackupAction::List { repo, json } => list(&repo, json).await,
+        BackupAction::Abort { repo, job } => {
+            let repository = open_repo(&repo).await?;
+            let job = repository.abort_job(&job).await.map_err(backup_err)?;
+            println!(
+                "{} aborted {:?} job {}",
+                "✓".green().bold(),
+                job.kind,
+                job.id
+            );
+            if job.kind == JobKind::Restore {
+                println!(
+                    "  {} its target store holds a partial restore; empty it before restoring into it",
+                    "!".yellow()
+                );
+            }
+            Ok(())
+        }
         BackupAction::Restore {
             repo,
             store,
@@ -123,7 +140,11 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
         let lease = if job.lease_live(now) {
             format!("held until {}", timestamp(job.lease_until_ms))
         } else {
-            "lease expired; the next run of its kind takes it over".to_string()
+            format!(
+                "lease expired; the next run of its kind takes it over, \
+                 or `fluree backup abort {}` drops it",
+                job.id
+            )
         };
         println!(
             "Job {} ({:?}, started {}): {lease}",
@@ -189,6 +210,12 @@ fn print_backup(report: &BackupReport) {
             collected.seals_deleted,
             collected.checkpoints_removed.len()
         );
+        for what in &collected.unreadable {
+            println!(
+                "  {} unreadable in the repository, kept what it may reach: {what}",
+                "!".yellow()
+            );
+        }
     }
 }
 
@@ -221,20 +248,36 @@ fn print_restore(report: &RestoreReport) {
     }
     if !report.resync.is_empty() {
         println!(
-            "  {} these graph sources restored without their index; sync each to rebuild it:",
+            "  {} these graph sources restored without their index; rebuild each:",
             "!".yellow()
         );
         for source in &report.resync {
-            println!("    {source}");
+            let how = match source.source_type.as_str() {
+                "Bm25" => format!("fluree bm25 sync --index {}", source.id),
+                "Vector" => "resync_vector_index in the Rust API".to_string(),
+                other => format!("a {other} source"),
+            };
+            println!("    {} ({how})", source.id);
+        }
+    }
+    if !report.cannot_rebuild.is_empty() {
+        println!(
+            "  {} these graph sources restored without their index, which this release \
+             cannot rebuild:",
+            "!".yellow()
+        );
+        for source in &report.cannot_rebuild {
+            println!("    {} ({})", source.id, source.source_type);
         }
     }
 }
 
 fn describe_policy(keep_days: Option<u32>) -> String {
     match keep_days {
-        Some(days) => {
-            format!("Checkpoints older than {days} day(s) expire; the newest is always kept.")
-        }
+        Some(days) => format!(
+            "A restore can reach back {days} day(s): a checkpoint expires once the one \
+             after it is older than that. The newest is always kept."
+        ),
         None => "Every checkpoint is kept.".to_string(),
     }
 }

@@ -20,6 +20,7 @@ use crate::{now_ms, Error, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,14 +40,19 @@ pub(crate) const LEASE: Duration = Duration::from_secs(10 * 60);
 /// How often a holder renews its lease.
 pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(2 * 60);
 
+/// How long a holder acts on its lease before confirming it again: before
+/// it deletes or writes job state.
+pub(crate) const CONFIRM_AFTER: Duration = Duration::from_secs(30);
+
 /// How many lost races a state update retries.
 const UPDATE_ATTEMPTS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Policy {
-    /// Checkpoints older than this many days expire; `None` keeps every
-    /// checkpoint. The newest checkpoint never expires.
+    /// How many days back a restore can reach: a checkpoint expires once
+    /// the checkpoint after it was captured longer ago than this. `None`
+    /// keeps every checkpoint. The newest checkpoint never expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_days: Option<u32>,
 }
@@ -226,6 +232,7 @@ pub struct JobRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
+    /// The live keys of the commits finished.
     pub done: Vec<String>,
     pub frontier: Vec<Frontier>,
 }
@@ -455,15 +462,51 @@ impl Repository {
         .await
     }
 
-    /// Remove `job`'s registration, its pins, its record and its progress.
+    /// Remove `job`'s registration, its pins, its record and its progress,
+    /// failing if another run took it over.
     pub(crate) async fn finish_job(&self, job: &Job) -> Result<()> {
         self.update(|state| {
+            if !state
+                .jobs
+                .iter()
+                .any(|j| j.id == job.id && j.holder == job.holder)
+            {
+                return Err(Error::LeaseLost(job.id.clone()));
+            }
             state.jobs.retain(|j| j.id != job.id);
             state.pins.retain(|p| p.job != job.id);
             Ok(())
         })
         .await?;
         self.remove_job_files(&job.id).await
+    }
+
+    /// Remove a job no run holds: one whose run stopped and that no later
+    /// run will finish, such as a restore whose target is abandoned. Refuses
+    /// a job whose lease is live.
+    pub async fn abort_job(&self, id: &str) -> Result<Job> {
+        let job = self
+            .update(|state| {
+                let now = now_ms();
+                let job = state
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound(format!("no job {id} is registered")))?;
+                if job.lease_live(now) {
+                    return Err(Error::Busy(format!(
+                        "job {id} is running; its lease ends in {} s",
+                        (job.lease_until_ms - now) / 1000
+                    )));
+                }
+                state.jobs.retain(|j| j.id != id);
+                state.pins.retain(|p| p.job != id);
+                Ok(job)
+            })
+            .await?;
+        self.remove_job_files(id).await?;
+        Ok(job)
     }
 
     pub(crate) async fn remove_job_files(&self, id: &str) -> Result<()> {
@@ -477,23 +520,28 @@ impl Repository {
 
 /// Renews a job's lease in the background while the job runs.
 pub(crate) struct LeaseKeeper {
+    repo: Repository,
     job: Job,
-    lost: Arc<std::sync::atomic::AtomicBool>,
+    lost: Arc<AtomicBool>,
+    /// When the repository last confirmed the lease, in ms.
+    confirmed_at: Arc<AtomicI64>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl LeaseKeeper {
     pub fn start(repo: Repository, job: Job) -> Self {
-        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost = Arc::new(AtomicBool::new(false));
+        let confirmed_at = Arc::new(AtomicI64::new(now_ms()));
         let task = tokio::spawn({
-            let (job, lost) = (job.clone(), Arc::clone(&lost));
+            let (repo, job) = (repo.clone(), job.clone());
+            let (lost, confirmed_at) = (Arc::clone(&lost), Arc::clone(&confirmed_at));
             async move {
                 loop {
                     tokio::time::sleep(RENEW_EVERY).await;
                     match repo.renew(&job).await {
-                        Ok(()) => {}
+                        Ok(()) => confirmed_at.store(now_ms(), Ordering::SeqCst),
                         Err(Error::LeaseLost(_)) => {
-                            lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                            lost.store(true, Ordering::SeqCst);
                             return;
                         }
                         Err(e) => tracing::warn!(job = %job.id, error = %e, "lease not renewed"),
@@ -501,19 +549,53 @@ impl LeaseKeeper {
                 }
             }
         });
-        Self { job, lost, task }
+        Self {
+            repo,
+            job,
+            lost,
+            confirmed_at,
+            task,
+        }
     }
 
     pub fn job(&self) -> &Job {
         &self.job
     }
 
-    /// Fails once another run has taken the job over.
-    pub fn check(&self) -> Result<()> {
-        if self.lost.load(std::sync::atomic::Ordering::SeqCst) {
+    /// Fails once another run has taken the job over. Asks the repository
+    /// again when it last confirmed the lease more than [`CONFIRM_AFTER`]
+    /// ago, so a run that was suspended finds out before it acts.
+    pub async fn confirm(&self) -> Result<()> {
+        if self.lost.load(Ordering::SeqCst) {
             return Err(Error::LeaseLost(self.job.id.clone()));
         }
-        Ok(())
+        let confirmed_at = self.confirmed_at.load(Ordering::SeqCst);
+        if now_ms() - confirmed_at < CONFIRM_AFTER.as_millis() as i64 {
+            return Ok(());
+        }
+        match self.repo.renew(&self.job).await {
+            Ok(()) => {
+                self.confirmed_at.store(now_ms(), Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => {
+                if matches!(e, Error::LeaseLost(_)) {
+                    self.lost.store(true, Ordering::SeqCst);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Write a record of the job, once [`Self::confirm`] holds.
+    pub async fn put_json<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.confirm().await?;
+        self.repo.put_json(key, value).await
+    }
+
+    #[cfg(test)]
+    pub fn forget_confirmation(&self) {
+        self.confirmed_at.store(0, Ordering::SeqCst);
     }
 }
 
@@ -628,5 +710,97 @@ mod tests {
         repo.renew(&second).await.unwrap();
         repo.finish_job(&second).await.unwrap();
         assert!(repo.state().await.unwrap().jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_job_was_taken_over_changes_nothing_of_it() {
+        let repo = Repository::init(memory(), Policy { keep_days: None })
+            .await
+            .unwrap();
+        let admit = |_: &RepoState, _: i64| Ok(());
+        let (stale, _) = repo
+            .claim_job(JobKind::Restore, "run-a", admit)
+            .await
+            .unwrap();
+        let keeper = LeaseKeeper::start(repo.clone(), stale.clone());
+        repo.update(|state| {
+            state.pins.push(Pin {
+                job: stale.id.clone(),
+                checkpoint: "c".to_string(),
+            });
+            state.jobs[0].lease_until_ms = 0;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (current, taken) = repo
+            .claim_job(JobKind::Restore, "run-b", admit)
+            .await
+            .unwrap();
+        assert!(taken);
+        repo.put_json(&job_key(&current.id), &"current")
+            .await
+            .unwrap();
+
+        // The first run wakes after the second took its job over.
+        keeper.forget_confirmation();
+        assert!(matches!(keeper.confirm().await, Err(Error::LeaseLost(_))));
+        assert!(matches!(
+            keeper.put_json(&job_key(&stale.id), &"stale").await,
+            Err(Error::LeaseLost(_))
+        ));
+        assert!(matches!(
+            repo.finish_job(&stale).await,
+            Err(Error::LeaseLost(_))
+        ));
+        let state = repo.state().await.unwrap();
+        assert_eq!(state.jobs, std::slice::from_ref(&current));
+        assert_eq!(state.pins.len(), 1, "the second run's pin stays");
+        assert_eq!(
+            repo.get_json::<String>(&job_key(&current.id))
+                .await
+                .unwrap(),
+            Some("current".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_no_run_holds_can_be_aborted() {
+        let repo = Repository::init(memory(), Policy { keep_days: None })
+            .await
+            .unwrap();
+        let (job, _) = repo
+            .claim_job(JobKind::Restore, "run-a", |_, _| Ok(()))
+            .await
+            .unwrap();
+        repo.update(|state| {
+            state.pins.push(Pin {
+                job: job.id.clone(),
+                checkpoint: "c".to_string(),
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        repo.put_json(&job_key(&job.id), &"record").await.unwrap();
+        repo.put_json(&progress_key(&job.id, "c", 0), &"progress")
+            .await
+            .unwrap();
+
+        assert!(matches!(repo.abort_job(&job.id).await, Err(Error::Busy(_))));
+        assert!(matches!(
+            repo.abort_job("not-a-job").await,
+            Err(Error::NotFound(_))
+        ));
+        repo.update(|state| {
+            state.jobs[0].lease_until_ms = 0;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(repo.abort_job(&job.id).await.unwrap().id, job.id);
+        let state = repo.state().await.unwrap();
+        assert!(state.jobs.is_empty() && state.pins.is_empty());
+        assert!(repo.store().list(JOBS).await.unwrap().is_empty());
     }
 }

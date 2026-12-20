@@ -14,14 +14,14 @@
 use fluree_db_consensus::raft::checkpoint::{checkpoint_digest, NameServiceCheckpoint};
 use fluree_db_core::reasoning_index::ReasoningIndexes;
 use fluree_db_core::ContentId;
-use fluree_db_nameservice::{DroppedLedger, GraphSourceType};
+use fluree_db_nameservice::DroppedLedger;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::backup::chains;
 use crate::copy::{Copier, CopyCounts, CopyError, IndexOutcome, NoProgress};
-use crate::plan::{plan, Plan};
+use crate::plan::{index_recovery, plan, IndexRecovery, Plan};
 use crate::repo::{
     checkpoint_file_key, job_key, JobKind, JobRecord, LeaseKeeper, Pin, Repository, OBJECTS,
 };
@@ -58,10 +58,21 @@ pub struct RestoreReport {
     pub copied: CopyCounts,
     /// Branches restored without their index, to reindex.
     pub reindex: Vec<String>,
-    /// Graph sources to resynchronise from their ledgers.
-    pub resync: Vec<String>,
+    /// Graph sources restored without their index, to resynchronise from
+    /// their ledgers.
+    pub resync: Vec<GraphSourceRef>,
+    /// Graph sources restored without their index that this release cannot
+    /// rebuild.
+    pub cannot_rebuild: Vec<GraphSourceRef>,
     /// What the checkpoint names that the repository does not hold.
     pub not_copied: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphSourceRef {
+    pub id: String,
+    pub source_type: String,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -128,7 +139,7 @@ async fn restore(
                 operation: Some(job.id.clone()),
                 installed_at_index: None,
             };
-            repo.put_json(&job_key(&job.id), &record).await?;
+            lease.put_json(&job_key(&job.id), &record).await?;
             record
         }
     };
@@ -205,11 +216,11 @@ async fn restore(
         })?;
 
     target.sync().await?;
-    let (file, reindex, resync) = install_file(checkpoint, &covered)?;
-    lease.check()?;
-    let log_index = cluster.restore(&operation, &file).await?;
+    let installing = install_file(checkpoint, &covered)?;
+    lease.confirm().await?;
+    let log_index = cluster.restore(&operation, &installing.file).await?;
     record.installed_at_index = Some(log_index);
-    repo.put_json(&job_key(&job.id), &record).await?;
+    lease.put_json(&job_key(&job.id), &record).await?;
 
     repo.finish_job(&job).await?;
     target.delete(MARKER_KEY).await?;
@@ -218,8 +229,9 @@ async fn restore(
         operation,
         log_index,
         copied: copier.stats.snapshot(),
-        reindex,
-        resync,
+        reindex: installing.reindex,
+        resync: installing.resync,
+        cannot_rebuild: installing.cannot_rebuild,
         not_copied: plan.not_copied,
     })
 }
@@ -312,7 +324,7 @@ async fn copy(
         .await?;
     let mut covered = Covered::default();
     for branch in &plan.branches {
-        lease.check()?;
+        lease.confirm().await?;
         for config in &branch.configs {
             copier.ensure(config, &branch.chain).await?;
         }
@@ -366,13 +378,18 @@ async fn copy(
     Ok(covered)
 }
 
+/// The checkpoint file to install, and what it leaves to rebuild.
+struct Installing {
+    file: Vec<u8>,
+    reindex: Vec<String>,
+    resync: Vec<GraphSourceRef>,
+    cannot_rebuild: Vec<GraphSourceRef>,
+}
+
 /// The checkpoint file to install: the captured one, less the indexes the
 /// restore did not bring. Deterministic, so a resumed restore installs the
 /// same bytes.
-fn install_file(
-    mut checkpoint: NameServiceCheckpoint,
-    covered: &Covered,
-) -> Result<(Vec<u8>, Vec<String>, Vec<String>)> {
+fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Result<Installing> {
     let corrupt = |what: String| Error::Corrupt {
         key: "checkpoint".to_string(),
         message: what,
@@ -418,18 +435,27 @@ fn install_file(
         }
     }
     let mut resync = Vec::new();
+    let mut cannot_rebuild = Vec::new();
     for (id, record) in &mut checkpoint.data.graph_sources {
         if record.index_id.take().is_some() {
             record.index_t = 0;
-            if matches!(
-                record.source_type,
-                GraphSourceType::Bm25 | GraphSourceType::Vector | GraphSourceType::Geo
-            ) {
-                resync.push(id.clone());
+            let source = GraphSourceRef {
+                id: id.clone(),
+                source_type: format!("{:?}", record.source_type),
+            };
+            match index_recovery(&record.source_type) {
+                IndexRecovery::Resync => resync.push(source),
+                IndexRecovery::None => cannot_rebuild.push(source),
+                IndexRecovery::NotNeeded => {}
             }
         }
     }
-    Ok((checkpoint.to_json(), reindex, resync))
+    Ok(Installing {
+        file: checkpoint.to_json(),
+        reindex,
+        resync,
+        cannot_rebuild,
+    })
 }
 
 /// Drop the published generation of every reasoning index not in `kept`.

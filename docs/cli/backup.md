@@ -21,7 +21,7 @@ The repository can be a folder or an S3 location, and it does not have to use th
 - Every ledger and branch, with its full commit history and transaction payloads. Soft-dropped ledgers are included until they are purged.
 - Each branch's index, when every file of it can be copied as it stands at the checkpoint. When one cannot, the branch is restored without an index and the restore lists its ledger to reindex.
 - Reasoning indexes, ledger configuration, and retention registrations and schedules.
-- Graph-source definitions, and the R2RML mapping documents stored with them. BM25 and vector indexes are not copied; they are rebuilt from their ledgers after a restore.
+- Graph-source definitions, and the R2RML mapping documents stored with them. BM25 and vector indexes are not copied; they are rebuilt from their ledgers after a restore. Geo indexes are not copied either, and this release cannot rebuild one, so each run lists every geo graph source that has an index among the items it did not copy.
 
 Not included:
 
@@ -54,7 +54,7 @@ fluree backup init --repo s3://fluree-backups/prod [--keep-days 30]
 
 | Option | Description |
 |--------|-------------|
-| `--keep-days <N>` | Expire checkpoints older than `N` days. The newest checkpoint is always kept. Default: keep every checkpoint. |
+| `--keep-days <N>` | How many days back a restore can reach. A checkpoint expires once the checkpoint after it is more than `N` days old, so one that stayed current for weeks because nothing changed can still be restored for `N` days after it was replaced. The newest checkpoint is always kept. Default: keep every checkpoint. |
 
 Fails if a repository already exists at that location.
 
@@ -98,6 +98,8 @@ One backup runs against a repository at a time; a second run while one is going 
 
 Expiry runs at the end of each successful run. Collection then deletes index files that no remaining checkpoint uses, along with the folders of ledgers and branches that no remaining checkpoint names. Commit history is kept as long as any remaining checkpoint names its ledger, so for a ledger that stays in every checkpoint the repository grows with its history.
 
+Collection keeps what it cannot read. If an index in the repository is damaged, collection keeps every index file that index might use and lists it in the report. A restore of that checkpoint still brings back the branch's commits and lists the ledger to reindex. Collection waits while any other job is registered, including a restore that stopped partway; run that restore again or [abort](#fluree-backup-abort) it.
+
 Run it on a schedule, for example from cron:
 
 ```bash
@@ -113,7 +115,7 @@ List the repository's checkpoints, newest first, with any running jobs and the p
 fluree backup list --repo s3://fluree-backups/prod [--json]
 ```
 
-A checkpoint marked `PINNED` is being read by a restore and will not expire until that restore finishes.
+A checkpoint marked `PINNED` is being read by a restore and will not expire until that restore finishes. A job whose lease has expired belongs to a run that stopped: the next run of its kind takes it over, or `fluree backup abort` drops it.
 
 ## fluree backup restore
 
@@ -142,3 +144,16 @@ The report lists what needs attention afterwards:
 
 - **Ledgers to reindex.** Their index was not in the backup, so queries read from commits until a reindex runs: `fluree reindex <ledger> --remote <name>`, or `POST /v1/fluree/reindex`.
 - **Graph sources to rebuild.** BM25 indexes rebuild with `fluree bm25 sync --index <name>` or `POST /v1/fluree/bm25/sync`. Vector indexes rebuild with `resync_vector_index` in the Rust API.
+- **Graph sources this release cannot rebuild.** Geo graph sources come back without their index (`cannotRebuild` in the JSON report).
+
+A restore that stopped holds its checkpoint and keeps collection waiting until it is run again. To give one up, for example after discarding its store, use `fluree backup abort`.
+
+## fluree backup abort
+
+Drop a job whose run stopped and that no later run should finish.
+
+```bash
+fluree backup abort --repo s3://fluree-backups/prod <JOB>
+```
+
+`<JOB>` is the job's id, as `fluree backup list` shows it. The command refuses a job whose lease is still live; a stopped run's lease ends within 10 minutes. Aborting a restore releases the checkpoint it held. Its target store keeps what the restore copied and its restore marker, so empty that store before restoring into it again.

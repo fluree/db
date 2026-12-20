@@ -29,8 +29,8 @@ mod tests;
 
 pub use backup::{run_backup, BackupOptions, BackupReport};
 pub use cluster::{AdminClient, Cluster};
-pub use repo::{Policy, RepoState, Repository};
-pub use restore::{run_restore, RestoreOptions, RestoreReport};
+pub use repo::{Job, JobKind, Policy, RepoState, Repository};
+pub use restore::{run_restore, GraphSourceRef, RestoreOptions, RestoreReport};
 pub use store::{ObjectStore, StorageStore, TieredStore};
 
 use store::StoreError;

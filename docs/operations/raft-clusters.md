@@ -374,10 +374,10 @@ A restore brings back the whole deployment as of one checkpoint, into a new clus
      --cluster http://new-1-private:9090
    ```
 
-   This takes the newest checkpoint; pass `--checkpoint <id>` for an earlier one. If the restore stops, run the same command again to resume it.
+   This takes the newest checkpoint; pass `--checkpoint <id>` for an earlier one. If the restore stops, run the same command again to resume it. To give it up instead, run `fluree backup abort <job>` with the job id from `fluree backup list`, then empty the new store before you restore into it again.
 
 4. Add the other members with `fluree cluster add` and `fluree cluster promote`. They catch up from the leader like any new member.
-5. Reindex each ledger the restore lists, and rebuild each graph source it lists: `fluree bm25 sync --index <name>` for BM25, and `resync_vector_index` in the Rust API for vector indexes. Until a ledger is reindexed, its queries read from commits.
+5. Reindex each ledger the restore lists, and rebuild each graph source it lists: `fluree bm25 sync --index <name>` for BM25, and `resync_vector_index` in the Rust API for vector indexes. Until a ledger is reindexed, its queries read from commits. Geo graph sources come back without their index, and this release cannot rebuild one; the restore lists them separately.
 6. Point clients at the new cluster.
 
 The new cluster keeps its own membership. Ledgers and branches appear all at once at their checkpoint heads, with their full commit history; the new cluster's log starts at the restore. The restore refuses a store that already holds data, and a cluster that does.

@@ -9,7 +9,9 @@ use fluree_db_consensus::raft::state_machine::RefKey;
 use fluree_db_consensus::raft::state_machine::{CanonicalValue, NameServiceCheckpoint, RefEntry};
 use fluree_db_core::reasoning_index::{HeadPointer, ReasoningIndexes};
 use fluree_db_core::{ContentId, ContentKind, LedgerId, StorageNamespace, StorageRoot};
-use fluree_db_nameservice::{ConfigValue, DroppedLedger, GraphSourceRecord, NameBinding, NsRecord};
+use fluree_db_nameservice::{
+    ConfigValue, DroppedLedger, GraphSourceRecord, GraphSourceType, NameBinding, NsRecord,
+};
 use std::collections::{BTreeMap, HashMap};
 
 use crate::{Error, Result};
@@ -165,6 +167,12 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
                 "graph source {id}: mapping at {address} (copy it separately)"
             ));
         }
+        if record.index_id.is_some() && index_recovery(&record.source_type) == IndexRecovery::None {
+            not_copied.push(format!(
+                "graph source {id}: its {:?} index, which this release cannot rebuild after a restore",
+                record.source_type
+            ));
+        }
         graph_sources.push(GraphSourcePlan {
             id: id.clone(),
             source_type: format!("{:?}", record.source_type),
@@ -293,6 +301,28 @@ fn dropped_branches(dropped: &DroppedLedger) -> Result<Vec<BranchPlan>> {
         });
     }
     Ok(out)
+}
+
+/// How a graph source gets back the index a backup does not copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexRecovery {
+    /// Resynchronised from its ledger.
+    Resync,
+    /// This release cannot rebuild it.
+    None,
+    /// It keeps no index.
+    NotNeeded,
+}
+
+pub(crate) fn index_recovery(source_type: &GraphSourceType) -> IndexRecovery {
+    match source_type {
+        GraphSourceType::Bm25 | GraphSourceType::Vector => IndexRecovery::Resync,
+        GraphSourceType::Geo | GraphSourceType::Unknown(_) => IndexRecovery::None,
+        GraphSourceType::R2rml
+        | GraphSourceType::Iceberg
+        | GraphSourceType::Sql
+        | GraphSourceType::Delta => IndexRecovery::NotNeeded,
+    }
 }
 
 /// A graph source's mapping: stored by content id (copied), or at an

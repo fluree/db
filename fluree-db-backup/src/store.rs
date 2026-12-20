@@ -114,9 +114,16 @@ where
     }
 
     async fn list(&self, prefix: &str) -> StoreResult<Vec<String>> {
+        // An address needs a path: S3 refuses `fluree:s3://`. Every backend
+        // takes an empty prefix as the whole store.
+        let address = if prefix.is_empty() {
+            String::new()
+        } else {
+            self.address(prefix)
+        };
         let listed = self
             .storage
-            .list_prefix(&self.address(prefix))
+            .list_prefix(&address)
             .await
             .map_err(|e| StoreError::new(prefix, e))?;
         Ok(listed

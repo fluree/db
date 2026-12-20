@@ -2746,8 +2746,9 @@ pub enum BackupAction {
         #[command(flatten)]
         repo: BackupRepoArgs,
 
-        /// Expire checkpoints older than this many days (the newest is
-        /// always kept). Default: keep every checkpoint.
+        /// How many days back a restore can reach: a checkpoint expires
+        /// once the one after it is older than this (the newest is always
+        /// kept). Default: keep every checkpoint.
         #[arg(long)]
         keep_days: Option<u32>,
     },
@@ -2757,7 +2758,8 @@ pub enum BackupAction {
         #[command(flatten)]
         repo: BackupRepoArgs,
 
-        /// Expire checkpoints older than this many days
+        /// How many days back a restore can reach: a checkpoint expires
+        /// once the one after it is older than this
         #[arg(long, required_unless_present = "keep_all")]
         keep_days: Option<u32>,
 
@@ -2816,6 +2818,17 @@ pub enum BackupAction {
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Drop a job whose run stopped and that no later run should finish,
+    /// such as a restore into a store you are abandoning. Refuses a job
+    /// whose lease is live.
+    Abort {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// The job's id, as `fluree backup list` shows it
+        job: String,
     },
 }
 
