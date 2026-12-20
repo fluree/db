@@ -964,16 +964,19 @@ pub fn rewrite_patterns_for_r2rml(
         });
         // A folded constant keeps a wildcard row only when that ROW holds it,
         // while the graph keeps every triple of a subject holding it on any of
-        // its rows: fold only where each subject is one row's.
-        let per_subject = one_row_per_subject(
-            mapping,
-            keys,
-            const_members
-                .iter()
-                .filter_map(|m| m.predicate_filter.as_deref()),
-        );
+        // its rows: fold only where each subject is one row's and no other
+        // triples map can mint the same subjects without naming the folded
+        // predicate(s).
+        let const_preds: Vec<&str> = const_members
+            .iter()
+            .filter_map(|m| m.predicate_filter.as_deref())
+            .collect();
+        let can_fold = wildcard.is_some()
+            && !cannot_rise
+            && wildcard_const_fold_is_safe(mapping, &const_preds)
+            && one_row_per_subject(mapping, keys, const_preds.iter().copied());
         match wildcard {
-            Some(idx) if !cannot_rise && per_subject => {
+            Some(idx) if can_fold => {
                 origins[idx] = origins[idx].min(written);
                 if let Pattern::R2rml(rp) = &mut result_patterns[idx] {
                     for m in const_members {
@@ -1486,6 +1489,55 @@ fn one_row_per_subject<'p>(
                 a.subjects_provably_disjoint(b)
                     || (a.same_source_row(b) && predicates.iter().all(|p| a.mints_alike(b, p)))
             })
+        })
+}
+
+/// Whether folding constant constraints on `predicates` onto a wildcard scan
+/// cannot drop triples from another TriplesMap.
+///
+/// The folded `star_constraints` keep a row only when its own TriplesMap names
+/// every predicate in `predicates`. Any TriplesMap that does not name all of
+/// them fails the check on every row. That is sound only when no non-covering
+/// map can mint the same subject as any map naming at least one predicate in
+/// `predicates` (covering or partial-covering). If any predicate is unmapped,
+/// no subject can satisfy the constants at all, so the folded scan returning
+/// empty is exact.
+fn wildcard_const_fold_is_safe(
+    mapping: Option<&CompiledR2rmlMapping>,
+    predicates: &[&str],
+) -> bool {
+    let Some(mapping) = mapping else {
+        return false;
+    };
+    if predicates.iter().any(|p| {
+        mapping
+            .triples_maps
+            .values()
+            .all(|tm| tm.predicate_object_maps_for(p).next().is_none())
+    }) {
+        return true;
+    }
+    let names_any: Vec<&TriplesMap> = mapping
+        .triples_maps
+        .values()
+        .filter(|tm| {
+            predicates
+                .iter()
+                .any(|p| tm.predicate_object_maps_for(p).next().is_some())
+        })
+        .collect();
+    mapping
+        .triples_maps
+        .values()
+        .filter(|tm| {
+            !predicates
+                .iter()
+                .all(|p| tm.predicate_object_maps_for(p).next().is_some())
+        })
+        .all(|other| {
+            names_any
+                .iter()
+                .all(|m| std::ptr::eq(other, *m) || other.subjects_provably_disjoint(m))
         })
 }
 
@@ -3419,6 +3471,96 @@ mod tests {
         let keyed = TableKeyEvidence::default().with_known("history", TableKeys::new([["id"]]));
         let folded = rewrite(&keyed);
         assert_eq!(folded.len(), 1, "the constant folds: {folded:?}");
+        assert_eq!(folded[0].star_constraints.len(), 1);
+    }
+
+    #[test]
+    fn a_crawl_constant_does_not_fold_when_overlapping_map_lacks_predicate() {
+        use fluree_db_core::FlakeValue;
+        const LINE_NO: &str = "http://example.org/lineNo";
+        const QTY: &str = "http://example.org/qty";
+        const EXTRA: &str = "http://example.org/extra";
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let map_a = TriplesMap::new("#MapA", "order_lines")
+            .with_subject_template("http://example.org/line/{line_id}")
+            .with_predicate_object(pom(LINE_NO, "line_id"))
+            .with_predicate_object(pom(QTY, "amount"));
+        let map_b_overlapping = TriplesMap::new("#MapB", "order_lines")
+            .with_subject_template("http://example.org/line/{line_id}")
+            .with_predicate_object(pom(EXTRA, "order_id"));
+        let map_b_disjoint = TriplesMap::new("#MapB", "orders")
+            .with_subject_template("http://example.org/order/{order_id}")
+            .with_predicate_object(pom(EXTRA, "order_id"));
+        let patterns = vec![
+            Pattern::Triple(TriplePattern::new(
+                Ref::Var(VarId(0)),
+                Ref::Var(VarId(1)),
+                Term::Var(VarId(2)),
+            )),
+            Pattern::Triple(TriplePattern::new(
+                Ref::Var(VarId(0)),
+                Ref::Iri(LINE_NO.into()),
+                Term::Value(FlakeValue::Long(3)),
+            )),
+        ];
+        let keys =
+            TableKeyEvidence::default().with_known("order_lines", TableKeys::new([["line_id"]]));
+        let rewrite = |mapping: &CompiledR2rmlMapping| -> Vec<R2rmlPattern> {
+            rewrite_patterns_for_r2rml(
+                &patterns,
+                "gs:main",
+                &snapshot,
+                Some(mapping),
+                &keys,
+                false,
+                true,
+            )
+            .patterns
+            .into_iter()
+            .filter_map(|p| match p {
+                Pattern::R2rml(rp) => Some(rp),
+                _ => None,
+            })
+            .collect()
+        };
+
+        // Overlapping map without the constant predicate: must NOT fold, or map_b's
+        // triples (ex:extra) would be dropped by star_constraints.
+        let overlapping = CompiledR2rmlMapping::new(vec![map_a.clone(), map_b_overlapping]);
+        let split = rewrite(&overlapping);
+        assert_eq!(
+            split.len(),
+            2,
+            "overlapping map lacks predicate, constant must stay standalone: {split:?}"
+        );
+        assert!(split.iter().all(|p| p.star_constraints.is_empty()));
+
+        // With empty key evidence, an unsafe overlapping fold must not even ask
+        // for table keys (respecting the `wanted_tables` contract).
+        let empty_keys = TableKeyEvidence::default();
+        let _ = rewrite_patterns_for_r2rml(
+            &patterns,
+            "gs:main",
+            &snapshot,
+            Some(&overlapping),
+            &empty_keys,
+            false,
+            true,
+        );
+        assert!(
+            empty_keys.wanted_tables().is_empty(),
+            "unsafe wildcard fold must not request table keys: {:?}",
+            empty_keys.wanted_tables()
+        );
+
+        // Subject-disjoint map without the constant predicate: safe to fold.
+        let disjoint = CompiledR2rmlMapping::new(vec![map_a, map_b_disjoint]);
+        let folded = rewrite(&disjoint);
+        assert_eq!(
+            folded.len(),
+            1,
+            "disjoint map cannot share subjects, constant may fold: {folded:?}"
+        );
         assert_eq!(folded[0].star_constraints.len(), 1);
     }
 
