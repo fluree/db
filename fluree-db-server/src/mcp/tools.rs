@@ -332,10 +332,12 @@ impl FlureeToolService {
                 // No identity is an anonymous read: the ledger's configured
                 // policy defaults govern it, as on `/query`.
                 None => {
-                    let view = match t {
-                        Some(t) => state.fluree.db_at_t(&ledger, t).await?,
-                        None => state.fluree.db(&ledger).await?,
-                    };
+                    // The id may name a graph source, as on `/query`.
+                    let spec = t.map_or(
+                        fluree_db_api::TimeSpec::Latest,
+                        fluree_db_api::TimeSpec::AtT,
+                    );
+                    let view = state.fluree.db_or_graph_source_at(&ledger, spec).await?;
                     state.fluree.wrap_policy_defaults(view).await?
                 }
             };

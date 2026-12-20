@@ -28,6 +28,8 @@ pub struct RecordingLookups {
     asked: Mutex<Vec<(Asked, String)>>,
     failing: AtomicBool,
     after_live_head: Mutex<Option<AfterLiveHead>>,
+    /// While `true`, full record lookups wait ([`Self::hold_lookups`]).
+    held: tokio::sync::watch::Sender<bool>,
 }
 
 /// What to run once the head of the named ledger has been read.
@@ -46,7 +48,20 @@ impl RecordingLookups {
             asked: Mutex::new(Vec::new()),
             failing: AtomicBool::new(false),
             after_live_head: Mutex::new(None),
+            held: tokio::sync::watch::Sender::new(false),
         }
+    }
+
+    /// Hold every full record lookup until [`Self::release_lookups`], as a
+    /// slow nameservice would: a load that began stays in flight, and others
+    /// asking for the same ledger meanwhile wait on it.
+    pub fn hold_lookups(&self) {
+        self.held.send_replace(true);
+    }
+
+    /// Let held lookups, and every one after, answer.
+    pub fn release_lookups(&self) {
+        self.held.send_replace(false);
     }
 
     /// Run `then` to completion between the next read of `id`'s live head and
@@ -150,6 +165,7 @@ impl NameServiceLookup for RecordingLookups {
         self.record(Asked::Record, id);
         // Other tasks run meanwhile, as they do while a remote one answers.
         tokio::task::yield_now().await;
+        let _ = self.held.subscribe().wait_for(|held| !*held).await;
         if self.failing.load(Ordering::Relaxed) {
             return Err(NameServiceError::storage("lookups are failing"));
         }

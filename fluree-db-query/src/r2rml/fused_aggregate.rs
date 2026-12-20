@@ -3140,7 +3140,7 @@ impl FusedR2rmlAggregateOperator {
                     (
                         g.ledger_id.as_ref(),
                         g.to_t,
-                        ctx.member_policy(g).0.map(|p| Arc::as_ptr(p) as usize),
+                        ctx.member_policy(g).map(|p| Arc::as_ptr(p) as usize),
                     )
                 }),
         )
@@ -3152,6 +3152,16 @@ impl FusedR2rmlAggregateOperator {
         // single R2RML scan. Placed here it gates BOTH the single-table path and
         // the join path (which is reached by delegation below).
         if !self.dataset_is_single_source(ctx) {
+            return Ok(None);
+        }
+        // The fold reads its graph without the graph operator or a scan, so it
+        // keeps their rules for what a graph scope may read. Under an explicit
+        // dataset, a graph that is not one of its named graphs reads as empty
+        // (the graph operator's rule); the generic pipeline answers that.
+        if ctx
+            .explicit_dataset()
+            .is_some_and(|ds| !ds.has_named_graph(&self.graph_iri))
+        {
             return Ok(None);
         }
         // Load the compiled mapping first so the rewrite can decide whether a
@@ -3169,16 +3179,34 @@ impl FusedR2rmlAggregateOperator {
         // that is (the precomputed set or a probe says so), a failed load fails
         // the query instead of reading the source through the native fallback.
         // A graph loaded as a ledger graph is never probed.
+        // The source is read by its own id, whatever name the graph scope
+        // gave it (`ExecutionContext::source_id_for`).
+        let source = ctx.source_id_for(&self.graph_iri);
         let mapping = match ctx.r2rml_provider {
             Some(provider)
                 if ctx.r2rml_graph_ids.contains(self.graph_iri.as_ref())
                     || (!ctx.graph_is_native(&self.graph_iri)
-                        && provider.has_r2rml_mapping(&self.graph_iri).await?) =>
+                        && provider.has_r2rml_mapping(&source).await?) =>
             {
-                Some(provider.compiled_mapping(&self.graph_iri, as_of_t).await?)
+                Some(provider.compiled_mapping(&source, as_of_t).await?)
             }
             _ => None,
         };
+        // The fold reads the source's columns without a scan, so it asks the
+        // scan's policy gate first, in the graph scope it replaces: a source
+        // reached from outside the query's dataset is refused, and a source
+        // whose own policy filters its rows (which can differ from the policy
+        // of the context the fold runs in) is left to the scan, which applies
+        // it.
+        if let Some(m) = mapping.as_deref() {
+            let graph_ctx = ctx.with_active_graph(Arc::clone(&self.graph_iri));
+            if crate::r2rml::policy::R2rmlPolicyGate::build(&graph_ctx, m, &source)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
 
         // Rewrite the inner triples for this graph using the active snapshot.
         // A non-R2RML graph (or an unconvertible pattern) leaves triples
@@ -3186,7 +3214,7 @@ impl FusedR2rmlAggregateOperator {
         let rr = crate::r2rml::rewrite_patterns_for_r2rml_source(
             ctx,
             &self.inner_patterns,
-            &self.graph_iri,
+            &source,
             mapping.as_deref(),
             // Count/aggregate path never merges a projected type-var (it folds
             // scalar columns and materializes no type rows); keep the two-scan
@@ -3206,21 +3234,17 @@ impl FusedR2rmlAggregateOperator {
         let Some(m) = mapping.as_deref() else {
             return Ok(None);
         };
-        let fold_dedupe = if crate::r2rml::set_semantics::rows_are_solutions(
-            ctx,
-            &rr.patterns,
-            &self.graph_iri,
-            m,
-        )
-        .await?
-        {
-            None
-        } else {
-            match Self::fold_dedupe_plan(&rr.patterns, m) {
-                Some(plan) => Some(plan),
-                None => return Ok(None),
-            }
-        };
+        let fold_dedupe =
+            if crate::r2rml::set_semantics::rows_are_solutions(ctx, &rr.patterns, &source, m)
+                .await?
+            {
+                None
+            } else {
+                match Self::fold_dedupe_plan(&rr.patterns, m) {
+                    Some(plan) => Some(plan),
+                    None => return Ok(None),
+                }
+            };
         // The single-`R2rml` shape gate below also keeps this path decline-safe
         // against non-lowered sub-scopes (`rr.unsupported`): a surviving
         // PropertyPath/Subquery breaks the shape, so we fall back to the normal
@@ -8320,6 +8344,129 @@ mod tests {
             resolved.validity_cols.iter().any(|c| c == "ID"),
             "the subject's key column must be a validity column: {:?}",
             resolved.validity_cols
+        );
+    }
+
+    /// In a dataset the fold's two admission rules read a member's policy as
+    /// the scan's gate does, through [`crate::dataset::MemberPolicy`]: a member
+    /// read unfiltered folds whatever else the dataset holds, and a governed
+    /// one never does, including where the dataset is that one source, which
+    /// the single-source rule admits and only the gate declines. A source the
+    /// dataset does not name is left to the graph operator. Asked of
+    /// `resolve_at_open`, because `open` also declines whenever any graph of
+    /// the dataset is filtered, which would hide either rule failing.
+    #[tokio::test]
+    async fn a_dataset_member_folds_only_where_the_scans_gate_reads_it_unfiltered() {
+        use crate::dataset::{DataSet, GraphRef, MemberKind, MemberPolicy, PolicySource};
+        use crate::policy::QueryPolicyEnforcer;
+        use crate::r2rml::policy::R2rmlPolicyGate;
+        use crate::seed::EmptyOperator;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::{LedgerSnapshot, NoOverlay};
+        use fluree_db_policy::{PolicyContext, PolicySet, PolicyWrapper};
+        use fluree_db_r2rml::mapping::{ObjectMap, PredicateMap, PredicateObjectMap};
+        use MemberPolicy::{Inherit, Own, Unrestricted};
+
+        const GS: &str = "gs:main";
+        let (s_var, v_var, cnt) = (VarId(0), VarId(1), VarId(20));
+        let mapping = Arc::new(CompiledR2rmlMapping::new(vec![TriplesMap::new("#T", "t")
+            .with_subject_template("http://ex/t/{ID}")
+            .with_predicate_object(PredicateObjectMap {
+                predicate_map: PredicateMap::constant("http://ex/v"),
+                object_map: ObjectMap::column("V"),
+            })]));
+        let mut fact = R2rmlPattern::new(GS, s_var, Some(v_var));
+        fact.triples_map_iri = Some("#T".to_string());
+        fact.predicate_filter = Some("http://ex/v".to_string());
+        let plan = FusedAggregatePlan {
+            graph_iri: Arc::from(GS),
+            inner_patterns: vec![Pattern::R2rml(fact)],
+            filter: None,
+            agg_binds: vec![],
+            group_by: vec![],
+            aggregates: vec![(cnt, AggregateFn::CountAll)],
+        };
+        let op = FusedR2rmlAggregateOperator::new(plan, Box::new(EmptyOperator::new()));
+        let provider = CrtProvider {
+            mapping: Arc::clone(&mapping),
+            batches: std::collections::HashMap::new(),
+        };
+        let enforcer = |root: bool| {
+            Arc::new(QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(
+                PolicyWrapper::new(
+                    PolicySet::default(),
+                    PolicySet::default(),
+                    root,
+                    false,
+                    std::collections::HashMap::new(),
+                ),
+                None,
+            ))))
+        };
+        let (own, query, root) = (enforcer(false), enforcer(false), enforcer(true));
+        let ledger = LedgerSnapshot::genesis("test:main");
+        let source = LedgerSnapshot::genesis(GS);
+        let vars = VarRegistry::new();
+        let member = |policy: &MemberPolicy| {
+            GraphRef::new(&source, 0, &NoOverlay, 0, GS).with_member_policy(policy.clone())
+        };
+
+        // The source's policy as a member, whether the query has a policy of
+        // its own, and whether that governs the source.
+        let cases = [
+            (Unrestricted, false, false),
+            (Unrestricted, true, false),
+            (Inherit, false, false),
+            (Inherit, true, true),
+            (Own(Arc::clone(&root)), false, false),
+            (Own(Arc::clone(&own)), false, true),
+            (Own(Arc::clone(&own)), true, true),
+        ];
+        for (policy, query_has_policy, governed) in &cases {
+            let alone = DataSet::new().with_named_graph(GS, member(policy));
+            let beside_a_ledger = DataSet::new()
+                .with_default_graph(GraphRef::new(&ledger, 0, &NoOverlay, 0, "test:main"))
+                .with_named_graph(GS, member(policy));
+            for (holds, dataset) in [("alone", &alone), ("beside a ledger", &beside_a_ledger)] {
+                let label = format!("{policy:?}, query policy {query_has_policy}, {holds}");
+                let mut ctx = ExecutionContext::new(&ledger, &vars)
+                    .with_r2rml_providers(&provider, &provider)
+                    .with_dataset(dataset);
+                if *query_has_policy {
+                    ctx = ctx.with_policy_enforcer(Arc::clone(&query));
+                    ctx.set_policy_source(Some(PolicySource::new(
+                        MemberKind::Native,
+                        Arc::from("test:main"),
+                    )));
+                }
+                let gate =
+                    R2rmlPolicyGate::build(&ctx.with_active_graph(Arc::from(GS)), &mapping, GS)
+                        .await
+                        .expect("gate");
+                assert_eq!(gate.is_some(), *governed, "the scan's gate: {label}");
+                assert_eq!(
+                    op.dataset_is_single_source(&ctx),
+                    holds == "alone" || !governed,
+                    "admitted as the one source, or as a member read unfiltered: {label}"
+                );
+                let fold = op.resolve_at_open(&ctx).await.expect("resolve");
+                assert_eq!(fold.is_some(), !governed, "the fold: {label}");
+            }
+        }
+
+        let elsewhere = DataSet::new().with_default_graph(GraphRef::new(
+            &ledger,
+            0,
+            &NoOverlay,
+            0,
+            "test:main",
+        ));
+        let ctx = ExecutionContext::new(&ledger, &vars)
+            .with_r2rml_providers(&provider, &provider)
+            .with_dataset(&elsewhere);
+        assert!(
+            op.resolve_at_open(&ctx).await.expect("resolve").is_none(),
+            "a source the dataset does not name"
         );
     }
 

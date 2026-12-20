@@ -6,6 +6,10 @@ mod cross_ledger_http_integration;
 mod encryption_rotation_http;
 #[path = "export_omission_headers.rs"]
 mod export_omission_headers;
+// Reads the local Iceberg fixture: no other module here may read a local table,
+// because the first read fixes the allowed roots for the whole binary.
+#[path = "graph_source_fixture_routes.rs"]
+mod graph_source_fixture_routes;
 #[path = "graph_store_http.rs"]
 mod graph_store_http;
 #[path = "reasoning_indexes_routes.rs"]

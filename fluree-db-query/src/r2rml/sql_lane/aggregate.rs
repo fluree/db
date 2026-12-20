@@ -1141,7 +1141,10 @@ impl Operator for GroupedSource {
                 QueryError::InvalidQuery("R2RML table provider not configured".into())
             })?;
             let (sql, stream) = table_provider
-                .execute_plan(&self.graph_iri, &self.lowered.plan)
+                .execute_plan(
+                    &graph_ctx.source_id_for(&self.graph_iri),
+                    &self.lowered.plan,
+                )
                 .await?;
             graph_ctx.tracker.record_statement(&self.graph_iri, &sql);
             self.stream = Some(stream);

@@ -158,7 +158,20 @@ impl Fluree {
     ///
     /// A graph dropped as of the view is not there to select: a 404, saying
     /// so when the view is from before the drop, whose history it took.
+    ///
+    /// A graph source's data is selected only from the source's own view,
+    /// which carries the source's policy; from a view of one of its system
+    /// graphs it is refused.
     pub(crate) fn select_graph_id(mut view: GraphDb, g_id: GraphId) -> Result<GraphDb> {
+        if g_id == DEFAULT_GRAPH_ID
+            && view.member_kind() == fluree_db_query::MemberKind::SourceSystemGraph
+        {
+            return Err(ApiError::invalid_query(format!(
+                "this view reads a system graph of graph source '{0}', not its data: \
+                 query '{0}' itself",
+                view.ledger_id
+            )));
+        }
         let registry = &view.snapshot.graph_registry;
         if g_id != DEFAULT_GRAPH_ID && !registry.visible_at(g_id, view.t) {
             let iri = registry.iri_for_graph_id(g_id).unwrap_or_default();
@@ -813,6 +826,63 @@ impl Fluree {
         })
     }
 
+    /// [`db_at_with_default_context`](Self::db_at_with_default_context) (at
+    /// head for [`TimeSpec::Latest`]), else the graph source `ledger_id`
+    /// names, which has no default context and refuses a time it cannot read
+    /// with its typed error, else the ledger's not-found. For a request that
+    /// may name either.
+    pub async fn db_with_default_context_or_graph_source(
+        &self,
+        ledger_id: &str,
+        spec: TimeSpec,
+    ) -> Result<GraphDb> {
+        let address = Self::parse_unpinned(ledger_id)?;
+        let ledger = async {
+            match &spec {
+                TimeSpec::Latest => self.db_with_default_context(ledger_id).await,
+                spec => {
+                    self.db_at_with_default_context(ledger_id, spec.clone())
+                        .await
+                }
+            }
+        };
+        self.ledger_or_graph_source(&address, &spec, ledger).await
+    }
+
+    /// [`db_or_graph_source`](Self::db_or_graph_source) at `spec`: the ledger
+    /// at that time, else the graph source (which refuses a time it cannot
+    /// read with its typed error), else the ledger's not-found.
+    pub async fn db_or_graph_source_at(&self, ledger_id: &str, spec: TimeSpec) -> Result<GraphDb> {
+        let address = Self::parse_unpinned(ledger_id)?;
+        self.ledger_or_graph_source(
+            &address,
+            &spec,
+            self.load_address_at(&address, spec.clone()),
+        )
+        .await
+    }
+
+    /// The view `ledger` loads, or, when it finds no ledger under the
+    /// address's id, the graph source the id names; when that names none
+    /// either, the ledger's own not-found. The one fallback every resolver a
+    /// request can reach with a graph source's id goes through.
+    async fn ledger_or_graph_source(
+        &self,
+        address: &LedgerRef,
+        spec: &TimeSpec,
+        ledger: impl std::future::Future<Output = Result<GraphDb>>,
+    ) -> Result<GraphDb> {
+        match ledger.await {
+            Err(e) if e.is_not_found() => {
+                match self.resolve_graph_source_address(address, spec).await? {
+                    Some(view) => Ok(view),
+                    None => Err(e),
+                }
+            }
+            loaded => loaded,
+        }
+    }
+
     /// Like [`db_at()`](Self::db_at) but includes the ledger's default context.
     pub async fn db_at_with_default_context(
         &self,
@@ -853,7 +923,7 @@ impl Fluree {
     /// error. Native ledgers keep the full `db()` resolution (graph-ref
     /// selection + config attachment).
     pub async fn db_or_graph_source(&self, ledger_id: &str) -> Result<GraphDb> {
-        self.db_or_graph_source_address(&Self::parse_unpinned(ledger_id)?)
+        self.db_or_graph_source_at(ledger_id, TimeSpec::Latest)
             .await
     }
 
@@ -872,29 +942,18 @@ impl Fluree {
         })?;
         let view = match self.load_graph_db(address.id()).await {
             Ok(view) => view,
-            Err(ref e) if e.is_not_found() => {
-                self.graph_source_base(address.id(), &TimeSpec::Latest)
+            Err(e) if e.is_not_found() => {
+                match self
+                    .graph_source_base(address.id(), &TimeSpec::Latest)
                     .await?
-                    .ok_or_else(|| ApiError::NotFound(address.id().to_string()))?
-                    .0
+                {
+                    Some((view, _)) => view,
+                    None => return Err(e),
+                }
             }
             Err(e) => return Err(e),
         };
         Self::select_graph(view, address.graph()).map(FormattingView)
-    }
-
-    async fn db_or_graph_source_address(&self, address: &LedgerRef) -> Result<GraphDb> {
-        match self.load_graph_db(address.id()).await {
-            Ok(view) => {
-                let view = Self::select_graph(view, address.graph())?;
-                self.resolve_and_attach_config(view).await
-            }
-            Err(ref e) if e.is_not_found() => self
-                .resolve_graph_source_address(address, &TimeSpec::Latest)
-                .await?
-                .ok_or_else(|| ApiError::NotFound(address.id().to_string())),
-            Err(e) => Err(e),
-        }
     }
 
     /// Resolve `ledger_id` as a registered graph source, returning a minimal
@@ -1497,28 +1556,45 @@ impl Fluree {
         Ok(view.with_policy(Arc::new(policy_ctx)))
     }
 
-    /// Load a view at head with policy applied.
-    ///
-    /// Convenience method that combines `db()` + `wrap_policy()`. Override
-    /// control reads `opts.server_identity`.
+    /// Load a view at head with policy applied: the ledger `ledger_id` names,
+    /// or else the graph source it names (as
+    /// [`db_or_graph_source`](Self::db_or_graph_source)), so a request carrying
+    /// policy reads a graph source as one without does. Override control reads
+    /// `opts.server_identity`.
     pub async fn db_with_policy(
         &self,
         ledger_id: &str,
         opts: &GovernanceOptions,
     ) -> Result<GraphDb> {
-        let view = self.db(ledger_id).await?;
+        let address = LedgerRef::parse(ledger_id)?;
+        let spec = address.at().cloned().unwrap_or(TimeSpec::Latest);
+        let view = self
+            .ledger_or_graph_source(
+                &address,
+                &spec,
+                self.load_address_at(&address, spec.clone()),
+            )
+            .await?;
         self.wrap_policy(view, opts).await
     }
 
-    /// Load a db at a specific time with policy applied. Override control
-    /// reads `opts.server_identity`.
+    /// Load a db at a specific time with policy applied; a graph source the
+    /// id names refuses the `t` with its typed error. Override control reads
+    /// `opts.server_identity`.
     pub async fn db_at_t_with_policy(
         &self,
         ledger_id: &str,
         target_t: i64,
         opts: &GovernanceOptions,
     ) -> Result<GraphDb> {
-        let view = self.db_at_t(ledger_id, target_t).await?;
+        let address = Self::parse_unpinned(ledger_id)?;
+        let view = self
+            .ledger_or_graph_source(
+                &address,
+                &TimeSpec::AtT(target_t),
+                self.db_at_t(ledger_id, target_t),
+            )
+            .await?;
         self.wrap_policy(view, opts).await
     }
 }
@@ -1779,6 +1855,25 @@ async fn resolve_historical_by_value(view: &mut GraphDb) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A result formatted over an id that names neither a ledger nor a graph
+    /// source gets the ledger's own not-found, as every other resolver of a
+    /// missing id answers.
+    #[tokio::test]
+    async fn a_formatting_view_of_a_missing_id_keeps_the_ledgers_not_found() {
+        let fluree = crate::FlureeBuilder::memory().build_memory();
+        let source = crate::dataset::GraphSource::parse("nope:main").expect("an address");
+        let Err(e) = fluree.formatting_view(&source).await else {
+            panic!("no ledger or graph source is named nope");
+        };
+        assert!(
+            matches!(
+                e,
+                ApiError::Ledger(fluree_db_ledger::LedgerError::NotFound(_))
+            ),
+            "{e:?}"
+        );
+    }
+
     use super::*;
     use crate::FlureeBuilder;
 

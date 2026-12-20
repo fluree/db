@@ -176,11 +176,8 @@ impl Fluree {
         // 1b. Auto-wrap for graph source context, then refuse whatever the wrap
         // could not put on the provider's path.
         super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
-        super::query::guard_dataset_graph_source_patterns(
-            dataset,
-            &parsed,
-            super::query::QuerySyntax::of(&input),
-        )?;
+        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
+            .await?;
 
         // 2. Build executable with optional reasoning override from primary view
         let mut executable = self
@@ -297,11 +294,8 @@ impl Fluree {
         // 1b. Auto-wrap for graph source context, then refuse whatever the wrap
         // could not put on the provider's path.
         super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
-        super::query::guard_dataset_graph_source_patterns(
-            dataset,
-            &parsed,
-            super::query::QuerySyntax::of(&input),
-        )?;
+        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
+            .await?;
 
         // 2. Build executable with optional reasoning override from primary view
         let mut executable = self
@@ -440,12 +434,9 @@ impl Fluree {
         if let Some(primary) = dataset.primary() {
             super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
         }
-        super::query::guard_dataset_graph_source_patterns(
-            dataset,
-            &parsed,
-            super::query::QuerySyntax::of(&input),
-        )
-        .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
+            .await
+            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
 
         // Build executable
         // Report the error's own status, as the single-view tracked path
@@ -561,12 +552,9 @@ impl Fluree {
         if let Some(primary) = dataset.primary() {
             super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
         }
-        super::query::guard_dataset_graph_source_patterns(
-            dataset,
-            &parsed,
-            super::query::QuerySyntax::of(&input),
-        )
-        .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
+        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
+            .await
+            .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
 
         // Report the error's own status, as the single-view tracked path
         // does: query preparation completes the ledger's config defaults, so
@@ -739,16 +727,13 @@ impl Fluree {
         Vec<crate::Batch>,
         Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
     )> {
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         self.execute_dataset_internal_with_r2rml(
             dataset,
             vars,
             executable,
             tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
+            crate::R2rmlProviders::of(&graph_sources),
             options,
         )
         .await
@@ -927,12 +912,7 @@ impl Fluree {
             cancellation: options.cancellation.clone(),
             dataset: Some(&runtime_dataset),
             policy_enforcer: primary.policy_enforcer().cloned(),
-            policy_source: Some(
-                primary
-                    .graph_source_id
-                    .clone()
-                    .unwrap_or_else(|| std::sync::Arc::clone(&primary.ledger_id)),
-            ),
+            policy_source: Some(primary.policy_source()),
             r2rml: Some((r2rml.provider, r2rml.table_provider)),
             bm25_provider: Some(&index_provider),
             binary_g_id: primary.graph_id,
@@ -982,16 +962,13 @@ impl Fluree {
         ),
         fluree_db_query::QueryError,
     > {
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         self.execute_dataset_tracked_with_r2rml(
             dataset,
             vars,
             executable,
             tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
+            crate::R2rmlProviders::of(&graph_sources),
             options,
         )
         .await
@@ -1136,12 +1113,7 @@ impl Fluree {
             cancellation: options.cancellation.clone(),
             dataset: Some(&runtime_dataset),
             policy_enforcer: primary.policy_enforcer().cloned(),
-            policy_source: Some(
-                primary
-                    .graph_source_id
-                    .clone()
-                    .unwrap_or_else(|| std::sync::Arc::clone(&primary.ledger_id)),
-            ),
+            policy_source: Some(primary.policy_source()),
             r2rml: Some((r2rml.provider, r2rml.table_provider)),
             bm25_provider: Some(&index_provider),
             binary_g_id: primary.graph_id,

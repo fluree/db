@@ -266,7 +266,18 @@ async fn policy_view(
     ledger: &str,
     headers: &FlureeHeaders,
 ) -> Result<fluree_db_api::GraphDb> {
-    let view = state.fluree.db_with_default_context(ledger).await?;
+    let view = match state.fluree.db_with_default_context(ledger).await {
+        Ok(view) => view,
+        // GraphQL derives its schema from a ledger's data, which a graph
+        // source does not hold: refuse it by name, not as a missing ledger.
+        Err(e) if e.is_not_found() && state.fluree.is_graph_source(ledger).await? => {
+            return Err(crate::error::ServerError::bad_request(format!(
+                "GraphQL is not supported for graph sources: '{ledger}' is a graph source; \
+                 query it with SPARQL, JSON-LD or Cypher"
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
     crate::routes::policy_auth::wrap_authorized_view(state, view, headers).await
 }
 
