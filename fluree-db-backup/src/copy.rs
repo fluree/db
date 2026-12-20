@@ -135,6 +135,10 @@ pub(crate) struct Copier {
     commit_seals: Mutex<HashMap<String, Arc<HashSet<String>>>>,
     pub stats: CopyStats,
     pub segment_commits: usize,
+    /// The destination may already hold commits this job wrote, because
+    /// it resumed or took a new checkpoint: the walk looks for each commit
+    /// before writing it and its transaction again.
+    pub revisit: bool,
 }
 
 /// The keys `id` can be stored at in `ns`, current layout first.
@@ -166,6 +170,7 @@ impl Copier {
             commit_seals: Mutex::new(HashMap::new()),
             stats: CopyStats::default(),
             segment_commits: SEGMENT_COMMITS,
+            revisit: false,
         }
     }
 
@@ -219,6 +224,16 @@ impl Copier {
         Ok(None)
     }
 
+    /// [`Self::write`] an object that depends on others, unless
+    /// [`Self::revisit`] is set and the destination holds it already.
+    async fn write_last(&self, key: &str, bytes: &[u8]) -> CopyResult<()> {
+        if self.revisit && self.dst.exists(key).await? {
+            self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.write(key, bytes).await
+    }
+
     async fn write(&self, key: &str, bytes: &[u8]) -> CopyResult<()> {
         self.dst.put(key, bytes).await?;
         self.stats.objects_written.fetch_add(1, Ordering::Relaxed);
@@ -237,12 +252,20 @@ impl Copier {
             self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
             return Ok(key);
         }
-        self.copy(id, chain).await
+        self.copy_absent(id, chain).await
     }
 
-    /// Copy `id` without looking for it in the destination first: for
-    /// objects that are almost always new.
+    /// Copy `id`, an object that is almost always new: the destination is
+    /// looked at first only when [`Self::revisit`] is set.
     async fn copy(&self, id: &ContentId, chain: &[StorageNamespace]) -> CopyResult<String> {
+        if self.revisit {
+            self.ensure(id, chain).await
+        } else {
+            self.copy_absent(id, chain).await
+        }
+    }
+
+    async fn copy_absent(&self, id: &ContentId, chain: &[StorageNamespace]) -> CopyResult<String> {
         Self::known_kind(id)?;
         let (key, bytes) = self
             .find(id, chain)
@@ -344,10 +367,16 @@ impl Copier {
             self.check(&id, &key, &bytes)?;
             let envelope = read_commit_envelope(&bytes)
                 .map_err(|e| CopyError::Missing(format!("commit {id} cannot be read: {e}")))?;
-            if let Some(txn) = &envelope.txn {
-                self.copy(txn, chain).await?;
+            // A commit is written after its transaction, so one already in
+            // the destination has it too; its parents may not be there yet.
+            if self.revisit && self.dst.exists(&key).await? {
+                self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if let Some(txn) = &envelope.txn {
+                    self.copy(txn, chain).await?;
+                }
+                self.write(&key, &bytes).await?;
             }
-            self.write(&key, &bytes).await?;
             frontier.extend(envelope.parents.into_iter().map(|p| (p, branch.clone())));
             finished.push(id.to_string());
             if finished.len() >= self.segment_commits {
@@ -449,11 +478,11 @@ impl Copier {
                 .cloned()
                 .collect::<Vec<_>>();
             self.ensure_all(leaves, chain).await?;
-            self.write(&key, &bytes).await?;
+            self.write_last(&key, &bytes).await?;
             seal.push(key);
         }
 
-        self.write(&root_key, &root_bytes).await?;
+        self.write_last(&root_key, &root_bytes).await?;
         seal.push(root_key);
         Ok(IndexOutcome::Covered { seal })
     }

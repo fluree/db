@@ -30,7 +30,7 @@ use crate::{Cluster, Error, Result};
 
 /// The marker a restore leaves in the target store while it runs, so a
 /// resumed restore recognises the objects it copied.
-const MARKER_KEY: &str = "@backup/restore.json";
+pub(crate) const MARKER_KEY: &str = "@backup/restore.json";
 
 #[derive(Debug, Clone)]
 pub struct RestoreOptions {
@@ -188,12 +188,13 @@ async fn restore(
     let plan = plan(&checkpoint)?;
 
     claim_target(target, &operation, &checkpoint_ref.id).await?;
-    *touched = true;
-    let copier = Copier::new(
+    let resumed = std::mem::replace(touched, true);
+    let mut copier = Copier::new(
         Area::new(Arc::clone(repo.store()), OBJECTS),
         Area::new(Arc::clone(target), ""),
         None,
     );
+    copier.revisit = resumed;
     let covered = copy(repo, &checkpoint_ref.id, &plan, &copier, lease)
         .await
         .map_err(|e| match e {

@@ -205,6 +205,7 @@ async fn run(
             Some(Area::new(Arc::clone(repo.store()), SEALS)),
         );
         copier.segment_commits = options.segment_commits.max(1);
+        copier.revisit = report.resumed || recaptures > 0;
         match copy_checkpoint(
             repo,
             &job.id,

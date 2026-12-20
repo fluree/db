@@ -328,7 +328,8 @@ async fn a_head_gone_from_the_store_makes_the_backup_take_a_new_checkpoint() {
     );
     let gone = gone.to_json();
 
-    let repo = Repository::init(memory(), Policy { keep_days: None })
+    let repo_store = Failing::over(memory(), None);
+    let repo = Repository::init(repo_store.clone(), Policy { keep_days: None })
         .await
         .unwrap();
     let cluster = FakeCluster::with([gone.clone(), good]);
@@ -337,6 +338,12 @@ async fn a_head_gone_from_the_store_makes_the_backup_take_a_new_checkpoint() {
         .unwrap();
     assert_eq!(report.recaptures, 1);
     assert!(report.published.is_some());
+    assert!(
+        report.copied.objects_present > 0,
+        "the new checkpoint reuses what the first one copied"
+    );
+    let rewritten = repo_store.rewritten.lock().unwrap().clone();
+    assert!(rewritten.is_empty(), "objects written twice: {rewritten:?}");
 
     let cluster = FakeCluster::with([gone]);
     let failed = run_backup(
@@ -361,11 +368,23 @@ async fn a_head_gone_from_the_store_makes_the_backup_take_a_new_checkpoint() {
     assert_eq!(state.checkpoints.len(), 1);
 }
 
-/// A repository whose object writes start failing after a number of them.
+/// A repository whose object writes start failing after a number of them,
+/// and which records each object written over one already there.
 #[derive(Debug)]
 struct Failing {
     inner: Arc<dyn ObjectStore>,
     writes_left: Mutex<Option<usize>>,
+    rewritten: Mutex<Vec<String>>,
+}
+
+impl Failing {
+    fn over(inner: Arc<dyn ObjectStore>, writes_left: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            writes_left: Mutex::new(writes_left),
+            rewritten: Mutex::default(),
+        })
+    }
 }
 
 #[async_trait]
@@ -384,8 +403,7 @@ impl ObjectStore for Failing {
     }
     async fn put(&self, key: &str, bytes: &[u8]) -> crate::store::StoreResult<()> {
         if key.starts_with("objects/") {
-            let mut left = self.writes_left.lock().unwrap();
-            if let Some(n) = left.as_mut() {
+            if let Some(n) = self.writes_left.lock().unwrap().as_mut() {
                 if *n == 0 {
                     return Err(crate::store::StoreError {
                         key: key.to_string(),
@@ -393,6 +411,9 @@ impl ObjectStore for Failing {
                     });
                 }
                 *n -= 1;
+            }
+            if self.inner.exists(key).await? {
+                self.rewritten.lock().unwrap().push(key.to_string());
             }
         }
         self.inner.put(key, bytes).await
@@ -419,10 +440,7 @@ async fn a_stopped_backup_is_resumed_from_its_progress() {
     }
     let cluster = FakeCluster::with([checkpoint(live_dir.path(), &fluree, 10).await]);
     let backing = memory();
-    let failing = Arc::new(Failing {
-        inner: Arc::clone(&backing),
-        writes_left: Mutex::new(Some(40)),
-    });
+    let failing = Failing::over(Arc::clone(&backing), Some(40));
     let repo = Repository::init(failing.clone(), Policy { keep_days: None })
         .await
         .unwrap();
@@ -461,6 +479,8 @@ async fn a_stopped_backup_is_resumed_from_its_progress() {
         .await
         .unwrap();
     assert!(report.resumed);
+    let rewritten = failing.rewritten.lock().unwrap().clone();
+    assert!(rewritten.is_empty(), "objects written twice: {rewritten:?}");
     assert!(report.published.is_some());
     assert!(
         report.copied.commits_read < 12,
@@ -576,4 +596,92 @@ async fn a_restore_refuses_a_store_that_holds_data() {
     let state = repo.state().await.unwrap();
     assert!(state.jobs.is_empty(), "a refused restore leaves no job");
     assert!(state.pins.is_empty(), "nor a pin");
+}
+
+/// Checkpoints as `inner` does, and fails every install, as a leader that
+/// stopped answering would, recording the operation it was asked for.
+struct InstallFails<'a> {
+    inner: &'a FakeCluster,
+    attempted: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Cluster for InstallFails<'_> {
+    async fn checkpoint(&self) -> crate::Result<Vec<u8>> {
+        self.inner.checkpoint().await
+    }
+
+    async fn restore(&self, operation: &str, _file: &[u8]) -> crate::Result<u64> {
+        self.attempted.lock().unwrap().push(operation.to_string());
+        Err(Error::Cluster("the leader stopped answering".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn a_restore_stopped_before_its_install_resumes_in_its_store_and_installs_once() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = fixture(live_dir.path()).await;
+    let cluster = FakeCluster::with([checkpoint(live_dir.path(), &fluree, 10).await]);
+    let repo = Repository::init(memory(), Policy { keep_days: None })
+        .await
+        .unwrap();
+    run_backup(file_store(live_dir.path()), &repo, &cluster, &options())
+        .await
+        .unwrap();
+
+    let target_dir = tempfile::tempdir().unwrap();
+    let failing = InstallFails {
+        inner: &cluster,
+        attempted: Mutex::default(),
+    };
+    let stopped = run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &failing,
+        &RestoreOptions::default(),
+    )
+    .await;
+    assert!(matches!(stopped, Err(Error::Cluster(_))), "{stopped:?}");
+    let state = repo.state().await.unwrap();
+    assert_eq!(state.jobs.len(), 1, "the stopped restore stays registered");
+    assert_eq!(state.pins.len(), 1, "with its checkpoint pinned");
+
+    // The target now holds what the stopped run copied; a run that takes
+    // the job over resumes there rather than refusing it.
+    repo.update(|state| {
+        state.jobs[0].lease_until_ms = 0;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let report = run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &cluster,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    let attempted = failing.attempted.lock().unwrap().clone();
+    let installed = cluster.installed.lock().unwrap().clone();
+    assert_eq!(installed.len(), 1, "installed once");
+    assert_eq!(
+        installed[0].0, attempted[0],
+        "under the stopped run's operation"
+    );
+    assert_eq!(report.operation, attempted[0]);
+    assert_eq!(
+        report.copied.objects_written, 0,
+        "the resumed run found every object in place"
+    );
+    let state = repo.state().await.unwrap();
+    assert!(state.jobs.is_empty() && state.pins.is_empty());
+    assert!(
+        file_store(target_dir.path())
+            .get(crate::restore::MARKER_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "the finished restore removes its marker"
+    );
 }
