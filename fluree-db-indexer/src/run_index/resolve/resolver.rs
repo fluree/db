@@ -1816,7 +1816,9 @@ impl SharedResolverState {
             .map_err(|e| CommitCodecError::InvalidOp(format!("graph resolve: {e}")))?;
 
         // 2. Resolve subject (chunk-local)
-        let s_id = self.resolve_subject_chunk(op.s_ns_code, op.s_name, chunk);
+        let s_id = self
+            .resolve_subject_chunk(op.s_ns_code, op.s_name, chunk)
+            .map_err(CommitCodecError::InvalidOp)?;
 
         // 3. Resolve predicate (global)
         let p_id = self
@@ -1919,7 +1921,7 @@ impl SharedResolverState {
                 )?
                 .ok_or("a triple term's object resolved to nothing")?,
         };
-        let s_id = self.resolve_subject_chunk(term.s.0, term.s.1, chunk);
+        let s_id = self.resolve_subject_chunk(term.s.0, term.s.1, chunk)?;
         let lang_id = self.languages.get_or_insert(term.lang);
         let ordinal = chunk.terms.len() as u64;
         chunk.terms.push(RunRecord {
@@ -1937,9 +1939,20 @@ impl SharedResolverState {
         Ok((ObjKind::TRIPLE_TERM, ObjKey::from_u64(ordinal)))
     }
 
-    /// Resolve subject to a chunk-local sequential u64 ID.
-    fn resolve_subject_chunk(&mut self, ns_code: u16, name: &str, chunk: &mut RebuildChunk) -> u64 {
-        chunk.subjects.get_or_insert(ns_code, name.as_bytes())
+    /// Resolve subject to a chunk-local sequential u64 ID. A subject new to
+    /// the chunk must be in a namespace the ledger defines.
+    fn resolve_subject_chunk(
+        &self,
+        ns_code: u16,
+        name: &str,
+        chunk: &mut RebuildChunk,
+    ) -> Result<u64, String> {
+        let next = chunk.subjects.len();
+        let id = chunk.subjects.get_or_insert(ns_code, name.as_bytes());
+        if id == next {
+            namespace_prefix(&self.ns_prefixes, &self.ledger_id, ns_code)?;
+        }
+        Ok(id)
     }
 
     /// Resolve graph: default graph (ns=0, name="") -> g_id=0.
@@ -2054,7 +2067,7 @@ impl SharedResolverState {
             RawObject::Boolean(b) => Ok((ObjKind::BOOL, ObjKey::encode_bool(*b))),
             RawObject::Ref { ns_code, name } => {
                 // Ref object → chunk-local subject ID
-                let sid = chunk.subjects.get_or_insert(*ns_code, name.as_bytes());
+                let sid = self.resolve_subject_chunk(*ns_code, name, chunk)?;
                 Ok((ObjKind::REF_ID, ObjKey::encode_sid64(sid)))
             }
             RawObject::DateTimeStr(s) => DateTime::parse(s)
@@ -2441,7 +2454,9 @@ impl SharedResolverState {
             )),
             TxnMetaValue::Ref { ns, name } => {
                 // Resolve ref IRI → chunk-local subject ID
-                let sid = chunk.subjects.get_or_insert(*ns, name.as_bytes());
+                let sid = self
+                    .resolve_subject_chunk(*ns, name, chunk)
+                    .map_err(ResolverError::Resolve)?;
                 Ok((
                     ObjKind::REF_ID,
                     ObjKey::encode_sid64(sid),

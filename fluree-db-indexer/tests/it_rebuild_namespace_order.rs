@@ -366,3 +366,61 @@ async fn rebuild_refuses_an_unpublished_graph_namespace_on_a_ledger_with_drops()
     };
     assert!(msg.contains(&format!("namespace code {GRAPHS}")), "{msg}");
 }
+
+/// The refusal covers subjects too: a subject or a ref object whose
+/// namespace no commit publishes would otherwise be stored under its local
+/// name alone.
+#[tokio::test]
+async fn rebuild_refuses_an_unpublished_subject_namespace() {
+    const OTHER: u16 = USER_START + 2;
+    let in_subject = Flake::new(
+        Sid::new(OTHER, "s1"),
+        Sid::new(VOCAB, "name"),
+        FlakeValue::String("v1".to_string()),
+        Sid::new(XSD, "string"),
+        1,
+        true,
+        None,
+    );
+    let in_object = Flake::new(
+        Sid::new(SUBJECTS, "s1"),
+        Sid::new(VOCAB, "knows"),
+        FlakeValue::Ref(Sid::new(OTHER, "s2")),
+        Sid::new(fluree_vocab::namespaces::JSON_LD, "id"),
+        1,
+        true,
+        None,
+    );
+    for (case, flake) in [("subject", in_subject), ("ref object", in_object)] {
+        let store = MemoryContentStore::new();
+        let mut commit = Commit::new(1, vec![flake]);
+        commit.namespace_delta = HashMap::from([
+            (SUBJECTS, SUBJECTS_NS.to_string()),
+            (VOCAB, VOCAB_NS.to_string()),
+        ]);
+        let c1 = store
+            .put(
+                ContentKind::Commit,
+                &write_commit(&commit, false, None).expect("write").bytes,
+            )
+            .await
+            .expect("store commit");
+
+        let staging = tempfile::TempDir::new().expect("tempdir");
+        let err = fluree_db_indexer::rebuild_index_from_commits(
+            Arc::new(store) as Arc<dyn ContentStore>,
+            LEDGER,
+            &record_at(&c1, 1),
+            config(&staging),
+        )
+        .await
+        .expect_err("an unpublished subject namespace is not indexable");
+        let IndexerError::Unindexable(msg) = &err else {
+            panic!("{case}: unexpected error: {err:?}");
+        };
+        assert!(
+            msg.contains(&format!("namespace code {OTHER}")),
+            "{case}: {msg}"
+        );
+    }
+}
