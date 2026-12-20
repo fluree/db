@@ -96,6 +96,7 @@
 //! per-endpoint.
 
 pub mod app;
+pub mod checkpoint;
 pub mod collect;
 pub mod commit_worker;
 pub mod embedded;

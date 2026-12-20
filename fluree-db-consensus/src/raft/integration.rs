@@ -31,7 +31,7 @@
 
 use crate::raft::erasure::ErasureNode;
 use crate::raft::{
-    admin as raft_admin,
+    admin as raft_admin, checkpoint,
     forward::LeaderForwarder,
     index_fence::{index_fence_router, RaftIndexFence},
     log_adapter::LogAdapter,
@@ -300,7 +300,15 @@ impl RaftIntegration {
         let sm = StateMachineAdapter::open(Arc::clone(&storage), observer).await?;
         let shared_state = sm.shared_state();
 
-        let raft_cfg = Arc::new(config.raft_config.validate()?);
+        let mut raft_config = config.raft_config;
+        // A follower catching up across a restore takes its parts in full
+        // batches; see `checkpoint::PART_ENTRY_BYTES`.
+        runtime::cap_payload_entries(
+            &mut raft_config,
+            &config.network_config.transport,
+            checkpoint::PART_ENTRY_BYTES,
+        );
+        let raft_cfg = Arc::new(raft_config.validate()?);
 
         // Liveness invariant: a candidate must outlast its own vote RPCs
         // before re-electing, or a failover livelocks. Checked here

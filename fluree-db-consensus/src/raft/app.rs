@@ -56,7 +56,7 @@
 
 use crate::raft::staged_receipt::{AppliedReceipt, StagedReceiptMap};
 use crate::raft::state_machine::{
-    self, Command, NameServiceState, NoOpCompletion, RefKey, Response, StagedHead,
+    self, Command, NameServiceState, NoOpCompletion, RefKey, Response, RestoreCommand, StagedHead,
 };
 use crate::raft::waiter::{AbortReason, WaiterMap};
 use crate::raft::TypeConfig;
@@ -303,13 +303,20 @@ impl StateMachineObserver<NameServiceApp> for NameServiceObserver {
         state: &NameServiceState,
         command: &Command,
         response: &mut Response,
-        _log_index: u64,
+        log_index: u64,
         out: &mut Vec<Effect>,
     ) {
         self.note_applied(state);
         // A wrapped write is the write it wraps, once the state machine has
         // admitted it.
         let command = command.admitted();
+        if matches!(
+            (command, &*response),
+            (Command::Restore(RestoreCommand::Commit { .. }), Response::Restored { log_index: at })
+                if *at == log_index
+        ) {
+            out.extend(restored_effects(state));
+        }
         if let Some(event) = event_for(command, response, state) {
             out.push(Effect::Event(event));
         }
@@ -337,12 +344,7 @@ impl StateMachineObserver<NameServiceApp> for NameServiceObserver {
         self.note_applied(state);
         // A snapshot advances heads in bulk without per-entry applies,
         // so the per-apply watermark report never fires for them.
-        out.extend(state.refs.iter().filter_map(|(key, entry)| {
-            Some(Effect::HeadAdvance {
-                ledger_id: event_ledger_id(&key.ledger_name, &key.branch)?,
-                commit_t: entry.t,
-            })
-        }));
+        out.extend(head_advances(state));
         if matches!(load, SnapshotLoad::LiveInstall) {
             // A snapshot can replace a removal journal without moving its
             // commit head. Invalidate readers through the same channel as
@@ -695,17 +697,64 @@ fn state_binding(state: &NameServiceState, name: &str) -> Option<NameBinding> {
 /// announced by the write that confirms its create. A record registered
 /// under a binding that already shows its branch, as a mirrored copy's is,
 /// announces that branch.
+/// Every commit head `state` holds, as advances: what a bulk load reports
+/// in place of the per-entry applies that would have.
+fn head_advances(state: &NameServiceState) -> impl Iterator<Item = Effect> + '_ {
+    state.refs.iter().filter_map(|(key, entry)| {
+        Some(Effect::HeadAdvance {
+            ledger_id: event_ledger_id(&key.ledger_name, &key.branch)?,
+            commit_t: entry.t,
+        })
+    })
+}
+
+/// What a committed restore reports: every head it installed, and every
+/// ledger branch it made visible, as a create would.
+fn restored_effects(state: &NameServiceState) -> Vec<Effect> {
+    let mut names: Vec<&String> = state.bindings.keys().collect();
+    names.sort();
+    head_advances(state)
+        .chain(
+            names
+                .into_iter()
+                .flat_map(|name| bound_branches_created(state, name))
+                .map(Effect::Event),
+        )
+        .collect()
+}
+
+fn created_event(binding: &NameBinding, name: &str, branch: &str) -> Option<NameServiceEvent> {
+    Some(NameServiceEvent::LedgerCreated {
+        ledger_id: event_ledger_id(name, branch)?,
+        instance: binding.instance.clone(),
+    })
+}
+
+/// A create for each branch `name`'s binding shows under the fence the
+/// state holds for it.
+fn bound_branches_created(state: &NameServiceState, name: &str) -> Vec<NameServiceEvent> {
+    let Some(binding) = state_binding(state, name) else {
+        return Vec::new();
+    };
+    binding
+        .branches
+        .iter()
+        .filter(|l| binding.shows(&l.branch))
+        .filter(|l| {
+            state
+                .fences
+                .get(&RefKey::new(name, &l.branch))
+                .is_some_and(|f| f.fence == l.fence.as_u64())
+        })
+        .filter_map(|l| created_event(&binding, name, &l.branch))
+        .collect()
+}
+
 fn created_events(
     cmd: &Command,
     response: &Response,
     state: &NameServiceState,
 ) -> Vec<NameServiceEvent> {
-    let created = |binding: &NameBinding, name: &str, branch: &str| {
-        Some(NameServiceEvent::LedgerCreated {
-            ledger_id: event_ledger_id(name, branch)?,
-            instance: binding.instance.clone(),
-        })
-    };
     match (cmd, response) {
         (
             Command::CasBinding {
@@ -714,29 +763,13 @@ fn created_events(
                 ..
             },
             Response::RegistryCasUpdated { version: Some(_) },
-        ) => {
-            let Some(binding) = state_binding(state, name) else {
-                return Vec::new();
-            };
-            binding
-                .branches
-                .iter()
-                .filter(|l| binding.shows(&l.branch))
-                .filter(|l| {
-                    state
-                        .fences
-                        .get(&RefKey::new(name, &l.branch))
-                        .is_some_and(|f| f.fence == l.fence.as_u64())
-                })
-                .filter_map(|l| created(&binding, name, &l.branch))
-                .collect()
-        }
+        ) => bound_branches_created(state, name),
         (Command::InsertBranchRecord(record), Response::BranchRecordInserted) => {
             let key = &record.key;
             state_binding(state, &key.ledger_name)
                 .filter(|b| b.shows(&key.branch))
                 .filter(|b| b.fence_of(&key.branch).map(Fence::as_u64) == record.fence)
-                .and_then(|b| created(&b, &key.ledger_name, &key.branch))
+                .and_then(|b| created_event(&b, &key.ledger_name, &key.branch))
                 .into_iter()
                 .collect()
         }
@@ -1519,6 +1552,68 @@ mod tests {
             manager.head_watermark(&fluree_db_core::LedgerId::parse("test/db:main").unwrap()),
             Some(42)
         );
+    }
+
+    /// A restore installs heads in bulk, like a snapshot install: its
+    /// commit reports every one of them.
+    #[tokio::test]
+    async fn a_restore_commit_reports_restored_heads_to_ledger_manager() {
+        use crate::raft::state_machine::{
+            checkpoint_digest, CheckpointData, CheckpointSource, NameServiceCheckpoint,
+            RestoreCommand, CHECKPOINT_FORMAT,
+        };
+        let file = NameServiceCheckpoint {
+            format: CHECKPOINT_FORMAT,
+            source: CheckpointSource { term: 3, index: 70 },
+            data: CheckpointData::capture(state_with_branch_head("test/db", "main", cid(7), 42))
+                .unwrap(),
+        }
+        .to_json();
+        let observer = NameServiceObserver::new();
+        let cell = observer.ledger_manager_cell();
+        let mut target = StateMachineAdapter::new(Arc::new(MemoryRaftStorage::new()), observer);
+        let manager = memory_ledger_manager();
+        cell.set(Arc::clone(&manager)).ok().expect("cell empty");
+
+        let operation = || "restore-1".to_string();
+        let entry = |index: u64, command: RestoreCommand| Entry {
+            log_id: log_id(1, index),
+            payload: EntryPayload::Normal(RaftCommand::Restore(command)),
+        };
+        let main = fluree_db_core::LedgerId::parse("test/db:main").unwrap();
+        target
+            .apply([
+                entry(
+                    1,
+                    RestoreCommand::Begin {
+                        operation: operation(),
+                        digest: checkpoint_digest(&file),
+                        parts: 1,
+                    },
+                ),
+                entry(
+                    2,
+                    RestoreCommand::Part {
+                        operation: operation(),
+                        number: 0,
+                        bytes: file,
+                    },
+                ),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(manager.head_watermark(&main), None, "staged, not installed");
+
+        target
+            .apply([entry(
+                3,
+                RestoreCommand::Commit {
+                    operation: operation(),
+                },
+            )])
+            .await
+            .unwrap();
+        assert_eq!(manager.head_watermark(&main), Some(42));
     }
 
     /// A snapshot that dropped and recreated a ledger puts it below the
