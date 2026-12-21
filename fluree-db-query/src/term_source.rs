@@ -78,14 +78,18 @@ impl TermSource {
     /// Whether an id read through this source names the same term through
     /// `other`: both read one store and one dictionary novelty.
     pub fn shares_ids_with(&self, other: &TermSource) -> bool {
-        fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
-            match (a, b) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-        }
         same(self.store(), other.store()) && same(self.dict_novelty(), other.dict_novelty())
+    }
+
+    /// [`Self::shares_ids_with`] the source [`Self::of`] would build for
+    /// `snapshot`, without building it.
+    pub(crate) fn shares_ids_with_snapshot(&self, snapshot: &LedgerSnapshot) -> bool {
+        let provider = binary_range_provider(snapshot);
+        same(self.store(), provider.map(BinaryRangeProvider::store))
+            && same(
+                self.dict_novelty(),
+                provider.map(BinaryRangeProvider::dict_novelty),
+            )
     }
 
     /// The store and dictionary novelty ids are read through, by address.
@@ -118,6 +122,15 @@ impl TermSource {
     pub fn graph_view_in(&self, store: &Arc<BinaryIndexStore>, g_id: GraphId) -> BinaryGraphView {
         BinaryGraphView::with_novelty(Arc::clone(store), g_id, self.dict_novelty.clone())
             .with_namespaces(Arc::clone(&self.namespaces))
+    }
+}
+
+/// Whether `a` and `b` are one shared value, or both absent.
+fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
 }
 

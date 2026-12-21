@@ -609,6 +609,12 @@ path = "tests/it_index_scope.rs"
 name = "it_distinct_object_numbig_gate"
 path = "tests/it_distinct_object_numbig_gate.rs"
 
+# Own binary: toggles the process-global fast-path kill switch AND asserts
+# fast-path routing, so it must not share a process with either.
+[[test]]
+name = "it_graph_scope_member_state"
+path = "tests/it_graph_scope_member_state.rs"
+
 # Own binary: toggles the process-global fast-path kill switch.
 [[test]]
 name = "it_grouped_projection_lanes"

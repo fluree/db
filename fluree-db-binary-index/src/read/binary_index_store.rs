@@ -3932,6 +3932,20 @@ impl BinaryIndexStore {
         map
     }
 
+    /// The full-text arena of `(g_id, p_id, lang_id)`, as
+    /// [`Self::fulltext_provider_map`] keys it.
+    pub fn fulltext_arena(
+        &self,
+        g_id: GraphId,
+        p_id: u32,
+        lang_id: u16,
+    ) -> Option<&Arc<crate::arena::fulltext::FulltextArena>> {
+        self.graph_indexes
+            .get(&g_id)?
+            .fulltext
+            .get(&(p_id, lang_id))
+    }
+
     /// Returns the IRI prefix for a namespace code.
     pub fn namespace_prefix(&self, ns_code: u16) -> io::Result<String> {
         self.dicts

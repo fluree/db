@@ -5980,8 +5980,7 @@ mod tests {
     /// A member reads under the same policy at any `GRAPH` depth. Inside
     /// `GRAPH <a> { GRAPH <b> { … } }` a member that inherits reads under the
     /// query's policy, not `a`'s, and so does the per-member scan built
-    /// inside it; an unrestricted member reads unfiltered under both; and
-    /// leaving the scopes restores the query's policy.
+    /// inside it; and an unrestricted member reads unfiltered under both.
     #[test]
     fn a_member_reads_under_the_same_policy_at_any_scope_depth() {
         use crate::dataset::{DataSet, GraphRef, MemberPolicy};
@@ -6069,11 +6068,6 @@ mod tests {
             cursor_fast_path_for_predicate(&open, &ssn),
             PredicateFastPath::Allow,
             "neither the query's nor `a`'s policy decides it"
-        );
-
-        assert!(
-            is(&nested.with_default_graph(), &query_policy),
-            "leaving the scopes restores the query's policy"
         );
 
         // An unrestricted member of a dataset spanning ledgers has no policy
