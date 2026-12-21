@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "fluree-graph-rdfxml"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "fluree-graph-ir",
  "fluree-vocab",
