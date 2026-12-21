@@ -313,6 +313,24 @@ pub type TranslatedOverlayCache = Arc<
     >,
 >;
 
+/// The memos of one read state a `GRAPH` scope takes from a dataset member
+/// ([`ExecutionContext::scope_reading`]).
+#[derive(Clone, Default)]
+struct StateMemos {
+    const_sid_cache: ConstSidCache,
+    lang_tag_cache: LangTagCache,
+    subject_iri_cache: SubjectIriCache,
+    overlay_ops_cache: SharedOverlayOpsCache,
+    translated_overlay_cache: TranslatedOverlayCache,
+}
+
+/// Per-query: the memos of each member state a `GRAPH` scope reads, by the
+/// addresses of its snapshot and overlay and by its `t`, which together fix
+/// the store, dictionary novelty and runtime dictionaries the memos' keys
+/// leave out. Shared by every context derived for the query, so a scope
+/// derived again for each parent row or batch keeps what it resolved.
+type MemberStateMemos = Arc<Mutex<FxHashMap<(usize, usize, i64), StateMemos>>>;
+
 /// The store and dictionary novelty a [`TermView`] was built from, by address.
 type TermViewKey = (Option<usize>, Option<usize>);
 
@@ -608,6 +626,8 @@ pub struct ExecutionContext<'a> {
     /// [`TranslatedOverlayCache`]). Complements `overlay_ops_cache`, which
     /// memoizes per-predicate subsets for the fast-path/probe lanes.
     pub translated_overlay_cache: TranslatedOverlayCache,
+    /// Memos of the member states `GRAPH` scopes read ([`MemberStateMemos`]).
+    member_state_memos: MemberStateMemos,
 }
 
 /// One graph a path traversal reads; see [`ExecutionContext::path_graphs`].
@@ -833,6 +853,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -897,6 +918,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -965,6 +987,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -1026,6 +1049,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -1086,6 +1110,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -1148,6 +1173,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -2280,9 +2306,11 @@ impl<'a> ExecutionContext<'a> {
 
     /// [`Self::with_active_graph`] over `graph`, a member read at another
     /// state than this context's: its own, with memos of its own, since
-    /// theirs leave out the store, the novelty and the `t`. Apart from the
-    /// common scope, so a scope over what this context already reads runs
-    /// no more than it did.
+    /// theirs leave out the store, the novelty and the `t`. The query keeps
+    /// one set per member state ([`MemberStateMemos`]), so deriving the scope
+    /// again for each parent row or batch reuses them. Apart from the common
+    /// scope, so a scope over what this context already reads runs no more
+    /// than it did.
     ///
     /// In a dataset that spans ledgers the scope stays in the query's terms,
     /// as its graphs are read through per-member contexts.
@@ -2298,11 +2326,23 @@ impl<'a> ExecutionContext<'a> {
         scope.to_t = state.to_t;
         scope.terms = state.terms;
         scope.runtime_small_dicts = state.runtime_small_dicts;
-        scope.const_sid_cache = ConstSidCache::default();
-        scope.lang_tag_cache = LangTagCache::default();
-        scope.subject_iri_cache = SubjectIriCache::default();
-        scope.overlay_ops_cache = SharedOverlayOpsCache::default();
-        scope.translated_overlay_cache = TranslatedOverlayCache::default();
+        let key = (
+            std::ptr::from_ref(state.snapshot) as usize,
+            std::ptr::from_ref(state.overlay).cast::<()>() as usize,
+            state.to_t,
+        );
+        let memos = self
+            .member_state_memos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .clone();
+        scope.const_sid_cache = memos.const_sid_cache;
+        scope.lang_tag_cache = memos.lang_tag_cache;
+        scope.subject_iri_cache = memos.subject_iri_cache;
+        scope.overlay_ops_cache = memos.overlay_ops_cache;
+        scope.translated_overlay_cache = memos.translated_overlay_cache;
         scope
     }
 
@@ -2377,6 +2417,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: self.overlay_ops_cache.clone(),
             translated_overlay_cache: self.translated_overlay_cache.clone(),
+            member_state_memos: self.member_state_memos.clone(),
         }
     }
 
@@ -2513,6 +2554,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: self.member_state_memos.clone(),
         }
     }
 
@@ -3182,6 +3224,16 @@ mod graph_scope_state_tests {
             memos(&scope, &ctx),
             [false; 5],
             "what the context resolved at its own `t` is not read at the member's"
+        );
+        assert_eq!(
+            memos(&ctx.with_active_graph(Arc::from(PINNED)), &scope),
+            [true; 5],
+            "the scope derived again, as for the next parent row, keeps its memos"
+        );
+        assert_eq!(
+            memos(&same.with_active_graph(Arc::from(PINNED)), &scope),
+            [true; 5],
+            "so does the scope derived from another context of the query"
         );
         let member = dataset.named_graph(PINNED).expect("member");
         let per_member = ctx.with_graph_ref(member);
