@@ -98,7 +98,7 @@ One backup runs against a repository at a time; a second run while one is going 
 
 Expiry runs at the end of each successful run. Collection then deletes index files that no remaining checkpoint uses, along with the folders of ledgers and branches that no remaining checkpoint names. Commit history is kept as long as any remaining checkpoint names its ledger, so for a ledger that stays in every checkpoint the repository grows with its history.
 
-Collection keeps what it cannot read. If an index in the repository is damaged, collection keeps every index file that index might use and lists it in the report. A restore of that checkpoint still brings back the branch's commits and lists the ledger to reindex. Collection waits while any other job is registered, including a restore that stopped partway; run that restore again or [abort](#fluree-backup-abort) it.
+Collection keeps what it cannot read. If an index in the repository is damaged, collection keeps every index file that index might use and lists it in the report. A restore of that checkpoint still brings back the branch's commits and lists the ledger to reindex. If a checkpoint's file in the repository is not the file the backup published, collection deletes nothing at all until it is repaired. Collection waits while any other job is registered, including a restore that stopped partway; run that restore again or [abort](#fluree-backup-abort) it.
 
 Run it on a schedule, for example from cron:
 
@@ -146,7 +146,7 @@ The report lists what needs attention afterwards:
 - **Graph sources to rebuild.** BM25 indexes rebuild with `fluree bm25 sync --index <name>` or `POST /v1/fluree/bm25/sync`. Vector indexes rebuild with `resync_vector_index` in the Rust API.
 - **Graph sources this release cannot rebuild.** Geo graph sources come back without their index (`cannotRebuild` in the JSON report).
 
-A restore that stopped holds its checkpoint and keeps collection waiting until it is run again. To give one up, for example after discarding its store, use `fluree backup abort`.
+A restore that stopped holds its checkpoint and keeps collection waiting until it is run again. To give one up instead, use `fluree backup abort`.
 
 ## fluree backup abort
 
@@ -156,4 +156,20 @@ Drop a job whose run stopped and that no later run should finish.
 fluree backup abort --repo s3://fluree-backups/prod <JOB>
 ```
 
-`<JOB>` is the job's id, as `fluree backup list` shows it. The command refuses a job whose lease is still live; a stopped run's lease ends within 10 minutes. Aborting a restore releases the checkpoint it held. Its target store keeps what the restore copied and its restore marker, so empty that store before restoring into it again.
+`<JOB>` is the job's id, as `fluree backup list` shows it. The command refuses a job whose lease is still live; a stopped run's lease ends within 10 minutes.
+
+A restore is aborted in the cluster it restores into as well, so name that cluster:
+
+```bash
+fluree backup abort --repo s3://fluree-backups/prod <JOB> --cluster http://new-1-private:9090
+```
+
+The cluster drops whatever part of the install it had received, and the repository releases the checkpoint the restore held. The target store keeps what the restore copied, so empty it before restoring into it again.
+
+If the cluster had already installed the restore, the abort refuses and changes nothing. The restore finished in the cluster but not in the repository, so its store is in use: do not empty it. Run the same `fluree backup restore` again, which finishes the job and reports the same log index.
+
+| Option | Description |
+|---|---|
+| `--cluster <URL>` | For a restore: admin URL of a member of the cluster it restores into (repeatable). |
+| `--admin-token <TOKEN>` | Bearer token for the admin routes when the nodes require one. Also read from `FLUREE_ADMIN_TOKEN`. |
+| `--repository-only` | For a restore into a cluster you are discarding: drop the job without asking the cluster. Whether that cluster installed the restore stays unknown, and any part it received keeps it from taking another restore. |

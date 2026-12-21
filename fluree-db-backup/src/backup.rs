@@ -18,7 +18,7 @@ use crate::plan::{plan, Plan};
 use crate::repo::{
     checkpoint_file_key, coverage_key, job_key, manifest_key, progress_key, progress_prefix,
     seal_key, BranchEntry, CheckpointRef, Coverage, GraphSourceEntry, JobKind, JobRecord,
-    LeaseKeeper, Manifest, Progress, Published, Repository, FORMAT, OBJECTS, SEALS,
+    LeaseKeeper, Manifest, Progress, Published, Repository, Vouched, FORMAT, OBJECTS, SEALS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{now_ms, Cluster, Error, Result};
@@ -154,23 +154,28 @@ async fn run(
     loop {
         lease.confirm().await?;
         let (checkpoint_ref, bytes) = match &record.checkpoint {
-            Some(checkpoint_ref) => {
-                let key = checkpoint_file_key(&checkpoint_ref.id);
-                let bytes = repo
-                    .store()
-                    .get(&key)
-                    .await?
-                    .ok_or_else(|| Error::Corrupt {
-                        key,
-                        message: "the job's checkpoint file is missing".to_string(),
-                    })?;
-                (checkpoint_ref.clone(), bytes)
-            }
+            Some(checkpoint_ref) => match repo
+                .checkpoint_file(&checkpoint_ref.id, &checkpoint_ref.digest)
+                .await
+            {
+                Ok(bytes) => (checkpoint_ref.clone(), bytes),
+                Err(e @ Error::Store(_)) => return Err(e),
+                // The job's own checkpoint is gone or damaged: take another.
+                Err(e) => {
+                    tracing::warn!(error = %e, "taking a new checkpoint");
+                    record.checkpoint = None;
+                    lease.put_json(&job_key(&job.id), &record).await?;
+                    continue;
+                }
+            },
             None => {
                 let bytes = cluster.checkpoint().await?;
                 let digest = checkpoint_digest(&bytes);
                 let checkpoint = parse(&bytes)?;
                 if newest.as_ref().is_some_and(|n| n.digest == digest) {
+                    let plan = plan(&checkpoint)?;
+                    report.branches = plan.branches.len();
+                    report.not_copied = plan.not_copied;
                     repo.finish_job(&job).await?;
                     return Ok(());
                 }
@@ -223,7 +228,7 @@ async fn run(
                 report.branches = plan.branches.len();
                 report.not_copied = plan.not_copied.clone();
                 report.uncovered = copied.uncovered.clone();
-                publish(repo, &job, &checkpoint_ref, &plan, copied).await?;
+                publish(repo, lease, &checkpoint_ref, &plan, copied).await?;
                 report.published = Some(checkpoint_ref);
                 return Ok(());
             }
@@ -274,8 +279,16 @@ async fn copy_checkpoint(
     copier: &Copier,
     lease: &LeaseKeeper,
 ) -> std::result::Result<Copied, CopyError> {
+    // The newest checkpoint's indexes, to copy only what changed since.
     let previous = match newest {
-        Some(newest) => Some(repo.manifest(&newest.id).await?),
+        Some(newest) => match repo.manifest(&newest.id).await {
+            Ok(manifest) => Some(manifest),
+            Err(e @ Error::Store(_)) => return Err(e.into()),
+            Err(e) => {
+                tracing::warn!(checkpoint = %newest.id, error = %e, "copying indexes in full");
+                None
+            }
+        },
         None => None,
     };
     let mut copied = Copied {
@@ -372,7 +385,8 @@ async fn copy_checkpoint(
     Ok(copied)
 }
 
-/// The sealed root `previous` holds for `branch`, to diff against.
+/// The sealed root `previous` holds for `branch`, to diff against: the
+/// root its manifest names, when its coverage vouches for it.
 async fn prev_root(
     repo: &Repository,
     previous: &Manifest,
@@ -380,29 +394,45 @@ async fn prev_root(
     copier: &Copier,
     chain: &[StorageNamespace],
 ) -> Result<Option<crate::copy::PrevIndex>> {
-    let Some(coverage) = repo.coverage(&previous.checkpoint.id, branch).await? else {
+    let Some(root) = previous
+        .branches
+        .iter()
+        .find(|b| b.key == branch)
+        .and_then(|b| b.index.as_deref())
+        .and_then(|r| r.parse::<ContentId>().ok())
+    else {
         return Ok(None);
     };
-    let Some(root) = coverage.index.and_then(|r| r.parse::<ContentId>().ok()) else {
-        return Ok(None);
-    };
-    copier.prev_index(&root, chain).await
+    match repo
+        .vouched(&previous.checkpoint.id, branch, Some(&root))
+        .await?
+    {
+        Vouched::Covered { index: true, .. } => copier.prev_index(&root, chain).await,
+        _ => Ok(None),
+    }
 }
 
+/// Seal what the run copied, record its coverage and manifest, and list
+/// the checkpoint. Each write waits on the lease, so a run that was taken
+/// over writes nothing more.
 async fn publish(
     repo: &Repository,
-    job: &crate::repo::Job,
+    lease: &LeaseKeeper,
     checkpoint: &CheckpointRef,
     plan: &Plan,
     copied: Copied,
 ) -> Result<()> {
+    let job = lease.job();
     for key in &copied.seal {
+        lease.confirm().await?;
         repo.store().put(&seal_key(key), b"{}").await?;
     }
     for coverage in &copied.coverage {
-        repo.put_json(&coverage_key(&checkpoint.id, &coverage.key), coverage)
+        lease
+            .put_json(&coverage_key(&checkpoint.id, &coverage.key), coverage)
             .await?;
     }
+    lease.confirm().await?;
     repo.create_json(&manifest_key(&checkpoint.id), &manifest(checkpoint, plan))
         .await?;
     repo.store().sync().await?;
@@ -415,13 +445,7 @@ async fn publish(
         published_at_ms: now_ms(),
     };
     repo.update(|state| {
-        if !state
-            .jobs
-            .iter()
-            .any(|j| j.id == job.id && j.holder == job.holder)
-        {
-            return Err(Error::LeaseLost(job.id.clone()));
-        }
+        state.check_held(job)?;
         state.jobs.retain(|j| j.id != job.id);
         if !state.checkpoints.iter().any(|c| c.id == published.id) {
             state.checkpoints.push(published.clone());
@@ -517,5 +541,68 @@ impl ProgressSink for JobProgress<'_> {
         self.lease.put_json(&key, &progress).await?;
         self.next += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::Policy;
+    use crate::store::tests::memory;
+    use fluree_db_consensus::raft::checkpoint::CHECKPOINT_FORMAT;
+    use fluree_db_consensus::raft::state_machine::{
+        CheckpointData, CheckpointSource, NameServiceState,
+    };
+
+    #[tokio::test]
+    async fn a_run_taken_over_before_it_publishes_writes_nothing() {
+        let repo = Repository::init(memory(), Policy { keep_days: None })
+            .await
+            .unwrap();
+        let (job, _) = repo
+            .claim_job(JobKind::Backup, "run-a", |_, _| Ok(()))
+            .await
+            .unwrap();
+        let lease = LeaseKeeper::start(repo.clone(), job);
+        repo.update(|state| {
+            state.jobs[0].holder = "run-b".to_string();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let checkpoint = NameServiceCheckpoint {
+            format: CHECKPOINT_FORMAT,
+            source: CheckpointSource { term: 1, index: 1 },
+            data: CheckpointData::capture(NameServiceState::default()).unwrap(),
+        };
+        let checkpoint_ref =
+            CheckpointRef::new(1, 1, checkpoint_digest(&checkpoint.to_json()), now_ms());
+        let copied = Copied {
+            seal: vec!["bk/main/commit/a.fcv2".to_string()],
+            coverage: vec![Coverage {
+                key: "bk:main".to_string(),
+                index: None,
+                reasoning: vec!["r".to_string()],
+            }],
+            uncovered: Vec::new(),
+        };
+        // The run wakes after the takeover, before its lease was confirmed.
+        lease.forget_confirmation();
+        let published = publish(
+            &repo,
+            &lease,
+            &checkpoint_ref,
+            &plan(&checkpoint).unwrap(),
+            copied,
+        )
+        .await;
+        assert!(
+            matches!(published, Err(Error::LeaseLost(_))),
+            "{published:?}"
+        );
+        assert!(repo.store().list(SEALS).await.unwrap().is_empty());
+        assert!(repo.store().list("checkpoints/").await.unwrap().is_empty());
+        assert!(repo.state().await.unwrap().checkpoints.is_empty());
     }
 }

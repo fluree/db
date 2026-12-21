@@ -3,7 +3,9 @@
 
 use async_trait::async_trait;
 use fluree_db_api::{ConflictStrategy, Fluree, FlureeBuilder, ReindexOptions};
-use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, CHECKPOINT_FORMAT};
+use fluree_db_consensus::raft::checkpoint::{
+    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, CHECKPOINT_FORMAT,
+};
 use fluree_db_consensus::raft::state_machine::{
     CheckpointData, CheckpointSource, IndexState, LedgerRecord, NameServiceState, RefEntry, RefKey,
     VersionedJson,
@@ -24,18 +26,19 @@ use crate::{run_backup, run_restore, BackupOptions, Cluster, Error, RestoreOptio
 const LEDGER: &str = "bk";
 
 /// Answers checkpoints from a queue (repeating the last), and records
-/// installs.
+/// installs and aborts.
 #[derive(Default)]
 struct FakeCluster {
     checkpoints: Mutex<VecDeque<Vec<u8>>>,
     installed: Mutex<Vec<(String, Vec<u8>)>>,
+    aborted: Mutex<Vec<String>>,
 }
 
 impl FakeCluster {
     fn with(checkpoints: impl IntoIterator<Item = Vec<u8>>) -> Self {
         Self {
             checkpoints: Mutex::new(checkpoints.into_iter().collect()),
-            installed: Mutex::default(),
+            ..Self::default()
         }
     }
 
@@ -63,6 +66,16 @@ impl Cluster for FakeCluster {
         }
         installed.push((operation.to_string(), file.to_vec()));
         Ok(7)
+    }
+
+    async fn abort_restore(&self, operation: &str) -> crate::Result<RestoreAbort> {
+        self.aborted.lock().unwrap().push(operation.to_string());
+        let installed = self.installed.lock().unwrap();
+        Ok(if installed.iter().any(|(op, _)| op == operation) {
+            RestoreAbort::Installed { log_index: 7 }
+        } else {
+            RestoreAbort::Discarded
+        })
     }
 }
 
@@ -694,6 +707,10 @@ impl Cluster for InstallFails<'_> {
         self.attempted.lock().unwrap().push(operation.to_string());
         Err(Error::Cluster("the leader stopped answering".to_string()))
     }
+
+    async fn abort_restore(&self, operation: &str) -> crate::Result<RestoreAbort> {
+        self.inner.abort_restore(operation).await
+    }
 }
 
 #[tokio::test]
@@ -898,14 +915,25 @@ async fn an_abandoned_restore_is_aborted_and_collection_goes_on() {
     assert_eq!(blocked.expired.len(), 1);
     assert!(blocked.collected.is_none());
 
-    assert!(matches!(repo.abort_job(&job.id).await, Err(Error::Busy(_))));
+    assert!(matches!(
+        crate::abort_job(&repo, &job.id, Some(&cluster)).await,
+        Err(Error::Busy(_))
+    ));
+    assert!(cluster.aborted.lock().unwrap().is_empty());
     repo.update(|state| {
         state.jobs[0].lease_until_ms = 0;
         Ok(())
     })
     .await
     .unwrap();
-    repo.abort_job(&job.id).await.unwrap();
+    crate::abort_job(&repo, &job.id, Some(&cluster))
+        .await
+        .unwrap();
+    assert_eq!(
+        *cluster.aborted.lock().unwrap(),
+        *failing.attempted.lock().unwrap(),
+        "the cluster is asked to abort the restore's operation"
+    );
     let state = repo.state().await.unwrap();
     assert!(state.jobs.is_empty() && state.pins.is_empty());
 
@@ -974,6 +1002,14 @@ async fn graph_source_indexes_are_reported_by_how_they_come_back() {
         .unwrap();
     assert_eq!(backup.not_copied.len(), 1, "{:?}", backup.not_copied);
     assert!(backup.not_copied[0].contains("places:main"));
+    let unchanged = run_backup(file_store(live_dir.path()), &repo, &cluster, &options())
+        .await
+        .unwrap();
+    assert!(unchanged.published.is_none());
+    assert_eq!(
+        unchanged.not_copied, backup.not_copied,
+        "a run with nothing to publish still says what a restore lacks"
+    );
 
     let target_dir = tempfile::tempdir().unwrap();
     let restored = run_restore(
@@ -1002,6 +1038,190 @@ async fn graph_source_indexes_are_reported_by_how_they_come_back() {
         .graph_sources
         .iter()
         .all(|(_, r)| r.index_id.is_none()));
+}
+
+/// A live deployment backed up twice, main reindexed between the two, into
+/// a repository that keeps everything. Returns the two checkpoints' ids and
+/// files.
+async fn two_checkpoints(
+    live_dir: &Path,
+    fluree: &Fluree,
+    repo: &Repository,
+    cluster: &FakeCluster,
+) -> [(String, Vec<u8>); 2] {
+    let live = file_store(live_dir);
+    let first = checkpoint(live_dir, fluree, 10).await;
+    cluster.set(first.clone());
+    let one = run_backup(Arc::clone(&live), repo, cluster, &options())
+        .await
+        .unwrap();
+    insert(fluree, "bk:main", "m4", "main 4").await;
+    fluree
+        .reindex("bk:main", ReindexOptions::default())
+        .await
+        .unwrap();
+    let second = checkpoint(live_dir, fluree, 11).await;
+    cluster.set(second.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let two = run_backup(live, repo, cluster, &options()).await.unwrap();
+    [
+        (one.published.unwrap().id, first),
+        (two.published.unwrap().id, second),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coverage_record_the_checkpoint_does_not_bear_out_vouches_for_nothing() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = fixture(live_dir.path()).await;
+    let repo_store = memory();
+    let repo = Repository::init(Arc::clone(&repo_store), Policy { keep_days: None })
+        .await
+        .unwrap();
+    let cluster = FakeCluster::default();
+    let [(first, _), (second, _)] =
+        two_checkpoints(live_dir.path(), &fluree, &repo, &cluster).await;
+
+    // Main's record names the first checkpoint's root, sealed and whole
+    // in the repository but not the root the second names; dev's no
+    // longer parses.
+    let old_root = repo.coverage(&first, "bk:main").await.unwrap().unwrap();
+    let mut main = repo.coverage(&second, "bk:main").await.unwrap().unwrap();
+    assert_ne!(main.index, old_root.index);
+    main.index = old_root.index;
+    repo.put_json(&crate::repo::coverage_key(&second, "bk:main"), &main)
+        .await
+        .unwrap();
+    repo_store
+        .put(&crate::repo::coverage_key(&second, "bk:dev"), b"{")
+        .await
+        .unwrap();
+
+    // A later backup copies whatever it cannot diff against.
+    insert(&fluree, "bk:dev", "d1", "dev 1").await;
+    cluster.set(checkpoint(live_dir.path(), &fluree, 12).await);
+    run_backup(file_store(live_dir.path()), &repo, &cluster, &options())
+        .await
+        .unwrap();
+
+    let target_dir = tempfile::tempdir().unwrap();
+    let restored = run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &cluster,
+        &RestoreOptions {
+            checkpoint: Some(second),
+            ..RestoreOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.reindex, ["bk:dev", "bk:main"]);
+    let installed = cluster.installed.lock().unwrap().clone();
+    let installed = NameServiceCheckpoint::from_json(&installed[0].1).unwrap();
+    assert!(installed.data.refs.iter().all(|(_, e)| e.index.is_none()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collection_deletes_nothing_when_a_retained_checkpoint_is_not_the_file_published() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = fixture(live_dir.path()).await;
+    let repo_store = memory();
+    let repo = Repository::init(Arc::clone(&repo_store), Policy { keep_days: Some(0) })
+        .await
+        .unwrap();
+    let cluster = FakeCluster::default();
+    let [(first, _), (second, file)] =
+        two_checkpoints(live_dir.path(), &fluree, &repo, &cluster).await;
+
+    // The second checkpoint's file now reads as a checkpoint of dev alone.
+    let key = crate::repo::checkpoint_file_key(&second);
+    let dev_only = checkpoint_of(live_dir.path(), &fluree, 11, &["dev"]).await;
+    repo_store.put(&key, &dev_only).await.unwrap();
+
+    let third = run_backup(
+        file_store(live_dir.path()),
+        &repo,
+        &cluster,
+        &BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(third.published.is_none());
+    assert_eq!(third.expired, std::slice::from_ref(&first));
+    let collected = third.collected.expect("collection ran");
+    assert_eq!(collected.objects_deleted + collected.seals_deleted, 0);
+    assert!(collected.checkpoints_removed.is_empty());
+    assert_eq!(collected.unreadable.len(), 1, "{:?}", collected.unreadable);
+    assert_eq!(repo.state().await.unwrap().expired, [first]);
+
+    // Repaired, the second checkpoint restores with every index.
+    repo_store.put(&key, &file).await.unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let restored = run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &cluster,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(restored.reindex.is_empty(), "{:?}", restored.reindex);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_backup_whose_checkpoint_file_was_damaged_takes_a_new_one() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = fixture(live_dir.path()).await;
+    let file = checkpoint(live_dir.path(), &fluree, 10).await;
+    let cluster = FakeCluster::with([file.clone()]);
+    let backing = memory();
+    let failing = Failing::over(Arc::clone(&backing), Some(5));
+    let repo = Repository::init(failing.clone(), Policy { keep_days: None })
+        .await
+        .unwrap();
+    let stopped = run_backup(file_store(live_dir.path()), &repo, &cluster, &options()).await;
+    assert!(matches!(stopped, Err(Error::Store(_))), "{stopped:?}");
+    let job = repo.state().await.unwrap().jobs[0].clone();
+    let record: crate::repo::JobRecord = repo
+        .get_json(&crate::repo::job_key(&job.id))
+        .await
+        .unwrap()
+        .unwrap();
+    let key = crate::repo::checkpoint_file_key(&record.checkpoint.unwrap().id);
+    let dev_only = checkpoint_of(live_dir.path(), &fluree, 10, &["dev"]).await;
+    backing.put(&key, &dev_only).await.unwrap();
+
+    *failing.writes_left.lock().unwrap() = None;
+    repo.update(|state| {
+        state.jobs[0].lease_until_ms = 0;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let report = run_backup(file_store(live_dir.path()), &repo, &cluster, &options())
+        .await
+        .unwrap();
+    assert!(report.resumed);
+    let published = report.published.unwrap();
+    assert_eq!(published.digest, checkpoint_digest(&file));
+    assert_eq!(report.branches, 2);
+
+    let target_dir = tempfile::tempdir().unwrap();
+    run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &cluster,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    copy_nameservice(live_dir.path(), target_dir.path());
+    let restored = open(target_dir.path()).await;
+    assert_eq!(
+        names(&restored, "bk:main").await,
+        names(&fluree, "bk:main").await
+    );
 }
 
 #[cfg(feature = "aws-testcontainers")]

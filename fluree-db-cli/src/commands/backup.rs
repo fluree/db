@@ -11,8 +11,8 @@ use colored::Colorize;
 use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
 use fluree_db_backup::{
-    run_backup, run_restore, AdminClient, BackupOptions, BackupReport, JobKind, ObjectStore,
-    Policy, Repository, RestoreOptions, RestoreReport,
+    abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster, JobKind,
+    ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
 };
 use std::sync::Arc;
 
@@ -68,20 +68,57 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             }
         }
         BackupAction::List { repo, json } => list(&repo, json).await,
-        BackupAction::Abort { repo, job } => {
+        BackupAction::Abort {
+            repo,
+            job,
+            members,
+            admin_token,
+            repository_only,
+        } => {
             let repository = open_repo(&repo).await?;
-            let job = repository.abort_job(&job).await.map_err(backup_err)?;
+            let state = repository.state().await.map_err(backup_err)?;
+            let is_restore = state
+                .jobs
+                .iter()
+                .any(|j| j.id == job && j.kind == JobKind::Restore);
+            if is_restore && members.is_empty() && !repository_only {
+                return Err(CliError::Usage(format!(
+                    "job {job} is a restore: give the cluster it restores into with --cluster, \
+                     or --repository-only for a cluster you are discarding"
+                )));
+            }
+            let cluster = (!members.is_empty()).then(|| {
+                admin_client(&BackupClusterArgs {
+                    members,
+                    admin_token,
+                })
+            });
+            let aborted = abort_job(
+                &repository,
+                &job,
+                cluster.as_ref().map(|c| c as &dyn Cluster),
+            )
+            .await
+            .map_err(backup_err)?;
             println!(
                 "{} aborted {:?} job {}",
                 "✓".green().bold(),
-                job.kind,
-                job.id
+                aborted.kind,
+                aborted.id
             );
-            if job.kind == JobKind::Restore {
-                println!(
-                    "  {} its target store holds a partial restore; empty it before restoring into it",
-                    "!".yellow()
-                );
+            if aborted.kind == JobKind::Restore {
+                if cluster.is_some() {
+                    println!(
+                        "  the cluster dropped what the restore staged; empty its store before \
+                         restoring into it again"
+                    );
+                } else {
+                    println!(
+                        "  {} the cluster was not asked: whether it installed the restore is \
+                         unknown, and it may hold staged parts that refuse another restore",
+                        "!".yellow()
+                    );
+                }
             }
             Ok(())
         }

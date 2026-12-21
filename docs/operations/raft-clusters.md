@@ -374,7 +374,7 @@ A restore brings back the whole deployment as of one checkpoint, into a new clus
      --cluster http://new-1-private:9090
    ```
 
-   This takes the newest checkpoint; pass `--checkpoint <id>` for an earlier one. If the restore stops, run the same command again to resume it. To give it up instead, run `fluree backup abort <job>` with the job id from `fluree backup list`, then empty the new store before you restore into it again.
+   This takes the newest checkpoint; pass `--checkpoint <id>` for an earlier one. If the restore stops, run the same command again to resume it. To give it up instead, run `fluree backup abort <job> --cluster <url>` with the job id from `fluree backup list`, then empty the new store before you restore into it again. If the abort answers that the cluster already installed the restore, run the restore command again instead: it finishes the job.
 
 4. Add the other members with `fluree cluster add` and `fluree cluster promote`. They catch up from the leader like any new member.
 5. Reindex each ledger the restore lists, and rebuild each graph source it lists: `fluree bm25 sync --index <name>` for BM25, and `resync_vector_index` in the Rust API for vector indexes. Until a ledger is reindexed, its queries read from commits. Geo graph sources come back without their index, and this release cannot rebuild one; the restore lists them separately.
@@ -481,6 +481,16 @@ curl -X POST 'http://new-1-private:9090/cluster/restore?operation=restore-2026-1
 Returns `{"log_index": N}`, the log entry that installed it. The new cluster keeps its own membership; ledgers, branches and their heads arrive at once, nothing before. The objects the checkpoint names must already be in the new cluster's store.
 
 The install is resumable: if it stops, post the same file with the same `operation` again, and it sends only what the cluster has not staged. Once installed, the same request answers with the same `log_index`. `409 Conflict` if the cluster holds data, if another operation is restoring, or if this operation is restoring a different file. `400 Bad Request` for a file this release cannot read. Every member of a cluster being restored must run a release that has this route.
+
+### `POST /cluster/restore/abort?operation=<id>`
+
+Against the leader of the cluster being restored. Discards what the operation staged, so another operation can restore into the cluster:
+
+```bash
+curl -X POST 'http://new-1-private:9090/cluster/restore/abort?operation=restore-2026-12-20'
+```
+
+Returns `{"outcome": "discarded"}` once nothing of the operation is staged. An operation that already installed is not undone: the answer is `{"outcome": "installed", "log_index": N}`. `409 Conflict` if another operation is staged.
 
 ## Client traffic and follower forwarding
 

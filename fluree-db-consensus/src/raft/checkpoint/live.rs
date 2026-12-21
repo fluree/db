@@ -8,9 +8,9 @@ use super::super::state_machine::{
 };
 use super::super::{NodeId, TypeConfig};
 use super::{
-    checkpoint_digest, NameServiceCheckpoint, RestoreQuery, Restored, UnreadableCheckpoint,
-    CHECKPOINT_FORMAT, CHECKPOINT_PATH, MAX_OPERATION_BYTES, PART_BYTES, RESTORE_MAX_BODY_BYTES,
-    RESTORE_PATH,
+    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, RestoreQuery, Restored,
+    UnreadableCheckpoint, CHECKPOINT_FORMAT, CHECKPOINT_PATH, MAX_OPERATION_BYTES, PART_BYTES,
+    RESTORE_ABORT_PATH, RESTORE_MAX_BODY_BYTES, RESTORE_PATH,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -131,6 +131,24 @@ pub async fn install(
     }
 }
 
+/// Abort restore `operation` in the group `raft` leads: discard the parts
+/// it staged, so another operation can restore into the group. An
+/// operation that committed is not undone; the answer says where it
+/// installed. Run on the leader.
+pub async fn abort(raft: &Raft<TypeConfig>, operation: &str) -> Result<RestoreAbort, InstallError> {
+    if operation.len() > MAX_OPERATION_BYTES {
+        return Err(InstallError::OperationTooLong(operation.len()));
+    }
+    let command = RestoreCommand::Abort {
+        operation: operation.to_string(),
+    };
+    match propose(raft, command).await? {
+        Response::RestoreAborted => Ok(RestoreAbort::Discarded),
+        Response::Restored { log_index } => Ok(RestoreAbort::Installed { log_index }),
+        other => Err(refused(other)),
+    }
+}
+
 async fn propose(
     raft: &Raft<TypeConfig>,
     command: RestoreCommand,
@@ -172,6 +190,8 @@ struct CheckpointAdmin {
 /// - `POST` [`RESTORE_PATH`]`?operation=<id>`: [`install`] the posted
 ///   checkpoint file into this group, which must hold no data, answered
 ///   with [`Restored`]. Posting again resumes the operation.
+/// - `POST` [`RESTORE_ABORT_PATH`]`?operation=<id>`: [`abort`] the
+///   operation, answered with [`RestoreAbort`].
 ///
 /// Both need the leader: a follower answers 421 naming it, as the other
 /// cluster routes do.
@@ -182,6 +202,7 @@ pub fn admin_router(raft: Arc<Raft<TypeConfig>>, state: SharedState) -> Router {
             RESTORE_PATH,
             post(handle_restore).layer(DefaultBodyLimit::max(RESTORE_MAX_BODY_BYTES)),
         )
+        .route(RESTORE_ABORT_PATH, post(handle_abort))
         .with_state(CheckpointAdmin { raft, state })
 }
 
@@ -227,15 +248,31 @@ async fn handle_restore(
 ) -> HttpResponse {
     match install(&admin.raft, &query.operation, &file).await {
         Ok(log_index) => Json(Restored { log_index }).into_response(),
-        Err(InstallError::NotLeader { leader }) => not_leader(leader),
-        Err(e @ (InstallError::OperationTooLong(_) | InstallError::Unreadable(_))) => {
+        Err(e) => install_failure(e),
+    }
+}
+
+async fn handle_abort(
+    State(admin): State<CheckpointAdmin>,
+    Query(query): Query<RestoreQuery>,
+) -> HttpResponse {
+    match abort(&admin.raft, &query.operation).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(e) => install_failure(e),
+    }
+}
+
+fn install_failure(e: InstallError) -> HttpResponse {
+    match e {
+        InstallError::NotLeader { leader } => not_leader(leader),
+        e @ (InstallError::OperationTooLong(_) | InstallError::Unreadable(_)) => {
             (StatusCode::BAD_REQUEST, e.to_string()).into_response()
         }
-        Err(e @ InstallError::Refused(_)) => (StatusCode::CONFLICT, e.to_string()).into_response(),
-        Err(e @ InstallError::Propose(_)) => {
+        e @ InstallError::Refused(_) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+        e @ InstallError::Propose(_) => {
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
         }
-        Err(e @ InstallError::Unexpected(_)) => {
+        e @ InstallError::Unexpected(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
         }
     }

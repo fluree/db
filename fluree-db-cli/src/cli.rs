@@ -2821,14 +2821,29 @@ pub enum BackupAction {
     },
 
     /// Drop a job whose run stopped and that no later run should finish,
-    /// such as a restore into a store you are abandoning. Refuses a job
-    /// whose lease is live.
+    /// such as a restore you are giving up. Refuses a job whose lease is
+    /// live. A restore is aborted in its cluster first, which drops what the
+    /// restore staged; one the cluster already installed is not aborted
     Abort {
         #[command(flatten)]
         repo: BackupRepoArgs,
 
         /// The job's id, as `fluree backup list` shows it
         job: String,
+
+        /// For a restore: admin URL of a member of the cluster it restores
+        /// into. Repeat for each member; the leader answers.
+        #[arg(long = "cluster", value_name = "URL")]
+        members: Vec<String>,
+
+        /// Bearer token for the admin routes, when the server requires one
+        #[arg(long, env = "FLUREE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: Option<String>,
+
+        /// For a restore into a cluster you are discarding: drop the job
+        /// without asking the cluster, so whether it installed stays unknown
+        #[arg(long, conflicts_with = "members")]
+        repository_only: bool,
     },
 }
 

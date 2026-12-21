@@ -10,7 +10,7 @@
 //! [`capture`] takes one from a node's applied state without proposing
 //! anything. [`install`] restores a checkpoint file into a group that holds
 //! no data, through the restore commands, and can be run again after it
-//! stops.
+//! stops. [`abort`] discards what a stopped install staged.
 
 pub use super::state_machine::{
     checkpoint_digest, NameServiceCheckpoint, UnreadableCheckpoint, CHECKPOINT_FORMAT,
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "raft")]
 mod live;
 #[cfg(feature = "raft")]
-pub use live::{admin_router, capture, install, CaptureError, InstallError};
+pub use live::{abort, admin_router, capture, install, CaptureError, InstallError};
 
 /// Most bytes of a checkpoint file one restore part carries.
 pub const PART_BYTES: usize = 128 * 1024;
@@ -33,6 +33,9 @@ pub const CHECKPOINT_PATH: &str = "/checkpoint";
 
 /// Path of the restore route under the cluster admin router.
 pub const RESTORE_PATH: &str = "/restore";
+
+/// Path of the restore abort route under the cluster admin router.
+pub const RESTORE_ABORT_PATH: &str = "/restore/abort";
 
 /// Largest checkpoint file the restore route accepts, as an install
 /// snapshot body may be.
@@ -49,4 +52,15 @@ pub struct RestoreQuery {
 pub struct Restored {
     /// The log index of the commit that installed the checkpoint.
     pub log_index: u64,
+}
+
+/// The restore abort route's answer: where the operation stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum RestoreAbort {
+    /// Nothing of the operation is staged, and it installed nothing.
+    Discarded,
+    /// The operation installed its checkpoint, at this log index: there is
+    /// nothing to abort.
+    Installed { log_index: u64 },
 }

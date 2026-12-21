@@ -1,19 +1,24 @@
 //! A backup of a running Raft cluster under write load, restored into a new
-//! cluster through the admin routes, which then takes a follower and writes.
+//! cluster through the admin routes, which then takes a follower and writes;
+//! and restores that stopped partway, aborted or finished.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use fluree_db_backup::open::{file_store, Access};
 use fluree_db_backup::{
-    run_backup, run_restore, AdminClient, BackupOptions, Policy, Repository, RestoreOptions,
+    abort_job, run_backup, run_restore, AdminClient, BackupOptions, Cluster, Error, Job, Policy,
+    Repository, RestoreOptions,
 };
 use fluree_db_consensus::raft::admin::{
     AddLearnerRequest, ChangeMembershipRequest, ClusterStatus, InitializeRequest, NodeAddrs,
 };
-use fluree_db_consensus::NodeId;
+use fluree_db_consensus::raft::checkpoint::{checkpoint_digest, RestoreAbort, PART_BYTES};
+use fluree_db_consensus::raft::state_machine::RestoreCommand;
+use fluree_db_consensus::{Command, NodeId, Response};
 use fluree_db_server::raft::{RaftBootstrapConfig, RaftIntegration};
 use fluree_db_server::{AppState, FlureeServerBuilder, ServerConfig};
 use serde_json::json;
@@ -29,6 +34,7 @@ struct Node {
     public_url: String,
     admin_url: String,
     state: Arc<AppState>,
+    integration: Arc<RaftIntegration>,
     tasks: [JoinHandle<()>; 2],
     _raft_dir: TempDir,
 }
@@ -81,6 +87,7 @@ impl Node {
             public_url: format!("http://{public_addr}"),
             admin_url: format!("http://{admin_addr}"),
             state,
+            integration,
             tasks,
             _raft_dir: raft_dir,
         }
@@ -360,4 +367,201 @@ async fn a_cluster_backed_up_under_writes_restores_to_a_point_in_time_and_keeps_
         names(&http, &restored).await == expected
     })
     .await;
+}
+
+/// Stages the first part of an install directly, as a leader that stopped
+/// partway through one would leave it, and fails.
+struct StopsAfterStaging<'a> {
+    node: &'a Node,
+    client: &'a AdminClient,
+}
+
+impl StopsAfterStaging<'_> {
+    async fn propose(&self, command: RestoreCommand) -> Response {
+        self.node
+            .integration
+            .raft
+            .client_write(Command::Restore(command))
+            .await
+            .unwrap()
+            .data
+    }
+}
+
+#[async_trait]
+impl Cluster for StopsAfterStaging<'_> {
+    async fn checkpoint(&self) -> fluree_db_backup::Result<Vec<u8>> {
+        self.client.checkpoint().await
+    }
+
+    async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {
+        let begin = RestoreCommand::Begin {
+            operation: operation.to_string(),
+            digest: checkpoint_digest(file),
+            parts: file.len().div_ceil(PART_BYTES) as u32,
+        };
+        assert!(matches!(
+            self.propose(begin).await,
+            Response::RestoreStaging { .. }
+        ));
+        let part = RestoreCommand::Part {
+            operation: operation.to_string(),
+            number: 0,
+            bytes: file[..file.len().min(PART_BYTES)].to_vec(),
+        };
+        assert!(matches!(
+            self.propose(part).await,
+            Response::RestorePartStaged { number: 0 }
+        ));
+        Err(Error::Cluster("the leader stopped answering".to_string()))
+    }
+
+    async fn abort_restore(&self, operation: &str) -> fluree_db_backup::Result<RestoreAbort> {
+        self.client.abort_restore(operation).await
+    }
+}
+
+/// Installs, and fails as a connection that closed before the answer
+/// arrived.
+struct AnswerLost<'a>(&'a AdminClient);
+
+#[async_trait]
+impl Cluster for AnswerLost<'_> {
+    async fn checkpoint(&self) -> fluree_db_backup::Result<Vec<u8>> {
+        self.0.checkpoint().await
+    }
+
+    async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {
+        self.0.restore(operation, file).await?;
+        Err(Error::Cluster(
+            "the connection closed before the answer".to_string(),
+        ))
+    }
+
+    async fn abort_restore(&self, operation: &str) -> fluree_db_backup::Result<RestoreAbort> {
+        self.0.abort_restore(operation).await
+    }
+}
+
+/// The repository's one job, its lease run out as a stopped run's does.
+async fn stopped_job(repo: &Repository) -> Job {
+    repo.update(|state| {
+        assert_eq!(state.jobs.len(), 1);
+        state.jobs[0].lease_until_ms = 0;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    repo.state().await.unwrap().jobs[0].clone()
+}
+
+async fn new_cluster(http: &reqwest::Client, data: &TempDir) -> (Node, AdminClient) {
+    let node = Node::start(1, data.path()).await;
+    initialize(http, &node).await;
+    let client = AdminClient::new(vec![node.cluster_base()], None);
+    (node, client)
+}
+
+fn store(data: &TempDir) -> Arc<dyn fluree_db_backup::ObjectStore> {
+    file_store(data.path().to_str().unwrap(), Access::Write)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_aborted_restore_frees_its_cluster_and_an_installed_one_is_finished_instead() {
+    let http = client();
+    let source_data = TempDir::new().unwrap();
+    let (source, source_client) = new_cluster(&http, &source_data).await;
+    create_ledger(&http, &source).await;
+    for i in 0..5 {
+        assert!(insert(&http, &source.public_url, &name(i)).await);
+    }
+    let repo_dir = TempDir::new().unwrap();
+    let repo = Repository::init(
+        file_store(repo_dir.path().to_str().unwrap(), Access::Write),
+        Policy { keep_days: None },
+    )
+    .await
+    .unwrap();
+    run_backup(
+        file_store(source_data.path().to_str().unwrap(), Access::ReadLive),
+        &repo,
+        &source_client,
+        &BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    let expected = names(&http, &source).await;
+
+    // A restore stopped after its cluster staged part of the install.
+    let staged_data = TempDir::new().unwrap();
+    let (staged, client) = new_cluster(&http, &staged_data).await;
+    let stops = StopsAfterStaging {
+        node: &staged,
+        client: &client,
+    };
+    run_restore(
+        &repo,
+        store(&staged_data),
+        &stops,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    let job = stopped_job(&repo).await;
+    assert_eq!(
+        abort_job(&repo, &job.id, Some(&client)).await.unwrap().id,
+        job.id
+    );
+    assert!(repo.state().await.unwrap().jobs.is_empty());
+
+    // Its store emptied, as the abort asks, the cluster takes a new restore.
+    for entry in std::fs::read_dir(staged_data.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let restored = run_restore(
+        &repo,
+        store(&staged_data),
+        &client,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(restored.operation, job.id);
+    assert_eq!(names(&http, &staged).await, expected);
+
+    // A restore the cluster installed, whose answer was lost: the abort
+    // refuses it, and a run finishes it.
+    let installed_data = TempDir::new().unwrap();
+    let (installed, client) = new_cluster(&http, &installed_data).await;
+    run_restore(
+        &repo,
+        store(&installed_data),
+        &AnswerLost(&client),
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    let job = stopped_job(&repo).await;
+    let refused = abort_job(&repo, &job.id, Some(&client)).await;
+    let Err(Error::Installed { log_index, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(repo.state().await.unwrap().jobs, std::slice::from_ref(&job));
+    let finished = run_restore(
+        &repo,
+        store(&installed_data),
+        &client,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(finished.operation, job.id);
+    assert_eq!(finished.log_index, log_index);
+    assert!(repo.state().await.unwrap().jobs.is_empty());
+    assert_eq!(names(&http, &installed).await, expected);
 }

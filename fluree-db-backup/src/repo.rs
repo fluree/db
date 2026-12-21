@@ -17,6 +17,8 @@
 
 use crate::store::ObjectStore;
 use crate::{now_ms, Error, Result};
+use fluree_db_consensus::raft::checkpoint::checkpoint_digest;
+use fluree_db_core::ContentId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -73,6 +75,21 @@ pub struct RepoState {
     /// looked at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expired: Vec<String>,
+}
+
+impl RepoState {
+    /// Fails unless `job` is registered and still held by its holder.
+    pub(crate) fn check_held(&self, job: &Job) -> Result<()> {
+        if self
+            .jobs
+            .iter()
+            .any(|j| j.id == job.id && j.holder == job.holder)
+        {
+            Ok(())
+        } else {
+            Err(Error::LeaseLost(job.id.clone()))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +420,64 @@ impl Repository {
         self.get_json(&coverage_key(id, branch_key)).await
     }
 
+    /// What `branch`'s coverage record in checkpoint `id` vouches for,
+    /// checked against `index`, the root the checkpoint names for the
+    /// branch. The checkpoint is authoritative: a record that cannot be
+    /// read, or that names another branch or another root, vouches for
+    /// nothing. Only a store failure is an error.
+    pub(crate) async fn vouched(
+        &self,
+        id: &str,
+        branch: &str,
+        index: Option<&ContentId>,
+    ) -> Result<Vouched> {
+        let coverage = match self.coverage(id, branch).await {
+            Ok(Some(coverage)) => coverage,
+            Ok(None) => return Ok(Vouched::Nothing),
+            Err(e @ Error::Store(_)) => return Err(e),
+            Err(e) => return Ok(Vouched::Untrusted(e.to_string())),
+        };
+        if coverage.key != branch {
+            return Ok(Vouched::Untrusted(format!(
+                "its coverage record is for {}",
+                coverage.key
+            )));
+        }
+        let index_covered = match (&coverage.index, index) {
+            (None, _) => false,
+            (Some(root), Some(named)) if root.parse::<ContentId>().ok().as_ref() == Some(named) => {
+                true
+            }
+            (Some(root), _) => {
+                return Ok(Vouched::Untrusted(format!(
+                    "its coverage record names index {root}, which the checkpoint does not"
+                )))
+            }
+        };
+        Ok(Vouched::Covered {
+            index: index_covered,
+            reasoning: coverage.reasoning,
+        })
+    }
+
+    /// Checkpoint `id`'s file, once it is the file published with `digest`.
+    pub(crate) async fn checkpoint_file(&self, id: &str, digest: &str) -> Result<Vec<u8>> {
+        let key = checkpoint_file_key(id);
+        let Some(bytes) = self.store.get(&key).await? else {
+            return Err(Error::Corrupt {
+                key,
+                message: "the checkpoint file is missing".to_string(),
+            });
+        };
+        if checkpoint_digest(&bytes) != digest {
+            return Err(Error::Corrupt {
+                key,
+                message: "the checkpoint file does not match its digest".to_string(),
+            });
+        }
+        Ok(bytes)
+    }
+
     /// Register a job, or take over `kind`'s registered job if its holder
     /// stopped renewing. Returns the job and whether it was taken over.
     ///
@@ -462,17 +537,33 @@ impl Repository {
         .await
     }
 
+    /// Pin `checkpoint` for `job`, so no collection removes it while the
+    /// job needs it, failing if another run took the job over.
+    pub(crate) async fn pin(&self, job: &Job, checkpoint: &str) -> Result<()> {
+        self.update(|state| {
+            state.check_held(job)?;
+            if !state.checkpoints.iter().any(|c| c.id == checkpoint) {
+                return Err(Error::NotFound(format!(
+                    "checkpoint {checkpoint} expired before the restore pinned it"
+                )));
+            }
+            let pin = Pin {
+                job: job.id.clone(),
+                checkpoint: checkpoint.to_string(),
+            };
+            if !state.pins.contains(&pin) {
+                state.pins.push(pin);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Remove `job`'s registration, its pins, its record and its progress,
     /// failing if another run took it over.
     pub(crate) async fn finish_job(&self, job: &Job) -> Result<()> {
         self.update(|state| {
-            if !state
-                .jobs
-                .iter()
-                .any(|j| j.id == job.id && j.holder == job.holder)
-            {
-                return Err(Error::LeaseLost(job.id.clone()));
-            }
+            state.check_held(job)?;
             state.jobs.retain(|j| j.id != job.id);
             state.pins.retain(|p| p.job != job.id);
             Ok(())
@@ -481,10 +572,10 @@ impl Repository {
         self.remove_job_files(&job.id).await
     }
 
-    /// Remove a job no run holds: one whose run stopped and that no later
-    /// run will finish, such as a restore whose target is abandoned. Refuses
-    /// a job whose lease is live.
-    pub async fn abort_job(&self, id: &str) -> Result<Job> {
+    /// Remove a job no run holds, with its pins and files. Refuses a job
+    /// whose lease is live. [`crate::abort_job`] is the abort that also
+    /// reaches a restore's cluster.
+    pub(crate) async fn remove_unheld_job(&self, id: &str) -> Result<Job> {
         let job = self
             .update(|state| {
                 let now = now_ms();
@@ -603,6 +694,18 @@ impl Drop for LeaseKeeper {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// What a coverage record vouches for; see [`Repository::vouched`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Vouched {
+    /// There is no record: nothing of the branch was covered.
+    Nothing,
+    /// The checkpoint's index is covered when `index`, and so are the
+    /// reasoning indexes listed.
+    Covered { index: bool, reasoning: Vec<String> },
+    /// The record cannot be trusted, and why.
+    Untrusted(String),
 }
 
 pub(crate) fn to_json<T: Serialize>(value: &T) -> Vec<u8> {
@@ -787,9 +890,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(repo.abort_job(&job.id).await, Err(Error::Busy(_))));
         assert!(matches!(
-            repo.abort_job("not-a-job").await,
+            repo.remove_unheld_job(&job.id).await,
+            Err(Error::Busy(_))
+        ));
+        assert!(matches!(
+            repo.remove_unheld_job("not-a-job").await,
             Err(Error::NotFound(_))
         ));
         repo.update(|state| {
@@ -798,9 +904,29 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(repo.abort_job(&job.id).await.unwrap().id, job.id);
+        assert_eq!(repo.remove_unheld_job(&job.id).await.unwrap().id, job.id);
         let state = repo.state().await.unwrap();
         assert!(state.jobs.is_empty() && state.pins.is_empty());
         assert!(repo.store().list(JOBS).await.unwrap().is_empty());
+
+        // The aborted run wakes and goes on: it pins nothing.
+        repo.update(|state| {
+            state.checkpoints.push(Published {
+                id: "c".to_string(),
+                term: 1,
+                index: 1,
+                digest: String::new(),
+                captured_at_ms: 0,
+                published_at_ms: 0,
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            repo.pin(&job, "c").await,
+            Err(Error::LeaseLost(_))
+        ));
+        assert!(repo.state().await.unwrap().pins.is_empty());
     }
 }

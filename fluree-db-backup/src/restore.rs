@@ -11,9 +11,8 @@
 //! installs under the same operation, and the deployment answers a repeated
 //! install with the log index of the first.
 
-use fluree_db_consensus::raft::checkpoint::{checkpoint_digest, NameServiceCheckpoint};
+use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, RestoreAbort};
 use fluree_db_core::reasoning_index::ReasoningIndexes;
-use fluree_db_core::ContentId;
 use fluree_db_nameservice::DroppedLedger;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -23,7 +22,8 @@ use crate::backup::chains;
 use crate::copy::{Copier, CopyCounts, CopyError, IndexOutcome, NoProgress};
 use crate::plan::{index_recovery, plan, IndexRecovery, Plan};
 use crate::repo::{
-    checkpoint_file_key, job_key, JobKind, JobRecord, LeaseKeeper, Pin, Repository, OBJECTS,
+    checkpoint_file_key, job_key, Job, JobKind, JobRecord, LeaseKeeper, Repository, Vouched,
+    OBJECTS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{Cluster, Error, Result};
@@ -107,6 +107,48 @@ pub async fn run_restore(
     restored
 }
 
+/// Abort a registered job no run holds, such as a restore into a cluster
+/// that is being given up. Refuses a job whose lease is live.
+///
+/// A restore is aborted in `cluster`, the cluster it restores into, before
+/// it leaves the repository, so the cluster drops what the job staged and
+/// takes another restore. A cluster that installed the restore keeps the
+/// job, for a restore run to finish, and the abort fails with
+/// [`Error::Installed`]. With no cluster, a restore only leaves the
+/// repository and whether it installed stays unknown: for a cluster that
+/// is being discarded.
+pub async fn abort_job(repo: &Repository, id: &str, cluster: Option<&dyn Cluster>) -> Result<Job> {
+    let now = crate::now_ms();
+    let job = repo
+        .state()
+        .await?
+        .jobs
+        .into_iter()
+        .find(|j| j.id == id)
+        .ok_or_else(|| Error::NotFound(format!("no job {id} is registered")))?;
+    if job.lease_live(now) {
+        return Err(Error::Busy(format!(
+            "job {id} is running; its lease ends in {} s",
+            (job.lease_until_ms - now) / 1000
+        )));
+    }
+    if let (JobKind::Restore, Some(cluster)) = (job.kind, cluster) {
+        let operation = match repo.get_json::<JobRecord>(&job_key(id)).await {
+            Ok(record) => record.and_then(|r| r.operation),
+            Err(e @ Error::Store(_)) => return Err(e),
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| id.to_string());
+        if let RestoreAbort::Installed { log_index } = cluster.abort_restore(&operation).await? {
+            return Err(Error::Installed {
+                job: id.to_string(),
+                log_index,
+            });
+        }
+    }
+    repo.remove_unheld_job(id).await
+}
+
 async fn restore(
     repo: &Repository,
     target: &Arc<dyn ObjectStore>,
@@ -159,41 +201,13 @@ async fn restore(
     }
     let operation = record.operation.clone().unwrap_or_else(|| job.id.clone());
 
-    repo.update(|state| {
-        if !state.checkpoints.iter().any(|c| c.id == checkpoint_ref.id) {
-            return Err(Error::NotFound(format!(
-                "checkpoint {} expired before the restore pinned it",
-                checkpoint_ref.id
-            )));
-        }
-        let pin = Pin {
-            job: job.id.clone(),
-            checkpoint: checkpoint_ref.id.clone(),
-        };
-        if !state.pins.contains(&pin) {
-            state.pins.push(pin);
-        }
-        Ok(())
-    })
-    .await?;
+    repo.pin(&job, &checkpoint_ref.id).await?;
 
-    let key = checkpoint_file_key(&checkpoint_ref.id);
     let bytes = repo
-        .store()
-        .get(&key)
-        .await?
-        .ok_or_else(|| Error::Corrupt {
-            key: key.clone(),
-            message: "the checkpoint file is missing".to_string(),
-        })?;
-    if checkpoint_digest(&bytes) != checkpoint_ref.digest {
-        return Err(Error::Corrupt {
-            key,
-            message: "the checkpoint file does not match its manifest".to_string(),
-        });
-    }
+        .checkpoint_file(&checkpoint_ref.id, &checkpoint_ref.digest)
+        .await?;
     let checkpoint = NameServiceCheckpoint::from_json(&bytes).map_err(|e| Error::Corrupt {
-        key: key.clone(),
+        key: checkpoint_file_key(&checkpoint_ref.id),
         message: e.to_string(),
     })?;
     let plan = plan(&checkpoint)?;
@@ -333,25 +347,29 @@ async fn copy(
         }
         copier.ensure(&branch.commit, &branch.chain).await?;
 
-        let Some(coverage) = repo.coverage(checkpoint, &branch.key).await? else {
-            continue;
-        };
-        if let Some(root) = coverage
-            .index
-            .as_deref()
-            .and_then(|r| r.parse::<ContentId>().ok())
-        {
-            match copier.copy_index(&root, &branch.chain, None).await? {
-                IndexOutcome::Covered { .. } => {
-                    covered.indexes.insert(branch.key.clone());
-                }
-                IndexOutcome::Uncovered(why) => {
-                    tracing::warn!(branch = %branch.key, %why, "index not restored; it will be rebuilt");
-                }
+        let root = branch.index.as_ref().map(|(root, _)| root);
+        let reasoning = match repo.vouched(checkpoint, &branch.key, root).await? {
+            Vouched::Nothing => continue,
+            Vouched::Untrusted(why) => {
+                tracing::warn!(branch = %branch.key, %why, "indexes not restored; they will be rebuilt");
+                continue;
             }
-        }
+            Vouched::Covered { index, reasoning } => {
+                if let Some(root) = root.filter(|_| index) {
+                    match copier.copy_index(root, &branch.chain, None).await? {
+                        IndexOutcome::Covered { .. } => {
+                            covered.indexes.insert(branch.key.clone());
+                        }
+                        IndexOutcome::Uncovered(why) => {
+                            tracing::warn!(branch = %branch.key, %why, "index not restored; it will be rebuilt");
+                        }
+                    }
+                }
+                reasoning
+            }
+        };
         for (index_id, head) in &branch.reasoning {
-            if !coverage.reasoning.contains(index_id) {
+            if !reasoning.contains(index_id) {
                 continue;
             }
             match copier.copy_reasoning(index_id, head, &branch.chain).await? {

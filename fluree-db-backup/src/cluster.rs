@@ -1,7 +1,9 @@
 //! The deployment side of a backup: taking a checkpoint and installing one.
 
 use async_trait::async_trait;
-use fluree_db_consensus::raft::checkpoint::{Restored, CHECKPOINT_PATH, RESTORE_PATH};
+use fluree_db_consensus::raft::checkpoint::{
+    RestoreAbort, Restored, CHECKPOINT_PATH, RESTORE_ABORT_PATH, RESTORE_PATH,
+};
 use reqwest::StatusCode;
 
 use crate::{Error, Result};
@@ -16,6 +18,10 @@ pub trait Cluster: Send + Sync {
     /// `operation`. Repeating it after it succeeded answers the same log
     /// index.
     async fn restore(&self, operation: &str, file: &[u8]) -> Result<u64>;
+
+    /// Abort restore `operation`: discard what it staged. One that
+    /// installed is not undone; the answer says where.
+    async fn abort_restore(&self, operation: &str) -> Result<RestoreAbort>;
 }
 
 /// A Raft cluster's admin routes, on its private listener.
@@ -117,5 +123,21 @@ impl Cluster for AdminClient {
             .await
             .map_err(|e| Error::Cluster(format!("restore answer: {e}")))?;
         Ok(restored.log_index)
+    }
+
+    async fn abort_restore(&self, operation: &str) -> Result<RestoreAbort> {
+        let response = self
+            .to_leader("restore abort", |base| {
+                self.http
+                    .post(format!("{base}{RESTORE_ABORT_PATH}?operation={operation}"))
+            })
+            .await?;
+        if !response.status().is_success() {
+            return Err(failure("restore abort", response).await);
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| Error::Cluster(format!("restore abort answer: {e}")))
     }
 }

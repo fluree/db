@@ -17,21 +17,23 @@
 //! rebase left behind.
 //!
 //! What collection cannot read it keeps: everything beneath an index a
-//! retained checkpoint covers but collection cannot walk, and everything at
-//! all when a retained checkpoint's file cannot be read. A damaged index
-//! never stops a collection, so it never stands in the way of a restore.
+//! retained checkpoint covers but collection cannot walk or whose coverage
+//! record cannot be trusted, and everything at all when a retained
+//! checkpoint's file cannot be read or is not the file published. A
+//! damaged index never stops a collection, so it never stands in the way of
+//! a restore.
 
 use fluree_db_binary_index::{ChainCasIds, IndexRoot};
 use fluree_db_consensus::raft::checkpoint::NameServiceCheckpoint;
 use fluree_db_core::{ContentId, ContentStore, StorageNamespace};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::copy::ChainStore;
 use crate::plan::{plan, BranchPlan, Plan};
 use crate::repo::{
-    checkpoint_file_key, JobKind, LeaseKeeper, RepoState, Repository, CHECKPOINTS, JOBS, OBJECTS,
-    SEALS,
+    checkpoint_file_key, JobKind, LeaseKeeper, RepoState, Repository, Vouched, CHECKPOINTS, JOBS,
+    OBJECTS, SEALS,
 };
 use crate::store::Area;
 use crate::{now_ms, Error, Result};
@@ -183,16 +185,20 @@ fn unreadable(e: &Error) -> bool {
     !matches!(e, Error::Store(_))
 }
 
-async fn load_plan(repo: &Repository, id: &str) -> Result<Option<Plan>> {
-    let key = checkpoint_file_key(id);
-    let Some(bytes) = repo.store().get(&key).await? else {
-        return Ok(None);
+/// Checkpoint `id`'s plan, from its file once the file is the one
+/// published: its digest is `digest`, or, for a checkpoint the state no
+/// longer lists, the one its manifest records.
+async fn load_plan(repo: &Repository, id: &str, digest: Option<&str>) -> Result<Plan> {
+    let digest = match digest {
+        Some(digest) => digest.to_string(),
+        None => repo.manifest(id).await?.checkpoint.digest,
     };
+    let bytes = repo.checkpoint_file(id, &digest).await?;
     let checkpoint = NameServiceCheckpoint::from_json(&bytes).map_err(|e| Error::Corrupt {
-        key: key.clone(),
+        key: checkpoint_file_key(id),
         message: e.to_string(),
     })?;
-    Ok(Some(plan(&checkpoint)?))
+    plan(&checkpoint)
 }
 
 async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
@@ -203,18 +209,16 @@ async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
         .map(|c| c.id.as_str())
         .chain(state.pins.iter().map(|p| p.checkpoint.as_str()))
         .collect();
+    let digests: HashMap<&str, &str> = state
+        .checkpoints
+        .iter()
+        .map(|c| (c.id.as_str(), c.digest.as_str()))
+        .collect();
     let mut marks = Marks::default();
     let mut roots_read: HashSet<ContentId> = HashSet::new();
     for id in retained {
-        let plan = match load_plan(repo, id).await {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                marks.keep_all = true;
-                marks
-                    .unreadable
-                    .push(format!("checkpoint {id}: its file is missing"));
-                continue;
-            }
+        let plan = match load_plan(repo, id, digests.get(id).copied()).await {
+            Ok(plan) => plan,
             Err(e) if unreadable(&e) => {
                 marks.keep_all = true;
                 marks.unreadable.push(format!("checkpoint {id}: {e}"));
@@ -229,30 +233,32 @@ async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
             if let Some(retention) = &branch.retention {
                 marks.chunks.extend(retention.chunks.iter().cloned());
             }
-            let coverage = match repo.coverage(id, &branch.key).await {
-                Ok(Some(coverage)) => coverage,
-                Ok(None) => continue,
-                Err(e) if unreadable(&e) => {
-                    marks.keep_indexes(branch, format!("checkpoint {id}, {}: {e}", branch.key));
+            let root = branch.index.as_ref().map(|(root, _)| root);
+            let reasoning = match repo.vouched(id, &branch.key, root).await? {
+                Vouched::Nothing => continue,
+                Vouched::Untrusted(why) => {
+                    marks.keep_indexes(branch, format!("checkpoint {id}, {}: {why}", branch.key));
                     continue;
                 }
-                Err(e) => return Err(e),
-            };
-            let store = ChainStore::new(objects.clone(), branch.chain.clone());
-            if let Some(root) = coverage.index.and_then(|r| r.parse::<ContentId>().ok()) {
-                if !roots_read.contains(&root) {
-                    match mark_index(&store, &root, &mut marks.digests).await {
-                        Ok(()) => {
-                            roots_read.insert(root);
+                Vouched::Covered { index, reasoning } => {
+                    if let Some(root) = root.filter(|_| index) {
+                        if !roots_read.contains(root) {
+                            let store = ChainStore::new(objects.clone(), branch.chain.clone());
+                            match mark_index(&store, root, &mut marks.digests).await {
+                                Ok(()) => {
+                                    roots_read.insert(root.clone());
+                                }
+                                Err(e) => marks.keep_indexes(
+                                    branch,
+                                    format!("checkpoint {id}, {}: index {root}: {e}", branch.key),
+                                ),
+                            }
                         }
-                        Err(e) => marks.keep_indexes(
-                            branch,
-                            format!("checkpoint {id}, {}: index {root}: {e}", branch.key),
-                        ),
                     }
+                    reasoning
                 }
-            }
-            for index_id in &coverage.reasoning {
+            };
+            for index_id in &reasoning {
                 let Some((_, head)) = branch.reasoning.iter().find(|(i, _)| i == index_id) else {
                     continue;
                 };
@@ -360,8 +366,8 @@ async fn sweep(
     let mut folders: BTreeSet<String> = BTreeSet::new();
     let mut namespaces: Vec<StorageNamespace> = Vec::new();
     for id in &state.expired {
-        let plan = match load_plan(repo, id).await {
-            Ok(plan) => plan,
+        let plan = match load_plan(repo, id, None).await {
+            Ok(plan) => Some(plan),
             Err(e) if unreadable(&e) => {
                 report
                     .unreadable

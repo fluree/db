@@ -30,7 +30,7 @@ mod tests;
 pub use backup::{run_backup, BackupOptions, BackupReport};
 pub use cluster::{AdminClient, Cluster};
 pub use repo::{Job, JobKind, Policy, RepoState, Repository};
-pub use restore::{run_restore, GraphSourceRef, RestoreOptions, RestoreReport};
+pub use restore::{abort_job, run_restore, GraphSourceRef, RestoreOptions, RestoreReport};
 pub use store::{ObjectStore, StorageStore, TieredStore};
 
 use store::StoreError;
@@ -77,6 +77,14 @@ pub enum Error {
     /// A restore cannot go ahead.
     #[error("{0}")]
     Restore(String),
+
+    /// An abort found that the restore job's cluster installed it.
+    #[error(
+        "restore job {job} is installed in its cluster, at log index {log_index}, so there \
+         is nothing to abort; run the restore again, into the same store and cluster, to \
+         finish it"
+    )]
+    Installed { job: String, log_index: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
