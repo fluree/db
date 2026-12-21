@@ -4377,7 +4377,10 @@ impl crate::Fluree {
     ///
     /// Only an already-cached handle is updated — an uncached ledger loads fresh
     /// from the nameservice head on next access, which already reflects the
-    /// commit. The replace is monotonic (skipped when the cache has advanced
+    /// commit. A load already in flight may have read the nameservice before
+    /// the commit, so it is waited for first and the handle it caches is
+    /// updated: a write that returns during a cold load returns once that load
+    /// lands. The replace is monotonic (skipped when the cache has advanced
     /// past `new_state`) so a concurrent writer can't be rolled back.
     ///
     /// The guarded builder path does NOT use this: it holds the write guard
@@ -4386,6 +4389,8 @@ impl crate::Fluree {
         let Some(mgr) = self.ledger_manager.as_ref() else {
             return;
         };
+        // A load in flight may have read the nameservice before this commit.
+        mgr.join_load(new_state.ledger_id()).await;
         let Some(handle) = mgr.get_loaded_handle(new_state.ledger_id()).await else {
             return;
         };
