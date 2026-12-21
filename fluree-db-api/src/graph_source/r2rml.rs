@@ -5436,7 +5436,8 @@ impl FlureeR2rmlProvider<'_> {
             plan.scope(),
         )
         .await?;
-        self.session
+        let pinned = self
+            .session
             .pin_metadata_location(lt_key.clone(), metadata_key.clone());
         if direct_resolved {
             if let Some(table_location) = &direct_location {
@@ -5462,6 +5463,24 @@ impl FlureeR2rmlProvider<'_> {
                 .map(|s| s.timestamp_ms)
                 .unwrap_or(0),
         );
+        // Another scan of this table pinned first, with other content (a
+        // path-based table rewritten between the two reads): read what it
+        // pinned, so the query reads one content. The caches above keep this
+        // read, the newer one, for later queries.
+        let (metadata, metadata_key) = if pinned == metadata_key {
+            (metadata, metadata_key)
+        } else {
+            resolve_table_metadata(
+                self.fluree.r2rml_cache(),
+                storage.as_ref(),
+                pinned.location(),
+                Some(&pinned),
+                None,
+                &disk,
+                plan.scope(),
+            )
+            .await?
+        };
         // Relocated local table: remap manifest file references (no-op for
         // REST/S3 and locally-written tables) BEFORE the ready-wrap.
         let storage = remap_local_storage(storage, &metadata, direct_location.as_deref());

@@ -326,16 +326,19 @@ impl IcebergCatalogSession {
     /// NOT touch `load_tables`, so `cached_load_table` keeps forcing a fresh-creds
     /// GET rather than serving a credential-less entry (ambient-cred storage). The
     /// snapshot pin machinery's whole reason for existing (`cache_enabled` /
-    /// snapshot consistency, this module's doc). No-op when the cache is disabled.
-    pub(crate) fn pin_metadata_location(&self, key: String, metadata: MetadataKey) {
+    /// snapshot consistency, this module's doc). Returns the pinned key: the
+    /// first writer's, which the caller reads in place of its own when they
+    /// differ. No-op returning `metadata` when the cache is disabled.
+    pub(crate) fn pin_metadata_location(&self, key: String, metadata: MetadataKey) -> MetadataKey {
         if !cache_enabled() {
-            return;
+            return metadata;
         }
         self.location_pins
             .lock()
             .unwrap()
             .entry(key)
-            .or_insert(metadata);
+            .or_insert(metadata)
+            .clone()
     }
 
     /// Cache a `loadTable` response for reuse by later scans of the same
@@ -661,7 +664,9 @@ mod tests {
 
         // Touch 1: the rung serves + pins snap-A (credential-less — metadata came
         // from the disk caches, no vended creds).
-        s.pin_metadata_location(key.clone(), MetadataKey::for_test("s3://snap-A.json"));
+        let pinned =
+            s.pin_metadata_location(key.clone(), MetadataKey::for_test("s3://snap-A.json"));
+        assert_eq!(pinned.location(), "s3://snap-A.json");
         assert_eq!(
             s.pinned_metadata_location(&key).as_deref(),
             Some("s3://snap-A.json")
@@ -676,7 +681,13 @@ mod tests {
 
         // Touch 2's disk pointer has expired and advanced to snap-B; first-writer-
         // wins keeps the query on snap-A.
-        s.pin_metadata_location(key.clone(), MetadataKey::for_test("s3://snap-B.json"));
+        let pinned =
+            s.pin_metadata_location(key.clone(), MetadataKey::for_test("s3://snap-B.json"));
+        assert_eq!(
+            pinned.location(),
+            "s3://snap-A.json",
+            "a later pin is told the first one, to read in its place"
+        );
         assert_eq!(
             s.pinned_metadata_location(&key).as_deref(),
             Some("s3://snap-A.json"),
