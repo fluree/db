@@ -459,3 +459,80 @@ async fn a_query_of_a_column_the_table_lost_warns_of_it() {
         Some("city")
     );
 }
+
+/// Add a nullable string `column` to the table at `table` as `ALTER TABLE …
+/// ADD COLUMN` does: a new current schema and no new snapshot.
+fn add_column_without_snapshot(table: &Path, column: &str) {
+    let path = table.join("metadata/v1.metadata.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read metadata")).expect("parse");
+    let field_id = metadata["last-column-id"].as_i64().expect("last-column-id") + 1;
+    let schemas = metadata["schemas"].as_array_mut().expect("schemas");
+    let schema_id = schemas.len() as i64;
+    let mut schema = schemas.last().expect("a schema").clone();
+    schema["schema-id"] = json!(schema_id);
+    schema["fields"]
+        .as_array_mut()
+        .expect("fields")
+        .push(json!({"id": field_id, "name": column, "type": "string", "required": false}));
+    schemas.push(schema);
+    metadata["current-schema-id"] = json!(schema_id);
+    metadata["last-column-id"] = json!(field_id);
+    std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).expect("write metadata");
+}
+
+/// The table at `<staging>/wh/db/people`: `silver.people` with a `city`
+/// column added by a schema-only change.
+fn people_with_city_added(staging: &Path) -> PathBuf {
+    let warehouse = staging.join("wh");
+    let table = warehouse.join("db/people");
+    write_path_based_table(&fixtures_dir().join("silver/people"), &table);
+    add_column_without_snapshot(&table, "city");
+    warehouse
+}
+
+/// A column added by a schema-only change (no snapshot written since) is the
+/// table's: mapping and materializing it are allowed, and a query reads it as
+/// null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_added_without_a_snapshot_is_the_tables() {
+    allow_fixture_roots();
+    let staging =
+        tempfile::TempDir::new_in(fixtures_dir()).expect("staging dir under the fixtures root");
+    let warehouse = people_with_city_added(staging.path());
+    let fluree = instance(
+        &staging.path().join("project"),
+        &staging.path().join("cache"),
+    );
+    map(fluree, "added", &warehouse, NAMES_AND_CITIES).await;
+    assert_eq!(values(fluree, "added:main", "name").await, FIRST_NAMES);
+    assert!(values(fluree, "added:main", "city").await.is_empty());
+    materialize_and_verify(
+        fluree,
+        "added:main",
+        "added-twin:main",
+        &staging.path().join("verify"),
+    )
+    .await;
+}
+
+/// A query of a column added without a snapshot does not warn that the
+/// table lacks it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_query_of_a_column_added_without_a_snapshot_does_not_warn() {
+    allow_fixture_roots();
+    let staging =
+        tempfile::TempDir::new_in(fixtures_dir()).expect("staging dir under the fixtures root");
+    let warehouse = people_with_city_added(staging.path());
+    let fluree = instance(
+        &staging.path().join("project"),
+        &staging.path().join("cache"),
+    );
+    map(fluree, "added-quiet", &warehouse, NAMES_AND_CITIES).await;
+
+    let (store, _guard) = span_capture::init_test_tracing();
+    assert!(values(fluree, "added-quiet:main", "city").await.is_empty());
+    let warned = store
+        .find_events("The mapping reads a column this table does not have; it maps to no triples");
+    assert!(warned.is_empty(), "{warned:?}");
+}

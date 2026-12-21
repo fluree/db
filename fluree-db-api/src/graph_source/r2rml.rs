@@ -212,10 +212,7 @@ fn refuse_missing_mapped_columns(
         .iter()
         .filter_map(|(table, metadata)| {
             let schema = unpinned_read_schema(metadata)?;
-            Some((
-                table.clone(),
-                schema.fields.iter().map(|f| f.name.clone()).collect(),
-            ))
+            Some((table.clone(), table_columns(metadata, &schema)))
         })
         .collect();
     let missing = missing_mapped_columns(compiled, &columns);
@@ -238,6 +235,41 @@ pub(crate) fn unpinned_read_schema(
         Some(snapshot) => metadata.read_schema_for_snapshot(snapshot),
         None => metadata.current_schema().map(std::borrow::Cow::Borrowed),
     }
+}
+
+/// Whether `metadata`'s table has `column`, read through `read_schema` (the
+/// schema of the snapshot a read uses, under current names): that schema has
+/// it, or the current schema does. A column added by a schema-only change has
+/// no snapshot behind it yet and reads as null, but the table has it.
+fn table_has_column(
+    metadata: &TableMetadata,
+    read_schema: &fluree_db_iceberg::metadata::Schema,
+    column: &str,
+) -> bool {
+    read_schema.field_by_name(column).is_some()
+        || metadata
+            .current_schema()
+            .is_some_and(|current| current.field_by_name(column).is_some())
+}
+
+/// The columns [`table_has_column`] finds in `metadata`'s table read through
+/// `read_schema`: its fields, then any the current schema has added since.
+fn table_columns(
+    metadata: &TableMetadata,
+    read_schema: &fluree_db_iceberg::metadata::Schema,
+) -> Vec<String> {
+    let added = metadata.current_schema().into_iter().flat_map(|current| {
+        current
+            .fields
+            .iter()
+            .filter(|f| read_schema.field_by_name(&f.name).is_none())
+    });
+    read_schema
+        .fields
+        .iter()
+        .chain(added)
+        .map(|f| f.name.clone())
+        .collect()
 }
 
 /// How long registration spends loading a new source's tables. A map request
@@ -3950,7 +3982,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
             Some(selected) => metadata.read_schema_for_snapshot(selected.snapshot),
             None => metadata.current_schema().map(std::borrow::Cow::Borrowed),
         };
-        Ok(schema.map(|schema| schema.fields.iter().map(|f| f.name.clone()).collect()))
+        Ok(schema.map(|schema| table_columns(&metadata, &schema)))
     }
 
     /// The pinned snapshot's row count from what is already at hand, never
@@ -5614,7 +5646,7 @@ impl FlureeR2rmlProvider<'_> {
         // NULL rather than failing every query of the source; registration and
         // materialization refuse it instead. Said once per column per process.
         for column in projection {
-            if schema.field_by_name(column).is_none() {
+            if !table_has_column(&metadata, schema, column) {
                 warn_missing_column_once(graph_source_id, table_name, column, schema);
             }
         }
