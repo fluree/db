@@ -18,10 +18,11 @@ fluree-db-transact = { path = "../fluree-db-transact" }
 fluree-graph-turtle = { path = "../fluree-graph-turtle" }
 fluree-graph-ir = { path = "../fluree-graph-ir" }
 fluree-graph-format = { path = "../fluree-graph-format" }
+fluree-graph-rdfxml = { path = "../fluree-graph-rdfxml" }
 
 # Test infrastructure
 anyhow = "1"
-quick-xml = "0.37"
+quick-xml = "0.42"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }

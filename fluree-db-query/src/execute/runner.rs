@@ -76,18 +76,31 @@ pub struct ExecutableQuery {
     /// Reasoning configuration applied at execution time.
     /// May override `query.reasoning`.
     pub reasoning: ReasoningConfig,
+    /// The policy of each graph the query can read in its view's ledger,
+    /// where the ledger governs some apart from the view's own
+    /// ([`ExecutionContext::graph_policies`]). Settled with the query's other
+    /// config defaults, before it is planned.
+    pub graph_policies: Option<Arc<crate::policy::GraphPolicies>>,
 }
 
 impl ExecutableQuery {
     /// Create a new executable query with an explicit reasoning override.
     pub fn new(query: Query, reasoning: ReasoningConfig) -> Self {
-        Self { query, reasoning }
+        Self {
+            query,
+            reasoning,
+            graph_policies: None,
+        }
     }
 
     /// Create an executable query using the reasoning config embedded in `Query`.
     pub fn simple(query: Query) -> Self {
         let reasoning = query.reasoning.clone();
-        Self { query, reasoning }
+        Self {
+            query,
+            reasoning,
+            graph_policies: None,
+        }
     }
 
     /// True if any expression in this query calls `fulltext(...)`.
@@ -625,10 +638,29 @@ pub async fn prepare_execution_with_config(
             let geo_index_covers = planning
                 .reads_one_graph_index(binary_scans && geo_store.is_some())
                 && geo_store.is_some_and(|store| db.t >= store.base_t());
+            // A `GRAPH` block over a dataset member reads that member's index
+            // at its `t`, so every member it can name must be covered too.
+            let member_covered = |graph: &crate::dataset::GraphRef<'_>| {
+                crate::context::ExecutionContext::extract_binary_store(graph.snapshot)
+                    .is_some_and(|store| graph.to_t >= store.base_t())
+            };
+            let geo_index_covers = |scope: Option<&crate::ir::GraphName>| {
+                geo_index_covers
+                    && match (scope, config.dataset) {
+                        (Some(crate::ir::GraphName::Iri(iri)), Some(dataset)) => {
+                            dataset.named_graph(iri).is_none_or(member_covered)
+                        }
+                        (Some(crate::ir::GraphName::Var(_)), Some(dataset)) => dataset
+                            .named_graphs_iter()
+                            .chain(dataset.named_graph_aliases_iter())
+                            .all(|(_, graph)| member_covered(graph)),
+                        _ => true,
+                    }
+            };
             let rewritten_patterns = crate::geo_rewrite::rewrite_geo_patterns_if_indexed(
                 rewritten_patterns,
                 &|iri: &str| db.snapshot.encode_iri(iri),
-                geo_index_covers,
+                &geo_index_covers,
             );
 
             // SPARQL's view of RDF lists (`crate::list_view`), for a ledger
@@ -955,6 +987,8 @@ pub struct ContextConfig<'a, 'b> {
     /// The graph whose view policy `policy_enforcer` is (see
     /// [`ExecutionContext::policy_source`]).
     pub policy_source: Option<Arc<str>>,
+    /// See [`ExecutionContext::graph_policies`].
+    pub graph_policies: Option<Arc<crate::policy::GraphPolicies>>,
     pub dataset: Option<&'a DataSet<'a>>,
     pub r2rml: Option<(
         &'b dyn crate::r2rml::R2rmlProvider,
@@ -1003,9 +1037,6 @@ pub struct ContextConfig<'a, 'b> {
     pub deterministic_scans: bool,
     /// See [`ExecutionContext::path_pair_limit`].
     pub path_pair_limit: Option<usize>,
-    /// The table a write in flight staged on, where it is not the snapshot's
-    /// (see [`ExecutionContext::with_namespaces`]).
-    pub namespaces: Option<Arc<fluree_db_core::NamespaceTable>>,
     /// Binary columnar index store for `BinaryScanOperator`.
     ///
     /// This is the explicit path — separate from `LedgerSnapshot.range_provider` which
@@ -1232,7 +1263,14 @@ async fn execute_prepared_into<'a, S: BatchSink>(
         };
         ctx = ctx.with_policy_enforcer(enforcer);
     }
-    ctx.policy_source = config.policy_source;
+    ctx.set_policy_source(config.policy_source);
+    ctx.graph_policies = config.graph_policies.map(|policies| {
+        if reasoning_overlay.is_some() {
+            Arc::new(policies.for_reasoned_view())
+        } else {
+            policies
+        }
+    });
     if let Some(dataset) = patched_dataset.as_ref().or(config.dataset) {
         ctx = ctx.with_dataset(dataset);
     }
@@ -1247,9 +1285,6 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     }
     if config.strict_bind_errors {
         ctx = ctx.with_strict_bind_errors();
-    }
-    if let Some(namespaces) = &config.namespaces {
-        ctx = ctx.with_namespaces(Arc::clone(namespaces));
     }
     if let Some(vocab) = config.cypher_vocab.clone() {
         ctx.cypher_vocab = Some(vocab);

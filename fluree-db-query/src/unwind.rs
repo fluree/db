@@ -3,7 +3,10 @@
 //! For each input row, evaluates the list expression to a [`Binding::List`] and
 //! emits one output row per element with `var` bound to it (the input row's
 //! other bindings are preserved). An empty or unbound list drops the row
-//! (Cypher semantics: `UNWIND []` / `UNWIND null` yields nothing).
+//! (Cypher semantics: `UNWIND []` / `UNWIND null` yields nothing). A pattern
+//! embedded in the list (EXISTS, a pattern comprehension) is resolved per row
+//! before that evaluation, the same way BIND does; left unresolved, the
+//! synchronous evaluator answers unbound and UNWIND emits nothing.
 //!
 //! Cypher `UNWIND <expr> AS var` over a *non-constant* list — e.g.
 //! `UNWIND nodes(path) AS n`. A constant list (`UNWIND [1,2,3] AS x`) lowers to
@@ -33,6 +36,13 @@ pub struct UnwindOperator {
     var_position: usize,
     state: OperatorState,
     out_schema: Option<Arc<[VarId]>>,
+    /// True when `list` embeds a pattern (EXISTS or a pattern comprehension)
+    /// that has to be resolved per row before the list is evaluated. The
+    /// common case (no embedded pattern) stays on the synchronous path.
+    has_exists: bool,
+    /// Temporal context for that per-row resolution. Defaults to current-state;
+    /// a history query passes its own via [`Self::with_planning`].
+    planning: crate::temporal_mode::PlanningContext,
 }
 
 impl UnwindOperator {
@@ -53,6 +63,7 @@ impl UnwindOperator {
                     (Arc::from(s.into_boxed_slice()), pos, true)
                 }
             };
+        let has_exists = crate::filter::contains_exists(&list);
         Self {
             child,
             list,
@@ -61,7 +72,15 @@ impl UnwindOperator {
             var_position,
             state: OperatorState::Created,
             out_schema: None,
+            has_exists,
+            planning: crate::temporal_mode::PlanningContext::current(),
         }
+    }
+
+    /// Temporal context used when resolving a pattern embedded in the list.
+    pub fn with_planning(mut self, planning: crate::temporal_mode::PlanningContext) -> Self {
+        self.planning = planning;
+        self
     }
 
     /// Trim output to only the specified downstream variables.
@@ -113,9 +132,26 @@ impl Operator for UnwindOperator {
             let mut columns: Vec<Vec<Binding>> = (0..num_cols).map(|_| Vec::new()).collect();
 
             for row_idx in 0..input_batch.len() {
+                // Resolve an embedded pattern before taking the row view: both
+                // borrow the batch, and the resolution is async.
+                let resolved = if self.has_exists {
+                    Some(
+                        crate::filter::resolve_row_exists(
+                            &self.list,
+                            &input_batch,
+                            row_idx,
+                            ctx,
+                            &self.planning,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 let row_view = input_batch.row_view(row_idx).unwrap();
+                let list = resolved.as_ref().unwrap_or(&self.list);
                 // A list element evaluates through the binding-producing path.
-                let elements = match self.list.try_eval_to_binding(&row_view, Some(ctx))? {
+                let elements = match list.try_eval_to_binding(&row_view, Some(ctx))? {
                     Binding::List(items) => items,
                     // `UNWIND null` / non-list / empty → no rows for this input.
                     _ => continue,

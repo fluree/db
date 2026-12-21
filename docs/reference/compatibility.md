@@ -43,8 +43,8 @@ N-Quads files. As in RDF 1.2, only the annotation syntax asserts the triple;
 `<< s p o >>` and `rdf:reifies <<( s p o )>>` reify it without asserting it.
 The `VERSION "1.2"` / `@version`
 directive and `--ltr` / `--rtl` base-direction language tags are accepted.
-The vendored W3C RDF 1.1 and RDF 1.2 Turtle, N-Triples, N-Quads and TriG
-suites run in CI (`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the
+The vendored W3C RDF 1.1 and RDF 1.2 Turtle, N-Triples, N-Quads, TriG and
+RDF/XML suites run in CI (`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the
 skip register.
 
 Not yet supported:
@@ -395,6 +395,19 @@ Current API version: v1. Every HTTP endpoint is under `/v1/fluree/`.
 ### Behavior changes
 
 Changes within v1 that a client may need to account for.
+
+#### The CLI applies its policy and tracking flags on every route (breaking)
+
+`fluree query` ran a query whose dataset names another ledger (SPARQL `FROM` / `FROM NAMED`, a JSON-LD `from` list, a history range), a query given `--connection`, and a query of a graph source with none of its policy flags: `--as`, `--policy-class`, `--policy` / `--policy-file`, `--policy-values` / `--policy-values-file`, `--default-allow` / `--no-default-allow`. There was no warning. In local mode such a query ran with no policy at all; through a server it ran with the token's own access. These queries now apply the flags as a single-ledger query does, so **a query that used to over-return now returns what the policy allows**: a preview with `--as` shows what that identity sees, and `--no-default-allow` reads nothing that no policy grants. The same routes now honor `--track`, `--track-fuel`, `--track-time`, `--track-policy` and `--max-fuel`, which they also dropped.
+
+Related changes, all toward applying what a request asks for:
+
+- **A query's or a write's own policy options apply locally.** A JSON-LD body's `opts` (`identity`, `policy-class`, `policy`, `policy-values`, `default-allow`) and SPARQL `# PRAGMA` policy lines were ignored by a local query of a single ledger and by local `fluree insert`, `upsert` and `update`, which ran without them; a server applied them. They now apply in local mode too.
+- **A flag that disagrees with the request is refused.** When a flag and the request's own `opts` or `# PRAGMA` lines name the same option with different values, the command now fails with an error naming both, on every route. This covers `fluree query`, `insert`, `upsert`, `update`, and every level of a `fluree multi-query` envelope. In local mode the request's value used to win and the flag was dropped; through a server the flag replaced the request's value. A `null` for an option a flag sets, or a null `opts`, is refused the same way: in a multi-query sub-query or body it used to clear the flag, and a null `opts` through a server dropped every flag. Values that agree, and options only one side names, combine.
+- **An unreadable policy flag fails the command.** A `--policy` or `--policy-values` that is not valid JSON, or a `--policy-file` or `--policy-values-file` that cannot be read, now fails every command before it runs. Through a server the request used to go out without it.
+- **`fluree query --cypher --explain` through a server** now sends the policy flags with the explain request.
+
+See [fluree query](../cli/query.md#policy-flags) and [Testing policies from the CLI](../security/policy-in-queries.md#testing-policies-from-the-cli).
 
 #### A list of lists is stored as one list (breaking)
 
@@ -1059,14 +1072,14 @@ Supported SPARQL versions:
 | N-Triples | Yes | Yes (export, CONSTRUCT/DESCRIBE results, Graph Store `GET`) |
 | N-Quads | Yes | Yes (export, CONSTRUCT/DESCRIBE results) |
 | TriG | Yes | Yes (export, CONSTRUCT/DESCRIBE results) |
-| RDF/XML | No | CONSTRUCT/DESCRIBE results and Graph Store `GET` only |
+| RDF/XML | `fluree_db_api::rdf` and Python `fluree.parse` only | Yes (CONSTRUCT/DESCRIBE results, Graph Store `GET`) |
 
 Import accepts `.ttl`, `.nt`, `.nq`, `.trig`, and `.jsonld`/`.jsonl` files, each
 with transparent `.gz` / `.zst` decompression.
 
 Without a ledger, `fluree.parse` / `fluree.serialize` (Python) and
-`fluree_db_api::rdf` (Rust) read and write Turtle, TriG, N-Triples, N-Quads and
-JSON-LD; see [RDF documents](rdf-documents.md).
+`fluree_db_api::rdf` (Rust) read and write Turtle, TriG, N-Triples, N-Quads,
+JSON-LD and RDF/XML; see [RDF documents](rdf-documents.md).
 
 ## Protocol Support
 

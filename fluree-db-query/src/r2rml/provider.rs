@@ -72,11 +72,12 @@ pub enum ScanValue {
         unscaled: i128,
         scale: i8,
     },
-    /// A raw column value recovered by reversing a subject template (bound-subject
-    /// pushdown). The physical type is unknown here — it is resolved against the
-    /// Iceberg field type when the pushdown predicate is built, and the pushdown is
-    /// skipped for field types not yet supported. The R2RML operator still enforces
-    /// the subject equality, so a skipped or imperfect push is never wrong.
+    /// A raw column value recovered by reversing an IRI template: a bound
+    /// subject's, or a constant object's. The physical type is unknown here — it is
+    /// resolved against the Iceberg field type when the pushdown predicate is built,
+    /// and the pushdown is skipped for field types not yet supported. The R2RML
+    /// operator still enforces the IRI's equality, so a skipped or imperfect push
+    /// is never wrong.
     TemplateKey(String),
     /// A bounded set of values for a [`ScanCmpOp::In`] membership filter: from
     /// a `FILTER … IN` or single-var `VALUES` (scalar members), or from subject
@@ -108,9 +109,10 @@ pub enum ObjectConstant {
     /// a scan filter for row-group + row pruning in addition to operator enforcement.
     Scalar(ScanValue),
     /// A bound IRI object — exact IRI match, e.g. a reference to a parent entity
-    /// (`?s edw:geography <geo/1>`). Compared against the materialized IRI; the
-    /// column-level scan filter is not applied to these yet (a FK-key pushdown
-    /// needs subject-template reversal), so only the operator enforces them.
+    /// (`?s edw:geography <geo/1>`). Compared against the materialized IRI. An
+    /// object map that mints IRIs from a reversible template also pushes the
+    /// template's columns into the scan; for a `RefObjectMap` only the operator
+    /// enforces it.
     Iri(String),
     /// A decimal / arbitrary-precision integer object — numeric (scale-insensitive)
     /// match, so `9.99` matches a column materialized as `9.990`. Operator-enforced
@@ -527,6 +529,20 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
         as_of_t: Option<i64>,
     ) -> Result<Option<u64>> {
         let _ = (graph_source_id, table_name, as_of_t);
+        Ok(None)
+    }
+
+    /// The column names of the schema a scan of `table_name` reads (the
+    /// snapshot this provider has pinned for it), from its metadata alone: no
+    /// data file is read. A materialization checks its mapping against them
+    /// before it builds anything, since a column the table lacks maps to no
+    /// triples. `Ok(None)` when the provider cannot tell (the default).
+    async fn read_columns(
+        &self,
+        graph_source_id: &str,
+        table_name: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let _ = (graph_source_id, table_name);
         Ok(None)
     }
 

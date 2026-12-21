@@ -3436,7 +3436,7 @@ In `direct`, `glue` and `s3tables` modes the server reads with its own AWS ident
 
 **Status Codes:**
 - `201 Created` — graph source created
-- `400 Bad Request` — a [connection](#iceberg-connection) the server refuses, missing required fields (`r2rml` among them), or an `r2rml` that does not parse or compile, or that defines no `rr:TriplesMap` (most often an `rr:` prefix without its trailing `#`)
+- `400 Bad Request` — a [connection](#iceberg-connection) the server refuses, missing required fields (`r2rml` among them), or an `r2rml` that does not parse or compile, that defines no `rr:TriplesMap` (most often an `rr:` prefix without its trailing `#`), or that reads a column a loaded table does not have (an `rr:column`, a template's column or a join's column; the message names each and the columns the table has, see [Schema Mismatch](../graph-sources/iceberg.md#schema-mismatch))
 - `401/403` — admin auth required
 - `403 Forbidden` (`err:auth/HostIdentityRefused`) — a host identity the operator's policy refuses
 - `500 Internal Server Error` — the graph source could not be published

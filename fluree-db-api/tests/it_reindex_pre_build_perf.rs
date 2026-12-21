@@ -35,8 +35,8 @@ use async_trait::async_trait;
 use fluree_db_api::{FlureeBuilder, IndexConfig, LedgerState};
 use fluree_db_core::error::Result as StorageResult;
 use fluree_db_core::{
-    config_graph_iri, first_t_where_graph_registered, ContentId, ContentKind, ContentStore,
-    GraphRegistrationProbe,
+    config_graph_iri, first_t_where_graph_registered, first_t_where_graph_registered_after,
+    load_commit_by_id, ContentId, ContentKind, ContentStore, GraphRegistrationProbe,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -367,5 +367,201 @@ async fn orchestrator_first_reindex_no_config_completes_quickly() {
     assert!(
         elapsed < BUDGET,
         "orchestrator-path reindex of {N} commits took {elapsed:?}, expected < {BUDGET:?}"
+    );
+}
+
+/// Index `ledger_id` to `t` through the orchestrator, with the API's config
+/// provider attached as the AWS indexer attaches it.
+async fn index_to(fluree: &fluree_db_api::Fluree, ledger_id: &str, t: i64) {
+    let cfg = fluree_db_indexer::IndexerConfig::small()
+        .with_ledger_config_provider(fluree.ledger_config_provider());
+    let (local, handle) = support::start_background_indexer_local(
+        fluree.backend().clone(),
+        fluree
+            .nameservice_mode()
+            .publisher_arc()
+            .expect("test setup requires ReadWrite nameservice mode"),
+        cfg,
+    );
+    let id = fluree_db_api::LedgerId::parse(ledger_id).unwrap();
+    let outcome = local
+        .run_until(async move { handle.trigger(&id, t).await.wait().await })
+        .await;
+    match outcome {
+        fluree_db_api::IndexOutcome::Completed { index_t, .. } => assert_eq!(index_t, t),
+        fluree_db_api::IndexOutcome::Failed(e) => panic!("indexing failed: {e}"),
+        fluree_db_api::IndexOutcome::Cancelled => panic!("indexing cancelled"),
+    }
+}
+
+/// Whether the ledger's current index root holds data in the config graph.
+async fn index_holds_config(fluree: &fluree_db_api::Fluree, ledger_id: &str) -> bool {
+    let record = fluree
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .expect("ns lookup")
+        .expect("ns record");
+    let root_id = record.index_head_id.expect("an index");
+    let cs = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
+    let bytes = cs.get(&root_id).await.expect("read root");
+    fluree_db_binary_index::IndexRoot::decode(&bytes)
+        .expect("decode root")
+        .holds_named_graph(fluree_db_core::graph_registry::CONFIG_GRAPH_ID)
+}
+
+/// Write `f:fullTextDefaults` naming `ex:title` into the config graph.
+async fn write_fulltext_config(
+    fluree: &fluree_db_api::Fluree,
+    ledger: LedgerState,
+    ledger_id: &str,
+) -> LedgerState {
+    let cfg_iri = config_graph_iri(ledger_id);
+    let trig = format!(
+        "@prefix f: <https://ns.flur.ee/db#> .\n\
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+         @prefix ex: <http://example.org/> .\n\
+         GRAPH <{cfg_iri}> {{\n\
+            <urn:config:main> rdf:type f:LedgerConfig .\n\
+            <urn:config:main> f:fullTextDefaults <urn:config:ft> .\n\
+            <urn:config:ft> rdf:type f:FullTextDefaults .\n\
+            <urn:config:ft> f:property <urn:config:ft:title> .\n\
+            <urn:config:ft:title> rdf:type f:FullTextProperty .\n\
+            <urn:config:ft:title> f:target ex:title .\n\
+         }}\n"
+    );
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&trig)
+        .execute()
+        .await
+        .expect("write config")
+        .ledger
+}
+
+/// Bounded by `after_t`, the probe reads one envelope per commit above it
+/// (plus the one at it that ends the walk), not one per commit since
+/// genesis.
+#[tokio::test]
+async fn first_t_where_graph_registered_after_reads_only_the_commits_since() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/envelope-probe-after:main";
+    let _ledger = seed_no_config_commits(&fluree, ledger_id, 8).await;
+    let record = fluree
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .expect("ns lookup")
+        .expect("ns record");
+    let counted = CountingContentStore::new(
+        fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap()),
+    );
+    let counters = counted.counters();
+    let cfg_iri = config_graph_iri(ledger_id);
+
+    let probe = first_t_where_graph_registered_after(
+        &counted,
+        &record.commit_head_id.expect("head"),
+        |iri| iri == cfg_iri,
+        5,
+    )
+    .await
+    .expect("envelope walk");
+
+    assert_eq!(probe, GraphRegistrationProbe::NotFound);
+    assert_eq!(counters.get_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        counters.get_range_calls.load(Ordering::Relaxed),
+        4,
+        "commits 8, 7 and 6, and commit 5, which ends the walk"
+    );
+}
+
+/// What lets the config provider skip the commits an index covers: the
+/// index root holds config-graph data exactly when a commit it covers
+/// wrote some, from a first build and from an incremental one alike.
+#[tokio::test]
+async fn index_root_holds_the_config_graph_once_written() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/root-graphs:main";
+
+    let ledger = seed_no_config_commits(&fluree, ledger_id, 3).await;
+    index_to(&fluree, ledger_id, 3).await;
+    assert!(
+        !index_holds_config(&fluree, ledger_id).await,
+        "no commit wrote to the config graph"
+    );
+
+    let _ledger = write_fulltext_config(&fluree, ledger, ledger_id).await;
+    index_to(&fluree, ledger_id, 4).await;
+    assert!(
+        index_holds_config(&fluree, ledger_id).await,
+        "an incremental build over the config commit holds the config graph"
+    );
+
+    let other = "it/root-graphs-genesis:main";
+    let ledger = fluree.create_ledger(other).await.expect("create ledger");
+    let _ledger = write_fulltext_config(&fluree, ledger, other).await;
+    index_to(&fluree, other, 1).await;
+    assert!(
+        index_holds_config(&fluree, other).await,
+        "a first build over the config commit holds the config graph"
+    );
+}
+
+/// A config registered after the last index still reaches the indexer:
+/// the bounded probe covers the commits since.
+#[tokio::test]
+async fn config_provider_finds_a_config_registered_since_the_index() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/provider-config-since-index:main";
+    let ledger = seed_no_config_commits(&fluree, ledger_id, 5).await;
+    index_to(&fluree, ledger_id, 5).await;
+    let provider = fluree.ledger_config_provider();
+    assert!(provider
+        .indexing_config(ledger_id)
+        .await
+        .fulltext_properties
+        .is_empty());
+
+    let _ledger = write_fulltext_config(&fluree, ledger, ledger_id).await;
+    let config = provider.indexing_config(ledger_id).await;
+    assert_eq!(
+        config.fulltext_properties.len(),
+        1,
+        "ex:title, configured at t=6, after the index at t=5"
+    );
+}
+
+/// The config provider reads no commit the last index covers: with one of
+/// them gone, it still finds a config registered since.
+#[tokio::test]
+async fn config_provider_reads_no_commit_the_index_covers() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/provider-skips-indexed-commits:main";
+    let ledger = seed_no_config_commits(&fluree, ledger_id, 3).await;
+    index_to(&fluree, ledger_id, 3).await;
+
+    let record = fluree
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .expect("ns lookup")
+        .expect("ns record");
+    let cs = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
+    let head = load_commit_by_id(cs.as_ref(), &record.commit_head_id.expect("head"))
+        .await
+        .expect("head commit");
+    cs.release(&head.parents[0]).await.expect("drop commit 2");
+
+    let _ledger = write_fulltext_config(&fluree, ledger, ledger_id).await;
+    let config = fluree
+        .ledger_config_provider()
+        .indexing_config(ledger_id)
+        .await;
+    assert_eq!(
+        config.fulltext_properties.len(),
+        1,
+        "ex:title, configured at t=4, read without commit 2"
     );
 }

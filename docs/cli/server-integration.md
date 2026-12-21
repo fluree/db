@@ -610,7 +610,16 @@ For JSON-LD requests (`POST /query/*`, `POST /insert/*`, `POST /upsert/*`,
 injects each field into the request body's `opts` object using the same names
 (`opts.identity`, `opts.policy-class` as a JSON array, `opts.policy`,
 `opts.policy-values` as an object, `opts.default-allow` as a bool). Servers
-should treat header values as defaults that body values override.
+should treat header values as defaults that body values override. The CLI never
+sends a flag that disagrees with the body: before any request, it refuses a
+flag that names a policy option the body's `opts` (or a SPARQL body's
+`# PRAGMA` lines) name with a different value, so the headers and the body
+always agree.
+
+The flags ride on the ledger-scoped endpoints (`/query/*ledger`, its streaming
+and explain twins) and on the connection-scoped `POST /query` alike: a query
+whose `FROM` / `from` names another ledger, or that runs with `--connection`,
+carries them the same way.
 
 For SPARQL requests (`Content-Type: application/sparql-query`,
 `application/sparql-update`), the CLI sends headers only. A SPARQL body can also

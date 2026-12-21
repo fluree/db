@@ -1171,6 +1171,18 @@ impl GraphDb {
         self.policy_enforcer.as_ref()
     }
 
+    /// The view policy this view is read under as a member of a dataset
+    /// ([`fluree_db_query::MemberPolicy`]): its own enforcer; unrestricted when
+    /// its governance was applied (`governance`) and found no policy; the
+    /// query's own policy for a view no governance was applied to.
+    pub(crate) fn member_policy(&self) -> fluree_db_query::MemberPolicy {
+        match (&self.policy_enforcer, &self.governance) {
+            (Some(enforcer), _) => fluree_db_query::MemberPolicy::Own(Arc::clone(enforcer)),
+            (None, Some(_)) => fluree_db_query::MemberPolicy::Unrestricted,
+            (None, None) => fluree_db_query::MemberPolicy::Inherit,
+        }
+    }
+
     /// What this view reads, for the executor's graph-source classification:
     /// a view over a ledger is never looked up as a graph source.
     pub(crate) fn member_kind(&self) -> fluree_db_query::MemberKind {
@@ -1201,20 +1213,27 @@ impl GraphDb {
     /// the query itself, so reporting it cannot disclose whether any particular
     /// flake exists. See [`fluree_db_core::PolicyEnforcement`].
     pub fn policy_enforcement(&self) -> Option<fluree_db_core::PolicyEnforcement> {
-        let wrapper = self.policy.as_ref()?.wrapper();
-        if wrapper.is_root() {
-            return None;
-        }
-        Some(fluree_db_core::PolicyEnforcement {
-            enforced: true,
-            // Mirrors the deny path in `policy_builder`: an empty view set with
-            // no permissive default denies every non-schema flake up front, in
-            // `evaluate::allow_view_flake`, before any policy runs.
-            denies_all_data: wrapper.view().restrictions.is_empty() && !wrapper.default_allow(),
-            unevaluable_policies: Vec::new(),
-            undecidable_class_maps: Vec::new(),
-        })
+        policy_enforcement_of(self.policy.as_deref()?)
     }
+}
+
+/// [`GraphDb::policy_enforcement`] for a read under `policy`.
+pub(crate) fn policy_enforcement_of(
+    policy: &PolicyContext,
+) -> Option<fluree_db_core::PolicyEnforcement> {
+    let wrapper = policy.wrapper();
+    if wrapper.is_root() {
+        return None;
+    }
+    Some(fluree_db_core::PolicyEnforcement {
+        enforced: true,
+        // Mirrors the deny path in `policy_builder`: an empty view set with
+        // no permissive default denies every non-schema flake up front, in
+        // `evaluate::allow_view_flake`, before any policy runs.
+        denies_all_data: wrapper.view().restrictions.is_empty() && !wrapper.default_allow(),
+        unevaluable_policies: Vec::new(),
+        undecidable_class_maps: Vec::new(),
+    })
 }
 
 // ============================================================================
@@ -1477,7 +1496,9 @@ impl GraphDb {
             policy_schema_heads: _,
             // Serves `f:query` restrictions, which the policy hash refuses.
             policy_enforcer: _,
-            // Read only when a `rulesFrom` runs, which reasons.
+            // Read when a `rulesFrom` runs, which reasons, and to build the
+            // policy of each graph the ledger governs apart, which the caller
+            // keys from the executable's `graph_policies`.
             governance: _,
         } = self;
         if graph_source_id.is_some() || graph_source_time.is_some() || *over_graph_source {

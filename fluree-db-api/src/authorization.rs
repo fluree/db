@@ -211,6 +211,27 @@ mod tests {
         assert_eq!(opts.default_allow, None);
     }
 
+    /// `opts` IRIs are read as written, so what a host installs is what is
+    /// read back: the request's own `@context` does not apply to it.
+    #[test]
+    fn installed_options_are_read_back_as_installed() {
+        let installed = GovernanceOptions {
+            identity: Some("did:example:employee".into()),
+            policy_class: Some(vec!["urn:example:Employee".into()]),
+            ..Default::default()
+        };
+        let mut query = json!({
+            "@context": {"did": "http://example.org/", "urn": "http://example.org/"},
+            "from": "db:main"
+        });
+        PolicyAuthorization::from_trusted_options(installed.clone())
+            .apply_to_jsonld(&mut query)
+            .unwrap();
+        let read = GovernanceOptions::from_json(&query).unwrap();
+        assert_eq!(read.identity, installed.identity);
+        assert_eq!(read.policy_class, installed.policy_class);
+    }
+
     #[test]
     fn empty_context_and_narrowed_unrestricted_context_engage_enforcement() {
         let deny = PolicyAuthorization::from_trusted_options(GovernanceOptions::default());

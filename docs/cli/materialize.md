@@ -30,7 +30,7 @@ fluree materialize <GRAPH_SOURCE> [OPTIONS]
 | `--allow-mor-deletes` | Proceed even if a source table carries Iceberg merge-on-read delete files (sets `FLUREE_ICEBERG_ALLOW_MOR_DELETES`). The twin is then a point-in-time snapshot that **may include rows a MoR-aware reader would hide** — documented staleness. Default: fail closed. See [Iceberg merge-on-read](../graph-sources/iceberg.md#limitations). |
 | `--allow-duplicate-parent-keys` | No effect; accepted so existing scripts keep working. See [Duplicate parent keys](#duplicate-parent-keys). |
 | `--home <PATH>` | Fluree home directory (overrides `$FLUREE_HOME` / the platform data dir). Where the twin ledger and its storage live. |
-| `--tmp-dir <PATH>` | Scratch directory for `--verify full`'s on-disk spool + external-sort runs. Defaults to a subdirectory of the twin's `.fluree` storage area. See [Machine-safety posture](#machine-safety-posture). |
+| `--tmp-dir <PATH>` | Scratch directory for `--verify full`'s on-disk spool + external-sort runs. Defaults to a subdirectory of the twin's `.fluree` storage area. It moves nothing else: the build also writes under `$TMPDIR` (see [Disk space](#disk-space)). See [Machine-safety posture](#machine-safety-posture). |
 
 **Global flags** that tune the build (see [CLI README](README.md#global-options)):
 
@@ -38,6 +38,8 @@ fluree materialize <GRAPH_SOURCE> [OPTIONS]
 - `--parallelism <N>` — Produce-side worker threads (0 = the co-resident default of 2). Also bounds the concurrent Iceberg snapshot pins and FK pre-index scans.
 
 ## Description
+
+Before it builds anything, `materialize` checks the mapping against the schema of each table at the snapshot it pinned, and refuses a mapping that reads a column its table does not have (a column dropped after the source was mapped, say): that column would map to no triples, and the twin would silently lack them. Map the source again without the column, or restore it, then run `materialize` again.
 
 `fluree materialize` streams the whole virtual graph source through the R2RML enumerator into the native bulk-import pipeline, producing a fully-indexed native ledger — the *twin*. Because the twin is an ordinary ledger, everything that works on a ledger works on the twin (SPARQL / JSON-LD / Cypher queries, time travel, branching, policy, `.flpack` export), with none of the per-query catalog/S3 latency of the live virtual source.
 
@@ -58,7 +60,7 @@ To narrow cross-table snapshot skew, the builder does a **pin-all pre-pass** fir
 
 ### Verification
 
-The parity gate re-checks the built twin against the virtual source at the pinned snapshots. Both modes are **memory-bounded** — neither ever holds the whole graph resident:
+The parity gate re-checks the built twin against the virtual source at the pinned snapshots. It reads the source as the build did, through caches keyed by what each file holds, so it checks the twin against the tables as they are, not against an earlier table that once stood at the same location. Both modes are **memory-bounded** — neither ever holds the whole graph resident:
 
 - **`quick`** (default) — per-class instance counts + a seeded sample of **3 subjects per class**, compared against the build's *own* enumerator. This is a **shared oracle**: it catches ingest/index corruption (a triple that made it into the enumerator but not the twin, or vice versa), but a bug in the enumerator logic itself appears identically on both sides and is *not* caught. Peak memory is O(sampled subjects).
 - **`full`** — a whole-twin triple diff against the source. Both sides are spooled to disk (the source streamed through the enumerator, the twin streamed in a single linear pass over the binary index), each value-canonicalized (numeric, temporal and `xsd:boolean` literals compare by value, so `"1"^^xsd:boolean` matches the twin's `true`), then external-sorted and diffed. Peak memory is O(one external-sort run), never O(graph). Cost is roughly one extra full source read.
@@ -78,6 +80,25 @@ The default posture is **co-resident-tolerant**: a modest fixed memory budget (5
 The build honors the memory budget rather than silently OOMing: the FK parent index (held resident for the whole build) is charged against a fraction of the budget, and the build **fails loud** with a clear error if it would overflow — raise `--memory-budget-mb` or reduce the FK-parent (dimension) key cardinality.
 
 `--verify full` spools its two N-Triples renderings plus their sorted runs to disk — potentially tens of GB on a large twin. By default that scratch lands under the twin's `.fluree` storage area, **not** `std::env::temp_dir()`: on many Linux hosts `/tmp` is a tmpfs (RAM-backed), which would put the bounded-memory spill straight back into memory on exactly the large twins the design protects. Use `--tmp-dir` to point it at other fast local scratch. The scratch is cleaned up on completion (and on error); a hard crash (SIGKILL) leaves it behind, but rooting it under `.fluree` keeps that residue discoverable and cleanable.
+
+### Disk space
+
+Besides the twin's own storage and `--verify full`'s scratch, a build writes
+under the process's temporary directory (`$TMPDIR`, or `/tmp`), whatever
+`--tmp-dir` says. In a container whose `/tmp` is a small volume, a large build
+can fill it unless these are moved:
+
+| Path | What it holds | Size | Move or turn off |
+| --- | --- | --- | --- |
+| `$TMPDIR/fluree-import/` | The import session: the build's sorted runs and spool, removed when the build ends | Grows with the twin | `FLUREE_IMPORT_DIR`, else `FLUREE_INDEX_STAGING_DIR` or the config's `index_staging_dir` |
+| `$TMPDIR/fluree_binary_cache` | Parquet data files read whole (every data file a full build reads, when it fits) | 90% of that filesystem's free space | `FLUREE_DISK_CACHE_BUDGET_BYTES` (bytes; `0` turns the cache off) |
+| `$TMPDIR/fluree_binary_cache-catalog` | Table metadata, snapshot file lists, `COUNT(*)` totals, catalog locations | 512 MiB | `FLUREE_ICEBERG_CATALOG_DISK_CACHE=0` |
+
+Set `TMPDIR` for the command to move all three. The caches persist across
+runs and are shared by every project directory that uses the same `$TMPDIR`;
+their entries are keyed by what each file holds, so a path-based table deleted
+and written again at its location is read as it is now (see [Local caches and
+scratch space](../graph-sources/iceberg.md#local-caches-and-scratch-space)).
 
 ## Examples
 

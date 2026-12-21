@@ -294,8 +294,118 @@ fn query_map_diagnostics(
         .collect()
 }
 
+/// The columns `compiled`'s term maps read that their tables lack: each
+/// [`DiagCode::ColumnNotFound`] the dry-run reports for a term map (an
+/// `rr:column`, a template's columns, a join's child or parent columns),
+/// checked against `columns`, each table's column names by the name the
+/// mapping gives it. A table absent from `columns` is not checked here: one
+/// that did not load is left to its read.
+///
+/// Registration refuses a mapping with any (`fluree iceberg map`), and so does
+/// a materialization before it builds anything: such a column maps to no
+/// triples, so the result would silently lack every triple it was mapped to
+/// make. A declared key (`f:key`) naming a column the table lacks is not
+/// silent, so it is not reported here: every query of the source refuses it.
+/// Nor is a name that matches a column only ignoring case; the dry-run warns
+/// of it.
+pub(crate) fn missing_mapped_columns(
+    compiled: &CompiledR2rmlMapping,
+    columns: &HashMap<String, Vec<String>>,
+) -> Vec<Diagnostic> {
+    let live = columns
+        .iter()
+        .map(|(table, names)| {
+            let names = names
+                .iter()
+                .map(|name| LiveColumn {
+                    name: name.clone(),
+                    field_type: None,
+                    required: true,
+                    null_fraction: None,
+                })
+                .collect();
+            (table.clone(), names)
+        })
+        .collect();
+    term_map_diagnostics(
+        compiled,
+        &live,
+        &HashMap::new(),
+        ICEBERG_WORDING,
+        QueryTables::FromTable,
+    )
+    .into_iter()
+    .filter(|d| {
+        d.code == DiagCode::ColumnNotFound
+            && d.table.as_ref().is_some_and(|t| columns.contains_key(t))
+    })
+    .collect()
+}
+
+/// The tables `compiled` is checked against by [`missing_mapped_columns`]:
+/// each map's table, or an `rr:sqlQuery` map's `FROM` table.
+pub(crate) fn mapped_tables(compiled: &CompiledR2rmlMapping) -> BTreeSet<String> {
+    compiled
+        .triples_maps
+        .values()
+        .filter_map(|tm| source_table(tm, QueryTables::FromTable))
+        .collect()
+}
+
+/// What [`missing_mapped_columns`] found, as one sentence naming every
+/// missing column by table and the columns each table has; `None` when
+/// nothing is missing.
+pub(crate) fn missing_columns_message(
+    missing: &[Diagnostic],
+    columns: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    let mut by_table: std::collections::BTreeMap<&str, BTreeSet<&str>> = Default::default();
+    for d in missing {
+        if let (Some(table), Some(column)) = (d.table.as_deref(), d.column.as_deref()) {
+            by_table.entry(table).or_default().insert(column);
+        }
+    }
+    if by_table.is_empty() {
+        return None;
+    }
+    let tables: Vec<String> = by_table
+        .iter()
+        .map(|(table, missing)| {
+            let missing: Vec<String> = missing.iter().map(|c| format!("'{c}'")).collect();
+            let has = columns
+                .get(*table)
+                .map(|names| names.join(", "))
+                .unwrap_or_default();
+            format!(
+                "{} (table '{table}', whose columns are: {has})",
+                missing.join(", ")
+            )
+        })
+        .collect();
+    Some(format!(
+        "the mapping reads columns its table does not have: {}. A column a table lacks maps \
+         to no triples",
+        tables.join("; ")
+    ))
+}
+
 /// [`cross_check_mapping`] over any table format's columns.
 pub(crate) fn cross_check_live(
+    compiled: &CompiledR2rmlMapping,
+    schemas: &HashMap<String, Vec<LiveColumn>>,
+    load_errors: &HashMap<String, String>,
+    wording: Wording,
+    queries: QueryTables,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = term_map_diagnostics(compiled, schemas, load_errors, wording, queries);
+    diagnostics.extend(declared_key_diagnostics(compiled, schemas, queries));
+    diagnostics
+}
+
+/// [`cross_check_live`]'s checks of each triples map's term maps against its
+/// table (tables, columns and their casing, join key types, subject-key
+/// nullability), without the declared keys.
+fn term_map_diagnostics(
     compiled: &CompiledR2rmlMapping,
     schemas: &HashMap<String, Vec<LiveColumn>>,
     load_errors: &HashMap<String, String>,
@@ -463,7 +573,6 @@ pub(crate) fn cross_check_live(
         }
     }
 
-    diagnostics.extend(declared_key_diagnostics(compiled, schemas, queries));
     diagnostics
 }
 

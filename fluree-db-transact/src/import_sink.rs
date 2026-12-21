@@ -4148,6 +4148,98 @@ mod inner {
             assert!(!holds_triples(&transacted(&lines)));
             stored_as_transacted(&lines);
         }
+
+        const VOCAB_NS: &str = "http://example.org/vocab#";
+
+        fn vocab_triple(subject: &str) -> String {
+            format!("<http://example.org/id/{subject}> <{VOCAB_NS}name> \"{subject}\" .\n")
+        }
+
+        /// A parallel import parses its chunks concurrently and publishes
+        /// each new namespace in the first commit, in commit order, whose
+        /// chunk reports it. Here the worker for the second chunk allocates
+        /// the vocabulary namespace before the worker for the first chunk
+        /// starts; the first commit still uses it, so it must publish it.
+        #[test]
+        fn parallel_chunks_publish_a_shared_namespace_in_the_first_commit_to_use_it() {
+            let ns = NamespaceRegistry::new();
+            let config = make_spool_config(&ns);
+            let parse = |subject: &str, t: i64, idx: usize| {
+                crate::import::parse_chunk(
+                    &vocab_triple(subject),
+                    &config.ns_alloc,
+                    t,
+                    "doc",
+                    0,
+                    false,
+                    false,
+                    None,
+                    None,
+                    idx,
+                )
+                .unwrap()
+            };
+            let second = parse("b", 2, 1);
+            let first = parse("a", 1, 0);
+
+            // Commit-order publication, as the import's serial finalizer
+            // does it: each commit publishes what its chunk reports and no
+            // earlier commit has.
+            let mut published = ns.all_codes();
+            let deltas: Vec<HashMap<u16, String>> = [&first, &second]
+                .into_iter()
+                .map(|chunk| {
+                    config
+                        .ns_alloc
+                        .unpublished_delta(&chunk.new_codes, |code| published.insert(code))
+                })
+                .collect();
+
+            assert!(
+                deltas[0].values().any(|prefix| prefix == VOCAB_NS),
+                "the first commit to use the namespace publishes it: {deltas:?}"
+            );
+            assert!(!deltas[1].values().any(|prefix| prefix == VOCAB_NS));
+        }
+
+        /// Serial commits share the import's allocator too: a namespace an
+        /// earlier commit published is not published again.
+        #[tokio::test]
+        async fn serial_commits_publish_a_shared_namespace_once() {
+            let mut state = crate::import::ImportState::new();
+            let config = make_spool_config(&state.ns_registry);
+            let storage = fluree_db_core::MemoryStorage::new();
+            let ledger: fluree_db_core::LedgerId = "ns-once:main".parse().unwrap();
+            let namespace = fluree_db_core::StorageNamespace::legacy(&ledger);
+
+            let mut deltas = Vec::new();
+            for (idx, subject) in ["a", "b"].into_iter().enumerate() {
+                let result = crate::import::import_trig_commit(
+                    &mut state,
+                    &vocab_triple(subject),
+                    &storage,
+                    "ns-once:main",
+                    &namespace,
+                    "doc",
+                    false,
+                    None,
+                    Some(&config),
+                    idx,
+                )
+                .await
+                .unwrap();
+                let envelope =
+                    fluree_db_core::commit::codec::read_commit_envelope(&result.commit_blob)
+                        .unwrap();
+                deltas.push(envelope.namespace_delta);
+            }
+
+            assert!(deltas[0].values().any(|prefix| prefix == VOCAB_NS));
+            assert!(
+                !deltas[1].values().any(|prefix| prefix == VOCAB_NS),
+                "published again: {deltas:?}"
+            );
+        }
     }
 }
 

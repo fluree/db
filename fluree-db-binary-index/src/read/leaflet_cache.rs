@@ -17,6 +17,7 @@
 
 use crate::dict::reader::FencedLeaf;
 use crate::format::leaf::DecodedLeafDirV3;
+use crate::read::binary_index_store::in_blocking_region;
 use crate::read::types::OverlayOp;
 use fluree_db_core::{ContentBytes, Flake, RangeSource, Sid, StatsView};
 // moka's eviction clock reads std::time::Instant at cache construction, which
@@ -630,36 +631,6 @@ fn pool_segments(max_bytes: u64, cores: usize) -> usize {
     let by_budget = (max_bytes / MIN_SEGMENT_BYTES).max(1);
     let by_budget = 1usize << by_budget.ilog2().min(usize::BITS - 2);
     cores.max(1).next_power_of_two().min(by_budget)
-}
-
-/// Run a moka single-flight call (`get_with`/`try_get_with`) under a Tokio
-/// blocking region when on a multi-thread runtime.
-///
-/// moka single-flight is **synchronous**: when N callers contend on the same
-/// key, one runs the initializer and the other N-1 **block the calling thread**
-/// waiting for it — with no `block_in_place` of their own. On a small (e.g.
-/// AWS Lambda 2-worker) runtime those waiters park every worker, so nothing is
-/// left to drive the IO reactor; the leader's `block_on` CAS fetch then never
-/// completes and the moka key stays locked forever — a hard, permanent wedge
-/// (one envelope's sub-queries, contending the same cold dict/column key, burn
-/// the container). Running the wait inside `block_in_place` converts the
-/// waiting worker so tokio promotes a replacement that keeps the reactor live.
-///
-/// Callers MUST peek the cache first (non-blocking `get`) and only enter this
-/// region on a miss, so plain cache hits never pay the conversion cost (every
-/// scan flows through these methods).
-#[cfg(not(target_arch = "wasm32"))]
-fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
-        _ => f(),
-    }
-}
-
-/// wasm32 is single-threaded: there is no worker to convert, run inline.
-#[cfg(target_arch = "wasm32")]
-fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
-    f()
 }
 
 impl LeafletCache {

@@ -7405,6 +7405,78 @@ async fn cypher_unwind_runtime_list() {
 }
 
 #[tokio::test]
+async fn cypher_unwind_pattern_comprehension_emits_one_row_per_match() {
+    // UNWIND of a pattern comprehension is the comprehension's list, one row
+    // per match. Evaluating the comprehension without resolving it first
+    // collapsed the list to unbound, so the clause returned no rows (#2553).
+    // Binding the list and then unwinding it was already correct.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let l = genesis_ledger(&fluree, "it/cypher-unwind-pattern-comp:main").await;
+    let l = fluree
+        .transact_cypher(
+            l,
+            r#"CREATE (a:Person {role: "start"})-[:KNOWS]->(:Person {age: 10}),
+                      (a)-[:KNOWS]->(:Person {age: 30}),
+                      (:Person {role: "lonely"})"#,
+        )
+        .await
+        .expect("seed")
+        .ledger;
+    let db = graphdb_from_ledger(&l);
+
+    let direct = fluree
+        .query_cypher(
+            &db,
+            r#"MATCH (a:Person {role: "start"})
+               UNWIND [(a)-[:KNOWS]->(b) | b.age] AS x
+               RETURN x ORDER BY x"#,
+        )
+        .await
+        .expect("unwind pattern comprehension")
+        .to_jsonld_async(db.as_graph_db_ref())
+        .await
+        .expect("jsonld");
+    assert_eq!(
+        direct,
+        json!([[10], [30]]),
+        "UNWIND of the comprehension yields one row per match: {direct}"
+    );
+
+    let bound = fluree
+        .query_cypher(
+            &db,
+            r#"MATCH (a:Person {role: "start"})
+               WITH a, [(a)-[:KNOWS]->(b) | b.age] AS xs
+               UNWIND xs AS x
+               RETURN x ORDER BY x"#,
+        )
+        .await
+        .expect("unwind a bound comprehension")
+        .to_jsonld_async(db.as_graph_db_ref())
+        .await
+        .expect("jsonld");
+    assert_eq!(bound, direct, "binding the list first agrees: {bound}");
+
+    let empty = fluree
+        .query_cypher(
+            &db,
+            r#"MATCH (a:Person {role: "lonely"})
+               UNWIND [(a)-[:KNOWS]->(b) | b.age] AS x
+               RETURN x"#,
+        )
+        .await
+        .expect("unwind empty comprehension")
+        .to_jsonld_async(db.as_graph_db_ref())
+        .await
+        .expect("jsonld");
+    assert_eq!(
+        empty,
+        json!([]),
+        "an empty comprehension still yields no rows: {empty}"
+    );
+}
+
+#[tokio::test]
 async fn cypher_unwind_runtime_list_binds_the_alias_a_later_match_reads() {
     // A runtime list (one that does not lower to VALUES) unwound into an alias
     // a later MATCH reads: one row per element. Run after that MATCH, the

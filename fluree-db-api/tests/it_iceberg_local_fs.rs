@@ -93,6 +93,9 @@ mod span_capture;
 // Top-k cases over `silver.versions`, in a module of their own.
 mod iceberg_local_fs_top_k;
 
+// A path-based table deleted and written again at its location (#2638).
+mod iceberg_local_fs_reused_location;
+
 const PEOPLE_R2RML: &str = r#"
     @prefix rr: <http://www.w3.org/ns/r2rml#> .
     @prefix ex: <http://example.org/> .

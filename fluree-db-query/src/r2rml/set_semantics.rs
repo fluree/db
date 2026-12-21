@@ -240,11 +240,10 @@ pub(crate) fn candidate_maps<'m>(
                 .class_filter
                 .as_ref()
                 .is_none_or(|c| tm.classes().contains(c))
-                && pattern.predicate_filter.as_deref().is_none_or(|p| {
-                    tm.predicate_object_maps
-                        .iter()
-                        .any(|pom| pom.predicate_map.as_constant() == Some(p))
-                })
+                && pattern
+                    .predicate_filter
+                    .as_deref()
+                    .is_none_or(|p| tm.predicate_object_maps_for(p).next().is_some())
         })
         .collect()
 }
