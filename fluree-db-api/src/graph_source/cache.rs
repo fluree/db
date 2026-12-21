@@ -20,6 +20,8 @@ use moka::sync::Cache as SyncCache;
 #[cfg(feature = "iceberg")]
 use super::catalog_session::CachedLoadTable;
 #[cfg(feature = "iceberg")]
+use super::content_key::{MetadataKey, SnapshotFilesKey};
+#[cfg(feature = "iceberg")]
 use fluree_db_iceberg::catalog::SendCatalogClient;
 #[cfg(feature = "iceberg")]
 use fluree_db_iceberg::{
@@ -200,8 +202,11 @@ pub(crate) fn rest_client_ttl_secs() -> u64 {
 ///
 /// - **Compiled mappings**: Keyed by `(graph_source_id, mapping_source)` - invalidated when
 ///   graph source config changes or mapping file is updated.
-/// - **Table metadata**: Keyed by `metadata_location` - the S3 path is a content hash,
-///   so different snapshots have different keys.
+/// - **Table metadata**: Keyed by [`MetadataKey`]: the metadata location when
+///   its name is unique (a catalog's `<version>-<uuid>.metadata.json`), else
+///   the location and what identifies the content read there, so a table
+///   written again at a reused name (`v1.metadata.json`) is never served the
+///   old table's metadata.
 ///
 /// # Thread Safety
 ///
@@ -214,8 +219,9 @@ pub struct R2rmlCache {
     #[cfg(feature = "iceberg")]
     table_metadata: SyncCache<String, Arc<TableMetadata>>,
 
-    /// Each snapshot's live data-file list, keyed by metadata location (plus
-    /// `#snapshot=<id>` for a pinned read) qualified by the storage scope,
+    /// Each snapshot's live data-file list, keyed by [`SnapshotFilesKey`] (the
+    /// metadata's [`MetadataKey`], plus the snapshot for a pinned read)
+    /// qualified by the storage scope,
     /// and weighed by approximate size in KiB against a byte budget
     /// (`FLUREE_ICEBERG_SCAN_FILES_CACHE_MB`, default 512).
     #[cfg(feature = "iceberg")]
@@ -233,8 +239,11 @@ pub struct R2rmlCache {
     /// manifest-list location qualified by the [`StorageScope`] that read it,
     /// as `table_metadata` and `scan_files` are: the totals come from an object
     /// behind the storage gate, so a total read under one identity is never
-    /// served to another. A manifest list is immutable once written and its
-    /// path names one snapshot, so an entry never goes stale and needs no TTL.
+    /// served to another. A manifest list whose name carries a UUID is
+    /// immutable once written and its path names one snapshot, so an entry
+    /// never goes stale and needs no TTL. One whose name does not
+    /// ([`fluree_db_iceberg::name_is_unique`]) could be another table's list
+    /// at a reused location, so it is not kept.
     /// Serves the virtual `/info` row counts and the Schema-tier preview for
     /// tables whose snapshot summary has no `total-records`.
     #[cfg(feature = "iceberg")]
@@ -245,11 +254,13 @@ pub struct R2rmlCache {
     #[cfg(feature = "iceberg")]
     parquet_footers: Arc<ParquetFooterCache>,
 
-    /// Short-lived cache for direct-catalog `version-hint.text` resolution.
+    /// Short-lived cache for direct-catalog `version-hint.text` resolution:
+    /// the metadata a table location resolved to, by its [`MetadataKey`], so
+    /// a hit also names the content read there.
     ///
     /// Uses moka's native TTL (`time_to_live`) so entries auto-expire.
     #[cfg(feature = "iceberg")]
-    direct_metadata_locations: SyncCache<String, String>,
+    direct_metadata_locations: SyncCache<String, MetadataKey>,
 
     /// Process-wide catalog clients (REST, AWS Glue, AWS S3 Tables) keyed by
     /// source config fingerprint. Reused across queries so a REST client's OAuth
@@ -388,36 +399,35 @@ impl R2rmlCache {
     /// `scope` (see [`StorageScope`]: an entry is only ever served to the
     /// identity that read it).
     #[cfg(feature = "iceberg")]
-    pub async fn get_metadata(
+    pub(crate) async fn get_metadata(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &MetadataKey,
     ) -> Option<Arc<TableMetadata>> {
         self.table_metadata
-            .get(scope.qualify(metadata_location).as_ref())
+            .get(scope.qualify(&key.as_key()).as_ref())
     }
 
     /// Store table metadata in cache, as read under `scope`.
     #[cfg(feature = "iceberg")]
-    pub async fn put_metadata(
+    pub(crate) async fn put_metadata(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &MetadataKey,
         metadata: Arc<TableMetadata>,
     ) {
         self.table_metadata
-            .insert(scope.qualify(metadata_location).into_owned(), metadata);
+            .insert(scope.qualify(&key.as_key()).into_owned(), metadata);
     }
 
-    /// Get cached scan file selections for a metadata location, as read under
-    /// `scope`.
+    /// Get a snapshot's cached file list, as read under `scope`.
     #[cfg(feature = "iceberg")]
     pub(crate) async fn get_scan_files(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &SnapshotFilesKey,
     ) -> Option<Arc<CachedScanFiles>> {
-        let key = scope.qualify(metadata_location);
+        let key = scope.qualify(key.as_str());
         if let Some(files) = self.scan_files.get(key.as_ref()) {
             return Some(files);
         }
@@ -446,9 +456,10 @@ impl R2rmlCache {
     pub(crate) async fn put_scan_files(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &SnapshotFilesKey,
         scan_files: Arc<CachedScanFiles>,
     ) -> ScanFilesKept {
+        let metadata_location = key.as_str();
         let budget_kib = self.scan_files.policy().max_capacity().unwrap_or(0);
         if budget_kib == 0 {
             // `FLUREE_ICEBERG_SCAN_FILES_CACHE_MB=0`: keep no list in memory.
@@ -491,11 +502,11 @@ impl R2rmlCache {
                 .oversize_scan_files
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((scope.qualify(metadata_location).into_owned(), scan_files));
+                Some((scope.qualify(key.as_str()).into_owned(), scan_files));
             return ScanFilesKept::Oversize;
         }
         self.scan_files
-            .insert(scope.qualify(metadata_location).into_owned(), scan_files);
+            .insert(scope.qualify(key.as_str()).into_owned(), scan_files);
         ScanFilesKept::Budgeted
     }
 
@@ -507,6 +518,9 @@ impl R2rmlCache {
         scope: &StorageScope,
         manifest_list_location: &str,
     ) -> Option<ManifestListTotals> {
+        if !fluree_db_iceberg::name_is_unique(manifest_list_location) {
+            return None;
+        }
         self.manifest_list_totals
             .get(scope.qualify(manifest_list_location).as_ref())
     }
@@ -520,6 +534,9 @@ impl R2rmlCache {
         manifest_list_location: &str,
         totals: ManifestListTotals,
     ) {
+        if !fluree_db_iceberg::name_is_unique(manifest_list_location) {
+            return;
+        }
         self.manifest_list_totals
             .insert(scope.qualify(manifest_list_location).into_owned(), totals);
     }
@@ -531,7 +548,7 @@ impl R2rmlCache {
         Arc::clone(&self.parquet_footers)
     }
 
-    /// Get a recently resolved direct-catalog metadata location.
+    /// Get the metadata a direct-catalog table location recently resolved to.
     ///
     /// Entries auto-expire after `DIRECT_METADATA_LOCATION_TTL` via moka's native TTL.
     /// Keyed by the storage identity `scope` too: the location is read from
@@ -541,23 +558,22 @@ impl R2rmlCache {
         &self,
         scope: &StorageScope,
         table_location: &str,
-    ) -> Option<String> {
+    ) -> Option<MetadataKey> {
         self.direct_metadata_locations
             .get(scope.qualify(table_location).as_ref())
     }
 
-    /// Store a resolved direct-catalog metadata location, as read under `scope`.
+    /// Store the metadata a direct-catalog table location resolved to, as
+    /// read under `scope`.
     #[cfg(feature = "iceberg")]
     pub(crate) async fn put_direct_metadata_location(
         &self,
         scope: &StorageScope,
         table_location: &str,
-        metadata_location: String,
+        metadata: MetadataKey,
     ) {
-        self.direct_metadata_locations.insert(
-            scope.qualify(table_location).into_owned(),
-            metadata_location,
-        );
+        self.direct_metadata_locations
+            .insert(scope.qualify(table_location).into_owned(), metadata);
     }
 
     /// Get a process-wide catalog client for a source config `fingerprint`, or
@@ -733,8 +749,9 @@ impl R2rmlCache {
     /// - `mapping_source` - the storage path/address
     /// - `media_type` - distinguishes same source parsed as different formats
     ///
-    /// Note: This does NOT detect content changes at the same path.
-    /// Use `r2rml_cache().clear()` to invalidate after updating mapping files.
+    /// `mapping_source` must identify the mapping's content: a CID as stored,
+    /// and for an address (whose content can be replaced) the address
+    /// qualified by a digest of the bytes read there.
     pub fn mapping_cache_key(
         graph_source_id: &str,
         mapping_source: &str,
@@ -778,6 +795,11 @@ mod iceberg_tests {
     use chrono::{Duration, Utc};
     use fluree_db_iceberg::credential::VendedCredentials;
 
+    /// The current-snapshot file-list key of a metadata file at `location`.
+    fn sk(location: &str) -> SnapshotFilesKey {
+        SnapshotFilesKey::new(&MetadataKey::for_test(location), None)
+    }
+
     /// `n` files carrying bounds and counts for 20 columns (~3.5 KiB each).
     fn file_list(n: usize) -> Vec<DataFile> {
         let counts: std::collections::HashMap<i32, i64> = (1..=20).map(|id| (id, 100)).collect();
@@ -817,36 +839,41 @@ mod iceberg_tests {
         assert!(big.weight_kib() > 100, "{}", big.weight_kib());
 
         assert_eq!(
-            cache.put_scan_files(&scope, "s3://b/a.json", a).await,
+            cache.put_scan_files(&scope, &sk("s3://b/a.json"), a).await,
             ScanFilesKept::Budgeted
         );
         assert_eq!(
-            cache.put_scan_files(&scope, "s3://b/b.json", b).await,
+            cache.put_scan_files(&scope, &sk("s3://b/b.json"), b).await,
             ScanFilesKept::Budgeted
         );
         assert_eq!(
-            cache.put_scan_files(&scope, "s3://b/big.json", big).await,
+            cache
+                .put_scan_files(&scope, &sk("s3://b/big.json"), big)
+                .await,
             ScanFilesKept::Oversize,
             "a list heavier than the whole budget goes to the oversize slot"
         );
         cache.scan_files.run_pending_tasks();
         let warm = cache
-            .get_scan_files(&scope, "s3://b/big.json")
+            .get_scan_files(&scope, &sk("s3://b/big.json"))
             .await
             .expect("the oversize list is served warm");
         assert_eq!(warm.data_files.len(), 40);
         assert!(cache
-            .get_scan_files(&scope, "s3://b/a.json")
+            .get_scan_files(&scope, &sk("s3://b/a.json"))
             .await
             .is_some());
         assert!(cache
-            .get_scan_files(&scope, "s3://b/b.json")
+            .get_scan_files(&scope, &sk("s3://b/b.json"))
             .await
             .is_some());
         assert!(cache.scan_files.weighted_size() <= 100);
         assert!(
             cache
-                .get_scan_files(&StorageScope::of(&[("tenant", "other")]), "s3://b/big.json")
+                .get_scan_files(
+                    &StorageScope::of(&[("tenant", "other")]),
+                    &sk("s3://b/big.json")
+                )
                 .await
                 .is_none(),
             "the slot is keyed under its scope like the budgeted entries"
@@ -854,26 +881,26 @@ mod iceberg_tests {
 
         assert_eq!(
             cache
-                .put_scan_files(&scope, "s3://b/bigger.json", bigger)
+                .put_scan_files(&scope, &sk("s3://b/bigger.json"), bigger)
                 .await,
             ScanFilesKept::Oversize
         );
         assert!(
             cache
-                .get_scan_files(&scope, "s3://b/big.json")
+                .get_scan_files(&scope, &sk("s3://b/big.json"))
                 .await
                 .is_none(),
             "a second oversize list replaces the first"
         );
         let warm = cache
-            .get_scan_files(&scope, "s3://b/bigger.json")
+            .get_scan_files(&scope, &sk("s3://b/bigger.json"))
             .await
             .expect("the latest oversize list is served warm");
         assert_eq!(warm.data_files.len(), 50);
 
         cache.clear().await;
         assert!(cache
-            .get_scan_files(&scope, "s3://b/bigger.json")
+            .get_scan_files(&scope, &sk("s3://b/bigger.json"))
             .await
             .is_none());
     }
@@ -899,27 +926,48 @@ mod iceberg_tests {
         assert!(weight(&too_big) > cap_kib, "{}", too_big.weight_kib());
 
         assert_eq!(
-            cache.put_scan_files(&scope, "s3://b/fits.json", fits).await,
+            cache
+                .put_scan_files(&scope, &sk("s3://b/fits.json"), fits)
+                .await,
             ScanFilesKept::Oversize
         );
         assert_eq!(
             cache
-                .put_scan_files(&scope, "s3://b/too-big.json", too_big)
+                .put_scan_files(&scope, &sk("s3://b/too-big.json"), too_big)
                 .await,
             ScanFilesKept::NotKept,
             "a list heavier than the slot's cap is not kept"
         );
         assert!(cache
-            .get_scan_files(&scope, "s3://b/too-big.json")
+            .get_scan_files(&scope, &sk("s3://b/too-big.json"))
             .await
             .is_none());
         let warm = cache
-            .get_scan_files(&scope, "s3://b/fits.json")
+            .get_scan_files(&scope, &sk("s3://b/fits.json"))
             .await
             .expect("the slot keeps the list it held");
         assert_eq!(warm.data_files.len(), 50);
         cache.scan_files.run_pending_tasks();
         assert_eq!(cache.scan_files.weighted_size(), 0, "nor is it budgeted");
+    }
+
+    /// A manifest list whose name carries no UUID could be another table's at
+    /// a reused location, so its totals are not kept; one whose name does is.
+    #[test]
+    fn manifest_list_totals_are_kept_only_for_a_unique_name() {
+        let cache = R2rmlCache::with_defaults();
+        let scope = StorageScope::shared();
+        let totals = ManifestListTotals {
+            row_count: Some(5),
+            data_file_count: Some(2),
+            delete_manifests: 0,
+        };
+        let unique = "file:///w/t/metadata/snap-1-0-04a19799-3782-4e94-86ab-2fad4579b3ba.avro";
+        let reused = "file:///w/t/metadata/snap-1.avro";
+        cache.put_manifest_list_totals(&scope, unique, totals);
+        cache.put_manifest_list_totals(&scope, reused, totals);
+        assert_eq!(cache.get_manifest_list_totals(&scope, unique), Some(totals));
+        assert_eq!(cache.get_manifest_list_totals(&scope, reused), None);
     }
 
     /// A budget of 0 keeps no list in memory, the oversize slot included.
@@ -929,11 +977,13 @@ mod iceberg_tests {
         let scope = StorageScope::shared();
         let files = Arc::new(CachedScanFiles::new(file_list(10), false));
         assert_eq!(
-            cache.put_scan_files(&scope, "s3://b/a.json", files).await,
+            cache
+                .put_scan_files(&scope, &sk("s3://b/a.json"), files)
+                .await,
             ScanFilesKept::NotKept
         );
         assert!(cache
-            .get_scan_files(&scope, "s3://b/a.json")
+            .get_scan_files(&scope, &sk("s3://b/a.json"))
             .await
             .is_none());
     }

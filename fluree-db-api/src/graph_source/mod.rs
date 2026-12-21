@@ -307,6 +307,9 @@ mod vector;
 mod catalog_session;
 
 #[cfg(feature = "iceberg")]
+pub(crate) mod content_key;
+
+#[cfg(feature = "iceberg")]
 mod disk_catalog_cache;
 
 #[cfg(feature = "iceberg")]
@@ -409,6 +412,10 @@ pub use storage::{CatalogGrant, ResolvedStorage, StorageDecision};
 // re-derives snapshot/row-count logic.
 #[cfg(feature = "iceberg")]
 pub(crate) use iceberg_catalog::table_schema_from_metadata;
+// The check registration and materialization refuse a mapping with: a column
+// it reads that its table does not have.
+#[cfg(feature = "iceberg")]
+pub(crate) use iceberg_validate::{mapped_tables, missing_columns_message, missing_mapped_columns};
 #[cfg(feature = "iceberg")]
 pub(crate) use r2rml::{
     cached_manifest_list_totals, cached_manifest_list_totals_hit, catalog_read_plan,

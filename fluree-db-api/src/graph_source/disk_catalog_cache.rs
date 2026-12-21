@@ -3,9 +3,13 @@
 //! Persists the SECRET-FREE, IMMUTABLE catalog layers across process restarts:
 //! parsed [`TableMetadata`], the manifest-derived scan file list
 //! ([`CachedScanFiles`]), and the `COUNT(*)` manifest stats — all keyed by the
-//! `metadata_location` (a content-addressed S3 path, so a given key's value can
-//! never go stale; a table commit yields a NEW location = a NEW key = a clean
-//! miss, no TTL or invalidation logic needed). **No credentials or tokens are
+//! metadata's [`MetadataKey`], which identifies the metadata file's CONTENT: its
+//! location when a catalog wrote it under a unique name
+//! (`<version>-<uuid>.metadata.json`, so a table commit yields a NEW location =
+//! a NEW key = a clean miss, no TTL or invalidation logic needed), else the
+//! location and a digest of the bytes read there (a path-based table's
+//! `v1.metadata.json` names a new table's content once the table is written
+//! again at its location; see `content_key`). **No credentials or tokens are
 //! persisted:** a cold process still issues one `loadTable` GET for fresh vended
 //! credentials — this only removes the metadata + manifest S3 round-trips that
 //! follow it.
@@ -24,6 +28,7 @@ use fluree_db_iceberg::{DataFile, StorageScope};
 use serde::{Deserialize, Serialize};
 
 use super::cache::CachedScanFiles;
+use super::content_key::{MetadataKey, SnapshotFilesKey};
 
 /// Master switch (defaults on). `0`/`false`/`off`/`no` disables all disk-catalog
 /// read/write, restoring the "every cold process re-reads metadata + manifests
@@ -187,8 +192,14 @@ struct PersistedCountStats {
 /// `pointer_persists_no_credential_bytes`).
 #[derive(Serialize, Deserialize)]
 struct PersistedMetadataPointer {
-    /// The immutable `metadata_location` (an `s3://…` content-addressed path).
+    /// The `metadata_location` (an `s3://…` path).
     metadata_location: String,
+    /// What identified the content read at `metadata_location` when the
+    /// pointer was written ([`MetadataKey::content`]): absent for a unique
+    /// name, so such a pointer is written exactly as before. A pointer to a
+    /// reused name without it identifies nothing and is a miss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
     /// The current snapshot's `timestamp_ms` at cache time — the `as_of_t` rider
     /// compares a time-travel request against this (see [`pointer_is_usable`]).
     snapshot_ms: i64,
@@ -420,36 +431,36 @@ impl DiskCatalogCache {
     pub(crate) fn get_metadata(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &MetadataKey,
     ) -> Option<Arc<TableMetadata>> {
         if !self.enabled {
             return None;
         }
-        self.read::<TableMetadata>(scope, metadata_location, "metadata")
+        self.read::<TableMetadata>(scope, &key.as_key(), "metadata")
             .map(Arc::new)
     }
 
     pub(crate) fn put_metadata(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &MetadataKey,
         metadata: &TableMetadata,
     ) {
         if !self.enabled {
             return;
         }
-        self.write(scope, metadata_location, "metadata", metadata);
+        self.write(scope, &key.as_key(), "metadata", metadata);
     }
 
     pub(crate) fn get_scan_files(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &SnapshotFilesKey,
     ) -> Option<Arc<CachedScanFiles>> {
         if !self.enabled {
             return None;
         }
-        let p: PersistedScanFiles = self.read(scope, metadata_location, "scanfiles")?;
+        let p: PersistedScanFiles = self.read(scope, key.as_str(), "scanfiles")?;
         Some(Arc::new(CachedScanFiles::new(
             p.data_files,
             p.has_delete_manifests,
@@ -459,7 +470,7 @@ impl DiskCatalogCache {
     pub(crate) fn put_scan_files(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &SnapshotFilesKey,
         sf: &CachedScanFiles,
     ) {
         if !self.enabled {
@@ -472,7 +483,7 @@ impl DiskCatalogCache {
             files_pruned: 0,
             has_delete_manifests: sf.has_delete_manifests,
         };
-        self.write(scope, metadata_location, "scanfiles", &p);
+        self.write(scope, key.as_str(), "scanfiles", &p);
     }
 
     /// [`Self::put_scan_files`] on a blocking thread, off the caller's path:
@@ -485,7 +496,7 @@ impl DiskCatalogCache {
     pub(crate) fn put_scan_files_in_background(
         self,
         scope: StorageScope,
-        metadata_location: String,
+        key: SnapshotFilesKey,
         sf: Arc<CachedScanFiles>,
     ) {
         if !self.enabled {
@@ -494,29 +505,29 @@ impl DiskCatalogCache {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn_blocking(move || {
-                    self.put_scan_files(&scope, &metadata_location, &sf);
+                    self.put_scan_files(&scope, &key, &sf);
                 });
             }
-            Err(_) => self.put_scan_files(&scope, &metadata_location, &sf),
+            Err(_) => self.put_scan_files(&scope, &key, &sf),
         }
     }
 
     pub(crate) fn get_count_stats(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &SnapshotFilesKey,
     ) -> Option<(Vec<DataFile>, bool)> {
         if !self.enabled {
             return None;
         }
-        let p: PersistedCountStats = self.read(scope, metadata_location, "countstats")?;
+        let p: PersistedCountStats = self.read(scope, key.as_str(), "countstats")?;
         Some((p.data_files, p.has_delete_manifests))
     }
 
     pub(crate) fn put_count_stats(
         &self,
         scope: &StorageScope,
-        metadata_location: &str,
+        key: &SnapshotFilesKey,
         data_files: &[DataFile],
         has_delete_manifests: bool,
     ) {
@@ -527,22 +538,24 @@ impl DiskCatalogCache {
             data_files: data_files.to_vec(),
             has_delete_manifests,
         };
-        self.write(scope, metadata_location, "countstats", &p);
+        self.write(scope, key.as_str(), "countstats", &p);
     }
 
-    /// Resolve the persisted `metadata_location` for `lt_key` WITHOUT a REST GET,
-    /// or `None` (a miss ⇒ the caller does the GET). Gated by the master switch,
-    /// the pointer switch, and a positive TTL; then the freshness + `as_of_t`-rider
+    /// Resolve the persisted metadata for `lt_key` WITHOUT a REST GET — its
+    /// location and the content read there, as one [`MetadataKey`] — or `None`
+    /// (a miss ⇒ the caller does the GET). Gated by the master switch, the
+    /// pointer switch, and a positive TTL; then the freshness + `as_of_t`-rider
     /// check ([`pointer_is_usable`]). `min_snapshot_ms` is the caller's
     /// requested-snapshot lower bound (`None` = latest, the current default; a
     /// future time-travel read passes the requested `timestamp_ms`). An expired or
     /// rider-rejected entry is a miss; an expired one is also deleted so it stops
-    /// occupying the cap.
+    /// occupying the cap. A pointer to a reused name that recorded no content
+    /// (written before contents were) is a miss too.
     pub(crate) fn get_metadata_location(
         &self,
         lt_key: &str,
         min_snapshot_ms: Option<i64>,
-    ) -> Option<String> {
+    ) -> Option<MetadataKey> {
         let ttl_secs = loadtable_ptr_ttl_secs();
         if !self.enabled || !loadtable_ptr_cache_enabled() || ttl_secs == 0 {
             return None;
@@ -550,7 +563,7 @@ impl DiskCatalogCache {
         let p: PersistedMetadataPointer = self.read(&StorageScope::shared(), lt_key, "pointer")?;
         let ttl_ms = ttl_secs.saturating_mul(1000);
         if pointer_is_usable(&p, now_ms(), ttl_ms, min_snapshot_ms) {
-            Some(p.metadata_location)
+            MetadataKey::restore(p.metadata_location, p.content)
         } else {
             // A TTL-expired entry is dead weight; drop it. (A rider miss keeps the
             // entry — it is still valid for a latest-snapshot read.)
@@ -561,20 +574,22 @@ impl DiskCatalogCache {
         }
     }
 
-    /// Persist the credential-free `lt_key → metadata_location` pointer with the
-    /// current snapshot's `timestamp_ms` (for the rider) and the cache time (for
-    /// the TTL). No-op when disabled or TTL=0.
+    /// Persist the credential-free `lt_key → metadata` pointer (the location and
+    /// what identifies the content read there) with the current snapshot's
+    /// `timestamp_ms` (for the rider) and the cache time (for the TTL). No-op
+    /// when disabled or TTL=0.
     pub(crate) fn put_metadata_location(
         &self,
         lt_key: &str,
-        metadata_location: &str,
+        metadata: &MetadataKey,
         snapshot_ms: i64,
     ) {
         if !self.enabled || !loadtable_ptr_cache_enabled() || loadtable_ptr_ttl_secs() == 0 {
             return;
         }
         let p = PersistedMetadataPointer {
-            metadata_location: metadata_location.to_string(),
+            metadata_location: metadata.location().to_string(),
+            content: metadata.content().map(str::to_string),
             snapshot_ms,
             cached_at_ms: now_ms(),
         };
@@ -589,6 +604,11 @@ mod tests {
     /// The shared scope: what every entry was keyed under before scopes.
     fn sh() -> StorageScope {
         StorageScope::shared()
+    }
+
+    /// The current-snapshot key of the metadata file at `location`.
+    fn sk(location: &str) -> SnapshotFilesKey {
+        SnapshotFilesKey::new(&MetadataKey::for_test(location), None)
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -635,15 +655,15 @@ mod tests {
         let dir = tmp_dir("corrupt");
         let cache = DiskCatalogCache::for_dir(&dir);
         let loc = "s3://b/m.json";
-        cache.put_count_stats(&sh(), loc, &[data_file("s3://b/f.parquet", 1)], false);
+        cache.put_count_stats(&sh(), &sk(loc), &[data_file("s3://b/f.parquet", 1)], false);
         assert!(
-            cache.get_count_stats(&sh(), loc).is_some(),
+            cache.get_count_stats(&sh(), &sk(loc)).is_some(),
             "valid entry hits"
         );
         // Simulate a torn/garbage file (e.g. a crash mid-write on a non-atomic FS).
         std::fs::write(only_entry(&dir), b"{ not valid json").unwrap();
         assert!(
-            cache.get_count_stats(&sh(), loc).is_none(),
+            cache.get_count_stats(&sh(), &sk(loc)).is_none(),
             "a corrupt entry is a miss, never a surfaced error"
         );
     }
@@ -653,7 +673,7 @@ mod tests {
         let dir = tmp_dir("version");
         let cache = DiskCatalogCache::for_dir(&dir);
         let loc = "s3://b/m.json";
-        cache.put_count_stats(&sh(), loc, &[data_file("s3://b/f.parquet", 1)], false);
+        cache.put_count_stats(&sh(), &sk(loc), &[data_file("s3://b/f.parquet", 1)], false);
         // Rewrite the envelope with a bumped version, payload untouched — models a
         // future release whose value schema changed.
         let path = only_entry(&dir);
@@ -662,7 +682,7 @@ mod tests {
         v["format_version"] = serde_json::json!(CACHE_FORMAT_VERSION + 1);
         std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
         assert!(
-            cache.get_count_stats(&sh(), loc).is_none(),
+            cache.get_count_stats(&sh(), &sk(loc)).is_none(),
             "a version-mismatched entry is dropped and refetched, never misread"
         );
     }
@@ -672,7 +692,7 @@ mod tests {
         let cache = DiskCatalogCache::for_dir(&tmp_dir("scanfiles"));
         let loc = "s3://bucket/warehouse/t/metadata/00042-abc.metadata.json";
         assert!(
-            cache.get_scan_files(&sh(), loc).is_none(),
+            cache.get_scan_files(&sh(), &sk(loc)).is_none(),
             "empty is a miss"
         );
         let sf = CachedScanFiles::new(
@@ -682,8 +702,10 @@ mod tests {
             ],
             false,
         );
-        cache.put_scan_files(&sh(), loc, &sf);
-        let got = cache.get_scan_files(&sh(), loc).expect("hit after put");
+        cache.put_scan_files(&sh(), &sk(loc), &sf);
+        let got = cache
+            .get_scan_files(&sh(), &sk(loc))
+            .expect("hit after put");
         let paths: Vec<_> = got
             .data_files
             .iter()
@@ -709,7 +731,7 @@ mod tests {
         assert!(cache
             .get_scan_files(
                 &sh(),
-                "s3://bucket/warehouse/t/metadata/00043-def.metadata.json"
+                &sk("s3://bucket/warehouse/t/metadata/00043-def.metadata.json")
             )
             .is_none());
     }
@@ -746,7 +768,7 @@ mod tests {
                 let cache = DiskCatalogCache::for_dir(&dir);
                 let mut seen = false;
                 while !done.load(Ordering::Relaxed) {
-                    match cache.get_scan_files(&sh(), loc) {
+                    match cache.get_scan_files(&sh(), &sk(loc)) {
                         Some(sf) => {
                             seen = true;
                             assert!(lists.contains(&paths_of(&sf)), "a spliced entry");
@@ -763,7 +785,7 @@ mod tests {
                     scope.spawn(move || {
                         let cache = DiskCatalogCache::for_dir(dir);
                         for _ in 0..150 {
-                            cache.put_scan_files(&sh(), loc, &sf);
+                            cache.put_scan_files(&sh(), &sk(loc), &sf);
                         }
                     })
                 })
@@ -775,7 +797,7 @@ mod tests {
             reader.join().unwrap();
         });
         let last = DiskCatalogCache::for_dir(&dir)
-            .get_scan_files(&sh(), loc)
+            .get_scan_files(&sh(), &sk(loc))
             .expect("the final entry parses");
         assert!(lists.contains(&paths_of(&last)));
         let leftovers = std::fs::read_dir(&dir)
@@ -799,12 +821,8 @@ mod tests {
         };
 
         let sync_dir = tmp_dir("bgsync");
-        DiskCatalogCache::for_dir(&sync_dir).put_scan_files_in_background(
-            sh(),
-            loc.to_string(),
-            sf(),
-        );
-        let got = DiskCatalogCache::for_dir(&sync_dir).get_scan_files(&sh(), loc);
+        DiskCatalogCache::for_dir(&sync_dir).put_scan_files_in_background(sh(), sk(loc), sf());
+        let got = DiskCatalogCache::for_dir(&sync_dir).get_scan_files(&sh(), &sk(loc));
         assert_eq!(got.expect("written before returning").data_files.len(), 1);
 
         let rt_dir = tmp_dir("bgruntime");
@@ -812,15 +830,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            DiskCatalogCache::for_dir(&rt_dir).put_scan_files_in_background(
-                sh(),
-                loc.to_string(),
-                sf(),
-            );
+            DiskCatalogCache::for_dir(&rt_dir).put_scan_files_in_background(sh(), sk(loc), sf());
         });
         // Dropping the runtime waits for the blocking write.
         drop(runtime);
-        let got = DiskCatalogCache::for_dir(&rt_dir).get_scan_files(&sh(), loc);
+        let got = DiskCatalogCache::for_dir(&rt_dir).get_scan_files(&sh(), &sk(loc));
         assert_eq!(
             got.expect("written by the blocking task").data_files.len(),
             1
@@ -831,9 +845,9 @@ mod tests {
     fn count_stats_round_trip() {
         let cache = DiskCatalogCache::for_dir(&tmp_dir("countstats"));
         let loc = "s3://bucket/t/metadata/00001-x.metadata.json";
-        assert!(cache.get_count_stats(&sh(), loc).is_none());
-        cache.put_count_stats(&sh(), loc, &[data_file("s3://b/a.parquet", 100)], true);
-        let (files, has_deletes) = cache.get_count_stats(&sh(), loc).expect("hit");
+        assert!(cache.get_count_stats(&sh(), &sk(loc)).is_none());
+        cache.put_count_stats(&sh(), &sk(loc), &[data_file("s3://b/a.parquet", 100)], true);
+        let (files, has_deletes) = cache.get_count_stats(&sh(), &sk(loc)).expect("hit");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].record_count, 100);
         assert!(has_deletes);
@@ -849,18 +863,18 @@ mod tests {
         let cache = DiskCatalogCache::for_dir(&tmp_dir("collision"));
         let a = "s3://bucket/TABLE_A/metadata/00001-a.metadata.json";
         let b = "s3://bucket/TABLE_B/metadata/00002-b.metadata.json";
-        cache.put_count_stats(&sh(), a, &[data_file("s3://b/a.parquet", 100)], true);
+        cache.put_count_stats(&sh(), &sk(a), &[data_file("s3://b/a.parquet", 100)], true);
         std::fs::copy(
-            cache.path(&sh(), a, "countstats"),
-            cache.path(&sh(), b, "countstats"),
+            cache.path(&sh(), sk(a).as_str(), "countstats"),
+            cache.path(&sh(), sk(b).as_str(), "countstats"),
         )
         .unwrap();
         assert!(
-            cache.get_count_stats(&sh(), b).is_none(),
+            cache.get_count_stats(&sh(), &sk(b)).is_none(),
             "a collided entry whose stored key mismatches is a clean miss, not a misread"
         );
         assert!(
-            cache.get_count_stats(&sh(), a).is_some(),
+            cache.get_count_stats(&sh(), &sk(a)).is_some(),
             "A's own entry still hits"
         );
     }
@@ -869,15 +883,16 @@ mod tests {
     fn metadata_location_pointer_round_trip() {
         let cache = DiskCatalogCache::for_dir(&tmp_dir("pointer"));
         let lt_key = "gs:enterprise::DW_SF01::FACT_INVENTORY_SNAPSHOT";
-        let loc = "s3://bucket/warehouse/t/metadata/00042-abc.metadata.json";
+        let loc = "s3://bucket/warehouse/t/metadata/00042-0052ed42-0633-484e-868a-a2ff5ccae9ab.metadata.json";
         assert!(
             cache.get_metadata_location(lt_key, None).is_none(),
             "empty is a miss"
         );
-        cache.put_metadata_location(lt_key, loc, 1_700_000_000_000);
+        let key = MetadataKey::by_name(loc).unwrap();
+        cache.put_metadata_location(lt_key, &key, 1_700_000_000_000);
         assert_eq!(
-            cache.get_metadata_location(lt_key, None).as_deref(),
-            Some(loc),
+            cache.get_metadata_location(lt_key, None),
+            Some(key),
             "latest-snapshot read hits the persisted pointer"
         );
         assert!(
@@ -893,6 +908,7 @@ mod tests {
         // Pure freshness + rider logic, independent of the process env/clock.
         let p = PersistedMetadataPointer {
             metadata_location: "s3://b/m.json".to_string(),
+            content: None,
             snapshot_ms: 100,
             cached_at_ms: 1_000_000,
         };
@@ -926,7 +942,8 @@ mod tests {
         let cache = DiskCatalogCache::for_dir(&dir);
         cache.put_metadata_location(
             "gs:x::ns::tbl",
-            "s3://bucket/warehouse/t/metadata/00001-x.metadata.json",
+            &MetadataKey::by_name("s3://bucket/warehouse/t/metadata/00001-0052ed42-0633-484e-868a-a2ff5ccae9ab.metadata.json")
+                .unwrap(),
             1_700_000_000_000,
         );
         let bytes = std::fs::read(only_entry(&dir)).expect("pointer entry written");
@@ -966,11 +983,11 @@ mod tests {
         let cache = DiskCatalogCache::for_dir(&file.join("child"));
         cache.put_count_stats(
             &sh(),
-            "s3://b/m.json",
+            &sk("s3://b/m.json"),
             &[data_file("s3://b/f.parquet", 1)],
             false,
         );
-        assert!(cache.get_count_stats(&sh(), "s3://b/m.json").is_none());
+        assert!(cache.get_count_stats(&sh(), &sk("s3://b/m.json")).is_none());
     }
 
     /// GOLDEN: pins the stable key hash so cross-toolchain stability is enforced,
@@ -1020,7 +1037,7 @@ mod tests {
         let dir = tmp_dir("v1drop");
         let cache = DiskCatalogCache::for_dir(&dir);
         let loc = "s3://b/m.json";
-        cache.put_count_stats(&sh(), loc, &[data_file("s3://b/f.parquet", 1)], false);
+        cache.put_count_stats(&sh(), &sk(loc), &[data_file("s3://b/f.parquet", 1)], false);
         let path = only_entry(&dir);
         // Downgrade the envelope version in place, payload untouched.
         let mut v: serde_json::Value =
@@ -1028,7 +1045,7 @@ mod tests {
         v["format_version"] = serde_json::json!(1u32);
         std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
         assert!(
-            cache.get_count_stats(&sh(), loc).is_none(),
+            cache.get_count_stats(&sh(), &sk(loc)).is_none(),
             "a v1-versioned entry is a miss under CACHE_FORMAT_VERSION = 3"
         );
         assert!(
@@ -1048,7 +1065,7 @@ mod tests {
         let cache = DiskCatalogCache::for_dir(&dir);
         let loc = "s3://b/warehouse/t/metadata/00007-mor.metadata.json";
         let sf = CachedScanFiles::new(vec![data_file("s3://b/live.parquet", 500)], true);
-        cache.put_scan_files(&sh(), loc, &sf);
+        cache.put_scan_files(&sh(), &sk(loc), &sf);
         // Downgrade the on-disk envelope to the pre-guard version, payload intact.
         let path = only_entry(&dir);
         let mut v: serde_json::Value =
@@ -1056,7 +1073,7 @@ mod tests {
         v["format_version"] = serde_json::json!(2u32);
         std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
         assert!(
-            cache.get_scan_files(&sh(), loc).is_none(),
+            cache.get_scan_files(&sh(), &sk(loc)).is_none(),
             "a pre-guard v2 scanfiles entry must be a miss (recomputed through the guard)"
         );
     }
@@ -1068,7 +1085,8 @@ mod tests {
     fn an_entry_written_before_scopes_is_still_found_under_the_shared_scope() {
         let dir = tmp_dir("prescope");
         let cache = DiskCatalogCache::for_dir(&dir);
-        let loc = "s3://lake/wh/t/metadata/00001-abc.metadata.json";
+        let loc =
+            "s3://lake/wh/t/metadata/00001-0052ed42-0633-484e-868a-a2ff5ccae9ab.metadata.json";
         // Exactly what the pre-scope writer produced:
         // `{xxh64(key):016x}.shared.countstats.json`, envelope key = the bare key.
         let legacy_name = format!(
@@ -1082,12 +1100,12 @@ mod tests {
         });
         std::fs::write(dir.join(&legacy_name), serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(
-            cache.get_count_stats(&sh(), loc).is_some(),
+            cache.get_count_stats(&sh(), &sk(loc)).is_some(),
             "the legacy entry is a hit"
         );
         assert_eq!(
             cache
-                .path(&sh(), loc, "countstats")
+                .path(&sh(), sk(loc).as_str(), "countstats")
                 .file_name()
                 .unwrap()
                 .to_str()
@@ -1106,29 +1124,131 @@ mod tests {
         let alice = StorageScope::of(&[("kind", "google"), ("principal", "alice@p.iam")]);
         let bob = StorageScope::of(&[("kind", "google"), ("principal", "bob@p.iam")]);
 
-        cache.put_count_stats(&alice, loc, &[data_file("gs://lake/f.parquet", 7)], false);
+        cache.put_count_stats(
+            &alice,
+            &sk(loc),
+            &[data_file("gs://lake/f.parquet", 7)],
+            false,
+        );
         let sf = CachedScanFiles::new(vec![data_file("gs://lake/f.parquet", 7)], false);
-        cache.put_scan_files(&alice, loc, &sf);
+        cache.put_scan_files(&alice, &sk(loc), &sf);
 
-        assert!(cache.get_count_stats(&alice, loc).is_some());
-        assert!(cache.get_scan_files(&alice, loc).is_some());
+        assert!(cache.get_count_stats(&alice, &sk(loc)).is_some());
+        assert!(cache.get_scan_files(&alice, &sk(loc)).is_some());
         for other in [&bob, &sh()] {
-            assert!(cache.get_count_stats(other, loc).is_none(), "{other:?}");
-            assert!(cache.get_scan_files(other, loc).is_none(), "{other:?}");
-            assert!(cache.get_metadata(other, loc).is_none(), "{other:?}");
+            assert!(
+                cache.get_count_stats(other, &sk(loc)).is_none(),
+                "{other:?}"
+            );
+            assert!(cache.get_scan_files(other, &sk(loc)).is_none(), "{other:?}");
+            assert!(
+                cache
+                    .get_metadata(other, &MetadataKey::for_test(loc))
+                    .is_none(),
+                "{other:?}"
+            );
         }
         assert_ne!(
-            cache.path(&alice, loc, "scanfiles"),
-            cache.path(&bob, loc, "scanfiles")
+            cache.path(&alice, sk(loc).as_str(), "scanfiles"),
+            cache.path(&bob, sk(loc).as_str(), "scanfiles")
         );
 
         // A file copied under the other identity's name is still a miss: the
         // envelope carries the scope-qualified key.
         std::fs::copy(
-            cache.path(&alice, loc, "countstats"),
-            cache.path(&bob, loc, "countstats"),
+            cache.path(&alice, sk(loc).as_str(), "countstats"),
+            cache.path(&bob, sk(loc).as_str(), "countstats"),
         )
         .unwrap();
-        assert!(cache.get_count_stats(&bob, loc).is_none());
+        assert!(cache.get_count_stats(&bob, &sk(loc)).is_none());
+    }
+
+    /// A unique name is keyed as it always was, so an entry an earlier
+    /// release wrote for it is still a hit: the warm path a catalog-backed
+    /// table takes is unchanged.
+    #[test]
+    fn a_unique_names_entries_keep_their_key() {
+        let dir = tmp_dir("unique-key");
+        let cache = DiskCatalogCache::for_dir(&dir);
+        let loc =
+            "s3://lake/wh/t/metadata/00001-0052ed42-0633-484e-868a-a2ff5ccae9ab.metadata.json";
+        let key = MetadataKey::by_name(loc).unwrap();
+        cache.put_metadata(&sh(), &key, &metadata_at("file:///lake/t"));
+        let file = only_entry(&dir);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(v["key"], loc, "the bare location, as before");
+        assert_eq!(
+            file.file_name().unwrap().to_str().unwrap(),
+            format!("{:016x}.shared.metadata.json", stable_key_hash(loc))
+        );
+    }
+
+    /// A reused metadata name (a path-based table's `v1.metadata.json`) is
+    /// keyed by what was read there. A table written again at the location
+    /// misses the old table's entries in every layer, and a pointer that
+    /// recorded no content for it identifies nothing.
+    #[test]
+    fn a_reused_name_never_serves_the_content_it_held_before() {
+        let dir = tmp_dir("reused-key");
+        let cache = DiskCatalogCache::for_dir(&dir);
+        let loc = "file:///w/db/people/metadata/v1.metadata.json";
+        let old = MetadataKey::of_bytes(loc, b"the table first written here");
+        let new = MetadataKey::of_bytes(loc, b"the table written here again");
+        cache.put_metadata(&sh(), &old, &metadata_at("file:///w/db/people"));
+        let files = CachedScanFiles::new(
+            vec![data_file("file:///w/db/people/data/a.parquet", 2)],
+            false,
+        );
+        let old_files = SnapshotFilesKey::new(&old, None);
+        cache.put_scan_files(&sh(), &old_files, &files);
+        cache.put_count_stats(&sh(), &old_files, &files.data_files, false);
+
+        let new_files = SnapshotFilesKey::new(&new, None);
+        assert!(cache.get_metadata(&sh(), &new).is_none());
+        assert!(cache.get_scan_files(&sh(), &new_files).is_none());
+        assert!(cache.get_count_stats(&sh(), &new_files).is_none());
+        assert!(
+            cache.get_metadata(&sh(), &old).is_some(),
+            "the old content's own entry"
+        );
+
+        // The pointer records the content, and restores exactly it.
+        cache.put_metadata_location("gs:main\u{1f}db.people", &new, 1);
+        assert_eq!(
+            cache.get_metadata_location("gs:main\u{1f}db.people", None),
+            Some(new)
+        );
+        // A pointer written before contents were recorded names nothing.
+        let legacy = PersistedMetadataPointer {
+            metadata_location: loc.to_string(),
+            content: None,
+            snapshot_ms: 1,
+            cached_at_ms: now_ms(),
+        };
+        cache.write(&StorageScope::shared(), "gs:legacy", "pointer", &legacy);
+        assert_eq!(cache.get_metadata_location("gs:legacy", None), None);
+    }
+
+    fn metadata_at(location: &str) -> TableMetadata {
+        TableMetadata::from_json(
+            serde_json::json!({
+                "format-version": 2,
+                "table-uuid": "8702ccae-5df6-4e60-885e-6598cec45671",
+                "location": location,
+                "last-sequence-number": 0,
+                "last-updated-ms": 1,
+                "last-column-id": 0,
+                "current-schema-id": 0,
+                "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+                "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "last-partition-id": 999,
+                "default-sort-order-id": 0,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
     }
 }
