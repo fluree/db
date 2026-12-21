@@ -261,7 +261,7 @@ where
                 tracing::debug_span!("commit_chain_walk", commits = tracing::field::Empty)
                     .entered();
             let walk_started = std::time::Instant::now();
-            let (commit_cids, ledger_split_mode, lifecycles, last_by_value_t) = {
+            let (commit_cids, ledger_split_mode, lifecycles, last_by_value_t, chain_namespaces) = {
                 // stop_at_t=0 collects all commits (t starts at 1).
                 let walk = fluree_db_core::collect_first_parent_cids_with_split_mode(
                     &content_store,
@@ -276,7 +276,13 @@ where
                 // Graph lifecycles, likewise oldest first.
                 let lifecycles: Vec<fluree_db_core::CommitGraphLifecycle> =
                     walk.lifecycles.into_iter().rev().collect();
-                (cids, walk.split_mode, lifecycles, walk.last_by_value_t)
+                (
+                    cids,
+                    walk.split_mode,
+                    lifecycles,
+                    walk.last_by_value_t,
+                    walk.namespace_codes,
+                )
             };
             _span_a.record("commits", commit_cids.len());
             tracing::info!(
@@ -315,6 +321,39 @@ where
             _span_b.record("fetch_concurrency", fetch_concurrency);
 
             let mut shared = SharedResolverState::new_for_ledger(&ledger_id);
+            // Every namespace the chain publishes, before any commit resolves:
+            // a commit can use a code that only a later commit publishes, and
+            // each commit's own delta, applied as it resolves, would come too
+            // late for it.
+            shared.apply_namespace_delta(&chain_namespaces);
+            // Then the previous root's, for codes no commit defines: an import
+            // that registered a Turtle prelude's prefixes before parsing wrote
+            // them to its root and to no commit. The chain's own definitions
+            // come first and are never replaced.
+            // A read that fails for any reason but absence fails the build
+            // as retryable: skipping the seed would refuse those codes as
+            // `Unindexable`, which halts the ledger's indexing.
+            if let Some(prev) = prev_index.as_ref() {
+                let root = match content_store.get(&prev.id).await {
+                    Ok(bytes) => fluree_db_binary_index::IndexRoot::decode(&bytes).ok(),
+                    Err(fluree_db_core::Error::NotFound(_)) => None,
+                    Err(e) => {
+                        return Err(IndexerError::StorageRead(format!(
+                            "read previous index root {}: {e}",
+                            prev.id
+                        )))
+                    }
+                };
+                match root {
+                    Some(root) => {
+                        shared.apply_namespace_delta(&root.namespace_codes.into_iter().collect());
+                    }
+                    None => tracing::warn!(
+                        prev_root = %prev.id,
+                        "previous index root missing or undecodable; its namespaces are not seeded"
+                    ),
+                }
+            }
             // A full rebuild writes a fresh root, so it adopts the inline-decimal
             // format: small exact decimals encode inline, the rest fall back to
             // the arena. Existing ledgers keep their format until reindexed.

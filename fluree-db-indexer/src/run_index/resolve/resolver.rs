@@ -40,6 +40,31 @@ fn checked_dt_id(dt_id: u32) -> Result<u16, String> {
         })
 }
 
+/// The prefix a commit's namespace code stands for.
+///
+/// A code that neither the ledger's commits nor its previous index root
+/// define has no IRI to give its terms. Resolving it to an empty prefix would
+/// store each of them under its local name alone, a different IRI, so it is
+/// an error instead, one that names the ledger and the way out but none of
+/// its data. Codes whose names already are full IRIs (`EMPTY`, `OVERFLOW`)
+/// take no prefix.
+fn namespace_prefix<'a>(
+    ns_prefixes: &'a HashMap<u16, String>,
+    ledger_id: &str,
+    ns_code: u16,
+) -> Result<&'a str, String> {
+    match ns_prefixes.get(&ns_code) {
+        Some(prefix) => Ok(prefix),
+        None if fluree_vocab::namespaces::is_full_iri(ns_code) => Ok(""),
+        None => Err(format!(
+            "ledger {ledger_id} uses namespace code {ns_code}, but neither its commits nor \
+             its previous index root define it, so terms in that namespace have no IRI. \
+             Re-import the ledger from its source data, or restore a copy whose index root \
+             still defines the namespace and index it once with this release"
+        )),
+    }
+}
+
 use num_bigint::BigInt;
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
@@ -1155,6 +1180,8 @@ pub struct SharedResolverState {
     /// of each big integer stored at each slot, for what the retractions of
     /// commits staged by value retract (see [`super::big_integers`]).
     pub(crate) big_integers: Option<super::big_integers::BigIntegerTerms>,
+    /// The ledger being built, for an error that has to name it.
+    ledger_id: String,
 }
 
 impl SharedResolverState {
@@ -1208,6 +1235,7 @@ impl SharedResolverState {
             graph_floor_ids: HashMap::new(),
             retention_input_from_t: None,
             big_integers: None,
+            ledger_id: ledger_id.to_string(),
         }
     }
 
@@ -1364,6 +1392,7 @@ impl SharedResolverState {
             graph_floor_ids: HashMap::new(),
             retention_input_from_t: None,
             big_integers: None,
+            ledger_id: ledger_id.to_string(),
         })
     }
 
@@ -1374,19 +1403,15 @@ impl SharedResolverState {
     /// time (see `CommitOps::for_each_op`), so every caller in the rebuild
     /// pipeline hands this function a clean pair regardless of on-disk
     /// commit format.
-    fn resolve_datatype(&mut self, ns_code: u16, name: &str) -> u32 {
-        let prefix = self
-            .ns_prefixes
-            .get(&ns_code)
-            .map(std::string::String::as_str)
-            .unwrap_or("");
+    fn resolve_datatype(&mut self, ns_code: u16, name: &str) -> Result<u32, String> {
+        let prefix = namespace_prefix(&self.ns_prefixes, &self.ledger_id, ns_code)?;
         let dt_id = self.datatypes.get_or_insert_parts(prefix, name);
         // Grow dt_tags if this is a new entry.
         if dt_id as usize >= self.dt_tags.len() {
             let tag = fluree_db_core::value_id::ValueTypeTag::from_ns_name(ns_code, name);
             self.dt_tags.resize(dt_id as usize + 1, tag);
         }
-        dt_id
+        Ok(dt_id)
     }
 
     /// Apply a commit's namespace delta to update prefix mappings.
@@ -1615,8 +1640,13 @@ impl SharedResolverState {
         let walked = commit_ops.for_each_op(|raw_op: RawOp<'_>| {
             // An op a later drop took feeds nothing: no record, no schema,
             // no spatial or full-text entry.
-            if self.dropped_later(&raw_op, t)? {
-                return Ok(());
+            match self.dropped_later(&raw_op, t) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    unindexable = Some(e.to_string());
+                    return Err(e);
+                }
             }
             // Schema extraction (rebuild only): capture class/property hierarchy
             // directly from commit ops before dict remap.
@@ -1786,13 +1816,19 @@ impl SharedResolverState {
             .map_err(|e| CommitCodecError::InvalidOp(format!("graph resolve: {e}")))?;
 
         // 2. Resolve subject (chunk-local)
-        let s_id = self.resolve_subject_chunk(op.s_ns_code, op.s_name, chunk);
+        let s_id = self
+            .resolve_subject_chunk(op.s_ns_code, op.s_name, chunk)
+            .map_err(CommitCodecError::InvalidOp)?;
 
         // 3. Resolve predicate (global)
-        let p_id = self.resolve_predicate(op.p_ns_code, op.p_name);
+        let p_id = self
+            .resolve_predicate(op.p_ns_code, op.p_name)
+            .map_err(CommitCodecError::InvalidOp)?;
 
         // 4. Resolve datatype (global, with ValueTypeTag capture)
-        let dt_id = self.resolve_datatype(op.dt_ns_code, op.dt_name);
+        let dt_id = self
+            .resolve_datatype(op.dt_ns_code, op.dt_name)
+            .map_err(CommitCodecError::InvalidOp)?;
         let dt_id = checked_dt_id(dt_id).map_err(CommitCodecError::InvalidOp)?;
 
         // 5. List place — needed by vector fact-identity lookup before object encode.
@@ -1848,8 +1884,8 @@ impl SharedResolverState {
         chunk: &mut RebuildChunk,
         is_assert: bool,
     ) -> Result<(ObjKind, ObjKey), String> {
-        let p_id = self.resolve_predicate(term.p.0, term.p.1);
-        let dt = checked_dt_id(self.resolve_datatype(term.dt.0, term.dt.1))?;
+        let p_id = self.resolve_predicate(term.p.0, term.p.1)?;
+        let dt = checked_dt_id(self.resolve_datatype(term.dt.0, term.dt.1)?)?;
         // An arena handle names a value only within one graph and predicate;
         // a term keys the object by its canonical form.
         let lexical = match &term.o {
@@ -1885,7 +1921,7 @@ impl SharedResolverState {
                 )?
                 .ok_or("a triple term's object resolved to nothing")?,
         };
-        let s_id = self.resolve_subject_chunk(term.s.0, term.s.1, chunk);
+        let s_id = self.resolve_subject_chunk(term.s.0, term.s.1, chunk)?;
         let lang_id = self.languages.get_or_insert(term.lang);
         let ordinal = chunk.terms.len() as u64;
         chunk.terms.push(RunRecord {
@@ -1903,9 +1939,20 @@ impl SharedResolverState {
         Ok((ObjKind::TRIPLE_TERM, ObjKey::from_u64(ordinal)))
     }
 
-    /// Resolve subject to a chunk-local sequential u64 ID.
-    fn resolve_subject_chunk(&mut self, ns_code: u16, name: &str, chunk: &mut RebuildChunk) -> u64 {
-        chunk.subjects.get_or_insert(ns_code, name.as_bytes())
+    /// Resolve subject to a chunk-local sequential u64 ID. A subject new to
+    /// the chunk must be in a namespace the ledger defines.
+    fn resolve_subject_chunk(
+        &self,
+        ns_code: u16,
+        name: &str,
+        chunk: &mut RebuildChunk,
+    ) -> Result<u64, String> {
+        let next = chunk.subjects.len();
+        let id = chunk.subjects.get_or_insert(ns_code, name.as_bytes());
+        if id == next {
+            namespace_prefix(&self.ns_prefixes, &self.ledger_id, ns_code)?;
+        }
+        Ok(id)
     }
 
     /// Resolve graph: default graph (ns=0, name="") -> g_id=0.
@@ -1914,11 +1961,8 @@ impl SharedResolverState {
         if ns_code == 0 && name.is_empty() {
             return Ok(0); // default graph
         }
-        let prefix = self
-            .ns_prefixes
-            .get(&ns_code)
-            .map(std::string::String::as_str)
-            .unwrap_or("");
+        let prefix = namespace_prefix(&self.ns_prefixes, &self.ledger_id, ns_code)
+            .map_err(io::Error::other)?;
         self.graphs
             .graph_dict_id_or_insert_parts(prefix, name)
             .checked_add(1)
@@ -1926,13 +1970,9 @@ impl SharedResolverState {
     }
 
     /// Resolve predicate IRI -> global p_id.
-    fn resolve_predicate(&mut self, ns_code: u16, name: &str) -> u32 {
-        let prefix = self
-            .ns_prefixes
-            .get(&ns_code)
-            .map(std::string::String::as_str)
-            .unwrap_or("");
-        self.predicates.get_or_insert_parts(prefix, name)
+    fn resolve_predicate(&mut self, ns_code: u16, name: &str) -> Result<u32, String> {
+        let prefix = namespace_prefix(&self.ns_prefixes, &self.ledger_id, ns_code)?;
+        Ok(self.predicates.get_or_insert_parts(prefix, name))
     }
 
     /// Encode object value using chunk-local dicts for subjects/strings.
@@ -2027,7 +2067,7 @@ impl SharedResolverState {
             RawObject::Boolean(b) => Ok((ObjKind::BOOL, ObjKey::encode_bool(*b))),
             RawObject::Ref { ns_code, name } => {
                 // Ref object → chunk-local subject ID
-                let sid = chunk.subjects.get_or_insert(*ns_code, name.as_bytes());
+                let sid = self.resolve_subject_chunk(*ns_code, name, chunk)?;
                 Ok((ObjKind::REF_ID, ObjKey::encode_sid64(sid)))
             }
             RawObject::DateTimeStr(s) => DateTime::parse(s)
@@ -2346,11 +2386,8 @@ impl SharedResolverState {
             entry.predicate_name
         );
 
-        let p_prefix = self
-            .ns_prefixes
-            .get(&entry.predicate_ns)
-            .map(std::string::String::as_str)
-            .unwrap_or("");
+        let p_prefix = namespace_prefix(&self.ns_prefixes, &self.ledger_id, entry.predicate_ns)
+            .map_err(|e| ResolverError::Resolve(format!("txn_meta {e}")))?;
         let p_id = self
             .predicates
             .get_or_insert_parts(p_prefix, &entry.predicate_name);
@@ -2417,7 +2454,9 @@ impl SharedResolverState {
             )),
             TxnMetaValue::Ref { ns, name } => {
                 // Resolve ref IRI → chunk-local subject ID
-                let sid = chunk.subjects.get_or_insert(*ns, name.as_bytes());
+                let sid = self
+                    .resolve_subject_chunk(*ns, name, chunk)
+                    .map_err(ResolverError::Resolve)?;
                 Ok((
                     ObjKind::REF_ID,
                     ObjKey::encode_sid64(sid),
@@ -2441,7 +2480,9 @@ impl SharedResolverState {
                 dt_name,
             } => {
                 let str_id = chunk.strings.get_or_insert(value.as_bytes());
-                let dt_id = self.resolve_datatype(*dt_ns, dt_name);
+                let dt_id = self
+                    .resolve_datatype(*dt_ns, dt_name)
+                    .map_err(|e| ResolverError::Resolve(format!("txn_meta {e}")))?;
                 let dt_id = checked_dt_id(dt_id)
                     .map_err(|e| ResolverError::Resolve(format!("txn_meta {e}")))?;
                 Ok((ObjKind::LEX_ID, ObjKey::encode_u32_id(str_id), dt_id, 0))

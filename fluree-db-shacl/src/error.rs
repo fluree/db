@@ -36,6 +36,18 @@ pub enum ShaclError {
     #[error("Invalid sh:sparql constraint {constraint}: {message}")]
     SparqlConstraint { constraint: String, message: String },
 
+    /// A value whose IRI a constraint must read (`sh:pattern`, the length
+    /// facets, a cross-ledger `sh:class` probe) names a namespace the data's
+    /// namespace table does not hold, so the constraint cannot run. Raised
+    /// whatever the shape's severity or nesting: a constraint that could not
+    /// read the value has no result to report about it.
+    #[error(
+        "Cannot validate {constraint}: value {value} is in namespace code {}, \
+         which the namespace table validation reads does not hold",
+        value.namespace_code
+    )]
+    UnresolvableTerm { constraint: String, value: Sid },
+
     /// Shape references unknown shape
     #[error("Shape {referrer} references unknown shape {referenced}")]
     UnknownShapeReference { referrer: Sid, referenced: Sid },

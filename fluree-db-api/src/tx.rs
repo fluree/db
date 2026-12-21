@@ -1025,7 +1025,8 @@ pub(crate) struct StagedShaclContext<'a> {
     /// lowering-time IRI resolver for `sh:sparql` constraint
     /// queries, so constraints over namespaces this transaction
     /// introduced match their staged data. `None` (commit replay)
-    /// lowers against the snapshot registry.
+    /// reads through the snapshot's table with `uncommitted_namespaces`
+    /// added.
     pub staged_ns: Option<&'a fluree_db_transact::namespace::NamespaceRegistry>,
 
     /// Namespace codes this operation introduced, which the snapshot will not
@@ -1147,13 +1148,10 @@ pub(crate) struct CrossLedgerShapesModel {
 #[cfg(feature = "shacl")]
 impl CrossLedgerShapesModel {
     /// Handle for `sh:class` value-set probes against this model's shapes
-    /// graph after a local membership miss. `data_ns_map` maps the data
-    /// ledger's namespace codes to prefixes, which translates a data-side Sid
-    /// into the model's term space.
-    pub(crate) fn membership<'a>(
-        &'a self,
-        data_ns_map: &'a fluree_db_core::NamespaceTable,
-    ) -> fluree_db_shacl::CrossLedgerMembership<'a> {
+    /// graph after a local membership miss. A data-side Sid is translated
+    /// into the model's term space through its IRI, which the data view's
+    /// snapshot names.
+    pub(crate) fn membership(&self) -> fluree_db_shacl::CrossLedgerMembership<'_> {
         fluree_db_shacl::CrossLedgerMembership {
             model_db: fluree_db_core::GraphDbRef::new(
                 &self.model_db.snapshot,
@@ -1161,7 +1159,6 @@ impl CrossLedgerShapesModel {
                 self.model_db.overlay.as_ref(),
                 self.model_db.t,
             ),
-            data_ns_map,
             same_term_space: false,
         }
     }
@@ -1505,6 +1502,29 @@ fn existing_source_graph(
         })
 }
 
+/// The namespace table a staged operation's flakes were encoded against:
+/// the staging registry's when there is one, else (commit replay, which
+/// stages no registry) `snapshot`'s with `uncommitted` added.
+#[cfg(feature = "shacl")]
+fn staged_table<'a>(
+    snapshot: &'a fluree_db_core::NamespaceTable,
+    staged_ns: Option<&'a fluree_db_transact::namespace::NamespaceRegistry>,
+    uncommitted: Option<&HashMap<u16, String>>,
+) -> std::result::Result<
+    std::borrow::Cow<'a, fluree_db_core::NamespaceTable>,
+    fluree_db_transact::TransactError,
+> {
+    Ok(match (staged_ns, uncommitted) {
+        (Some(registry), _) => std::borrow::Cow::Borrowed(registry.table()),
+        (None, Some(new)) if !new.is_empty() => std::borrow::Cow::Owned(
+            snapshot
+                .extended(new)
+                .map_err(|e| fluree_db_transact::TransactError::NamespaceConflict(e.to_string()))?,
+        ),
+        _ => std::borrow::Cow::Borrowed(snapshot),
+    })
+}
+
 /// Apply SHACL policy to an already-staged [`StagedLedger`].
 ///
 /// This is the single canonical post-stage SHACL entry point shared by every
@@ -1604,12 +1624,12 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     // Cross-ledger `sh:class` value-sets: the model's shapes graph (where the
     // controlled vocabulary lives alongside the shapes) is consulted on
     // demand after a local membership miss, translating D's Sids through the
-    // staged registry's table, which holds the codes the transaction
+    // snapshot as the write sees it, which holds the codes the transaction
     // allocated beside the snapshot's.
     let cross_ledger_membership = shapes_model
         .as_ref()
-        .zip(ctx.staged_ns)
-        .map(|(model, staged_ns)| model.membership(staged_ns.table()));
+        .filter(|_| ctx.staged_ns.is_some())
+        .map(CrossLedgerShapesModel::membership);
 
     // Current (novelty-aware) RDFS hierarchy: subclass targeting must see
     // relations committed since the last index build. Cached on the ledger
@@ -1839,16 +1859,15 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
     fluree_db_transact::attach_staged_dicts(view)?;
     let view: &StagedLedger = view;
 
-    // 6. Validate each pass over its own graphs, in their own modes.
-    // sh:sparql constraint queries name terms through the staged registry's
-    // table when the caller threads one — snapshot namespaces plus this
-    // transaction's allocations — so a constraint over a namespace the
-    // in-flight transaction introduced matches its staged data and reads
-    // its IRIs.
-    let staged_terms = ctx
-        .staged_ns
-        .and_then(|r| r.table().staged_over(view.base().snapshot.namespaces()));
-    let staged_terms = staged_terms.as_ref();
+    // 6. Validate each pass over its own graphs, in their own modes, through
+    // the snapshot as the write sees it: the table the staged flakes are
+    // encoded against, so a constraint names a term the write introduced as
+    // it names any other.
+    let staged_table = staged_table(
+        view.base().snapshot.namespaces(),
+        ctx.staged_ns,
+        ctx.uncommitted_namespaces,
+    )?;
     let mut warn_violations = Vec::new();
     let mut reject_violations = Vec::new();
     if let (Some(cache), Some(policy)) = (stored_cache, &stored_policy) {
@@ -1860,7 +1879,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &membership_g_ids,
             cross_ledger_membership,
-            staged_terms,
+            &staged_table,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);
@@ -1874,7 +1893,6 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
         let inline_membership =
             inline_bundle_db.map(|model_db| fluree_db_shacl::CrossLedgerMembership {
                 model_db,
-                data_ns_map: view.base().snapshot.namespaces(),
                 same_term_space: true,
             });
         let outcome = validate_view_with_shacl(
@@ -1885,7 +1903,7 @@ pub(crate) async fn apply_shacl_policy_to_staged_view(
             policy,
             &[fluree_db_core::DEFAULT_GRAPH_ID],
             inline_membership,
-            staged_terms,
+            &staged_table,
         )
         .await?;
         warn_violations.extend(outcome.warn_violations);

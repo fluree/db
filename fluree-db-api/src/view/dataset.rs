@@ -148,13 +148,47 @@ impl DataSetDb {
     }
 
     /// Add a view to the default graph.
-    pub fn with_default(mut self, view: GraphDb) -> Self {
+    pub fn with_default(mut self, mut view: GraphDb) -> Self {
+        self.share_namespaces(&mut view);
         self.default.push(view);
         self
     }
 
+    /// Spell `view` and the members of its ledger through one namespace table,
+    /// the one with the most codes.
+    ///
+    /// A query is lowered, joined and formatted through its primary member's
+    /// table, so a member at a later `t` could bind terms in a namespace that
+    /// table lacks. A ledger only ever adds codes, so the latest member's
+    /// table spells the terms of every other.
+    fn share_namespaces(&mut self, view: &mut GraphDb) {
+        let ledger_id = &view.snapshot.ledger_id;
+        let is_of_ledger = |member: &&GraphDb| member.snapshot.ledger_id == *ledger_id;
+        // The members of a ledger already share theirs.
+        let Some(held) = self
+            .default
+            .iter()
+            .chain(self.named.values())
+            .find(is_of_ledger)
+            .map(|member| member.snapshot.shared_namespaces())
+        else {
+            return;
+        };
+        let own = view.snapshot.shared_namespaces();
+        if own.len() < held.len() {
+            Arc::make_mut(&mut view.snapshot).share_namespaces(&held);
+        } else if own.len() > held.len() {
+            for member in self.default.iter_mut().chain(self.named.values_mut()) {
+                if member.snapshot.ledger_id == view.snapshot.ledger_id {
+                    Arc::make_mut(&mut member.snapshot).share_namespaces(&own);
+                }
+            }
+        }
+    }
+
     /// Add a view as a named graph.
-    pub fn with_named(mut self, name: impl Into<Arc<str>>, view: GraphDb) -> Self {
+    pub fn with_named(mut self, name: impl Into<Arc<str>>, mut view: GraphDb) -> Self {
+        self.share_namespaces(&mut view);
         let key: Arc<str> = name.into();
         if !self.named.contains_key(&key) {
             self.named_order.push(Arc::clone(&key));
@@ -372,9 +406,8 @@ impl DataSetDb {
     }
 
     /// Add multiple views to the default graph.
-    pub fn with_defaults(mut self, views: impl IntoIterator<Item = GraphDb>) -> Self {
-        self.default.extend(views);
-        self
+    pub fn with_defaults(self, views: impl IntoIterator<Item = GraphDb>) -> Self {
+        views.into_iter().fold(self, Self::with_default)
     }
 
     /// Have every member read each model ledger at its head in `heads`, also
@@ -624,7 +657,7 @@ impl std::fmt::Debug for DataSetDb {
 /// graph is enforced and denies, since a single readable graph is enough for
 /// the request to return data. Order-independent by construction: `any` is an
 /// OR and `all` an AND over the same pass.
-fn aggregate_policy_enforcement(
+pub(crate) fn aggregate_policy_enforcement(
     states: impl IntoIterator<Item = Option<fluree_db_core::PolicyEnforcement>>,
 ) -> Option<fluree_db_core::PolicyEnforcement> {
     let (any_enforced, all_deny) = states.into_iter().fold(

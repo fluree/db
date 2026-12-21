@@ -2272,8 +2272,10 @@ async fn list_owner_checks(
 /// condition reads, under `policy`. A change to a stored list cell is judged
 /// also as a change to the list's owner ([`list_owner_checks`]).
 /// `staged_table` is the namespace table `staged` was encoded against: the
-/// ledger's snapshot's, with whatever the write registers
-/// ([`policy_in_staged_terms`]).
+/// ledger's snapshot's, with whatever the write registers. Rule terms are
+/// re-keyed to it ([`policy_in_staged_terms`]), and conditions read the
+/// snapshot as the write sees it, through it
+/// ([`fluree_db_core::LedgerSnapshot::with_uncommitted_namespaces`]).
 async fn enforce_modify_policies(
     staged: &[Flake],
     policy: &PolicyContext,
@@ -2486,9 +2488,17 @@ async fn enforce_modify_policy_per_flake(
     staged_view: Option<&StagedLedger>,
     staged_table: &fluree_db_core::NamespaceTable,
 ) -> Result<()> {
-    // The table conditions name terms through, where it is not the
-    // snapshot's own.
-    let staged_table = staged_table.staged_over(ledger.snapshot.namespaces());
+    // Conditions read the pre- and post-state as the write sees them, through
+    // the table its flakes are encoded against, so a condition lowers, binds
+    // and reads (`STR()`) a term the write introduces as it does any other.
+    let pre_state = ledger.snapshot.with_uncommitted_namespaces(staged_table)?;
+    let post_state = match staged_view {
+        Some(staged) => Some((
+            staged,
+            staged.db().with_uncommitted_namespaces(staged_table)?,
+        )),
+        None => None,
+    };
     // Build per-graph QueryPolicyExecutors so f:query policies execute against
     // the correct graph. Cache executors to avoid rebuilding for every flake.
     let mut executors: HashMap<GraphId, QueryPolicyExecutor<'_>> = HashMap::new();
@@ -2506,19 +2516,13 @@ async fn enforce_modify_policy_per_flake(
             // Modify policy queries see the state *before* this transaction
             // by default; f:postState conditions read through the staged
             // overlay when one was built.
-            let mut ex = QueryPolicyExecutor::with_overlay(
-                &ledger.snapshot,
-                ledger.novelty.as_ref(),
-                ledger.t(),
-            )
-            .with_graph_id(g_id);
-            if let Some(staged) = staged_view {
+            let mut ex =
+                QueryPolicyExecutor::with_overlay(&pre_state, ledger.novelty.as_ref(), ledger.t())
+                    .with_graph_id(g_id);
+            if let Some((staged, post_snapshot)) = &post_state {
                 ex = ex
-                    .with_post_state(staged, staged.staged_t())
-                    .with_post_state_snapshot(staged.db());
-            }
-            if let Some(staged_table) = &staged_table {
-                ex = ex.with_staged_terms(staged_table);
+                    .with_post_state(*staged, staged.staged_t())
+                    .with_post_state_snapshot(post_snapshot);
             }
             ex
         });
@@ -3861,6 +3865,12 @@ impl ShaclValidationOutcome {
 ///
 /// Returns a [`ShaclValidationOutcome`] split into reject / warn buckets.
 /// The caller decides whether to propagate an error, log warnings, or both.
+///
+/// `staged_table` is the namespace table the staged flakes are encoded
+/// against: the snapshot's, plus the namespaces the write registers. Every
+/// focus node is validated through the snapshot as the write sees it
+/// ([`fluree_db_core::LedgerSnapshot::with_uncommitted_namespaces`]), so a
+/// constraint names a term the write introduces as it names any other.
 #[cfg(feature = "shacl")]
 #[allow(clippy::too_many_arguments)]
 pub async fn validate_view_with_shacl(
@@ -3871,7 +3881,7 @@ pub async fn validate_view_with_shacl(
     per_graph_policy: &HashMap<GraphId, ShaclGraphPolicy>,
     membership_g_ids: &[GraphId],
     cross_ledger: Option<fluree_db_shacl::CrossLedgerMembership<'_>>,
-    staged_terms: Option<&Arc<fluree_db_core::NamespaceTable>>,
+    staged_table: &fluree_db_core::NamespaceTable,
 ) -> Result<ShaclValidationOutcome> {
     // Fast path: no shapes or no participating graph, nothing to validate.
     if shacl_cache.is_empty() || per_graph_policy.is_empty() {
@@ -3904,7 +3914,7 @@ pub async fn validate_view_with_shacl(
         tracker,
         &enabled_graphs,
         cross_ledger,
-        staged_terms,
+        staged_table,
     )
     .await?;
 
@@ -3977,7 +3987,7 @@ async fn validate_staged_nodes(
     tracker: Option<&fluree_db_core::Tracker>,
     enabled_graphs: &HashSet<GraphId>,
     cross_ledger: Option<fluree_db_shacl::CrossLedgerMembership<'_>>,
-    staged_terms: Option<&Arc<fluree_db_core::NamespaceTable>>,
+    staged_table: &fluree_db_core::NamespaceTable,
 ) -> Result<ValidationReport> {
     use fluree_vocab::namespaces::RDF;
     use fluree_vocab::rdf_names;
@@ -4031,7 +4041,9 @@ async fn validate_staged_nodes(
         }
     }
 
-    let snapshot = view.db();
+    // The snapshot as the write sees it: every staged term decodes through it.
+    let snapshot = view.db().with_uncommitted_namespaces(staged_table)?;
+    let snapshot: &fluree_db_core::LedgerSnapshot = &snapshot;
     let mut all_results = Vec::new();
 
     for (g_id, subjects) in &subjects_by_graph {
@@ -4078,7 +4090,7 @@ async fn validate_staged_nodes(
             // SubjectsOf/ObjectsOf handling there for why hints can't be
             // reliably built from staged flakes alone.
             let report = engine
-                .validate_node(db, subject, &node_types, cross_ledger, staged_terms)
+                .validate_node(db, subject, &node_types, cross_ledger)
                 .await?;
             // Tag each result with the graph it was validated under so the
             // caller can route warn vs reject per-graph (see

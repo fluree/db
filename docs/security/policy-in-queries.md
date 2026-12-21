@@ -222,9 +222,21 @@ JSON-LD queries put policy in `opts`:
 
 ## Multi-graph queries
 
-Policies apply per-flake, regardless of which named graph the flake came from. A query that pulls from multiple `from-named` graphs sees a uniformly filtered result, unless a JSON-LD source carries a `policy` of its own (see [Several ledgers](#several-ledgers)).
+Each graph is read under the policy that governs it. With one policy configuration for the whole ledger, that is the same policy for every graph, unless a JSON-LD source carries a `policy` of its own (see [Several ledgers](#several-ledgers)).
 
-If different graphs need different policy regimes, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, use separate ledgers.
+A ledger's config can give a graph `f:policyDefaults` of its own ([Different policy per graph](../ledger-config/README.md#different-policy-per-graph)). That graph is then read under them however a query reaches it:
+
+- a view of the graph (`mydb:main#<graph>`), or `from` / `from-named` naming it
+- a `GRAPH` pattern, including one with a graph variable
+- the [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph)
+
+A request's own policy options are merged with each graph's config in turn. A graph whose config does not let the request override keeps its configured policy, and a request option that graph refuses fails the query.
+
+A policy the Rust API sets on a view directly (`GraphDb::with_policy`) is not merged with any graph's config: it governs every graph of the ledger alike, including a graph whose config gives it `f:policyDefaults` of its own.
+
+A query that can read a graph governed this way runs under a view policy as a whole, so query-time rules are refused. The explain features check the whole ledger instead of the graphs one query reads: where a policy that filters governs any graph, `EXPLAIN ANALYZE` and [derived-fact explanations](../query/datalog-rules.md#explaining-a-derived-fact) are refused, and a plain `EXPLAIN` plans without statistics, even for a query that reads only unfiltered graphs.
+
+Within one graph, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, separate ledgers stay the simplest model.
 
 ### Several ledgers
 
@@ -276,7 +288,7 @@ Commit subjects in a ledger's [`#txn-meta` graph](../query/datasets.md#ledger-na
 
 This shows each commit's `t`, time, address and parent commit, and nothing else. Who committed (`f:identity`, `f:author`), the commit message, and any metadata a transaction attached stay hidden unless a policy grants those properties too. The grant covers these properties in every graph, which matters only if your own data uses them.
 
-Don't open `#txn-meta` with an untargeted allow (`f:action f:view`, `f:allow true`, and no `f:onClass`, `f:onProperty` or `f:onSubject`). An untargeted policy applies to every flake in every graph, so it opens the whole ledger, not only its commit metadata: every subject the class grants leave out becomes visible. Only required policies still hold.
+Don't open `#txn-meta` with an untargeted allow (`f:action f:view`, `f:allow true`, and no `f:onClass`, `f:onProperty` or `f:onSubject`). An untargeted policy applies to every flake in every graph it governs, so it opens those graphs, not only the commit metadata: every subject the class grants leave out becomes visible. Only required policies still hold.
 
 ## Graph sources (Iceberg / SQL)
 

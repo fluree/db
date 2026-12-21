@@ -19,6 +19,8 @@ mod it_policy_federation;
 mod it_policy_fquery;
 #[path = "it_policy_graph_builder.rs"]
 mod it_policy_graph_builder;
+#[path = "it_policy_graph_routes.rs"]
+mod it_policy_graph_routes;
 #[path = "it_policy_identity_based.rs"]
 mod it_policy_identity_based;
 #[path = "it_policy_identity_binding.rs"]
@@ -35,6 +37,8 @@ mod it_policy_predicate_fast_lanes;
 mod it_policy_query_connection;
 #[path = "it_policy_sparql.rs"]
 mod it_policy_sparql;
+#[path = "it_policy_staged_namespace.rs"]
+mod it_policy_staged_namespace;
 #[path = "it_policy_time_travel.rs"]
 mod it_policy_time_travel;
 #[path = "it_policy_tracking.rs"]

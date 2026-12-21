@@ -203,7 +203,7 @@ fn parse_expected_result(graph: &Graph, result: &Term) -> ExpectedResult {
 fn term_pat(term: Option<&Term>) -> TermPat {
     match term {
         None => TermPat::Absent,
-        Some(Term::BlankNode(_)) => TermPat::Any,
+        Some(Term::BlankNode(_) | Term::TripleTerm(_)) => TermPat::Any,
         Some(Term::Iri(iri)) => TermPat::Json(json!({"@id": iri.to_string()})),
         Some(Term::Literal {
             value,
