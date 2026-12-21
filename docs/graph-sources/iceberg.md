@@ -1221,10 +1221,16 @@ identifies the content it holds:
   writer names them) is keyed by its path. One whose name does not is keyed by
   its path within its table (the table's `table-uuid`), so a table written
   again under the same file names is never served the old table's bytes.
+- A mapping registered by address (`R2rmlMappingInput::Address`) is read once
+  per query that resolves the source, and its compiled form is keyed by a
+  digest of those bytes, so a mapping rewritten there takes effect at the next
+  query. A mapping stored by CID is not read again.
 
 ## Schema Evolution
 
 Iceberg supports schema evolution via metadata updates. If a schema change renames/removes columns used by your R2RML mapping, update the mapping accordingly: a query reads a mapped column the table no longer has as absent (see [Schema Mismatch](#schema-mismatch)), and `fluree materialize` refuses the mapping until it is fixed.
+
+A column added by a schema-only change (`ALTER TABLE … ADD COLUMN` with no write since) is the table's: a mapping may read it, and rows written before it was added read it as absent.
 
 A time-pinned read always uses the current mapping. Columns are matched by Iceberg field id, so a column renamed since the pinned snapshot still resolves under its new name, and a column added since reads as absent, as it was at that snapshot.
 
