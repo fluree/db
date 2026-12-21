@@ -63,7 +63,7 @@ members = [
 exclude = ["testsuite-sparql", "testsuite-shacl", "testsuite-jsonld", "scripts/local/load", "fluree-sql-bridge", "fluree-prover"]
 
 [workspace.package]
-version = "5.0.2"
+version = "5.0.3"
 edition = "2021"
 license = "BUSL-1.1"
 repository = "https://github.com/fluree/db"
