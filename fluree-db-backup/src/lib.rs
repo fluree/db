@@ -20,13 +20,16 @@ pub mod cluster;
 mod collect;
 mod copy;
 mod encrypt;
+mod erasures;
 mod history;
 pub mod open;
 mod plan;
 mod progress;
 mod provider;
+mod purge;
 pub mod repo;
 pub mod restore;
+mod rewind;
 #[cfg(feature = "aws")]
 mod s3;
 pub mod store;
@@ -36,8 +39,10 @@ mod tests;
 pub use backup::{run_backup, BackupOptions, BackupReport};
 pub use cluster::{AdminClient, Cluster};
 pub use copy::CopyCounts;
-pub use repo::{Job, JobKind, Policy, RepoState, Repository};
+pub use erasures::sync_erasures;
+pub use repo::{ErasureState, Job, JobKind, Policy, RepoState, Repository};
 pub use restore::{abort_job, run_restore, GraphSourceRef, RestoreOptions, RestoreReport};
+pub use rewind::CurrentAgain;
 pub use store::{ObjectStore, StorageStore, TieredStore};
 
 use store::StoreError;

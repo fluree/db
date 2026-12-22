@@ -147,6 +147,12 @@ pub trait ObjectStore: Debug + Send + Sync {
     fn encrypted(&self) -> bool {
         false
     }
+
+    /// Whether a server over this store reads an erased commit as its
+    /// replacement, as it does over one folder of files only.
+    fn holds_erasures(&self) -> bool {
+        false
+    }
 }
 
 /// An [`ObjectStore`] over one of the storage backends (file, S3, memory).
@@ -309,6 +315,10 @@ where
             Some(provider) => provider.copy(source, &self.address(key)).await,
             None => Ok(ProviderCopy::Unsupported),
         }
+    }
+
+    fn holds_erasures(&self) -> bool {
+        self.storage.storage_method() == "file"
     }
 }
 

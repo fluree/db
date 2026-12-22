@@ -11,7 +11,8 @@
 //!   checkpoint's covered index reaches, seal first;
 //! - retention registration chunks no retained checkpoint names;
 //! - expired and unpublished checkpoints' files, and files of jobs no longer
-//!   registered.
+//!   registered;
+//! - what was permanently erased ([`crate::purge`]).
 //!
 //! Commit history in a folder still named is kept, including commits a
 //! rebase left behind.
@@ -31,11 +32,13 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::copy::ChainStore;
+use crate::copy::{candidate_keys, ChainStore};
+use crate::erasures;
 use crate::plan::{plan, BranchPlan, Plan};
+use crate::purge::{self, Purge};
 use crate::repo::{
-    checkpoint_file_key, JobKind, LeaseKeeper, Published, RepoState, Repository, CHECKPOINTS, JOBS,
-    OBJECTS, SEALS,
+    checkpoint_file_key, ErasureState, Job, JobKind, LeaseKeeper, Published, RepoState, Repository,
+    CHECKPOINTS, JOBS, OBJECTS, SEALS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{now_ms, Error, Result};
@@ -59,6 +62,9 @@ pub struct CollectReport {
     pub objects_deleted: u64,
     pub seals_deleted: u64,
     pub checkpoints_removed: Vec<String>,
+    /// Permanently erased commits whose originals no checkpoint holds any
+    /// more, and which this collection looked for.
+    pub erased_commits: usize,
     /// What a retained checkpoint names that collection could not read;
     /// what it might reach was kept.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -111,14 +117,18 @@ pub(crate) async fn finish_abandoned(repo: &Repository, holder: &str) -> Result<
     Ok(())
 }
 
-/// Collect, when something expired and no other job is registered.
+/// Collect, when something expired or was erased, and no other job is
+/// registered.
 pub(crate) async fn collect(repo: &Repository, holder: &str) -> Result<Option<CollectReport>> {
     let claimed = repo
-        .claim_job(JobKind::Collect, holder, |state, _| {
-            if state.expired.is_empty() {
+        .claim_job(JobKind::Collect, holder, |state, now| {
+            let erased = state.erasures.as_ref().is_some_and(ErasureState::unpurged);
+            if state.expired.is_empty() && !erased {
                 return Err(Error::Busy("nothing expired".to_string()));
             }
-            if state.jobs.iter().any(|j| j.kind != JobKind::Collect) {
+            let holds =
+                |j: &Job| j.kind != JobKind::Collect && (j.kind.resumes() || j.lease_live(now));
+            if state.jobs.iter().any(holds) {
                 return Err(Error::Busy("another job is registered".to_string()));
             }
             Ok(())
@@ -133,13 +143,18 @@ pub(crate) async fn collect(repo: &Repository, holder: &str) -> Result<Option<Co
         Err(e) => return Err(e),
     };
     let lease = LeaseKeeper::start(repo.clone(), job.clone());
-    let state = repo.state().await?;
-    let (report, swept) = sweep(repo, &state, &lease).await?;
-    let expired: HashSet<String> = if swept {
-        state.expired.iter().map(|c| c.id.clone()).collect()
-    } else {
-        HashSet::new()
-    };
+    let state = repo
+        .update(|state| {
+            // What is left of them stopped: one that wakes finds it lost.
+            state.jobs.retain(|j| j.kind.resumes());
+            Ok(state.clone())
+        })
+        .await?;
+    let Swept {
+        report,
+        expired,
+        purged,
+    } = sweep(repo, &state, &lease).await?;
     repo.update(|state| {
         if !state
             .jobs
@@ -149,11 +164,26 @@ pub(crate) async fn collect(repo: &Repository, holder: &str) -> Result<Option<Co
             return Err(Error::LeaseLost(job.id.clone()));
         }
         state.expired.retain(|c| !expired.contains(&c.id));
+        if let (Some(erasures), Some(_)) = (&mut state.erasures, &purged) {
+            erasures.purged.clone_from(&purged);
+        }
         state.jobs.retain(|j| j.id != job.id);
         Ok(())
     })
     .await?;
-    Ok(Some(report))
+    Ok(report)
+}
+
+/// The keys a branch's expiry schedule can be stored at.
+pub(crate) fn schedule_keys(branch: &BranchPlan) -> Vec<String> {
+    let schedule = branch.retention.as_ref().and_then(|r| r.schedule.as_ref());
+    let Some(schedule) = schedule else {
+        return Vec::new();
+    };
+    let folders = branch.chain.iter();
+    folders
+        .flat_map(|ns| candidate_keys(schedule, ns))
+        .collect()
 }
 
 /// What the retained checkpoints need.
@@ -170,19 +200,27 @@ struct Marks {
     /// unknown.
     keep_all: bool,
     unreadable: Vec<String>,
+    /// The prefixes of the indexes that may hold what was erased.
+    tainted_prefixes: BTreeSet<String>,
+    /// Expiry schedules that may, by the keys they can be stored at, and
+    /// the ones that cannot.
+    tainted_schedules: BTreeSet<String>,
+    schedules: HashSet<String>,
+}
+
+/// The prefixes a branch's index and reasoning artifacts are swept from.
+pub(crate) fn index_prefixes(branch: &BranchPlan) -> impl Iterator<Item = String> + '_ {
+    let reasoning = branch.reasoning.iter();
+    let reasoning = reasoning.map(|(id, _)| branch.chain[0].reasoning_index(id));
+    let folders = branch.chain.iter().cloned().chain(reasoning);
+    folders.flat_map(|ns| swept_prefixes(&ns))
 }
 
 impl Marks {
     /// Keep every index and reasoning artifact `branch` could reach.
     fn keep_indexes(&mut self, branch: &BranchPlan, why: String) {
         self.unreadable.push(why);
-        for ns in &branch.chain {
-            self.kept_prefixes.extend(swept_prefixes(ns));
-        }
-        for (index_id, _) in &branch.reasoning {
-            self.kept_prefixes
-                .extend(swept_prefixes(&branch.chain[0].reasoning_index(index_id)));
-        }
+        self.kept_prefixes.extend(index_prefixes(branch));
     }
 
     /// The store keys of what `area` holds under each prefix and nothing
@@ -281,28 +319,40 @@ impl Covered {
     }
 }
 
-async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
+/// The plans of every retained checkpoint, or why one cannot be read.
+async fn retained(repo: &Repository, state: &RepoState) -> Result<Vec<LoadedPlan>> {
+    // A pinned checkpoint never expires, so the state lists it too.
+    let loaded = stream::iter(state.checkpoints.iter().cloned()).map(|published| async move {
+        match load_plan(repo, &published).await {
+            Ok(plan) => Ok((published, Ok(plan))),
+            Err(e) if unreadable(&e) => Ok((published, Err(e.to_string()))),
+            Err(e) => Err(e),
+        }
+    });
+    loaded.buffered(CHECKPOINTS_READ).try_collect().await
+}
+
+type LoadedPlan = (Published, std::result::Result<Plan, String>);
+
+/// What the checkpoints of `plans` need, but for the indexes `purge` is to
+/// delete.
+async fn mark(repo: &Repository, plans: &[LoadedPlan], purge: Option<&Purge>) -> Result<Marks> {
     let mut marks = Marks::default();
     // Checkpoints share most indexes. One is walked once for each folder
     // it is looked up from.
     let mut indexes: HashMap<(ContentId, String), Covered> = HashMap::new();
-    // A pinned checkpoint never expires, so the state lists it too.
-    let mut loaded = stream::iter(&state.checkpoints)
-        .map(|published| async move {
-            let plan = load_plan(repo, published).await;
-            (published, plan, repo.manifest(published).await)
-        })
+    let mut loaded = stream::iter(plans)
+        .map(|(published, plan)| async move { (published, plan, repo.manifest(published).await) })
         .buffered(CHECKPOINTS_READ);
     while let Some((published, plan, manifest)) = loaded.next().await {
         let id = &published.id;
         let plan = match plan {
             Ok(plan) => plan,
-            Err(e) if unreadable(&e) => {
+            Err(e) => {
                 marks.keep_all = true;
                 marks.unreadable.push(format!("checkpoint {id}: {e}"));
                 continue;
             }
-            Err(e) => return Err(e),
         };
         let manifest = match manifest {
             Ok(manifest) => Ok(manifest),
@@ -316,6 +366,15 @@ async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
             if let Some(retention) = &branch.retention {
                 marks.chunks.extend(retention.chunks.iter().cloned());
             }
+            if purge.is_some_and(|purge| purge.erasures.taints(plan, branch)) {
+                marks.tainted_prefixes.extend(index_prefixes(branch));
+                marks.tainted_schedules.extend(schedule_keys(branch));
+                continue;
+            }
+            let schedule = branch.retention.as_ref().and_then(|r| r.schedule.as_ref());
+            marks
+                .schedules
+                .extend(schedule.map(ContentId::address_digest));
             let coverage = match &manifest {
                 Ok(manifest) => manifest.coverage(branch),
                 Err(why) => Err(why.clone()),
@@ -423,30 +482,83 @@ fn in_kept_folder(key: &str, prefix: &str, kept: &BTreeSet<String>) -> bool {
     })
 }
 
-/// Delete what no retained checkpoint needs. Returns whether the expired
-/// checkpoints were looked at; when not, they stay listed for a later
-/// collection.
-async fn sweep(
-    repo: &Repository,
-    state: &RepoState,
-    lease: &LeaseKeeper,
-) -> Result<(CollectReport, bool)> {
+/// What a sweep came to.
+#[derive(Debug, Default)]
+struct Swept {
+    /// `None` when there was nothing to do yet: the deployment has not
+    /// purged what the repository is to delete.
+    report: Option<CollectReport>,
+    /// The expired checkpoints it looked at. The others stay listed for a
+    /// later collection.
+    expired: HashSet<String>,
+    /// [`ErasureState::known`] as it was, once nothing erased is left.
+    purged: Option<String>,
+}
+
+/// Delete what no retained checkpoint needs, and what was erased.
+async fn sweep(repo: &Repository, state: &RepoState, lease: &LeaseKeeper) -> Result<Swept> {
     let store = repo.store();
     let objects = Area::new(Arc::clone(store), OBJECTS);
     let seals = Area::new(Arc::clone(store), SEALS);
-    let marks = mark(repo, state).await?;
+    let retained = retained(repo, state).await?;
+    let plans: Vec<&Plan> = retained
+        .iter()
+        .filter_map(|(_, p)| p.as_ref().ok())
+        .collect();
+    let erased = state.erasures.as_ref().is_some_and(ErasureState::unpurged);
+    let purge = if erased && plans.len() == retained.len() {
+        purge::prepare(repo, &plans)
+            .await
+            .map_err(erasures::failure)?
+    } else {
+        None
+    };
+    let idle = purge.as_ref().is_none_or(|purge| purge.placed.is_empty());
+    if idle && state.expired.is_empty() && plans.len() == retained.len() {
+        let report = purge.map(|purge| CollectReport {
+            unreadable: purge.unverified,
+            ..CollectReport::default()
+        });
+        return Ok(Swept {
+            report,
+            ..Swept::default()
+        });
+    }
+    let marks = mark(repo, &retained, purge.as_ref()).await?;
     let mut report = CollectReport {
         unreadable: marks.unreadable.clone(),
         ..CollectReport::default()
     };
     if marks.keep_all {
         tracing::warn!(unreadable = ?report.unreadable, "collection deleted nothing");
-        return Ok((report, false));
+        return Ok(Swept {
+            report: Some(report),
+            ..Swept::default()
+        });
+    }
+    let mut purged = None;
+    let mut doomed = Vec::new();
+    if let Some(purge) = &purge {
+        report.unreadable.extend(purge.unverified.iter().cloned());
+        report.erased_commits = purge.placed.len();
+        purge.record(repo).await?;
+        let schedules = marks.tainted_schedules.iter();
+        let schedules = schedules.filter(|key| !marks.schedules.contains(stem(key)));
+        doomed.extend(
+            purge
+                .doomed
+                .iter()
+                .chain(schedules)
+                .map(|key| objects.key(key)),
+        );
+        if marks.tainted_prefixes.is_disjoint(&marks.kept_prefixes) {
+            purged.clone_from(&purge.name);
+        }
     }
 
     // Folders the expired checkpoints named.
     let mut folders: BTreeSet<String> = BTreeSet::new();
-    let mut prefixes: BTreeSet<String> = BTreeSet::new();
+    let mut prefixes: BTreeSet<String> = marks.tainted_prefixes.clone();
     let mut loaded = stream::iter(&state.expired)
         .map(|expired| async move { (expired, load_plan(repo, expired).await) })
         .buffered(CHECKPOINTS_READ);
@@ -491,6 +603,7 @@ async fn sweep(
     let dead_objects = marks.dead(&objects, &swept).await?;
     report.seals_deleted = delete(store, lease, dead_seals).await?;
     report.objects_deleted = delete(store, lease, dead_objects).await?;
+    report.objects_deleted += delete(store, lease, doomed).await?;
 
     let published: HashSet<&str> = state
         .checkpoints
@@ -527,7 +640,11 @@ async fn sweep(
     });
     files.extend(records);
     delete(store, lease, files).await?;
-    Ok((report, true))
+    Ok(Swept {
+        report: Some(report),
+        expired: state.expired.iter().map(|c| c.id.clone()).collect(),
+        purged,
+    })
 }
 
 /// Delete `keys`, confirming the lease before each request's worth.
@@ -599,6 +716,34 @@ mod tests {
             ["y", "a", "b"],
             "a still restores the moment before b"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sync_that_stopped_holds_up_no_collection_and_writes_nothing_after() {
+        let repo = Repository::init(memory(), Policy { keep_days: Some(0) })
+            .await
+            .unwrap();
+        let admit = |_: &RepoState, _: i64| Ok(());
+        let (sync, _) = repo.claim_job(JobKind::Sync, "run-a", admit).await.unwrap();
+        let sync = LeaseKeeper::start(repo.clone(), sync);
+        repo.update(|state| {
+            state.expired.push(published("gone", 0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(collect(&repo, "run-b").await.unwrap().is_none(), "it runs");
+        repo.update(|state| {
+            state.jobs[0].lease_until_ms = 0;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(collect(&repo, "run-b").await.unwrap().is_some());
+        sync.forget_confirmation();
+        let written = sync.confirm().await;
+        assert!(matches!(written, Err(Error::LeaseLost(_))), "{written:?}");
+        assert!(repo.state().await.unwrap().jobs.is_empty());
     }
 
     #[tokio::test]

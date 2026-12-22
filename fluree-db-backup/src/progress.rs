@@ -120,6 +120,15 @@ impl<'a> Recorder<'a> {
         self.copied.lock().unwrap().objects.contains(key)
     }
 
+    /// Take the objects at `keys` not to have been copied. The records still
+    /// name them, so a later run of the job has to forget them again.
+    pub fn forget<'k>(&self, keys: impl IntoIterator<Item = &'k String>) {
+        let mut copied = self.copied.lock().unwrap();
+        for key in keys {
+            copied.objects.remove(key.as_str());
+        }
+    }
+
     /// Record a commit written after its transaction.
     pub async fn copied_commit(&self, key: Arc<str>, parents: Vec<ContentId>) -> Result<()> {
         let due = {

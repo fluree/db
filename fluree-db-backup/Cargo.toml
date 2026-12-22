@@ -42,6 +42,8 @@ ulid = { workspace = true }
 [dev-dependencies]
 axum = { workspace = true }
 fluree-db-consensus = { path = "../fluree-db-consensus", features = ["raft"] }
+# Erasures proved without a zkVM.
+fluree-db-erasure = { path = "../fluree-db-erasure", features = ["testing"] }
 fluree-db-server = { path = "../fluree-db-server", default-features = false, features = ["native", "credential", "raft"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

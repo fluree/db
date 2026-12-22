@@ -9,23 +9,29 @@
 //!
 //! A branch the checkpoint describes as the newest published one did costs
 //! nothing: its entry is carried over.
+//!
+//! Each run also brings the deployment's erasures up to date
+//! ([`crate::erasures`]). Until the deployment has purged an erasure from a
+//! branch's index, the index is left out: it may hold what was erased.
 
+use fluree_db_api::retention::erasure::ErasedCommit;
 use fluree_db_consensus::raft::checkpoint::{checkpoint_digest, NameServiceCheckpoint};
 use fluree_db_core::ContentId;
 use futures::stream::{self, StreamExt, TryStreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::collect::{self, CollectReport};
 use crate::copy::{gather, Copier, CopyCounts, CopyError, CopyResult, IndexOutcome};
+use crate::erasures::{self, Erasures};
 use crate::history::Head;
 use crate::plan::{by_ledger, plan, BranchPlan, GraphSourcePlan, Plan};
 use crate::progress::{Recorder, SEGMENT};
 use crate::repo::{
     checkpoint_file_key, job_key, progress_prefix, seal_key, BranchEntry, CheckpointRef, Coverage,
-    GraphSourceEntry, JobKind, JobRecord, LeaseKeeper, Manifest, Published, Repository, Source,
-    FORMAT, OBJECTS, SEALS,
+    GraphSourceEntry, JobKind, JobRecord, LeaseKeeper, Manifest, Published, RepoState, Repository,
+    Source, FORMAT, OBJECTS, SEALS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{keep_encrypted, now_ms, Cluster, Error, Result};
@@ -131,7 +137,7 @@ pub async fn run_backup(
         // A store that failed may work on the next run, which resumes.
         Err(e @ (Error::Store(_) | Error::LeaseLost(_))) => return Err(e),
         Err(e) => {
-            repo.finish_job(lease.job()).await?;
+            repo.finish_job(lease.job(), |_| ()).await?;
             return Err(e);
         }
     }
@@ -227,7 +233,12 @@ async fn run(
                     let plan = plan(&checkpoint)?;
                     report.branches = plan.branches.len();
                     report.not_copied = plan.not_copied;
-                    repo.finish_job(&job).await?;
+                    let started = now_ms();
+                    let known = erasures::sync(&copier.src, &copier.dst, &[], lease).await;
+                    let known = known.map_err(erasures::failure)?;
+                    repo.store().sync().await?;
+                    repo.finish_job(&job, |state| state.synced(started, &known))
+                        .await?;
                     return Ok(());
                 }
                 let source = Source::Raft {
@@ -254,7 +265,12 @@ async fn run(
         let checkpoint = parse(&bytes)?;
         let plan = plan(&checkpoint)?;
 
-        let copied = copy_checkpoint(&plan, &previous, &copier, lease).await;
+        // After the checkpoint, so what was erased of it by then is here.
+        let synced_at_ms = now_ms();
+        let copied = match follow_erasures(&plan, &mut copier, lease).await {
+            Ok(()) => copy_checkpoint(&plan, &previous, &copier, lease).await,
+            Err(e) => Err(e),
+        };
         // Whatever ended the copy, the next one starts from what it did.
         let recorded = copier.recorder.flush().await;
         // Publishing runs to its end once begun, so it is not begun late.
@@ -267,7 +283,11 @@ async fn run(
                 report.not_copied = plan.not_copied.clone();
                 report.uncovered = copied.uncovered.clone();
                 recorded?;
-                publish(repo, lease, &checkpoint_ref, &plan, copied).await?;
+                let known = &copier.erasures.records;
+                publish(repo, lease, &checkpoint_ref, &plan, copied, |state| {
+                    state.synced(synced_at_ms, known);
+                })
+                .await?;
                 report.published = Some(checkpoint_ref);
                 return Ok(());
             }
@@ -312,14 +332,42 @@ struct Copied {
     uncovered: Vec<(String, String)>,
 }
 
+/// Bring the repository's erasures up to date, for the copy to follow.
+async fn follow_erasures(
+    plan: &Plan,
+    copier: &mut Copier<'_>,
+    lease: &LeaseKeeper,
+) -> CopyResult<()> {
+    let known = erasures::sync(&copier.src, &copier.dst, &plan.activations, lease).await?;
+    let unplaced: Vec<ErasedCommit> = known
+        .chains()
+        .filter(|chain| !chain.locations_known)
+        .cloned()
+        .collect();
+    copier.erasures = Erasures::new(known);
+    copier
+        .erasures
+        .locate(&copier.src, &unplaced, &plan.branches)
+        .await
+}
+
 async fn copy_checkpoint(
     plan: &Plan,
     previous: &Previous<'_>,
     copier: &Copier<'_>,
     lease: &LeaseKeeper,
 ) -> CopyResult<Copied> {
-    let (unchanged, changed): (Vec<&BranchPlan>, Vec<&BranchPlan>) =
-        plan.branches.iter().partition(|b| previous.holds(b));
+    let tainted: HashSet<&str> = plan
+        .branches
+        .iter()
+        .filter(|branch| copier.erasures.taints(plan, branch))
+        .map(|branch| branch.key.as_str())
+        .collect();
+    let tainted = &tainted;
+    let (unchanged, changed): (Vec<&BranchPlan>, Vec<&BranchPlan>) = plan
+        .branches
+        .iter()
+        .partition(|b| previous.holds(b) && !tainted.contains(b.key.as_str()));
 
     // Indexes first: the live system releases superseded ones.
     let mut copied = Copied::default();
@@ -328,7 +376,11 @@ async fn copy_checkpoint(
         let mut copied = Vec::new();
         for branch in branches {
             lease.confirm().await?;
-            let indexes = copy_indexes(branch, previous, copier).await?;
+            let indexes = if tainted.contains(branch.key.as_str()) {
+                Indexes::left_out(branch, previous)
+            } else {
+                copy_indexes(branch, previous, copier).await?
+            };
             copied.push((branch.key.as_str(), indexes));
         }
         Ok(copied)
@@ -350,24 +402,17 @@ async fn copy_checkpoint(
             gained: branch.t - previous.t_of(branch),
         })
         .collect();
-    let unsealed = copier.copy_history(&heads).await?;
-    copied
-        .seal
-        .extend(unsealed.into_values().map(|key| key.to_string()));
+    let history = copier.copy_history(&heads).await?;
+    let unsealed = history.heads.into_values();
+    copied.seal.extend(unsealed.map(|key| key.to_string()));
 
     gather(&ledgers, LEDGERS, |branches| async move {
         lease.confirm().await?;
         for branch in branches {
-            copier.copy_settings(branch).await?;
+            let schedule = !tainted.contains(branch.key.as_str());
+            copier.copy_settings(branch, schedule).await?;
         }
         Ok(())
-    })
-    .await?;
-    gather(&unchanged, LEDGERS, |branch| async move {
-        match branch.retention.as_ref().and_then(|r| r.lineage.as_ref()) {
-            Some(lineage) => copier.copy_journal(lineage).await,
-            None => Ok(()),
-        }
     })
     .await?;
     for branch in unchanged {
@@ -392,6 +437,21 @@ struct Indexes {
     coverage: Coverage,
     /// Why the index was not copied, when it was not.
     uncovered: Option<String>,
+}
+
+impl Indexes {
+    /// Of a branch whose indexes may hold what an erasure removed.
+    fn left_out(branch: &BranchPlan, previous: &Previous<'_>) -> Self {
+        let why = "an erasure has reached it and is not yet purged from its index";
+        Self {
+            uncovered: branch.index.as_ref().map(|_| why.to_string()),
+            coverage: Coverage {
+                base: previous.index_of(branch).map(|(base, _)| base.to_string()),
+                ..Coverage::default()
+            },
+            ..Self::default()
+        }
+    }
 }
 
 async fn copy_indexes(
@@ -494,7 +554,8 @@ impl<'a> Previous<'a> {
     }
 }
 
-/// Seal what the run copied, write its manifest, and list the checkpoint.
+/// Seal what the run copied, write its manifest, and list the checkpoint,
+/// making `change` to the state with it.
 /// Each write waits on the lease, so a run that was taken over writes
 /// nothing more.
 async fn publish(
@@ -503,6 +564,7 @@ async fn publish(
     checkpoint: &CheckpointRef,
     plan: &Plan,
     copied: Copied,
+    change: impl Fn(&mut RepoState),
 ) -> Result<()> {
     let job = lease.job();
     stream::iter(&copied.seal)
@@ -528,6 +590,7 @@ async fn publish(
     };
     repo.update(|state| {
         state.check_held(job)?;
+        change(state);
         state.jobs.retain(|j| j.id != job.id);
         if !state.checkpoints.iter().any(|c| c.id == published.id) {
             state.checkpoints.push(published.clone());
@@ -627,6 +690,7 @@ mod tests {
             &checkpoint_ref,
             &plan(&checkpoint).unwrap(),
             copied,
+            |_| (),
         )
         .await;
         assert!(

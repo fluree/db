@@ -19,6 +19,7 @@
 use crate::plan::BranchPlan;
 use crate::store::ObjectStore;
 use crate::{now_ms, Error, Result};
+use fluree_db_api::retention::erasure::{records::ErasureRecords, ErasedCommit, Verifier};
 use fluree_db_consensus::raft::checkpoint::checkpoint_digest;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -79,9 +80,57 @@ pub struct RepoState {
     /// looked at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expired: Vec<Published>,
+    /// `None` until a run has looked for erasures and removals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasures: Option<ErasureState>,
+}
+
+/// How far the repository follows the deployment's erasures and removals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErasureState {
+    /// Everything the deployment erased or removed before this is known
+    /// here, and applied to every restore.
+    pub synced_at_ms: i64,
+    /// Erased commits known here.
+    pub commits: usize,
+    /// Names every erasure known here; `None` when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    /// What `known` was when nothing was left here to delete of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purged: Option<String>,
+}
+
+/// A name for every chain `records` holds, wherever their originals are.
+/// `None` when there is none.
+pub(crate) fn name_of(records: &ErasureRecords) -> Option<String> {
+    let mut chains: Vec<String> = records.chains().map(ErasedCommit::digest).collect();
+    chains.sort();
+    (!chains.is_empty()).then(|| hex::encode(Sha256::digest(chains.join("\n"))))
+}
+
+impl ErasureState {
+    /// Whether the repository may still hold something erased.
+    pub(crate) fn unpurged(&self) -> bool {
+        self.known != self.purged
+    }
 }
 
 impl RepoState {
+    /// Record the erasures a run brought here, looked for at `synced_at_ms`.
+    pub(crate) fn synced(&mut self, synced_at_ms: i64, records: &ErasureRecords) {
+        let before = self.erasures.take();
+        self.erasures = Some(ErasureState {
+            synced_at_ms: before
+                .as_ref()
+                .map_or(synced_at_ms, |b| b.synced_at_ms.max(synced_at_ms)),
+            commits: records.len(),
+            known: name_of(records),
+            purged: before.and_then(|b| b.purged),
+        });
+    }
+
     /// Fails unless `job` is registered and still held by its holder.
     pub(crate) fn check_held(&self, job: &Job) -> Result<()> {
         if self
@@ -149,6 +198,17 @@ pub enum JobKind {
     Backup,
     Restore,
     Collect,
+    /// Bringing the erasures up to date between backups.
+    Sync,
+}
+
+impl JobKind {
+    /// Whether a job of this kind, left by a run that stopped, is finished
+    /// by whichever run comes next. A sync is not: it has nothing to
+    /// resume.
+    pub(crate) fn resumes(self) -> bool {
+        !matches!(self, Self::Sync)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,6 +389,11 @@ pub(crate) fn progress_prefix(job: &str) -> String {
     format!("{JOBS}{job}/progress/")
 }
 
+/// The checkpoint file a restore job last gave its cluster to install.
+pub(crate) fn install_key(job: &str) -> String {
+    format!("{JOBS}{job}/install.json")
+}
+
 /// Where a restore job records what it copied into the store marked `store`.
 pub(crate) fn progress_into(job: &str, store: &str) -> String {
     format!("{}{store}/", progress_prefix(job))
@@ -346,6 +411,8 @@ pub(crate) fn seal_key(live_key: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Repository {
     store: Arc<dyn ObjectStore>,
+    /// Checks the proofs of an erasure before its originals are deleted.
+    verifier: Arc<Verifier>,
 }
 
 impl Repository {
@@ -359,16 +426,35 @@ impl Repository {
             pins: Vec::new(),
             jobs: Vec::new(),
             expired: Vec::new(),
+            erasures: None,
         };
         if !store.replace(STATE_KEY, None, to_json(&state)).await? {
             return Err(Error::AlreadyInitialized);
         }
-        Ok(Self { store })
+        Ok(Self::over(store))
+    }
+
+    fn over(store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            store,
+            verifier: Arc::default(),
+        }
+    }
+
+    /// Check proofs with `verifier` in place of this release's, for tests
+    /// that prove without a prover.
+    #[doc(hidden)]
+    pub fn with_verifier(self, verifier: Arc<Verifier>) -> Self {
+        Self { verifier, ..self }
+    }
+
+    pub(crate) fn verifier(&self) -> &Arc<Verifier> {
+        &self.verifier
     }
 
     /// Open the repository at `store`.
     pub async fn open(store: Arc<dyn ObjectStore>) -> Result<Self> {
-        let repo = Self { store };
+        let repo = Self::over(store);
         repo.state().await?;
         Ok(repo)
     }
@@ -599,10 +685,15 @@ impl Repository {
     }
 
     /// Remove `job`'s registration, its pins, its record and its progress,
-    /// failing if another run took it over.
-    pub(crate) async fn finish_job(&self, job: &Job) -> Result<()> {
+    /// failing if another run took it over, and make `change` with it.
+    pub(crate) async fn finish_job(
+        &self,
+        job: &Job,
+        change: impl Fn(&mut RepoState),
+    ) -> Result<()> {
         self.update(|state| {
             state.check_held(job)?;
+            change(state);
             state.jobs.retain(|j| j.id != job.id);
             state.pins.retain(|p| p.job != job.id);
             Ok(())
@@ -878,7 +969,7 @@ mod tests {
         assert_eq!(second.id, first.id, "the same job continues");
         assert!(matches!(repo.renew(&first).await, Err(Error::LeaseLost(_))));
         repo.renew(&second).await.unwrap();
-        repo.finish_job(&second).await.unwrap();
+        repo.finish_job(&second, |_| ()).await.unwrap();
         assert!(repo.state().await.unwrap().jobs.is_empty());
     }
 
@@ -920,7 +1011,7 @@ mod tests {
             Err(Error::LeaseLost(_))
         ));
         assert!(matches!(
-            repo.finish_job(&stale).await,
+            repo.finish_job(&stale, |_| ()).await,
             Err(Error::LeaseLost(_))
         ));
         let state = repo.state().await.unwrap();

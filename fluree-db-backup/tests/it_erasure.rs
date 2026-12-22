@@ -1,0 +1,698 @@
+//! Permanent erasures through a backup and a restore, over Raft clusters
+//! that prove them with fake receipts.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fluree_db_api::retention::erasure::{ErasureConfig, ErasureJob, ErasureRequest, Verifier};
+use fluree_db_api::retention::{FactSelector, RemovalRequest};
+use fluree_db_api::{DropMode, Fluree, FlureeBuilder, NameServiceMode, ReindexOptions};
+use fluree_db_backup::open::{file_store, Access};
+use fluree_db_backup::{
+    run_backup, run_restore, sync_erasures, BackupOptions, BackupReport, Cluster, Error,
+    ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
+};
+use fluree_db_consensus::raft::checkpoint::{self, RestoreAbort};
+use fluree_db_consensus::raft::embedded::{EmbeddedRaftConfig, EmbeddedRaftNode};
+use fluree_db_consensus::raft::integration::{RaftBootstrapConfig, RaftIntegration};
+use fluree_db_consensus::raft::ClusterNode;
+use fluree_db_consensus::retention::CommitterRetentionWriter;
+use fluree_db_consensus::{Command, TransactionBody, TransactionRequest};
+use fluree_db_erasure::testing::NativeProver;
+use fluree_db_nameservice::NameServicePublisher;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+const LEDGER: &str = "bk:main";
+const SECRET: &str = "a@secret.example";
+
+async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    for _ in 0..1000 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// A cluster of one member over its own storage.
+struct Deployment {
+    data: TempDir,
+    integration: Arc<RaftIntegration>,
+    fluree: Arc<Fluree>,
+    node: EmbeddedRaftNode,
+    _raft: TempDir,
+}
+
+fn verifier() -> Arc<Verifier> {
+    Arc::new(Verifier::accepting_dev_receipts())
+}
+
+impl Deployment {
+    async fn start() -> Self {
+        Self::over(TempDir::new().unwrap()).await
+    }
+
+    async fn over(data: TempDir) -> Self {
+        let raft = TempDir::new().unwrap();
+        let config = RaftBootstrapConfig::new(1, raft.path());
+        let integration = Arc::new(RaftIntegration::bootstrap(config).await.unwrap());
+        let app = axum::Router::new()
+            .nest("/raft/nameservice", integration.raft_rpc_router())
+            .nest("/cluster/nameservice", integration.cluster_admin_router());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let ns: Arc<dyn NameServicePublisher> = integration.nameservice();
+        let fluree = FlureeBuilder::file(data.path().to_string_lossy())
+            .with_event_bus(Arc::clone(&integration.event_bus))
+            .with_storage_wal_owner("node-1".to_string())
+            .with_erasure(ErasureConfig {
+                prover: Arc::new(NativeProver::default()),
+                verifier: verifier(),
+                retry_ms: 10,
+            })
+            .build_client_with_nameservice(NameServiceMode::ReadWrite(ns))
+            .await
+            .unwrap();
+        let fluree = Arc::new(fluree);
+        let node = EmbeddedRaftNode::attach(
+            Arc::clone(&integration),
+            Arc::clone(&fluree),
+            EmbeddedRaftConfig::for_engine(&fluree),
+        )
+        .await;
+        let address = ClusterNode::new(
+            format!("http://127.0.0.1:{port}/raft/nameservice"),
+            format!("http://127.0.0.1:{port}"),
+        );
+        let members = BTreeMap::from([(1, address)]);
+        integration.raft.initialize(members).await.unwrap();
+        eventually("a leader", async || {
+            integration.raft.current_leader().await == Some(1)
+        })
+        .await;
+        Self {
+            data,
+            integration,
+            fluree,
+            node,
+            _raft: raft,
+        }
+    }
+
+    async fn insert(&self, ledger_id: &str, body: Value) {
+        self.transact(ledger_id, TransactionBody::JsonLdInsert(body))
+            .await;
+    }
+
+    async fn transact(&self, ledger_id: &str, body: TransactionBody) {
+        let mut txn_opts = fluree_db_api::TxnOpts::default();
+        txn_opts.store_raw_txn = Some(true);
+        let request = TransactionRequest {
+            idempotency_key: None,
+            ledger_id: ledger_id.into(),
+            body,
+            txn_opts,
+            commit_opts: Default::default(),
+            tracking: None,
+            governance: Default::default(),
+        };
+        self.node.committer.transact(request).await.unwrap();
+    }
+
+    fn writer(&self) -> CommitterRetentionWriter {
+        CommitterRetentionWriter::new(Arc::new(std::sync::OnceLock::from(Arc::clone(
+            &self.node.committer,
+        ))))
+    }
+
+    /// Erase alice's email, and publish the erasure.
+    async fn erase(&self) {
+        self.erase_email("alice", SECRET).await;
+    }
+
+    async fn erase_email(&self, subject: &str, value: &str) {
+        let request = ErasureRequest {
+            matching: vec![email_of(subject, value)],
+            ..Default::default()
+        };
+        self.fluree
+            .erase_occurrences_with(&self.writer(), LEDGER, request, None)
+            .await
+            .unwrap();
+        eventually("the erasure to be published", async || {
+            let _ = self.fluree.run_erasure_pass(LEDGER).await;
+            let published = self.job().await.effective_ms().is_some();
+            if !published {
+                let _ = self.fluree.reindex(LEDGER, ReindexOptions::default()).await;
+            }
+            published
+        })
+        .await;
+    }
+
+    /// Purge the erasure from the deployment's storage: past the records of
+    /// its request, which are kept an hour, in a few passes.
+    async fn purge(&self) {
+        let evict = Command::EvictIdempotency {
+            cutoff_millis: now_ms() as u64 + 1,
+            marker_cutoff_millis: now_ms() as u64 + 1,
+        };
+        self.integration.raft.client_write(evict).await.unwrap();
+        for _ in 0..180 {
+            let report = self.fluree.run_purge_pass(LEDGER, Duration::ZERO).await;
+            let report = report.unwrap();
+            assert!(report.blocked.is_none(), "{report:?}");
+            if self.job().await.storage_purged() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("the erasure was not purged");
+    }
+
+    async fn job(&self) -> ErasureJob {
+        let status = self.fluree.retention_status(LEDGER).await.unwrap();
+        status.registration.unwrap().erasures.pop().unwrap()
+    }
+
+    async fn emails(&self, subject: &str) -> Vec<Value> {
+        self.emails_at(LEDGER, subject).await.unwrap()
+    }
+
+    async fn emails_at(&self, from: &str, subject: &str) -> Result<Vec<Value>, String> {
+        let query = json!({
+            "@context": {"ex": "http://example.org/"},
+            "from": from,
+            "select": "?o",
+            "where": {"@id": format!("ex:{subject}"), "ex:email": "?o"}
+        });
+        let rows = self.fluree.query_connection(&query).await;
+        let rows = rows.map_err(|e| e.to_string())?;
+        let ledger = self.fluree.ledger(LEDGER).await.unwrap();
+        let rows = rows.to_jsonld(&ledger.snapshot).unwrap();
+        Ok(rows.as_array().cloned().unwrap_or_default())
+    }
+
+    async fn t(&self) -> i64 {
+        self.fluree.ledger(LEDGER).await.unwrap().t()
+    }
+
+    fn live(&self) -> Arc<dyn ObjectStore> {
+        file_store(self.data.path().to_str().unwrap(), Access::ReadLive)
+    }
+
+    fn target(&self) -> Arc<dyn ObjectStore> {
+        file_store(self.data.path().to_str().unwrap(), Access::Write)
+    }
+
+    async fn backed_up(&self, repo: &Repository) -> BackupReport {
+        run_backup(self.live(), repo, self, &BackupOptions::default())
+            .await
+            .unwrap()
+    }
+
+    async fn restored(&self, repo: &Repository, id: Option<String>) -> RestoreReport {
+        let options = RestoreOptions {
+            checkpoint: id,
+            ..RestoreOptions::default()
+        };
+        run_restore(repo, self.target(), self, &options)
+            .await
+            .unwrap()
+    }
+}
+
+#[async_trait]
+impl Cluster for Deployment {
+    async fn checkpoint(&self) -> fluree_db_backup::Result<Vec<u8>> {
+        let taken = checkpoint::capture(&self.integration.shared_state).await;
+        Ok(taken.unwrap().to_json())
+    }
+
+    async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {
+        checkpoint::install(&self.integration.raft, operation, file)
+            .await
+            .map_err(|e| Error::Cluster(e.to_string()))
+    }
+
+    async fn abort_restore(&self, operation: &str) -> fluree_db_backup::Result<RestoreAbort> {
+        checkpoint::abort(&self.integration.raft, operation)
+            .await
+            .map_err(|e| Error::Cluster(e.to_string()))
+    }
+}
+
+fn email_of(subject: &str, value: &str) -> FactSelector {
+    FactSelector {
+        subject: format!("http://example.org/{subject}"),
+        predicate: "http://example.org/email".into(),
+        graph: None,
+        object: Some(json!(value)),
+    }
+}
+
+fn emails() -> Value {
+    json!({"@context": {"ex": "http://example.org/"}, "@graph": [
+        {"@id": "ex:alice", "ex:email": SECRET, "ex:name": "Alice"},
+        {"@id": "ex:bob", "ex:email": "b@kept.example"}
+    ]})
+}
+
+/// A deployment whose ledger holds alice's email and bob's, indexed.
+async fn with_emails() -> Deployment {
+    let deployment = Deployment::start().await;
+    deployment.fluree.create_ledger("bk").await.unwrap();
+    let context = json!({"ex": "http://example.org/"});
+    deployment.insert(LEDGER, emails()).await;
+    deployment
+        .fluree
+        .reindex(LEDGER, ReindexOptions::default())
+        .await
+        .unwrap();
+    deployment
+        .insert(
+            LEDGER,
+            json!({"@context": context, "@id": "ex:carol", "ex:email": "c@kept.example"}),
+        )
+        .await;
+    deployment
+}
+
+struct Repo {
+    dir: TempDir,
+    repo: Repository,
+}
+
+async fn repository() -> Repo {
+    let dir = TempDir::new().unwrap();
+    let store = file_store(dir.path().to_str().unwrap(), Access::Write);
+    let repo = Repository::init(store, Policy { keep_days: None })
+        .await
+        .unwrap()
+        .with_verifier(verifier());
+    Repo { dir, repo }
+}
+
+/// The files under `root` holding the erased value as it is.
+fn files_holding(root: &Path) -> Vec<PathBuf> {
+    files_with(root, SECRET)
+}
+
+fn files_with(root: &Path, value: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut next = vec![root.to_path_buf()];
+    while let Some(dir) = next.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                next.push(path);
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            if bytes.windows(value.len()).any(|w| w == value.as_bytes()) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// `deployment` serves the ledger as if alice's email had never been there,
+/// but refuses the history it is missing from.
+async fn assert_erased(deployment: &Deployment) {
+    assert_eq!(files_holding(deployment.data.path()), Vec::<PathBuf>::new());
+    for _ in 0..2 {
+        assert_eq!(deployment.emails("alice").await, Vec::<Value>::new());
+        assert_eq!(deployment.emails("bob").await, [json!("b@kept.example")]);
+        assert_eq!(deployment.emails("carol").await, [json!("c@kept.example")]);
+        // And from an index of its own.
+        deployment
+            .fluree
+            .reindex(LEDGER, ReindexOptions::default())
+            .await
+            .unwrap();
+    }
+    let past = deployment.emails_at("bk:main@t:1", "alice").await;
+    assert!(past.is_err(), "history without the email: {past:?}");
+    let context = json!({"ex": "http://example.org/"});
+    let dave = json!({"@context": context, "@id": "ex:dave", "ex:email": "d@kept.example"});
+    deployment.insert(LEDGER, dave).await;
+    assert_eq!(deployment.emails("dave").await, [json!("d@kept.example")]);
+}
+
+/// An erasure made after a checkpoint, once synced, is applied to a restore
+/// of that checkpoint: the value is current there, in its commits, its
+/// transactions and its index, and none of them arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_synced_erasure_is_applied_to_an_older_checkpoint() {
+    let source = with_emails().await;
+    let Repo { repo, .. } = &repository().await;
+    let backup = source.backed_up(repo).await;
+    assert!(backup.uncovered.is_empty(), "{:?}", backup.uncovered);
+    assert_eq!(source.emails("alice").await, [json!(SECRET)]);
+    source.erase().await;
+    let synced = sync_erasures(source.live(), repo, false).await.unwrap();
+    assert!(synced.commits >= 1, "{synced:?}");
+
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, None).await;
+    assert_eq!(report.erased_commits, 1);
+    assert_eq!(report.reindex, [LEDGER]);
+    assert_eq!(report.erasures_synced_at_ms, Some(synced.synced_at_ms));
+    assert_eq!(report.current_again, []);
+    assert_erased(&restored).await;
+}
+
+/// An erasure the repository never heard of is not applied, and the report
+/// says how far it follows them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erasure_after_the_last_sync_is_not_known_to_a_restore() {
+    let source = with_emails().await;
+    let Repo { repo, .. } = &repository().await;
+    source.backed_up(repo).await;
+    let before = now_ms();
+    source.erase().await;
+
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, None).await;
+    assert_eq!(report.erased_commits, 0);
+    assert!(report.erasures_synced_at_ms.unwrap() <= before);
+    assert_eq!(restored.emails("alice").await, [json!(SECRET)]);
+}
+
+fn now_ms() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_millis() as i64
+}
+
+/// A checkpoint taken after an erasure carries its state: a restored
+/// cluster installs it and finishes the purge. Once the source purged its
+/// own storage, a backup deletes what was erased from every checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_carries_an_erasure_and_deletes_what_it_removed() {
+    let source = with_emails().await;
+    let Repo { dir, repo } = &repository().await;
+    let first = source.backed_up(repo).await.published.unwrap().id;
+    assert!(!files_holding(dir.path()).is_empty());
+
+    source.erase().await;
+    let published = source.backed_up(repo).await;
+    assert_eq!(published.uncovered.len(), 1, "{:?}", published.uncovered);
+    assert!(
+        !files_holding(dir.path()).is_empty(),
+        "nothing goes before the cluster purged its own"
+    );
+    let second = published.published.unwrap().id;
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, Some(second)).await;
+    assert_eq!(report.reindex, [LEDGER]);
+    eventually("the restored cluster to install the erasure", async || {
+        restored.integration.erasure.installed_through() == 1
+    })
+    .await;
+    restored.purge().await;
+    assert_erased(&restored).await;
+
+    source.purge().await;
+    let purged = source.backed_up(repo).await;
+    assert_eq!(purged.uncovered, []);
+    let collected = purged.collected.unwrap();
+    assert_eq!(collected.unreadable, Vec::<String>::new());
+    assert!(collected.erased_commits >= 1, "{collected:?}");
+    assert_eq!(files_holding(dir.path()), Vec::<PathBuf>::new());
+    let state = repo.state().await.unwrap().erasures.unwrap();
+    assert_eq!(state.known, state.purged);
+
+    // The newest checkpoint has a clean index; the first is rebuilt.
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, None).await;
+    assert_eq!(report.reindex, Vec::<String>::new());
+    assert_erased(&restored).await;
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, Some(first)).await;
+    assert_eq!(report.reindex, [LEDGER]);
+    assert_erased(&restored).await;
+
+    // Nothing is left to do for it.
+    let context = json!({"ex": "http://example.org/"});
+    let erin = json!({"@context": context, "@id": "ex:erin", "ex:email": "e@kept.example"});
+    source.insert(LEDGER, erin).await;
+    let after = source.backed_up(repo).await;
+    assert!(after.collected.is_none(), "{:?}", after.collected);
+}
+
+/// A second erasure of a commit supersedes the first one's replacement,
+/// which still holds what it removes: that goes from the repository too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_superseded_replacement_is_deleted_from_the_repository() {
+    let source = with_emails().await;
+    let Repo { dir, repo } = &repository().await;
+    let first = source.backed_up(repo).await.published.unwrap().id;
+    source.erase().await;
+    source.purge().await;
+    source.backed_up(repo).await;
+    let bobs = "b@kept.example";
+    assert!(!files_with(dir.path(), bobs).is_empty());
+
+    source.erase_email("bob", bobs).await;
+    let replacements = dir.path().join("objects/@retention/erasure/replacement");
+    sync_erasures(source.live(), repo, false).await.unwrap();
+    assert!(!files_with(&replacements, bobs).is_empty());
+    let restored = Deployment::start().await;
+    restored.restored(repo, Some(first)).await;
+    assert_eq!(
+        files_with(restored.data.path(), bobs),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(restored.emails("bob").await, Vec::<Value>::new());
+    assert_eq!(restored.emails("carol").await, [json!("c@kept.example")]);
+
+    source.purge().await;
+    let report = source.backed_up(repo).await;
+    assert_eq!(report.uncovered, []);
+    assert_eq!(files_with(dir.path(), bobs), Vec::<PathBuf>::new());
+    assert_eq!(files_holding(dir.path()), Vec::<PathBuf>::new());
+}
+
+/// A purge deletes an erased commit's transaction document, which another
+/// commit made by the same request names too. That commit is backed up and
+/// restored without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_an_erased_commit_shares_is_not_missed() {
+    let source = with_emails().await;
+    let context = json!({"ex": "http://example.org/"});
+    let bob = json!({"@id": "ex:bob", "ex:email": "b@kept.example"});
+    let update = json!({"@context": context, "delete": bob, "where": bob});
+    source
+        .transact(LEDGER, TransactionBody::JsonLdUpdate(update))
+        .await;
+    source.insert(LEDGER, emails()).await;
+    assert_eq!(source.emails("bob").await, [json!("b@kept.example")]);
+    source.erase().await;
+    source.purge().await;
+
+    let Repo { dir, repo } = &repository().await;
+    let report = source.backed_up(repo).await;
+    assert_eq!(report.uncovered, []);
+    assert_eq!(files_holding(dir.path()), Vec::<PathBuf>::new());
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, None).await;
+    assert_eq!(report.reindex, Vec::<String>::new());
+    assert_erased(&restored).await;
+}
+
+/// An expiry schedule holds the values it is to retract. One from before an
+/// erasure is not restored, and the worker builds it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expiry_schedule_from_before_an_erasure_is_not_restored() {
+    let source = with_emails().await;
+    let context = json!({"ex": "http://example.org/", "f": "https://ns.flur.ee/db#"});
+    let zoe = json!({"@context": context, "f:ttl": 86400, "@graph": [
+        {"@id": "ex:zoe", "ex:email": "z@secret.example"},
+        {"@id": "ex:yan", "ex:email": "y@kept.example"}
+    ]});
+    source.insert(LEDGER, zoe).await;
+    source.fluree.run_retention(LEDGER).await.unwrap();
+    let registration = source.fluree.retention_status(LEDGER).await.unwrap();
+    let registration = registration.registration.unwrap();
+    assert!(registration.schedule.is_some(), "{registration:?}");
+    let Repo { repo, .. } = &repository().await;
+    source.backed_up(repo).await;
+    source.erase_email("zoe", "z@secret.example").await;
+    sync_erasures(source.live(), repo, false).await.unwrap();
+
+    let restored = Deployment::start().await;
+    restored.restored(repo, None).await;
+    let held = files_with(restored.data.path(), "z@secret.example");
+    assert_eq!(held, Vec::<PathBuf>::new());
+    restored.fluree.run_retention(LEDGER).await.unwrap();
+    let status = restored.fluree.retention_status(LEDGER).await.unwrap();
+    let registration = status.registration.unwrap();
+    assert_eq!(registration.pending, 1, "{registration:?}");
+    assert_eq!(registration.problems, Vec::<String>::new());
+    assert_eq!(restored.emails("yan").await, [json!("y@kept.example")]);
+}
+
+/// A ledger that was soft-dropped at the checkpoint, and erased from once
+/// it was back, comes back in the restored cluster without the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erasure_reaches_a_ledger_dropped_at_the_checkpoint() {
+    let source = with_emails().await;
+    let dropped = source.fluree.drop_ledger("bk", DropMode::Soft).await;
+    let instance = dropped.unwrap().instance.unwrap().to_string();
+    let Repo { repo, .. } = &repository().await;
+    source.backed_up(repo).await;
+    source.fluree.restore_dropped(&instance).await.unwrap();
+    source.erase().await;
+    sync_erasures(source.live(), repo, false).await.unwrap();
+
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, None).await;
+    assert_eq!(report.erased_commits, 1);
+    assert!(restored.fluree.ledger(LEDGER).await.is_err());
+    restored.fluree.restore_dropped(&instance).await.unwrap();
+    assert_erased(&restored).await;
+}
+
+/// An original is deleted only on proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erasure_that_does_not_verify_deletes_nothing_from_the_repository() {
+    let source = with_emails().await;
+    let Repo { dir, repo } = &repository().await;
+    source.backed_up(repo).await;
+    source.erase().await;
+    source.purge().await;
+    // The release's own verifier, which refuses fake receipts.
+    let strict = repo.clone().with_verifier(Arc::default());
+    let report = source.backed_up(&strict).await;
+    let collected = report.collected.unwrap();
+    assert!(!collected.unreadable.is_empty(), "{collected:?}");
+    assert_eq!(collected.erased_commits, 0);
+    assert!(!files_holding(dir.path()).is_empty());
+    let state = strict.state().await.unwrap().erasures.unwrap();
+    assert_ne!(state.known, state.purged);
+}
+
+/// A removal that is no erasure leaves the value in its commit. History it
+/// had ended by the checkpoint is refused again; a value current then is
+/// current again, and reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_after_the_checkpoint_is_applied_or_reported() {
+    let source = with_emails().await;
+    let context = json!({"ex": "http://example.org/"});
+    let old = json!({"@context": context, "@id": "ex:bob", "ex:email": "old@kept.example"});
+    source.insert(LEDGER, old).await;
+    let retract = RemovalRequest {
+        matching: vec![email_of("bob", "old@kept.example")],
+        occurrences: Vec::new(),
+    };
+    // Ended before the checkpoint, by a removal the checkpoint knows of.
+    let writer = source.writer();
+    let remove = |request| {
+        source
+            .fluree
+            .remove_occurrences_with(&writer, LEDGER, request)
+    };
+    remove(retract).await.unwrap();
+    let Repo { repo, .. } = &repository().await;
+    source.backed_up(repo).await;
+    let head = source.t().await;
+    let current = RemovalRequest {
+        matching: vec![email_of("alice", SECRET)],
+        occurrences: Vec::new(),
+    };
+    remove(current).await.unwrap();
+    sync_erasures(source.live(), repo, false).await.unwrap();
+
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, None).await;
+    assert_eq!(restored.t().await, head);
+    assert_eq!(report.reindex, Vec::<String>::new());
+    let [again] = report.current_again.as_slice() else {
+        panic!("{:?}", report.current_again);
+    };
+    assert_eq!((again.ledger.as_str(), again.occurrences), (LEDGER, 1));
+    assert_eq!(restored.emails("alice").await, [json!(SECRET)]);
+    assert!(restored.emails_at("bk:main@t:3", "bob").await.is_err());
+}
+
+/// A server reads an erased commit as its replacement only over files, so
+/// the restore is refused before it takes the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn erased_history_is_not_restored_into_a_store_that_cannot_read_it() {
+    let source = with_emails().await;
+    let Repo { repo, .. } = &repository().await;
+    source.backed_up(repo).await;
+    source.erase().await;
+    sync_erasures(source.live(), repo, false).await.unwrap();
+    let restored = Deployment::start().await;
+    let memory: Arc<dyn ObjectStore> = Arc::new(fluree_db_backup::StorageStore::new(
+        fluree_db_core::MemoryStorage::new(),
+    ));
+    let options = RestoreOptions::default();
+    let refused = run_restore(repo, Arc::clone(&memory), &restored, &options).await;
+    assert!(matches!(refused, Err(Error::Restore(_))), "{refused:?}");
+    assert!(memory.list("").await.unwrap().is_empty());
+    assert!(repo.state().await.unwrap().jobs.is_empty());
+}
+
+/// Stages an install as a leader that stopped answering after it would.
+struct Stopped<'a>(&'a Deployment);
+
+#[async_trait]
+impl Cluster for Stopped<'_> {
+    async fn checkpoint(&self) -> fluree_db_backup::Result<Vec<u8>> {
+        self.0.checkpoint().await
+    }
+
+    async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {
+        use fluree_db_consensus::raft::state_machine::RestoreCommand;
+        let begin = RestoreCommand::Begin {
+            operation: operation.to_string(),
+            digest: checkpoint::checkpoint_digest(file),
+            parts: 2,
+        };
+        let command = Command::Restore(begin);
+        self.0.integration.raft.client_write(command).await.unwrap();
+        Err(Error::Cluster("the leader stopped answering".to_string()))
+    }
+
+    async fn abort_restore(&self, operation: &str) -> fluree_db_backup::Result<RestoreAbort> {
+        self.0.abort_restore(operation).await
+    }
+}
+
+/// A restore that stopped had copied the originals. Resumed after the
+/// repository heard of the erasure, it takes them away again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_resumed_after_an_erasure_takes_back_what_it_copied() {
+    let source = with_emails().await;
+    let Repo { repo, .. } = &repository().await;
+    source.backed_up(repo).await;
+    let restored = Deployment::start().await;
+    let options = RestoreOptions::default();
+    run_restore(repo, restored.target(), &Stopped(&restored), &options)
+        .await
+        .unwrap_err();
+    assert!(!files_holding(restored.data.path()).is_empty());
+    repo.update(|state| {
+        state.jobs[0].lease_until_ms = 0;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    source.erase().await;
+    sync_erasures(source.live(), repo, false).await.unwrap();
+    let report = restored.restored(repo, None).await;
+    assert_eq!(report.erased_commits, 1);
+    assert_erased(&restored).await;
+}

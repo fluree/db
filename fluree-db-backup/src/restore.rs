@@ -11,7 +11,9 @@
 //! installs under the same operation, and the deployment answers a repeated
 //! install with the log index of the first.
 
+use fluree_db_api::retention::registry::EXTRA_KEY;
 use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, RestoreAbort};
+use fluree_db_consensus::raft::state_machine::{CanonicalValue, StoredConfig, StoredConfigPayload};
 use fluree_db_core::reasoning_index::ReasoningIndexes;
 use fluree_db_nameservice::DroppedLedger;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -20,19 +22,24 @@ use std::time::{Duration, Instant};
 
 use crate::backup::LEDGERS;
 use crate::copy::{gather, Copier, CopyCounts, CopyError, CopyResult, IndexOutcome};
+use crate::erasures::{self, Erasures};
 use crate::history::Head;
 use crate::plan::{by_ledger, index_recovery, plan, BranchPlan, IndexRecovery, Plan};
 use crate::progress::{Recorder, SEGMENT};
 use crate::repo::{
-    checkpoint_file_key, job_key, progress_into, Job, JobKind, JobRecord, LeaseKeeper, Manifest,
-    Repository, OBJECTS,
+    checkpoint_file_key, install_key, job_key, progress_into, Job, JobKind, JobRecord, LeaseKeeper,
+    Manifest, Repository,
 };
+use crate::rewind::{self, CurrentAgain, Registrations};
 use crate::store::{Area, ObjectStore};
 use crate::{keep_encrypted, Cluster, Error, Result};
 
 /// The marker a restore leaves in the target store while it runs, so a
 /// resumed restore recognises the objects it copied.
 pub(crate) const MARKER_KEY: &str = "@backup/restore.json";
+
+const NEEDS_FILES: &str = "the checkpoint holds permanently erased commits, which a server reads \
+     only over file storage; restore it into a cluster whose members share file storage";
 
 #[derive(Debug, Clone)]
 pub struct RestoreOptions {
@@ -71,6 +78,16 @@ pub struct RestoreReport {
     pub cannot_rebuild: Vec<GraphSourceRef>,
     /// What the checkpoint names that the repository does not hold.
     pub not_copied: Vec<String>,
+    /// Commits of the restored history that are permanently erased, and
+    /// read as their replacements.
+    pub erased_commits: usize,
+    /// Every erasure and removal the deployment made before this is
+    /// applied. A later one is not known to the repository. `None` when it
+    /// has never looked for them.
+    pub erasures_synced_at_ms: Option<i64>,
+    /// Branches that hold as current state what a removal after the
+    /// checkpoint took out: remove it again.
+    pub current_again: Vec<CurrentAgain>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -116,7 +133,7 @@ pub async fn run_restore(
     if let Err(e) = &restored {
         if !touched && !matches!(e, Error::Store(_) | Error::LeaseLost(_)) {
             drop(lease);
-            repo.finish_job(&job).await?;
+            repo.finish_job(&job, |_| ()).await?;
         }
     }
     restored
@@ -242,34 +259,36 @@ async fn restore(
         }
     };
 
+    let synced = repo.state().await?.erasures.map(|e| e.synced_at_ms);
+    let known = erasures::read_records(&erasures::objects(repo)).await;
+    let erasures = Erasures::new(known.map_err(cannot_restore)?);
+    let erased = |branch| erasures.reaching(branch).next().is_some();
+    if !target.holds_erasures() && plan.branches.iter().any(erased) {
+        return Err(Error::Restore(NEEDS_FILES.to_string()));
+    }
+
     let store = claim_target(target, &operation, &checkpoint_ref.id).await?;
     *touched = true;
     let records = progress_into(&job.id, &store);
-    let copier = Copier::new(
-        Area::new(Arc::clone(repo.store()), OBJECTS),
+    let mut copier = Copier::new(
+        erasures::objects(repo),
         Area::new(Arc::clone(target), ""),
         None,
         Recorder::load(repo, lease, Arc::clone(target), records, SEGMENT).await?,
     );
-    let copied = copy(manifest.as_ref(), &plan, &copier, lease).await;
+    copier.erasures = erasures;
+    let copied = copy(manifest.as_ref(), &plan, &mut copier, lease).await;
     let recorded = copier.recorder.flush().await;
-    let covered = copied.map_err(|e| match e {
-        CopyError::Missing(why) => Error::Restore(format!(
-            "the repository cannot restore this checkpoint: {why}"
-        )),
-        CopyError::OutOfTime => unreachable!("a restore has no time limit"),
-        CopyError::Fatal(e) => e,
-    })?;
+    let (covered, erased_commits) = copied.map_err(cannot_restore)?;
     recorded?;
 
     target.sync().await?;
     let installing = install_file(checkpoint, &covered)?;
-    lease.confirm().await?;
-    let log_index = cluster.restore(&operation, &installing.file).await?;
+    let log_index = install(repo, lease, cluster, &operation, &installing.file).await?;
     record.installed_at_index = Some(log_index);
     lease.put_json(&job_key(&job.id), &record).await?;
 
-    repo.finish_job(&job).await?;
+    repo.finish_job(&job, |_| ()).await?;
     target.delete(MARKER_KEY).await?;
     Ok(RestoreReport {
         checkpoint: checkpoint_ref.id,
@@ -280,7 +299,46 @@ async fn restore(
         resync: installing.resync,
         cannot_rebuild: installing.cannot_rebuild,
         not_copied: plan.not_copied,
+        erased_commits,
+        erasures_synced_at_ms: synced,
+        current_again: covered.registrations.current_again,
     })
+}
+
+fn cannot_restore(e: CopyError) -> Error {
+    match e {
+        CopyError::Missing(why) => Error::Restore(format!(
+            "the repository cannot restore this checkpoint: {why}"
+        )),
+        CopyError::OutOfTime => unreachable!("a restore has no time limit"),
+        CopyError::Fatal(e) => e,
+    }
+}
+
+/// Install `file` as restore `operation`, and return the log index. An
+/// earlier run of the job may have staged another file, from before the
+/// repository learned of an erasure: the group drops it first.
+async fn install(
+    repo: &Repository,
+    lease: &LeaseKeeper,
+    cluster: &dyn Cluster,
+    operation: &str,
+    file: &[u8],
+) -> Result<u64> {
+    let key = install_key(&lease.job().id);
+    lease.confirm().await?;
+    if repo
+        .store()
+        .get(&key)
+        .await?
+        .is_some_and(|staged| staged != file)
+    {
+        if let RestoreAbort::Installed { log_index } = cluster.abort_restore(operation).await? {
+            return Ok(log_index);
+        }
+    }
+    lease.put(&key, file).await?;
+    cluster.restore(operation, file).await
 }
 
 /// Take the target for `operation`: it must be empty, or hold this
@@ -320,20 +378,23 @@ async fn claim_target(
     Ok(marker.store)
 }
 
-/// What the restore copied of each branch's indexes.
+/// What the restore copied of each branch's indexes, and changed of its
+/// registration.
 #[derive(Debug, Default)]
 struct Covered {
     indexes: HashSet<String>,
     /// Reasoning indexes copied, by branch key.
     reasoning: BTreeMap<String, BTreeSet<String>>,
+    registrations: Registrations,
 }
 
+/// Returns with it how many commits of the history are erased.
 async fn copy(
     manifest: Option<&Manifest>,
     plan: &Plan,
-    copier: &Copier<'_>,
+    copier: &mut Copier<'_>,
     lease: &LeaseKeeper,
-) -> CopyResult<Covered> {
+) -> CopyResult<(Covered, usize)> {
     let heads: Vec<Head> = plan
         .branches
         .iter()
@@ -342,14 +403,26 @@ async fn copy(
             gained: branch.t,
         })
         .collect();
-    copier.copy_history(&heads).await?;
+    let history = copier.copy_history(&heads).await?;
+    let erased = copier
+        .erasures
+        .place(history.walked.iter().map(AsRef::as_ref));
+    let copier = &*copier;
+    if erased > 0 && !copier.dst.store.holds_erasures() {
+        return Err(Error::Restore(NEEDS_FILES.to_string()).into());
+    }
+    rewind::take_back(copier, plan).await?;
+    rewind::write_erasures(copier, plan, &history).await?;
     copier.copy_mappings(&plan.graph_sources).await?;
     let ledgers = gather(by_ledger(&plan.branches), LEDGERS, |branches| async move {
         let mut covered = Covered::default();
         for branch in branches {
             lease.confirm().await?;
-            copier.copy_settings(branch).await?;
-            copy_indexes(manifest, branch, copier, &mut covered).await?;
+            let tainted = copier.erasures.taints(plan, branch);
+            copier.copy_settings(branch, !tainted).await?;
+            if !tainted {
+                copy_indexes(manifest, branch, copier, &mut covered).await?;
+            }
         }
         Ok(covered)
     })
@@ -359,7 +432,8 @@ async fn copy(
         covered.indexes.extend(ledger.indexes);
         covered.reasoning.extend(ledger.reasoning);
     }
-    Ok(covered)
+    covered.registrations = rewind::registrations(copier, plan, &history).await?;
+    Ok((covered, erased))
 }
 
 /// Copy the indexes the repository covers of `branch`.
@@ -416,8 +490,8 @@ struct Installing {
 }
 
 /// The checkpoint file to install: the captured one, less the indexes the
-/// restore did not bring. Deterministic, so a resumed restore installs the
-/// same bytes.
+/// restore did not bring, and with the registrations it changed.
+/// Deterministic, so a resumed restore installs the same bytes.
 fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Result<Installing> {
     let corrupt = |what: String| Error::Corrupt {
         key: "checkpoint".to_string(),
@@ -438,6 +512,10 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
             stored.json = serde_json::to_string(&indexes).map_err(|e| corrupt(e.to_string()))?;
         }
     }
+    let registrations = &covered.registrations;
+    for (key, stored) in &registrations.live {
+        register(&mut checkpoint.data.config, key, stored);
+    }
     for (_, versioned) in &mut checkpoint.data.dropped {
         let Some(json) = &versioned.json else {
             continue;
@@ -451,6 +529,15 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
             if record.index_head_id.is_some() && !covered.indexes.contains(&key) {
                 record.index_head_id = None;
                 record.index_t = 0;
+                changed = true;
+            }
+        }
+        for (branch, config) in dropped.configs.iter_mut().flatten() {
+            let key = format!("{}:{branch}@{instance}", dropped.name);
+            if let (Some(stored), Some(payload)) =
+                (registrations.dropped.get(&key), &mut config.payload)
+            {
+                payload.extra.insert(EXTRA_KEY.to_string(), stored.clone());
                 changed = true;
             }
         }
@@ -485,6 +572,30 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
         resync,
         cannot_rebuild,
     })
+}
+
+/// Set branch `key`'s registration, among configuration records in key
+/// order.
+fn register(configs: &mut Vec<(String, StoredConfig)>, key: &str, stored: &serde_json::Value) {
+    let at = match configs.binary_search_by(|(id, _)| id.as_str().cmp(key)) {
+        Ok(at) => at,
+        Err(at) => {
+            let unborn = StoredConfig {
+                v: 1,
+                payload: None,
+            };
+            configs.insert(at, (key.to_string(), unborn));
+            at
+        }
+    };
+    let payload = configs[at].1.payload.get_or_insert(StoredConfigPayload {
+        default_context: None,
+        config_id: None,
+        extra: BTreeMap::new(),
+    });
+    payload
+        .extra
+        .insert(EXTRA_KEY.to_string(), CanonicalValue::from(stored));
 }
 
 /// Drop the published generation of every reasoning index not in `kept`.

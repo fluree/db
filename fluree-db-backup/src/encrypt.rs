@@ -100,4 +100,8 @@ impl ObjectStore for EncryptedStore {
     fn encrypted(&self) -> bool {
         true
     }
+
+    fn holds_erasures(&self) -> bool {
+        self.inner.holds_erasures()
+    }
 }

@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
+use crate::erasures::Erasures;
 use crate::plan::{BranchPlan, GraphSourcePlan, RetentionRoots};
 use crate::progress::Recorder;
 use crate::provider::Within;
@@ -48,10 +49,6 @@ const INDEX_TRANSFERS: usize = 16;
 
 /// MiB of objects of a listed size held at once.
 const MEMORY_MIB: u32 = 512;
-
-/// Listings of a journal checkpoint retried when an object listed is
-/// compacted away before it is read.
-const JOURNAL_LISTINGS: usize = 4;
 
 /// Why `bytes`, read at `key`, are not the object named `name`.
 fn not_the_object(key: &str, name: &str, bytes: &[u8]) -> CopyError {
@@ -187,6 +184,8 @@ pub(crate) struct Copier<'a> {
     /// Whether the destination may hold commits the checkpoint does not
     /// reach.
     pub strays: bool,
+    /// What is read as its replacement, and never copied.
+    pub erasures: Erasures,
     pub within: Within,
     commit_seals: Mutex<HashMap<String, Arc<OnceCell<Keys>>>>,
     transfers: Semaphore,
@@ -210,7 +209,7 @@ pub(crate) fn matches(id: &ContentId, bytes: &[u8]) -> bool {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -227,6 +226,7 @@ impl<'a> Copier<'a> {
             recorder,
             deadline: None,
             strays: false,
+            erasures: Erasures::default(),
             within: Within::default(),
             commit_seals: Mutex::new(HashMap::new()),
             transfers: Semaphore::new(TRANSFERS),
@@ -638,13 +638,20 @@ impl<'a> Copier<'a> {
         Ok(IndexOutcome::Covered { seal: vec![key] })
     }
 
-    /// Copy the configs and retention objects a branch names.
-    pub async fn copy_settings(&self, branch: &BranchPlan) -> CopyResult<()> {
+    /// Copy the configs and retention objects a branch names, its expiry
+    /// schedule among them only if `schedule`.
+    pub async fn copy_settings(&self, branch: &BranchPlan, schedule: bool) -> CopyResult<()> {
         for config in &branch.configs {
             self.ensure(config, &branch.chain).await?;
         }
         match &branch.retention {
-            Some(retention) => self.copy_retention(retention, &branch.chain).await,
+            Some(retention) => {
+                self.copy_retention(retention, &branch.chain, schedule)
+                    .await?;
+                self.erasures
+                    .copy_proved(&self.src, &self.dst, retention)
+                    .await
+            }
             None => Ok(()),
         }
     }
@@ -672,6 +679,7 @@ impl<'a> Copier<'a> {
         &self,
         roots: &RetentionRoots,
         chain: &[StorageNamespace],
+        schedule: bool,
     ) -> CopyResult<()> {
         for hash in &roots.chunks {
             self.copy_named(&fluree_db_api::retention::registry::chunk_key(hash), hash)
@@ -680,11 +688,8 @@ impl<'a> Copier<'a> {
                     CopyError::Missing(format!("retention chunk {hash} is not in the store"))
                 })?;
         }
-        if let Some(schedule) = &roots.schedule {
+        if let Some(schedule) = roots.schedule.as_ref().filter(|_| schedule) {
             self.ensure(schedule, chain).await?;
-        }
-        if let Some(lineage) = &roots.lineage {
-            self.copy_journal(lineage).await?;
         }
         Ok(())
     }
@@ -706,30 +711,6 @@ impl<'a> Copier<'a> {
         }
         self.write(key, &bytes).await?;
         Ok(Some(()))
-    }
-
-    /// Copy a lineage's removal-journal checkpoint: every object listed
-    /// under it. Objects are compacted away as others replace them, so a
-    /// listing whose object is gone is taken again.
-    pub async fn copy_journal(&self, lineage: &ContentId) -> CopyResult<()> {
-        let prefix = fluree_db_api::retention::journal_key_prefix(lineage);
-        'listing: for _ in 0..JOURNAL_LISTINGS {
-            for key in self.src.list(&prefix).await? {
-                let Some(hash) = key
-                    .strip_prefix(&prefix)
-                    .and_then(|name| name.strip_suffix(".json"))
-                else {
-                    continue;
-                };
-                if self.copy_named(&key, hash).await?.is_none() {
-                    continue 'listing;
-                }
-            }
-            return Ok(());
-        }
-        Err(CopyError::Missing(format!(
-            "the removal journal {prefix} kept changing while it was copied"
-        )))
     }
 }
 

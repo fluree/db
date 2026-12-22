@@ -3,6 +3,10 @@
 use super::*;
 
 /// Every call that reached a counted store.
+/// What a run asks of the live store whatever changed: a listing of the
+/// erasures, and one of the removals.
+const RECORDS: u64 = 2;
+
 fn requests(counts: &Counts) -> u64 {
     [
         &counts.gets,
@@ -47,7 +51,11 @@ async fn ledgers_that_did_not_change_cost_a_backup_no_requests() {
         repo_counts.reset();
         let report = run_backup(live, &repo, &cluster, &options()).await.unwrap();
         assert!(report.published.is_some());
-        assert_eq!(requests(&live_counts), 0);
+        assert_eq!(
+            requests(&live_counts),
+            RECORDS,
+            "however many ledgers there are"
+        );
         cost.push(requests(&repo_counts));
 
         let target_dir = tempfile::tempdir().unwrap();
@@ -115,7 +123,8 @@ async fn a_long_history_is_copied_from_a_listing_and_restored_to_its_moment() {
     let (live, counts) = counted(live_dir.path());
     let report = run_backup(live, &repo, &cluster, &options()).await.unwrap();
     assert!(report.published.is_some());
-    assert_eq!(counts.lists.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let lists = counts.lists.load(std::sync::atomic::Ordering::SeqCst) as u64;
+    assert_eq!(lists, RECORDS + 1, "the commit folder, once");
     assert_nothing_read_twice(&counts);
 
     // Once with little history after the checkpoint in the repository, and

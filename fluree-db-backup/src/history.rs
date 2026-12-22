@@ -13,6 +13,7 @@
 //! A restore writes only what the walk reaches, or the new deployment
 //! would hold commits made after the moment it is restored to.
 
+use fluree_db_api::retention::erasure::ErasedCommit;
 use fluree_db_core::commit::codec::read_commit_envelope;
 use fluree_db_core::{ContentId, ContentKind, StorageNamespace};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -21,6 +22,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::copy::{candidate_keys, gather, Copier, CopyError, CopyResult};
+use crate::erasures::read_replacement;
 use crate::plan::BranchPlan;
 
 /// Commits read at once, one chain needing one at a time.
@@ -74,8 +76,15 @@ struct Read {
     parents: Vec<ContentId>,
     txn: Option<Txn>,
     size: u64,
-    /// `None` when it is to be read again.
-    bytes: Option<Vec<u8>>,
+    bytes: Bytes,
+}
+
+enum Bytes {
+    Read(Vec<u8>),
+    /// To be read again.
+    LetGo,
+    /// The commit is erased: neither it nor its transaction is copied.
+    Erased,
 }
 
 /// A commit's transaction.
@@ -95,24 +104,42 @@ fn commit_dir(ns: &StorageNamespace) -> String {
     format!("{}/commit/", ns.branch_prefix())
 }
 
+/// The commits a copy came by.
+pub(crate) struct History {
+    /// The key of each branch's head, by branch, for those not sealed yet.
+    pub heads: HashMap<String, Arc<str>>,
+    /// The key of every commit walked.
+    pub walked: HashSet<Arc<str>>,
+    /// Those of them that have no parents.
+    pub roots: Vec<Arc<str>>,
+}
+
+impl History {
+    /// Whether `id` was walked to in one of `chain`'s folders.
+    pub fn holds(&self, id: &ContentId, chain: &[StorageNamespace]) -> bool {
+        let mut keys = keys_in(id, chain).into_iter();
+        keys.any(|key| self.walked.contains(key.as_str()))
+    }
+}
+
 /// The commit a listed key holds, from its name.
-fn commit_at(key: &str) -> Option<ContentId> {
+pub(crate) fn commit_at(key: &str) -> Option<ContentId> {
     let name = key.rsplit_once('/')?.1.strip_suffix(".fcv2")?;
     ContentId::from_address_digest(ContentKind::Commit.to_codec(), name)
 }
 
 impl Copier<'_> {
     /// Copy every commit reachable from `heads` and its transaction,
-    /// stopping at sealed commits. Returns the key of each branch's head,
-    /// by branch, for those not sealed yet.
+    /// stopping at sealed commits.
     ///
     /// A commit is done at the key it was found at, not by its id: a merge
     /// copies the source's commits into the target's folder, and the
     /// target, which does not look in the source's folder, needs its own
     /// copy even when the source's walk reached the commit first.
-    pub async fn copy_history(&self, heads: &[Head<'_>]) -> CopyResult<HashMap<String, Arc<str>>> {
+    pub async fn copy_history(&self, heads: &[Head<'_>]) -> CopyResult<History> {
         let mut ahead = self.read_ahead(heads).await?;
         let mut visited: HashSet<Arc<str>> = HashSet::new();
+        let mut roots = Vec::new();
         let mut pending: Vec<(ContentId, usize)> = heads
             .iter()
             .enumerate()
@@ -154,10 +181,16 @@ impl Copier<'_> {
                 }
                 if let Some((key, parents)) = keys.iter().find_map(|key| self.recorder.commit(key))
                 {
+                    if parents.is_empty() {
+                        roots.push(Arc::clone(&key));
+                    }
                     visited.insert(key);
                     pending.extend(parents.into_iter().map(|parent| (parent, i)));
                 } else if let Some(commit) = keys.iter().find_map(|key| ahead.remove(key.as_str()))
                 {
+                    if commit.parents.is_empty() {
+                        roots.push(Arc::clone(&commit.key));
+                    }
                     visited.insert(Arc::clone(&commit.key));
                     pending.extend(commit.parents.iter().map(|parent| (parent.clone(), i)));
                     held += commit.size;
@@ -177,6 +210,9 @@ impl Copier<'_> {
                 Some((i, commit)) = reading.next(), if !reading.is_empty() => match commit {
                     Ok(Some(commit)) => {
                         if visited.insert(Arc::clone(&commit.key)) {
+                            if commit.parents.is_empty() {
+                                roots.push(Arc::clone(&commit.key));
+                            }
                             pending.extend(commit.parents.iter().map(|parent| (parent.clone(), i)));
                             held += commit.size;
                             writing.push(write(commit, i));
@@ -193,15 +229,19 @@ impl Copier<'_> {
         if let Some(e) = failed {
             return Err(e);
         }
-        Ok(heads
-            .iter()
-            .filter_map(|head| {
-                let key = keys_in(&head.branch.commit, &head.branch.chain)
-                    .iter()
-                    .find_map(|key| visited.get(key.as_str()).cloned())?;
-                Some((head.branch.key.clone(), key))
-            })
-            .collect())
+        Ok(History {
+            heads: heads
+                .iter()
+                .filter_map(|head| {
+                    let key = keys_in(&head.branch.commit, &head.branch.chain)
+                        .iter()
+                        .find_map(|key| visited.get(key.as_str()).cloned())?;
+                    Some((head.branch.key.clone(), key))
+                })
+                .collect(),
+            walked: visited,
+            roots,
+        })
     }
 
     /// Read a commit, `None` when it is sealed.
@@ -218,10 +258,52 @@ impl Copier<'_> {
             }
         }
         Self::known_kind(&id)?;
-        let (key, bytes) = self.find(&id, chain).await?.ok_or_else(|| {
-            CopyError::Missing(format!("commit {id} of {branch} is not in the store"))
-        })?;
+        let missing = || CopyError::Missing(format!("commit {id} of {branch} is not in the store"));
+        if let Some(erased) = self.erasures.of(&id) {
+            let key = self.erased_key(&id, chain).await?.ok_or_else(missing)?;
+            return self.read_erased(id, key, erased).await.map(Some);
+        }
+        let (key, bytes) = self.find(&id, chain).await?.ok_or_else(missing)?;
         self.read_commit(id, &key, bytes).map(Some)
+    }
+
+    /// The key an erased commit's original is, or was, stored at.
+    async fn erased_key(
+        &self,
+        id: &ContentId,
+        chain: &[StorageNamespace],
+    ) -> CopyResult<Option<String>> {
+        let keys = keys_in(id, chain);
+        if let Some(key) = keys.iter().find(|key| self.erasures.held_at(key)) {
+            return Ok(Some(key.clone()));
+        }
+        for key in keys {
+            if self.src.exists(&key).await? {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read an erased commit as its replacement, which names its parents.
+    async fn read_erased(
+        &self,
+        id: ContentId,
+        key: String,
+        erased: &ErasedCommit,
+    ) -> CopyResult<Read> {
+        self.stats.commits_read.fetch_add(1, Ordering::Relaxed);
+        let (_, bytes) = read_replacement(&self.src, erased).await?;
+        let envelope = read_commit_envelope(&bytes)
+            .map_err(|e| CopyError::Missing(format!("the replacement of commit {id}: {e}")))?;
+        Ok(Read {
+            id,
+            key: key.into(),
+            parents: envelope.parents,
+            txn: None,
+            size: 0,
+            bytes: Bytes::Erased,
+        })
     }
 
     fn read_commit(&self, id: ContentId, key: &str, bytes: Vec<u8>) -> CopyResult<Read> {
@@ -233,9 +315,14 @@ impl Copier<'_> {
             id,
             key: key.into(),
             parents: envelope.parents,
-            txn: envelope.txn.map(Txn::ToRead),
+            // An erased commit's transaction is erased wherever else it is
+            // named: both commits came of the same request.
+            txn: envelope
+                .txn
+                .filter(|txn| !self.erasures.records.is_erased_txn(&txn.address_digest()))
+                .map(Txn::ToRead),
             size: bytes.len() as u64,
-            bytes: Some(bytes),
+            bytes: Bytes::Read(bytes),
         })
     }
 
@@ -251,8 +338,12 @@ impl Copier<'_> {
             self.write(&key, &bytes).await?;
         }
         let bytes = match commit.bytes {
-            Some(bytes) => bytes,
-            None => {
+            Bytes::Erased => {
+                let recorder = &self.recorder;
+                return Ok(recorder.copied_commit(commit.key, commit.parents).await?);
+            }
+            Bytes::Read(bytes) => bytes,
+            Bytes::LetGo => {
                 let missing = || CopyError::Missing(format!("commit {} has gone", commit.id));
                 let bytes = self.src.get(&commit.key).await?.ok_or_else(missing)?;
                 self.check(&commit.id, &commit.key, &bytes)?;
@@ -297,7 +388,10 @@ impl Copier<'_> {
             let there: HashSet<String> = self.dst.list(&dir).await?.into_iter().collect();
             listed.retain(|(key, _)| !there.contains(key));
         }
-        listed.retain(|(key, _)| self.recorder.commit(key).is_none());
+        listed.retain(|(key, _)| {
+            let erased = commit_at(key).is_some_and(|id| self.erasures.of(&id).is_some());
+            !erased && self.recorder.commit(key).is_none()
+        });
         if listed.len() > READ_PER_GAINED * head.gained as usize {
             return Ok(());
         }
@@ -325,7 +419,7 @@ impl Copier<'_> {
                 return self.write_commit(commit, chain).await;
             }
             if kept.fetch_add(commit.size, Ordering::Relaxed) + commit.size > KEPT {
-                commit.bytes = None;
+                commit.bytes = Bytes::LetGo;
             }
             let key = Arc::clone(&commit.key);
             ahead.lock().unwrap().insert(key, commit);
