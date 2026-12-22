@@ -466,7 +466,7 @@ Returns JSON:
 
 ### `GET /cluster/checkpoint`
 
-Against the leader. Returns the cluster's nameservice state as a checkpoint file (JSON): every ledger and branch with its commit and index heads, name bindings, configuration, graph sources, dropped ledgers and idempotency answers. Queued transactions, membership and per-node progress are left out. The leader first confirms with a quorum that it still leads and has applied everything committed, so the checkpoint holds every write acknowledged before the request. The file's `source` names the log entry it was taken at.
+Against the leader. Returns the cluster's nameservice state as a checkpoint file (JSON): every ledger and branch with its commit and index heads, name bindings, configuration, graph sources, dropped ledgers, idempotency answers and permanent erasures. Queued transactions, membership and per-node progress are left out. The leader first confirms with a quorum that it still leads and has applied everything committed, so the checkpoint holds every write acknowledged before the request. The file's `source` names the log entry it was taken at.
 
 ```bash
 curl -o checkpoint.json http://node-1-private:9090/cluster/checkpoint
