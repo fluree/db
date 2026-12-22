@@ -93,7 +93,10 @@ pub(crate) struct Authorization {
 impl Authorization {
     /// Why `bytes` are not this request's control commit, if they are not;
     /// its id and `t` if they are.
-    fn check_control(&self, bytes: &[u8]) -> std::result::Result<(ContentId, i64), String> {
+    pub(super) fn check_control(
+        &self,
+        bytes: &[u8],
+    ) -> std::result::Result<(ContentId, i64), String> {
         let control: ContentId = self
             .control
             .parse()

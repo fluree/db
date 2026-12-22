@@ -2827,6 +2827,26 @@ pub enum BackupAction {
         json: bool,
     },
 
+    /// Bring the repository's permanent erasures and removals up to date,
+    /// without a backup. Every run does this; between runs it shortens how
+    /// long an erasure is known to the cluster alone
+    SyncErasures {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        #[command(flatten)]
+        store: BackupStoreArgs,
+
+        /// Sync from a cluster whose storage is encrypted into a repository
+        /// that is not
+        #[arg(long)]
+        allow_plaintext: bool,
+
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List the repository's checkpoints and jobs
     List {
         #[command(flatten)]

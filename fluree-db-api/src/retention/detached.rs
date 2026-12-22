@@ -185,7 +185,7 @@ mod tests {
     async fn a_registration_survives_being_read_and_written() {
         let mut registration = Registration::of_lineage("genesis".into());
         registration.schedule = Some("a-schedule".into());
-        registration.journal.removals = (0..registry::CHUNK as i64 + 1)
+        registration.journal.removals = (0..=registry::CHUNK as i64)
             .map(|n| removal(&format!("commit-{n}"), n, Some(n + 1)))
             .collect();
         let (stored, chunks) = write(registration.clone()).await.unwrap();

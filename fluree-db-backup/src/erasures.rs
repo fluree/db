@@ -302,6 +302,21 @@ pub(crate) async fn copy_chain(from: &Area, to: &Area, chain: &ErasedCommit) -> 
     Ok(())
 }
 
+/// What is stored of what authorized request `request`, and its control
+/// commit's bytes. `None` when nothing is.
+pub(crate) async fn authorization(
+    area: &Area,
+    request: &str,
+) -> CopyResult<Option<(Vec<u8>, Vec<u8>)>> {
+    let key = records::authorization_key(request);
+    let Some(stored) = area.get(&key).await? else {
+        return Ok(None);
+    };
+    let (control, hash) = records::control_key(&stored).map_err(|e| corrupt(&key, e))?;
+    let bytes = read_hashed(area, &control, &hash).await?;
+    Ok(bytes.map(|bytes| (stored, bytes)))
+}
+
 /// The latest replacement of `chain`'s commit: its key and bytes.
 pub(crate) async fn read_replacement(
     area: &Area,

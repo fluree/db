@@ -161,6 +161,42 @@ async fn a_repository_opens_only_with_its_key() {
     assert_eq!(repo.state().await.unwrap().policy.keep_days, Some(3));
 }
 
+/// A repository described as a server's storage is, with a set of keys.
+#[tokio::test]
+async fn a_repository_opens_from_a_connection_config() {
+    use crate::open::{config_store, location_store, Access};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let old = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    let new = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+    let first = location_store(path, None, Some(old)).await;
+    init(first.unwrap()).await;
+
+    let config = json!({
+        "@context": {"@base": "https://example.org/config/", "@vocab": "https://ns.flur.ee/system#"},
+        "@graph": [
+            {
+                "@id": "repository", "@type": "Storage", "filePath": path,
+                "AES256Keys": [
+                    {"keyId": 0, "AES256Key": old},
+                    {"keyId": 1, "AES256Key": new}
+                ],
+                "AES256CurrentKey": 1
+            },
+            {"@id": "connection", "@type": "Connection", "indexStorage": {"@id": "repository"}}
+        ]
+    });
+    let store = config_store(&config, Access::Write).await.unwrap();
+    assert!(store.encrypted());
+    let repo = Repository::open(store).await.unwrap();
+    repo.set_policy(Policy { keep_days: Some(3) })
+        .await
+        .unwrap();
+    let state = file_store(dir.path()).get("state.json").await.unwrap();
+    assert_eq!(key_id_of_header(&state.unwrap()).unwrap(), 1);
+}
+
 /// A part of an index that no longer decrypts leaves the index out of the
 /// backup, as one that does not match its id does.
 #[tokio::test(flavor = "multi_thread")]

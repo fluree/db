@@ -14,6 +14,9 @@ use fluree_db_erasure::Verifier;
 
 use super::index::{self, merged, Artifact, ErasedCommit, ErasureStep, DIR};
 use super::transfer::Authorization;
+use super::{CommitErasure, ErasureJob, ErasureStage, PurgeProgress};
+use crate::retention::worker::now_ms;
+use crate::retention::Registration;
 use crate::{ApiError, Result};
 
 /// The prefix of the map objects' keys.
@@ -134,6 +137,85 @@ impl ErasureRecords {
         let bytes = serde_json::to_vec(&chains).expect("erasure chains serialize");
         let hash = fluree_db_core::sha256_hex(&bytes);
         (format!("{}{hash}.json", map_prefix()), bytes)
+    }
+}
+
+/// A job for a request that removed `commits`, for a store that never held
+/// what it removed, as one restored after the erasure: nothing is left to
+/// purge there. `authorization` is what is stored of the request's, with
+/// its control commit's bytes.
+pub fn purged_job(
+    request_id: &str,
+    commits: Vec<CommitErasure>,
+    authorization: Option<(&[u8], &[u8])>,
+) -> Result<ErasureJob> {
+    let mut job = ErasureJob {
+        request_id: request_id.to_string(),
+        requester: None,
+        accepted_ms: now_ms(),
+        authorized_t: 0,
+        authorized_commit: None,
+        signatures: Default::default(),
+        stage: ErasureStage::Proving,
+        commits,
+        properties: Vec::new(),
+        retries: 0,
+        timeouts: 0,
+        retry_at_ms: None,
+        last_error: None,
+        published_ms: Some(now_ms()),
+        added: Vec::new(),
+        purge: None,
+        cluster: None,
+        as_written: None,
+    };
+    if let Some((stored, control)) = authorization {
+        let authorization = authorization_of(stored)?;
+        let (id, t) = authorization
+            .check_control(control)
+            .map_err(|e| ApiError::internal(format!("erasure request {request_id}: {e}")))?;
+        job.authorized_t = t;
+        job.authorized_commit = Some(id.to_string());
+        job.signatures = authorization.signatures;
+    }
+    job.purged_here();
+    Ok(job)
+}
+
+impl ErasureJob {
+    fn purged_here(&mut self) {
+        let now = now_ms();
+        self.stage = ErasureStage::Purged;
+        self.last_error = None;
+        self.retry_at_ms = None;
+        self.published_ms.get_or_insert(now);
+        self.purge = Some(PurgeProgress {
+            storage_ms: Some(now),
+            purged_ms: Some(now),
+            ..Default::default()
+        });
+    }
+}
+
+impl Registration {
+    /// Record `job`, a [`purged_job`], or that the request held of the same
+    /// id is purged: it was still being proved, and `erased` says every
+    /// operation it names is erased. Returns whether anything changed.
+    pub fn record_purged(&mut self, job: ErasureJob, erased: impl Fn(&str, u32) -> bool) -> bool {
+        let held = self.erasures.iter_mut();
+        let Some(held) = held.into_iter().find(|j| j.request_id == job.request_id) else {
+            self.erasures.push(job);
+            return true;
+        };
+        let mut named = held
+            .commits
+            .iter()
+            .flat_map(|c| c.slots.iter().map(|slot| (c.commit.as_str(), *slot)));
+        if !held.pending() || !named.all(|(commit, slot)| erased(commit, slot)) {
+            return false;
+        }
+        held.purged_here();
+        true
     }
 }
 

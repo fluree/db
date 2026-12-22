@@ -7,10 +7,11 @@
 //! restore of one ledger from an archive does.
 
 use fluree_db_api::retention::detached::{self, Rewound};
-use fluree_db_api::retention::erasure::records::ErasureRecords;
-use fluree_db_api::retention::erasure::ErasedCommit;
+use fluree_db_api::retention::erasure::records::{self, ErasureRecords};
+use fluree_db_api::retention::erasure::{CommitErasure, ErasedCommit};
 use fluree_db_api::retention::journal::Journal;
 use fluree_db_api::retention::{registry, Registration};
+use fluree_db_core::commit::codec::read_commit_envelope;
 use fluree_db_core::ContentId;
 use std::collections::{BTreeMap, HashMap};
 
@@ -138,14 +139,15 @@ pub(crate) async fn registrations(
     }
     let mut out = Registrations::default();
     for branch in &plan.branches {
-        let restart = copier.erasures.taints(plan, branch);
+        let tainted = copier.erasures.taints(plan, branch);
         // A dropped ledger takes its lineage's journal when it is restored
         // from the drop.
-        let lineage = lineage_of(branch, history).filter(|_| branch.dropped.is_none());
+        let lineage = lineage_of(branch, history);
         let journal = lineage
             .as_ref()
+            .filter(|_| branch.dropped.is_none())
             .and_then(|lineage| journals.get(&lineage.address_digest()));
-        if journal.is_none() && !(restart && branch.retention.is_some()) {
+        if journal.is_none() && !tainted {
             continue;
         }
         let mut registration = match (&branch.retention, &lineage) {
@@ -153,7 +155,11 @@ pub(crate) async fn registrations(
             (None, Some(lineage)) => Registration::of_lineage(lineage.to_string()),
             (None, None) => continue,
         };
-        let mut changed = restart && registration.restart_schedule();
+        let mut changed = false;
+        if tainted {
+            changed |= registration.restart_schedule();
+            changed |= record_purged(copier, plan, branch, &mut registration).await?;
+        }
         if let Some(keys) = journal {
             let later = read_journal(copier, keys).await?;
             let (added, current) = take_later(copier, branch, history, &mut registration, &later)?;
@@ -182,6 +188,55 @@ pub(crate) async fn registrations(
         changed.insert(branch.key.clone(), stored);
     }
     Ok(out)
+}
+
+/// Record in `branch`'s registration the requests that erased part of its
+/// history and that the checkpoint does not know of, or knows as still
+/// being proved. The restored store never held what they removed, so they
+/// are purged there. Without a record of that, a backup of the restored
+/// deployment could not tell that its indexes are clean.
+async fn record_purged(
+    copier: &Copier<'_>,
+    plan: &Plan,
+    branch: &BranchPlan,
+    registration: &mut Registration,
+) -> CopyResult<bool> {
+    let mut requests: BTreeMap<&str, Vec<CommitErasure>> = BTreeMap::new();
+    for chain in copier.erasures.reaching(branch) {
+        let (key, replacement) = read_replacement(&copier.src, chain).await?;
+        let envelope = read_commit_envelope(&replacement).map_err(|e| corrupt(&key, e))?;
+        for step in &chain.steps {
+            if plan.erasures.get(&step.request_id) == Some(&true) {
+                continue;
+            }
+            let commits = requests.entry(&step.request_id).or_default();
+            commits.push(CommitErasure {
+                commit: chain.commit.clone(),
+                t: envelope.t,
+                slots: step.slots.clone(),
+                ledger_id: chain.ledger_id.clone(),
+                branches: vec![format!("{}:{}", branch.ledger, branch.branch)],
+                proved: None,
+            });
+        }
+    }
+    let mut changed = false;
+    for (request, commits) in requests {
+        let authorization = erasures::authorization(&copier.src, request).await?;
+        let authorization = authorization.as_ref();
+        let authorization = authorization.map(|(a, control)| (a.as_slice(), control.as_slice()));
+        let job = records::purged_job(request, commits, authorization)
+            .map_err(|e| corrupt(request, e))?;
+        changed |= registration.record_purged(job, |commit, slot| is_erased(copier, commit, slot));
+    }
+    Ok(changed)
+}
+
+/// Whether operation `slot` of `commit` is erased.
+fn is_erased(copier: &Copier<'_>, commit: &str, slot: u32) -> bool {
+    let id = commit.parse::<ContentId>();
+    let chain = id.ok().and_then(|id| copier.erasures.of(&id));
+    chain.is_some_and(|chain| chain.steps.iter().any(|step| step.slots.contains(&slot)))
 }
 
 fn corrupt(key: &str, e: impl ToString) -> CopyError {
@@ -224,10 +279,7 @@ fn take_later(
     let rewound = Rewound {
         head_t: branch.t,
         holds: &|commit| id(commit).is_some_and(|id| history.holds(&id, &branch.chain)),
-        erased: &|commit, slot| {
-            let erased = id(commit).and_then(|id| copier.erasures.of(&id).cloned());
-            erased.is_some_and(|chain| chain.redacted_slots().contains(&slot))
-        },
+        erased: &|commit, slot| is_erased(copier, commit, slot),
     };
     registration
         .take_later(later, &rewound)

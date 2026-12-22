@@ -15,7 +15,7 @@ use fluree_db_api::retention::registry::EXTRA_KEY;
 use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, RestoreAbort};
 use fluree_db_consensus::raft::state_machine::{CanonicalValue, StoredConfig, StoredConfigPayload};
 use fluree_db_core::reasoning_index::ReasoningIndexes;
-use fluree_db_nameservice::DroppedLedger;
+use fluree_db_nameservice::{ConfigValue, DroppedLedger};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -532,11 +532,14 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
                 changed = true;
             }
         }
-        for (branch, config) in dropped.configs.iter_mut().flatten() {
-            let key = format!("{}:{branch}@{instance}", dropped.name);
-            if let (Some(stored), Some(payload)) =
-                (registrations.dropped.get(&key), &mut config.payload)
-            {
+        for record in &dropped.branches {
+            let key = format!("{}:{}@{instance}", dropped.name, record.branch);
+            if let Some(stored) = registrations.dropped.get(&key) {
+                let configs = dropped.configs.get_or_insert_default();
+                let config = configs
+                    .entry(record.branch.clone())
+                    .or_insert_with(|| ConfigValue::new(1, None));
+                let payload = config.payload.get_or_insert_default();
                 payload.extra.insert(EXTRA_KEY.to_string(), stored.clone());
                 changed = true;
             }

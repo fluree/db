@@ -369,6 +369,21 @@ async fn a_synced_erasure_is_applied_to_an_older_checkpoint() {
     assert_eq!(report.erasures_synced_at_ms, Some(synced.synced_at_ms));
     assert_eq!(report.current_again, []);
     assert_erased(&restored).await;
+    assert_backed_up_whole(&restored).await;
+}
+
+/// A backup of `restored` knows that its index holds nothing erased.
+async fn assert_backed_up_whole(restored: &Deployment) {
+    let Repo { dir, repo } = &repository().await;
+    let report = restored.backed_up(repo).await;
+    assert_eq!(report.uncovered, []);
+    assert_eq!(files_holding(dir.path()), Vec::<PathBuf>::new());
+    let state = repo.state().await.unwrap().erasures.unwrap();
+    assert_eq!(state.known, state.purged);
+    let again = Deployment::start().await;
+    let report = again.restored(repo, None).await;
+    assert_eq!(report.reindex, Vec::<String>::new());
+    assert_erased(&again).await;
 }
 
 /// An erasure the repository never heard of is not applied, and the report
@@ -560,6 +575,7 @@ async fn an_erasure_reaches_a_ledger_dropped_at_the_checkpoint() {
     assert!(restored.fluree.ledger(LEDGER).await.is_err());
     restored.fluree.restore_dropped(&instance).await.unwrap();
     assert_erased(&restored).await;
+    assert_backed_up_whole(&restored).await;
 }
 
 /// An original is deleted only on proof.

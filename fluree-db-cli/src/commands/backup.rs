@@ -11,8 +11,9 @@ use colored::Colorize;
 use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
 use fluree_db_backup::{
-    abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster,
-    CopyCounts, JobKind, ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
+    abort_job, run_backup, run_restore, sync_erasures, AdminClient, BackupOptions, BackupReport,
+    Cluster, CopyCounts, ErasureState, JobKind, ObjectStore, Policy, Repository, RestoreOptions,
+    RestoreReport,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -88,6 +89,24 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
                 print_json(&report)
             } else {
                 print_backup(&report);
+                Ok(())
+            }
+        }
+        BackupAction::SyncErasures {
+            repo,
+            store,
+            allow_plaintext,
+            json,
+        } => {
+            let repository = open_repo(&repo).await?;
+            let live = cluster_store(&store, Access::ReadLive).await?;
+            let synced = sync_erasures(live, &repository, allow_plaintext)
+                .await
+                .map_err(backup_err)?;
+            if json {
+                print_json(&synced)
+            } else {
+                println!("{} {}", "✓".green().bold(), describe_erasures(&synced));
                 Ok(())
             }
         }
@@ -197,6 +216,10 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
         }
         println!("{table}");
     }
+    match &state.erasures {
+        Some(erasures) => println!("{}", describe_erasures(erasures)),
+        None => println!("Erasures and removals have never been synced."),
+    }
     let now = chrono::Utc::now().timestamp_millis();
     for job in &state.jobs {
         let lease = if job.lease_live(now) {
@@ -277,6 +300,12 @@ fn print_backup(report: &BackupReport) {
             collected.seals_deleted,
             collected.checkpoints_removed.len()
         );
+        if collected.erased_commits > 0 {
+            println!(
+                "  nothing in the repository holds what was erased from {} commit(s)",
+                collected.erased_commits
+            );
+        }
         for what in &collected.unreadable {
             println!(
                 "  {} unreadable in the repository, kept what it may reach: {what}",
@@ -301,6 +330,31 @@ fn print_restore(report: &RestoreReport) {
         copied.objects_present
     );
     print_provider_copies(copied);
+    if report.erased_commits > 0 {
+        println!(
+            "  {} permanently erased commit(s) restored as their erasures",
+            report.erased_commits
+        );
+    }
+    match report.erasures_synced_at_ms {
+        Some(at) => println!(
+            "  applied every erasure and removal made before {}",
+            timestamp(at)
+        ),
+        None => println!(
+            "  {} the repository never synced erasures and removals: none is applied",
+            "!".yellow()
+        ),
+    }
+    for again in &report.current_again {
+        println!(
+            "  {} {}: {} value(s) removed after this checkpoint are current again; remove \
+             them again",
+            "!".yellow(),
+            again.ledger,
+            again.occurrences
+        );
+    }
     for what in &report.not_copied {
         println!("  {} not restored: {what}", "!".yellow());
     }
@@ -346,6 +400,22 @@ fn print_provider_copies(copied: &CopyCounts) {
             "  {} of the objects written were copied within S3",
             copied.copied_by_provider
         );
+    }
+}
+
+fn describe_erasures(erasures: &ErasureState) -> String {
+    let synced = format!(
+        "Erasures and removals synced up to {}; {} erased commit(s) known.",
+        timestamp(erasures.synced_at_ms),
+        erasures.commits
+    );
+    if erasures.known == erasures.purged {
+        synced
+    } else {
+        format!(
+            "{synced} Checkpoints may still hold what was erased: a run deletes it once the \
+             cluster has purged its own."
+        )
     }
 }
 

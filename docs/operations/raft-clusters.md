@@ -355,11 +355,15 @@ The one hazard is a file that goes away before the run copies it: an index file 
 
    List every member: whichever one leads answers. Pass `--admin-token` (or set `FLUREE_ADMIN_TOKEN`) when the nodes run with `--admin-auth-mode`.
 
+   If the cluster's storage is encrypted, give the repository a key too: set `FLUREE_BACKUP_KEY` before `init` and for every later command. See [Encryption](../cli/backup.md#encryption).
+
    If the job runner cuts jobs off after a while, add `--time-limit`: the run stops in time and the next one continues it. See [Limiting how long a run takes](../cli/backup.md#limiting-how-long-a-run-takes).
 
 3. Check the run's report. A branch whose index could not be copied is restored without one, and items held outside the store are listed for you to copy separately.
 
 `fluree backup list --repo ...` shows the checkpoints a restore can choose from.
+
+On a cluster that takes [permanent erasures](../transactions/permanent-erasure.md#on-a-cluster), each run also brings the repository's erasures up to date and deletes erased data from its checkpoints. An erasure made after the last run is lost if the cluster is. To shorten that window, run `fluree backup sync-erasures` between backups. See [Permanent erasures and removals](../cli/backup.md#permanent-erasures-and-removals).
 
 ### Restoring into a new cluster
 

@@ -31,7 +31,73 @@ Not included:
 - A mapping document stored at a `fluree:` address of its own. The run reports each one; copy them separately.
 - The cluster's membership, Raft log and queued transactions. A restored cluster keeps its own membership.
 
-A backup refuses an encrypted store, and the cluster refuses a checkpoint while permanent erasure has reached any branch.
+Permanently erased commits are held as their erasures, never as the originals; see [Permanent erasures and removals](#permanent-erasures-and-removals).
+
+## Encryption
+
+Give the repository a key and everything in it is encrypted with AES-256-GCM: objects, checkpoints and the repository's own records. File names stay readable, and they include ledger and branch names.
+
+```bash
+export FLUREE_BACKUP_KEY=$(fluree encryption generate-key)
+fluree backup init --repo s3://fluree-backups/prod
+```
+
+Pass the same key to every later command, as `--repo-key` or in `FLUREE_BACKUP_KEY`. **Store it somewhere other than the repository and the cluster.** Without it, no backup in the repository can be read.
+
+The repository's key has nothing to do with the cluster's. A backup reads the cluster's store with the keys in its `--connection-config`, checks each object, and encrypts it again under the repository's key. So:
+
+- Rotating the cluster's key changes nothing for backups, and an old checkpoint never needs a key the cluster has retired.
+- A restore writes the new store under whatever key the new cluster's `--connection-config` gives, which can be another one.
+- S3 does not copy index files between the buckets itself when either side is encrypted. Their bytes pass through the machine that runs the command.
+
+If the cluster's storage is encrypted and the repository is not, `run` and `sync-erasures` stop rather than store its data unencrypted. A restore stops the same way when the repository is encrypted and the new cluster's store is not. Pass `--allow-plaintext` if that is what you want.
+
+Encryption is chosen when the repository is initialized. To encrypt one that is not, initialize another with a key and back up into it.
+
+### Changing the repository's key
+
+Describe the repository in a connection config instead, with a [set of keys](../security/encryption.md), and pass `--repo-config` in place of `--repo`:
+
+```json
+{
+  "@context": {
+    "@base": "https://example.org/config/",
+    "@vocab": "https://ns.flur.ee/system#"
+  },
+  "@graph": [
+    {
+      "@id": "repository",
+      "@type": "Storage",
+      "s3Bucket": "fluree-backups",
+      "s3Prefix": "prod",
+      "AES256Keys": [
+        { "keyId": 0, "AES256Key": { "envVar": "FLUREE_BACKUP_KEY" } },
+        { "keyId": 1, "AES256Key": { "envVar": "FLUREE_BACKUP_KEY_2" } }
+      ],
+      "AES256CurrentKey": 1
+    },
+    { "@id": "connection", "@type": "Connection", "indexStorage": { "@id": "repository" } }
+  ]
+}
+```
+
+A key given with `--repo-key` has id `0`. New objects are encrypted under the current key, and older ones stay under theirs, so keep every key listed. To stop needing an old key, start a new repository and delete the old one once you no longer need its checkpoints.
+
+## Permanent erasures and removals
+
+A [permanent erasure](../transactions/permanent-erasure.md) destroys data in the cluster, and a [targeted removal](../transactions/history-retention.md#targeted-removal) hides it. Checkpoints taken earlier still hold that data, so the repository follows both:
+
+- **Every run brings them up to date**, whether or not it publishes a checkpoint. `fluree backup sync-erasures` does only that, for running more often than you back up.
+- **Every restore applies all of them**, whichever checkpoint it restores. An erased commit comes back as its erasure. An index from before the erasure is left out, and the restore lists its ledger to reindex. History that was removed is refused.
+- **A run deletes erased data from the repository**, from every checkpoint, once the cluster has [purged](../transactions/permanent-erasure.md#purge) its own storage. It checks the erasure's proofs first. `--no-collect` skips this. A run lists what it could not verify and keeps it.
+
+What to know:
+
+- **The last sync is the limit.** If the cluster is lost after an erasure and before the next sync, the repository never learns of the erasure, and a restore brings the data back. The restore reports the time of the last sync, and `fluree backup list` shows it.
+- **Until the cluster purges an erasure, runs leave out the affected indexes.** The run reports each one, and the first run after the purge copies it.
+- **An erasure covers the commits its request named.** A branch or ledger that was deleted before the request, and that an older checkpoint still holds, was not part of it. If such a copy may hold the data, shorten how long checkpoints are kept with `fluree backup policy`.
+- **Restore erased history into file storage.** A server cannot read an erased commit from S3, so a restore into S3 is refused.
+- **A value that was removed but not erased can come back.** If it was current at the checkpoint, it is current in the restored ledger. The restore lists those ledgers; make the removal again.
 
 ## Common options
 
@@ -39,8 +105,10 @@ A backup refuses an encrypted store, and the cluster refuses a checkpoint while 
 |--------|-------------|
 | `--repo <LOCATION>` | The repository: a folder, or `s3://bucket/prefix`. |
 | `--repo-endpoint <URL>` | Endpoint of an S3-compatible service that holds the repository. |
+| `--repo-key <KEY>` | Key the repository is encrypted under: 32 bytes in base64. Also read from `FLUREE_BACKUP_KEY`. See [Encryption](#encryption). |
+| `--repo-config <PATH>` | The repository as a connection config (JSON-LD), in place of `--repo` and `--repo-key`. For a set of keys, or S3 settings the other options do not cover. |
 | `--storage-path <DIR>` | The cluster's store, as the nodes' `--storage-path`. |
-| `--connection-config <PATH>` | The nodes' connection config (JSON-LD), for S3 storage. Use this or `--storage-path`. |
+| `--connection-config <PATH>` | The nodes' connection config (JSON-LD), for S3 or encrypted storage. Use this or `--storage-path`. |
 | `--cluster <URL>` | Admin URL of a cluster member (e.g. `http://node-1-private:9090`). Repeat it for each member; the leader answers. |
 | `--admin-token <TOKEN>` | Bearer token for the admin routes when the nodes require one. Also read from `FLUREE_ADMIN_TOKEN`. |
 
@@ -61,6 +129,8 @@ Create an empty repository.
 ```bash
 fluree backup init --repo s3://fluree-backups/prod [--keep-days 30]
 ```
+
+With a key (`--repo-key`, `FLUREE_BACKUP_KEY` or `--repo-config`), the repository is [encrypted](#encryption).
 
 | Option | Description |
 |--------|-------------|
@@ -96,6 +166,7 @@ fluree backup run \
 |--------|-------------|
 | `--no-collect` | Publish without expiring or collecting. |
 | `--time-limit <DURATION>` | Stop copying after this long, for example `14m` or `2h`, and exit with code `5`. See [Limiting how long a run takes](#limiting-how-long-a-run-takes). |
+| `--allow-plaintext` | Back up a cluster whose storage is encrypted into a repository that is not. |
 | `--json` | Print the report as JSON. |
 
 The report gives the published checkpoint's id, term and log index, and what the run copied. It also flags:
@@ -137,6 +208,21 @@ The limit covers copying, and waiting for a collection that another run has unde
 | `2` | The command was given wrong options. |
 | `5` | It reached `--time-limit`. Run it again to continue. |
 
+## fluree backup sync-erasures
+
+Bring the repository's [permanent erasures and removals](#permanent-erasures-and-removals) up to date without a backup.
+
+```bash
+fluree backup sync-erasures --repo s3://fluree-backups/prod --storage-path /mnt/fluree
+```
+
+It reads only the cluster's store, not its admin routes, and copies what changed since the last sync. Run it as often as you need a restore to know of an erasure. It can run beside a backup, and waits up to 5 minutes for a collection to finish. Erased data leaves the repository at a later `run`, not here.
+
+| Option | Description |
+|--------|-------------|
+| `--allow-plaintext` | Sync from a cluster whose storage is encrypted into a repository that is not. |
+| `--json` | Print the result as JSON. |
+
 ## fluree backup list
 
 List the repository's checkpoints, newest first, with any running jobs and the policy.
@@ -145,7 +231,7 @@ List the repository's checkpoints, newest first, with any running jobs and the p
 fluree backup list --repo s3://fluree-backups/prod [--json]
 ```
 
-`SOURCE` is where in the cluster's log the checkpoint was taken: the Raft term and log index. A checkpoint marked `PINNED` is being read by a restore and will not expire until that restore finishes. A job whose lease has expired belongs to a run that stopped: the next run of its kind takes it over, or `fluree backup abort` drops it.
+`SOURCE` is where in the cluster's log the checkpoint was taken: the Raft term and log index. A checkpoint marked `PINNED` is being read by a restore and will not expire until that restore finishes. A job whose lease has expired belongs to a run that stopped: the next run of its kind takes it over, or `fluree backup abort` drops it. The list also says how far erasures and removals are synced, and whether checkpoints may still hold erased data.
 
 ## fluree backup restore
 
@@ -162,6 +248,7 @@ fluree backup restore \
 | Option | Description |
 |--------|-------------|
 | `--checkpoint <ID>` | The checkpoint to restore, as `list` shows it. Default: the newest. |
+| `--allow-plaintext` | Restore an encrypted repository into a cluster whose storage is not encrypted. |
 | `--json` | Print the report as JSON. |
 
 Here `--storage-path` or `--connection-config` names the **new** cluster's store, and `--cluster` names its members. The new cluster must already be initialized (`fluree cluster init`), with its leader running, and every member must run a release with the restore route.
@@ -174,6 +261,7 @@ The report lists what needs attention afterwards:
 
 - **Ledgers to reindex.** Their index was not in the backup, so queries read from commits until a reindex runs: `fluree reindex <ledger> --remote <name>`, or `POST /v1/fluree/reindex`.
 - **Graph sources to rebuild.** BM25 indexes rebuild with `fluree bm25 sync --index <name>` or `POST /v1/fluree/bm25/sync`. Vector indexes rebuild with `resync_vector_index` in the Rust API.
+- **Values that are current again.** They were removed after the checkpoint and not erased. Make the removal again.
 - **Graph sources this release cannot rebuild.** Geo graph sources come back without their index (`cannotRebuild` in the JSON report).
 
 A restore that stopped holds its checkpoint and keeps collection waiting until it is run again. To give one up instead, use `fluree backup abort`.
