@@ -57,6 +57,11 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
                 .map(|limit| super::token::parse_duration(&limit))
                 .transpose()?
                 .map(Duration::from_secs);
+            if time_limit.is_some_and(|limit| limit.is_zero()) {
+                return Err(CliError::Usage(
+                    "--time-limit must be longer than zero".to_string(),
+                ));
+            }
             let repository = open_repo(&repo).await?;
             let live = cluster_store(&store, Access::ReadLive).await?;
             let options = BackupOptions {
