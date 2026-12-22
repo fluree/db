@@ -667,7 +667,7 @@ async fn run_on_demand(
         // known, and its consequences are already in that state.
         let wanted: Vec<ReadKey> = new_delta
             .iter()
-            .filter(|f| !derived.contains(&f.s, &f.p, &f.o))
+            .filter(|f| !derived.contains_flake(f))
             .map(|f| ReadKey::Ps(f.p.clone(), f.s.clone()))
             .collect();
         let wanted_bytes = wanted.iter().map(ReadKey::approx_bytes).sum();
@@ -691,13 +691,13 @@ async fn run_on_demand(
         }
         let mut next = DeltaSet::new();
         for flake in new_delta.iter() {
-            if derived.contains(&flake.s, &flake.p, &flake.o) {
+            if derived.contains_flake(flake) {
                 continue;
             }
-            let o = DerivedSet::object_hash(&flake.o);
+            let o = DerivedSet::term_hash(flake);
             let held = cache
                 .get(&ReadKey::Ps(flake.p.clone(), flake.s.clone()))
-                .is_some_and(|facts| facts.iter().any(|f| DerivedSet::object_hash(&f.o) == o));
+                .is_some_and(|facts| facts.iter().any(|f| DerivedSet::term_hash(f) == o));
             if held {
                 derived.register_base(flake);
             } else if derived.try_add(flake.clone()) {

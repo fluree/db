@@ -1353,3 +1353,55 @@ SELECT * WHERE { ?s ?p ?o }";
     let err = support::query_sparql(&fluree, &ledger, bad_pragma).await;
     assert!(err.is_err(), "unknown reasoning mode should error");
 }
+
+#[tokio::test]
+async fn owl2rl_sub_property_keeps_literal_language_tags() {
+    // prp-spo1 copies the whole literal: two values that differ only by
+    // language stay two values.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/sub-property-lang").await;
+
+    let data = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "owl": "http://www.w3.org/2002/07/owl#",
+            "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+        },
+        "@graph": [
+            {"@id": "ex:altLabel", "@type": "owl:DatatypeProperty", "rdfs:subPropertyOf": {"@id": "ex:label"}},
+            {"@id": "ex:otherLabel", "@type": "owl:DatatypeProperty", "rdfs:subPropertyOf": {"@id": "ex:name"}},
+            {"@id": "ex:nickLabel", "@type": "owl:DatatypeProperty", "rdfs:subPropertyOf": {"@id": "ex:name"}},
+            {"@id": "ex:bob",
+             "ex:label": {"@value": "a", "@language": "fr"},
+             "ex:altLabel": {"@value": "a", "@language": "en"},
+             "ex:otherLabel": {"@value": "b", "@language": "en"},
+             "ex:nickLabel": {"@value": "b", "@language": "de"}}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &data).await.unwrap().ledger;
+
+    for (property, value, langs) in [
+        ("ex:label", "a", ["en", "fr"]),
+        ("ex:name", "b", ["de", "en"]),
+    ] {
+        let q = json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": ["?l", "?lang"],
+            "where": [{"@id": "ex:bob", property: "?l"}, ["bind", "?lang", "(lang ?l)"]],
+            "reasoning": "owl2rl"
+        });
+
+        let rows = support::query_jsonld(&fluree, &ledger, &q)
+            .await
+            .unwrap()
+            .to_jsonld(&ledger.snapshot)
+            .unwrap();
+
+        let expected = json!(langs.map(|lang| json!([{"@value": value, "@language": lang}, lang])));
+        assert_eq!(
+            normalize_rows(&rows),
+            normalize_rows(&expected),
+            "{property}"
+        );
+    }
+}

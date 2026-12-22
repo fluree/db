@@ -3,7 +3,7 @@
 //! The DerivedSet tracks all facts derived during reasoning, providing
 //! efficient deduplication and predicate-indexed lookups for rule joins.
 
-use fluree_db_core::flake::Flake;
+use fluree_db_core::flake::{Flake, FlakeMeta};
 use fluree_db_core::value::FlakeValue;
 use fluree_db_core::Sid;
 use hashbrown::{HashMap, HashSet};
@@ -14,7 +14,7 @@ pub struct DerivedSet {
     /// All derived flakes
     flakes: Vec<Flake>,
     /// Set of (s, p, o) tuples for deduplication
-    /// We use a simplified key: (s, p, o_hash) where o_hash is computed from FlakeValue
+    /// We use a simplified key: (s, p, o_hash) where o_hash is [`Self::term_hash`]
     seen: HashSet<(Sid, Sid, u64)>,
     /// Index by predicate for join lookups
     by_p: HashMap<Sid, Vec<usize>>,
@@ -148,26 +148,45 @@ impl DerivedSet {
         hasher.finish()
     }
 
+    /// The object part of a fact's key.
+    ///
+    /// An IRI object is identified by itself. A literal also carries its
+    /// datatype, language tag and list position.
+    pub(crate) fn term_hash(flake: &Flake) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let value = Self::object_hash(&flake.o);
+        if matches!(flake.o, FlakeValue::Ref(_)) {
+            return value;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        flake.dt.hash(&mut hasher);
+        flake
+            .m
+            .as_ref()
+            .and_then(|m| m.lang.as_ref())
+            .hash(&mut hasher);
+        flake
+            .m
+            .as_ref()
+            .and_then(FlakeMeta::place)
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Register a base (seed) fact's content key.
     ///
     /// Any fact later added with the same (s, p, o) content is retained for
     /// rule joins but treated as pre-existing: it does not count toward
     /// derived totals and is excluded from [`Self::into_derived_flakes`].
     pub fn register_base(&mut self, flake: &Flake) {
-        self.base_keys.insert((
-            flake.s.clone(),
-            flake.p.clone(),
-            Self::object_hash(&flake.o),
-        ));
+        self.base_keys
+            .insert((flake.s.clone(), flake.p.clone(), Self::term_hash(flake)));
     }
 
     /// Try to add a flake, returns true if it was new
     pub fn try_add(&mut self, flake: Flake) -> bool {
-        let key = (
-            flake.s.clone(),
-            flake.p.clone(),
-            Self::object_hash(&flake.o),
-        );
+        let key = (flake.s.clone(), flake.p.clone(), Self::term_hash(&flake));
 
         if self.seen.contains(&key) {
             return false;
@@ -224,9 +243,19 @@ impl DerivedSet {
     /// pushed every re-derived fact into the round's delta, where the in-round
     /// cap counted it. A closure deriving nothing new could report
     /// `capped: "facts"`, and the truncated result was then cached.
+    ///
+    /// `o` must be an IRI; use [`Self::contains_flake`] for any other object.
     pub fn contains(&self, s: &Sid, p: &Sid, o: &FlakeValue) -> bool {
-        let key = (s.clone(), p.clone(), Self::object_hash(o));
-        self.seen.contains(&key) || self.base_keys.contains(&key)
+        self.contains_key(&(s.clone(), p.clone(), Self::object_hash(o)))
+    }
+
+    /// [`Self::contains`] for a fact with any kind of object.
+    pub(crate) fn contains_flake(&self, flake: &Flake) -> bool {
+        self.contains_key(&(flake.s.clone(), flake.p.clone(), Self::term_hash(flake)))
+    }
+
+    fn contains_key(&self, key: &(Sid, Sid, u64)) -> bool {
+        self.seen.contains(key) || self.base_keys.contains(key)
     }
 
     /// Get all flakes with a specific predicate

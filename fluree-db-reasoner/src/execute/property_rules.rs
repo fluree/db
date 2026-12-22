@@ -297,13 +297,11 @@ pub(crate) fn fire_sub_property(ontology: &OntologyRL, flake: &Flake, ctx: &mut 
             flake.dt.clone(),
             ctx.t,
             true,
-            None,
+            // Language tag and list position belong to the literal.
+            flake.m.clone(),
         );
 
-        if !ctx
-            .derived
-            .contains(&derived_flake.s, &derived_flake.p, &derived_flake.o)
-        {
+        if !ctx.derived.contains_flake(&derived_flake) {
             ctx.new_delta.push(derived_flake);
             ctx.diagnostics.record_rule_fired("prp-spo1");
         }

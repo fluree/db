@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::same_as::SameAsTracker;
+use fluree_db_core::flake::FlakeMeta;
 
 #[test]
 fn test_delta_set_basic() {
@@ -144,4 +145,27 @@ fn test_recanonicalize_no_change_when_already_canonical() {
     if let FlakeValue::Ref(o) = &flake.o {
         assert_eq!(*o, sid(5));
     }
+}
+
+#[test]
+fn test_literals_differing_in_datatype_or_list_position_are_distinct() {
+    let literal = |dt: u16, i: Option<i32>| {
+        let meta = i.map(|i| FlakeMeta {
+            i: Some(i),
+            ..FlakeMeta::default()
+        });
+        Flake::new(sid(1), sid(10), FlakeValue::Long(1), sid(dt), 1, true, meta)
+    };
+    let mut delta = DeltaSet::new();
+    let mut derived = DerivedSet::new();
+    for flake in [
+        literal(100, None),
+        literal(101, None),
+        literal(100, Some(0)),
+    ] {
+        delta.push(flake.clone());
+        assert!(derived.try_add(flake));
+    }
+    assert_eq!(delta.len(), 3);
+    assert!(!derived.try_add(literal(100, None)));
 }
