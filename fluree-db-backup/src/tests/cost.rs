@@ -226,12 +226,13 @@ async fn a_restore_run_again_into_an_emptied_store_copies_everything() {
 async fn an_index_after_one_that_was_not_copied_is_compared_with_the_last_that_was() {
     let live_dir = tempfile::tempdir().unwrap();
     let fluree = fixture(live_dir.path()).await;
-    let repo = Repository::init(memory(), Policy { keep_days: None })
+    let (repo_store, counts) = Counting::wrap(memory());
+    let repo = Repository::init(repo_store, Policy { keep_days: None })
         .await
         .unwrap();
     let cluster = FakeCluster::default();
     let mut runs = Vec::new();
-    let (live, counts) = counted(live_dir.path());
+    let live = file_store(live_dir.path());
     let mut damaged = None;
     for index in 10..13 {
         if index == 11 {
@@ -263,9 +264,9 @@ async fn an_index_after_one_that_was_not_copied_is_compared_with_the_last_that_w
             .unwrap();
         let manifest = published_manifest(&repo, &report.published.unwrap().id).await;
         let main = manifest.entry("bk:main").unwrap().clone();
-        runs.push((main, counts.get_keys.lock().unwrap().clone()));
+        runs.push(main);
     }
-    let [(first, copied), (second, _), (third, read)] = &runs[..] else {
+    let [first, second, third] = &runs[..] else {
         unreachable!()
     };
     assert!(first.coverage.index);
@@ -273,6 +274,60 @@ async fn an_index_after_one_that_was_not_copied_is_compared_with_the_last_that_w
     assert_eq!(second.coverage.base, first.index);
     assert!(third.coverage.index && third.index == second.index);
 
-    let again: Vec<_> = read.iter().filter(|key| copied.contains(key)).collect();
-    assert!(again.is_empty(), "read again: {again:?}");
+    let base: fluree_db_core::ContentId = first.index.as_ref().unwrap().parse().unwrap();
+    let read = counts.get_keys.lock().unwrap();
+    assert!(
+        read.iter().any(|key| key.contains(&base.address_digest())),
+        "the third run reads the first's root to compare with"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_deletes_a_ledger_in_a_request_for_seals_and_one_for_objects() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let fluree = fixture(live_dir.path()).await;
+    fluree.create_ledger("kept").await.unwrap();
+    insert(&fluree, "kept:main", "k", "kept").await;
+    let (repo_store, counts) = Counting::wrap(memory());
+    let repo = Repository::init(repo_store, Policy { keep_days: Some(0) })
+        .await
+        .unwrap();
+    let ids = ["bk:main", "bk:dev", "kept:main"].map(String::from);
+    let cluster = FakeCluster::default();
+    cluster.set(checkpoint_ids(live_dir.path(), &fluree, 1, &ids).await);
+    let live = file_store(live_dir.path());
+    run_backup(Arc::clone(&live), &repo, &cluster, &options())
+        .await
+        .unwrap();
+
+    cluster.set(checkpoint_ids(live_dir.path(), &fluree, 2, &ids[2..]).await);
+    run_backup(Arc::clone(&live), &repo, &cluster, &options())
+        .await
+        .unwrap();
+    // The first expires once the second's capture is in the past.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    counts.reset();
+    let report = run_backup(live, &repo, &cluster, &BackupOptions::default())
+        .await
+        .unwrap();
+    let collected = report.collected.expect("collection ran");
+    assert!(collected.objects_deleted > 10, "{collected:?}");
+    assert!(collected.seals_deleted > 2, "{collected:?}");
+    // The third request is for the expired checkpoint's files; the fourth
+    // and fifth are for the backup job's, which found nothing to publish.
+    let deletes = counts.deletes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(deletes <= 5, "{deletes} requests");
+
+    let target_dir = tempfile::tempdir().unwrap();
+    run_restore(
+        &repo,
+        file_store(target_dir.path()),
+        &cluster,
+        &RestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    copy_nameservice(live_dir.path(), target_dir.path());
+    let restored = open(target_dir.path()).await;
+    assert_eq!(names(&restored, "kept:main").await, ["kept"]);
 }
