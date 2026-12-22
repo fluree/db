@@ -370,3 +370,96 @@ async fn filter_sees_a_value_a_later_triple_fills_after_an_optional() {
         }
     }
 }
+
+/// A GRAPH block that binds a shared variable only under OPTIONAL is joined with
+/// the value bound outside it, not evaluated with that value already set
+/// (fluree/db#2521).
+#[tokio::test]
+async fn graph_optional_joins_a_variable_bound_outside_the_block() {
+    use crate::support::{query_jsonld, query_sparql};
+    let alias = "filter-scope/graph-optional:main";
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, alias).await;
+    let txn = json!({
+        "@context": ctx(),
+        "@graph": [
+            {"@id": "ex:p1", "ex:name": "Ada", "ex:country": "UK"},
+            {"@id": "ex:p2", "ex:name": "Cy", "ex:country": "US"},
+            {"@id": "ex:p3", "ex:name": "Bo"},
+            {"@id": "ex:q", "ex:wants": "UK"}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &txn).await.expect("seed").ledger;
+
+    let values = "VALUES ?k { \"UK\" }";
+    let block = format!("GRAPH <{alias}> {{ ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} }}");
+    let joined = json!([["Ada", "UK"], ["Bo", "UK"]]);
+    for (select, body, expected) in [
+        ("?n ?k", format!("{values} {block}"), joined.clone()),
+        (
+            "?n ?k",
+            format!("ex:q ex:wants ?k . {block}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{values} {block} FILTER(?k = \"UK\" && ?n != \"x\")"),
+            joined.clone(),
+        ),
+        (
+            "?n ?c",
+            format!(
+                "{values} GRAPH <{alias}> {{ ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} \
+                 BIND(COALESCE(?k, \"unset\") AS ?c) }}"
+            ),
+            json!([["Ada", "UK"], ["Bo", "unset"]]),
+        ),
+        (
+            "?n ?k",
+            format!("GRAPH <{alias}> {{ {values} ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} }}"),
+            json!([["Ada", "UK"], ["Bo", "UK"], ["Cy", "UK"]]),
+        ),
+        (
+            "?n ?k",
+            format!("{values} GRAPH <{alias}> {{ ?p ex:name ?n . ?p ex:country ?k }}"),
+            json!([["Ada", "UK"]]),
+        ),
+    ] {
+        let q = format!(
+            "PREFIX ex: <http://example.org/ns/> SELECT {select} WHERE {{ {body} }} ORDER BY ?n"
+        );
+        let rows = query_sparql(&fluree, &ledger, &q)
+            .await
+            .expect("sparql")
+            .to_jsonld(&ledger.snapshot)
+            .expect("format");
+        assert_eq!(rows, expected, "{q}");
+    }
+
+    // The merge drops Cy, so the block must not be cut short by the LIMIT.
+    let q = format!(
+        "PREFIX ex: <http://example.org/ns/> SELECT ?n WHERE {{ {values} {block} }} LIMIT 2"
+    );
+    let rows = query_sparql(&fluree, &ledger, &q)
+        .await
+        .expect("sparql")
+        .to_jsonld(&ledger.snapshot)
+        .expect("format");
+    assert_eq!(rows.as_array().map(Vec::len), Some(2), "{q}");
+
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?n", "?k"],
+        "where": [["graph", alias,
+            {"@id": "?p", "ex:name": "?n"},
+            ["optional", {"@id": "?p", "ex:country": "?k"}]]],
+        "values": ["?k", ["UK"]],
+        "orderBy": "?n"
+    });
+    let rows = query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect("jsonld")
+        .to_jsonld(&ledger.snapshot)
+        .expect("format");
+    assert_eq!(rows, joined, "{q}");
+}
