@@ -7457,6 +7457,24 @@ async fn cypher_unwind_pattern_comprehension_emits_one_row_per_match() {
         .expect("jsonld");
     assert_eq!(bound, direct, "binding the list first agrees: {bound}");
 
+    let exists = fluree
+        .query_cypher(
+            &db,
+            r#"MATCH (a:Person {role: "start"})
+               UNWIND [EXISTS { (a)-[:KNOWS]->() }] AS x
+               RETURN x"#,
+        )
+        .await
+        .expect("unwind a list holding EXISTS")
+        .to_jsonld_async(db.as_graph_db_ref())
+        .await
+        .expect("jsonld");
+    assert_eq!(
+        exists,
+        json!([[true]]),
+        "EXISTS inside the list resolves per row: {exists}"
+    );
+
     let empty = fluree
         .query_cypher(
             &db,

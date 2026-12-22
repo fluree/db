@@ -6,7 +6,8 @@
 //! (Cypher semantics: `UNWIND []` / `UNWIND null` yields nothing). A pattern
 //! embedded in the list (EXISTS, a pattern comprehension) is resolved per row
 //! before that evaluation, the same way BIND does; left unresolved, the
-//! synchronous evaluator answers unbound and UNWIND emits nothing.
+//! synchronous evaluator answers unbound and UNWIND emits nothing. Metadata
+//! reads are likewise resolved per row under a non-root view policy.
 //!
 //! Cypher `UNWIND <expr> AS var` over a *non-constant* list — e.g.
 //! `UNWIND nodes(path) AS n`. A constant list (`UNWIND [1,2,3] AS x`) lowers to
@@ -40,6 +41,9 @@ pub struct UnwindOperator {
     /// that has to be resolved per row before the list is evaluated. The
     /// common case (no embedded pattern) stays on the synchronous path.
     has_exists: bool,
+    /// True when `list` reads Cypher metadata (`keys`, `labels`, ...), which
+    /// has to be resolved per row under a non-root view policy.
+    has_metadata: bool,
     /// Temporal context for that per-row resolution. Defaults to current-state;
     /// a history query passes its own via [`Self::with_planning`].
     planning: crate::temporal_mode::PlanningContext,
@@ -64,6 +68,7 @@ impl UnwindOperator {
                 }
             };
         let has_exists = crate::filter::contains_exists(&list);
+        let has_metadata = crate::eval::metadata_resolve::contains_metadata_read(&list);
         Self {
             child,
             list,
@@ -73,6 +78,7 @@ impl UnwindOperator {
             state: OperatorState::Created,
             out_schema: None,
             has_exists,
+            has_metadata,
             planning: crate::temporal_mode::PlanningContext::current(),
         }
     }
@@ -150,6 +156,17 @@ impl Operator for UnwindOperator {
                 };
                 let row_view = input_batch.row_view(row_idx).unwrap();
                 let list = resolved.as_ref().unwrap_or(&self.list);
+                // Under a non-root policy the synchronous metadata readers are
+                // fail-closed; resolve through the policy-filtered path, as BIND does.
+                let metadata_resolved = if self.has_metadata && !ctx.allow_unfiltered() {
+                    Some(
+                        crate::eval::metadata_resolve::resolve_row_metadata(list, &row_view, ctx)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                let list = metadata_resolved.as_ref().unwrap_or(list);
                 // A list element evaluates through the binding-producing path.
                 let elements = match list.try_eval_to_binding(&row_view, Some(ctx))? {
                     Binding::List(items) => items,
