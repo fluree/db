@@ -30,18 +30,6 @@ pub const PART_BYTES: usize = 128 * 1024;
 /// Longest restore operation name [`install`] proposes.
 pub const MAX_OPERATION_BYTES: usize = 256;
 
-/// Most bytes the log entry of one restore part encodes to: [`PART_BYTES`],
-/// the operation name, and the entry's own framing.
-///
-/// openraft sends up to `max_payload_entries` log entries in one append
-/// request, and a peer refuses a request larger than
-/// `append_entries_max_body_bytes`. A follower catching up across a restore
-/// receives its parts in full batches, so
-/// [`RaftIntegration::bootstrap`](super::integration::RaftIntegration::bootstrap)
-/// caps a batch at what fits that limit in entries of this size. Under the
-/// defaults (300 entries, 64 MiB) the cap changes nothing.
-pub const PART_ENTRY_BYTES: u64 = (PART_BYTES + MAX_OPERATION_BYTES + 256) as u64;
-
 /// Why a checkpoint could not be captured.
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -166,7 +154,7 @@ fn refused(response: Response) -> InstallError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raft::state_machine::{checkpoint_fixture, NewLedger, RestoreCommand};
+    use crate::raft::state_machine::{checkpoint_fixture, NewLedger};
     use crate::raft::state_machine_adapter::{NameServiceObserver, StateMachineAdapter};
     use crate::raft::storage::memory::MemoryRaftStorage;
     use openraft::storage::RaftStateMachine;
@@ -209,34 +197,6 @@ mod tests {
             NameServiceCheckpoint::from_json(br#"{"format": 1}"#),
             Err(UnreadableCheckpoint::Malformed(_))
         ));
-    }
-
-    /// The bound a batch of restore parts is capped by holds every part.
-    #[test]
-    fn a_restore_part_entry_fits_its_bound() {
-        let entry: Entry<TypeConfig> = Entry {
-            log_id: LogId {
-                leader_id: CommittedLeaderId::new(u64::MAX, u64::MAX),
-                index: u64::MAX,
-            },
-            payload: EntryPayload::Normal(Command::Restore(RestoreCommand::Part {
-                operation: "o".repeat(MAX_OPERATION_BYTES),
-                number: u32::MAX,
-                bytes: vec![u8::MAX; PART_BYTES],
-            })),
-        };
-        let encoded = postcard::to_allocvec(&entry).unwrap().len() as u64;
-        assert!(
-            encoded <= PART_ENTRY_BYTES,
-            "{encoded} > {PART_ENTRY_BYTES}"
-        );
-        let batch = openraft::Config::default().max_payload_entries;
-        let limit =
-            fluree_raft_core::network::RaftTransportConfig::default().append_entries_max_body_bytes;
-        assert!(
-            batch * PART_ENTRY_BYTES <= limit as u64,
-            "the default batch is capped"
-        );
     }
 
     fn log_id(index: u64) -> LogId<crate::raft::NodeId> {

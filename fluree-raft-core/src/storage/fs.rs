@@ -28,8 +28,8 @@
 //! operation.
 
 use super::{
-    LogEntry, LogId, LogState, RaftLogStore, RaftSnapshotStore, RaftStorage, SnapshotId,
-    SnapshotMeta, StorageError, Vote,
+    fitting_prefix, LogEntry, LogId, LogState, RaftLogStore, RaftSnapshotStore, RaftStorage,
+    SnapshotId, SnapshotMeta, StorageError, Vote,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -797,6 +797,25 @@ impl Inner {
         Ok(out)
     }
 
+    fn read_range_within(
+        &self,
+        range: Range<u64>,
+        max_bytes: u64,
+    ) -> Result<Vec<LogEntry>, StorageError> {
+        let payload =
+            |loc: &Loc| u64::from(loc.len).saturating_sub((FRAME_HEADER + FRAME_HASH) as u64);
+        let keep = fitting_prefix(
+            self.index.range(range.clone()).map(|(_, loc)| payload(loc)),
+            max_bytes,
+        );
+        let end = self
+            .index
+            .range(range.clone())
+            .nth(keep)
+            .map_or(range.end, |(&index, _)| index);
+        self.read_range(range.start..end)
+    }
+
     fn truncate_from(&mut self, from_index: u64) -> Result<(), StorageError> {
         if self
             .index
@@ -1018,6 +1037,15 @@ impl RaftLogStore for FsRaftLogStore {
 
     async fn read_range(&self, range: Range<u64>) -> Result<Vec<LogEntry>, StorageError> {
         self.with_inner(move |inner| inner.read_range(range)).await
+    }
+
+    async fn read_range_within(
+        &self,
+        range: Range<u64>,
+        max_bytes: u64,
+    ) -> Result<Vec<LogEntry>, StorageError> {
+        self.with_inner(move |inner| inner.read_range_within(range, max_bytes))
+            .await
     }
 
     async fn truncate_from(&self, from_index: u64) -> Result<(), StorageError> {
@@ -1331,6 +1359,30 @@ mod tests {
         assert_eq!(got.len(), 3);
         assert_eq!(got[0].log_id, LogId::new(1, 1));
         assert_eq!(got[2].log_id, LogId::new(1, 3));
+    }
+
+    /// A bounded read counts payload bytes, stops before the budget is
+    /// passed, and always returns the range's first entry.
+    #[tokio::test]
+    async fn a_bounded_read_returns_the_prefix_that_fits() {
+        let (_dir, store) = fresh_log_store().await;
+        let sized = |index: u64| LogEntry {
+            log_id: LogId::new(1, index),
+            payload: vec![index as u8; 100],
+        };
+        store
+            .append(&(1..=5).map(sized).collect::<Vec<_>>())
+            .await
+            .unwrap();
+        let read = async |range, max_bytes| -> Vec<u64> {
+            let got = store.read_range_within(range, max_bytes).await.unwrap();
+            got.iter().map(|e| e.log_id.index).collect()
+        };
+        assert_eq!(read(2..6, 250).await, [2, 3]);
+        assert_eq!(read(2..6, 300).await, [2, 3, 4]);
+        assert_eq!(read(2..6, 10).await, [2]);
+        assert_eq!(read(0..100, u64::MAX).await, [1, 2, 3, 4, 5]);
+        assert!(read(6..9, 10).await.is_empty());
     }
 
     #[tokio::test]

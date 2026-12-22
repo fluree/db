@@ -278,6 +278,7 @@ pub enum RestoreCommand {
     Part {
         operation: String,
         number: u32,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     /// Install the staged file at once.

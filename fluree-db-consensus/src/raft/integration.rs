@@ -31,7 +31,7 @@
 
 use crate::raft::erasure::ErasureNode;
 use crate::raft::{
-    admin as raft_admin, checkpoint,
+    admin as raft_admin,
     forward::LeaderForwarder,
     index_fence::{index_fence_router, RaftIndexFence},
     log_adapter::LogAdapter,
@@ -282,7 +282,9 @@ impl RaftIntegration {
         let waiter_map = Arc::new(WaiterMap::new());
         let staged_receipts = Arc::new(StagedReceiptMap::new());
         let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
-        let log = LogAdapter::new(Arc::clone(&storage));
+        let log = LogAdapter::new(Arc::clone(&storage)).with_batch_bytes(
+            runtime::append_batch_bytes(&config.network_config.transport),
+        );
         // `open` restores state from storage's current snapshot if one
         // exists; required on restart so openraft's log replay starts
         // from `last_applied + 1` instead of index 0 (the latter
@@ -300,15 +302,7 @@ impl RaftIntegration {
         let sm = StateMachineAdapter::open(Arc::clone(&storage), observer).await?;
         let shared_state = sm.shared_state();
 
-        let mut raft_config = config.raft_config;
-        // A follower catching up across a restore takes its parts in full
-        // batches; see `checkpoint::PART_ENTRY_BYTES`.
-        runtime::cap_payload_entries(
-            &mut raft_config,
-            &config.network_config.transport,
-            checkpoint::PART_ENTRY_BYTES,
-        );
-        let raft_cfg = Arc::new(raft_config.validate()?);
+        let raft_cfg = Arc::new(config.raft_config.validate()?);
 
         // Liveness invariant: a candidate must outlast its own vote RPCs
         // before re-electing, or a failover livelocks. Checked here
