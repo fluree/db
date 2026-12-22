@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fluree_db_api::retention::erasure::{ErasureConfig, ErasureJob, ErasureRequest, Verifier};
-use fluree_db_api::retention::{FactSelector, RemovalRequest};
+use fluree_db_api::retention::{FactSelector, OccurrenceRef, RemovalRequest};
 use fluree_db_api::{DropMode, Fluree, FlureeBuilder, NameServiceMode, ReindexOptions};
 use fluree_db_backup::open::{file_store, Access};
 use fluree_db_backup::{
@@ -21,6 +21,7 @@ use fluree_db_consensus::raft::integration::{RaftBootstrapConfig, RaftIntegratio
 use fluree_db_consensus::raft::ClusterNode;
 use fluree_db_consensus::retention::CommitterRetentionWriter;
 use fluree_db_consensus::{Command, TransactionBody, TransactionRequest};
+use fluree_db_core::{collect_first_parent_cids, load_commit_envelope_by_id, ContentId};
 use fluree_db_erasure::testing::NativeProver;
 use fluree_db_nameservice::NameServicePublisher;
 use serde_json::{json, Value};
@@ -138,10 +139,14 @@ impl Deployment {
     }
 
     async fn erase_email(&self, subject: &str, value: &str) {
-        let request = ErasureRequest {
+        self.erase_all(ErasureRequest {
             matching: vec![email_of(subject, value)],
             ..Default::default()
-        };
+        })
+        .await;
+    }
+
+    async fn erase_all(&self, request: ErasureRequest) {
         self.fluree
             .erase_occurrences_with(&self.writer(), LEDGER, request, None)
             .await
@@ -198,6 +203,24 @@ impl Deployment {
         let ledger = self.fluree.ledger(LEDGER).await.unwrap();
         let rows = rows.to_jsonld(&ledger.snapshot).unwrap();
         Ok(rows.as_array().cloned().unwrap_or_default())
+    }
+
+    /// Each commit's id and the transaction document it names, oldest first.
+    async fn commits(&self) -> Vec<(ContentId, Option<ContentId>)> {
+        let ns = self.fluree.nameservice();
+        let record = ns.lookup(LEDGER).await.unwrap().unwrap();
+        let store = self.fluree.content_store(&record.storage_namespace());
+        let head = record.commit_head_id.unwrap();
+        let mut commits = collect_first_parent_cids(store.as_ref(), &head, 0)
+            .await
+            .unwrap();
+        commits.reverse();
+        let mut named = Vec::new();
+        for (_, id) in commits {
+            let envelope = load_commit_envelope_by_id(store.as_ref(), &id).await;
+            named.push((id, envelope.unwrap().txn));
+        }
+        named
     }
 
     async fn t(&self) -> i64 {
@@ -496,31 +519,45 @@ async fn a_superseded_replacement_is_deleted_from_the_repository() {
     assert_eq!(files_holding(dir.path()), Vec::<PathBuf>::new());
 }
 
-/// A purge deletes an erased commit's transaction document, which another
-/// commit made by the same request names too. That commit is backed up and
-/// restored without it.
+/// A purge deletes an erased commit's transaction document. A later commit
+/// of the same request names it too, and still holds the value: the erasure
+/// named the first occurrence alone. That commit is backed up and restored
+/// without the document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transaction_an_erased_commit_shares_is_not_missed() {
     let source = with_emails().await;
     let context = json!({"ex": "http://example.org/"});
-    let bob = json!({"@id": "ex:bob", "ex:email": "b@kept.example"});
-    let update = json!({"@context": context, "delete": bob, "where": bob});
+    let alice = json!({"@id": "ex:alice", "ex:email": SECRET});
+    let update = json!({"@context": context, "delete": alice, "where": alice});
     source
         .transact(LEDGER, TransactionBody::JsonLdUpdate(update))
         .await;
     source.insert(LEDGER, emails()).await;
-    assert_eq!(source.emails("bob").await, [json!("b@kept.example")]);
-    source.erase().await;
+    let commits = source.commits().await;
+    let (first, transaction) = &commits[0];
+    assert!(transaction.is_some() && *transaction == commits[3].1);
+    let occurrence = OccurrenceRef {
+        commit: first.to_string(),
+        slot: 0,
+    };
+    source
+        .erase_all(ErasureRequest {
+            occurrences: vec![occurrence],
+            ..Default::default()
+        })
+        .await;
+    let last = commits[3].0.to_string();
+    let erased = source.job().await.commits;
+    assert!(erased.iter().all(|c| c.commit != last), "{erased:?}");
     source.purge().await;
 
-    let Repo { dir, repo } = &repository().await;
+    let Repo { repo, .. } = &repository().await;
     let report = source.backed_up(repo).await;
     assert_eq!(report.uncovered, []);
-    assert_eq!(files_holding(dir.path()), Vec::<PathBuf>::new());
     let restored = Deployment::start().await;
     let report = restored.restored(repo, None).await;
     assert_eq!(report.reindex, Vec::<String>::new());
-    assert_erased(&restored).await;
+    assert_eq!(restored.emails("alice").await, [json!(SECRET)]);
 }
 
 /// An expiry schedule holds the values it is to retract. One from before an
@@ -605,26 +642,27 @@ async fn a_removal_after_the_checkpoint_is_applied_or_reported() {
     let context = json!({"ex": "http://example.org/"});
     let old = json!({"@context": context, "@id": "ex:bob", "ex:email": "old@kept.example"});
     source.insert(LEDGER, old).await;
-    let retract = RemovalRequest {
-        matching: vec![email_of("bob", "old@kept.example")],
-        occurrences: Vec::new(),
-    };
-    // Ended before the checkpoint, by a removal the checkpoint knows of.
-    let writer = source.writer();
-    let remove = |request| {
-        source
-            .fluree
-            .remove_occurrences_with(&writer, LEDGER, request)
-    };
-    remove(retract).await.unwrap();
+    let was = format!("bk:main@t:{}", source.t().await);
+    let old = json!({"@id": "ex:bob", "ex:email": "old@kept.example"});
+    let update = json!({"@context": context, "delete": old, "where": old});
+    source
+        .transact(LEDGER, TransactionBody::JsonLdUpdate(update))
+        .await;
     let Repo { repo, .. } = &repository().await;
     source.backed_up(repo).await;
     let head = source.t().await;
-    let current = RemovalRequest {
-        matching: vec![email_of("alice", SECRET)],
-        occurrences: Vec::new(),
-    };
-    remove(current).await.unwrap();
+    assert_eq!(source.emails_at(&was, "bob").await.unwrap().len(), 2);
+    let writer = source.writer();
+    for (subject, value) in [("bob", "old@kept.example"), ("alice", SECRET)] {
+        let request = RemovalRequest {
+            matching: vec![email_of(subject, value)],
+            occurrences: Vec::new(),
+        };
+        let removed = source
+            .fluree
+            .remove_occurrences_with(&writer, LEDGER, request);
+        removed.await.unwrap();
+    }
     sync_erasures(source.live(), repo, false).await.unwrap();
 
     let restored = Deployment::start().await;
@@ -636,7 +674,9 @@ async fn a_removal_after_the_checkpoint_is_applied_or_reported() {
     };
     assert_eq!((again.ledger.as_str(), again.occurrences), (LEDGER, 1));
     assert_eq!(restored.emails("alice").await, [json!(SECRET)]);
-    assert!(restored.emails_at("bk:main@t:3", "bob").await.is_err());
+    let past = restored.emails_at(&was, "bob").await;
+    assert!(past.is_err(), "history the removal took out: {past:?}");
+    assert_eq!(restored.emails("bob").await, [json!("b@kept.example")]);
 }
 
 /// A server reads an erased commit as its replacement only over files, so
