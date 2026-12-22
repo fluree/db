@@ -23,14 +23,18 @@ mod history;
 pub mod open;
 mod plan;
 mod progress;
+mod provider;
 pub mod repo;
 pub mod restore;
+#[cfg(feature = "aws")]
+mod s3;
 pub mod store;
 #[cfg(test)]
 mod tests;
 
 pub use backup::{run_backup, BackupOptions, BackupReport};
 pub use cluster::{AdminClient, Cluster};
+pub use copy::CopyCounts;
 pub use repo::{Job, JobKind, Policy, RepoState, Repository};
 pub use restore::{abort_job, run_restore, GraphSourceRef, RestoreOptions, RestoreReport};
 pub use store::{ObjectStore, StorageStore, TieredStore};

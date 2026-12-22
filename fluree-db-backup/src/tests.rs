@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod cost;
+mod provider;
 #[cfg(feature = "aws-testcontainers")]
 mod s3;
 

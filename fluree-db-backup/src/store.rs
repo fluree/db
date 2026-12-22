@@ -21,7 +21,7 @@ pub struct StoreError {
 }
 
 impl StoreError {
-    fn new(key: &str, message: impl ToString) -> Self {
+    pub(crate) fn new(key: &str, message: impl ToString) -> Self {
         Self {
             key: key.to_string(),
             message: message.to_string(),
@@ -30,6 +30,42 @@ impl StoreError {
 }
 
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
+
+/// Where a storage provider keeps an object, for another store of the same
+/// provider to copy it from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderObject {
+    /// The endpoint of the service that holds it, `None` for the provider's
+    /// own.
+    pub endpoint: Option<String>,
+    pub bucket: String,
+    pub key: String,
+}
+
+/// How [`ObjectStore::copy_within`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderCopy {
+    /// Copied. `sha256` is the digest the provider gives for the object it
+    /// wrote, when it gives one.
+    Copied {
+        sha256: Option<[u8; 32]>,
+    },
+    /// An object is at the key already; it was left as it is.
+    Exists,
+    SourceMissing,
+    /// The object is not with this store's provider.
+    Unsupported,
+}
+
+/// A storage provider that copies objects itself.
+#[async_trait]
+pub trait Provider: Debug + Send + Sync {
+    /// Where the object at `address` is.
+    fn object(&self, address: &str) -> StoreResult<ProviderObject>;
+
+    /// Copy `source` to `address`, unless an object is there.
+    async fn copy(&self, source: &ProviderObject, address: &str) -> StoreResult<ProviderCopy>;
+}
 
 /// What the backup needs of a store.
 #[async_trait]
@@ -82,17 +118,43 @@ pub trait ObjectStore: Debug + Send + Sync {
     async fn sync(&self) -> StoreResult<()> {
         Ok(())
     }
+
+    /// Where the provider keeps the object at `key`, `None` for a store
+    /// whose provider does not copy objects itself.
+    fn provider_object(&self, key: &str) -> StoreResult<Option<ProviderObject>> {
+        let _ = key;
+        Ok(None)
+    }
+
+    /// Have the provider copy `source` to `key` unless an object is there,
+    /// without its bytes passing through this process.
+    async fn copy_within(&self, source: &ProviderObject, key: &str) -> StoreResult<ProviderCopy> {
+        let _ = (source, key);
+        Ok(ProviderCopy::Unsupported)
+    }
 }
 
 /// An [`ObjectStore`] over one of the storage backends (file, S3, memory).
 #[derive(Debug, Clone)]
 pub struct StorageStore<S> {
     storage: S,
+    provider: Option<Arc<dyn Provider>>,
 }
 
 impl<S> StorageStore<S> {
     pub fn new(storage: S) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            provider: None,
+        }
+    }
+
+    /// A store whose provider copies objects itself.
+    pub fn with_provider(storage: S, provider: Arc<dyn Provider>) -> Self {
+        Self {
+            storage,
+            provider: Some(provider),
+        }
     }
 }
 
@@ -221,6 +283,18 @@ where
             .await
             .map_err(|e| StoreError::new("", e))
     }
+
+    fn provider_object(&self, key: &str) -> StoreResult<Option<ProviderObject>> {
+        let provider = self.provider.as_ref();
+        provider.map(|p| p.object(&self.address(key))).transpose()
+    }
+
+    async fn copy_within(&self, source: &ProviderObject, key: &str) -> StoreResult<ProviderCopy> {
+        match &self.provider {
+            Some(provider) => provider.copy(source, &self.address(key)).await,
+            None => Ok(ProviderCopy::Unsupported),
+        }
+    }
 }
 
 /// A live store whose commit history sits apart from its indexes, routed
@@ -306,6 +380,14 @@ impl ObjectStore for TieredStore {
         self.commit.sync().await?;
         self.index.sync().await
     }
+
+    fn provider_object(&self, key: &str) -> StoreResult<Option<ProviderObject>> {
+        self.route(key).provider_object(key)
+    }
+
+    async fn copy_within(&self, source: &ProviderObject, key: &str) -> StoreResult<ProviderCopy> {
+        self.route(key).copy_within(source, key).await
+    }
 }
 
 /// Objects of one store under a key prefix: the live store with none, the
@@ -326,6 +408,18 @@ impl Area {
 
     pub fn key(&self, live_key: &str) -> String {
         format!("{}{live_key}", self.prefix)
+    }
+
+    pub fn provider_object(&self, live_key: &str) -> StoreResult<Option<ProviderObject>> {
+        self.store.provider_object(&self.key(live_key))
+    }
+
+    pub async fn copy_within(
+        &self,
+        source: &ProviderObject,
+        live_key: &str,
+    ) -> StoreResult<ProviderCopy> {
+        self.store.copy_within(source, &self.key(live_key)).await
     }
 
     pub async fn get(&self, live_key: &str) -> StoreResult<Option<Vec<u8>>> {
@@ -457,6 +551,16 @@ pub(crate) mod tests {
         async fn delete(&self, key: &str) -> StoreResult<()> {
             self.counts.deletes.fetch_add(1, Ordering::SeqCst);
             self.inner.delete(key).await
+        }
+        fn provider_object(&self, key: &str) -> StoreResult<Option<ProviderObject>> {
+            self.inner.provider_object(key)
+        }
+        async fn copy_within(
+            &self,
+            source: &ProviderObject,
+            key: &str,
+        ) -> StoreResult<ProviderCopy> {
+            self.inner.copy_within(source, key).await
         }
     }
 

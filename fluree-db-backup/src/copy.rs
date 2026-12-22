@@ -35,6 +35,7 @@ use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
 use crate::plan::{BranchPlan, GraphSourcePlan, RetentionRoots};
 use crate::progress::Recorder;
+use crate::provider::Within;
 use crate::store::{key_of, Area, StoreError};
 use crate::Error;
 
@@ -86,6 +87,7 @@ pub struct CopyStats {
     pub objects_written: AtomicU64,
     pub bytes_written: AtomicU64,
     pub objects_present: AtomicU64,
+    pub copied_by_provider: AtomicU64,
 }
 
 impl CopyStats {
@@ -96,6 +98,7 @@ impl CopyStats {
             objects_written: self.objects_written.load(Ordering::Relaxed),
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
             objects_present: self.objects_present.load(Ordering::Relaxed),
+            copied_by_provider: self.copied_by_provider.load(Ordering::Relaxed),
         }
     }
 }
@@ -109,6 +112,9 @@ pub struct CopyCounts {
     pub objects_read: u64,
     /// Objects written to the destination.
     pub objects_written: u64,
+    /// Those of them the storage provider copied itself.
+    pub copied_by_provider: u64,
+    /// Bytes this process wrote.
     pub bytes_written: u64,
     /// Objects the destination held already, those an earlier run of the
     /// job copied among them.
@@ -170,6 +176,7 @@ pub(crate) struct Copier<'a> {
     /// Whether the destination may hold commits the checkpoint does not
     /// reach.
     pub strays: bool,
+    pub within: Within,
     commit_seals: Mutex<HashMap<String, Arc<OnceCell<Keys>>>>,
     transfers: Semaphore,
     memory: Semaphore,
@@ -209,6 +216,7 @@ impl<'a> Copier<'a> {
             recorder,
             deadline: None,
             strays: false,
+            within: Within::default(),
             commit_seals: Mutex::new(HashMap::new()),
             transfers: Semaphore::new(TRANSFERS),
             memory: Semaphore::new(MEMORY_MIB as usize),
@@ -334,7 +342,10 @@ impl<'a> Copier<'a> {
             return Ok(());
         }
         let _transfer = self.transfer().await;
-        let key = self.copy_absent(id, chain).await?;
+        let key = match self.copy_within(id, chain).await? {
+            Some(key) => key,
+            None => self.copy_absent(id, chain).await?,
+        };
         Ok(self.recorder.copied_object(&key).await?)
     }
 

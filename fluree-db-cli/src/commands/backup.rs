@@ -11,8 +11,8 @@ use colored::Colorize;
 use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
 use fluree_db_backup::{
-    abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster, JobKind,
-    ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
+    abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster,
+    CopyCounts, JobKind, ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -244,6 +244,7 @@ fn print_backup(report: &BackupReport) {
         copied.objects_present,
         copied.commits_read
     );
+    print_provider_copies(copied);
     for (branch, why) in &report.uncovered {
         println!("  {} {branch}: index not backed up ({why})", "!".yellow());
     }
@@ -283,6 +284,7 @@ fn print_restore(report: &RestoreReport) {
         bytes(copied.bytes_written),
         copied.objects_present
     );
+    print_provider_copies(copied);
     for what in &report.not_copied {
         println!("  {} not restored: {what}", "!".yellow());
     }
@@ -319,6 +321,15 @@ fn print_restore(report: &RestoreReport) {
         for source in &report.cannot_rebuild {
             println!("    {} ({})", source.id, source.source_type);
         }
+    }
+}
+
+fn print_provider_copies(copied: &CopyCounts) {
+    if copied.copied_by_provider > 0 {
+        println!(
+            "  {} of the objects written were copied within S3",
+            copied.copied_by_provider
+        );
     }
 }
 
