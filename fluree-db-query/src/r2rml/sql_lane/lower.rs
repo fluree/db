@@ -4417,11 +4417,13 @@ pub(crate) fn candidate_sources(
 }
 
 /// Whether a reversed template key can be a value of a column of type `ty`
-/// (unknown types are trusted; the renderer types the literal).
+/// (unknown types are trusted; the renderer types the literal). An integer
+/// fits as it is written into an IRI: `01` names no row, though the column's
+/// `1` would equal it.
 pub(crate) fn key_fits(ty: Option<FieldType>, raw: &str) -> bool {
     match ty {
-        Some(FieldType::Int64) => raw.parse::<i64>().is_ok(),
-        Some(FieldType::Int32) => raw.parse::<i32>().is_ok(),
+        Some(FieldType::Int64) => raw.parse::<i64>().is_ok_and(|n| n.to_string() == raw),
+        Some(FieldType::Int32) => raw.parse::<i32>().is_ok_and(|n| n.to_string() == raw),
         _ => true,
     }
 }
@@ -4596,6 +4598,21 @@ mod tests {
 
     /// The database orders a column as the engine orders its terms only when
     /// the physical type holds the term's class; a rendered string never.
+    #[test]
+    fn an_integer_key_fits_only_as_a_row_writes_it() {
+        for ty in [FieldType::Int32, FieldType::Int64] {
+            for raw in ["0", "7", "-7"] {
+                assert!(key_fits(Some(ty), raw), "{ty:?} {raw}");
+            }
+            for raw in ["01", "+1", "-0", " 1", "1.0", "abc", ""] {
+                assert!(!key_fits(Some(ty), raw), "{ty:?} {raw}");
+            }
+        }
+        assert!(!key_fits(Some(FieldType::Int32), "3000000000"));
+        assert!(key_fits(Some(FieldType::String), "01"));
+        assert!(key_fits(None, "01"));
+    }
+
     #[test]
     fn orders_as_needs_the_physical_type_to_hold_the_class() {
         use FieldType as F;

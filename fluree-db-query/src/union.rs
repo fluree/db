@@ -7,6 +7,10 @@
 //!
 //! Correlation is essential: each branch must see the bindings from the current
 //! input solution (row).
+//!
+//! A branch that is one block over a SQL source sees them a batch at a time
+//! instead: the block joins its rows to every row it is given, and running it
+//! per row would send a statement for each.
 
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
@@ -14,7 +18,7 @@ use crate::error::Result;
 use crate::execute::build_where_operators_seeded;
 use crate::ir::Pattern;
 use crate::operator::{compute_trimmed_vars, BoxedOperator, Operator, OperatorState};
-use crate::seed::SeedOperator;
+use crate::seed::{BatchSeedOperator, SeedOperator};
 use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
 use async_trait::async_trait;
@@ -43,6 +47,13 @@ pub struct UnionOperator {
     current_input_row: usize,
     /// True once the child is exhausted; pending output may still need draining.
     input_exhausted: bool,
+    /// Which branches take a whole input batch, decided at the first one (it
+    /// depends on what the branch's graph is).
+    takes_batch: Option<Vec<bool>>,
+    /// Those of them still to run over the current input batch.
+    batch_branches: VecDeque<usize>,
+    /// The one running, pulled a batch at a time.
+    running: Option<BoxedOperator>,
     /// Optional stats for selectivity-based pattern reordering in branches
     stats: Option<Arc<StatsView>>,
     /// Planning context captured at planner-time. Used when building the
@@ -109,6 +120,9 @@ impl UnionOperator {
             current_input_batch: None,
             current_input_row: 0,
             input_exhausted: false,
+            takes_batch: None,
+            batch_branches: VecDeque::new(),
+            running: None,
             stats,
             planning,
             input_batches_seen: 0,
@@ -171,6 +185,61 @@ impl UnionOperator {
             .collect();
 
         Ok(Batch::new(self.effective_schema.clone(), columns)?)
+    }
+
+    /// `slot`'s operator tree over `seed`, with the row budget applied.
+    ///
+    /// F17: each freshly-built branch tree gets the LIMIT budget so its scan
+    /// caps its materialize window at `budget` rows instead of draining the
+    /// whole table. Re-applied per branch (each branch independently gets the
+    /// full budget); no cross-branch decrement.
+    fn build_branch(&self, slot: usize, seed: BoxedOperator) -> Result<BoxedOperator> {
+        // Pass effective schema as required vars so branches trim internally
+        let downstream: Option<&[VarId]> = (self.effective_schema.len()
+            < self.unified_schema.len())
+        .then_some(&self.effective_schema);
+        let mut op = crate::analyze::adopt(
+            build_where_operators_seeded(
+                Some(seed),
+                &self.branches[slot],
+                self.stats.clone(),
+                downstream,
+                &self.planning,
+            )?,
+            slot as u32,
+        );
+        if let Some(budget) = self.row_budget {
+            op.set_row_budget(budget);
+        }
+        Ok(op)
+    }
+
+    /// Buffer a branch's batch for output.
+    fn buffer(&mut self, batch: Batch) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let normalized = self.normalize_batch(batch)?;
+        self.output_batches_buffered += 1;
+        self.output_rows_buffered += normalized.len();
+        self.max_output_batch_len = self.max_output_batch_len.max(normalized.len());
+        self.pending_output_rows += normalized.len();
+        self.output_buffer.push_back(normalized);
+        Ok(())
+    }
+
+    /// Which branches are one block over a SQL source.
+    async fn batch_takers(&self, ctx: &ExecutionContext<'_>) -> Result<Vec<bool>> {
+        let mut takes = Vec::with_capacity(self.branches.len());
+        for branch in &self.branches {
+            takes.push(match crate::r2rml::sql_lane::single_block(branch) {
+                Some(iri) => crate::r2rml::sql_lane::source_capabilities(ctx, iri)
+                    .await?
+                    .is_some(),
+                None => false,
+            });
+        }
+        Ok(takes)
     }
 
     fn take_output_batch(&mut self, batch_size: usize) -> Result<Option<Batch>> {
@@ -248,6 +317,9 @@ impl Operator for UnionOperator {
         self.current_input_batch = None;
         self.current_input_row = 0;
         self.input_exhausted = false;
+        self.takes_batch = None;
+        self.batch_branches.clear();
+        self.running = None;
         self.budget_met = false;
         self.input_batches_seen = 0;
         self.input_rows_seen = 0;
@@ -286,6 +358,33 @@ impl Operator for UnionOperator {
                 return Ok(None);
             }
 
+            // The branches that take the input batch whole go first.
+            if let Some(running) = &mut self.running {
+                let batch = running.next_batch(ctx).await?;
+                ctx.check_cancelled()?;
+                match batch {
+                    Some(batch) => self.buffer(batch)?,
+                    None => {
+                        running.close();
+                        self.running = None;
+                    }
+                }
+                self.budget_met = self
+                    .row_budget
+                    .is_some_and(|b| self.pending_output_rows >= b);
+                continue;
+            }
+            if let (Some(slot), Some(input)) =
+                (self.batch_branches.pop_front(), &self.current_input_batch)
+            {
+                self.branch_execs += 1;
+                let seed = Box::new(BatchSeedOperator::from_batch(input.clone()));
+                let mut op = self.build_branch(slot, seed)?;
+                op.open(ctx).await?;
+                self.running = Some(op);
+                continue;
+            }
+
             // Ensure we have an input batch to process.
             if self.current_input_batch.is_none()
                 || self.current_input_row
@@ -306,8 +405,20 @@ impl Operator for UnionOperator {
                 };
                 self.input_batches_seen += 1;
                 self.max_input_batch_len = self.max_input_batch_len.max(next.len());
+                if self.takes_batch.is_none() {
+                    self.takes_batch = Some(self.batch_takers(ctx).await?);
+                }
+                let takes_batch = self.takes_batch.as_deref().unwrap_or_default();
+                self.batch_branches
+                    .extend((0..takes_batch.len()).filter(|&slot| takes_batch[slot]));
+                // With no branch left to run per row, the batch is done once
+                // these are.
+                let per_row = self.batch_branches.len() < self.branches.len();
+                self.current_input_row = if per_row { 0 } else { next.len() };
                 self.current_input_batch = Some(next);
-                self.current_input_row = 0;
+                if !self.batch_branches.is_empty() {
+                    continue;
+                }
             }
 
             // Process one input row: execute all branches with this row as seed.
@@ -316,47 +427,17 @@ impl Operator for UnionOperator {
             self.current_input_row += 1;
             self.input_rows_seen += 1;
 
-            // Pass effective schema as required vars so branches trim internally
-            let branch_downstream_vars: Option<&[VarId]> =
-                if self.effective_schema.len() < self.unified_schema.len() {
-                    Some(&self.effective_schema)
-                } else {
-                    None
-                };
-
-            for (branch_slot, branch_patterns) in (0u32..).zip(&self.branches) {
+            for slot in 0..self.branches.len() {
+                if self.takes_batch.as_ref().is_some_and(|t| t[slot]) {
+                    continue;
+                }
                 self.branch_execs += 1;
                 let seed = SeedOperator::from_batch_row(&input_batch, row_idx);
-                let mut branch_op = crate::analyze::adopt(
-                    build_where_operators_seeded(
-                        Some(Box::new(seed)),
-                        branch_patterns,
-                        self.stats.clone(),
-                        branch_downstream_vars,
-                        &self.planning,
-                    )?,
-                    branch_slot,
-                );
-
-                // F17: give each freshly-built branch tree the LIMIT budget so
-                // its scan caps its materialize window at `budget` rows instead
-                // of draining the whole table. Re-applied per branch (each branch
-                // independently gets the full budget); no cross-branch decrement.
-                if let Some(b) = self.row_budget {
-                    branch_op.set_row_budget(b);
-                }
+                let mut branch_op = self.build_branch(slot, Box::new(seed))?;
                 branch_op.open(ctx).await?;
                 while let Some(batch) = branch_op.next_batch(ctx).await? {
                     ctx.check_cancelled()?;
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    let normalized = self.normalize_batch(batch)?;
-                    self.output_batches_buffered += 1;
-                    self.output_rows_buffered += normalized.len();
-                    self.max_output_batch_len = self.max_output_batch_len.max(normalized.len());
-                    self.pending_output_rows += normalized.len();
-                    self.output_buffer.push_back(normalized);
+                    self.buffer(batch)?;
                     ctx.check_cancelled()?;
                 }
                 branch_op.close();
@@ -407,6 +488,9 @@ impl Operator for UnionOperator {
 
     fn close(&mut self) {
         self.child.close();
+        if let Some(mut running) = self.running.take() {
+            running.close();
+        }
         self.output_buffer.clear();
         self.state = OperatorState::Closed;
         self.pending_output_rows = 0;
