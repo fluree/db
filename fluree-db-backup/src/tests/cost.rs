@@ -175,7 +175,7 @@ async fn a_backup_out_of_time_is_continued_at_once_and_copies_nothing_twice() {
     };
     let state = repo.state().await.unwrap();
     assert!(state.checkpoints.is_empty());
-    assert_eq!(state.jobs[0].id, job);
+    assert_eq!(Some(&state.jobs[0].id), job.as_ref());
 
     // The deployment moves on; the job keeps its checkpoint.
     insert(&fluree, "bk:main", "m4", "main 4").await;
@@ -217,12 +217,7 @@ async fn a_restore_run_again_into_an_emptied_store_copies_everything() {
     )
     .await;
     assert!(matches!(stopped, Err(Error::Cluster(_))), "{stopped:?}");
-    repo.update(|state| {
-        state.jobs[0].lease_until_ms = 0;
-        Ok(())
-    })
-    .await
-    .unwrap();
+    end_lease(&repo).await;
 
     let target_dir = tempfile::tempdir().unwrap();
     let restored = run_restore(

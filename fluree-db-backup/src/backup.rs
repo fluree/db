@@ -23,9 +23,9 @@ use crate::history::Head;
 use crate::plan::{by_ledger, plan, BranchPlan, GraphSourcePlan, Plan};
 use crate::progress::{Recorder, SEGMENT};
 use crate::repo::{
-    checkpoint_file_key, job_key, seal_key, BranchEntry, CheckpointRef, Coverage, GraphSourceEntry,
-    JobKind, JobRecord, LeaseKeeper, Manifest, Published, Repository, Source, FORMAT, OBJECTS,
-    SEALS,
+    checkpoint_file_key, job_key, progress_prefix, seal_key, BranchEntry, CheckpointRef, Coverage,
+    GraphSourceEntry, JobKind, JobRecord, LeaseKeeper, Manifest, Published, Repository, Source,
+    FORMAT, OBJECTS, SEALS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{now_ms, Cluster, Error, Result};
@@ -96,12 +96,20 @@ pub async fn run_backup(
     let deadline = options.time_limit.map(|limit| Instant::now() + limit);
     let holder = ulid::Ulid::new().to_string().to_lowercase();
     collect::finish_abandoned(repo, &holder).await?;
-    let wait = options
-        .time_limit
-        .map_or(options.wait_for_collection, |limit| {
-            limit.min(options.wait_for_collection)
-        });
-    let (job, resumed) = claim_backup(repo, &holder, wait).await?;
+    let patience = Instant::now() + options.wait_for_collection;
+    let until = deadline.map_or(patience, |deadline| deadline.min(patience));
+    let claimed = repo
+        .claim_after_collection(JobKind::Backup, &holder, until)
+        .await;
+    let (job, resumed) = match claimed {
+        Err(Error::Collecting) if is_past(deadline) => {
+            return Err(Error::TimeLimit {
+                job: None,
+                objects: 0,
+            })
+        }
+        claimed => claimed?,
+    };
     let lease = LeaseKeeper::start(repo.clone(), job);
     let mut report = BackupReport {
         resumed,
@@ -122,40 +130,15 @@ pub async fn run_backup(
         }
     }
     drop(lease);
-    if options.collect && deadline.is_none_or(|deadline| Instant::now() < deadline) {
+    if options.collect && !is_past(deadline) {
         report.expired = collect::expire(repo).await?;
         report.collected = collect::collect(repo, &holder).await?;
     }
     Ok(report)
 }
 
-/// Register the run's backup job, or take over one a stopped run left,
-/// once no collection is registered.
-async fn claim_backup(
-    repo: &Repository,
-    holder: &str,
-    wait: Duration,
-) -> Result<(crate::repo::Job, bool)> {
-    let deadline = Instant::now() + wait;
-    loop {
-        let claimed = repo
-            .claim_job(JobKind::Backup, holder, |state, _| {
-                if state.jobs.iter().any(|j| j.kind == JobKind::Collect) {
-                    return Err(Error::Busy("the repository is being collected".to_string()));
-                }
-                Ok(())
-            })
-            .await;
-        match claimed {
-            Err(Error::Busy(why)) if why.contains("collected") => {
-                if Instant::now() >= deadline {
-                    return Err(Error::Busy(why));
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            other => return other,
-        }
-    }
+fn is_past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 async fn run(
@@ -192,7 +175,14 @@ async fn run(
         None => None,
     };
     let previous = Previous::of(manifest.as_ref());
-    let recorder = Recorder::load(repo, lease, Arc::clone(repo.store()), options.segment).await?;
+    let recorder = Recorder::load(
+        repo,
+        lease,
+        Arc::clone(repo.store()),
+        progress_prefix(&job.id),
+        options.segment,
+    )
+    .await?;
     // Nothing is sealed before the first checkpoint publishes.
     let seals = newest
         .as_ref()
@@ -261,6 +251,8 @@ async fn run(
         let copied = copy_checkpoint(&plan, &previous, &copier, lease).await;
         // Whatever ended the copy, the next one starts from what it did.
         let recorded = copier.recorder.flush().await;
+        // Publishing runs to its end once begun, so it is not begun late.
+        let copied = copied.and_then(|copied| copier.in_time().map(|()| copied));
         match copied {
             Ok(copied) => {
                 report.copied = copier.stats.snapshot();
@@ -290,7 +282,7 @@ async fn run(
             Err(CopyError::OutOfTime) => {
                 recorded?;
                 return Err(Error::TimeLimit {
-                    job: job.id,
+                    job: Some(job.id),
                     objects: copier.stats.snapshot().objects_written,
                 });
             }

@@ -17,7 +17,7 @@ use fluree_db_core::commit::codec::read_commit_envelope;
 use fluree_db_core::{ContentId, ContentKind, StorageNamespace};
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::copy::{candidate_keys, gather, Copier, CopyError, CopyResult};
@@ -26,11 +26,11 @@ use crate::plan::BranchPlan;
 /// Commits read at once, one chain needing one at a time.
 const READS: usize = 32;
 
-/// Commits written at once.
-const WRITES: usize = 32;
+/// Commits held to be written, past which no more are read.
+const HELD: usize = 32;
 
 /// Bytes of commits held to be written, past which no more are read.
-const HELD: u64 = 256 * 1024 * 1024;
+const HELD_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Bytes of listed commits a restore keeps for the walk, which reads the
 /// others again.
@@ -47,6 +47,10 @@ const LISTED_FROM: i64 = 32;
 /// mostly history the checkpoint does not reach, as when a restore goes far
 /// back, and the walk is left to find what it does.
 const READ_PER_GAINED: usize = 4;
+
+/// Listed commits of a folder that cannot be read before the rest are left
+/// to the walk, which stops at the first it needs.
+const UNREADABLE: usize = 16;
 
 /// A branch whose history is to be copied.
 pub(crate) struct Head<'a> {
@@ -68,10 +72,17 @@ struct Read {
     id: ContentId,
     key: Arc<str>,
     parents: Vec<ContentId>,
-    txn: Option<ContentId>,
+    txn: Option<Txn>,
     size: u64,
     /// `None` when it is to be read again.
     bytes: Option<Vec<u8>>,
+}
+
+/// A commit's transaction.
+enum Txn {
+    ToRead(ContentId),
+    /// Its key and bytes.
+    Read(String, Vec<u8>),
 }
 
 type Ahead = HashMap<Arc<str>, Read>;
@@ -114,8 +125,11 @@ impl Copier<'_> {
                 self.read_unsealed(&heads[i].branch.key, id, chain(i)).await,
             )
         };
+        // Reads take no transfer: a chain is read one commit at a time, and
+        // would wait behind the writes at every one.
         let write = |commit: Read, i: usize| async move {
             let size = commit.size;
+            let _transfer = self.transfer().await;
             (size, self.write_commit(commit, chain(i)).await)
         };
         let mut reading = FuturesUnordered::new();
@@ -125,8 +139,8 @@ impl Copier<'_> {
         loop {
             while failed.is_none()
                 && reading.len() < READS
-                && writing.len() < WRITES
-                && held < HELD
+                && writing.len() < HELD
+                && held < HELD_BYTES
                 && !pending.is_empty()
             {
                 if let Err(e) = self.in_time() {
@@ -219,7 +233,7 @@ impl Copier<'_> {
             id,
             key: key.into(),
             parents: envelope.parents,
-            txn: envelope.txn,
+            txn: envelope.txn.map(Txn::ToRead),
             size: bytes.len() as u64,
             bytes: Some(bytes),
         })
@@ -228,8 +242,13 @@ impl Copier<'_> {
     /// Write a commit after its transaction, so one in the destination has
     /// it too.
     async fn write_commit(&self, commit: Read, chain: &[StorageNamespace]) -> CopyResult<()> {
-        if let Some(txn) = &commit.txn {
-            self.copy_absent(txn, chain).await?;
+        let txn = match commit.txn {
+            Some(Txn::ToRead(id)) => Some(self.read(&id, chain).await?),
+            Some(Txn::Read(key, bytes)) => Some((key, bytes)),
+            None => None,
+        };
+        if let Some((key, bytes)) = txn {
+            self.write(&key, &bytes).await?;
         }
         let bytes = match commit.bytes {
             Some(bytes) => bytes,
@@ -282,40 +301,55 @@ impl Copier<'_> {
         if listed.len() > READ_PER_GAINED * head.gained as usize {
             return Ok(());
         }
+        let chain = &head.branch.chain;
+        let unreadable = &AtomicUsize::new(0);
         gather(listed, READS, |(key, size)| async move {
             self.in_time()?;
-            let Some(id) = commit_at(&key) else {
+            if unreadable.load(Ordering::Relaxed) >= UNREADABLE {
                 return Ok(());
-            };
+            }
             let _memory = self.memory(size).await;
             let _transfer = self.transfer().await;
-            let Some(bytes) = self.src.get(&key).await? else {
-                return Ok(());
-            };
-            self.stats.objects_read.fetch_add(1, Ordering::Relaxed);
-            let taken = match self.read_commit(id, &key, bytes) {
-                Ok(commit) if self.strays => self.write_commit(commit, &head.branch.chain).await,
-                Ok(mut commit) => {
-                    if kept.fetch_add(commit.size, Ordering::Relaxed) + commit.size > KEPT {
-                        commit.bytes = None;
-                    }
-                    let key = Arc::clone(&commit.key);
-                    ahead.lock().unwrap().insert(key, commit);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            };
-            match taken {
+            let mut commit = match self.read_listed(&key, chain).await {
+                Ok(Some(commit)) => commit,
+                Ok(None) => return Ok(()),
                 // The checkpoint may not reach it. If it does, the walk
                 // reads it again and reports it.
-                Err(CopyError::Missing(why)) => {
-                    tracing::debug!(%why, "passing over a listed commit");
-                    Ok(())
+                Err(e) => {
+                    tracing::debug!(%key, error = ?e, "passing over a listed commit");
+                    unreadable.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
                 }
-                taken => taken,
+            };
+            if self.strays {
+                return self.write_commit(commit, chain).await;
             }
+            if kept.fetch_add(commit.size, Ordering::Relaxed) + commit.size > KEPT {
+                commit.bytes = None;
+            }
+            let key = Arc::clone(&commit.key);
+            ahead.lock().unwrap().insert(key, commit);
+            Ok(())
         })
         .await?;
         Ok(())
+    }
+
+    /// Read the commit a listing found at `key`, and its transaction if it
+    /// is to be written at once. `None` when it is no longer there.
+    async fn read_listed(&self, key: &str, chain: &[StorageNamespace]) -> CopyResult<Option<Read>> {
+        let Some(id) = commit_at(key) else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.src.get(key).await? else {
+            return Ok(None);
+        };
+        self.stats.objects_read.fetch_add(1, Ordering::Relaxed);
+        let mut commit = self.read_commit(id, key, bytes)?;
+        if let (true, Some(Txn::ToRead(id))) = (self.strays, &commit.txn) {
+            let (key, bytes) = self.read(id, chain).await?;
+            commit.txn = Some(Txn::Read(key, bytes));
+        }
+        Ok(Some(commit))
     }
 }

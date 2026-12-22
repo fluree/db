@@ -128,7 +128,7 @@ fluree backup run --time-limit 14m --repo s3://fluree-backups/prod ...
 
 A run that reaches its limit finishes the transfers it has begun, records what it copied, and exits with code `5` without publishing. It gives up its lease, so the next run continues at once. Run the command again until it exits with `0`. A run that has published but has no time left skips expiry and collection, and a later run does them.
 
-The limit covers copying. Collection, once it has started, runs to its end; if it is cut off, the next run finishes it first. To keep it out of time-limited runs altogether, pass `--no-collect` to them and let a run without a limit collect.
+The limit covers copying, and waiting for a collection that another run has under way. Publishing and collection run to their end once started, so leave them some time: a run that is cut off while it publishes keeps its lease for up to 10 minutes, and one cut off while it collects leaves the collection for the next run to finish first. To keep it out of time-limited runs altogether, pass `--no-collect` to them and let a run without a limit collect.
 
 | Exit code | Meaning |
 |-----------|---------|

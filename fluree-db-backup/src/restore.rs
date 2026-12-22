@@ -16,7 +16,7 @@ use fluree_db_core::reasoning_index::ReasoningIndexes;
 use fluree_db_nameservice::DroppedLedger;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backup::LEDGERS;
 use crate::copy::{gather, Copier, CopyCounts, CopyError, CopyResult, IndexOutcome};
@@ -24,7 +24,7 @@ use crate::history::Head;
 use crate::plan::{by_ledger, index_recovery, plan, BranchPlan, IndexRecovery, Plan};
 use crate::progress::{Recorder, SEGMENT};
 use crate::repo::{
-    checkpoint_file_key, job_key, progress_prefix, Job, JobKind, JobRecord, LeaseKeeper, Manifest,
+    checkpoint_file_key, job_key, progress_into, Job, JobKind, JobRecord, LeaseKeeper, Manifest,
     Repository, OBJECTS,
 };
 use crate::store::{Area, ObjectStore};
@@ -77,11 +77,15 @@ pub struct GraphSourceRef {
     pub source_type: String,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Marker {
     operation: String,
     checkpoint: String,
+    /// Names the store, from when the restore first found it empty. What
+    /// the job copied is recorded under it, so records of another store, or
+    /// of this one before it was emptied, are never taken for it.
+    store: String,
 }
 
 /// Restore a checkpoint from `repo` into the deployment `cluster` runs over
@@ -94,7 +98,10 @@ pub async fn run_restore(
 ) -> Result<RestoreReport> {
     let holder = ulid::Ulid::new().to_string().to_lowercase();
     crate::collect::finish_abandoned(repo, &holder).await?;
-    let (job, resumed) = claim_restore(repo, &holder, options.wait_for_collection).await?;
+    let until = Instant::now() + options.wait_for_collection;
+    let (job, resumed) = repo
+        .claim_after_collection(JobKind::Restore, &holder, until)
+        .await?;
     let lease = LeaseKeeper::start(repo.clone(), job.clone());
     // A job that wrote to its target stays registered when it fails, so a
     // later run resumes it there.
@@ -229,18 +236,14 @@ async fn restore(
         }
     };
 
-    let fresh = claim_target(target, &operation, &checkpoint_ref.id).await?;
+    let store = claim_target(target, &operation, &checkpoint_ref.id).await?;
     *touched = true;
-    if fresh {
-        // Records of what an earlier run copied into a store since emptied.
-        let records = repo.store().list(&progress_prefix(&job.id)).await?;
-        repo.store().delete_all(&records).await?;
-    }
+    let records = progress_into(&job.id, &store);
     let copier = Copier::new(
         Area::new(Arc::clone(repo.store()), OBJECTS),
         Area::new(Arc::clone(target), ""),
         None,
-        Recorder::load(repo, lease, Arc::clone(target), SEGMENT).await?,
+        Recorder::load(repo, lease, Arc::clone(target), records, SEGMENT).await?,
     );
     let copied = copy(manifest.as_ref(), &plan, &copier, lease).await;
     let recorded = copier.recorder.flush().await;
@@ -274,48 +277,17 @@ async fn restore(
     })
 }
 
-async fn claim_restore(
-    repo: &Repository,
-    holder: &str,
-    wait: Duration,
-) -> Result<(crate::repo::Job, bool)> {
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        let claimed = repo
-            .claim_job(JobKind::Restore, holder, |state, _| {
-                if state.jobs.iter().any(|j| j.kind == JobKind::Collect) {
-                    return Err(Error::Busy("the repository is being collected".to_string()));
-                }
-                Ok(())
-            })
-            .await;
-        match claimed {
-            Err(Error::Busy(why)) if why.contains("collected") => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(Error::Busy(why));
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            other => return other,
-        }
-    }
-}
-
 /// Take the target for `operation`: it must be empty, or hold this
-/// operation's marker. Returns whether it was empty.
+/// operation's marker. Returns the marker's name for it.
 async fn claim_target(
     target: &Arc<dyn ObjectStore>,
     operation: &str,
     checkpoint: &str,
-) -> Result<bool> {
-    let marker = Marker {
-        operation: operation.to_string(),
-        checkpoint: checkpoint.to_string(),
-    };
+) -> Result<String> {
     if let Some(bytes) = target.get(MARKER_KEY).await? {
         let found: Marker = crate::repo::from_json(MARKER_KEY, &bytes)?;
-        if found == marker {
-            return Ok(false);
+        if found.operation == operation && found.checkpoint == checkpoint {
+            return Ok(found.store);
         }
         return Err(Error::Restore(format!(
             "the target store holds another restore ({} of checkpoint {})",
@@ -327,6 +299,11 @@ async fn claim_target(
             "the target store is not empty; a restore needs an empty store".to_string(),
         ));
     }
+    let marker = Marker {
+        operation: operation.to_string(),
+        checkpoint: checkpoint.to_string(),
+        store: ulid::Ulid::new().to_string().to_lowercase(),
+    };
     let bytes = crate::repo::to_json(&marker);
     target.put(MARKER_KEY, &bytes).await?;
     if target.get(MARKER_KEY).await?.as_deref() != Some(&bytes[..]) {
@@ -334,7 +311,7 @@ async fn claim_target(
             "another restore took the target store".to_string(),
         ));
     }
-    Ok(true)
+    Ok(marker.store)
 }
 
 /// What the restore copied of each branch's indexes.

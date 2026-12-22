@@ -370,18 +370,28 @@ impl<'a> Copier<'a> {
         Ok(self.recorder.copied_object(key).await?)
     }
 
-    /// Copy `id` without looking for it first, and return its key.
-    pub async fn copy_absent(
+    /// The key and verified bytes of `id` in the source.
+    pub async fn read(
         &self,
         id: &ContentId,
         chain: &[StorageNamespace],
-    ) -> CopyResult<String> {
+    ) -> CopyResult<(String, Vec<u8>)> {
         Self::known_kind(id)?;
         let (key, bytes) = self
             .find(id, chain)
             .await?
             .ok_or_else(|| CopyError::Missing(format!("{id} is not in the store")))?;
         self.check(id, &key, &bytes)?;
+        Ok((key, bytes))
+    }
+
+    /// Copy `id` without looking for it first, and return its key.
+    pub async fn copy_absent(
+        &self,
+        id: &ContentId,
+        chain: &[StorageNamespace],
+    ) -> CopyResult<String> {
+        let (key, bytes) = self.read(id, chain).await?;
         self.write(&key, &bytes).await?;
         Ok(key)
     }

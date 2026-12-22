@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::repo::{progress_key, progress_prefix, CopiedCommit, LeaseKeeper, Progress, Repository};
+use crate::repo::{progress_key, CopiedCommit, LeaseKeeper, Progress, Repository};
 use crate::store::ObjectStore;
 use crate::{Error, Result};
 
@@ -30,6 +30,8 @@ pub(crate) struct Recorder<'a> {
     lease: &'a LeaseKeeper,
     /// Where the objects are copied to.
     dst: Arc<dyn ObjectStore>,
+    /// Where the records of what was copied there are.
+    prefix: String,
     segment: usize,
     /// Objects the job's records held when this run began.
     pub loaded: u64,
@@ -48,14 +50,15 @@ struct Copied {
 }
 
 impl<'a> Recorder<'a> {
-    /// A recorder that starts from what the job's records hold.
+    /// A recorder that starts from the job's records under `prefix`, which
+    /// must be of what was copied into `dst` and no other store.
     pub async fn load(
         repo: &Repository,
         lease: &'a LeaseKeeper,
         dst: Arc<dyn ObjectStore>,
+        prefix: String,
         segment: usize,
     ) -> Result<Self> {
-        let prefix = progress_prefix(&lease.job().id);
         let mut keys = repo.store().list(&prefix).await?;
         keys.sort();
         let next = match keys.last() {
@@ -96,6 +99,7 @@ impl<'a> Recorder<'a> {
         Ok(Self {
             lease,
             dst,
+            prefix,
             segment: segment.max(1),
             loaded: (copied.commits.len() + copied.objects.len()) as u64,
             copied: Mutex::new(copied),
@@ -166,7 +170,7 @@ impl<'a> Recorder<'a> {
             return Ok(());
         }
         let bytes = serde_json::to_vec(&segment).expect("progress serializes");
-        let key = progress_key(&self.lease.job().id, *next);
+        let key = progress_key(&self.prefix, *next);
         let written = async {
             self.dst.sync().await?;
             self.lease.put(&key, &bytes).await

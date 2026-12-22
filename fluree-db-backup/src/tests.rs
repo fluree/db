@@ -14,12 +14,14 @@ use fluree_db_core::FileStorage;
 use fluree_db_nameservice::file::FileNameService;
 use fluree_db_nameservice::LedgerRegistry;
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod cost;
+mod faults;
 mod provider;
 #[cfg(feature = "aws-testcontainers")]
 mod s3;
@@ -475,34 +477,58 @@ async fn a_head_gone_from_the_store_makes_the_backup_take_a_new_checkpoint() {
     assert_eq!(state.checkpoints.len(), 1);
 }
 
-/// A repository whose object writes start failing after a number of them,
-/// or stall once, and which records each object written over one already
-/// there.
+/// A store that goes wrong in the ways it is told to, and records how its
+/// objects were written.
 #[derive(Debug)]
 struct Failing {
     inner: Arc<dyn ObjectStore>,
+    /// Where its objects are.
+    objects: &'static str,
+    /// Object writes left before they start failing, or stall once.
     writes_left: Mutex<Option<usize>>,
     /// Stall this long, once, where writes would start failing.
     stall: Option<Duration>,
+    /// How long each commit takes to write.
+    slow: Option<Duration>,
+    /// Keys that cannot be read.
+    unreadable: Mutex<HashSet<String>>,
+    /// A key that is written, though the writer is told it was not.
+    unanswered: Option<&'static str>,
+    /// Objects written over one already there.
     rewritten: Mutex<Vec<String>>,
+    writing: AtomicUsize,
+    /// The most objects written at once.
+    most_writing: AtomicUsize,
 }
 
 impl Failing {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            objects: crate::repo::OBJECTS,
+            writes_left: Mutex::default(),
+            stall: None,
+            slow: None,
+            unreadable: Mutex::default(),
+            unanswered: None,
+            rewritten: Mutex::default(),
+            writing: AtomicUsize::default(),
+            most_writing: AtomicUsize::default(),
+        }
+    }
+
     fn over(inner: Arc<dyn ObjectStore>, writes_left: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
-            inner,
             writes_left: Mutex::new(writes_left),
-            stall: None,
-            rewritten: Mutex::default(),
+            ..Self::new(inner)
         })
     }
 
     fn stalling(inner: Arc<dyn ObjectStore>, after: usize, stall: Duration) -> Arc<Self> {
         Arc::new(Self {
-            inner,
             writes_left: Mutex::new(Some(after)),
             stall: Some(stall),
-            rewritten: Mutex::default(),
+            ..Self::new(inner)
         })
     }
 
@@ -523,11 +549,37 @@ impl Failing {
             None => false,
         }
     }
+
+    async fn put_object(&self, key: &str, bytes: &[u8]) -> crate::store::StoreResult<()> {
+        if self.exhausted() {
+            let Some(stall) = self.stall else {
+                return Err(gone_away(key));
+            };
+            tokio::time::sleep(stall).await;
+        }
+        if let Some(slow) = self.slow.filter(|_| key.ends_with(".fcv2")) {
+            tokio::time::sleep(slow).await;
+        }
+        if self.inner.exists(key).await? {
+            self.rewritten.lock().unwrap().push(key.to_string());
+        }
+        self.inner.put(key, bytes).await
+    }
+}
+
+fn gone_away(key: &str) -> crate::store::StoreError {
+    crate::store::StoreError {
+        key: key.to_string(),
+        message: "the store went away".to_string(),
+    }
 }
 
 #[async_trait]
 impl ObjectStore for Failing {
     async fn get(&self, key: &str) -> crate::store::StoreResult<Option<Vec<u8>>> {
+        if self.unreadable.lock().unwrap().contains(key) {
+            return Err(gone_away(key));
+        }
         self.inner.get(key).await
     }
     async fn exists(&self, key: &str) -> crate::store::StoreResult<bool> {
@@ -540,21 +592,18 @@ impl ObjectStore for Failing {
         self.inner.create(key, bytes).await
     }
     async fn put(&self, key: &str, bytes: &[u8]) -> crate::store::StoreResult<()> {
-        if key.starts_with("objects/") {
-            if self.exhausted() {
-                let Some(stall) = self.stall else {
-                    return Err(crate::store::StoreError {
-                        key: key.to_string(),
-                        message: "the repository went away".to_string(),
-                    });
-                };
-                tokio::time::sleep(stall).await;
-            }
-            if self.inner.exists(key).await? {
-                self.rewritten.lock().unwrap().push(key.to_string());
-            }
+        if !key.starts_with(self.objects) {
+            self.inner.put(key, bytes).await?;
+            return match self.unanswered {
+                Some(unanswered) if unanswered == key => Err(gone_away(key)),
+                _ => Ok(()),
+            };
         }
-        self.inner.put(key, bytes).await
+        let writing = self.writing.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_writing.fetch_max(writing, Ordering::SeqCst);
+        let put = self.put_object(key, bytes).await;
+        self.writing.fetch_sub(1, Ordering::SeqCst);
+        put
     }
     async fn replace(
         &self,
@@ -567,6 +616,16 @@ impl ObjectStore for Failing {
     async fn delete(&self, key: &str) -> crate::store::StoreResult<()> {
         self.inner.delete(key).await
     }
+}
+
+/// Let another run take over the job a stopped run left.
+async fn end_lease(repo: &Repository) {
+    repo.update(|state| {
+        state.jobs[0].lease_until_ms = 0;
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -606,12 +665,7 @@ async fn a_stopped_backup_is_resumed_from_its_progress() {
         run_backup(Arc::clone(&live), &repo, &cluster, &options).await,
         Err(Error::Busy(_))
     ));
-    repo.update(|state| {
-        state.jobs[0].lease_until_ms = 0;
-        Ok(())
-    })
-    .await
-    .unwrap();
+    end_lease(&repo).await;
     counts.reset();
     let report = run_backup(Arc::clone(&live), &repo, &cluster, &options)
         .await
@@ -790,12 +844,7 @@ async fn a_restore_stopped_before_its_install_resumes_in_its_store_and_installs_
 
     // The target now holds what the stopped run copied; a run that takes
     // the job over resumes there rather than refusing it.
-    repo.update(|state| {
-        state.jobs[0].lease_until_ms = 0;
-        Ok(())
-    })
-    .await
-    .unwrap();
+    end_lease(&repo).await;
     let report = run_restore(
         &repo,
         file_store(target_dir.path()),
@@ -961,12 +1010,7 @@ async fn an_abandoned_restore_is_aborted_and_collection_goes_on() {
         Err(Error::Busy(_))
     ));
     assert!(cluster.aborted.lock().unwrap().is_empty());
-    repo.update(|state| {
-        state.jobs[0].lease_until_ms = 0;
-        Ok(())
-    })
-    .await
-    .unwrap();
+    end_lease(&repo).await;
     crate::abort_job(&repo, &job.id, Some(&cluster))
         .await
         .unwrap();
@@ -1267,12 +1311,7 @@ async fn a_resumed_backup_whose_checkpoint_file_was_damaged_takes_a_new_one() {
     backing.put(&key, &dev_only).await.unwrap();
 
     *failing.writes_left.lock().unwrap() = None;
-    repo.update(|state| {
-        state.jobs[0].lease_until_ms = 0;
-        Ok(())
-    })
-    .await
-    .unwrap();
+    end_lease(&repo).await;
     let report = run_backup(file_store(live_dir.path()), &repo, &cluster, &options())
         .await
         .unwrap();

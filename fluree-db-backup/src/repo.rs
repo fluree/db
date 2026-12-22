@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The repository format this release reads and writes.
 pub const FORMAT: u32 = 1;
@@ -48,6 +48,9 @@ pub(crate) const CONFIRM_AFTER: Duration = Duration::from_secs(30);
 
 /// How many lost races a state update retries.
 const UPDATE_ATTEMPTS: usize = 32;
+
+/// How often a job waiting for a collection looks whether it has finished.
+const COLLECTION_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -325,8 +328,14 @@ pub(crate) fn progress_prefix(job: &str) -> String {
     format!("{JOBS}{job}/progress/")
 }
 
-pub(crate) fn progress_key(job: &str, n: u32) -> String {
-    format!("{}{n:08}.json", progress_prefix(job))
+/// Where a restore job records what it copied into the store marked `store`.
+pub(crate) fn progress_into(job: &str, store: &str) -> String {
+    format!("{}{store}/", progress_prefix(job))
+}
+
+/// A segment of the progress under `prefix`.
+pub(crate) fn progress_key(prefix: &str, n: u32) -> String {
+    format!("{prefix}{n:08}.json")
 }
 
 pub(crate) fn seal_key(live_key: &str) -> String {
@@ -520,6 +529,33 @@ impl Repository {
             Ok((job, false))
         })
         .await
+    }
+
+    /// Claim a job of `kind` once no collection is registered. Fails with
+    /// [`Error::Collecting`] if one still is at `until`.
+    pub(crate) async fn claim_after_collection(
+        &self,
+        kind: JobKind,
+        holder: &str,
+        until: Instant,
+    ) -> Result<(Job, bool)> {
+        loop {
+            let claimed = self
+                .claim_job(kind, holder, |state, _| {
+                    if state.jobs.iter().any(|j| j.kind == JobKind::Collect) {
+                        return Err(Error::Collecting);
+                    }
+                    Ok(())
+                })
+                .await;
+            let left = until.saturating_duration_since(Instant::now());
+            match claimed {
+                Err(Error::Collecting) if !left.is_zero() => {
+                    tokio::time::sleep(COLLECTION_POLL.min(left)).await;
+                }
+                claimed => return claimed,
+            }
+        }
     }
 
     /// Extend `job`'s lease, failing if another run took it over.
@@ -913,7 +949,7 @@ mod tests {
         .await
         .unwrap();
         repo.put_json(&job_key(&job.id), &"record").await.unwrap();
-        repo.put_json(&progress_key(&job.id, 0), &"progress")
+        repo.put_json(&progress_key(&progress_prefix(&job.id), 0), &"progress")
             .await
             .unwrap();
 
