@@ -9,7 +9,7 @@ use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::ir::Expression;
 use fluree_db_core::FlakeValue;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use std::sync::Arc;
 
 use super::helpers::{build_regex_with_flags, check_arity};
@@ -661,6 +661,13 @@ pub fn eval_substr<R: RowAccess>(
     Ok(Some(string_with_lang(&result, lang)))
 }
 
+/// `fn:encode-for-uri` escapes everything but the RFC 3986 unreserved characters.
+const ENCODE_FOR_URI_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 pub fn eval_encode_for_uri<R: RowAccess>(
     args: &[Expression],
     row: &R,
@@ -670,7 +677,7 @@ pub fn eval_encode_for_uri<R: RowAccess>(
     match args[0].eval_to_comparable(row, ctx)? {
         Some(v) => match v.as_str() {
             Some(s) => Ok(Some(ComparableValue::String(Arc::from(
-                utf8_percent_encode(s, NON_ALPHANUMERIC).to_string(),
+                utf8_percent_encode(s, ENCODE_FOR_URI_SET).to_string(),
             )))),
             None => Err(QueryError::InvalidFilter(
                 "ENCODE_FOR_URI requires a string argument".to_string(),
@@ -975,6 +982,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, Some(ComparableValue::Bool(true)));
+    }
+
+    #[test]
+    fn test_encode_for_uri_keeps_unreserved_characters() {
+        let batch = make_string_batch();
+        let row = batch.row_view(0).unwrap();
+        let result = eval_encode_for_uri::<_>(
+            &[Expression::Const(FlakeValue::String(
+                "aZ09-_.~ /?#%é".to_string(),
+            ))],
+            &row,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            Some(ComparableValue::String(Arc::from(
+                "aZ09-_.~%20%2F%3F%23%25%C3%A9"
+            )))
+        );
     }
 
     // STRBEFORE / STRAFTER — SPARQL 1.1 §17.4.3.7/8 datatyping rules.
