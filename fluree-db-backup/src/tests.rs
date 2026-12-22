@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use fluree_db_api::{ConflictStrategy, Fluree, FlureeBuilder, ReindexOptions};
 use fluree_db_consensus::raft::checkpoint::{
-    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, CHECKPOINT_FORMAT,
+    checkpoint_digest, NameServiceCheckpoint, RestoreAbort,
 };
 use fluree_db_consensus::raft::state_machine::{
     CheckpointData, CheckpointSource, IndexState, LedgerRecord, NameServiceState, RefEntry, RefKey,
@@ -200,11 +200,10 @@ async fn checkpoint_ids(dir: &Path, fluree: &Fluree, index: u64, ids: &[String])
             },
         );
     }
-    NameServiceCheckpoint {
-        format: CHECKPOINT_FORMAT,
-        source: CheckpointSource { term: 1, index },
-        data: CheckpointData::capture(state).unwrap(),
-    }
+    NameServiceCheckpoint::new(
+        CheckpointSource { term: 1, index },
+        CheckpointData::capture(state).unwrap(),
+    )
     .to_json()
 }
 

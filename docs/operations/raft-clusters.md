@@ -468,7 +468,7 @@ Against the leader. Returns the cluster's nameservice state as a checkpoint file
 curl -o checkpoint.json http://node-1-private:9090/cluster/checkpoint
 ```
 
-`421 Misdirected Request` from a member that does not lead (the body names the leader). `409 Conflict` while permanent erasure has reached any branch, which checkpoints do not carry yet, or while a restore is staged.
+`421 Misdirected Request` from a member that does not lead (the body names the leader). `409 Conflict` while a restore is staged.
 
 A checkpoint names objects in the shared store; it does not contain them. On its own it is not a backup.
 

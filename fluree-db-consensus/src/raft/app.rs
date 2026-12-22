@@ -1560,14 +1560,12 @@ mod tests {
     async fn a_restore_commit_reports_restored_heads_to_ledger_manager() {
         use crate::raft::state_machine::{
             checkpoint_digest, CheckpointData, CheckpointSource, NameServiceCheckpoint,
-            RestoreCommand, CHECKPOINT_FORMAT,
+            RestoreCommand,
         };
-        let file = NameServiceCheckpoint {
-            format: CHECKPOINT_FORMAT,
-            source: CheckpointSource { term: 3, index: 70 },
-            data: CheckpointData::capture(state_with_branch_head("test/db", "main", cid(7), 42))
-                .unwrap(),
-        }
+        let file = NameServiceCheckpoint::new(
+            CheckpointSource { term: 3, index: 70 },
+            CheckpointData::capture(state_with_branch_head("test/db", "main", cid(7), 42)).unwrap(),
+        )
         .to_json();
         let observer = NameServiceObserver::new();
         let cell = observer.ledger_manager_cell();

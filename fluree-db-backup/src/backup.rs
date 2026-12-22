@@ -578,7 +578,6 @@ mod tests {
     use super::*;
     use crate::repo::Policy;
     use crate::store::tests::memory;
-    use fluree_db_consensus::raft::checkpoint::CHECKPOINT_FORMAT;
     use fluree_db_consensus::raft::state_machine::{
         CheckpointData, CheckpointSource, NameServiceState,
     };
@@ -600,11 +599,10 @@ mod tests {
         .await
         .unwrap();
 
-        let checkpoint = NameServiceCheckpoint {
-            format: CHECKPOINT_FORMAT,
-            source: CheckpointSource { term: 1, index: 1 },
-            data: CheckpointData::capture(NameServiceState::default()).unwrap(),
-        };
+        let checkpoint = NameServiceCheckpoint::new(
+            CheckpointSource { term: 1, index: 1 },
+            CheckpointData::capture(NameServiceState::default()).unwrap(),
+        );
         let checkpoint_ref = CheckpointRef::new(
             Source::Raft { term: 1, index: 1 },
             checkpoint_digest(&checkpoint.to_json()),
