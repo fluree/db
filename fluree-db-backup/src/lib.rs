@@ -19,8 +19,10 @@ pub mod backup;
 pub mod cluster;
 mod collect;
 mod copy;
+mod history;
 pub mod open;
 mod plan;
+mod progress;
 pub mod repo;
 pub mod restore;
 pub mod store;
@@ -70,6 +72,10 @@ pub enum Error {
     /// Another run took over this job's lease.
     #[error("job {0} was taken over by another run")]
     LeaseLost(String),
+
+    /// The run reached its time limit and left its job for another run.
+    #[error("the time limit was reached after {objects} objects were copied; the next run continues job {job}")]
+    TimeLimit { job: String, objects: u64 },
 
     #[error("{0}")]
     NotFound(String),

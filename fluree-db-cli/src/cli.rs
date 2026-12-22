@@ -2784,6 +2784,11 @@ pub enum BackupAction {
         #[arg(long)]
         no_collect: bool,
 
+        /// Stop copying after this long (e.g. 14m, 2h) and exit with code
+        /// 5. The next run continues where this one stopped.
+        #[arg(long, value_name = "DURATION")]
+        time_limit: Option<String>,
+
         /// Print the report as JSON
         #[arg(long)]
         json: bool,

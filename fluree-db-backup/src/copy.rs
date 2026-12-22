@@ -3,7 +3,10 @@
 //!
 //! A backup copies from the live store into the repository and stops at
 //! seals; a restore copies from the repository into a new live store and
-//! copies everything. Objects keep their key in both directions.
+//! copies everything. Objects keep their key in both directions. Neither
+//! looks in the destination for what it is about to copy: a job's progress
+//! records say what it copied already, and writing an object again changes
+//! nothing.
 //!
 //! A branch finds an object through its own namespace and then its
 //! ancestors', as a branched content store does, and each branch's objects
@@ -17,26 +20,33 @@
 use async_trait::async_trait;
 use fluree_db_binary_index::format::branch::read_branch_from_bytes;
 use fluree_db_binary_index::{legacy_annotation_arena_cids, IndexRoot};
-use fluree_db_core::commit::codec::{commit_blob_matches, read_commit_envelope};
+use fluree_db_core::commit::codec::commit_blob_matches;
 use fluree_db_core::reasoning_index::HeadPointer;
 use fluree_db_core::storage::candidate_addresses;
 use fluree_db_core::{ContentBytes, ContentId, ContentKind, ContentStore, StorageNamespace};
-use futures::stream::{self, TryStreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
-use crate::plan::RetentionRoots;
-use crate::repo::{Frontier, Progress};
+use crate::plan::{BranchPlan, GraphSourcePlan, RetentionRoots};
+use crate::progress::Recorder;
 use crate::store::{key_of, Area, StoreError};
 use crate::Error;
 
-/// Objects copied at once while walking an index.
-const CONCURRENCY: usize = 16;
+/// Objects in transfer at once, over every branch being copied: the
+/// default of an S3 store's own limit on requests.
+const TRANSFERS: usize = 32;
 
-/// Commits a walk finishes between two progress segments.
-pub(crate) const SEGMENT_COMMITS: usize = 10_000;
+/// Objects of one index in transfer at once.
+const INDEX_TRANSFERS: usize = 16;
+
+/// MiB of objects of a listed size held at once.
+const MEMORY_MIB: u32 = 512;
 
 /// Listings of a journal checkpoint retried when an object listed is
 /// compacted away before it is read.
@@ -50,6 +60,8 @@ pub(crate) enum CopyError {
     /// A required object is not where the checkpoint says, or its bytes do
     /// not match its id. A backup takes a new checkpoint.
     Missing(String),
+    /// The run's time limit is reached.
+    OutOfTime,
     Fatal(Error),
 }
 
@@ -98,22 +110,40 @@ pub struct CopyCounts {
     /// Objects written to the destination.
     pub objects_written: u64,
     pub bytes_written: u64,
-    /// Objects found already in the destination and not read.
+    /// Objects the destination held already, those an earlier run of the
+    /// job copied among them.
     pub objects_present: u64,
 }
 
-/// Where a walk records its progress.
-#[async_trait]
-pub(crate) trait ProgressSink: Send {
-    async fn segment(&mut self, progress: Progress) -> crate::Result<()>;
-}
-
-pub(crate) struct NoProgress;
-
-#[async_trait]
-impl ProgressSink for NoProgress {
-    async fn segment(&mut self, _: Progress) -> crate::Result<()> {
-        Ok(())
+/// Run `work` on every item, `limit` at once, and collect what it returns
+/// in no particular order. After a failure nothing more starts, but what is
+/// running finishes, so what it copied is recorded.
+pub(crate) async fn gather<T, R, F>(
+    items: impl IntoIterator<Item = T>,
+    limit: usize,
+    work: impl Fn(T) -> F,
+) -> CopyResult<Vec<R>>
+where
+    F: Future<Output = CopyResult<R>>,
+{
+    let mut items = items.into_iter();
+    let mut running = FuturesUnordered::new();
+    let mut done = Vec::new();
+    let mut failed = None;
+    loop {
+        while failed.is_none() && running.len() < limit {
+            match items.next() {
+                Some(item) => running.push(work(item)),
+                None => break,
+            }
+        }
+        match running.next().await {
+            Some(Ok(result)) => done.push(result),
+            Some(Err(e)) => {
+                failed.get_or_insert(e);
+            }
+            None => return failed.map_or(Ok(done), Err),
+        }
     }
 }
 
@@ -127,18 +157,23 @@ pub(crate) enum IndexOutcome {
     Uncovered(String),
 }
 
-pub(crate) struct Copier {
+type Keys = Arc<HashSet<String>>;
+
+pub(crate) struct Copier<'a> {
     pub src: Area,
     pub dst: Area,
     /// The repository's seals, when copying into it.
     pub seals: Option<Area>,
-    commit_seals: Mutex<HashMap<String, Arc<HashSet<String>>>>,
+    pub recorder: Recorder<'a>,
+    /// When to stop, leaving the rest to another run.
+    pub deadline: Option<Instant>,
+    /// Whether the destination may hold commits the checkpoint does not
+    /// reach.
+    pub strays: bool,
+    commit_seals: Mutex<HashMap<String, Arc<OnceCell<Keys>>>>,
+    transfers: Semaphore,
+    memory: Semaphore,
     pub stats: CopyStats,
-    pub segment_commits: usize,
-    /// The destination may already hold commits this job wrote, because
-    /// it resumed or took a new checkpoint: the walk looks for each commit
-    /// before writing it and its transaction again.
-    pub revisit: bool,
 }
 
 /// The keys `id` can be stored at in `ns`, current layout first.
@@ -161,20 +196,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-impl Copier {
-    pub fn new(src: Area, dst: Area, seals: Option<Area>) -> Self {
+impl<'a> Copier<'a> {
+    pub fn new(src: Area, dst: Area, seals: Option<Area>, recorder: Recorder<'a>) -> Self {
         Self {
             src,
             dst,
             seals,
+            stats: CopyStats {
+                objects_present: AtomicU64::new(recorder.loaded),
+                ..CopyStats::default()
+            },
+            recorder,
+            deadline: None,
+            strays: false,
             commit_seals: Mutex::new(HashMap::new()),
-            stats: CopyStats::default(),
-            segment_commits: SEGMENT_COMMITS,
-            revisit: false,
+            transfers: Semaphore::new(TRANSFERS),
+            memory: Semaphore::new(MEMORY_MIB as usize),
         }
     }
 
-    fn check(&self, id: &ContentId, key: &str, bytes: &[u8]) -> CopyResult<()> {
+    /// Fails once the run is out of time. Asked before each piece of work.
+    pub fn in_time(&self) -> CopyResult<()> {
+        match self.deadline {
+            Some(deadline) if Instant::now() >= deadline => Err(CopyError::OutOfTime),
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn transfer(&self) -> SemaphorePermit<'_> {
+        self.transfers.acquire().await.expect("never closed")
+    }
+
+    /// Room for an object of `size` bytes. One larger than all the room
+    /// waits for all of it.
+    pub async fn memory(&self, size: u64) -> SemaphorePermit<'_> {
+        let mib = size.div_ceil(1024 * 1024).clamp(1, u64::from(MEMORY_MIB));
+        self.memory
+            .acquire_many(mib as u32)
+            .await
+            .expect("never closed")
+    }
+
+    pub fn check(&self, id: &ContentId, key: &str, bytes: &[u8]) -> CopyResult<()> {
         if matches(id, bytes) {
             return Ok(());
         }
@@ -186,7 +249,7 @@ impl Copier {
         Err(CopyError::Missing(format!("{key} does not hold {id}")))
     }
 
-    fn known_kind(id: &ContentId) -> CopyResult<()> {
+    pub fn known_kind(id: &ContentId) -> CopyResult<()> {
         match id.content_kind() {
             Some(_) => Ok(()),
             None => Err(CopyError::Fatal(Error::Unsupported(format!(
@@ -196,7 +259,7 @@ impl Copier {
     }
 
     /// The object's key and bytes in the source.
-    async fn find(
+    pub async fn find(
         &self,
         id: &ContentId,
         chain: &[StorageNamespace],
@@ -208,33 +271,22 @@ impl Copier {
         Ok(found)
     }
 
-    /// The object's key in the destination, if it is there.
-    async fn present(
+    /// As [`Self::find`], but from the destination once the job copied the
+    /// object there: the live system may have released it since.
+    async fn find_again(
         &self,
         id: &ContentId,
         chain: &[StorageNamespace],
-    ) -> CopyResult<Option<String>> {
-        for ns in chain {
-            for key in candidate_keys(id, ns) {
-                if self.dst.exists(&key).await? {
-                    return Ok(Some(key));
-                }
+    ) -> CopyResult<Option<(String, Vec<u8>)>> {
+        if self.copied(id, chain) {
+            if let Some(found) = find_in(&self.dst, id, chain).await? {
+                return Ok(Some(found));
             }
         }
-        Ok(None)
+        self.find(id, chain).await
     }
 
-    /// [`Self::write`] an object that depends on others, unless
-    /// [`Self::revisit`] is set and the destination holds it already.
-    async fn write_last(&self, key: &str, bytes: &[u8]) -> CopyResult<()> {
-        if self.revisit && self.dst.exists(key).await? {
-            self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        self.write(key, bytes).await
-    }
-
-    async fn write(&self, key: &str, bytes: &[u8]) -> CopyResult<()> {
+    pub async fn write(&self, key: &str, bytes: &[u8]) -> CopyResult<()> {
         self.dst.put(key, bytes).await?;
         self.stats.objects_written.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -243,29 +295,76 @@ impl Copier {
         Ok(())
     }
 
+    fn present(&self) {
+        self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the job copied `id` already, into one of `chain`.
+    fn copied(&self, id: &ContentId, chain: &[StorageNamespace]) -> bool {
+        chain
+            .iter()
+            .flat_map(|ns| candidate_keys(id, ns))
+            .any(|key| self.recorder.has_object(&key))
+    }
+
     /// Make sure the destination holds `id`, an object with no
-    /// dependencies, and return its key. One already there was verified
-    /// when it was written and is not read again.
-    pub async fn ensure(&self, id: &ContentId, chain: &[StorageNamespace]) -> CopyResult<String> {
+    /// dependencies that is likely there. One there was verified when it
+    /// was written and is not read again.
+    pub async fn ensure(&self, id: &ContentId, chain: &[StorageNamespace]) -> CopyResult<()> {
         Self::known_kind(id)?;
-        if let Some(key) = self.present(id, chain).await? {
-            self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
-            return Ok(key);
+        self.in_time()?;
+        if self.copied(id, chain) {
+            return Ok(());
         }
-        self.copy_absent(id, chain).await
+        let _transfer = self.transfer().await;
+        for key in chain.iter().flat_map(|ns| candidate_keys(id, ns)) {
+            if self.dst.exists(&key).await? {
+                self.present();
+                return Ok(self.recorder.copied_object(&key).await?);
+            }
+        }
+        let key = self.copy_absent(id, chain).await?;
+        Ok(self.recorder.copied_object(&key).await?)
     }
 
-    /// Copy `id`, an object that is almost always new: the destination is
-    /// looked at first only when [`Self::revisit`] is set.
-    async fn copy(&self, id: &ContentId, chain: &[StorageNamespace]) -> CopyResult<String> {
-        if self.revisit {
-            self.ensure(id, chain).await
-        } else {
-            self.copy_absent(id, chain).await
+    /// Copy `id`, a part of an index the destination most likely lacks.
+    async fn copy_part(&self, id: &ContentId, chain: &[StorageNamespace]) -> CopyResult<()> {
+        self.in_time()?;
+        if self.copied(id, chain) {
+            return Ok(());
         }
+        let _transfer = self.transfer().await;
+        let key = self.copy_absent(id, chain).await?;
+        Ok(self.recorder.copied_object(&key).await?)
     }
 
-    async fn copy_absent(&self, id: &ContentId, chain: &[StorageNamespace]) -> CopyResult<String> {
+    async fn copy_parts(
+        &self,
+        ids: impl IntoIterator<Item = ContentId>,
+        chain: &[StorageNamespace],
+    ) -> CopyResult<()> {
+        gather(ids, INDEX_TRANSFERS, |id| async move {
+            self.copy_part(&id, chain).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Write an object that depends on others, once they are written.
+    async fn write_last(&self, key: &str, bytes: &[u8]) -> CopyResult<()> {
+        if self.recorder.has_object(key) {
+            return Ok(());
+        }
+        self.write(key, bytes).await?;
+        Ok(self.recorder.copied_object(key).await?)
+    }
+
+    /// Copy `id` without looking for it first, and return its key.
+    pub async fn copy_absent(
+        &self,
+        id: &ContentId,
+        chain: &[StorageNamespace],
+    ) -> CopyResult<String> {
         Self::known_kind(id)?;
         let (key, bytes) = self
             .find(id, chain)
@@ -274,18 +373,6 @@ impl Copier {
         self.check(id, &key, &bytes)?;
         self.write(&key, &bytes).await?;
         Ok(key)
-    }
-
-    async fn ensure_all(
-        &self,
-        ids: impl IntoIterator<Item = ContentId>,
-        chain: &[StorageNamespace],
-    ) -> CopyResult<()> {
-        stream::iter(ids.into_iter().map(Ok))
-            .try_for_each_concurrent(CONCURRENCY, |id| async move {
-                self.ensure(&id, chain).await.map(|_| ())
-            })
-            .await
     }
 
     async fn sealed_key(
@@ -306,104 +393,25 @@ impl Copier {
         Ok(None)
     }
 
-    /// Whether a commit is sealed. A folder's commit seals are listed once:
-    /// there is one per checkpoint whose head the commit was.
-    async fn commit_sealed(&self, id: &ContentId, chain: &[StorageNamespace]) -> CopyResult<bool> {
+    /// The sealed commits of a commit folder, listed once a run: there is
+    /// one per checkpoint whose head the commit was.
+    pub async fn commit_seals(&self, dir: &str) -> CopyResult<Keys> {
         let Some(seals) = &self.seals else {
-            return Ok(false);
+            return Ok(Keys::default());
         };
-        for ns in chain {
-            for key in candidate_keys(id, ns) {
-                let Some((dir, _)) = key.rsplit_once('/') else {
-                    continue;
-                };
-                let dir = format!("{dir}/");
-                let cached = self.commit_seals.lock().unwrap().get(&dir).cloned();
-                let listed = match cached {
-                    Some(listed) => listed,
-                    None => {
-                        let listed: Arc<HashSet<String>> =
-                            Arc::new(seals.list(&dir).await?.into_iter().collect());
-                        self.commit_seals
-                            .lock()
-                            .unwrap()
-                            .insert(dir, Arc::clone(&listed));
-                        listed
-                    }
-                };
-                if listed.contains(&key) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    /// Copy every commit reachable from `frontier` and its transaction,
-    /// stopping at sealed commits and at commits in `done`.
-    ///
-    /// A commit is done at the key it was found at, not by its id: a merge
-    /// copies the source's commits into the target's folder, and the
-    /// target, which does not look in the source's folder, needs its own
-    /// copy even when the source's walk reached the commit first.
-    pub async fn walk_commits(
-        &self,
-        mut frontier: Vec<(ContentId, String)>,
-        chains: &HashMap<String, Vec<StorageNamespace>>,
-        mut done: HashSet<String>,
-        sink: &mut dyn ProgressSink,
-    ) -> CopyResult<()> {
-        let mut finished = Vec::new();
-        while let Some((id, branch)) = frontier.pop() {
-            let chain = chains.get(&branch).ok_or_else(|| {
-                CopyError::Missing(format!("branch {branch} left the checkpoint"))
-            })?;
-            if chain
-                .iter()
-                .flat_map(|ns| candidate_keys(&id, ns))
-                .any(|key| done.contains(&key))
-            {
-                continue;
-            }
-            if self.commit_sealed(&id, chain).await? {
-                continue;
-            }
-            Self::known_kind(&id)?;
-            let (key, bytes) = self.find(&id, chain).await?.ok_or_else(|| {
-                CopyError::Missing(format!("commit {id} of {branch} is not in the store"))
-            })?;
-            done.insert(key.clone());
-            self.stats.commits_read.fetch_add(1, Ordering::Relaxed);
-            self.check(&id, &key, &bytes)?;
-            let envelope = read_commit_envelope(&bytes)
-                .map_err(|e| CopyError::Missing(format!("commit {id} cannot be read: {e}")))?;
-            // A commit is written after its transaction, so one already in
-            // the destination has it too; its parents may not be there yet.
-            if self.revisit && self.dst.exists(&key).await? {
-                self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
-            } else {
-                if let Some(txn) = &envelope.txn {
-                    self.copy(txn, chain).await?;
-                }
-                self.write(&key, &bytes).await?;
-            }
-            frontier.extend(envelope.parents.into_iter().map(|p| (p, branch.clone())));
-            finished.push(key);
-            if finished.len() >= self.segment_commits {
-                sink.segment(Progress {
-                    done: std::mem::take(&mut finished),
-                    frontier: frontier
-                        .iter()
-                        .map(|(commit, branch)| Frontier {
-                            commit: commit.to_string(),
-                            branch: branch.clone(),
-                        })
-                        .collect(),
-                })
-                .await?;
-            }
-        }
-        Ok(())
+        let cell = Arc::clone(
+            self.commit_seals
+                .lock()
+                .unwrap()
+                .entry(dir.to_string())
+                .or_default(),
+        );
+        let listed = cell
+            .get_or_try_init(|| async {
+                Ok::<_, StoreError>(Arc::new(seals.list(dir).await?.into_iter().collect()))
+            })
+            .await?;
+        Ok(Arc::clone(listed))
     }
 
     /// Copy an index root and everything it reaches. With `prev`, the
@@ -414,11 +422,10 @@ impl Copier {
         root_id: &ContentId,
         chain: &[StorageNamespace],
         prev: Option<&PrevIndex>,
-    ) -> crate::Result<IndexOutcome> {
+    ) -> CopyResult<IndexOutcome> {
         match self.copy_index_inner(root_id, chain, prev).await {
-            Ok(outcome) => Ok(outcome),
             Err(CopyError::Missing(why)) => Ok(IndexOutcome::Uncovered(why)),
-            Err(CopyError::Fatal(e)) => Err(e),
+            outcome => outcome,
         }
     }
 
@@ -431,7 +438,7 @@ impl Copier {
         if self.sealed_key(root_id, chain).await?.is_some() {
             return Ok(IndexOutcome::Covered { seal: Vec::new() });
         }
-        let (root_key, root_bytes) = self.find(root_id, chain).await?.ok_or_else(|| {
+        let (root_key, root_bytes) = self.find_again(root_id, chain).await?.ok_or_else(|| {
             CopyError::Missing(format!("index root {root_id} is not in the store"))
         })?;
         self.check(root_id, &root_key, &root_bytes)?;
@@ -450,7 +457,7 @@ impl Copier {
             .into_iter()
             .filter(|id| !manifest_ids.contains(id) && !prev_ids.contains(id))
             .collect();
-        self.ensure_all(leaves, chain).await?;
+        self.copy_parts(leaves, chain).await?;
 
         if let Some(arena) = &root.legacy_annotation_arena {
             if arena.branches().any(|b| !prev_ids.contains(b)) {
@@ -458,7 +465,7 @@ impl Copier {
                 let ids = legacy_annotation_arena_cids(&store, arena)
                     .await
                     .map_err(|e| CopyError::Missing(format!("legacy annotation arena: {e}")))?;
-                self.ensure_all(ids, chain).await?;
+                self.copy_parts(ids, chain).await?;
             }
         }
 
@@ -470,7 +477,7 @@ impl Copier {
             if self.sealed_key(manifest, chain).await?.is_some() {
                 continue;
             }
-            let (key, bytes) = self.find(manifest, chain).await?.ok_or_else(|| {
+            let (key, bytes) = self.find_again(manifest, chain).await?.ok_or_else(|| {
                 CopyError::Missing(format!("index branch {manifest} is not in the store"))
             })?;
             self.check(manifest, &key, &bytes)?;
@@ -487,7 +494,7 @@ impl Copier {
                 .filter(|id| !before.contains(*id))
                 .cloned()
                 .collect::<Vec<_>>();
-            self.ensure_all(leaves, chain).await?;
+            self.copy_parts(leaves, chain).await?;
             self.write_last(&key, &bytes).await?;
             seal.push(key);
         }
@@ -527,13 +534,8 @@ impl Copier {
         &self,
         root_id: &ContentId,
         chain: &[StorageNamespace],
-    ) -> crate::Result<Option<PrevIndex>> {
-        if self
-            .sealed_key(root_id, chain)
-            .await
-            .map_err(fatal)?
-            .is_none()
-        {
+    ) -> CopyResult<Option<PrevIndex>> {
+        if self.sealed_key(root_id, chain).await?.is_none() {
             return Ok(None);
         }
         for ns in chain {
@@ -561,13 +563,12 @@ impl Copier {
         index_id: &str,
         head: &HeadPointer,
         chain: &[StorageNamespace],
-    ) -> crate::Result<IndexOutcome> {
+    ) -> CopyResult<IndexOutcome> {
         let mut reasoning_chain = vec![chain[0].reasoning_index(index_id)];
         reasoning_chain.extend(chain.iter().cloned());
         match self.copy_reasoning_inner(head, &reasoning_chain).await {
-            Ok(outcome) => Ok(outcome),
             Err(CopyError::Missing(why)) => Ok(IndexOutcome::Uncovered(why)),
-            Err(CopyError::Fatal(e)) => Err(e),
+            outcome => outcome,
         }
     }
 
@@ -596,13 +597,51 @@ impl Copier {
                 .map_err(unreadable)?;
         reach.insert(head.settled.clone());
         reach.remove(&head.manifest);
-        self.ensure_all(reach, chain).await?;
-        let key = self.ensure(&head.manifest, chain).await?;
+        // A generation shares most of its parts with the one before, which
+        // is not at hand to compare with.
+        gather(reach, INDEX_TRANSFERS, |id| async move {
+            self.ensure(&id, chain).await
+        })
+        .await?;
+        let (key, bytes) = self.find(&head.manifest, chain).await?.ok_or_else(|| {
+            CopyError::Missing(format!("reasoning index {} has gone", head.manifest))
+        })?;
+        self.check(&head.manifest, &key, &bytes)?;
+        self.write_last(&key, &bytes).await?;
         Ok(IndexOutcome::Covered { seal: vec![key] })
     }
 
+    /// Copy the configs and retention objects a branch names.
+    pub async fn copy_settings(&self, branch: &BranchPlan) -> CopyResult<()> {
+        for config in &branch.configs {
+            self.ensure(config, &branch.chain).await?;
+        }
+        match &branch.retention {
+            Some(retention) => self.copy_retention(retention, &branch.chain).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Copy the mappings graph sources name.
+    pub async fn copy_mappings<'s>(
+        &self,
+        sources: impl IntoIterator<Item = &'s GraphSourcePlan>,
+    ) -> CopyResult<()> {
+        gather(sources, INDEX_TRANSFERS, |source| async move {
+            match &source.mapping {
+                Some(mapping) => {
+                    self.ensure(mapping, std::slice::from_ref(&source.namespace))
+                        .await
+                }
+                None => Ok(()),
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Copy a branch's retention objects.
-    pub async fn copy_retention(
+    async fn copy_retention(
         &self,
         roots: &RetentionRoots,
         chain: &[StorageNamespace],
@@ -626,8 +665,9 @@ impl Copier {
     /// Copy an object named by the SHA-256 of its bytes. `None` when it is
     /// not in the source.
     async fn copy_named(&self, key: &str, hash: &str) -> CopyResult<Option<()>> {
+        self.in_time()?;
         if self.dst.exists(key).await? {
-            self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
+            self.present();
             return Ok(Some(()));
         }
         let Some(bytes) = self.src.get(key).await? else {
@@ -651,7 +691,7 @@ impl Copier {
     /// Copy a lineage's removal-journal checkpoint: every object listed
     /// under it. Objects are compacted away as others replace them, so a
     /// listing whose object is gone is taken again.
-    async fn copy_journal(&self, lineage: &ContentId) -> CopyResult<()> {
+    pub async fn copy_journal(&self, lineage: &ContentId) -> CopyResult<()> {
         let prefix = fluree_db_api::retention::journal_key_prefix(lineage);
         'listing: for _ in 0..JOURNAL_LISTINGS {
             for key in self.src.list(&prefix).await? {
@@ -670,13 +710,6 @@ impl Copier {
         Err(CopyError::Missing(format!(
             "the removal journal {prefix} kept changing while it was copied"
         )))
-    }
-}
-
-fn fatal(e: CopyError) -> Error {
-    match e {
-        CopyError::Fatal(e) => e,
-        CopyError::Missing(why) => Error::NotFound(why),
     }
 }
 
@@ -718,7 +751,7 @@ impl ChainStore {
     }
 }
 
-impl std::fmt::Debug for Copier {
+impl std::fmt::Debug for Copier<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Copier")
             .field("src", &self.src)

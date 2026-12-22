@@ -6,7 +6,7 @@
 //! `docs/operations/raft-clusters.md` for the procedure.
 
 use crate::cli::{BackupAction, BackupClusterArgs, BackupRepoArgs, BackupStoreArgs};
-use crate::error::{CliError, CliResult};
+use crate::error::{CliError, CliResult, EXIT_BACKUP_UNFINISHED};
 use colored::Colorize;
 use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
@@ -15,6 +15,7 @@ use fluree_db_backup::{
     ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 pub async fn run(action: BackupAction) -> CliResult<()> {
     match action {
@@ -49,17 +50,26 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             store,
             cluster,
             no_collect,
+            time_limit,
             json,
         } => {
+            let time_limit = time_limit
+                .map(|limit| super::token::parse_duration(&limit))
+                .transpose()?
+                .map(Duration::from_secs);
             let repository = open_repo(&repo).await?;
             let live = cluster_store(&store, Access::ReadLive).await?;
             let options = BackupOptions {
                 collect: !no_collect,
+                time_limit,
                 ..BackupOptions::default()
             };
-            let report = run_backup(live, &repository, &admin_client(&cluster), &options)
-                .await
-                .map_err(backup_err)?;
+            let ran = run_backup(live, &repository, &admin_client(&cluster), &options).await;
+            if let Err(e @ fluree_db_backup::Error::TimeLimit { .. }) = &ran {
+                eprintln!("{} {e}", "!".yellow());
+                return Err(CliError::ExitCode(EXIT_BACKUP_UNFINISHED));
+            }
+            let report = ran.map_err(backup_err)?;
             if json {
                 print_json(&report)
             } else {
@@ -159,13 +169,12 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
     } else {
         let mut table = crate::output::new_table();
         table.set_content_arrangement(ContentArrangement::Dynamic);
-        table.set_header(vec!["CHECKPOINT", "TERM", "INDEX", "CAPTURED", "PINNED"]);
+        table.set_header(vec!["CHECKPOINT", "SOURCE", "CAPTURED", "PINNED"]);
         for checkpoint in state.checkpoints.iter().rev() {
             let pinned = state.pins.iter().any(|p| p.checkpoint == checkpoint.id);
             table.add_row(vec![
                 checkpoint.id.clone(),
-                checkpoint.term.to_string(),
-                checkpoint.index.to_string(),
+                checkpoint.source.to_string(),
                 timestamp(checkpoint.captured_at_ms),
                 if pinned { "yes" } else { "" }.to_string(),
             ]);
@@ -193,7 +202,12 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
     if !state.expired.is_empty() {
         println!(
             "Expired, waiting for collection: {}",
-            state.expired.join(", ")
+            state
+                .expired
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     Ok(())
@@ -202,11 +216,10 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
 fn print_backup(report: &BackupReport) {
     match &report.published {
         Some(checkpoint) => println!(
-            "{} published checkpoint {} (term {}, index {}): {} branches",
+            "{} published checkpoint {} ({}): {} branches",
             "✓".green().bold(),
             checkpoint.id,
-            checkpoint.term,
-            checkpoint.index,
+            checkpoint.source,
             report.branches
         ),
         None => println!(

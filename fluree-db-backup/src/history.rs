@@ -1,0 +1,313 @@
+//! Copying commit history.
+//!
+//! A commit names its parents, so a chain can only be followed one commit
+//! at a time, a request each. Three things keep that from setting the pace:
+//! a commit and its transaction are written while the walk reads on,
+//! branches are walked side by side, and a branch with much to copy has its
+//! commit folder listed and read at once, for the walk to go through in
+//! memory.
+//!
+//! A listing names commits the checkpoint does not reach: later ones, and
+//! those a rebase left behind. The repository may hold them, so a backup
+//! writes each commit as it is read and a run that stops keeps what it did.
+//! A restore writes only what the walk reaches, or the new deployment
+//! would hold commits made after the moment it is restored to.
+
+use fluree_db_core::commit::codec::read_commit_envelope;
+use fluree_db_core::{ContentId, ContentKind, StorageNamespace};
+use futures::stream::{FuturesUnordered, StreamExt};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::copy::{candidate_keys, gather, Copier, CopyError, CopyResult};
+use crate::plan::BranchPlan;
+
+/// Commits read at once, one chain needing one at a time.
+const READS: usize = 32;
+
+/// Commits written at once.
+const WRITES: usize = 32;
+
+/// Bytes of commits held to be written, past which no more are read.
+const HELD: u64 = 256 * 1024 * 1024;
+
+/// Bytes of listed commits a restore keeps for the walk, which reads the
+/// others again.
+const KEPT: u64 = 64 * 1024 * 1024;
+
+/// Folders listed at once.
+const FOLDERS: usize = 8;
+
+/// Commits a branch must have gained before its folder is listed. Below
+/// this the walk is about as quick.
+const LISTED_FROM: i64 = 256;
+
+/// A branch whose history is to be copied.
+pub(crate) struct Head<'a> {
+    pub branch: &'a BranchPlan,
+    /// About how many of its commits the destination lacks.
+    pub gained: i64,
+}
+
+impl Head<'_> {
+    /// Whether listing the branch's folder beats walking the chain. A
+    /// listing names the whole history, a thousand commits a request.
+    fn worth_listing(&self) -> bool {
+        self.gained >= LISTED_FROM && self.gained >= self.branch.t / 100
+    }
+}
+
+/// A commit read and verified, and not yet written.
+struct Read {
+    id: ContentId,
+    key: Arc<str>,
+    parents: Vec<ContentId>,
+    txn: Option<ContentId>,
+    size: u64,
+    /// `None` when it is to be read again.
+    bytes: Option<Vec<u8>>,
+}
+
+type Ahead = HashMap<Arc<str>, Read>;
+
+fn keys_in(id: &ContentId, chain: &[StorageNamespace]) -> Vec<String> {
+    chain.iter().flat_map(|ns| candidate_keys(id, ns)).collect()
+}
+
+fn commit_dir(ns: &StorageNamespace) -> String {
+    format!("{}/commit/", ns.branch_prefix())
+}
+
+/// The commit a listed key holds, from its name.
+fn commit_at(key: &str) -> Option<ContentId> {
+    let name = key.rsplit_once('/')?.1.strip_suffix(".fcv2")?;
+    ContentId::from_address_digest(ContentKind::Commit.to_codec(), name)
+}
+
+impl Copier<'_> {
+    /// Copy every commit reachable from `heads` and its transaction,
+    /// stopping at sealed commits. Returns the key of each branch's head,
+    /// by branch, for those not sealed yet.
+    ///
+    /// A commit is done at the key it was found at, not by its id: a merge
+    /// copies the source's commits into the target's folder, and the
+    /// target, which does not look in the source's folder, needs its own
+    /// copy even when the source's walk reached the commit first.
+    pub async fn copy_history(&self, heads: &[Head<'_>]) -> CopyResult<HashMap<String, Arc<str>>> {
+        let mut ahead = self.read_ahead(heads).await?;
+        let mut visited: HashSet<Arc<str>> = HashSet::new();
+        let mut pending: Vec<(ContentId, usize)> = heads
+            .iter()
+            .enumerate()
+            .map(|(i, head)| (head.branch.commit.clone(), i))
+            .collect();
+        let chain = |i: usize| -> &[StorageNamespace] { &heads[i].branch.chain };
+        let read = |id: ContentId, i: usize| async move {
+            (
+                i,
+                self.read_unsealed(&heads[i].branch.key, id, chain(i)).await,
+            )
+        };
+        let write = |commit: Read, i: usize| async move {
+            let size = commit.size;
+            (size, self.write_commit(commit, chain(i)).await)
+        };
+        let mut reading = FuturesUnordered::new();
+        let mut writing = FuturesUnordered::new();
+        let mut held = 0;
+        let mut failed: Option<CopyError> = None;
+        loop {
+            while failed.is_none()
+                && reading.len() < READS
+                && writing.len() < WRITES
+                && held < HELD
+                && !pending.is_empty()
+            {
+                if let Err(e) = self.in_time() {
+                    failed = Some(e);
+                    break;
+                }
+                let (id, i) = pending.pop().expect("not empty");
+                let keys = keys_in(&id, chain(i));
+                if keys.iter().any(|key| visited.contains(key.as_str())) {
+                    continue;
+                }
+                if let Some((key, parents)) = keys.iter().find_map(|key| self.recorder.commit(key))
+                {
+                    visited.insert(key);
+                    pending.extend(parents.into_iter().map(|parent| (parent, i)));
+                } else if let Some(commit) = keys.iter().find_map(|key| ahead.remove(key.as_str()))
+                {
+                    visited.insert(Arc::clone(&commit.key));
+                    pending.extend(commit.parents.iter().map(|parent| (parent.clone(), i)));
+                    held += commit.size;
+                    writing.push(write(commit, i));
+                } else {
+                    reading.push(read(id, i));
+                }
+            }
+            tokio::select! {
+                biased;
+                Some((size, written)) = writing.next(), if !writing.is_empty() => {
+                    held -= size;
+                    if let Err(e) = written {
+                        failed.get_or_insert(e);
+                    }
+                }
+                Some((i, commit)) = reading.next(), if !reading.is_empty() => match commit {
+                    Ok(Some(commit)) => {
+                        if visited.insert(Arc::clone(&commit.key)) {
+                            pending.extend(commit.parents.iter().map(|parent| (parent.clone(), i)));
+                            held += commit.size;
+                            writing.push(write(commit, i));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
+                },
+                else => break,
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        Ok(heads
+            .iter()
+            .filter_map(|head| {
+                let key = keys_in(&head.branch.commit, &head.branch.chain)
+                    .iter()
+                    .find_map(|key| visited.get(key.as_str()).cloned())?;
+                Some((head.branch.key.clone(), key))
+            })
+            .collect())
+    }
+
+    /// Read a commit, `None` when it is sealed.
+    async fn read_unsealed(
+        &self,
+        branch: &str,
+        id: ContentId,
+        chain: &[StorageNamespace],
+    ) -> CopyResult<Option<Read>> {
+        for ns in chain {
+            let seals = self.commit_seals(&commit_dir(ns)).await?;
+            if candidate_keys(&id, ns).iter().any(|k| seals.contains(k)) {
+                return Ok(None);
+            }
+        }
+        Self::known_kind(&id)?;
+        let (key, bytes) = self.find(&id, chain).await?.ok_or_else(|| {
+            CopyError::Missing(format!("commit {id} of {branch} is not in the store"))
+        })?;
+        self.read_commit(id, &key, bytes).map(Some)
+    }
+
+    fn read_commit(&self, id: ContentId, key: &str, bytes: Vec<u8>) -> CopyResult<Read> {
+        self.stats.commits_read.fetch_add(1, Ordering::Relaxed);
+        self.check(&id, key, &bytes)?;
+        let envelope = read_commit_envelope(&bytes)
+            .map_err(|e| CopyError::Missing(format!("commit {id} cannot be read: {e}")))?;
+        Ok(Read {
+            id,
+            key: key.into(),
+            parents: envelope.parents,
+            txn: envelope.txn,
+            size: bytes.len() as u64,
+            bytes: Some(bytes),
+        })
+    }
+
+    /// Write a commit after its transaction, so one in the destination has
+    /// it too.
+    async fn write_commit(&self, commit: Read, chain: &[StorageNamespace]) -> CopyResult<()> {
+        if let Some(txn) = &commit.txn {
+            self.copy_absent(txn, chain).await?;
+        }
+        let bytes = match commit.bytes {
+            Some(bytes) => bytes,
+            None => {
+                let missing = || CopyError::Missing(format!("commit {} has gone", commit.id));
+                let bytes = self.src.get(&commit.key).await?.ok_or_else(missing)?;
+                self.check(&commit.id, &commit.key, &bytes)?;
+                bytes
+            }
+        };
+        self.write(&commit.key, &bytes).await?;
+        self.recorder
+            .copied_commit(commit.key, commit.parents)
+            .await?;
+        Ok(())
+    }
+
+    /// Read the commits the destination lacks of every folder worth
+    /// listing. Returns, by key, those the walk is to write.
+    async fn read_ahead(&self, heads: &[Head<'_>]) -> CopyResult<Ahead> {
+        let ahead = Mutex::new(Ahead::new());
+        let kept = AtomicU64::new(0);
+        let folders: HashMap<String, &[StorageNamespace]> = heads
+            .iter()
+            .filter(|head| head.worth_listing())
+            .map(|head| (commit_dir(&head.branch.chain[0]), &head.branch.chain[..]))
+            .collect();
+        gather(folders, FOLDERS, |(dir, chain)| {
+            self.read_folder(dir, chain, &ahead, &kept)
+        })
+        .await?;
+        Ok(ahead.into_inner().unwrap())
+    }
+
+    async fn read_folder(
+        &self,
+        dir: String,
+        chain: &[StorageNamespace],
+        ahead: &Mutex<Ahead>,
+        kept: &AtomicU64,
+    ) -> CopyResult<()> {
+        let mut listed = self.src.list_sized(&dir).await?;
+        if !self.commit_seals(&dir).await?.is_empty() {
+            // What an earlier checkpoint reached is there and sealed. The
+            // walk reads what is there and is not.
+            let there: HashSet<String> = self.dst.list(&dir).await?.into_iter().collect();
+            listed.retain(|(key, _)| !there.contains(key));
+        }
+        listed.retain(|(key, _)| self.recorder.commit(key).is_none());
+        gather(listed, READS, |(key, size)| async move {
+            self.in_time()?;
+            let Some(id) = commit_at(&key) else {
+                return Ok(());
+            };
+            let _memory = self.memory(size).await;
+            let _transfer = self.transfer().await;
+            let Some(bytes) = self.src.get(&key).await? else {
+                return Ok(());
+            };
+            self.stats.objects_read.fetch_add(1, Ordering::Relaxed);
+            let taken = match self.read_commit(id, &key, bytes) {
+                Ok(commit) if self.strays => self.write_commit(commit, chain).await,
+                Ok(mut commit) => {
+                    if kept.fetch_add(commit.size, Ordering::Relaxed) + commit.size > KEPT {
+                        commit.bytes = None;
+                    }
+                    let key = Arc::clone(&commit.key);
+                    ahead.lock().unwrap().insert(key, commit);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            match taken {
+                // The checkpoint may not reach it. If it does, the walk
+                // reads it again and reports it.
+                Err(CopyError::Missing(why)) => {
+                    tracing::debug!(%why, "passing over a listed commit");
+                    Ok(())
+                }
+                taken => taken,
+            }
+        })
+        .await?;
+        Ok(())
+    }
+}

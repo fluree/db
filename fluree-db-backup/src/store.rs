@@ -42,6 +42,13 @@ pub trait ObjectStore: Debug + Send + Sync {
     /// Every key under `prefix`, in no particular order.
     async fn list(&self, prefix: &str) -> StoreResult<Vec<String>>;
 
+    /// [`Self::list`], with each object's size where the store lists it, and
+    /// 0 where it does not.
+    async fn list_sized(&self, prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        let keys = self.list(prefix).await?;
+        Ok(keys.into_iter().map(|key| (key, 0)).collect())
+    }
+
     /// Write `bytes` at `key`. For objects whose key decides their bytes,
     /// and for records only one job holder writes.
     async fn put(&self, key: &str, bytes: &[u8]) -> StoreResult<()>;
@@ -61,6 +68,14 @@ pub trait ObjectStore: Debug + Send + Sync {
 
     /// Remove the object at `key`; removing an absent object succeeds.
     async fn delete(&self, key: &str) -> StoreResult<()>;
+
+    /// [`Self::delete`] every key of `keys`.
+    async fn delete_all(&self, keys: &[String]) -> StoreResult<()> {
+        for key in keys {
+            self.delete(key).await?;
+        }
+        Ok(())
+    }
 
     /// Put every write made so far on the device, before something that
     /// names those objects is published.
@@ -133,6 +148,24 @@ where
             .collect())
     }
 
+    async fn list_sized(&self, prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        // Only a remote store lists sizes, and there one request does both.
+        if prefix.is_empty() || !self.storage.is_remote() {
+            let keys = self.list(prefix).await?;
+            return Ok(keys.into_iter().map(|key| (key, 0)).collect());
+        }
+        let listed = self
+            .storage
+            .list_prefix_with_metadata(&self.address(prefix))
+            .await
+            .map_err(|e| StoreError::new(prefix, e))?;
+        Ok(listed
+            .into_iter()
+            .map(|object| (key_of(&object.address).to_string(), object.size_bytes))
+            .filter(|(key, _)| key.starts_with(prefix))
+            .collect())
+    }
+
     async fn put(&self, key: &str, bytes: &[u8]) -> StoreResult<()> {
         self.storage
             .write_bytes(&self.address(key), bytes)
@@ -171,6 +204,14 @@ where
         match self.storage.delete(&self.address(key)).await {
             Ok(()) | Err(fluree_db_core::Error::NotFound(_)) => Ok(()),
             Err(e) => Err(StoreError::new(key, e)),
+        }
+    }
+
+    async fn delete_all(&self, keys: &[String]) -> StoreResult<()> {
+        let addresses: Vec<String> = keys.iter().map(|key| self.address(key)).collect();
+        match self.storage.delete_many(&addresses).await.pop() {
+            None => Ok(()),
+            Some((address, e)) => Err(StoreError::new(key_of(&address), e)),
         }
     }
 
@@ -215,11 +256,19 @@ impl ObjectStore for TieredStore {
     }
 
     async fn list(&self, prefix: &str) -> StoreResult<Vec<String>> {
-        let mut keys = self.commit.list(prefix).await?;
-        keys.retain(|key| fluree_db_api::tier_routes_to_commit(key));
-        let mut index = self.index.list(prefix).await?;
-        index.retain(|key| !fluree_db_api::tier_routes_to_commit(key));
-        keys.extend(index);
+        let listed = self.list_sized(prefix).await?;
+        Ok(listed.into_iter().map(|(key, _)| key).collect())
+    }
+
+    async fn list_sized(&self, prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        let mut keys = self.commit.list_sized(prefix).await?;
+        keys.retain(|(key, _)| fluree_db_api::tier_routes_to_commit(key));
+        // A prefix that names the commit tier holds nothing of the other.
+        if !fluree_db_api::tier_routes_to_commit(prefix) {
+            let mut index = self.index.list_sized(prefix).await?;
+            index.retain(|(key, _)| !fluree_db_api::tier_routes_to_commit(key));
+            keys.extend(index);
+        }
         Ok(keys)
     }
 
@@ -242,6 +291,15 @@ impl ObjectStore for TieredStore {
 
     async fn delete(&self, key: &str) -> StoreResult<()> {
         self.route(key).delete(key).await
+    }
+
+    async fn delete_all(&self, keys: &[String]) -> StoreResult<()> {
+        let (commit, index): (Vec<String>, Vec<String>) = keys
+            .iter()
+            .cloned()
+            .partition(|key| fluree_db_api::tier_routes_to_commit(key));
+        self.commit.delete_all(&commit).await?;
+        self.index.delete_all(&index).await
     }
 
     async fn sync(&self) -> StoreResult<()> {
@@ -284,10 +342,17 @@ impl Area {
 
     /// Live keys under `live_prefix`.
     pub async fn list(&self, live_prefix: &str) -> StoreResult<Vec<String>> {
-        let keys = self.store.list(&self.key(live_prefix)).await?;
-        Ok(keys
+        let listed = self.list_sized(live_prefix).await?;
+        Ok(listed.into_iter().map(|(key, _)| key).collect())
+    }
+
+    /// Live keys under `live_prefix`, with [`ObjectStore::list_sized`]'s
+    /// sizes.
+    pub async fn list_sized(&self, live_prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        let listed = self.store.list_sized(&self.key(live_prefix)).await?;
+        Ok(listed
             .into_iter()
-            .filter_map(|key| key.strip_prefix(&self.prefix).map(str::to_string))
+            .filter_map(|(key, size)| Some((key.strip_prefix(&self.prefix)?.to_string(), size)))
             .collect())
     }
 }
@@ -371,6 +436,10 @@ pub(crate) mod tests {
         async fn put(&self, key: &str, bytes: &[u8]) -> StoreResult<()> {
             self.counts.creates.fetch_add(1, Ordering::SeqCst);
             self.inner.put(key, bytes).await
+        }
+        async fn delete_all(&self, keys: &[String]) -> StoreResult<()> {
+            self.counts.deletes.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete_all(keys).await
         }
         async fn create(&self, key: &str, bytes: &[u8]) -> StoreResult<bool> {
             self.counts.creates.fetch_add(1, Ordering::SeqCst);
