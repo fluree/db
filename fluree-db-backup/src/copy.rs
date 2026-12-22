@@ -53,8 +53,15 @@ const MEMORY_MIB: u32 = 512;
 /// compacted away before it is read.
 const JOURNAL_LISTINGS: usize = 4;
 
-/// The magic an object encrypted by the store starts with.
-const ENVELOPE_MAGIC: &[u8] = b"FLU\0";
+/// Why `bytes`, read at `key`, are not the object named `name`.
+fn not_the_object(key: &str, name: &str, bytes: &[u8]) -> CopyError {
+    if bytes.starts_with(fluree_db_crypto::MAGIC) {
+        return CopyError::Fatal(Error::Unsupported(format!(
+            "{key} is encrypted, and its store was opened without a key"
+        )));
+    }
+    CopyError::Missing(format!("{key} does not hold {name}"))
+}
 
 #[derive(Debug)]
 pub(crate) enum CopyError {
@@ -68,7 +75,11 @@ pub(crate) enum CopyError {
 
 impl From<StoreError> for CopyError {
     fn from(e: StoreError) -> Self {
-        Self::Fatal(Error::Store(e))
+        if e.damaged {
+            Self::Missing(e.to_string())
+        } else {
+            Self::Fatal(e.into())
+        }
     }
 }
 
@@ -249,12 +260,7 @@ impl<'a> Copier<'a> {
         if matches(id, bytes) {
             return Ok(());
         }
-        if bytes.starts_with(ENVELOPE_MAGIC) {
-            return Err(CopyError::Fatal(Error::Unsupported(format!(
-                "{key} is encrypted by the store; backups of encrypted stores are not supported yet"
-            ))));
-        }
-        Err(CopyError::Missing(format!("{key} does not hold {id}")))
+        Err(not_the_object(key, &id.to_string(), bytes))
     }
 
     pub fn known_kind(id: &ContentId) -> CopyResult<()> {
@@ -696,14 +702,7 @@ impl<'a> Copier<'a> {
         };
         self.stats.objects_read.fetch_add(1, Ordering::Relaxed);
         if sha256_hex(&bytes) != hash {
-            if bytes.starts_with(ENVELOPE_MAGIC) {
-                return Err(CopyError::Fatal(Error::Unsupported(format!(
-                    "{key} is encrypted by the store; backups of encrypted stores are not supported yet"
-                ))));
-            }
-            return Err(CopyError::Missing(format!(
-                "{key} does not hold what its name says"
-            )));
+            return Err(not_the_object(key, "what its name says", &bytes));
         }
         self.write(key, &bytes).await?;
         Ok(Some(()))

@@ -2691,17 +2691,45 @@ pub enum EncryptionAction {
     GenerateKey,
 }
 
-/// Where a backup repository is: a folder, or `s3://bucket/prefix`.
+/// Where a backup repository is, and the key it is encrypted under.
 #[cfg(feature = "server")]
-#[derive(clap::Args, Debug, Clone)]
+#[derive(clap::Args, Clone)]
 pub struct BackupRepoArgs {
     /// The repository: a folder, or `s3://bucket/prefix`
-    #[arg(long, value_name = "LOCATION")]
-    pub repo: String,
+    #[arg(long, value_name = "LOCATION", required_unless_present = "repo_config")]
+    pub repo: Option<String>,
 
     /// Endpoint of an S3-compatible service holding the repository
     #[arg(long, value_name = "URL")]
     pub repo_endpoint: Option<String>,
+
+    /// Key everything in the repository is encrypted under: 32 bytes in
+    /// base64, as `fluree encryption generate-key` prints. Give the same
+    /// one to every command
+    #[arg(
+        long,
+        value_name = "KEY",
+        env = "FLUREE_BACKUP_KEY",
+        hide_env_values = true
+    )]
+    pub repo_key: Option<String>,
+
+    /// The repository as a connection config (JSON-LD), in place of --repo
+    /// and --repo-key: for a set of keys, or other S3 settings
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["repo", "repo_endpoint"])]
+    pub repo_config: Option<PathBuf>,
+}
+
+#[cfg(feature = "server")]
+impl std::fmt::Debug for BackupRepoArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupRepoArgs")
+            .field("repo", &self.repo)
+            .field("repo_endpoint", &self.repo_endpoint)
+            .field("repo_key", &self.repo_key.as_ref().map(|_| "<redacted>"))
+            .field("repo_config", &self.repo_config)
+            .finish()
+    }
 }
 
 /// The store a cluster's nodes keep their ledgers in, as the server is
@@ -2789,6 +2817,11 @@ pub enum BackupAction {
         #[arg(long, value_name = "DURATION")]
         time_limit: Option<String>,
 
+        /// Back up a cluster whose storage is encrypted into a repository
+        /// that is not
+        #[arg(long)]
+        allow_plaintext: bool,
+
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
@@ -2819,6 +2852,11 @@ pub enum BackupAction {
         /// The checkpoint to restore. Default: the newest.
         #[arg(long)]
         checkpoint: Option<String>,
+
+        /// Restore an encrypted repository into a cluster whose storage is
+        /// not encrypted
+        #[arg(long)]
+        allow_plaintext: bool,
 
         /// Print the report as JSON
         #[arg(long)]

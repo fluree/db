@@ -19,6 +19,7 @@ fluree-db-binary-index = { path = "../fluree-db-binary-index" }
 fluree-db-connection = { path = "../fluree-db-connection" }
 fluree-db-consensus = { path = "../fluree-db-consensus", features = ["checkpoint"] }
 fluree-db-core = { path = "../fluree-db-core" }
+fluree-db-crypto = { path = "../fluree-db-crypto" }
 fluree-db-indexer = { path = "../fluree-db-indexer" }
 fluree-db-nameservice = { path = "../fluree-db-nameservice" }
 fluree-db-storage-aws = { path = "../fluree-db-storage-aws", optional = true }

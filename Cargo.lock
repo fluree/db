@@ -3508,6 +3508,7 @@ dependencies = [
  "fluree-db-connection",
  "fluree-db-consensus",
  "fluree-db-core",
+ "fluree-db-crypto",
  "fluree-db-indexer",
  "fluree-db-nameservice",
  "fluree-db-server",

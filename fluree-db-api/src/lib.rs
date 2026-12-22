@@ -1506,6 +1506,13 @@ impl ConfiguredKey {
     }
 }
 
+/// The keys a storage config encrypts its objects under, if it has any.
+pub fn encryption_keys(
+    storage_config: &fluree_db_connection::config::StorageConfig,
+) -> Result<Option<Arc<MultiKeyProvider>>> {
+    Ok(ConfiguredKey::from_storage_config(storage_config)?.map(|key| key.0))
+}
+
 /// Wrap `storage` in [`EncryptedStorage`] when the storage config carries
 /// an `AES256Key`.
 // Callers live in the native/aws storage builders; the no-native shape

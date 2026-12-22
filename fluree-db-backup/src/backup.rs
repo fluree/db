@@ -28,7 +28,7 @@ use crate::repo::{
     FORMAT, OBJECTS, SEALS,
 };
 use crate::store::{Area, ObjectStore};
-use crate::{now_ms, Cluster, Error, Result};
+use crate::{keep_encrypted, now_ms, Cluster, Error, Result};
 
 /// Ledgers copied side by side. Their objects share the copier's own limit
 /// on transfers.
@@ -51,6 +51,8 @@ pub struct BackupOptions {
     /// the job for the next run to continue at once. The run still
     /// finishes the transfers it has begun, so allow for those.
     pub time_limit: Option<Duration>,
+    /// Back up an encrypted store into a repository that is not.
+    pub allow_plaintext: bool,
 }
 
 impl Default for BackupOptions {
@@ -61,6 +63,7 @@ impl Default for BackupOptions {
             collect: true,
             segment: SEGMENT,
             time_limit: None,
+            allow_plaintext: false,
         }
     }
 }
@@ -93,6 +96,9 @@ pub async fn run_backup(
     cluster: &dyn Cluster,
     options: &BackupOptions,
 ) -> Result<BackupReport> {
+    if !options.allow_plaintext {
+        keep_encrypted(("the store", &*live), ("the repository", &**repo.store()))?;
+    }
     let deadline = options.time_limit.map(|limit| Instant::now() + limit);
     let holder = ulid::Ulid::new().to_string().to_lowercase();
     collect::finish_abandoned(repo, &holder).await?;

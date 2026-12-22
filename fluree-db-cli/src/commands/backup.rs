@@ -14,6 +14,7 @@ use fluree_db_backup::{
     abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster,
     CopyCounts, JobKind, ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
 };
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,14 +22,20 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
     match action {
         BackupAction::Init { repo, keep_days } => {
             let store = repo_store(&repo).await?;
+            let encrypted = store.encrypted();
             Repository::init(store, Policy { keep_days })
                 .await
                 .map_err(backup_err)?;
             println!(
                 "{} repository initialized at {}",
                 "✓".green().bold(),
-                repo.repo
+                location(&repo)
             );
+            if encrypted {
+                println!("  it is encrypted: without its key, no backup in it can be read");
+            } else {
+                println!("  it is not encrypted; to encrypt one, initialize it with --repo-key");
+            }
             Ok(())
         }
         BackupAction::Policy {
@@ -51,6 +58,7 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             cluster,
             no_collect,
             time_limit,
+            allow_plaintext,
             json,
         } => {
             let time_limit = time_limit
@@ -67,6 +75,7 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             let options = BackupOptions {
                 collect: !no_collect,
                 time_limit,
+                allow_plaintext,
                 ..BackupOptions::default()
             };
             let ran = run_backup(live, &repository, &admin_client(&cluster), &options).await;
@@ -142,12 +151,14 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             store,
             cluster,
             checkpoint,
+            allow_plaintext,
             json,
         } => {
             let repository = open_repo(&repo).await?;
             let target = cluster_store(&store, Access::Write).await?;
             let options = RestoreOptions {
                 checkpoint,
+                allow_plaintext,
                 ..RestoreOptions::default()
             };
             let report = run_restore(&repository, target, &admin_client(&cluster), &options)
@@ -348,16 +359,33 @@ fn describe_policy(keep_days: Option<u32>) -> String {
     }
 }
 
+/// The repository as its messages name it.
+fn location(repo: &BackupRepoArgs) -> String {
+    match (&repo.repo, &repo.repo_config) {
+        (Some(location), _) => location.clone(),
+        (None, Some(config)) => format!("the location in {}", config.display()),
+        (None, None) => "no location".to_string(),
+    }
+}
+
 async fn repo_store(repo: &BackupRepoArgs) -> CliResult<Arc<dyn ObjectStore>> {
-    open::location_store(&repo.repo, repo.repo_endpoint.as_deref())
+    if let Some(config) = &repo.repo_config {
+        return config_store(config, Access::Write).await;
+    }
+    let Some(at) = &repo.repo else {
+        return Err(CliError::Usage(
+            "give the repository with --repo or --repo-config".to_string(),
+        ));
+    };
+    open::location_store(at, repo.repo_endpoint.as_deref(), repo.repo_key.as_deref())
         .await
-        .map_err(|e| backup_err(e).context(format!("repository {}", repo.repo)))
+        .map_err(|e| backup_err(e).context(format!("repository {at}")))
 }
 
 async fn open_repo(repo: &BackupRepoArgs) -> CliResult<Repository> {
     Repository::open(repo_store(repo).await?)
         .await
-        .map_err(|e| backup_err(e).context(format!("repository {}", repo.repo)))
+        .map_err(|e| backup_err(e).context(format!("repository {}", location(repo))))
 }
 
 async fn cluster_store(store: &BackupStoreArgs, access: Access) -> CliResult<Arc<dyn ObjectStore>> {
@@ -372,6 +400,10 @@ async fn cluster_store(store: &BackupStoreArgs, access: Access) -> CliResult<Arc
             "give the cluster's store with --storage-path or --connection-config".to_string(),
         ));
     };
+    config_store(config_path, access).await
+}
+
+async fn config_store(config_path: &Path, access: Access) -> CliResult<Arc<dyn ObjectStore>> {
     let text = std::fs::read_to_string(config_path)
         .map_err(|e| CliError::Input(format!("{}: {e}", config_path.display())))?;
     let config: serde_json::Value = serde_json::from_str(&text)
@@ -393,9 +425,11 @@ fn admin_client(cluster: &BackupClusterArgs) -> AdminClient {
 fn backup_err(e: fluree_db_backup::Error) -> CliError {
     use fluree_db_backup::Error;
     match e {
-        Error::NotInitialized | Error::AlreadyInitialized | Error::UnsupportedFormat(_) => {
-            CliError::Config(e.to_string())
-        }
+        Error::NotInitialized
+        | Error::AlreadyInitialized
+        | Error::UnsupportedFormat(_)
+        | Error::NeedsKey => CliError::Config(e.to_string()),
+        Error::Plaintext { .. } => CliError::Usage(format!("{e} (--repo-key, --allow-plaintext)")),
         Error::NotFound(_) => CliError::NotFound(e.to_string()),
         Error::Cluster(_) => CliError::Remote(e.to_string()),
         _ => CliError::Server(e.to_string()),

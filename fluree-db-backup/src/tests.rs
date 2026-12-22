@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod cost;
+mod encryption;
 mod faults;
 mod provider;
 #[cfg(feature = "aws-testcontainers")]
@@ -567,10 +568,7 @@ impl Failing {
 }
 
 fn gone_away(key: &str) -> crate::store::StoreError {
-    crate::store::StoreError {
-        key: key.to_string(),
-        message: "the store went away".to_string(),
-    }
+    crate::store::StoreError::new(key, "the store went away")
 }
 
 #[async_trait]

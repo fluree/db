@@ -28,7 +28,7 @@ use crate::repo::{
     Repository, OBJECTS,
 };
 use crate::store::{Area, ObjectStore};
-use crate::{Cluster, Error, Result};
+use crate::{keep_encrypted, Cluster, Error, Result};
 
 /// The marker a restore leaves in the target store while it runs, so a
 /// resumed restore recognises the objects it copied.
@@ -39,6 +39,8 @@ pub struct RestoreOptions {
     /// The checkpoint to restore; the newest when `None`.
     pub checkpoint: Option<String>,
     pub wait_for_collection: Duration,
+    /// Restore an encrypted repository into a store that is not.
+    pub allow_plaintext: bool,
 }
 
 impl Default for RestoreOptions {
@@ -46,6 +48,7 @@ impl Default for RestoreOptions {
         Self {
             checkpoint: None,
             wait_for_collection: Duration::from_secs(30 * 60),
+            allow_plaintext: false,
         }
     }
 }
@@ -96,6 +99,9 @@ pub async fn run_restore(
     cluster: &dyn Cluster,
     options: &RestoreOptions,
 ) -> Result<RestoreReport> {
+    if !options.allow_plaintext {
+        keep_encrypted(("the repository", &**repo.store()), ("the store", &*target))?;
+    }
     let holder = ulid::Ulid::new().to_string().to_lowercase();
     crate::collect::finish_abandoned(repo, &holder).await?;
     let until = Instant::now() + options.wait_for_collection;

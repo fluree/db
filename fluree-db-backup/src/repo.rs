@@ -4,16 +4,17 @@
 //! | Key | Holds |
 //! |---|---|
 //! | `state.json` | Policy, published checkpoints, pins, registered jobs. Changed only by conditional replace. |
-//! | `objects/plain/<live key>` | Objects, at their live key. Written only if absent. |
-//! | `seals/plain/<live key>` | Seal of a checkpoint head: everything beneath it is present and verified. |
+//! | `objects/<live key>` | Objects, at their live key. Written only if absent. |
+//! | `seals/<live key>` | Seal of a checkpoint head: everything beneath it is present and verified. |
 //! | `checkpoints/<id>/checkpoint.json` | The checkpoint file as captured. |
 //! | `checkpoints/<id>/manifest-<digest>.json` | What the checkpoint holds, per branch, and which of its indexes were copied and verified. |
 //! | `jobs/<id>.json`, `jobs/<id>/progress/...` | A job in progress and its walk progress. |
 //!
 //! A checkpoint is published when `state.json` lists it; nothing else
 //! publishes it. The state names the checkpoint's file and manifest by
-//! digest, so neither is trusted further than its bytes. `plain` names how objects are stored: as the live store
-//! holds them, unencrypted.
+//! digest, so neither is trusted further than its bytes.
+//!
+//! A repository with a key encrypts everything in it, `state.json` included.
 
 use crate::plan::BranchPlan;
 use crate::store::ObjectStore;
@@ -30,8 +31,8 @@ use std::time::{Duration, Instant};
 pub const FORMAT: u32 = 1;
 
 pub(crate) const STATE_KEY: &str = "state.json";
-pub(crate) const OBJECTS: &str = "objects/plain/";
-pub(crate) const SEALS: &str = "seals/plain/";
+pub(crate) const OBJECTS: &str = "objects/";
+pub(crate) const SEALS: &str = "seals/";
 pub(crate) const CHECKPOINTS: &str = "checkpoints/";
 pub(crate) const JOBS: &str = "jobs/";
 
@@ -386,6 +387,9 @@ impl Repository {
             .get(STATE_KEY)
             .await?
             .ok_or(Error::NotInitialized)?;
+        if bytes.starts_with(fluree_db_crypto::MAGIC) {
+            return Err(Error::NeedsKey);
+        }
         let state: RepoState = from_json(STATE_KEY, &bytes)?;
         if state.format != FORMAT {
             return Err(Error::UnsupportedFormat(state.format));
