@@ -100,7 +100,7 @@ async fn a_long_history_is_copied_from_a_listing_and_restored_to_its_moment() {
     let live_dir = tempfile::tempdir().unwrap();
     let fluree = open(live_dir.path()).await;
     fluree.create_ledger(LEDGER).await.unwrap();
-    for i in 0..260 {
+    for i in 0..40 {
         insert(&fluree, "bk:main", &format!("m{i}"), &format!("main {i}")).await;
     }
     let reached = commit_files(live_dir.path());
@@ -118,22 +118,41 @@ async fn a_long_history_is_copied_from_a_listing_and_restored_to_its_moment() {
     assert_eq!(counts.lists.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_nothing_read_twice(&counts);
 
-    let target_dir = tempfile::tempdir().unwrap();
-    let (from, counts) = Counting::wrap(Arc::clone(repo.store()));
-    run_restore(
-        &Repository::open(from).await.unwrap(),
-        file_store(target_dir.path()),
-        &cluster,
-        &RestoreOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_nothing_read_twice(&counts);
-    assert_eq!(
-        commit_files(target_dir.path()),
-        reached,
-        "the restored store holds no commit made after the checkpoint"
-    );
+    // Once with little history after the checkpoint in the repository, and
+    // once with so much that a restore does better to walk.
+    let checkpoint = report.published.unwrap().id;
+    for later in [0, 4 * reached.len()] {
+        for i in 0..later {
+            insert(&fluree, "bk:main", &format!("more{i}"), "more").await;
+        }
+        let live = file_store(live_dir.path());
+        cluster.set(checkpoint_of(live_dir.path(), &fluree, 11, &["main"]).await);
+        run_backup(live, &repo, &cluster, &options()).await.unwrap();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let (from, counts) = Counting::wrap(Arc::clone(repo.store()));
+        cluster.installed.lock().unwrap().clear();
+        run_restore(
+            &Repository::open(from).await.unwrap(),
+            file_store(target_dir.path()),
+            &cluster,
+            &RestoreOptions {
+                checkpoint: Some(checkpoint.clone()),
+                ..RestoreOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_nothing_read_twice(&counts);
+        let read = counts.get_keys.lock().unwrap().clone();
+        let read = read.iter().filter(|key| key.ends_with(".fcv2")).count();
+        assert!(read <= reached.len() + 3, "{read} commits read");
+        assert_eq!(
+            commit_files(target_dir.path()),
+            reached,
+            "the restored store holds no commit made after the checkpoint"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

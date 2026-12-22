@@ -41,7 +41,12 @@ const FOLDERS: usize = 8;
 
 /// Commits a branch must have gained before its folder is listed. Below
 /// this the walk is about as quick.
-const LISTED_FROM: i64 = 256;
+const LISTED_FROM: i64 = 32;
+
+/// Listed commits read for each one gained. A folder that holds more is
+/// mostly history the checkpoint does not reach, as when a restore goes far
+/// back, and the walk is left to find what it does.
+const READ_PER_GAINED: usize = 4;
 
 /// A branch whose history is to be copied.
 pub(crate) struct Head<'a> {
@@ -247,13 +252,13 @@ impl Copier<'_> {
     async fn read_ahead(&self, heads: &[Head<'_>]) -> CopyResult<Ahead> {
         let ahead = Mutex::new(Ahead::new());
         let kept = AtomicU64::new(0);
-        let folders: HashMap<String, &[StorageNamespace]> = heads
+        let folders: HashMap<String, &Head<'_>> = heads
             .iter()
             .filter(|head| head.worth_listing())
-            .map(|head| (commit_dir(&head.branch.chain[0]), &head.branch.chain[..]))
+            .map(|head| (commit_dir(&head.branch.chain[0]), head))
             .collect();
-        gather(folders, FOLDERS, |(dir, chain)| {
-            self.read_folder(dir, chain, &ahead, &kept)
+        gather(folders, FOLDERS, |(dir, head)| {
+            self.read_folder(dir, head, &ahead, &kept)
         })
         .await?;
         Ok(ahead.into_inner().unwrap())
@@ -262,7 +267,7 @@ impl Copier<'_> {
     async fn read_folder(
         &self,
         dir: String,
-        chain: &[StorageNamespace],
+        head: &Head<'_>,
         ahead: &Mutex<Ahead>,
         kept: &AtomicU64,
     ) -> CopyResult<()> {
@@ -274,6 +279,9 @@ impl Copier<'_> {
             listed.retain(|(key, _)| !there.contains(key));
         }
         listed.retain(|(key, _)| self.recorder.commit(key).is_none());
+        if listed.len() > READ_PER_GAINED * head.gained as usize {
+            return Ok(());
+        }
         gather(listed, READS, |(key, size)| async move {
             self.in_time()?;
             let Some(id) = commit_at(&key) else {
@@ -286,7 +294,7 @@ impl Copier<'_> {
             };
             self.stats.objects_read.fetch_add(1, Ordering::Relaxed);
             let taken = match self.read_commit(id, &key, bytes) {
-                Ok(commit) if self.strays => self.write_commit(commit, chain).await,
+                Ok(commit) if self.strays => self.write_commit(commit, &head.branch.chain).await,
                 Ok(mut commit) => {
                     if kept.fetch_add(commit.size, Ordering::Relaxed) + commit.size > KEPT {
                         commit.bytes = None;
