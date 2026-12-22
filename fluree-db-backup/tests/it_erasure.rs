@@ -113,8 +113,7 @@ impl Deployment {
     }
 
     async fn transact(&self, ledger_id: &str, body: TransactionBody) {
-        let mut txn_opts = fluree_db_api::TxnOpts::default();
-        txn_opts.store_raw_txn = Some(true);
+        let txn_opts = fluree_db_api::TxnOpts::default().store_raw_txn(true);
         let request = TransactionRequest {
             idempotency_key: None,
             ledger_id: ledger_id.into(),

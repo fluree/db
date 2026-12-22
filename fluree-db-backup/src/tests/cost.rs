@@ -123,7 +123,7 @@ async fn a_long_history_is_copied_from_a_listing_and_restored_to_its_moment() {
     let (live, counts) = counted(live_dir.path());
     let report = run_backup(live, &repo, &cluster, &options()).await.unwrap();
     assert!(report.published.is_some());
-    let lists = counts.lists.load(std::sync::atomic::Ordering::SeqCst) as u64;
+    let lists = counts.lists.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(lists, RECORDS + 1, "the commit folder, once");
     assert_nothing_read_twice(&counts);
 

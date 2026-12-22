@@ -314,10 +314,10 @@ mod tests {
 
     #[test]
     fn an_unknown_format_is_refused_before_anything_else_is_read() {
-        let unknown = br#"{"format": 2, "something": "else"}"#;
+        let unknown = br#"{"format": 3, "something": "else"}"#;
         assert_eq!(
             NameServiceCheckpoint::from_json(unknown),
-            Err(UnreadableCheckpoint::UnsupportedFormat(2))
+            Err(UnreadableCheckpoint::UnsupportedFormat(3))
         );
         assert!(matches!(
             NameServiceCheckpoint::from_json(br#"{"format": 1}"#),
