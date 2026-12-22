@@ -141,7 +141,10 @@ pub struct SemanticKey {
 /// 3: every member of an `owl:sameAs` set holds every member's facts.
 /// 4: incremental rule definitions come from assertions, not derived schema;
 /// hydrated results retain the reasoned execution state.
-pub const ENGINE_SEMANTICS: u32 = 4;
+/// 5: a literal derived through `rdfs:subPropertyOf` keeps its language tag
+/// and list position; literals are keyed by datatype, language and list
+/// position.
+pub const ENGINE_SEMANTICS: u32 = 5;
 
 /// The content id a canonical program encoding is known by.
 pub fn program_id(canonical: &[u8]) -> ContentId {
