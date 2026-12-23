@@ -441,6 +441,24 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
             ),
             json!([["Ada", "UK"], ["Bo", null], ["Cy", "US"]]),
         ),
+        // So does a variable that names a SERVICE endpoint, here by the short
+        // ledger alias, or a GRAPH inside a SERVICE body.
+        (
+            "?n ?c",
+            format!(
+                "VALUES ?ep {{ \"fluree:ledger:filter-scope/graph-optional\" }} \
+                 GRAPH <{alias}> {{ ?p ex:name ?n SERVICE ?ep {{ ?p ex:country ?c }} }}"
+            ),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        (
+            "?n ?c",
+            format!(
+                "VALUES ?h {{ <{alias}> }} GRAPH <{alias}> {{ ?p ex:name ?n \
+                 SERVICE <fluree:ledger:{alias}> {{ GRAPH ?h {{ ?p ex:country ?c }} }} }}"
+            ),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
     ] {
         let q = format!(
             "PREFIX ex: <http://example.org/ns/> SELECT {select} WHERE {{ {body} }} ORDER BY ?n"

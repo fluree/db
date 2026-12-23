@@ -50,7 +50,7 @@ use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::execute::build_where_operators_seeded;
-use crate::ir::{GraphName, Pattern, Ref, Term, TriplePattern};
+use crate::ir::{GraphName, Pattern, Ref, ServiceEndpoint, Term, TriplePattern};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::r2rml::sql_lane::join_key as term_key;
 use crate::r2rml::{
@@ -157,8 +157,8 @@ pub struct GraphOperator {
 }
 
 /// Variables `patterns` binds in every solution: `self_produced_vars`, plus
-/// UNDEF-free VALUES, UNION variables bound by all branches and nested GRAPH
-/// bodies. A variable an earlier OPTIONAL or MINUS reads before anything here
+/// UNDEF-free VALUES, UNION variables bound by all branches, and nested GRAPH
+/// and non-SILENT SERVICE bodies. A variable an earlier OPTIONAL or MINUS reads before anything here
 /// binds it does not count.
 fn certain_vars(patterns: &[Pattern]) -> HashSet<VarId> {
     let mut certain = HashSet::new();
@@ -193,6 +193,8 @@ fn certain_vars(patterns: &[Pattern]) -> HashSet<VarId> {
             Pattern::Graph { patterns, .. } | Pattern::DefaultGraphSource { patterns } => {
                 certain_vars(patterns)
             }
+            // A SILENT service that fails binds nothing.
+            Pattern::Service(sp) if !sp.silent => certain_vars(&sp.patterns),
             Pattern::TermComponents(tc) => tc.produced_vars().into_iter().collect(),
             Pattern::EdgeAnnotation {
                 edge,
@@ -219,6 +221,26 @@ fn certain_vars(patterns: &[Pattern]) -> HashSet<VarId> {
         certain.extend(bound.into_iter().filter(|v| !read_early.contains(v)));
     }
     certain
+}
+
+/// Variables that name a `GRAPH` or `SERVICE` scope anywhere in `patterns`,
+/// SERVICE bodies included (the pattern walk stops at them).
+fn collect_scope_name_vars(patterns: &[Pattern], out: &mut HashSet<VarId>) {
+    crate::ir::walk::for_each_pattern_in(patterns, &mut |p| match p {
+        Pattern::Graph {
+            name: GraphName::Var(v),
+            ..
+        } => {
+            out.insert(*v);
+        }
+        Pattern::Service(sp) => {
+            if let ServiceEndpoint::Var(v) = &sp.endpoint {
+                out.insert(*v);
+            }
+            collect_scope_name_vars(&sp.patterns, out);
+        }
+        _ => {}
+    });
 }
 
 /// The id for the row-number column that ties a batched block's solutions to
@@ -334,18 +356,10 @@ impl GraphOperator {
             GraphName::Var(v) => Some(*v),
             GraphName::Iri(_) => None,
         };
-        // A nested `GRAPH ?h` needs the outer value: unseeded, `?h` would
-        // only range over the named graphs.
+        // A nested `GRAPH ?h` or `SERVICE ?ep` needs the outer value: unseeded,
+        // it would range over every named graph or ledger.
         let mut names_nested_graph: HashSet<VarId> = HashSet::new();
-        crate::ir::walk::for_each_pattern_in(&inner_patterns, &mut |p| {
-            if let Pattern::Graph {
-                name: GraphName::Var(v),
-                ..
-            } = p
-            {
-                names_nested_graph.insert(*v);
-            }
-        });
+        collect_scope_name_vars(&inner_patterns, &mut names_nested_graph);
         let reconcile_vars = child
             .schema()
             .iter()
