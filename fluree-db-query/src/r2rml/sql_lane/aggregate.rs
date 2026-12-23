@@ -989,8 +989,10 @@ impl GroupedSource {
         }
         let batch = Batch::new(Arc::clone(&self.schema), columns)
             .map_err(|e| QueryError::Internal(e.to_string()))?;
+        // As `SqlBlockOperator` stamps its rows: not into a scope that holds
+        // the primary ledger's own terms.
         let stamp_ledger_id = match ctx.dataset {
-            Some(ds) if ds.spans_multiple_ledgers() => ds
+            Some(ds) if ds.spans_multiple_ledgers() && !ctx.holds_primary_terms() => ds
                 .named_graph(self.graph_iri.as_ref())
                 .map(|g| Arc::clone(&g.ledger_id)),
             _ => None,

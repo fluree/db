@@ -349,6 +349,13 @@ impl Operator for VectorSearchOperator {
                     // since "cannot encode ⇒ cannot scan anyway".
                     Binding::Iri(hit.iri.clone())
                 };
+                // A scope that holds the primary ledger's own terms reads the
+                // hit in them.
+                let id_binding = if ctx.takes_neutral_terms_home() {
+                    crate::dataset_operator::into_primary_terms(id_binding, ctx)
+                } else {
+                    id_binding
+                };
 
                 let score_binding = Binding::lit(
                     FlakeValue::Double(hit.score),

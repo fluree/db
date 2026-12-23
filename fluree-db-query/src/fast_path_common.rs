@@ -6244,6 +6244,102 @@ mod tests {
         }
     }
 
+    /// The memos a join keeps for a dataset member hold nothing a view policy
+    /// decided, so they serve one graph under any policy: a context under a
+    /// policy that covers the predicate and one under none share the
+    /// translated ops, whichever filled them, and the ops are the overlay's
+    /// every fact. What a policy decides stays each context's own: only the
+    /// governed one declines the raw-row lanes.
+    #[test]
+    fn kept_member_caches_hold_nothing_a_policy_decided() {
+        use crate::policy::QueryPolicyEnforcer;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::dict_novelty::DictNovelty;
+        use fluree_db_core::{Flake, FlakeValue, LedgerSnapshot};
+        use fluree_db_novelty::Novelty;
+        use fluree_db_policy::{PolicyContext, PolicySet, PolicyWrapper, PropertyPolicyEntry};
+        use std::collections::HashMap;
+
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let store = Arc::new(BinaryIndexStore::empty());
+        let pred = Sid::new(100, "ssn");
+        let flakes: Vec<Flake> = ["a", "b", "c"]
+            .iter()
+            .map(|s| Flake {
+                g: None,
+                s: Sid::new(100, *s),
+                p: pred.clone(),
+                o: FlakeValue::Ref(Sid::new(100, "o")),
+                dt: Sid::new(fluree_vocab::namespaces::JSON_LD, "id"),
+                t: 1,
+                op: true,
+                m: None,
+            })
+            .collect();
+        let mut dict = DictNovelty::with_watermarks(vec![], 0);
+        dict.populate_from_flakes(&flakes);
+        let dict = Arc::new(dict);
+        let mut novelty = Novelty::new(0);
+        novelty
+            .apply_commit(flakes, 1, &Default::default())
+            .unwrap();
+
+        // A default-allow view policy that covers `ssn`.
+        let mut view = PolicySet::default();
+        view.by_property
+            .entry(pred.clone())
+            .or_default()
+            .push(PropertyPolicyEntry {
+                idx: 0,
+                class_check_needed: false,
+            });
+        let governed = Arc::new(QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(
+            PolicyWrapper::new(view, PolicySet::default(), false, true, HashMap::new()),
+            None,
+        ))));
+        // The member's context, as an eager scope derives it, under `policy`.
+        let member = |policy: Option<&Arc<QueryPolicyEnforcer>>| {
+            let ctx = ExecutionContext::with_time_and_overlay(&snapshot, &vars, 1, None, &novelty)
+                .with_binary_store(Arc::clone(&store), 0)
+                .with_dict_novelty(Arc::clone(&dict))
+                .with_eager_materialization();
+            match policy {
+                Some(enforcer) => ctx.with_policy_enforcer(Arc::clone(enforcer)),
+                None => ctx,
+            }
+        };
+        let ops = |ctx: &ExecutionContext<'_>| {
+            cached_overlay_ops(ctx, &store, 0, RunSortOrder::Psot, &pred)
+                .expect("translate")
+                .expect("every fact translates")
+        };
+        let declines = |ctx: &ExecutionContext<'_>| {
+            match probe_lane_admission(ctx, &[&pred], LaneOutput::DecodesForEager) {
+                Some(ProbeLanePlan::Decline) => true,
+                // Planned against the overlay: the lane may run.
+                None => false,
+                Some(_) => panic!("the graph has an overlay to plan against"),
+            }
+        };
+
+        for (first, later) in [(Some(&governed), None), (None, Some(&governed))] {
+            let mut kept = None;
+            let filler = member(first).keeping_caches(&mut kept);
+            let filled = ops(&filler);
+            assert_eq!(filled.len(), 3, "every fact of the overlay, hidden or not");
+
+            let reader = member(later).keeping_caches(&mut kept);
+            assert!(
+                overlay_ops_cached(&reader, &store, 0, RunSortOrder::Psot, &pred),
+                "one graph's memos, whatever policy it is read under"
+            );
+            assert!(Arc::ptr_eq(&ops(&reader), &filled));
+            assert_eq!(declines(&filler), first.is_some());
+            assert_eq!(declines(&reader), later.is_some());
+        }
+    }
+
     /// Translated ops outlive an execution only on a reasoning
     /// materialization, for the contexts reading its overlay, and only
     /// within its reasoning memory budget.
