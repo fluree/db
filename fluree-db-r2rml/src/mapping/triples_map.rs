@@ -451,7 +451,7 @@ pub struct SubjectMap {
     pub template_columns: Vec<String>,
 
     /// How the columns' values are written into the template
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "IriEscape::is_default")]
     pub iri_escape: IriEscape,
 
     /// `rr:constant` - Constant subject IRI (alternative to template)

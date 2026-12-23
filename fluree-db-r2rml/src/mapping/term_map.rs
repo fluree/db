@@ -130,6 +130,12 @@ pub enum IriEscape {
 }
 
 impl IriEscape {
+    /// Left out of a serialized mapping, so that the hash a materialized ledger
+    /// keeps of its mapping stays what it was before there was a choice.
+    pub(super) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// Whether a value's `c` is written as it is.
     pub fn keeps(self, c: char) -> bool {
         match c {
@@ -217,7 +223,7 @@ pub enum ObjectMap {
         /// Optional language tag for language-tagged strings
         language: Option<String>,
         /// How the columns' values are written into it
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "IriEscape::is_default")]
         iri_escape: IriEscape,
     },
 
