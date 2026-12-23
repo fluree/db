@@ -53,6 +53,12 @@ Relational databases and warehouses through a Trino-protocol endpoint:
 - One SQL statement per graph block where its shape allows; typed filter pushdown and exact `COUNT` per table otherwise
 - No database drivers in the Fluree binary
 
+### [API mappings](api-mapping.md)
+
+A format that maps a JSON API's responses to RDF:
+- How to ask the API about a subject, and which triples its response holds
+- Checked offline with `fluree api test`; an API cannot be registered as a graph source yet
+
 ### [BM25 Graph Source](bm25.md)
 
 Full-text search as graph source:

@@ -854,6 +854,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
         }
 
         // Reads files only: no project, no ledger.
+        Commands::Api { action } => commands::api::run(action),
         Commands::Ontology { action } => commands::ontology::run(action),
         Commands::Catalog { action } => commands::ontology::run_catalog(action),
 

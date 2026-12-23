@@ -35,6 +35,7 @@ members = [
     "fluree-db-delta",
     "fluree-db-tabular",
     "fluree-db-r2rml",
+    "fluree-db-http",
     "fluree-db-sql",
     "fluree-db-server",
     "fluree-db-bolt",

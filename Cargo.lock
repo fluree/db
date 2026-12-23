@@ -3595,6 +3595,7 @@ dependencies = [
  "fluree-db-docs",
  "fluree-db-erasure",
  "fluree-db-graphql",
+ "fluree-db-http",
  "fluree-db-indexer",
  "fluree-db-mcp",
  "fluree-db-memory",
@@ -3641,6 +3642,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.22",
  "urlencoding",
+ "uuid",
  "zstd",
 ]
 
@@ -3907,6 +3909,24 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "fluree-db-http"
+version = "5.0.3"
+dependencies = [
+ "bigdecimal 0.4.10",
+ "chrono",
+ "fluree-db-core",
+ "fluree-db-r2rml",
+ "fluree-db-tabular",
+ "fluree-graph-ir",
+ "fluree-vocab",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

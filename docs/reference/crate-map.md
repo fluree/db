@@ -52,7 +52,8 @@ fluree-db/
 │   ├── fluree-db-tabular/         # Tabular column batch types
 │   ├── fluree-db-iceberg/         # Apache Iceberg integration
 │   ├── fluree-db-r2rml/           # R2RML mapping support
-│   └── fluree-db-sql/             # SQL graph sources (Trino-protocol HTTP)
+│   ├── fluree-db-sql/             # SQL graph sources (Trino-protocol HTTP)
+│   └── fluree-db-http/            # Mappings from JSON APIs
 │
 ├── Search
 │   ├── fluree-search-protocol/    # Search service protocol types
@@ -575,6 +576,23 @@ crate takes plain IRIs, which is what makes it testable without a ledger.
 - fluree-db-tabular
 - fluree-db-iceberg (base: shared `ConfigValue` / auth / secret resolution)
 - reqwest
+
+### fluree-db-http
+
+**Purpose:** Mappings from JSON APIs to RDF
+
+**Responsibilities:**
+- The mapping format: compiled, checked, and published as a JSON Schema
+- A mapping's request, filled from its inputs
+- A JSON response → flat tables that the mapping's R2RML triples maps read
+
+It makes no calls.
+
+**Dependencies:**
+- fluree-db-core
+- fluree-db-r2rml
+- fluree-db-tabular
+- fluree-vocab
 
 ## Search Crates
 
