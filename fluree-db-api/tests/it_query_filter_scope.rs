@@ -424,6 +424,23 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
             format!("{values} GRAPH <{alias}> {{ ?p ex:name ?n . ?p ex:country ?k }}"),
             json!([["Ada", "UK"]]),
         ),
+        // A variable that names a nested GRAPH still reaches it.
+        (
+            "?n ?c",
+            format!(
+                "VALUES ?h {{ <{alias}> }} GRAPH <{alias}> {{ ?p ex:name ?n \
+                 GRAPH ?h {{ ?p ex:country ?c }} }}"
+            ),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        (
+            "?n ?c",
+            format!(
+                "VALUES ?h {{ <{alias}> }} GRAPH <{alias}> {{ ?p ex:name ?n \
+                 OPTIONAL {{ GRAPH ?h {{ ?p ex:country ?c }} }} }}"
+            ),
+            json!([["Ada", "UK"], ["Bo", null], ["Cy", "US"]]),
+        ),
     ] {
         let q = format!(
             "PREFIX ex: <http://example.org/ns/> SELECT {select} WHERE {{ {body} }} ORDER BY ?n"

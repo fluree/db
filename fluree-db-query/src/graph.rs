@@ -334,11 +334,28 @@ impl GraphOperator {
             GraphName::Var(v) => Some(*v),
             GraphName::Iri(_) => None,
         };
+        // A nested `GRAPH ?h` needs the outer value: unseeded, `?h` would
+        // only range over the named graphs.
+        let mut names_nested_graph: HashSet<VarId> = HashSet::new();
+        crate::ir::walk::for_each_pattern_in(&inner_patterns, &mut |p| {
+            if let Pattern::Graph {
+                name: GraphName::Var(v),
+                ..
+            } = p
+            {
+                names_nested_graph.insert(*v);
+            }
+        });
         let reconcile_vars = child
             .schema()
             .iter()
             .copied()
-            .filter(|v| produced.contains(v) && !certain.contains(v) && Some(*v) != graph_var)
+            .filter(|v| {
+                produced.contains(v)
+                    && !certain.contains(v)
+                    && !names_nested_graph.contains(v)
+                    && Some(*v) != graph_var
+            })
             .collect();
 
         Self {
