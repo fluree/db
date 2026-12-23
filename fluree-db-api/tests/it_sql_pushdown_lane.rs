@@ -2041,6 +2041,188 @@ async fn outer_bindings_become_a_key_set() {
     assert_eq!(rows, vec!["n=Ada tier=gold", "n=Cy tier=silver"]);
 }
 
+/// An outer ledger read through its index binds its terms by their store ids,
+/// which the block's own scope cannot decode. The block joins them as it joins
+/// an unindexed ledger's, seeded or cached, on both query surfaces.
+#[tokio::test]
+async fn an_indexed_outer_ledger_joins_a_block_as_an_unindexed_one_does() {
+    struct Shape {
+        what: &'static str,
+        body: String,
+        jsonld_where: Value,
+        select: &'static [&'static str],
+        expected: &'static [&'static str],
+    }
+    let _lock = KILL_SWITCH.lock().await;
+    let block = json!(["graph", "shop-sql:main", {"@id": "?c", "ex:name": "?n"}]);
+    let tier = json!({"@id": "?c", "ex:tier": "?tier"});
+    let customers: Vec<Value> = [1, 3, 9]
+        .iter()
+        .map(|i| json!({"@type": "@id", "@value": format!("http://example.org/customer/{i}")}))
+        .collect();
+    let customers = json!(["values", ["?c", customers]]);
+    let values = "VALUES ?c { <http://example.org/customer/1> <http://example.org/customer/3> <http://example.org/customer/9> }";
+    let graph = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let shapes = [
+        Shape {
+            what: "a join",
+            body: format!("?c ex:tier ?tier . {graph}"),
+            jsonld_where: json!([tier, block]),
+            select: &["?tier", "?n"],
+            expected: &["n=Ada tier=gold", "n=Cy tier=silver"],
+        },
+        Shape {
+            what: "an OPTIONAL block",
+            body: format!("?c ex:tier ?tier . OPTIONAL {{ {graph} }}"),
+            jsonld_where: json!([tier, ["optional", block]]),
+            select: &["?tier", "?n"],
+            expected: &["n= tier=none", "n=Ada tier=gold", "n=Cy tier=silver"],
+        },
+        Shape {
+            what: "a VALUES join",
+            body: format!("{values} ?c ex:tier ?tier . {graph}"),
+            jsonld_where: json!([customers, tier, block]),
+            select: &["?tier", "?n"],
+            expected: &["n=Ada tier=gold", "n=Cy tier=silver"],
+        },
+        Shape {
+            what: "a join on a literal",
+            body: "?a ex:home ?k . GRAPH <shop-sql:main> { ?c ex:country ?k ; ex:name ?n }"
+                .to_string(),
+            jsonld_where: json!([
+                {"@id": "?a", "ex:home": "?k"},
+                ["graph", "shop-sql:main", {"@id": "?c", "ex:country": "?k", "ex:name": "?n"}]
+            ]),
+            select: &["?a", "?n"],
+            expected: &[
+                "a=http://example.org/customer/1 n=Ada",
+                "a=http://example.org/customer/3 n=Cy",
+            ],
+        },
+        // More outer rows than one key set holds: the block is read whole, and
+        // an outer row that met none of it would go missing without an error.
+        Shape {
+            what: "a join past the key-set cap",
+            body: format!("?c ex:visit ?v . {graph}"),
+            jsonld_where: json!([{"@id": "?c", "ex:visit": "?v"}, block]),
+            select: &["?c", "?n"],
+            expected: &[
+                "c=http://example.org/customer/1 n=Ada",
+                "c=http://example.org/customer/3 n=Cy",
+            ],
+        },
+        // No outer row is read through the index.
+        Shape {
+            what: "VALUES alone",
+            body: format!("{values} {graph}"),
+            jsonld_where: json!([customers, block]),
+            select: &["?c", "?n"],
+            expected: &[
+                "c=http://example.org/customer/1 n=Ada",
+                "c=http://example.org/customer/3 n=Cy",
+            ],
+        },
+    ];
+
+    let visits: String = (1_000..3_100)
+        .chain([1])
+        .map(|i| format!("<http://example.org/customer/{i}> ex:visit {i} .\n"))
+        .collect();
+    let first = format!(
+        "@prefix ex: <http://example.org/> .\n\
+         <http://example.org/customer/1> ex:tier \"gold\" ; ex:home \"UK\" .\n\
+         <http://example.org/customer/9> ex:tier \"none\" ; ex:home \"FR\" .\n{visits}"
+    );
+    let second = "@prefix ex: <http://example.org/> .\n\
+         <http://example.org/customer/3> ex:tier \"silver\" ; ex:home \"US\" ; ex:visit 3 .";
+    let mut failures: Vec<String> = Vec::new();
+    for (state, index_after) in [
+        ("unindexed", None),
+        ("indexed", Some(1)),
+        ("indexed before its last commit", Some(0)),
+    ] {
+        let (server, fluree) = setup().await;
+        for (i, turtle) in [first.as_str(), second].into_iter().enumerate() {
+            let ledger = match i {
+                0 => fluree.create_ledger("crm:main").await.expect("ledger"),
+                _ => fluree.ledger("crm:main").await.expect("ledger"),
+            };
+            fluree
+                .insert_turtle_with_opts(
+                    ledger,
+                    turtle,
+                    fluree_db_api::TxnOpts::default(),
+                    fluree_db_api::CommitOpts::default(),
+                    &fluree_db_api::IndexConfig {
+                        reindex_min_bytes: 5_000_000_000,
+                        reindex_max_bytes: 5_000_000_000,
+                    },
+                    None,
+                )
+                .await
+                .expect("insert");
+            if index_after == Some(i) {
+                fluree
+                    .reindex("crm:main", fluree_db_api::ReindexOptions::default())
+                    .await
+                    .expect("reindex");
+            }
+        }
+
+        for shape in &shapes {
+            let Shape {
+                what,
+                body,
+                jsonld_where,
+                select,
+                expected,
+            } = shape;
+            let sparql = format!(
+                "{PREFIX}SELECT {} FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {body} }}",
+                select.join(" ")
+            );
+            let jsonld = json!({
+                "@context": {"ex": "http://example.org/"},
+                "from": "crm:main",
+                "fromNamed": ["shop-sql:main"],
+                "select": select,
+                "where": jsonld_where,
+            });
+            for surface in ["sparql", "json-ld"] {
+                let before = block_statements(&server).await.len();
+                let builder = fluree.query_from();
+                let rows = match surface {
+                    "sparql" => builder
+                        .sparql(&sparql)
+                        .execute_formatted()
+                        .await
+                        .map(|out| rows_of(&out)),
+                    _ => builder
+                        .jsonld(&jsonld)
+                        .execute_formatted()
+                        .await
+                        .map(|out| jsonld_rows_of(&out, select)),
+                };
+                let case = format!("{what}, {surface}, {state}");
+                match rows {
+                    Ok(rows) if rows == *expected => {}
+                    Ok(rows) => failures.push(format!("{case}: {rows:?}, expected {expected:?}")),
+                    Err(e) => failures.push(format!("{case}: {e}")),
+                }
+                let sent = block_statements(&server).await[before..].to_vec();
+                if sent.is_empty() {
+                    failures.push(format!("{case}: the lane sent nothing"));
+                }
+                let counted = sent.iter().any(|s| s.starts_with("SELECT COUNT(*)"));
+                if counted != (*what == "a join past the key-set cap") {
+                    failures.push(format!("{case}: cached: {counted}: {sent:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 /// A class a map derives from a column is a value of that column: the
 /// constraint is a predicate on it, and a class the template cannot
 /// produce empties the block without a round trip. Lane-only: the per-scan
