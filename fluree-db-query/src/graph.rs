@@ -190,7 +190,30 @@ fn certain_vars(patterns: &[Pattern]) -> HashSet<VarId> {
                     all
                 })
                 .unwrap_or_default(),
-            Pattern::Graph { patterns, .. } => certain_vars(patterns),
+            Pattern::Graph { patterns, .. } | Pattern::DefaultGraphSource { patterns } => {
+                certain_vars(patterns)
+            }
+            Pattern::TermComponents(tc) => tc.produced_vars().into_iter().collect(),
+            Pattern::EdgeAnnotation {
+                edge,
+                annotation,
+                body,
+                term,
+            } => {
+                let mut bound = certain_vars(body);
+                bound.extend(edge.produced_vars());
+                if let Ref::Var(v) = annotation {
+                    bound.insert(*v);
+                }
+                bound.insert(*term);
+                bound
+            }
+            // A search binds its hit in every row; scores, distances and
+            // locations are left out.
+            Pattern::IndexSearch(isp) => HashSet::from([isp.id_var]),
+            Pattern::VectorSearch(vsp) => HashSet::from([vsp.id_var]),
+            Pattern::GeoSearch(gsp) => HashSet::from([gsp.subject_var]),
+            Pattern::S2Search(s2p) => HashSet::from([s2p.subject_var]),
             _ => crate::subquery::self_produced_vars(std::slice::from_ref(p)),
         };
         certain.extend(bound.into_iter().filter(|v| !read_early.contains(v)));
@@ -198,8 +221,16 @@ fn certain_vars(patterns: &[Pattern]) -> HashSet<VarId> {
     certain
 }
 
-/// Row-number column that ties a batched block's solutions to their parent row.
-const PARENT_ROW: VarId = VarId(u16::MAX);
+/// The id for the row-number column that ties a batched block's solutions to
+/// their parent row: the highest one `schema` does not hold, since a block
+/// nested in another already carries the outer block's.
+fn parent_row_var(schema: &[VarId]) -> VarId {
+    (0..=u16::MAX)
+        .rev()
+        .map(VarId)
+        .find(|v| !schema.contains(v))
+        .expect("a schema cannot hold every VarId")
+}
 
 /// One queued inner execution: a parent row's subplan in one graph.
 struct GraphWork {
@@ -228,9 +259,9 @@ struct InnerStream {
     /// The parent row each output row starts with (the per-row path). `None`
     /// for the batched path, whose inner output carries the parent columns.
     parent_row: Option<Vec<Binding>>,
-    /// Batched run that must reconcile: the parent batch, addressed by the
-    /// `PARENT_ROW` column of the block's solutions.
-    parents: Option<Batch>,
+    /// Batched run that must reconcile: the parent batch, and the column of
+    /// the block's solutions that holds each one's row in it.
+    parents: Option<(Batch, VarId)>,
     /// The graph variable and the name it binds, `graph_iri` as the outer
     /// context binds an IRI (per-row path, `GRAPH ?g`).
     bind_graph: Option<(VarId, Binding)>,
@@ -770,14 +801,15 @@ impl GraphOperator {
                 .filter(|(var, _)| !self.reconcile_vars.contains(var))
                 .unzip();
             let datatype = fluree_db_core::Sid::new(2, "long");
-            schema.push(PARENT_ROW);
+            let row_var = parent_row_var(&schema);
+            schema.push(row_var);
             columns.push(
                 (0..len)
                     .map(|i| Binding::lit(FlakeValue::Long(i as i64), datatype.clone()))
                     .collect(),
             );
             seed_batch = Batch::new(Arc::from(schema.into_boxed_slice()), columns)?;
-            Some(parent_batch.clone())
+            Some((parent_batch.clone(), row_var))
         };
         let seed = BatchSeedOperator::from_batch(seed_batch);
         let mut inner = crate::analyze::adopt(
@@ -866,9 +898,9 @@ impl GraphOperator {
             // Only the columns this scope binds leave through the crossing; the
             // parent columns keep the outer graph's handles.
             let crossing = &st.crossing;
-            if let Some(parents) = &st.parents {
+            if let Some((parents, row_var)) = &st.parents {
                 let owners = batch
-                    .column(PARENT_ROW)
+                    .column(*row_var)
                     .expect("the seeded row number survives the block")
                     .iter()
                     .map(|b| match b {
@@ -1388,6 +1420,77 @@ mod tests {
         }
 
         fn close(&mut self) {}
+    }
+
+    #[test]
+    fn certain_vars_counts_patterns_that_always_bind() {
+        use crate::ir::adapters::{
+            GeoSearchCenter, GeoSearchPattern, IndexSearchPattern, IndexSearchTarget, S2QueryGeom,
+            S2SearchPattern, VectorSearchPattern, VectorSearchTarget,
+        };
+        use crate::ir::term_components::{Component, TermComponentsPattern};
+
+        let triple = |s: u16, o: u16| {
+            TriplePattern::new(
+                Ref::Var(VarId(s)),
+                Ref::Sid(Sid::new(100, "p")),
+                Term::Var(VarId(o)),
+            )
+        };
+        let certain = |p: Pattern| {
+            let mut vars: Vec<u16> = certain_vars(&[p]).into_iter().map(|v| v.0).collect();
+            vars.sort_unstable();
+            vars
+        };
+
+        let components = Pattern::TermComponents(TermComponentsPattern {
+            term: VarId(0),
+            subject: Component::Var(VarId(1)),
+            predicate: Component::Var(VarId(2)),
+            object: Component::Var(VarId(3)),
+        });
+        assert_eq!(certain(components), [0, 1, 2, 3]);
+
+        let annotation = Pattern::EdgeAnnotation {
+            edge: triple(0, 1),
+            annotation: Ref::Var(VarId(2)),
+            term: VarId(3),
+            body: vec![
+                Pattern::Triple(triple(2, 4)),
+                Pattern::Optional(vec![Pattern::Triple(triple(2, 5))]),
+            ],
+        };
+        assert_eq!(certain(annotation), [0, 1, 2, 3, 4]);
+
+        let default_source = Pattern::DefaultGraphSource {
+            patterns: vec![Pattern::Triple(triple(0, 1))],
+        };
+        assert_eq!(certain(default_source), [0, 1]);
+
+        let index = Pattern::IndexSearch(IndexSearchPattern::new(
+            "s:main",
+            IndexSearchTarget::Const("q".to_string()),
+            VarId(0),
+        ));
+        assert_eq!(certain(index), [0]);
+        let vector = Pattern::VectorSearch(VectorSearchPattern::new(
+            "s:main",
+            VectorSearchTarget::Const(vec![1.0]),
+            VarId(1),
+        ));
+        assert_eq!(certain(vector), [1]);
+        let geo = Pattern::GeoSearch(GeoSearchPattern::new(
+            Sid::new(100, "loc"),
+            GeoSearchCenter::Const { lat: 0.0, lng: 0.0 },
+            1.0,
+            VarId(2),
+        ));
+        assert_eq!(certain(geo), [2]);
+        let s2 = Pattern::S2Search(S2SearchPattern::within(
+            VarId(3),
+            S2QueryGeom::Wkt("POINT(0 0)".to_string()),
+        ));
+        assert_eq!(certain(s2), [3]);
     }
 
     #[test]

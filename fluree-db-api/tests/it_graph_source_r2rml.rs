@@ -1418,9 +1418,26 @@ async fn engine_e2e_graph_optional_joins_outer_values() {
         fluree_db_core::Sid::new(2, "string"),
     );
 
-    for (outer_vars, row) in [
-        (vec![k], vec![uk.clone()]),
-        (vec![c, k], vec![Binding::Unbound, uk]),
+    let source = || GraphName::Iri("airlines-gs:main".into());
+    let flat = vec![
+        triple("name", n),
+        Pattern::Optional(vec![triple("iata", k)]),
+    ];
+    let inner = Pattern::Graph {
+        name: source(),
+        patterns: flat.clone(),
+    };
+    // A block nested in one that also reconciles carries two row numbers.
+    let mut nested = flat.clone();
+    nested.push(inner.clone());
+    let mut nested_in_optional = flat.clone();
+    nested_in_optional.push(Pattern::Optional(vec![inner]));
+
+    for (outer_vars, row, block) in [
+        (vec![k], vec![uk.clone()], flat.clone()),
+        (vec![c, k], vec![Binding::Unbound, uk.clone()], flat),
+        (vec![k], vec![uk.clone()], nested),
+        (vec![k], vec![uk], nested_in_optional),
     ] {
         // A sub-select keeps the `VALUES` ahead of the block.
         let mut parsed = Query::new(ParsedContext::default());
@@ -1433,11 +1450,8 @@ async fn engine_e2e_graph_optional_joins_outer_values() {
                 }],
             )),
             Pattern::Graph {
-                name: GraphName::Iri("airlines-gs:main".into()),
-                patterns: vec![
-                    triple("name", n),
-                    Pattern::Optional(vec![triple("iata", k)]),
-                ],
+                name: source(),
+                patterns: block.clone(),
             },
         ];
         parsed.output = QueryOutput::select_all(vec![c, n, k]);
@@ -1474,7 +1488,7 @@ async fn engine_e2e_graph_optional_joins_outer_values() {
                 "http://example.org/airline/1 Ada UK",
                 "http://example.org/airline/3 Bo UK",
             ],
-            "outer vars {outer_vars:?}"
+            "outer vars {outer_vars:?}, block {block:?}"
         );
     }
 }
