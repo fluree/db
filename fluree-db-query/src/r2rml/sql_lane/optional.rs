@@ -254,6 +254,7 @@ impl SqlOptionalOperator {
                     None,
                     None,
                 );
+                source.outer_goal = self.row_budget;
                 source.left = Some(LeftJoin::new(
                     outer.len(),
                     &self.combined_schema,

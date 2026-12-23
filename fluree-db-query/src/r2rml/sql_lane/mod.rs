@@ -14,7 +14,8 @@
 //! An `OPTIONAL` around such a block takes the same path as a left join
 //! ([`SqlOptionalOperator`]), and a `UNION` branch that is one runs over a
 //! whole batch of outer rows ([`single_block`]), so neither sends a statement
-//! per outer row.
+//! per outer row. Outer rows are gathered into full batches first, since the
+//! operators below may hand them on a few at a time.
 
 mod aggregate;
 mod lower;
@@ -44,6 +45,7 @@ use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcom
 use crate::group_aggregate::TryCollectVec;
 use crate::group_aggregate::{binding_to_group_key_normalized, GroupKeyOwned};
 use crate::ir::{GraphName, Pattern};
+use crate::operator::flush::pull_window;
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::r2rml::policy::{R2rmlPolicyGate, Verdict};
 use crate::r2rml::{ColumnBatchStream, PushdownCapabilities};
@@ -776,6 +778,9 @@ struct SqlBlockSource {
     out_pos: HashMap<VarId, usize>,
     /// Outer rows seen so far, the statistic behind [`BlockCache`].
     outer_rows: usize,
+    /// How many outer rows are worth gathering when a `LIMIT` above needs no
+    /// more of them.
+    outer_goal: Option<usize>,
     caches: Vec<BlockCache>,
     /// The branches run as one statement (see [`UnionLayout`]).
     grouped: bool,
@@ -816,6 +821,7 @@ impl SqlBlockSource {
             child_done: false,
             out_pos,
             outer_rows: 0,
+            outer_goal: None,
             caches,
             grouped,
             left: None,
@@ -1981,7 +1987,12 @@ impl Operator for SqlBlockSource {
                 self.state = OperatorState::Exhausted;
                 return Ok(None);
             }
-            match self.child.next_batch(ctx).await? {
+            // A join below can hand on a row at a time, and each of its
+            // batches would be a statement.
+            let window = self
+                .outer_goal
+                .map_or(ctx.batch_size, |goal| goal.clamp(1, ctx.batch_size));
+            match pull_window(&mut self.child, &mut None, window, false, ctx).await? {
                 Some(child_batch) => {
                     self.outer_rows += child_batch.len();
                     let outgrown = self.outer_rows > self.resolved.caps.keyset_max_rows;

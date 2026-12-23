@@ -10,13 +10,15 @@
 //!
 //! A branch that is one block over a SQL source sees them a batch at a time
 //! instead: the block joins its rows to every row it is given, and running it
-//! per row would send a statement for each.
+//! per row would send a statement for each. The input batches are gathered for
+//! it, since a join below can hand on a row at a time.
 
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::execute::build_where_operators_seeded;
 use crate::ir::Pattern;
+use crate::operator::flush::pull_window;
 use crate::operator::{compute_trimmed_vars, BoxedOperator, Operator, OperatorState};
 use crate::seed::{BatchSeedOperator, SeedOperator};
 use crate::temporal_mode::PlanningContext;
@@ -403,14 +405,22 @@ impl Operator for UnionOperator {
                         continue;
                     }
                 };
-                self.input_batches_seen += 1;
-                self.max_input_batch_len = self.max_input_batch_len.max(next.len());
                 if self.takes_batch.is_none() {
                     self.takes_batch = Some(self.batch_takers(ctx).await?);
                 }
                 let takes_batch = self.takes_batch.as_deref().unwrap_or_default();
                 self.batch_branches
                     .extend((0..takes_batch.len()).filter(|&slot| takes_batch[slot]));
+                let next = if self.batch_branches.is_empty() {
+                    next
+                } else {
+                    let mut first = Some((next, 0));
+                    pull_window(&mut self.child, &mut first, ctx.batch_size, false, ctx)
+                        .await?
+                        .expect("the window starts with a non-empty batch")
+                };
+                self.input_batches_seen += 1;
+                self.max_input_batch_len = self.max_input_batch_len.max(next.len());
                 // With no branch left to run per row, the batch is done once
                 // these are.
                 let per_row = self.batch_branches.len() < self.branches.len();

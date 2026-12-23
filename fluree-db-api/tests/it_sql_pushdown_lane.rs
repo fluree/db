@@ -5475,6 +5475,113 @@ async fn an_optional_blocks_matches_count_against_the_memory_budget() {
     }
 }
 
+/// A join of local patterns hands its rows on a few at a time, and each hand-on
+/// was an outer batch with a statement of its own. The rows are gathered first,
+/// whichever way the block joins them and however many ledgers they come from.
+#[tokio::test]
+async fn an_outer_side_that_arrives_in_pieces_is_one_statement() {
+    const CUSTOMERS: usize = 24;
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    let customers: Vec<Value> = (1..=CUSTOMERS)
+        .map(|i| {
+            json!({
+                "@id": format!("ex:customer/{i}"),
+                "ex:tier": format!("t{i:02}"),
+                "ex:region": {"@id": format!("ex:region/{}", i % 3)},
+            })
+        })
+        .collect();
+    let regions: Vec<Value> = (0..3)
+        .map(|i| json!({"@id": format!("ex:region/{i}"), "ex:label": format!("r{i}")}))
+        .collect();
+    for (ledger, graph) in [("wide:main", customers), ("regions:main", regions)] {
+        let created = fluree.create_ledger(ledger).await.expect("ledger");
+        fluree
+            .insert(
+                created,
+                &json!({"@context": {"ex": "http://example.org/"}, "@graph": graph}),
+            )
+            .await
+            .expect("insert");
+    }
+    let one = ("FROM <wide:main>", "?c ex:tier ?tier ; ex:region ?r .");
+    let two = (
+        "FROM <wide:main> FROM <regions:main>",
+        "?c ex:tier ?tier ; ex:region ?r . ?r ex:label ?l .",
+    );
+    let name = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let mut failures: Vec<String> = Vec::new();
+    for (from, outer) in [one, two] {
+        for (body, rows) in [
+            (format!("{outer} {name} }}"), 3),
+            (format!("{outer} OPTIONAL {{ {name} }} }}"), CUSTOMERS),
+            (
+                format!("{outer} {{ {name} }} UNION {{ ?c ex:tier ?n }} }}"),
+                CUSTOMERS + 3,
+            ),
+        ] {
+            let sparql = format!(
+                "{PREFIX}SELECT ?tier ?n {from} FROM NAMED <shop-sql:main> WHERE {{ {body}"
+            );
+            set_fast_paths_disabled(false);
+            let before = block_statements(&server).await.len();
+            let lane = rows_of(&query(&fluree, &sparql).await);
+            let sent = block_statements(&server).await.len() - before;
+            set_fast_paths_disabled(true);
+            let per_row = rows_of(&query(&fluree, &sparql).await);
+            set_fast_paths_disabled(false);
+            if lane.len() != rows || lane != per_row {
+                failures.push(format!("{body}: {lane:#?}\nper row {per_row:#?}"));
+            }
+            if sent != 1 {
+                failures.push(format!("{body}\n{from}: {sent} statements"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Every outer row of a left join is at least one result row, so a `LIMIT`
+/// above it needs no more of them than it keeps: no key past that is sent.
+#[tokio::test]
+async fn a_limit_above_an_optional_block_bounds_the_gathered_rows() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    let ledger = fluree.create_ledger("wide:main").await.expect("ledger");
+    let customers: Vec<Value> = (1..=24)
+        .map(|i| {
+            json!({
+                "@id": format!("ex:customer/{i}"),
+                "ex:tier": format!("t{i:02}"),
+                "ex:region": format!("r{}", i % 3),
+            })
+        })
+        .collect();
+    fluree
+        .insert(
+            ledger,
+            &json!({"@context": {"ex": "http://example.org/"}, "@graph": customers}),
+        )
+        .await
+        .expect("insert");
+    set_fast_paths_disabled(false);
+    let sparql = format!(
+        "{PREFIX}SELECT ?c ?n FROM <wide:main> FROM NAMED <shop-sql:main> WHERE {{ \
+         ?c ex:tier ?tier ; ex:region ?r . \
+         OPTIONAL {{ GRAPH <shop-sql:main> {{ ?c ex:name ?n }} }} }} LIMIT 4"
+    );
+    let before = block_statements(&server).await.len();
+    assert_eq!(rows_of(&query(&fluree, &sparql).await).len(), 4);
+    let sent = block_statements(&server).await[before..].to_vec();
+    let [sent] = sent.as_slice() else {
+        panic!("one statement: {sent:#?}");
+    };
+    let keys = sent.split("(VALUES ").nth(1).expect("a key set");
+    let keys = keys.split(") AS ").next().unwrap_or_default();
+    assert_eq!(keys.matches('(').count(), 4, "{sent}");
+}
+
 /// JSON-LD shares the IR, so its `optional` and `union` take the same paths.
 #[tokio::test]
 async fn jsonld_optional_and_union_blocks_are_batched_too() {

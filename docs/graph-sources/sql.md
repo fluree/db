@@ -301,13 +301,14 @@ pushable. In that statement:
   never in the key set: a row that leaves it unbound joins any outer value
   and takes it, once the block's own `BIND`s and filters have run;
 - a block inside an `OPTIONAL`, alone or beside `FILTER`s, is sent the same
-  way: a statement per batch of outer rows, not one per row. An outer row
-  that nothing matched comes out once, with the block's variables unbound,
-  and rows keep the order of the outer rows. A `LIMIT` above it bounds the
-  outer rows and is never part of the statement, where it could cut off a
-  match. A `UNION` branch that is one block, alone or beside `FILTER`s, is
-  batched too. A group that holds anything else beside the block runs once per
-  outer row, and so sends a statement for each;
+  way: a statement per batch of outer rows (gathered about 1,000 at a time,
+  however the patterns before the block produce them), not one per row. An
+  outer row that nothing matched comes out once, with the block's variables
+  unbound, and rows keep the order of the outer rows. A `LIMIT` above it
+  bounds the outer rows and is never part of the statement, where it could
+  cut off a match. A `UNION` branch that is one block, alone or beside
+  `FILTER`s, is batched too. A group that holds anything else beside the
+  block runs once per outer row, and so sends a statement for each;
 - a `BIND` in the block keeps the block on one statement: the statement
   returns the columns the expression reads and the engine computes the
   value per row, before any residual filter (so a `FILTER` over the bound
