@@ -15,7 +15,7 @@ use fluree_db_core::commit::codec::read_commit_envelope;
 use fluree_db_core::ContentId;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::collect::{index_prefixes, schedule_keys};
+use crate::collect::derived_prefixes;
 use crate::copy::{gather, sha256_hex, Copier, CopyError, CopyResult};
 use crate::erasures::{self, original, read_replacement, JOURNALS};
 use crate::history::{commit_at, History};
@@ -24,7 +24,7 @@ use crate::Error;
 
 /// Occurrences removed after the checkpoint and not erased, which a branch
 /// holds as current state again.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrentAgain {
     pub ledger: String,
@@ -41,27 +41,48 @@ pub(crate) struct Registrations {
     pub current_again: Vec<CurrentAgain>,
 }
 
-/// Delete from the target what an earlier run of the job copied before the
-/// repository knew of an erasure: the indexes and expiry schedules of the
-/// branches it reached. A branch it did not reach that shares some of them
-/// copies those again.
-pub(crate) async fn take_back(copier: &Copier<'_>, plan: &Plan) -> CopyResult<()> {
-    if copier.recorder.loaded == 0 {
-        return Ok(());
+/// Delete from the target what an earlier run of the job may have copied
+/// before the repository knew of an erasure: the originals, their
+/// transactions, and the indexes and expiry schedules of the branches it
+/// reached. A branch it did not reach that shares some of them copies those
+/// again.
+pub(crate) async fn take_back(
+    copier: &Copier<'_>,
+    plan: &Plan,
+    history: &History,
+) -> CopyResult<()> {
+    let mut held = held_at(copier, history);
+    for chain in copier.erasures.records.chains() {
+        let keys = held.remove(&original(chain)?.address_digest());
+        delete_originals(copier, chain, &keys.unwrap_or_default()).await?;
     }
     let mut doomed = Vec::new();
     for branch in &plan.branches {
         if !copier.erasures.taints(plan, branch) {
             continue;
         }
-        for prefix in index_prefixes(branch) {
+        for prefix in derived_prefixes(branch) {
             doomed.extend(copier.dst.list(&prefix).await?);
         }
-        doomed.extend(schedule_keys(branch));
     }
     copier.recorder.forget(&doomed);
     let doomed: Vec<String> = doomed.iter().map(|key| copier.dst.key(key)).collect();
     Ok(copier.dst.store.delete_all(&doomed).await?)
+}
+
+/// The keys the restored history holds erased commits at, in order, by the
+/// address digest of each.
+fn held_at(copier: &Copier<'_>, history: &History) -> HashMap<String, Vec<String>> {
+    let mut held: HashMap<String, Vec<String>> = HashMap::new();
+    for key in &history.walked {
+        if let Some(id) = commit_at(key).filter(|id| copier.erasures.of(id).is_some()) {
+            held.entry(id.address_digest())
+                .or_default()
+                .push(key.to_string());
+        }
+    }
+    held.values_mut().for_each(|keys| keys.sort());
+    held
 }
 
 /// Write the erasure records to the target: every erasure the repository
@@ -73,7 +94,8 @@ pub(crate) async fn write_erasures(
     history: &History,
 ) -> CopyResult<()> {
     let (repo, target) = (&copier.src, &copier.dst);
-    erasures::copy_journals(repo, target).await?;
+    let there = target.list(JOURNALS).await?.into_iter().collect();
+    erasures::copy_journals(repo, target, &there).await?;
     let records = &copier.erasures.records;
     if records.is_empty() {
         return Ok(());
@@ -84,30 +106,18 @@ pub(crate) async fn write_erasures(
     .await?;
     erasures::copy_manifests(repo, target, plan).await?;
 
-    let mut keys: HashMap<String, Vec<String>> = HashMap::new();
-    for key in &history.walked {
-        if let Some(id) = commit_at(key).filter(|id| copier.erasures.of(id).is_some()) {
-            keys.entry(id.address_digest())
-                .or_default()
-                .push(key.to_string());
-        }
-    }
+    let mut held = held_at(copier, history);
     let mut restored = ErasureRecords::default();
     for chain in records.chains() {
-        let id = original(chain)?;
-        let mut keys = keys.remove(&id.address_digest()).unwrap_or_default();
-        keys.sort();
-        if copier.recorder.loaded > 0 {
-            // An earlier run of the job, from before the repository knew of
-            // the erasure, may have copied them.
-            delete_originals(copier, chain, &keys).await?;
-        }
+        let keys = held.remove(&original(chain)?.address_digest());
+        let keys = keys.unwrap_or_default();
         let mut chain = chain.clone();
         chain.replaced_at = keys.iter().map(|k| format!("fluree:file://{k}")).collect();
         chain.locations_known = true;
         restored.add(chain).expect("one chain of a commit");
     }
-    erasures::write_records(target, &restored).await
+    erasures::write_records(target, &restored).await?;
+    Ok(())
 }
 
 async fn delete_originals(

@@ -2,11 +2,11 @@
 
 use super::*;
 
-/// Every call that reached a counted store.
 /// What a run asks of the live store whatever changed: a listing of the
 /// erasures, and one of the removals.
 const RECORDS: u64 = 2;
 
+/// Every call that reached a counted store.
 fn requests(counts: &Counts) -> u64 {
     [
         &counts.gets,
@@ -75,7 +75,7 @@ async fn ledgers_that_did_not_change_cost_a_backup_no_requests() {
         }
     }
     assert_eq!(cost[0], cost[1], "2 ledgers and 8 ledgers");
-    assert!(cost[0] <= 16, "{} requests", cost[0]);
+    assert!(cost[0] <= 20, "{} requests", cost[0]);
 }
 
 /// The commit files under `dir`, by name.

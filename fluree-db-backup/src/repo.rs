@@ -8,15 +8,19 @@
 //! | `seals/<live key>` | Seal of a checkpoint head: everything beneath it is present and verified. |
 //! | `checkpoints/<id>/checkpoint.json` | The checkpoint file as captured. |
 //! | `checkpoints/<id>/manifest-<digest>.json` | What the checkpoint holds, per branch, and which of its indexes were copied and verified. |
+//! | `erasures/<digest>.json` | The objects that hold the erasures and removals known here; see [`crate::known`]. |
 //! | `jobs/<id>.json`, `jobs/<id>/progress/...` | A job in progress and its walk progress. |
 //!
 //! A checkpoint is published when `state.json` lists it; nothing else
-//! publishes it. The state names the checkpoint's file and manifest by
-//! digest, so neither is trusted further than its bytes.
+//! publishes it. The state names the checkpoint's file and manifest, and the
+//! list of what holds the erasures, by digest, so none is trusted further
+//! than its bytes.
 //!
 //! A repository with a key encrypts everything in it, `state.json` included.
 
+use crate::known::Known;
 use crate::plan::BranchPlan;
+use crate::restore::RestoreReport;
 use crate::store::ObjectStore;
 use crate::{now_ms, Error, Result};
 use fluree_db_api::retention::erasure::{records::ErasureRecords, ErasedCommit, Verifier};
@@ -29,13 +33,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The repository format this release reads and writes.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 pub(crate) const STATE_KEY: &str = "state.json";
 pub(crate) const OBJECTS: &str = "objects/";
 pub(crate) const SEALS: &str = "seals/";
 pub(crate) const CHECKPOINTS: &str = "checkpoints/";
 pub(crate) const JOBS: &str = "jobs/";
+pub(crate) const ERASURES: &str = "erasures/";
 
 /// How long a job's holder may go without renewing before another run may
 /// take the job over.
@@ -97,6 +102,10 @@ pub struct ErasureState {
     /// Names every erasure known here; `None` when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known: Option<String>,
+    /// Digest of the list of the objects that hold them, and the removals.
+    /// `None` when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records: Option<String>,
     /// What `known` was when nothing was left here to delete of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purged: Option<String>,
@@ -118,15 +127,23 @@ impl ErasureState {
 }
 
 impl RepoState {
-    /// Record the erasures a run brought here, looked for at `synced_at_ms`.
-    pub(crate) fn synced(&mut self, synced_at_ms: i64, records: &ErasureRecords) {
+    /// The list of what holds the erasures and removals; see
+    /// [`ErasureState::records`].
+    pub(crate) fn erasure_list(&self) -> Option<&str> {
+        self.erasures.as_ref()?.records.as_deref()
+    }
+
+    /// Record that `known`, listed as `list`, is all the repository holds,
+    /// everything the deployment had recorded by `synced_at_ms` included.
+    pub(crate) fn synced(&mut self, synced_at_ms: i64, known: &Known, list: Option<String>) {
         let before = self.erasures.take();
         self.erasures = Some(ErasureState {
             synced_at_ms: before
                 .as_ref()
                 .map_or(synced_at_ms, |b| b.synced_at_ms.max(synced_at_ms)),
-            commits: records.len(),
-            known: name_of(records),
+            commits: known.records.len(),
+            known: name_of(&known.records),
+            records: list,
             purged: before.and_then(|b| b.purged),
         });
     }
@@ -334,9 +351,21 @@ pub struct JobRecord {
     /// A restore's target operation id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
-    /// A restore that reached the install step, and what it installed.
+    /// What a restore last asked its cluster to install. Whether the
+    /// cluster did, only the cluster can say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_at_index: Option<u64>,
+    pub installing: Option<Install>,
+}
+
+/// A checkpoint a restore gave its cluster to install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Install {
+    /// What the restore reports once it is installed, but for where.
+    pub report: RestoreReport,
+    /// The erasures applied to it, as [`ErasureState::known`] names them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
 }
 
 /// A segment of a job's progress: what it copied and verified since the
@@ -387,11 +416,6 @@ pub(crate) fn job_dir(id: &str) -> String {
 
 pub(crate) fn progress_prefix(job: &str) -> String {
     format!("{JOBS}{job}/progress/")
-}
-
-/// The checkpoint file a restore job last gave its cluster to install.
-pub(crate) fn install_key(job: &str) -> String {
-    format!("{JOBS}{job}/install.json")
 }
 
 /// Where a restore job records what it copied into the store marked `store`.
@@ -685,15 +709,10 @@ impl Repository {
     }
 
     /// Remove `job`'s registration, its pins, its record and its progress,
-    /// failing if another run took it over, and make `change` with it.
-    pub(crate) async fn finish_job(
-        &self,
-        job: &Job,
-        change: impl Fn(&mut RepoState),
-    ) -> Result<()> {
+    /// failing if another run took it over.
+    pub(crate) async fn finish_job(&self, job: &Job) -> Result<()> {
         self.update(|state| {
             state.check_held(job)?;
-            change(state);
             state.jobs.retain(|j| j.id != job.id);
             state.pins.retain(|p| p.job != job.id);
             Ok(())
@@ -898,6 +917,25 @@ mod tests {
         assert_eq!(repo.state().await.unwrap().policy.keep_days, Some(7));
     }
 
+    /// Format 1 kept objects and seals elsewhere: one opened as this format
+    /// would take a branch for backed up that no restore finds.
+    #[tokio::test]
+    async fn a_repository_of_another_format_is_refused() {
+        let repo = Repository::init(memory(), Policy { keep_days: None })
+            .await
+            .unwrap();
+        let older = |state: &mut RepoState| {
+            state.format = 1;
+            Ok(())
+        };
+        repo.update(older).await.unwrap();
+        let opened = Repository::open(Arc::clone(repo.store())).await;
+        assert!(
+            matches!(opened, Err(Error::UnsupportedFormat(1))),
+            "{opened:?}"
+        );
+    }
+
     #[tokio::test]
     async fn an_update_lost_to_another_writer_is_applied_again() {
         let store = memory();
@@ -969,7 +1007,7 @@ mod tests {
         assert_eq!(second.id, first.id, "the same job continues");
         assert!(matches!(repo.renew(&first).await, Err(Error::LeaseLost(_))));
         repo.renew(&second).await.unwrap();
-        repo.finish_job(&second, |_| ()).await.unwrap();
+        repo.finish_job(&second).await.unwrap();
         assert!(repo.state().await.unwrap().jobs.is_empty());
     }
 
@@ -1011,7 +1049,7 @@ mod tests {
             Err(Error::LeaseLost(_))
         ));
         assert!(matches!(
-            repo.finish_job(&stale, |_| ()).await,
+            repo.finish_job(&stale).await,
             Err(Error::LeaseLost(_))
         ));
         let state = repo.state().await.unwrap();

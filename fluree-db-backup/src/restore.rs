@@ -8,8 +8,10 @@
 //! their ledgers.
 //!
 //! A restore that stops can be run again: it resumes the same job and
-//! installs under the same operation, and the deployment answers a repeated
-//! install with the log index of the first.
+//! installs under the same operation. Its run may never have heard that the
+//! cluster installed it, and from then on the store is a live deployment's.
+//! So a run that resumes one that got as far as installing asks the cluster
+//! first, and leaves an installed deployment as it is.
 
 use fluree_db_api::retention::registry::EXTRA_KEY;
 use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, RestoreAbort};
@@ -24,11 +26,12 @@ use crate::backup::LEDGERS;
 use crate::copy::{gather, Copier, CopyCounts, CopyError, CopyResult, IndexOutcome};
 use crate::erasures::{self, Erasures};
 use crate::history::Head;
+use crate::known::Known;
 use crate::plan::{by_ledger, index_recovery, plan, BranchPlan, IndexRecovery, Plan};
 use crate::progress::{Recorder, SEGMENT};
 use crate::repo::{
-    checkpoint_file_key, install_key, job_key, progress_into, Job, JobKind, JobRecord, LeaseKeeper,
-    Manifest, Repository,
+    checkpoint_file_key, job_key, name_of, progress_into, Install, Job, JobKind, JobRecord,
+    LeaseKeeper, Manifest, Repository,
 };
 use crate::rewind::{self, CurrentAgain, Registrations};
 use crate::store::{Area, ObjectStore};
@@ -60,7 +63,7 @@ impl Default for RestoreOptions {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreReport {
     pub checkpoint: String,
@@ -88,9 +91,13 @@ pub struct RestoreReport {
     /// Branches that hold as current state what a removal after the
     /// checkpoint took out: remove it again.
     pub current_again: Vec<CurrentAgain>,
+    /// An earlier run had installed the restore, and the repository has
+    /// learned of erasures since. They are not applied: what they erased,
+    /// if the restored deployment holds it, is to be erased there again.
+    pub erased_since: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphSourceRef {
     pub id: String,
@@ -133,7 +140,7 @@ pub async fn run_restore(
     if let Err(e) = &restored {
         if !touched && !matches!(e, Error::Store(_) | Error::LeaseLost(_)) {
             drop(lease);
-            repo.finish_job(&job, |_| ()).await?;
+            repo.finish_job(&job).await?;
         }
     }
     restored
@@ -210,7 +217,7 @@ async fn restore(
                 checkpoint: Some(chosen.checkpoint()),
                 recaptures: 0,
                 operation: Some(job.id.clone()),
-                installed_at_index: None,
+                installing: None,
             };
             lease.put_json(&job_key(&job.id), &record).await?;
             record
@@ -232,6 +239,20 @@ async fn restore(
     }
     let operation = record.operation.clone().unwrap_or_else(|| job.id.clone());
 
+    if let Some(install) = &record.installing {
+        // One the cluster has only staged is discarded: this run may have
+        // another file to install.
+        if let RestoreAbort::Installed { log_index } = cluster.abort_restore(&operation).await? {
+            let known = Known::read(repo).await.map_err(erasures::failure)?;
+            let report = RestoreReport {
+                log_index,
+                erased_since: name_of(&known.records) != install.known,
+                ..install.report.clone()
+            };
+            return finish(repo, target, &job, report).await;
+        }
+    }
+
     repo.pin(&job, &checkpoint_ref.id).await?;
 
     let bytes = repo
@@ -242,10 +263,9 @@ async fn restore(
         message: e.to_string(),
     })?;
     let plan = plan(&checkpoint)?;
+    let state = repo.state().await?;
     // The checkpoint restores without its manifest, by rebuilding indexes.
-    let published = repo
-        .state()
-        .await?
+    let published = state
         .checkpoints
         .into_iter()
         .find(|c| c.id == checkpoint_ref.id)
@@ -259,17 +279,18 @@ async fn restore(
         }
     };
 
-    let synced = repo.state().await?.erasures.map(|e| e.synced_at_ms);
-    let known = erasures::read_records(&erasures::objects(repo)).await;
-    let erasures = Erasures::new(known.map_err(cannot_restore)?);
+    let known = Known::vouched(repo, state.erasures.as_ref()).await;
+    let known = known.map_err(cannot_restore)?.records;
+    let known_as = name_of(&known);
+    let erasures = Erasures::new(known);
     let erased = |branch| erasures.reaching(branch).next().is_some();
     if !target.holds_erasures() && plan.branches.iter().any(erased) {
         return Err(Error::Restore(NEEDS_FILES.to_string()));
     }
 
-    let store = claim_target(target, &operation, &checkpoint_ref.id).await?;
+    let claimed = claim_target(target, &operation, &checkpoint_ref.id).await?;
     *touched = true;
-    let records = progress_into(&job.id, &store);
+    let records = progress_into(&job.id, &claimed.store);
     let mut copier = Copier::new(
         erasures::objects(repo),
         Area::new(Arc::clone(target), ""),
@@ -277,32 +298,49 @@ async fn restore(
         Recorder::load(repo, lease, Arc::clone(target), records, SEGMENT).await?,
     );
     copier.erasures = erasures;
-    let copied = copy(manifest.as_ref(), &plan, &mut copier, lease).await;
+    let copied = copy(manifest.as_ref(), &plan, &mut copier, lease, claimed.before).await;
     let recorded = copier.recorder.flush().await;
     let (covered, erased_commits) = copied.map_err(cannot_restore)?;
     recorded?;
 
     target.sync().await?;
     let installing = install_file(checkpoint, &covered)?;
-    let log_index = install(repo, lease, cluster, &operation, &installing.file).await?;
-    record.installed_at_index = Some(log_index);
-    lease.put_json(&job_key(&job.id), &record).await?;
-
-    repo.finish_job(&job, |_| ()).await?;
-    target.delete(MARKER_KEY).await?;
-    Ok(RestoreReport {
+    let mut report = RestoreReport {
         checkpoint: checkpoint_ref.id,
-        operation,
-        log_index,
+        operation: operation.clone(),
+        log_index: 0,
         copied: copier.stats.snapshot(),
         reindex: installing.reindex,
         resync: installing.resync,
         cannot_rebuild: installing.cannot_rebuild,
         not_copied: plan.not_copied,
         erased_commits,
-        erasures_synced_at_ms: synced,
+        erasures_synced_at_ms: state.erasures.map(|e| e.synced_at_ms),
         current_again: covered.registrations.current_again,
-    })
+        erased_since: false,
+    };
+    record.installing = Some(Install {
+        report: report.clone(),
+        known: known_as,
+    });
+    lease.put_json(&job_key(&job.id), &record).await?;
+    report.log_index = cluster.restore(&operation, &installing.file).await?;
+    finish(repo, target, &job, report).await
+}
+
+/// End the job of a restore its cluster has installed.
+async fn finish(
+    repo: &Repository,
+    target: &Arc<dyn ObjectStore>,
+    job: &Job,
+    report: RestoreReport,
+) -> Result<RestoreReport> {
+    repo.finish_job(job).await?;
+    let marker = marker(target).await?;
+    if marker.is_some_and(|m| m.operation == report.operation) {
+        target.delete(MARKER_KEY).await?;
+    }
+    Ok(report)
 }
 
 fn cannot_restore(e: CopyError) -> Error {
@@ -315,43 +353,35 @@ fn cannot_restore(e: CopyError) -> Error {
     }
 }
 
-/// Install `file` as restore `operation`, and return the log index. An
-/// earlier run of the job may have staged another file, from before the
-/// repository learned of an erasure: the group drops it first.
-async fn install(
-    repo: &Repository,
-    lease: &LeaseKeeper,
-    cluster: &dyn Cluster,
-    operation: &str,
-    file: &[u8],
-) -> Result<u64> {
-    let key = install_key(&lease.job().id);
-    lease.confirm().await?;
-    if repo
-        .store()
-        .get(&key)
-        .await?
-        .is_some_and(|staged| staged != file)
-    {
-        if let RestoreAbort::Installed { log_index } = cluster.abort_restore(operation).await? {
-            return Ok(log_index);
-        }
-    }
-    lease.put(&key, file).await?;
-    cluster.restore(operation, file).await
+/// The target, taken for an operation.
+struct Claimed {
+    /// The marker's name for it.
+    store: String,
+    /// An earlier run of the operation had taken it, and may have copied
+    /// into it whether or not it recorded that.
+    before: bool,
+}
+
+async fn marker(target: &Arc<dyn ObjectStore>) -> Result<Option<Marker>> {
+    let bytes = target.get(MARKER_KEY).await?;
+    bytes
+        .map(|bytes| crate::repo::from_json(MARKER_KEY, &bytes))
+        .transpose()
 }
 
 /// Take the target for `operation`: it must be empty, or hold this
-/// operation's marker. Returns the marker's name for it.
+/// operation's marker.
 async fn claim_target(
     target: &Arc<dyn ObjectStore>,
     operation: &str,
     checkpoint: &str,
-) -> Result<String> {
-    if let Some(bytes) = target.get(MARKER_KEY).await? {
-        let found: Marker = crate::repo::from_json(MARKER_KEY, &bytes)?;
+) -> Result<Claimed> {
+    if let Some(found) = marker(target).await? {
         if found.operation == operation && found.checkpoint == checkpoint {
-            return Ok(found.store);
+            return Ok(Claimed {
+                store: found.store,
+                before: true,
+            });
         }
         return Err(Error::Restore(format!(
             "the target store holds another restore ({} of checkpoint {})",
@@ -375,7 +405,10 @@ async fn claim_target(
             "another restore took the target store".to_string(),
         ));
     }
-    Ok(marker.store)
+    Ok(Claimed {
+        store: marker.store,
+        before: false,
+    })
 }
 
 /// What the restore copied of each branch's indexes, and changed of its
@@ -388,12 +421,14 @@ struct Covered {
     registrations: Registrations,
 }
 
-/// Returns with it how many commits of the history are erased.
+/// Returns with it how many commits of the history are erased. `before` says
+/// whether an earlier run may have copied into the target.
 async fn copy(
     manifest: Option<&Manifest>,
     plan: &Plan,
     copier: &mut Copier<'_>,
     lease: &LeaseKeeper,
+    before: bool,
 ) -> CopyResult<(Covered, usize)> {
     let heads: Vec<Head> = plan
         .branches
@@ -411,7 +446,9 @@ async fn copy(
     if erased > 0 && !copier.dst.store.holds_erasures() {
         return Err(Error::Restore(NEEDS_FILES.to_string()).into());
     }
-    rewind::take_back(copier, plan).await?;
+    if before {
+        rewind::take_back(copier, plan, &history).await?;
+    }
     rewind::write_erasures(copier, plan, &history).await?;
     copier.copy_mappings(&plan.graph_sources).await?;
     let ledgers = gather(by_ledger(&plan.branches), LEDGERS, |branches| async move {

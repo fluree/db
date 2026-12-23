@@ -8,11 +8,14 @@
 //! - every object and seal of a ledger folder that no retained checkpoint
 //!   names;
 //! - in folders still named, index and reasoning artifacts no retained
-//!   checkpoint's covered index reaches, seal first;
+//!   checkpoint's covered index reaches, seal first, and expiry schedules
+//!   no retained checkpoint names;
 //! - retention registration chunks no retained checkpoint names;
 //! - expired and unpublished checkpoints' files, and files of jobs no longer
 //!   registered;
-//! - what was permanently erased ([`crate::purge`]).
+//! - what was permanently erased ([`crate::purge`]), and in the folders an
+//!   erasure reached, every index and expiry schedule no retained checkpoint
+//!   needs, such as those of a backup that was given up.
 //!
 //! Commit history in a folder still named is kept, including commits a
 //! rebase left behind.
@@ -32,13 +35,13 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::copy::{candidate_keys, ChainStore};
+use crate::copy::ChainStore;
 use crate::erasures;
 use crate::plan::{plan, BranchPlan, Plan};
 use crate::purge::{self, Purge};
 use crate::repo::{
     checkpoint_file_key, ErasureState, Job, JobKind, LeaseKeeper, Published, RepoState, Repository,
-    CHECKPOINTS, JOBS, OBJECTS, SEALS,
+    CHECKPOINTS, ERASURES, JOBS, OBJECTS, SEALS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{now_ms, Error, Result};
@@ -174,42 +177,28 @@ pub(crate) async fn collect(repo: &Repository, holder: &str) -> Result<Option<Co
     Ok(report)
 }
 
-/// The keys a branch's expiry schedule can be stored at.
-pub(crate) fn schedule_keys(branch: &BranchPlan) -> Vec<String> {
-    let schedule = branch.retention.as_ref().and_then(|r| r.schedule.as_ref());
-    let Some(schedule) = schedule else {
-        return Vec::new();
-    };
-    let folders = branch.chain.iter();
-    folders
-        .flat_map(|ns| candidate_keys(schedule, ns))
-        .collect()
-}
-
 /// What the retained checkpoints need.
 #[derive(Default)]
 struct Marks {
     roots: BTreeSet<String>,
-    /// Address digests of index and reasoning artifacts.
+    /// Address digests of index and reasoning artifacts, and of expiry
+    /// schedules.
     digests: HashSet<String>,
     chunks: HashSet<String>,
-    /// Index and reasoning prefixes beneath an index collection could not
+    /// The swept prefixes of a branch with an index collection could not
     /// walk.
     kept_prefixes: BTreeSet<String>,
     /// A retained checkpoint could not be read, so what it names is
     /// unknown.
     keep_all: bool,
     unreadable: Vec<String>,
-    /// The prefixes of the indexes that may hold what was erased.
-    tainted_prefixes: BTreeSet<String>,
-    /// Expiry schedules that may, by the keys they can be stored at, and
-    /// the ones that cannot.
-    tainted_schedules: BTreeSet<String>,
-    schedules: HashSet<String>,
+    /// The swept prefixes of the branches an erasure reached.
+    erased_prefixes: BTreeSet<String>,
 }
 
-/// The prefixes a branch's index and reasoning artifacts are swept from.
-pub(crate) fn index_prefixes(branch: &BranchPlan) -> impl Iterator<Item = String> + '_ {
+/// The prefixes a branch's index and reasoning artifacts, and its expiry
+/// schedules, are swept from.
+pub(crate) fn derived_prefixes(branch: &BranchPlan) -> impl Iterator<Item = String> + '_ {
     let reasoning = branch.reasoning.iter();
     let reasoning = reasoning.map(|(id, _)| branch.chain[0].reasoning_index(id));
     let folders = branch.chain.iter().cloned().chain(reasoning);
@@ -220,7 +209,7 @@ impl Marks {
     /// Keep every index and reasoning artifact `branch` could reach.
     fn keep_indexes(&mut self, branch: &BranchPlan, why: String) {
         self.unreadable.push(why);
-        self.kept_prefixes.extend(index_prefixes(branch));
+        self.kept_prefixes.extend(derived_prefixes(branch));
     }
 
     /// The store keys of what `area` holds under each prefix and nothing
@@ -251,18 +240,20 @@ impl Marks {
 enum Dead {
     /// All but those in another folder still named.
     Folder,
-    /// Index and reasoning artifacts no covered index reaches.
+    /// Index and reasoning artifacts no covered index reaches, and expiry
+    /// schedules no checkpoint names.
     Unmarked,
     /// Retention registration chunks no checkpoint names.
     Chunk,
 }
 
-/// The prefixes collection sweeps index and reasoning artifacts from in a
-/// namespace whose folder is still named.
-fn swept_prefixes(ns: &StorageNamespace) -> [String; 3] {
+/// The prefixes collection sweeps index and reasoning artifacts, and expiry
+/// schedules, from in a namespace whose folder is still named.
+fn swept_prefixes(ns: &StorageNamespace) -> [String; 4] {
     [
         format!("{}/index/", ns.branch_prefix()),
         format!("{}/@reasoning/", ns.branch_prefix()),
+        format!("{}/retention/", ns.branch_prefix()),
         format!("{}/dicts/", ns.shared_prefix()),
     ]
 }
@@ -366,14 +357,17 @@ async fn mark(repo: &Repository, plans: &[LoadedPlan], purge: Option<&Purge>) ->
             if let Some(retention) = &branch.retention {
                 marks.chunks.extend(retention.chunks.iter().cloned());
             }
-            if purge.is_some_and(|purge| purge.erasures.taints(plan, branch)) {
-                marks.tainted_prefixes.extend(index_prefixes(branch));
-                marks.tainted_schedules.extend(schedule_keys(branch));
-                continue;
+            if let Some(Purge { erasures, .. }) = purge {
+                if erasures.reaching(branch).next().is_some() {
+                    marks.erased_prefixes.extend(derived_prefixes(branch));
+                }
+                if erasures.taints(plan, branch) {
+                    continue;
+                }
             }
             let schedule = branch.retention.as_ref().and_then(|r| r.schedule.as_ref());
             marks
-                .schedules
+                .digests
                 .extend(schedule.map(ContentId::address_digest));
             let coverage = match &manifest {
                 Ok(manifest) => manifest.coverage(branch),
@@ -542,23 +536,15 @@ async fn sweep(repo: &Repository, state: &RepoState, lease: &LeaseKeeper) -> Res
         report.unreadable.extend(purge.unverified.iter().cloned());
         report.erased_commits = purge.placed.len();
         purge.record(repo).await?;
-        let schedules = marks.tainted_schedules.iter();
-        let schedules = schedules.filter(|key| !marks.schedules.contains(stem(key)));
-        doomed.extend(
-            purge
-                .doomed
-                .iter()
-                .chain(schedules)
-                .map(|key| objects.key(key)),
-        );
-        if marks.tainted_prefixes.is_disjoint(&marks.kept_prefixes) {
+        doomed.extend(purge.doomed.iter().map(|key| objects.key(key)));
+        if marks.erased_prefixes.is_disjoint(&marks.kept_prefixes) {
             purged.clone_from(&purge.name);
         }
     }
 
     // Folders the expired checkpoints named.
     let mut folders: BTreeSet<String> = BTreeSet::new();
-    let mut prefixes: BTreeSet<String> = marks.tainted_prefixes.clone();
+    let mut prefixes: BTreeSet<String> = marks.erased_prefixes.clone();
     let mut loaded = stream::iter(&state.expired)
         .map(|expired| async move { (expired, load_plan(repo, expired).await) })
         .buffered(CHECKPOINTS_READ);
@@ -639,6 +625,9 @@ async fn sweep(repo: &Repository, state: &RepoState, lease: &LeaseKeeper) -> Res
         })
     });
     files.extend(records);
+    let mut lists = store.list(ERASURES).await?;
+    lists.retain(|key| state.erasure_list() != Some(stem(key)));
+    files.extend(lists);
     delete(store, lease, files).await?;
     Ok(Swept {
         report: Some(report),

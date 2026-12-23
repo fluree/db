@@ -22,6 +22,7 @@ mod copy;
 mod encrypt;
 mod erasures;
 mod history;
+mod known;
 pub mod open;
 mod plan;
 mod progress;

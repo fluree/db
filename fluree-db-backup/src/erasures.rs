@@ -6,19 +6,21 @@
 //! store's own records of an erasure (`@retention/erasure/`) and of what
 //! each ledger's history no longer serves (`@retention/journal/`) are
 //! copied at their own keys. They are not part of a checkpoint: each backup
-//! brings them up to date, and a restore of any checkpoint applies them all.
+//! brings them up to date, and a restore of any checkpoint applies them all
+//! ([`crate::known`] is what the repository holds of them).
 
 use fluree_db_api::retention::erasure::records::{self, ErasureRecords};
 use fluree_db_api::retention::erasure::ErasedCommit;
 use fluree_db_api::retention::{detached, Registration};
 use fluree_db_core::commit::codec::read_commit_envelope;
 use fluree_db_core::{ContentId, StorageNamespace};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::copy::{candidate_keys, gather, sha256_hex, CopyError, CopyResult};
 use crate::history::commit_at;
+use crate::known::{hash_in, kept_changing, read_maps, Known, LISTINGS};
 use crate::plan::{BranchPlan, Plan, RetentionRoots};
 use crate::repo::{ErasureState, JobKind, LeaseKeeper, Repository, OBJECTS};
 use crate::store::{key_of, Area, ObjectStore};
@@ -26,10 +28,6 @@ use crate::{keep_encrypted, now_ms, Error, Result};
 
 /// Where each lineage's removal journal is.
 pub(crate) const JOURNALS: &str = "@retention/journal/";
-
-/// Listings retried when an object listed is compacted away before it is
-/// read.
-const LISTINGS: usize = 4;
 
 /// How long a sync waits for a collection to finish.
 const SYNC_WAIT: Duration = Duration::from_secs(5 * 60);
@@ -143,28 +141,9 @@ fn corrupt(key: &str, e: impl ToString) -> CopyError {
     })
 }
 
-/// The erasures a store holds: the union of its map objects.
-pub(crate) async fn read_records(area: &Area) -> CopyResult<ErasureRecords> {
-    let prefix = records::map_prefix();
-    'listing: for _ in 0..LISTINGS {
-        let mut held = ErasureRecords::default();
-        for key in area.list(&prefix).await? {
-            let Some(bytes) = area.get(&key).await? else {
-                continue 'listing;
-            };
-            held.read(&bytes).map_err(|e| corrupt(&key, e))?;
-        }
-        return Ok(held);
-    }
-    Err(kept_changing(&prefix))
-}
-
-fn kept_changing(prefix: &str) -> CopyError {
-    CopyError::Missing(format!("{prefix} kept changing while it was read"))
-}
-
 /// Bring the repository's erasures and removals up to date with the live
-/// store's, and return every erasure it then holds.
+/// store's, record in its state how far, and return every erasure it then
+/// holds.
 ///
 /// `activations` are the manifests a checkpoint names. A cluster writes the
 /// map object after it applied the activation, so a checkpoint may name one
@@ -172,14 +151,24 @@ fn kept_changing(prefix: &str) -> CopyError {
 /// members to install.
 pub(crate) async fn sync(
     live: &Area,
-    repo: &Area,
+    repository: &Repository,
     activations: &[String],
     lease: &LeaseKeeper,
 ) -> CopyResult<ErasureRecords> {
-    copy_journals(live, repo).await?;
-    let mut held = read_records(repo).await?;
+    let started = now_ms();
+    let repo = &objects(repository);
+    let recorded = repository.state().await?.erasures;
+    let mut known = Known::read(repository).await?;
+    let journals = copy_journals(live, repo, &known.objects).await?;
+    known.objects.extend(journals.iter().cloned());
+    let held = &mut known.records;
     let mut new = ErasureRecords::default();
-    let mut published = read_records(live).await?;
+    let maps = read_maps(live).await?;
+    if let Some(why) = maps.damaged.into_iter().next() {
+        let why = format!("the cluster's own erasure records are damaged: {why}");
+        return Err(Error::Unsupported(why).into());
+    }
+    let mut published = maps.records;
     let mut manifests: Vec<_> = activations
         .iter()
         .map(|hash| (records::manifest_key(hash), hash))
@@ -217,11 +206,17 @@ pub(crate) async fn sync(
         new.add(now.clone()).expect("one chain of a commit");
     }
     lease.confirm().await?;
-    write_records(repo, &new).await?;
+    known.objects.extend(write_records(repo, &new).await?);
     for (key, bytes) in manifests {
         repo.put(&key, &bytes).await?;
     }
-    Ok(held)
+    if let Some(recorded) = &recorded {
+        let checked = known.check_none_lost(repository, recorded, &journals);
+        checked.await?;
+    }
+    let list = recorded.as_ref().and_then(|r| r.records.as_deref());
+    let recorded = known.record(repository, lease.job(), started, list);
+    Ok(recorded.await?.records)
 }
 
 /// Bring `repo`'s erasures and removals up to date with those of the
@@ -246,20 +241,12 @@ pub async fn sync_erasures(
         .claim_after_collection(JobKind::Sync, &holder, until)
         .await?;
     let lease = LeaseKeeper::start(repo.clone(), job.clone());
-    let started = now_ms();
-    let held = sync(&Area::new(live, ""), &objects(repo), &[], &lease).await;
-    let held = match held.map_err(failure) {
-        Ok(held) => held,
-        Err(e) => {
-            if !matches!(e, Error::LeaseLost(_)) {
-                repo.finish_job(&job, |_| ()).await?;
-            }
-            return Err(e);
-        }
-    };
-    repo.store().sync().await?;
-    repo.finish_job(&job, |state| state.synced(started, &held))
-        .await?;
+    let synced = sync(&Area::new(live, ""), repo, &[], &lease).await;
+    let synced = synced.map_err(failure);
+    if !matches!(synced, Err(Error::LeaseLost(_))) {
+        repo.finish_job(&job).await?;
+    }
+    synced?;
     let state = repo.state().await?;
     Ok(state.erasures.expect("just recorded"))
 }
@@ -274,14 +261,18 @@ pub(crate) fn failure(e: CopyError) -> Error {
 }
 
 /// Store `records` as a map object, once what its chains need is on the
-/// device.
-pub(crate) async fn write_records(area: &Area, records: &ErasureRecords) -> CopyResult<()> {
+/// device. Returns its key, or `None` when there are none to store.
+pub(crate) async fn write_records(
+    area: &Area,
+    records: &ErasureRecords,
+) -> CopyResult<Option<String>> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     area.store.sync().await?;
     let (key, bytes) = records.to_object();
-    Ok(area.put(&key, &bytes).await?)
+    area.put(&key, &bytes).await?;
+    Ok(Some(key))
 }
 
 /// Copy what reading and verifying `chain` needs.
@@ -393,7 +384,8 @@ async fn copy_hashed(from: &Area, to: &Area, key: &str, hash: &str) -> CopyResul
     Ok(to.put(key, &bytes).await?)
 }
 
-async fn read_hashed(from: &Area, key: &str, hash: &str) -> CopyResult<Option<Vec<u8>>> {
+/// The object at `key`, the SHA-256 of whose bytes must be `hash`.
+pub(crate) async fn read_hashed(from: &Area, key: &str, hash: &str) -> CopyResult<Option<Vec<u8>>> {
     match from.get(key).await? {
         Some(bytes) if sha256_hex(&bytes) != hash => Err(CopyError::Missing(format!(
             "{key} does not hold what its name says"
@@ -402,21 +394,22 @@ async fn read_hashed(from: &Area, key: &str, hash: &str) -> CopyResult<Option<Ve
     }
 }
 
-/// Copy every lineage's removal journal: objects named by their hash, which
-/// others replace as they are compacted.
-pub(crate) async fn copy_journals(from: &Area, to: &Area) -> CopyResult<()> {
+/// Copy every lineage's removal journal, but for the objects in `held`,
+/// which are there: objects named by their hash, which others replace as
+/// they are compacted. Returns the keys of them all.
+pub(crate) async fn copy_journals(
+    from: &Area,
+    to: &Area,
+    held: &BTreeSet<String>,
+) -> CopyResult<Vec<String>> {
     'listing: for _ in 0..LISTINGS {
         let mut listed = from.list(JOURNALS).await?;
-        if listed.is_empty() {
-            return Ok(());
-        }
-        let held: HashSet<String> = to.list(JOURNALS).await?.into_iter().collect();
-        listed.retain(|key| key.ends_with(".json") && !held.contains(key));
-        let copied = gather(listed, AT_ONCE, |key| async move {
-            let hash = key.rsplit('/').next().and_then(|n| n.strip_suffix(".json"));
-            let bytes = read_hashed(from, &key, hash.unwrap_or_default()).await?;
+        listed.retain(|key| key.ends_with(".json"));
+        let missing = listed.iter().filter(|key| !held.contains(*key));
+        let copied = gather(missing, AT_ONCE, |key| async move {
+            let bytes = read_hashed(from, key, hash_in(key)).await?;
             if let Some(bytes) = &bytes {
-                to.put(&key, bytes).await?;
+                to.put(key, bytes).await?;
             }
             Ok(bytes.is_some())
         })
@@ -424,7 +417,7 @@ pub(crate) async fn copy_journals(from: &Area, to: &Area) -> CopyResult<()> {
         if copied.contains(&false) {
             continue 'listing;
         }
-        return Ok(());
+        return Ok(listed);
     }
     Err(kept_changing(JOURNALS))
 }

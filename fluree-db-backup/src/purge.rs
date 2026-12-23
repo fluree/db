@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crate::copy::{candidate_keys, CopyResult};
 use crate::erasures::{self, original, Erasures};
+use crate::known::Known;
 use crate::plan::Plan;
 use crate::repo::{name_of, Repository};
 use crate::store::Area;
@@ -44,7 +45,7 @@ pub(crate) struct Purge {
 /// newest last. `None` when nothing is due.
 pub(crate) async fn prepare(repo: &Repository, plans: &[&Plan]) -> CopyResult<Option<Purge>> {
     let objects = erasures::objects(repo);
-    let known = erasures::read_records(&objects).await?;
+    let known = Known::read(repo).await?.records;
     let Some(newest) = plans.last() else {
         return Ok(None);
     };
