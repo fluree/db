@@ -34,7 +34,12 @@ const RESERVED_HEADERS: [&str; 10] = [
     "upgrade",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether a mapping may not set the header `name`.
+pub(crate) fn is_reserved_header(name: &str) -> bool {
+    RESERVED_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
     Get,
     Post,
@@ -79,7 +84,7 @@ impl Values {
 
 /// A request with every placeholder filled, without what the connection adds:
 /// the scheme, host and base path, and the credentials.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RenderedRequest {
     pub method: Method,
     /// The path, percent-encoded, with its query.
@@ -90,7 +95,7 @@ pub struct RenderedRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RequestTemplate {
-    method: Method,
+    pub method: Method,
     /// The path's segments, after its leading `/`.
     segments: Vec<Template>,
     query: Vec<(String, Template)>,
@@ -98,6 +103,20 @@ pub(crate) struct RequestTemplate {
     body: Option<Body>,
     /// A `POST` its author allows to be sent again after a failure.
     pub repeatable: bool,
+}
+
+/// The method and path, and the query's names and values, as written.
+impl fmt::Display for RequestTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ", self.method)?;
+        for segment in &self.segments {
+            write!(f, "/{segment}")?;
+        }
+        for (i, (name, value)) in self.query.iter().enumerate() {
+            write!(f, "{}{name}={value}", if i == 0 { '?' } else { '&' })?;
+        }
+        Ok(())
+    }
 }
 
 /// A JSON body whose strings may hold placeholders.
@@ -192,6 +211,10 @@ impl RequestTemplate {
         let mut seen = std::collections::HashSet::new();
         inputs.retain(|name| seen.insert(*name));
         inputs
+    }
+
+    pub fn header_names(&self) -> impl Iterator<Item = &str> {
+        self.headers.iter().map(|(name, _)| name.as_str())
     }
 
     pub fn render(&self, values: &Values) -> Result<RenderedRequest> {
@@ -357,7 +380,7 @@ fn parse_headers(json: &Json) -> Result<Vec<(String, Template)>> {
         if !is_token {
             return refuse("is not a header name");
         }
-        if RESERVED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+        if is_reserved_header(name) {
             return refuse(
                 "is not the mapping's to set: credentials belong to the connection, and the \
                  client writes the headers that describe the message",

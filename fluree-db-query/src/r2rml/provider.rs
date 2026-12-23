@@ -25,6 +25,15 @@ pub use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
 pub use fluree_db_tabular::plan::{PushdownCapabilities, RelPlan, RelSource};
 pub use fluree_db_tabular::BatchSchema;
 
+/// What a query asks of one subject of a source that answers only by lookup
+/// ([`R2rmlTableProvider::lookup`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupRead {
+    pub subject: Arc<str>,
+    /// The predicates read. An answer may hold others.
+    pub predicates: Vec<Arc<str>>,
+}
+
 /// Comparison operator for a pushed-down scan filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanCmpOp {
@@ -315,6 +324,21 @@ pub trait R2rmlProvider: Debug + Send + Sync {
         as_of_t: Option<i64>,
     ) -> Result<Arc<CompiledR2rmlMapping>>;
 
+    /// What `graph_source_id` is, if it answers only about subjects a query has
+    /// already found ([`crate::lookup`]): an API, with no table to scan. `None`
+    /// for any other source and for a name that is no source (the default).
+    ///
+    /// Asked while a query is prepared, of the graph sources it names. Such a
+    /// source is read through [`R2rmlTableProvider::lookup`], and refuses every
+    /// other read.
+    async fn lookup_source(
+        &self,
+        graph_source_id: &str,
+    ) -> Result<Option<Arc<crate::lookup::LookupDescription>>> {
+        let _ = graph_source_id;
+        Ok(None)
+    }
+
     /// Per-table build watermark for a materialize (twin) build: the pinned
     /// snapshot of every table this provider has loaded for `graph_source_id`
     /// during the current build. Returns EMPTY by default; a real Iceberg-backed
@@ -598,6 +622,35 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
         Err(crate::error::QueryError::Internal(format!(
             "graph source '{graph_source_id}' cannot execute a pushed-down plan"
         )))
+    }
+
+    /// Ask a source that answers only by lookup
+    /// ([`R2rmlProvider::lookup_source`]) about these subjects, and return
+    /// what it holds as rows of its mapping's tables, by table name. A subject
+    /// it knows nothing about, or that the caller may not ask about, has no
+    /// rows. Any other failure is an error: an answer that is missing would
+    /// read as the source saying there is none.
+    ///
+    /// One provider serves one query, so asking twice about a subject gives
+    /// the same answer. What it keeps for that is charged to `memory`.
+    async fn lookup(
+        &self,
+        graph_source_id: &str,
+        reads: Vec<LookupRead>,
+        memory: &fluree_db_core::QueryCancellation,
+    ) -> Result<std::collections::HashMap<String, Vec<ColumnBatch>>> {
+        let _ = (reads, memory);
+        Err(crate::error::QueryError::Internal(format!(
+            "graph source '{graph_source_id}' cannot be asked about single subjects"
+        )))
+    }
+
+    /// Tell the provider who the query runs for, as far as `graph_source_id`
+    /// is concerned: `caller` is the host's own type, opaque to the engine. A
+    /// source that decides by the caller which subjects may be asked about
+    /// refuses to answer without one. The default ignores it.
+    fn set_caller(&self, graph_source_id: &str, caller: Arc<dyn std::any::Any + Send + Sync>) {
+        let _ = (graph_source_id, caller);
     }
 
     /// Warm the per-query catalog session + caches for a known set of tables

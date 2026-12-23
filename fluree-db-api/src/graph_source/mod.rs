@@ -135,24 +135,49 @@ pub(crate) fn source_time_for(
     }
 }
 
-/// Push every time-specified graph-source view's pin into the query's R2RML
-/// table provider before execution. One call site per execution route, so a
-/// route cannot run a pinned view against the source's current state.
+/// Tell the query's R2RML table provider, before execution, what each
+/// graph-source view of the query says about its source: the time it is pinned
+/// to, and who it is read for. One call site per execution route, so a route
+/// cannot run a pinned view against the source's current state.
 ///
 /// A pin is per source for the whole query, so one source read at two states
 /// — including pinned in one view and unpinned in another — is refused rather
 /// than letting the pin decide for the unpinned view.
-pub(crate) fn pin_graph_source_times<'v>(
+pub(crate) fn prepare_graph_sources<'v>(
     views: impl IntoIterator<Item = &'v crate::view::GraphDb>,
     table_provider: &dyn fluree_db_query::r2rml::R2rmlTableProvider,
 ) -> fluree_db_query::error::Result<()> {
     use fluree_db_query::r2rml::SourceTime;
     let mut times: std::collections::HashMap<&str, Option<SourceTime>> =
         std::collections::HashMap::new();
+    #[cfg(feature = "http")]
+    let mut callers: std::collections::HashMap<&str, Option<[u8; 32]>> =
+        std::collections::HashMap::new();
     for view in views {
         let Some(gs_id) = view.graph_source_id.as_deref() else {
             continue;
         };
+        #[cfg(feature = "http")]
+        {
+            let governance = view.governance();
+            let digest = governance.map(crate::view::ViewGovernance::digest);
+            match callers.insert(gs_id, digest) {
+                // Which of the two would decide the subjects that may be
+                // looked up?
+                Some(prior) if prior != digest => {
+                    return Err(fluree_db_query::QueryError::InvalidQuery(format!(
+                        "graph source '{gs_id}' is read under two different policies in one query"
+                    )));
+                }
+                Some(_) => {}
+                None => table_provider.set_caller(
+                    gs_id,
+                    std::sync::Arc::new(api::SourceCaller {
+                        governance: governance.cloned(),
+                    }),
+                ),
+            }
+        }
         match times.insert(gs_id, view.graph_source_time) {
             Some(prior) if prior != view.graph_source_time => {
                 return Err(fluree_db_query::QueryError::InvalidQuery(format!(
@@ -181,6 +206,7 @@ pub(crate) struct SourceReaders {
     pub(crate) iceberg: bool,
     pub(crate) sql: bool,
     pub(crate) delta: bool,
+    pub(crate) http: bool,
 }
 
 impl SourceReaders {
@@ -189,6 +215,7 @@ impl SourceReaders {
         iceberg: cfg!(feature = "iceberg"),
         sql: cfg!(feature = "sql"),
         delta: cfg!(feature = "delta"),
+        http: cfg!(feature = "http"),
     };
 
     /// Refuse a graph source no reader here exists for: a mapped family these
@@ -209,6 +236,7 @@ impl SourceReaders {
             T::R2rml if !self.iceberg => Some(("an R2RML".into(), without("iceberg"))),
             T::Sql if !self.sql => Some(("a SQL".into(), without("sql"))),
             T::Delta if !self.delta => Some(("a Delta".into(), without("delta"))),
+            T::Api if !self.http => Some(("an API".into(), without("http"))),
             T::Unknown(type_name) => Some((
                 format!("a '{type_name}'").into(),
                 "it does not recognize that type".into(),
@@ -365,6 +393,12 @@ mod sql;
 #[cfg(feature = "sql")]
 pub use sql::{SqlCheckResult, SqlCreateConfig, SqlCreateResult};
 
+#[cfg(feature = "http")]
+pub(crate) mod api;
+
+#[cfg(feature = "http")]
+pub use api::{ApiMapRequest, ApiSourceCreateConfig, ApiSourceCreateResult};
+
 #[cfg(feature = "delta")]
 pub(crate) mod delta;
 
@@ -419,7 +453,7 @@ pub(crate) use iceberg_validate::{mapped_tables, missing_columns_message, missin
 #[cfg(feature = "iceberg")]
 pub(crate) use r2rml::{
     cached_manifest_list_totals, cached_manifest_list_totals_hit, catalog_read_plan,
-    catalog_read_storage, catalog_table_metadata, mapping_source_of, read_manifest_list_totals,
+    catalog_read_storage, catalog_table_metadata, mapping_sources_of, read_manifest_list_totals,
     shared_catalog_client,
 };
 
@@ -496,12 +530,14 @@ mod tests {
             iceberg: false,
             sql: false,
             delta: false,
+            http: false,
         };
         for (source_type, family, feature) in [
             (T::Iceberg, "an Iceberg", "iceberg"),
             (T::R2rml, "an R2RML", "iceberg"),
             (T::Sql, "a SQL", "sql"),
             (T::Delta, "a Delta", "delta"),
+            (T::Api, "an API", "http"),
         ] {
             match none.refuse_unread(&record(source_type.clone())) {
                 Err(e @ QueryError::GraphSourceUnsupported { .. }) => assert_eq!(
@@ -525,8 +561,9 @@ mod tests {
             iceberg: true,
             sql: true,
             delta: true,
+            http: true,
         };
-        for source_type in [T::Iceberg, T::R2rml, T::Sql, T::Delta] {
+        for source_type in [T::Iceberg, T::R2rml, T::Sql, T::Delta, T::Api] {
             assert!(all.refuse_unread(&record(source_type)).is_ok());
         }
 

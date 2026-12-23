@@ -81,6 +81,7 @@ pub mod lang_support;
 pub mod limit;
 pub mod list_entries;
 pub mod list_view;
+pub mod lookup;
 pub mod materializer;
 pub(crate) mod membership_join;
 pub mod merged_cursor;

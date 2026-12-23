@@ -105,6 +105,7 @@ pub(crate) fn pattern_tree_has_edge_annotation(patterns: &[Pattern]) -> bool {
         Pattern::Union(branches) => branches.iter().any(|b| pattern_tree_has_edge_annotation(b)),
         Pattern::Graph { patterns, .. } => pattern_tree_has_edge_annotation(patterns),
         Pattern::Service(sp) => pattern_tree_has_edge_annotation(&sp.patterns),
+        Pattern::Lookup(block) => pattern_tree_has_edge_annotation(&block.patterns),
         Pattern::Subquery(sq) => pattern_tree_has_edge_annotation(&sq.patterns),
         Pattern::DefaultGraphSource { patterns } => pattern_tree_has_edge_annotation(patterns),
         Pattern::Triple(_)
@@ -409,6 +410,13 @@ fn pattern_list_contains_var(patterns: &[Pattern], v: VarId) -> bool {
 /// full operator tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExistsStrategy {
+    /// As `Semijoin`, with the inner always seeded by the outer rows' keys, a
+    /// chunk at a time. Used when the inner holds a lookup
+    /// ([`crate::lookup`]): run once and alone it would have no subjects to
+    /// ask about, or would ask about every subject it can find for itself.
+    /// The keys are every outer variable the inner reads, produced or not, as
+    /// the seed carries them.
+    SeededSemijoin { key_vars: Vec<VarId> },
     /// Build the inner solution once into a hash set keyed by `key_vars`,
     /// probe per outer row. Used when the inner is correlated to the outer
     /// only via vars the inner itself produces.
@@ -507,6 +515,20 @@ pub(crate) fn choose_exists_strategy(
     // Inner references an outer var it doesn't produce (e.g., FILTER(?p = ?q)
     // where ?p is outer-only): inner cannot run standalone → must seed per row.
     let outer_set: HashSet<VarId> = outer_schema.iter().copied().collect();
+    if crate::lookup::any_lookup(inner_patterns) {
+        let read: HashSet<VarId> = inner_patterns
+            .iter()
+            .flat_map(Pattern::referenced_vars)
+            .collect();
+        let key_vars: Vec<VarId> = outer_schema
+            .iter()
+            .copied()
+            .filter(|v| read.contains(v))
+            .collect();
+        if !key_vars.is_empty() {
+            return ExistsStrategy::SeededSemijoin { key_vars };
+        }
+    }
     let outer_only_consumed = inner_patterns
         .iter()
         .flat_map(Pattern::referenced_vars)
@@ -601,6 +623,17 @@ fn build_exists_strategy(
 ) -> BoxedOperator {
     let strategy = choose_exists_strategy(child.schema(), inner_patterns);
     match strategy {
+        ExistsStrategy::SeededSemijoin { key_vars } => Box::new(
+            SemijoinOperator::new(
+                child,
+                inner_patterns.to_vec(),
+                key_vars,
+                negated,
+                stats,
+                planning,
+            )
+            .always_seeded(),
+        ),
         ExistsStrategy::Semijoin { key_vars } => {
             tracing::debug!(
                 strategy = "semijoin",
@@ -3192,6 +3225,19 @@ pub fn build_where_operators_seeded_with_needed(
                         }
                     }
 
+                    if let Some(block) = crate::lookup::single_block(inner_patterns, child.schema())
+                    {
+                        operator = Some(Box::new(crate::r2rml::LookupOperator::new(
+                            child,
+                            block,
+                            true,
+                            inner_planning,
+                            augmented_ref,
+                        )));
+                        i += 1;
+                        continue;
+                    }
+
                     // A block a SQL-backed source could run as one statement
                     // per outer batch; decides at open, falls back to the
                     // general path below.
@@ -3481,6 +3527,18 @@ pub fn build_where_operators_seeded_with_needed(
                         *planning,
                     )),
                 });
+                i += 1;
+            }
+
+            Pattern::Lookup(block) => {
+                let child = get_or_empty_seed(operator.take());
+                operator = Some(Box::new(crate::r2rml::LookupOperator::new(
+                    child,
+                    block.clone(),
+                    false,
+                    *planning,
+                    None,
+                )));
                 i += 1;
             }
 

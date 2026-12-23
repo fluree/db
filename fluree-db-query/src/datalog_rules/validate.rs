@@ -113,6 +113,9 @@ fn negation_safety(
                 negation_safety(inner, &HashSet::new(), vars, rule)?;
             }
             Pattern::Subquery(sub) => negation_safety(&sub.patterns, &HashSet::new(), vars, rule)?,
+            Pattern::Lookup(block) => {
+                negation_safety(&block.patterns, &HashSet::new(), vars, rule)?;
+            }
             // `walk_patterns` refuses a body holding one of these, or an
             // `EXISTS` in a BIND or UNWIND.
             Pattern::Optional(_)
@@ -258,6 +261,7 @@ fn walk_patterns(
             // other name the ledger has no graph under, as of the `t` the
             // rules run at, in `inputs.rs`.
             Pattern::R2rml(_) => return Err(non_local(rule, "an R2RML graph source")),
+            Pattern::Lookup(_) => return Err(non_local(rule, "a graph source")),
             // Reads the ledger's own term dictionary.
             Pattern::TermComponents(_) => {}
             // Introduced just before planning a SPARQL request; a rule body

@@ -162,6 +162,7 @@ fn read_by(pattern: &Pattern, snapshot: &LedgerSnapshot, out: &mut Vec<Fact>) ->
         | Pattern::NotExists(_)
         | Pattern::DefaultGraphSource { .. }
         | Pattern::Graph { .. }
+        | Pattern::Lookup(_)
         | Pattern::Union(_)
         | Pattern::Subquery(_)
         | Pattern::Filter(_)

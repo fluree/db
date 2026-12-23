@@ -53,7 +53,7 @@ fluree-db/
 │   ├── fluree-db-iceberg/         # Apache Iceberg integration
 │   ├── fluree-db-r2rml/           # R2RML mapping support
 │   ├── fluree-db-sql/             # SQL graph sources (Trino-protocol HTTP)
-│   └── fluree-db-http/            # Mappings from JSON APIs
+│   └── fluree-db-http/            # API graph sources (mappings from JSON APIs)
 │
 ├── Search
 │   ├── fluree-search-protocol/    # Search service protocol types
@@ -579,14 +579,13 @@ crate takes plain IRIs, which is what makes it testable without a ledger.
 
 ### fluree-db-http
 
-**Purpose:** Mappings from JSON APIs to RDF
+**Purpose:** API graph sources — mappings from JSON APIs to RDF, and the client that asks them
 
 **Responsibilities:**
 - The mapping format: compiled, checked, and published as a JSON Schema
 - A mapping's request, filled from its inputs
 - A JSON response → flat tables that the mapping's R2RML triples maps read
-
-It makes no calls.
+- With the `client` feature: the connection's configuration, and its requests (limits, retry, size and time caps)
 
 **Dependencies:**
 - fluree-db-core

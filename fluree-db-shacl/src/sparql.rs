@@ -584,6 +584,7 @@ fn raised_whatever_the_severity(e: &QueryError) -> bool {
         | QueryError::GraphDropped { .. }
         | QueryError::GraphSourceUnmapped { .. }
         | QueryError::GraphSourceUnsupported { .. }
+        | QueryError::GraphSourceCall(_)
         | QueryError::R2rml(_)
         | QueryError::Core(_)
         | QueryError::Batch(_)
@@ -602,9 +603,9 @@ fn raised_whatever_the_severity(e: &QueryError) -> bool {
         | QueryError::Arithmetic(_)
         | QueryError::Comparison(_) => false,
         // The caller names the variables first (`QueryError::name_variables`),
-        // which turns an `UngroupedRead` into the `InvalidQuery` above; an
-        // unnamed one gets the same answer.
-        QueryError::UngroupedRead(_) => false,
+        // which turns these into the `InvalidQuery` above; an unnamed one gets
+        // the same answer.
+        QueryError::UngroupedRead(_) | QueryError::LookupInput(_) => false,
         // Constructed nowhere today. Both would describe the constraint's own
         // query (no index serves its pattern; a mode it asks for), not the
         // request.

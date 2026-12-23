@@ -288,6 +288,14 @@ pub struct R2rmlCache {
     /// `LIMIT 0` round trip.
     #[cfg(feature = "sql")]
     sql_clients: SyncCache<String, Arc<TrinoClient>>,
+    /// Process-wide clients of API sources, keyed as `sql_clients` are. A
+    /// client holds the connection pool and the limit on requests in flight.
+    #[cfg(feature = "http")]
+    api_clients: SyncCache<String, Arc<fluree_db_http::ApiClient>>,
+    /// The compiled mappings of API sources, keyed by the content ids they are
+    /// stored under.
+    #[cfg(feature = "http")]
+    api_mappings: SyncCache<String, Arc<super::api::ApiMappings>>,
     /// Process-wide Delta table handles keyed by location + io options. A
     /// handle owns the table's store and remembers the last version it read,
     /// which the next query extends rather than replays; the TTL bounds a
@@ -355,6 +363,13 @@ impl R2rmlCache {
                     .max_capacity(64)
                     .time_to_live(Duration::from_secs(rest_client_ttl_secs()))
                     .build(),
+                #[cfg(feature = "http")]
+                api_clients: SyncCache::builder()
+                    .max_capacity(64)
+                    .time_to_live(Duration::from_secs(rest_client_ttl_secs()))
+                    .build(),
+                #[cfg(feature = "http")]
+                api_mappings: SyncCache::builder().max_capacity(64).build(),
                 #[cfg(feature = "delta")]
                 delta_tables: SyncCache::builder()
                     .max_capacity(256)
@@ -599,6 +614,26 @@ impl R2rmlCache {
         self.catalog_clients.insert(fingerprint, client);
     }
 
+    #[cfg(feature = "http")]
+    pub(crate) fn api_client(&self, key: &str) -> Option<Arc<fluree_db_http::ApiClient>> {
+        self.api_clients.get(key)
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn put_api_client(&self, key: String, client: Arc<fluree_db_http::ApiClient>) {
+        self.api_clients.insert(key, client);
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn api_mappings(&self, key: &str) -> Option<Arc<super::api::ApiMappings>> {
+        self.api_mappings.get(key)
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn put_api_mappings(&self, key: String, mappings: Arc<super::api::ApiMappings>) {
+        self.api_mappings.insert(key, mappings);
+    }
+
     #[cfg(feature = "sql")]
     pub(crate) fn sql_client(&self, key: &str) -> Option<Arc<TrinoClient>> {
         self.sql_clients.get(key)
@@ -709,6 +744,11 @@ impl R2rmlCache {
         }
         #[cfg(feature = "sql")]
         self.sql_clients.invalidate_all();
+        #[cfg(feature = "http")]
+        {
+            self.api_clients.invalidate_all();
+            self.api_mappings.invalidate_all();
+        }
     }
 
     /// Get cache statistics.

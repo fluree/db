@@ -3891,6 +3891,67 @@ POST {api_base_url}/sql/map
 
 ---
 
+### POST {api_base_url}/api/map
+
+Map a JSON API as a graph source, whose properties are read for the subjects a query has found. Registering makes no request. Admin-protected — requires the admin Bearer token when an admin token is configured. Available only when the server is built with the `http` feature (on by default). See [API sources](../graph-sources/api.md).
+
+**URL:**
+```
+POST {api_base_url}/api/map
+```
+
+**Request Body:**
+
+```json
+{
+  "name": "payee-api",
+  "base_url": "https://api.example.com/v1",
+  "ledger": "payments:main",
+  "auth": { "type": "bearer", "token": { "env_var": "PAYEE_API_TOKEN" } },
+  "mappings": {
+    "payees": {
+      "version": 1,
+      "@context": { "ex": "https://example.org/pay#" },
+      "subject": { "@type": "ex:Payee" },
+      "request": { "get": "/payees/{payeeId}" },
+      "node": { "@id": "https://example.org/payee/{payeeId}", "ex:status": "$.status" }
+    }
+  }
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `name` | string | Graph source name (required) |
+| `base_url` | string | What every request's path is under (required). Loopback/private hosts are allowed; the link-local/metadata range is refused. |
+| `mappings` | object | Each [mapping](../graph-sources/api-mapping.md) by name (required): the document, or its text in a string |
+| `ledger` | string | Ledger that a mapping's `subject` shape is checked in. Required when a mapping has one. |
+| `branch` | string | Branch name (default: `main`) |
+| `auth` | object | The API's auth, structured as on [`iceberg/map`](#iceberg-connection): a bearer, OAuth2 client credentials, or a Google identity |
+| `headers` | object | Headers sent with every request. A value is a string, or `{"env_var": …}` naming a server environment variable listed in `FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS`. |
+| `limits` | object | Any of the [limits](../graph-sources/api.md#limits), by name |
+| `model` | string | Model ledger (`name:branch`) whose default graph supplies the source's view policies and class/property hierarchy. Must be an existing native ledger. See [Iceberg → Access policy](../graph-sources/iceberg.md#access-policy). |
+| `default_allow` | bool | Fallback for governed requests that match no policy; `true` keeps the source readable under authentication without a model (unset: deny). |
+
+**Response:**
+
+```json
+{
+  "graph_source_id": "payee-api:main",
+  "base_url": "https://api.example.com/v1",
+  "mappings": [ { "name": "payees", "source": "bafy…" } ],
+  "triples_map_count": 1,
+  "ledger": "payments:main"
+}
+```
+
+**Status Codes:**
+- `201 Created` — graph source created
+- `400 Bad Request` — invalid body, an unknown field, a base URL refused by the SSRF guard, a mapping that is invalid or that queries do not support yet, or a ledger that does not exist. An unlisted environment variable is `err:api/InvalidGraphSourceConfig`
+- `401 Unauthorized` — admin token required
+
+---
+
 ### POST {api_base_url}/iceberg/materialize
 
 Materialize a graph source into a native ledger (so BM25 / vector / reasoning can run over it). Reads incrementally from a per-`(source, target, table)` watermark persisted in a shared `fluree_materialize_state:main` ledger, or fully with `force_full`. `target` may be a template that fans out into one ledger per partition (see the field table). The source may be an Iceberg or a Delta graph source; a Delta source is read through its change data feed (see [Delta → Materialization](../graph-sources/delta.md#materialization)). Admin-protected; `iceberg` feature only. See [Materialization](../graph-sources/iceberg.md#materialization-into-a-native-ledger).

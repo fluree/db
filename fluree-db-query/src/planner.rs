@@ -1424,6 +1424,9 @@ pub fn estimate_pattern(
             row_count: DEFAULT_SERVICE_ROW_COUNT,
         },
 
+        // Placed by its subjects, not by cost: about an answer for each.
+        Pattern::Lookup(_) => PatternEstimate::Expander { multiplier: 1.0 },
+
         // Edge-annotation patterns expand before planning; estimated by the
         // wrapped edge's cardinality as a first approximation.
         Pattern::EdgeAnnotation { edge, .. } => PatternEstimate::Source {
@@ -2020,7 +2023,7 @@ fn attach_filter_binders(
                 | Pattern::NotExists(_)
                 | Pattern::Bind { .. }
                 | Pattern::Unwind { .. }
-        )
+        ) || crate::lookup::subjects_wanted(p).is_some()
     };
     if !deferred.iter().any(|dp| waits_for_binders(&dp.pattern)) {
         return;
@@ -2031,7 +2034,14 @@ fn attach_filter_binders(
         .iter_mut()
         .filter(|dp| waits_for_binders(&dp.pattern))
     {
-        let mut reads = deferred_required_vars(&dp.pattern);
+        let mut reads = match dp.pattern.order_role() {
+            OrderRole::Join | OrderRole::LeftJoin
+                if crate::lookup::subjects_wanted(&dp.pattern).is_some() =>
+            {
+                dp.required_vars.iter().copied().collect()
+            }
+            _ => deferred_required_vars(&dp.pattern),
+        };
         reads.sort_unstable();
         reads.dedup();
         for v in reads {
@@ -2120,6 +2130,13 @@ pub(crate) fn must_bind_vars(pattern: &Pattern, bind_targets: BindTargets) -> Ha
         Pattern::Graph { name, patterns } => {
             let mut vars = all(patterns);
             if let crate::ir::GraphName::Var(v) = name {
+                vars.insert(*v);
+            }
+            vars
+        }
+        Pattern::Lookup(block) => {
+            let mut vars = all(&block.patterns);
+            if let crate::ir::GraphName::Var(v) = &block.name {
                 vars.insert(*v);
             }
             vars
@@ -2220,6 +2237,11 @@ fn left_join_introduced_vars(pattern: &Pattern, out: &mut HashSet<VarId>) {
         }
         Pattern::Service(sp) => {
             for p in &sp.patterns {
+                left_join_introduced_vars(p, out);
+            }
+        }
+        Pattern::Lookup(block) => {
+            for p in &block.patterns {
                 left_join_introduced_vars(p, out);
             }
         }
@@ -2345,7 +2367,7 @@ fn values_optional_barrier_indices(
 /// Only an OPTIONAL anchors an edge. MINUS is order-sensitive too, but
 /// `reorder_patterns` already gives it positional dependencies on the
 /// preceding binding-producing patterns.
-fn left_join_order_barriers(
+pub(crate) fn left_join_order_barriers(
     patterns: &[Pattern],
     seed_bound_in_every_row: &HashSet<VarId>,
 ) -> Vec<Vec<usize>> {
@@ -2840,7 +2862,23 @@ fn reorder_greedy(
         }
     }
 
-    let barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
+    let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
+    let mut lookups: HashMap<usize, (HashSet<VarId>, Vec<usize>)> = HashMap::new();
+    for (i, pattern) in patterns.iter().enumerate() {
+        if matches!(
+            pattern.order_role(),
+            OrderRole::AntiJoin | OrderRole::GroupTest | OrderRole::GroupFilter
+        ) {
+            continue;
+        }
+        if let Some(wanted) = crate::lookup::subjects_wanted(pattern) {
+            let place = place_lookup(i, &wanted, patterns, &barriers, &seed.schema);
+            for j in place.behind {
+                barriers[j].push(i);
+            }
+            lookups.insert(i, (wanted, place.ahead));
+        }
+    }
 
     // Classify each pattern by its cardinality category.
     let mut sources: Vec<RankedPattern> = Vec::new();
@@ -2879,6 +2917,20 @@ fn reorder_greedy(
                 after_indices: (0..i)
                     .filter(|&j| !patterns[j].produced_vars().is_empty())
                     .collect(),
+                binders: Vec::new(),
+            });
+            continue;
+        }
+
+        // A lookup runs once its subjects are bound on every row, and after
+        // the joins that may drop some of those rows ([`place_lookup`]).
+        if let Some((wanted, ahead)) = lookups.remove(&i) {
+            deferred.push(DeferredPattern {
+                orig_index: i,
+                required_vars: wanted,
+                pattern: pattern.clone(),
+                nestable: false,
+                after_indices: ahead,
                 binders: Vec::new(),
             });
             continue;
@@ -3684,7 +3736,7 @@ fn drain_ready_deferred(
 ) {
     loop {
         // Find all deferred patterns whose inputs are satisfied.
-        let ready_indices: Vec<usize> = deferred
+        let mut ready_indices: Vec<usize> = deferred
             .iter()
             .enumerate()
             .filter(|(_, dp)| {
@@ -3697,6 +3749,14 @@ fn drain_ready_deferred(
 
         if ready_indices.is_empty() {
             break;
+        }
+
+        // A lookup goes after anything else that is ready: a filter saves it
+        // requests, and a BIND may make another filter ready.
+        let is_lookup =
+            |idx: &usize| crate::lookup::subjects_wanted(&deferred[*idx].pattern).is_some();
+        if ready_indices.iter().any(is_lookup) && !ready_indices.iter().all(is_lookup) {
+            ready_indices.retain(|idx| !is_lookup(idx));
         }
 
         // Remove in reverse order to preserve indices, then sort by original
@@ -3736,6 +3796,79 @@ fn drain_ready_deferred(
             }
         }
     }
+}
+
+/// Where a lookup runs among the joins of its group.
+#[derive(Default)]
+struct LookupPlace {
+    /// The joins it runs after: each may drop a row, and so save a request.
+    ahead: Vec<usize>,
+    /// The joins that run after it, as only its output connects them to its
+    /// subjects. Ahead of it they would multiply with the rest.
+    behind: Vec<usize>,
+}
+
+/// Place the lookup at `i`, which wants the variables `wanted`.
+fn place_lookup(
+    i: usize,
+    wanted: &HashSet<VarId>,
+    patterns: &[Pattern],
+    barriers: &[Vec<usize>],
+    seed: &HashSet<VarId>,
+) -> LookupPlace {
+    let produced: Vec<Vec<VarId>> = patterns.iter().map(Pattern::produced_vars).collect();
+    let read: Vec<Vec<VarId>> = patterns.iter().map(Pattern::referenced_vars).collect();
+    // What cannot run before it: a pattern that reads something only it binds,
+    // or that waits for one that does.
+    let mut waits = HashSet::from([i]);
+    loop {
+        let mut elsewhere = seed.clone();
+        for (j, vars) in produced.iter().enumerate() {
+            if !waits.contains(&j) {
+                elsewhere.extend(vars);
+            }
+        }
+        let only_behind: HashSet<VarId> = waits
+            .iter()
+            .flat_map(|&j| &produced[j])
+            .filter(|v| !elsewhere.contains(v))
+            .copied()
+            .collect();
+        let more: Vec<usize> = (0..patterns.len())
+            .filter(|j| !waits.contains(j))
+            .filter(|&j| {
+                barriers[j].iter().any(|b| waits.contains(b))
+                    || read[j].iter().any(|v| only_behind.contains(v))
+            })
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        waits.extend(more);
+    }
+    let mut joins: Vec<usize> = (0..patterns.len())
+        .filter(|j| !waits.contains(j))
+        .filter(|&j| {
+            patterns[j].order_role() == OrderRole::Join
+                && !matches!(patterns[j], Pattern::Bind { .. } | Pattern::Unwind { .. })
+                && crate::lookup::subjects_wanted(&patterns[j]).is_none()
+        })
+        .collect();
+    let mut place = LookupPlace::default();
+    let mut connected: HashSet<VarId> = wanted.union(seed).copied().collect();
+    connected.extend(crate::lookup::graph_vars(&patterns[i]));
+    while let Some(at) = joins
+        .iter()
+        .position(|&j| read[j].iter().any(|v| connected.contains(v)))
+    {
+        let j = joins.remove(at);
+        connected.extend(&read[j]);
+        place.ahead.push(j);
+    }
+    let output: HashSet<VarId> = produced[i].iter().copied().collect();
+    joins.retain(|&j| read[j].iter().any(|v| output.contains(v)));
+    place.behind = joins;
+    place
 }
 
 /// Variables a subquery correlates on: its SELECT-list variables that are also

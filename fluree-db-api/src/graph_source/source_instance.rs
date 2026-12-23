@@ -112,6 +112,20 @@ pub(crate) fn check_model_instance(
     recorded: Option<&str>,
     current: &InstanceId,
 ) -> Result<()> {
+    check_registered_instance(record, "is governed by model", model, recorded, current)
+}
+
+/// Refuse to read `current`, the ledger that `model` names now, on behalf of
+/// `record` unless it is the ledger `record` was registered with, `recorded`.
+/// `role` says what the source reads it for.
+#[cfg(feature = "iceberg")]
+pub(crate) fn check_registered_instance(
+    record: &GraphSourceRecord,
+    role: &str,
+    model: &str,
+    recorded: Option<&str>,
+    current: &InstanceId,
+) -> Result<()> {
     let registered = match recorded {
         Some(id) => InstanceId::parse(id)?,
         // Registered before sources recorded it, when every ledger was
@@ -122,9 +136,9 @@ pub(crate) fn check_model_instance(
         return Ok(());
     }
     Err(ApiError::GraphSourceSuspended(format!(
-        "{} is governed by model ledger '{model}' instance {registered}, which was dropped; \
-         '{model}' is now instance {current}. Drop and recreate the graph source to govern it \
-         by the new ledger",
+        "{} {role} ledger '{model}' instance {registered}, which was dropped; \
+         '{model}' is now instance {current}. Drop and recreate the graph source to use the new \
+         ledger",
         record.graph_source_id
     )))
 }

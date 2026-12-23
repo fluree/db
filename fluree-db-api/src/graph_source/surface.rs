@@ -1490,6 +1490,19 @@ pub(crate) fn redact_stored(
         T::Sql => mask_typed::<fluree_db_sql::SqlGsConfig>(value, |config| {
             secret_paths("auth", config.auth.config_values())
         }),
+        // A header may hold an API key, so each value is a secret. A header's
+        // name can hold a `.`, which `secret_paths` splits on.
+        #[cfg(feature = "http")]
+        T::Api => mask_typed::<fluree_db_http::ApiGsConfig>(value, |config| {
+            let mut fields = secret_paths("auth", config.auth.config_values());
+            fields.extend(
+                config
+                    .headers
+                    .keys()
+                    .map(|k| vec!["headers".into(), k.clone()]),
+            );
+            fields
+        }),
         #[cfg(feature = "delta")]
         T::Delta => mask_typed::<fluree_db_delta::DeltaGsConfig>(value, |config| {
             let mut fields = Vec::new();

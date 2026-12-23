@@ -55,6 +55,22 @@ impl ApiMapping {
     /// Read `response` into a table for each node, and for each property that
     /// takes many values. `values` are those its request was made with.
     pub fn read_response(&self, response: &Json, values: &Values) -> Result<Vec<Table>> {
+        self.read(response, values, None)
+    }
+
+    /// [`Self::read_response`], reading and checking only what holds
+    /// `predicates`: a fault in a property a query does not read is no fault
+    /// of the query's.
+    pub fn read_properties(
+        &self,
+        response: &Json,
+        values: &Values,
+        predicates: &[&str],
+    ) -> Result<Vec<Table>> {
+        self.read(response, values, Some(&self.columns_for(predicates)))
+    }
+
+    fn read(&self, response: &Json, values: &Values, wanted: Wanted<'_>) -> Result<Vec<Table>> {
         let mut tables = Vec::new();
         add_tables(&self.root, &mut tables);
         let hits = self.root.from.find(response, "$")?;
@@ -66,7 +82,14 @@ impl ApiMapping {
         }
         for hit in hits {
             check_builds(&self.root, &hit)?;
-            read_node(&self.root, &hit, &HashMap::new(), values, &mut tables)?;
+            read_node(
+                &self.root,
+                &hit,
+                &HashMap::new(),
+                values,
+                wanted,
+                &mut tables,
+            )?;
         }
         Ok(tables)
     }
@@ -90,6 +113,9 @@ impl ApiMapping {
         Ok(collector.lines)
     }
 }
+
+/// The columns to read, by table; `None` for all.
+type Wanted<'a> = Option<&'a HashSet<(&'a str, &'a str)>>;
 
 fn add_tables(node: &Node, tables: &mut Vec<Table>) {
     let table = |name: &str, columns: Vec<String>| Table {
@@ -144,8 +170,10 @@ fn read_node(
     hit: &Hit<'_>,
     around: &HashMap<&str, String>,
     values: &Values,
+    wanted: Wanted<'_>,
     tables: &mut Vec<Table>,
 ) -> Result<()> {
+    let reads = |table: &str, column: &str| wanted.is_none_or(|w| w.contains(&(table, column)));
     let Some(object) = hit.present() else {
         return Ok(());
     };
@@ -153,6 +181,7 @@ fn read_node(
     let mut keys = HashMap::new();
     for column in &node.columns {
         let cell = match &column.source {
+            _ if !column.key && !reads(&node.table, &column.name) => None,
             Source::Around => around.get(column.name.as_str()).cloned(),
             Source::Input(name) => Some(values.get(name)?.to_owned()),
             Source::Text(path) => {
@@ -178,7 +207,8 @@ fn read_node(
         .map(|(_, cell)| cell.clone())
         .collect();
     push_row(tables, &node.table, row);
-    for List { table, field, .. } in &node.lists {
+    let lists = node.lists.iter();
+    for List { table, field, .. } in lists.filter(|list| reads(&list.table, &list.column)) {
         for value in read_field(field, object, &hit.at, values)? {
             let mut row = key_cells.clone();
             row.push(Some(value));
@@ -191,7 +221,7 @@ fn read_node(
             if !child.from.is_root() {
                 check_builds(child, &hit)?;
             }
-            read_node(child, &hit, &keys, values, tables)?;
+            read_node(child, &hit, &keys, values, wanted, tables)?;
         }
     }
     Ok(())

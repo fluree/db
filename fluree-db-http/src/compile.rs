@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use fluree_db_r2rml::mapping::{
-    push_template_escaped, template_parts, ConstantValue, ObjectMap, PredicateMap,
+    push_template_escaped, template_parts, ConstantValue, IriEscape, ObjectMap, PredicateMap,
     PredicateObjectMap, SubjectMap, TemplatePart, TermType, TriplesMap,
 };
 use fluree_db_r2rml::materialize::TemplateReverser;
@@ -24,7 +24,7 @@ use crate::dates::DateFormat;
 use crate::error::{HttpSourceError, Result};
 use crate::json::Json;
 use crate::path::Path;
-use crate::request::{RenderedRequest, RequestTemplate, Values};
+use crate::request::{Method, RenderedRequest, RequestTemplate, Values};
 use crate::subject::{
     classes, datatype_and_language, is_iri_value, members, only, string, SubjectRule, Term,
 };
@@ -34,7 +34,10 @@ use crate::FORMAT_VERSION;
 /// Between the parts of a label. No prefixed name, IRI or term holds a space.
 const THEN: &str = " > ";
 /// Starts the name of an input's column.
-const INPUT: &str = "@input ";
+pub(crate) const INPUT: &str = "@input ";
+/// How a value is written into a node's IRI. A ledger's own IRIs hold letters
+/// of any script, and a subject is looked up by its IRI as the ledger has it.
+pub(crate) const IRI_ESCAPE: IriEscape = IriEscape::Unicode;
 
 /// Where an input's value comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +179,10 @@ impl Id {
     fn subject_map(&self) -> SubjectMap {
         match self {
             Self::Constant(iri) => SubjectMap::constant(iri),
-            Self::Template(template) => SubjectMap::template(template),
+            Self::Template(template) => SubjectMap {
+                iri_escape: IRI_ESCAPE,
+                ..SubjectMap::template(template)
+            },
             Self::Column(column) => SubjectMap::column(column),
         }
     }
@@ -190,6 +196,7 @@ impl Id {
                 term_type: TermType::Iri,
                 datatype: None,
                 language: None,
+                iri_escape: IRI_ESCAPE,
             },
             Self::Column(column) => ObjectMap::column_iri(column),
         }
@@ -290,6 +297,21 @@ impl ApiMapping {
     /// [`Self::read_response`] returns.
     pub fn triples_maps(&self) -> &[TriplesMap] {
         &self.triples_maps
+    }
+
+    pub fn method(&self) -> Method {
+        self.request.method
+    }
+
+    /// The request as the mapping writes it, its placeholders unfilled: what
+    /// messages, traces and `explain` show of it.
+    pub fn describe_request(&self) -> String {
+        self.request.to_string()
+    }
+
+    /// The headers the request sets.
+    pub fn header_names(&self) -> impl Iterator<Item = &str> {
+        self.request.header_names()
     }
 
     /// Whether the request may be sent again after a failure.
@@ -547,7 +569,7 @@ impl Compiler<'_> {
             let has_input = template_parts(template).any(
                 |part| matches!(part, Ok(TemplatePart::Column(name)) if name.starts_with(INPUT)),
             );
-            if has_input && TemplateReverser::new(template).is_none() {
+            if has_input && TemplateReverser::new(template, IRI_ESCAPE).is_none() {
                 return Err(HttpSourceError::mapping(
                     at,
                     format!(
@@ -991,7 +1013,7 @@ fn nodes_of(map: &TriplesMap) -> Option<String> {
     Some(nodes)
 }
 
-fn predicates_of(map: &TriplesMap) -> Vec<&str> {
+pub(crate) fn predicates_of(map: &TriplesMap) -> Vec<&str> {
     let of_class = (!map.subject_map.classes.is_empty()).then_some(rdf::TYPE);
     map.predicate_object_maps
         .iter()

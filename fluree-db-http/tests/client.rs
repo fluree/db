@@ -1,0 +1,228 @@
+//! The client against a live HTTP server.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fluree_db_http::{Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Values};
+use fluree_db_iceberg::auth::{AuthConfig, IdentityContext};
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const MAPPING: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "http://ex/"},
+  "subject": "any",
+  "request": {
+    "get": "/payees/{id}",
+    "query": {"of": "{id}"},
+    "headers": {"X-Request-Id": "{new.uuid}"}
+  },
+  "node": {"@id": "http://ex/payee/{id}", "ex:status": "$.status"}
+}"#;
+
+fn client(server: &MockServer, change: impl FnOnce(&mut ApiGsConfig)) -> ApiClient {
+    let mut config = ApiGsConfig::new(format!("{}/v1/", server.uri()));
+    change(&mut config);
+    let auth = config
+        .auth
+        .create_provider_arc(&IdentityContext::default())
+        .unwrap();
+    ApiClient::new(&config, auth).unwrap()
+}
+
+async fn ask(client: &ApiClient, id: &str) -> Result<Answer, ConnectionError> {
+    ask_with(client, MAPPING, id).await
+}
+
+async fn ask_with(client: &ApiClient, mapping: &str, id: &str) -> Result<Answer, ConnectionError> {
+    let mapping = ApiMapping::compile("payees", mapping).unwrap();
+    let mut values = Values::default();
+    values.insert("id", id);
+    for (name, value) in Values::generated() {
+        values.insert(name, value);
+    }
+    let request = mapping.render_request(&values)?;
+    client.get(&request, &mapping.describe_request()).await
+}
+
+async fn answering(response: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_request_goes_under_the_base_path_with_the_connections_headers() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/payees/a%2Fb"))
+        .and(query_param("of", "a/b"))
+        .and(header("authorization", "Bearer sesame"))
+        .and(header("x-api-key", "k1"))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status": "OPEN"}"#))
+        .mount(&server)
+        .await;
+    let client = client(&server, |config| {
+        config.auth = AuthConfig::Bearer {
+            token: "sesame".into(),
+        };
+        config.headers.insert("X-Api-Key".into(), "k1".into());
+    });
+    assert_eq!(
+        ask(&client, "a/b").await.unwrap(),
+        Answer::Body(Arc::from(r#"{"status": "OPEN"}"#))
+    );
+}
+
+/// A segment that a URL parser would resolve away never reaches the API, and
+/// neither does one that would leave the base path.
+#[tokio::test]
+async fn a_key_cannot_change_what_is_asked_for() {
+    let server = answering(ResponseTemplate::new(200).set_body_string("{}")).await;
+    let client = client(&server, |_| {});
+    for id in ["..", ".", ""] {
+        assert!(ask(&client, id).await.is_err(), "{id:?}");
+    }
+    for id in [
+        "../admin",
+        "%2e%2e",
+        "a?b=c",
+        "a#b",
+        r"..\admin",
+        "a b",
+        "é",
+    ] {
+        ask(&client, id)
+            .await
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    for request in server.received_requests().await.unwrap() {
+        let path = request.url.path();
+        assert!(path.starts_with("/v1/payees/"), "{path}");
+        assert_eq!(path.matches('/').count(), 3, "{path}");
+        assert_eq!(request.url.query_pairs().count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn nothing_there_is_an_answer_and_any_other_failure_is_not() {
+    for status in [404, 410] {
+        let server = answering(ResponseTemplate::new(status)).await;
+        let answer = ask(&client(&server, |_| {}), "1").await.unwrap();
+        assert_eq!(answer, Answer::Nothing);
+    }
+    for (status, reason) in [
+        (401, "credentials"),
+        (403, "credentials"),
+        (500, "500"),
+        (302, "redirects are not followed"),
+        (204, "204"),
+    ] {
+        let response = ResponseTemplate::new(status)
+            .insert_header("location", "http://example.com/")
+            .set_body_string("secret detail");
+        let server = answering(response).await;
+        let error = ask(&client(&server, |_| {}), "k-17").await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains(reason), "{status}: {error}");
+        assert!(
+            error.starts_with("GET /payees/{id}?of={id}: "),
+            "names the request by its template: {error}"
+        );
+        assert!(
+            !error.contains("secret") && !error.contains("k-17"),
+            "{error}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_busy_api_is_asked_again_with_the_same_request() {
+    let server = MockServer::start().await;
+    for status in [503, 429] {
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status).insert_header("retry-after", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    ask(&client(&server, |_| {}), "1").await.unwrap();
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 3);
+    let ids: std::collections::HashSet<_> = sent
+        .iter()
+        .map(|r| r.headers.get("x-request-id").unwrap().clone())
+        .collect();
+    assert_eq!(ids.len(), 1, "a retry is the same call");
+}
+
+#[tokio::test]
+async fn an_api_that_stays_busy_fails_the_call() {
+    let response = ResponseTemplate::new(429).insert_header("retry-after", "3600");
+    let server = answering(response).await;
+    let error = ask(&client(&server, |_| {}), "1").await.unwrap_err();
+    assert!(error.to_string().contains("`retry_secs`"), "{error}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// Neither no wait at all nor one of any length is taken at its word.
+#[tokio::test]
+async fn an_api_is_not_asked_again_without_a_pause() {
+    let response = ResponseTemplate::new(503).insert_header("retry-after", "0");
+    let server = answering(response).await;
+    let error = ask(&client(&server, |c| c.limits.retry_secs = 2), "1").await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("`retry_secs` limit of 2 s"), "{error}");
+    // After 0, 0.25, 0.75 and 1.75 s.
+    let asked = server.received_requests().await.unwrap().len();
+    assert!((2..=4).contains(&asked), "{asked}");
+
+    let longest = u64::MAX.to_string();
+    let response = ResponseTemplate::new(503).insert_header("retry-after", longest.as_str());
+    let server = answering(response).await;
+    let error = ask(&client(&server, |c| c.limits.retry_secs = u64::MAX), "1").await;
+    assert!(error.unwrap_err().to_string().contains("`retry_secs`"));
+}
+
+/// Each goes over the one before: the client's own, the mapping's, the
+/// connection's.
+#[tokio::test]
+async fn a_mapping_can_ask_for_another_media_type() {
+    let server = answering(ResponseTemplate::new(200).set_body_string("{}")).await;
+    let mapping = MAPPING.replace(
+        r#""X-Request-Id": "{new.uuid}""#,
+        r#""accept": "application/vnd.example+json", "X-Of": "mapping""#,
+    );
+    let client = client(&server, |config| {
+        config.headers.insert("x-of".into(), "connection".into());
+    });
+    ask_with(&client, &mapping, "1").await.unwrap();
+    let sent = &server.received_requests().await.unwrap()[0].headers;
+    assert_eq!(sent["accept"], "application/vnd.example+json");
+    assert_eq!(sent.get_all("accept").iter().count(), 1);
+    assert_eq!(sent["x-of"], "connection");
+}
+
+#[tokio::test]
+async fn a_slow_or_large_answer_is_an_error() {
+    let slow = ResponseTemplate::new(200).set_delay(Duration::from_secs(5));
+    let server = answering(slow).await;
+    let error = ask(&client(&server, |c| c.limits.timeout_secs = 1), "1").await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("`timeout_secs` limit of 1 s"), "{error}");
+    assert!(!error.contains("127.0.0.1"), "no URL: {error}");
+
+    let server = answering(ResponseTemplate::new(200).set_body_string("x".repeat(100))).await;
+    let error = ask(&client(&server, |c| c.limits.response_bytes = 99), "1").await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("`response_bytes` limit of 99"), "{error}");
+}

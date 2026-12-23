@@ -222,7 +222,7 @@ pub async fn run_iceberg_drop(
     match gs_report.status {
         fluree_db_api::admin::DropStatus::Dropped => {
             println!(
-                "Dropped Iceberg graph source '{}:{}'",
+                "Dropped graph source '{}:{}'",
                 gs_report.name, gs_report.branch
             );
             for w in &gs_report.warnings {
@@ -749,7 +749,7 @@ fn print_remote_drop_response(response: &serde_json::Value) -> CliResult<()> {
         .unwrap_or("(unknown)");
 
     match status {
-        "dropped" => println!("Dropped Iceberg graph source '{ledger_id}'"),
+        "dropped" => println!("Dropped graph source '{ledger_id}'"),
         "already_retracted" => {
             println!("Iceberg graph source '{ledger_id}' was already dropped");
         }
@@ -928,8 +928,8 @@ pub(crate) fn format_table_summary(count: usize, names: &[String]) -> String {
     }
 }
 
-/// Mapped (R2RML-backed) graph sources: Iceberg, R2RML and SQL. `fluree sql`
-/// and `fluree iceberg` share list/info/drop over this family.
+/// Mapped graph sources: Iceberg, R2RML, SQL, Delta and API. `fluree iceberg`
+/// and the commands beside it share list/info/drop over this family.
 fn is_iceberg_family_source_type(st: &fluree_db_nameservice::GraphSourceType) -> bool {
     matches!(
         st,
@@ -937,11 +937,12 @@ fn is_iceberg_family_source_type(st: &fluree_db_nameservice::GraphSourceType) ->
             | fluree_db_nameservice::GraphSourceType::R2rml
             | fluree_db_nameservice::GraphSourceType::Sql
             | fluree_db_nameservice::GraphSourceType::Delta
+            | fluree_db_nameservice::GraphSourceType::Api
     )
 }
 
 fn is_iceberg_family_type_str(s: &str) -> bool {
-    matches!(s, "Iceberg" | "R2RML" | "SQL" | "Delta")
+    matches!(s, "Iceberg" | "R2RML" | "SQL" | "Delta" | "API")
 }
 
 #[cfg(test)]

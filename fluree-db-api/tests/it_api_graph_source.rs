@@ -1,0 +1,1535 @@
+//! End to end over an API graph source: a fake HTTP API that records what it is
+//! asked, and the same triples in an ordinary ledger as the oracle for every
+//! answer.
+
+#![cfg(all(feature = "http", feature = "native"))]
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fluree_db_api::{ApiError, ApiSourceCreateConfig, Fluree, FlureeBuilder};
+use fluree_db_http::{ApiMapping, Json};
+use serde_json::{json, Value};
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+const PAY: &str = "https://example.org/pay#";
+const PAYEE: &str = "https://example.org/payee/";
+
+const PAYEES_MAPPING: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "https://example.org/pay#", "xsd": "http://www.w3.org/2001/XMLSchema#"},
+  "subject": SUBJECT,
+  "request": {"get": "/payees/{payeeId}", "headers": {"X-Request-Id": "{new.uuid}"}},
+  "node": {
+    "@from": "$.data",
+    "@id": "https://example.org/payee/{payeeId}",
+    "@type": "ex:Payee",
+    "ex:status": "$.status.code",
+    "ex:enrolledOn": {"@value": "$.enrolled", "@type": "xsd:date", "@format": "MM/dd/yyyy"},
+    "ex:limit": {"@value": "$.limit", "@type": "xsd:decimal"},
+    "ex:tag": "$.tags[*]",
+    "ex:bank": {"@id": "https://example.org/bank/{$.bank}"}
+  }
+}"#;
+
+/// A second request about the same subjects.
+const BALANCES: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "https://example.org/pay#", "xsd": "http://www.w3.org/2001/XMLSchema#"},
+  "subject": SUBJECT,
+  "request": {"get": "/balances/{payeeId}"},
+  "node": {
+    "@id": "https://example.org/payee/{payeeId}",
+    "ex:balance": {"@value": "$.balance", "@type": "xsd:integer"}
+  }
+}"#;
+
+const BANKS: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "https://example.org/pay#"},
+  "subject": "any",
+  "request": {"get": "/banks/{bankId}"},
+  "node": {"@id": "https://example.org/bank/{bankId}", "ex:bankName": "$.name"}
+}"#;
+
+/// What the API holds at `path`; `None` for a 404.
+fn held(path: &str) -> Option<String> {
+    let (kind, id) = path.trim_start_matches('/').split_once('/')?;
+    let n: usize = id.parse().ok()?;
+    match kind {
+        "payees" if n % 12 != 5 => {
+            let status = match n % 12 {
+                7 => String::new(),
+                _ => format!(
+                    r#""status": {{"code": "{}"}},"#,
+                    ["ACTIVE", "PENDING", "CLOSED"][n % 3]
+                ),
+            };
+            let enrolled = match n % 4 {
+                0 => "null".to_string(),
+                _ => format!(r#""{:02}/{:02}/20{:02}""#, n % 12 + 1, n % 28 + 1, n % 24),
+            };
+            let limit = match n % 5 {
+                0 => "null".to_string(),
+                1 => "3000.10".to_string(),
+                m => format!("{}", m * 100),
+            };
+            let tags: Vec<String> = (0..n % 3).map(|t| format!(r#""t{t}""#)).collect();
+            Some(format!(
+                r#"{{"data": {{{status} "enrolled": {enrolled}, "limit": {limit},
+                    "tags": [{}], "bank": "{}", "unmapped": {{"secret": 1}}}}}}"#,
+                tags.join(","),
+                n % 3
+            ))
+        }
+        "balances" if n % 6 != 1 => Some(format!(r#"{{"balance": {}}}"#, n * 7)),
+        "banks" => Some(format!(r#"{{"name": "Bank {n}"}}"#)),
+        _ => None,
+    }
+}
+
+/// The path of each request, and when it began and ended.
+type Calls = Arc<Mutex<Vec<(String, Instant)>>>;
+
+struct Fake {
+    calls: Calls,
+    delay: Duration,
+}
+
+impl Respond for Fake {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let path = request.url.path().to_string();
+        self.calls
+            .lock()
+            .unwrap()
+            .push((path.clone(), Instant::now()));
+        match held(&path) {
+            Some(body) => ResponseTemplate::new(200).set_body_string(body),
+            None => ResponseTemplate::new(404),
+        }
+        .set_delay(self.delay)
+    }
+}
+
+struct World {
+    fluree: Fluree,
+    calls: Calls,
+    server: MockServer,
+}
+
+impl World {
+    /// The paths asked for since the last look, sorted.
+    fn asked(&self) -> Vec<String> {
+        let mut asked: Vec<String> = std::mem::take(&mut *self.calls.lock().unwrap())
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        asked.sort();
+        asked
+    }
+
+    fn source(&self, name: &str, mappings: &[(&str, &str)]) -> ApiSourceCreateConfig {
+        let mut config = ApiSourceCreateConfig::new(name, self.server.uri(), "");
+        config.mappings = mappings
+            .iter()
+            .map(|(name, text)| (name.to_string(), text.to_string()))
+            .collect();
+        config.ledger = Some("payments:main".into());
+        config
+    }
+}
+
+fn with_subject(mapping: &str, subject: &str) -> String {
+    mapping.replace("SUBJECT", subject)
+}
+
+async fn insert(fluree: &Fluree, ledger: &str, turtle: &str) {
+    let created = fluree.create_ledger(ledger).await.expect("ledger");
+    fluree.insert_turtle(created, turtle).await.expect("insert");
+}
+
+fn local(ids: impl Iterator<Item = usize>, label: &str) -> String {
+    ids.map(|id| {
+        let expects = ["ACTIVE", "PENDING", "ACTIVE"][id % 3];
+        format!(
+            "<{PAYEE}{id}> a <{PAY}Payee> ; <{PAY}displayName> \"{label}{id}\" ; \
+             <{PAY}expects> \"{expects}\" ; <{PAY}floor> {}.0 .\n",
+            id % 5 * 100
+        )
+    })
+    .collect()
+}
+
+/// `payments:main` with this many payees, `more:main` with half of them again,
+/// the source `payee-api`, and its triples in `payee-twin:main`.
+async fn world(payees: usize) -> World {
+    world_with(payees, Duration::ZERO).await
+}
+
+async fn world_with(payees: usize, delay: Duration) -> World {
+    let calls = Calls::default();
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(Fake {
+            calls: Arc::clone(&calls),
+            delay,
+        })
+        .mount(&server)
+        .await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    // One the API has never heard of, and one that is no payee.
+    let extra = format!(
+        "<{PAYEE}nobody> a <{PAY}Payee> ; <{PAY}displayName> \"ghost\" ; \
+         <{PAY}expects> \"ACTIVE\" ; <{PAY}floor> 0.0 .\n\
+         <urn:other> <{PAY}displayName> \"other\" .\n"
+    );
+    insert(&fluree, "payments:main", &(local(1..=payees, "n") + &extra)).await;
+    // Namespaces met in another order, so the two ledgers' codes differ.
+    let other = "<http://zzz.org/a> <http://yyy.org/b> <http://xxx.org/c> .\n";
+    let more = local(1..=payees / 2, "more");
+    insert(&fluree, "more:main", &format!("{other}{more}")).await;
+
+    let mut twin = String::new();
+    let mappings = [
+        ("payees", PAYEES_MAPPING),
+        ("balances", BALANCES),
+        ("banks", BANKS),
+    ];
+    for (name, text) in mappings {
+        let mapping = ApiMapping::compile(name, &with_subject(text, "\"any\"")).unwrap();
+        let ids = if name == "banks" { 0..=2 } else { 1..=payees };
+        for id in ids {
+            let iri = mapping
+                .subject_template()
+                .replace("{payeeId}", &id.to_string())
+                .replace("{bankId}", &id.to_string());
+            let values = mapping.values_for(&iri).unwrap();
+            if let Some(text) = held(&format!("/{name}/{id}")) {
+                let response = Json::parse(&text).unwrap();
+                let tables = mapping.read_response(&response, &values).unwrap();
+                for triple in mapping.triples(&tables).unwrap() {
+                    twin += &format!("{triple}\n");
+                }
+            }
+        }
+    }
+    insert(&fluree, "payee-twin:main", &twin).await;
+    let merged = twin + &local(1..=payees, "n");
+    insert(&fluree, "merged:main", &merged).await;
+
+    let world = World {
+        fluree,
+        calls,
+        server,
+    };
+    let shape = r#"{"@type": "ex:Payee"}"#;
+    let texts = mappings.map(|(name, text)| (name, with_subject(text, shape)));
+    let texts: Vec<(&str, &str)> = texts.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    world
+        .fluree
+        .create_api_graph_source(world.source("payee-api", &texts))
+        .await
+        .expect("register");
+    world
+}
+
+fn sparql(from: &str, source: &str, query: &str) -> String {
+    let (select, body) = query.split_once("WHERE").unwrap();
+    format!(
+        "PREFIX ex: <{PAY}> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n\
+         {select} {from} FROM NAMED <{source}> WHERE{}",
+        body.replace("G{", &format!("GRAPH <{source}> {{"))
+    )
+}
+
+/// The rows of an answer, each as text. A ledger drops a decimal's trailing
+/// zeros, which leaves its value the same, so both sides are read without.
+fn rows_of(answer: &Value) -> Vec<String> {
+    let rows = answer["results"]["bindings"].as_array();
+    let rows = rows.unwrap_or_else(|| panic!("not SPARQL JSON: {answer}"));
+    rows.iter()
+        .map(|row| {
+            let mut row = row.clone();
+            for cell in row.as_object_mut().unwrap().values_mut() {
+                let text = cell["value"].as_str().unwrap().to_owned();
+                let number = text.parse::<f64>().is_ok() && text.contains('.');
+                if number {
+                    cell["value"] = json!(text.trim_end_matches('0').trim_end_matches('.'));
+                }
+            }
+            row.to_string()
+        })
+        .collect()
+}
+
+async fn run(fluree: &Fluree, sparql: &str) -> Result<Vec<String>, ApiError> {
+    let answer = fluree
+        .query_from()
+        .sparql(sparql)
+        .execute_formatted()
+        .await?;
+    Ok(rows_of(&answer))
+}
+
+const LOCAL: &str = "?payee ex:displayName ?n .";
+
+struct Shape {
+    name: &'static str,
+    query: String,
+    ordered: bool,
+    /// The paths each payee is asked at.
+    kinds: &'static [&'static str],
+}
+
+fn shapes() -> Vec<Shape> {
+    let of = |name, query: String, kinds| Shape {
+        name,
+        query,
+        ordered: false,
+        kinds,
+    };
+    let all =
+        |name, body: &str, kinds| of(name, format!("SELECT * WHERE {{ {LOCAL} {body} }}"), kinds);
+    let bare = |name, body: &str, kinds| of(name, format!("SELECT * WHERE {{ {body} }}"), kinds);
+    const P: &[&str] = &["payees"];
+    const B: &[&str] = &["balances"];
+    const PB: &[&str] = &["balances", "payees"];
+    let mut shapes =
+        vec![
+        all("join", "G{ ?payee ex:status ?s }", P),
+        all("optional around", "OPTIONAL { G{ ?payee ex:status ?s } }", P),
+        all(
+            "optional around, two properties",
+            "OPTIONAL { G{ ?payee ex:status ?s ; ex:enrolledOn ?d } }",
+            P,
+        ),
+        all(
+            "two mappings",
+            "G{ ?payee ex:status ?s ; ex:balance ?b }",
+            PB,
+        ),
+        all(
+            "two mappings, optional",
+            "OPTIONAL { G{ ?payee ex:status ?s ; ex:balance ?b } }",
+            PB,
+        ),
+        all(
+            "optional inside",
+            "G{ ?payee ex:status ?s OPTIONAL { ?payee ex:balance ?b } }",
+            PB,
+        ),
+        all(
+            "optional in optional",
+            "OPTIONAL { G{ ?payee ex:status ?s OPTIONAL { ?payee ex:limit ?l } } }",
+            P,
+        ),
+        all(
+            "two optionals inside",
+            "OPTIONAL { G{ ?payee a ex:Payee OPTIONAL { ?payee ex:status ?s } \
+             OPTIONAL { ?payee ex:enrolledOn ?d } } }",
+            P,
+        ),
+        all("many values", "G{ ?payee ex:tag ?t }", P),
+        all("many values, optional", "OPTIONAL { G{ ?payee ex:tag ?t } }", P),
+        all("wildcard", "G{ ?payee ?p ?o }", PB),
+        all("wildcard, optional", "OPTIONAL { G{ ?payee ?p ?o } }", PB),
+        all("class", "G{ ?payee a ex:Payee }", P),
+        all("class variable", "G{ ?payee a ?c }", P),
+        all("constant object", "G{ ?payee ex:status \"ACTIVE\" }", P),
+        all(
+            "constant iri object",
+            "G{ ?payee ex:bank <https://example.org/bank/1> }",
+            P,
+        ),
+        all(
+            "filter inside",
+            "G{ ?payee ex:status ?s FILTER(?s != \"ACTIVE\") }",
+            P,
+        ),
+        all(
+            "filter on a decimal",
+            "G{ ?payee ex:limit ?l FILTER(?l > 250.5) }",
+            P,
+        ),
+        all(
+            "filter on a date",
+            "G{ ?payee ex:enrolledOn ?d FILTER(?d < \"2006-01-01\"^^xsd:date) }",
+            P,
+        ),
+        all(
+            "filter beside, in optional",
+            "?payee ex:floor ?f OPTIONAL { G{ ?payee ex:limit ?l } FILTER(?l > ?f) }",
+            P,
+        ),
+        all(
+            "filter on an outer variable",
+            "?payee ex:floor ?f . G{ ?payee ex:limit ?l } FILTER(?l > ?f)",
+            P,
+        ),
+        all(
+            "shared literal",
+            "?payee ex:expects ?s . G{ ?payee ex:status ?s }",
+            P,
+        ),
+        all(
+            "shared literal, optional",
+            "?payee ex:expects ?s OPTIONAL { G{ ?payee ex:status ?s ; ex:enrolledOn ?d } }",
+            P,
+        ),
+        all(
+            "union inside",
+            "G{ { ?payee ex:status ?x } UNION { ?payee ex:balance ?x } }",
+            PB,
+        ),
+        all(
+            "union inside, optional",
+            "OPTIONAL { G{ { ?payee ex:status ?x } UNION { ?payee ex:tag ?x } } }",
+            P,
+        ),
+        all(
+            "exists inside",
+            "G{ ?payee ex:status ?s FILTER EXISTS { ?payee ex:tag ?t } }",
+            P,
+        ),
+        all(
+            "not exists inside",
+            "G{ ?payee ex:status ?s FILTER NOT EXISTS { ?payee ex:balance ?b } }",
+            PB,
+        ),
+        all(
+            "minus inside",
+            "G{ ?payee ex:status ?s MINUS { ?payee ex:enrolledOn ?d } }",
+            P,
+        ),
+        all(
+            "bind inside",
+            "G{ ?payee ex:status ?s BIND(LCASE(?s) AS ?low) }",
+            P,
+        ),
+        all(
+            "values inside",
+            "G{ VALUES ?s { \"ACTIVE\" \"CLOSED\" } ?payee ex:status ?s }",
+            P,
+        ),
+        all(
+            "bound inside",
+            "G{ ?payee a ex:Payee OPTIONAL { ?payee ex:status ?s } FILTER(!BOUND(?s)) }",
+            P,
+        ),
+        all(
+            "two blocks",
+            "G{ ?payee ex:status ?s } G{ ?payee ex:tag ?t }",
+            P,
+        ),
+        all(
+            "two optional blocks",
+            "OPTIONAL { G{ ?payee ex:status ?s } } OPTIONAL { G{ ?payee ex:balance ?b } }",
+            PB,
+        ),
+        all(
+            "union around",
+            "{ G{ ?payee ex:status ?x } } UNION { G{ ?payee ex:balance ?x } }",
+            PB,
+        ),
+        all(
+            "union around, one branch local",
+            "{ G{ ?payee ex:status ?x } } UNION { ?payee ex:floor ?x }",
+            P,
+        ),
+        all(
+            "exists around",
+            "FILTER EXISTS { G{ ?payee ex:status \"ACTIVE\" } }",
+            P,
+        ),
+        all(
+            "not exists around",
+            "FILTER NOT EXISTS { G{ ?payee ex:status ?s } }",
+            P,
+        ),
+        all(
+            "exists reading an outer value",
+            "?payee ex:expects ?e FILTER EXISTS { G{ ?payee ex:status ?s } FILTER(?s = ?e) }",
+            P,
+        ),
+        all(
+            "exists in an expression",
+            "FILTER(?n = \"n1\" || EXISTS { G{ ?payee ex:balance ?b } })",
+            B,
+        ),
+        all(
+            "unmatched optional as a filter",
+            "OPTIONAL { G{ ?payee ex:status ?s } } FILTER(!BOUND(?s))",
+            P,
+        ),
+        all(
+            "minus, bound inside",
+            "MINUS { ?payee ex:displayName ?m . G{ ?payee ex:status \"ACTIVE\" } }",
+            P,
+        ),
+        all(
+            "sub-select, bound inside",
+            "{ SELECT ?payee ?s WHERE { ?payee ex:displayName ?m . G{ ?payee ex:status ?s } } }",
+            P,
+        ),
+        bare(
+            "block written first",
+            "G{ ?payee ex:status ?s } ?payee ex:displayName ?n",
+            P,
+        ),
+        of(
+            "aggregate",
+            format!(
+                "SELECT ?s (COUNT(*) AS ?c) (SUM(?l) AS ?t) WHERE {{ {LOCAL} \
+                 G{{ ?payee ex:status ?s ; ex:limit ?l }} }} GROUP BY ?s"
+            ),
+            P,
+        ),
+        of(
+            "count of an optional",
+            format!(
+                "SELECT (COUNT(?s) AS ?c) (COUNT(*) AS ?r) WHERE {{ {LOCAL} \
+                 OPTIONAL {{ G{{ ?payee ex:status ?s }} }} }}"
+            ),
+            P,
+        ),
+        of(
+            "distinct",
+            format!("SELECT DISTINCT ?s ?t WHERE {{ {LOCAL} G{{ ?payee ex:status ?s ; a ?t }} }}"),
+            P,
+        ),
+        of(
+            "datatype",
+            format!(
+                "SELECT ?n (DATATYPE(?l) AS ?dt) (?l * 2 AS ?tw) WHERE {{ {LOCAL} \
+                 G{{ ?payee ex:limit ?l }} }}"
+            ),
+            P,
+        ),
+    ];
+    shapes.push(Shape {
+        ordered: true,
+        ..of(
+            "ordered by the block",
+            format!(
+                "SELECT ?n ?l WHERE {{ {LOCAL} G{{ ?payee ex:limit ?l }} }} \
+                 ORDER BY DESC(?l) ?n LIMIT 9 OFFSET 2"
+            ),
+            P,
+        )
+    });
+    shapes
+}
+
+/// Every shape, over one ledger and over two, answers as the ledger holding the
+/// API's triples does, and asks about each payee once at each path it needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_shape_answers_as_a_ledger_does() {
+    const PAYEES: usize = 24;
+    let world = world(PAYEES).await;
+    let mut failures = Vec::new();
+    for from in [
+        "FROM <payments:main>",
+        "FROM <payments:main> FROM <more:main>",
+    ] {
+        for shape in shapes() {
+            let twin = sparql(from, "payee-twin:main", &shape.query);
+            let mut want = run(&world.fluree, &twin).await.expect(shape.name);
+            world.asked();
+            let api = sparql(from, "payee-api:main", &shape.query);
+            let mut got = match run(&world.fluree, &api).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    failures.push(format!("{} ({from}): {e}", shape.name));
+                    continue;
+                }
+            };
+            if !shape.ordered {
+                want.sort();
+                got.sort();
+            }
+            if want != got {
+                let show = |rows: &[String]| rows[..rows.len().min(3)].join("\n    ");
+                failures.push(format!(
+                    "{} ({from}): {} rows, a ledger gives {}\n  got {}\n  want {}",
+                    shape.name,
+                    got.len(),
+                    want.len(),
+                    show(&got),
+                    show(&want)
+                ));
+            }
+            let asked = world.asked();
+            let mut expected: Vec<String> = shape
+                .kinds
+                .iter()
+                .flat_map(|kind| {
+                    let ids = (1..=PAYEES).map(|id| id.to_string());
+                    ids.chain(["nobody".into()])
+                        .map(move |id| format!("/{kind}/{id}"))
+                })
+                .collect();
+            expected.sort();
+            if asked != expected {
+                failures.push(format!(
+                    "{} ({from}): {} calls, not {}",
+                    shape.name,
+                    asked.len(),
+                    expected.len()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// One payee, or a few, by number.
+fn payees(ids: &[usize]) -> String {
+    let iris: Vec<String> = ids.iter().map(|id| format!("<{PAYEE}{id}>")).collect();
+    format!("VALUES ?payee {{ {} }}", iris.join(" "))
+}
+
+async fn refused(world: &World, name: &str, query: &str) -> String {
+    let error = run(&world.fluree, query).await.err();
+    let error = error.unwrap_or_else(|| panic!("{name}: not refused"));
+    assert_eq!(error.status_code(), 400, "{name}: {error}");
+    assert_eq!(world.asked(), [""; 0], "{name}: made calls");
+    error.to_string()
+}
+
+/// A query that could run a block without its subjects is refused before any
+/// call, an earlier block of the query that could run included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_may_miss_its_subjects_is_refused_first() {
+    let world = world(6).await;
+    let one = format!("(<{PAYEE}1> 1)");
+    let can_run = format!("{LOCAL} G{{ ?payee ex:status ?s }}");
+    for (name, body, why) in [
+        (
+            "nothing binds it",
+            format!("{LOCAL} G{{ ?x ex:status ?s }}"),
+            "nothing binds ?x",
+        ),
+        (
+            "undef",
+            format!("VALUES (?payee ?k) {{ {one} (UNDEF 2) }} G{{ ?payee ex:status ?s }}"),
+            "?payee is bound on some rows only",
+        ),
+        (
+            "bound in an optional",
+            format!("{LOCAL} OPTIONAL {{ ?payee ex:nothing ?x }} G{{ ?x ex:status ?s }}"),
+            "Move the GRAPH block into the OPTIONAL",
+        ),
+        (
+            "bound in one branch",
+            format!("{{ {LOCAL} }} UNION {{ ?other ex:floor ?f }} G{{ ?payee ex:status ?s }}"),
+            "one branch of a UNION",
+        ),
+        (
+            "each waits for the other",
+            "G{ ?a ex:status ?b } G{ ?b ex:status ?a }".into(),
+            "only another GRAPH block binds ?a",
+        ),
+        (
+            "bound after the optional that reads it",
+            format!("OPTIONAL {{ G{{ ?payee ex:status ?s }} }} {LOCAL}"),
+            "before that OPTIONAL",
+        ),
+        (
+            "minus",
+            format!("{LOCAL} MINUS {{ G{{ ?payee ex:status \"ACTIVE\" }} }}"),
+            "SPARQL evaluates a MINUS on its own",
+        ),
+        (
+            "sub-select",
+            format!("{LOCAL} {{ SELECT ?payee ?s WHERE {{ G{{ ?payee ex:status ?s }} }} }}"),
+            "SPARQL evaluates a sub-SELECT on its own",
+        ),
+        (
+            "in a nested group, after a block that could run",
+            format!("{can_run} OPTIONAL {{ G{{ ?y ex:balance ?b }} }}"),
+            "nothing binds ?y",
+        ),
+        (
+            "in an exists, after a block that could run",
+            format!("{can_run} FILTER NOT EXISTS {{ G{{ ?y ex:balance ?b }} }}"),
+            "nothing binds ?y",
+        ),
+        (
+            "a subject the block itself would find",
+            format!("{LOCAL} G{{ ?payee ex:bank ?bank . ?bank ex:bankName ?name }}"),
+            "nothing binds ?bank",
+        ),
+        (
+            "a sub-select inside",
+            format!("{LOCAL} G{{ {{ SELECT ?payee WHERE {{ ?payee ex:status ?s }} }} }}"),
+            "a sub-SELECT cannot be used inside",
+        ),
+        (
+            "a repeating path inside",
+            format!("{LOCAL} G{{ ?payee ex:bank+ ?s }}"),
+            "a property path that repeats",
+        ),
+    ] {
+        let query = sparql(
+            "FROM <payments:main>",
+            "payee-api:main",
+            &format!("SELECT * WHERE {{ {body} }}"),
+        );
+        let error = refused(&world, name, &query).await;
+        assert!(error.contains(why), "{name}: {error}");
+    }
+
+    let having = format!(
+        "SELECT ?payee (COUNT(*) AS ?c) WHERE {{ {LOCAL} }} GROUP BY ?payee \
+         HAVING(EXISTS {{ G{{ ?payee ex:status ?s }} }})"
+    );
+    let query = sparql("FROM <payments:main>", "payee-api:main", &having);
+    let error = refused(&world, "having", &query).await;
+    assert!(error.contains("use it in the WHERE clause"), "{error}");
+
+    let unnamed = sparql(
+        "FROM <payments:main>",
+        "payee-api:main",
+        &format!("SELECT * WHERE {{ {can_run} }}"),
+    )
+    .replace("FROM NAMED <payee-api:main>", "FROM NAMED <more:main>");
+    let error = refused(&world, "no from named", &unnamed).await;
+    assert!(
+        error.contains("Add it with FROM NAMED <payee-api:main>"),
+        "{error}"
+    );
+
+    let pinned = sparql(
+        "FROM <payments:main>",
+        "payee-api:main",
+        &format!("SELECT * WHERE {{ {can_run} }}"),
+    )
+    .replace(
+        "FROM NAMED <payee-api:main>",
+        "FROM NAMED <payee-api:main@time:2026-01-01T00:00:00Z>",
+    );
+    let error = refused(&world, "pinned", &pinned).await;
+    assert!(error.contains("time-pinned"), "{error}");
+}
+
+/// The rows a second block asks about are those the first one kept, and a
+/// chain of blocks follows an IRI from one API to the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_asks_only_about_the_rows_that_reach_it() {
+    let world = world(24).await;
+    let ask = |body: &str| {
+        let query = format!("SELECT * WHERE {{ {LOCAL} {body} }}");
+        (
+            sparql("FROM <payments:main>", "payee-api:main", &query),
+            sparql("FROM <payments:main>", "payee-twin:main", &query),
+        )
+    };
+    for (body, calls) in [
+        // 24 and one the API does not know, then the 20 with a status.
+        (
+            "G{ ?payee ex:status ?s } OPTIONAL { G{ ?payee ex:balance ?b } }",
+            25 + 20,
+        ),
+        // Three banks between them.
+        (
+            "G{ ?payee ex:bank ?bank } G{ ?bank ex:bankName ?name }",
+            25 + 3,
+        ),
+        // A filter on the subject comes first.
+        ("G{ ?payee ex:status ?s } FILTER(?n = \"n3\")", 1),
+        // Nothing to ask about.
+        ("G{ ?payee ex:status ?s } FILTER(?n = \"none\")", 0),
+        // Something no solution can have.
+        ("G{ ?payee ex:status ?s ; ex:unmapped ?u }", 0),
+    ] {
+        let (api, twin) = ask(body);
+        let (mut got, mut want) = (
+            run(&world.fluree, &api).await.expect(body),
+            run(&world.fluree, &twin).await.expect(body),
+        );
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{body}");
+        assert_eq!(world.asked().len(), calls, "{body}");
+    }
+}
+
+/// More payees than one window holds, each asked about once; and under a
+/// `LIMIT`, only as many as it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_subjects_go_in_windows_and_a_limit_asks_about_few() {
+    const PAYEES: usize = 1_200;
+    let world = world(PAYEES).await;
+    let mut config = world.source(
+        "roomy",
+        &[("payees", &with_subject(PAYEES_MAPPING, "\"any\""))],
+    );
+    config.limits.calls_per_query = 2 * PAYEES;
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    let query =
+        format!("SELECT ?n ?s WHERE {{ {LOCAL} OPTIONAL {{ G{{ ?payee ex:status ?s }} }} }}");
+    let rows = |source: &'static str, query: String| {
+        let text = sparql("FROM <payments:main>", source, &query);
+        let fluree = world.fluree.clone();
+        async move {
+            let mut rows = run(&fluree, &text).await.expect("rows");
+            rows.sort();
+            rows
+        }
+    };
+    let got = rows("roomy:main", query.clone()).await;
+    let asked = world.asked();
+    assert_eq!(asked.len(), PAYEES + 1);
+    let mut once = asked.clone();
+    once.dedup();
+    assert_eq!(once.len(), asked.len(), "each payee once");
+    assert_eq!(got, rows("payee-twin:main", query.clone()).await);
+
+    assert_eq!(
+        rows("roomy:main", format!("{query} LIMIT 5")).await.len(),
+        5
+    );
+    assert_eq!(
+        world.asked().len(),
+        5,
+        "an OPTIONAL needs no more rows than its LIMIT"
+    );
+    let join = format!("SELECT ?n ?s WHERE {{ {LOCAL} G{{ ?payee ex:status ?s }} }} LIMIT 5");
+    assert_eq!(rows("roomy:main", join).await.len(), 5);
+    let asked = world.asked().len();
+    assert!(asked < 60, "a join asks a few more at a time: {asked}");
+
+    // The source registered with the default limit refuses the second window
+    // before it sends any of it.
+    let text = sparql("FROM <payments:main>", "payee-api:main", &query);
+    let error = run(&world.fluree, &text).await.unwrap_err();
+    assert_eq!(error.status_code(), 400, "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("needs at least 1201 requests, over the `calls_per_query` limit of 1000"),
+        "{message}"
+    );
+    assert_eq!(world.asked().len(), 1_000);
+}
+
+/// Calls overlap, up to the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_overlap() {
+    let delay = Duration::from_millis(150);
+    let world = world_with(12, delay).await;
+    for body in [
+        "G{ ?payee ex:status ?s }",
+        "OPTIONAL { G{ ?payee ex:status ?s } }",
+        "FILTER EXISTS { G{ ?payee ex:status ?s } }",
+        "{ G{ ?payee ex:status ?s } } UNION { ?payee ex:floor ?s }",
+    ] {
+        let query = format!("SELECT * WHERE {{ {LOCAL} {body} }}");
+        let query = sparql("FROM <payments:main>", "payee-api:main", &query);
+        world.calls.lock().unwrap().clear();
+        run(&world.fluree, &query).await.expect(body);
+        let calls = std::mem::take(&mut *world.calls.lock().unwrap());
+        assert_eq!(calls.len(), 13, "{body}");
+        let first = calls[0].1;
+        let with_first = calls.iter().filter(|(_, at)| *at < first + delay / 2);
+        assert_eq!(with_first.count(), 8, "{body}: in flight at once");
+    }
+}
+
+/// `GRAPH ?g` ranges over the source as over any named graph, under the same
+/// rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graph_variable_follows_the_same_rule() {
+    let world = world(6).await;
+    let names = "FROM <payments:main> FROM NAMED <more:main>";
+    let run_over = |source: &'static str, body: &str| {
+        let query = sparql(names, source, &format!("SELECT * WHERE {{ {body} }}"));
+        let fluree = world.fluree.clone();
+        async move {
+            let mut rows = run(&fluree, &query).await?;
+            for row in &mut rows {
+                *row = row.replace(source, "SOURCE");
+            }
+            rows.sort();
+            Ok::<_, ApiError>(rows)
+        }
+    };
+    let payee = format!("{PAYEE}2");
+    for (body, calls) in [
+        (format!("{LOCAL} GRAPH ?g {{ ?payee ex:status ?s }}"), 7),
+        (
+            format!("{LOCAL} OPTIONAL {{ GRAPH ?g {{ ?payee ex:status ?s }} }}"),
+            7,
+        ),
+        // Answered by the ledger too, which maps other things about the class.
+        (format!("{LOCAL} GRAPH ?g {{ ?payee a ?c }}"), 7),
+        (
+            format!("VALUES ?g {{ <SOURCE> }} {LOCAL} GRAPH ?g {{ ?payee ex:status ?s }}"),
+            7,
+        ),
+        (
+            format!("VALUES ?g {{ <more:main> }} {LOCAL} GRAPH ?g {{ ?payee ?p ?o }}"),
+            0,
+        ),
+        (format!("GRAPH ?g {{ <{payee}> ?p ?o }}"), 2),
+        // The block's own `?g` has to be the graph, and a status is no graph.
+        (format!("GRAPH ?g {{ <{payee}> ex:status ?g }}"), 1),
+        (
+            format!("VALUES ?g {{ <SOURCE> }} GRAPH ?g {{ <{payee}> ex:status ?g }}"),
+            1,
+        ),
+        (
+            format!("{LOCAL} OPTIONAL {{ GRAPH ?g {{ ?payee ex:status ?g }} }}"),
+            7,
+        ),
+        // Nothing the source maps, so nothing to ask, whoever ?x is.
+        ("GRAPH ?g { ?x ex:displayName ?m }".into(), 0),
+        ("GRAPH ?g { }".into(), 0),
+    ] {
+        let api = body.replace("SOURCE", "payee-api:main");
+        let twin = body.replace("SOURCE", "payee-twin:main");
+        let got = run_over("payee-api:main", &api)
+            .await
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert_eq!(world.asked().len(), calls, "{body}");
+        assert_eq!(
+            got,
+            run_over("payee-twin:main", &twin).await.unwrap(),
+            "{body}"
+        );
+    }
+    let query = sparql(
+        names,
+        "payee-api:main",
+        "SELECT * WHERE { GRAPH ?g { ?x ex:status ?s } }",
+    );
+    let error = refused(&world, "unbound", &query).await;
+    assert!(error.contains("nothing binds ?x"), "{error}");
+
+    // One that is the graph's name is the same `?g`.
+    let from = with_subject(PAYEES_MAPPING, "\"any\"")
+        .replace(r#""@context": {"#, r#""@context": {"self": "named:main", "#)
+        .replace(
+            r#""ex:tag": "$.tags[*]","#,
+            r#""ex:tag": "$.tags[*]", "ex:from": {"@id": "self"},"#,
+        );
+    let config = world.source("named", &[("payees", &from)]);
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    for outer in ["", "VALUES ?g { <named:main> }"] {
+        let query = format!("SELECT ?g WHERE {{ {outer} GRAPH ?g {{ <{payee}> ex:from ?g }} }}");
+        let rows = run(&world.fluree, &sparql(names, "named:main", &query)).await;
+        assert_eq!(
+            rows.unwrap(),
+            [r#"{"g":{"type":"uri","value":"named:main"}}"#],
+            "{outer}"
+        );
+    }
+}
+
+/// A subject is asked about by the key its IRI holds, whatever its script, and
+/// comes back under the same IRI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_keeps_its_letters() {
+    let world = world(1).await;
+    world.server.reset().await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            let path = request.url.path();
+            ResponseTemplate::new(200).set_body_string(format!(
+                r#"{{"data": {{"status": {{"code": "{path}"}}, "bank": "Zürich (1)"}}}}"#
+            ))
+        })
+        .mount(&world.server)
+        .await;
+    let keys = ["José", "東京", "ann@x.com", "A%2FB", "Jos%C3%A9", "a%40b"];
+    let turtle = keys.map(|key| format!("<{PAYEE}{key}> a <{PAY}Payee> .\n"));
+    let bank = "<https://example.org/bank/Zürich%20(1)> <urn:in> \"CH\" .";
+    insert(&world.fluree, "people:main", &(turtle.concat() + bank)).await;
+    let mapping = with_subject(PAYEES_MAPPING, r#"{"@type": "ex:Payee"}"#);
+    let mut config = world.source("people-api", &[("payees", &mapping)]);
+    config.ledger = Some("people:main".into());
+    world.fluree.create_api_graph_source(config).await.unwrap();
+
+    let query = "SELECT ?payee ?s WHERE { ?payee a ex:Payee . \
+                 G{ ?payee ex:status ?s ; ex:bank ?b } ?b <urn:in> \"CH\" }";
+    let query = sparql("FROM <people:main>", "people-api:main", query);
+    let mut rows = run(&world.fluree, &query).await.unwrap();
+    rows.sort();
+    // The last two spell a key as the mapping never would, so no node is theirs.
+    let mut expected = [
+        ("A%2FB", "A%2FB"),
+        ("José", "Jos%C3%A9"),
+        ("ann@x.com", "ann%40x.com"),
+        ("東京", "%E6%9D%B1%E4%BA%AC"),
+    ]
+    .map(|(key, segment)| {
+        json!({
+            "payee": {"type": "uri", "value": format!("{PAYEE}{key}")},
+            "s": {"type": "literal", "value": format!("/payees/{segment}")},
+        })
+        .to_string()
+    });
+    expected.sort();
+    assert_eq!(rows, expected);
+    assert_eq!(world.server.received_requests().await.unwrap().len(), 4);
+}
+
+/// Whether a query that asks about `ids` through `source`, as `opts` says, got
+/// a status for each; and which it asked the API about.
+async fn statuses(
+    world: &World,
+    from: Value,
+    source: &str,
+    ids: &[usize],
+    opts: Value,
+) -> (usize, Vec<String>) {
+    let iris: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"@id": format!("{PAYEE}{id}")}))
+        .collect();
+    let query = json!({
+        "@context": {"ex": PAY},
+        "from": from,
+        "fromNamed": [source],
+        "select": ["?payee", "?s"],
+        "where": [
+            ["values", ["?payee", iris]],
+            ["optional", ["graph", source, {"@id": "?payee", "ex:status": "?s"}]]
+        ],
+        "opts": opts,
+    });
+    let rows = world
+        .fluree
+        .query_from()
+        .jsonld(&query)
+        .execute_formatted()
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{query}"));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), ids.len(), "every row comes out");
+    let found = rows.iter().filter(|row| !row[1].is_null()).count();
+    (found, world.asked())
+}
+
+/// With a `subject` shape, no call is made for an IRI the caller cannot see
+/// matching it in the source's own ledger, as it is now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subject_is_asked_about_only_if_the_caller_sees_it_match() {
+    let world = world(6).await;
+    let api = "payee-api:main";
+    let main = json!("payments:main");
+    let deny = |policy: Value| json!({"policy": [policy], "default-allow": true});
+    let policy = |target: &str, on: String| {
+        json!({
+            "@id": "ex:deny",
+            "@type": "f:AccessPolicy",
+            "f:action": {"@id": "https://ns.flur.ee/db#view"},
+            target: [{"@id": on}],
+            "f:allow": false,
+        })
+    };
+
+    let (found, asked) = statuses(&world, main.clone(), api, &[1, 2], json!({})).await;
+    assert_eq!((found, asked.len()), (2, 2));
+
+    // Not in the ledger.
+    let (found, asked) = statuses(&world, main.clone(), api, &[1, 90], json!({})).await;
+    assert_eq!((found, asked), (1, vec!["/payees/1".to_string()]));
+
+    // In another ledger the query lists, which its caller could have written.
+    insert(
+        &world.fluree,
+        "mine:main",
+        &format!("<{PAYEE}91> a <{PAY}Payee> ."),
+    )
+    .await;
+    let both = json!(["payments:main", "mine:main"]);
+    let (found, asked) = statuses(&world, both, api, &[91], json!({})).await;
+    assert_eq!((found, asked), (0, vec![]));
+
+    // Hidden from this caller, by subject and by the property the shape reads.
+    let hidden = deny(policy("f:onSubject", format!("{PAYEE}1")));
+    let (found, asked) = statuses(&world, main.clone(), api, &[1, 2], hidden).await;
+    assert_eq!((found, asked), (1, vec!["/payees/2".to_string()]));
+    let hidden = deny(policy("f:onClass", format!("{PAY}Payee")));
+    let (found, asked) = statuses(&world, main.clone(), api, &[1, 2], hidden).await;
+    assert_eq!((found, asked), (0, vec![]));
+
+    // Withdrawn since the time the query reads the ledger at.
+    let before = world.fluree.db("payments:main").await.unwrap().t;
+    let ledger = world.fluree.ledger("payments:main").await.unwrap();
+    let withdraw = json!({
+        "@context": {"ex": PAY},
+        "where": {"@id": format!("{PAYEE}2"), "@type": "ex:Payee"},
+        "delete": {"@id": format!("{PAYEE}2"), "@type": "ex:Payee"},
+    });
+    world.fluree.update(ledger, &withdraw).await.unwrap();
+    let then = json!(format!("payments:main@t:{before}"));
+    let (found, asked) = statuses(&world, then, api, &[1, 2], json!({})).await;
+    assert_eq!((found, asked), (1, vec!["/payees/1".to_string()]));
+
+    // Whoever may ask about anything asks about anything.
+    let open = with_subject(PAYEES_MAPPING, "\"any\"");
+    world
+        .fluree
+        .create_api_graph_source(world.source("open", &[("payees", &open)]))
+        .await
+        .unwrap();
+    let (found, asked) = statuses(&world, main, "open:main", &[2, 90], json!({})).await;
+    assert_eq!((found, asked.len()), (2, 2));
+}
+
+/// A shape can ask for values and for a node the subject points at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subject_shape_reads_values_and_nodes() {
+    let world = world(3).await;
+    let ledger = world.fluree.ledger("payments:main").await.unwrap();
+    let turtle = format!(
+        "<{PAYEE}1> <{PAY}account> <http://ex/a1> . <http://ex/a1> <{PAY}open> true .\n\
+         <{PAYEE}2> <{PAY}account> <http://ex/a2> . <http://ex/a2> <{PAY}open> false .\n"
+    );
+    world.fluree.insert_turtle(ledger, &turtle).await.unwrap();
+    for (name, shape, expected) in [
+        (
+            "value",
+            r#"{"ex:expects": "ACTIVE"}"#,
+            vec!["/payees/2", "/payees/3"],
+        ),
+        (
+            "node",
+            r#"{"@type": "ex:Payee", "ex:account": {"ex:open": {"@value": "true", "@type": "http://www.w3.org/2001/XMLSchema#boolean"}}}"#,
+            vec!["/payees/1"],
+        ),
+        (
+            "iri",
+            r#"{"ex:account": {"@id": "http://ex/a2"}}"#,
+            vec!["/payees/2"],
+        ),
+    ] {
+        let mapping = with_subject(PAYEES_MAPPING, shape);
+        world
+            .fluree
+            .create_api_graph_source(world.source(name, &[("payees", &mapping)]))
+            .await
+            .expect(name);
+        let source = format!("{name}:main");
+        let (_, asked) = statuses(
+            &world,
+            json!("payments:main"),
+            &source,
+            &[1, 2, 3],
+            json!({}),
+        )
+        .await;
+        assert_eq!(asked, expected, "{name}");
+    }
+}
+
+/// A ledger dropped and created again under the name is another ledger, and
+/// whoever created it could grant themselves any lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_subject_ledger_suspends_the_source() {
+    let world = world(3).await;
+    insert(
+        &world.fluree,
+        "people:main",
+        &format!("<{PAYEE}1> a <{PAY}Payee> ."),
+    )
+    .await;
+    let mut config = world.source(
+        "people-api",
+        &[(
+            "payees",
+            &with_subject(PAYEES_MAPPING, r#"{"@type": "ex:Payee"}"#),
+        )],
+    );
+    config.ledger = Some("people:main".into());
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    let main = json!("payments:main");
+    let (found, _) = statuses(&world, main, "people-api:main", &[1], json!({})).await;
+    assert_eq!(found, 1);
+
+    world
+        .fluree
+        .drop_ledger("people", fluree_db_api::DropMode::Hard)
+        .await
+        .unwrap();
+    insert(
+        &world.fluree,
+        "people:main",
+        &format!("<{PAYEE}1> a <{PAY}Payee> ."),
+    )
+    .await;
+    let query = sparql(
+        "FROM <payments:main>",
+        "people-api:main",
+        &format!("SELECT * WHERE {{ {LOCAL} G{{ ?payee ex:status ?s }} }}"),
+    );
+    let error = run(&world.fluree, &query).await.unwrap_err();
+    assert_eq!(error.status_code(), 409, "{error}");
+    assert_eq!(world.asked(), [""; 0]);
+}
+
+/// The source's own view policy, from its model ledger: what is hidden is not
+/// shown, and not asked for when nothing else could match.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sources_view_policy_applies() {
+    let world = world(12).await;
+    let created = world.fluree.create_ledger("governance:main").await.unwrap();
+    let rules = json!({
+        "@context": {"ex": PAY, "f": "https://ns.flur.ee/db#"},
+        "@graph": [
+            {"@id": "ex:noLimits", "@type": "f:AccessPolicy", "f:action": {"@id": "f:view"},
+             "f:onProperty": [{"@id": "ex:limit"}], "f:allow": false},
+            {"@id": "ex:rest", "@type": "f:AccessPolicy", "f:action": {"@id": "f:view"}, "f:allow": true}
+        ]
+    });
+    world.fluree.insert(created, &rules).await.unwrap();
+    let mut config = world.source(
+        "governed",
+        &[("payees", &with_subject(PAYEES_MAPPING, "\"any\""))],
+    );
+    world
+        .fluree
+        .create_api_graph_source(ApiSourceCreateConfig {
+            name: "open".into(),
+            ..config.clone()
+        })
+        .await
+        .unwrap();
+    config.model = Some("governance:main".into());
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    let ask = |source: &str, body: &str| {
+        let query = format!("SELECT * WHERE {{ {LOCAL} {body} }}");
+        sparql("FROM <payments:main>", source, &query)
+    };
+    for (body, hidden, calls) in [
+        ("G{ ?payee ?p ?o }", 10, 13),
+        (
+            "G{ ?payee ex:status ?s OPTIONAL { ?payee ex:limit ?l } }",
+            0,
+            13,
+        ),
+        ("OPTIONAL { G{ ?payee ex:limit ?l } }", 0, 0),
+        ("G{ ?payee ex:status ?s ; ex:limit ?l }", 9, 0),
+    ] {
+        let open = run(&world.fluree, &ask("open:main", body)).await.unwrap();
+        world.asked();
+        let governed = run(&world.fluree, &ask("governed:main", body))
+            .await
+            .unwrap();
+        assert_eq!(world.asked().len(), calls, "{body}");
+        assert_eq!(open.len() - governed.len(), hidden, "{body}");
+        for row in governed {
+            assert!(
+                !row.contains("3000.1") && !row.contains("pay#limit"),
+                "{body}: {row}"
+            );
+        }
+    }
+}
+
+/// A failed call fails the query wherever the block is: left out, it would add
+/// rows or change a total.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_call_fails_the_query() {
+    let world = world(3).await;
+    let failing = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(500).set_body_string("stack trace of payee 2"))
+        .mount(&failing)
+        .await;
+    let mut config = world.source(
+        "failing",
+        &[("payees", &with_subject(PAYEES_MAPPING, "\"any\""))],
+    );
+    config.base_url = failing.uri();
+    config.headers.insert("X-Api-Key".into(), "k-secret".into());
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    for query in [
+        format!("SELECT * WHERE {{ {LOCAL} G{{ ?payee ex:status ?s }} }}"),
+        format!("SELECT * WHERE {{ {LOCAL} OPTIONAL {{ G{{ ?payee ex:status ?s }} }} }}"),
+        format!("SELECT * WHERE {{ {LOCAL} FILTER NOT EXISTS {{ G{{ ?payee ex:status ?s }} }} }}"),
+        format!("SELECT * WHERE {{ {LOCAL} MINUS {{ {LOCAL} G{{ ?payee ex:status ?s }} }} }}"),
+        format!("SELECT (COUNT(?s) AS ?c) WHERE {{ {LOCAL} OPTIONAL {{ G{{ ?payee ex:status ?s }} }} }}"),
+        format!("SELECT * WHERE {{ {LOCAL} {{ G{{ ?payee ex:status ?s }} }} UNION {{ ?payee ex:floor ?s }} }}"),
+    ] {
+        let text = sparql("FROM <payments:main>", "failing:main", &query);
+        let error = run(&world.fluree, &text).await.expect_err(&query);
+        assert_eq!(error.status_code(), 502, "{query}: {error}");
+        let message = error.to_string();
+        assert!(message.contains("GET /payees/{payeeId}: the API answered 500"), "{message}");
+        for hidden in ["k-secret", "stack trace", "/payees/1", "/payees/2", "127.0.0.1"] {
+            assert!(!message.contains(hidden), "`{hidden}` in {message}");
+        }
+    }
+}
+
+/// A response is checked where the query reads it, and a fault there names the
+/// place and not the value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_that_does_not_fit_fails_only_who_reads_it() {
+    let world = world(2).await;
+    let server = MockServer::start().await;
+    let body = r#"{"data": {"status": {"code": "ACTIVE"}, "limit": "a lot", "tags": "x"}}"#;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let mut config = world.source(
+        "odd",
+        &[("payees", &with_subject(PAYEES_MAPPING, "\"any\""))],
+    );
+    config.base_url = server.uri();
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    let ask = |property: &str| {
+        let query = format!("SELECT * WHERE {{ {LOCAL} G{{ ?payee ex:{property} ?v }} }}");
+        sparql("FROM <payments:main>", "odd:main", &query)
+    };
+    assert_eq!(run(&world.fluree, &ask("status")).await.unwrap().len(), 3);
+    for (property, place) in [("limit", "$.data.limit"), ("tag", "$.data.tags")] {
+        let error = run(&world.fluree, &ask(property)).await.unwrap_err();
+        assert_eq!(error.status_code(), 502, "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(place) && message.contains("mapping `payees`"),
+            "{message}"
+        );
+        assert!(!message.contains("a lot"), "{message}");
+    }
+
+    let mut config = world.source(
+        "small",
+        &[("payees", &with_subject(PAYEES_MAPPING, "\"any\""))],
+    );
+    config.limits.kept_bytes = 200;
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    let query = format!("SELECT * WHERE {{ {LOCAL} G{{ ?payee ex:status ?v }} }}");
+    let error = run(
+        &world.fluree,
+        &sparql("FROM <payments:main>", "small:main", &query),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("`kept_bytes` limit of 200"),
+        "{error}"
+    );
+}
+
+/// The source as a query's only target, and in JSON-LD.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_source_alone_answers_for_subjects_given_to_it() {
+    let world = world(4).await;
+    let query = format!(
+        "PREFIX ex: <{PAY}> SELECT ?payee ?s FROM <payee-api:main> WHERE {{ {} ?payee ex:status ?s }}",
+        payees(&[1, 2, 5, 90])
+    );
+    assert_eq!(run(&world.fluree, &query).await.unwrap().len(), 2);
+    assert_eq!(
+        world.asked(),
+        ["/payees/1", "/payees/2"],
+        "5 and 90 are not in the ledger"
+    );
+
+    let view = world.fluree.db("payee-api:main").await;
+    let everything = "SELECT * FROM <payee-api:main> WHERE { ?s ?p ?o }";
+    refused(&world, "everything", everything).await;
+    drop(view);
+
+    let json = json!({
+        "@context": {"ex": PAY},
+        "from": "payments:main",
+        "fromNamed": ["payee-api:main"],
+        "select": ["?n", "?s", "?b"],
+        "where": [
+            {"@id": "?payee", "ex:displayName": "?n"},
+            ["union",
+                [["graph", "payee-api:main", {"@id": "?payee", "ex:status": "?s"}]],
+                [["graph", "payee-api:main", {"@id": "?payee", "ex:balance": "?b"}]]],
+            ["not-exists", ["graph", "payee-api:main", {"@id": "?payee", "ex:tag": "t1"}]]
+        ],
+    });
+    let rows = world
+        .fluree
+        .query_from()
+        .jsonld(&json)
+        .execute_formatted()
+        .await
+        .unwrap();
+    // 1 and 4 have a status, 3 too, and 2 has the tag; 1 has no balance.
+    assert_eq!(rows.as_array().unwrap().len(), 5, "{rows}");
+    assert_eq!(world.asked().len(), 5 + 5);
+}
+
+/// Every other way to read a source reads it as a whole, which an API is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_is_never_read_as_a_whole() {
+    let world = world(3).await;
+    let info = world.fluree.ledger_info("payee-api:main").execute().await;
+    let info = info
+        .map(|v| v.to_string())
+        .unwrap_or_else(|e| e.to_string());
+    assert!(!info.contains("k-secret"), "{info}");
+    let materialized = world
+        .fluree
+        .materialize_r2rml_graph_source("payee-api:main", "copy:main", false)
+        .await;
+    assert!(materialized.is_err());
+    assert_eq!(world.asked(), [""; 0]);
+}
+
+/// What registration refuses, and what it stores.
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_refuses_what_no_query_could_use() {
+    let world = world(1).await;
+    let any = with_subject(PAYEES_MAPPING, "\"any\"");
+    let shaped = with_subject(PAYEES_MAPPING, r#"{"@type": "ex:Payee"}"#);
+    let post = r#"{"version": 1, "@context": {"ex": "http://ex/"}, "subject": "any",
+        "request": {"post": "/p", "body": {"id": "{id}"}},
+        "node": {"@id": "http://ex/p/{id}", "ex:a": "$.a"}}"#;
+    // Asked about one subject, it would answer about another, whom the caller
+    // may not see.
+    let another = shaped.replace("payee/{payeeId}", "payee/{payeeId}/{$.bank}");
+    let of = |mappings: &[(&str, &str)], change: &dyn Fn(&mut ApiSourceCreateConfig)| {
+        let mut config = world.source("new", mappings);
+        change(&mut config);
+        let fluree = world.fluree.clone();
+        async move { fluree.create_api_graph_source(config).await }
+    };
+    let keep = |_: &mut ApiSourceCreateConfig| {};
+    for (mappings, change, why) in [
+        (
+            vec![("a", post)],
+            &keep as &dyn Fn(&mut ApiSourceCreateConfig),
+            "its request is a POST",
+        ),
+        (
+            vec![("a", any.as_str()), ("b", any.as_str())],
+            &keep,
+            "each property of a node must come from one mapping",
+        ),
+        (
+            vec![("a", another.as_str())],
+            &keep,
+            "`@id` takes a value from the response",
+        ),
+        (
+            vec![("a", any.as_str())],
+            &|c| {
+                c.headers.insert("x-request-id".into(), "1".into());
+            },
+            "is set by the connection and by mapping `a`",
+        ),
+        (vec![("a", "{}")], &keep, "version"),
+        (vec![], &keep, "at least one mapping"),
+        (
+            vec![("a", shaped.as_str())],
+            &|c| c.ledger = None,
+            "must name the ledger",
+        ),
+        (
+            vec![("a", shaped.as_str())],
+            &|c| c.ledger = Some("none:main".into()),
+            "does not exist",
+        ),
+        (
+            vec![("a", shaped.as_str())],
+            &|c| c.ledger = Some("payee-api:main".into()),
+            "is a graph source",
+        ),
+        (
+            vec![("a", any.as_str())],
+            &|c| c.base_url = "http://169.254.169.254".into(),
+            "metadata",
+        ),
+        (
+            vec![("a", any.as_str())],
+            &|c| c.model = Some("none:main".into()),
+            "not found",
+        ),
+        (
+            vec![("a", any.as_str())],
+            &|c| c.name = "a:b".into(),
+            "may not contain ':'",
+        ),
+    ] {
+        let error = of(&mappings, change).await.expect_err(why).to_string();
+        assert!(error.contains(why), "{why}: {error}");
+    }
+    assert_eq!(world.asked(), [""; 0], "registration asks the API nothing");
+
+    let created = of(&[("payees", &any)], &|c| {
+        c.headers.insert("X-Api-Key".into(), "k-secret".into());
+    })
+    .await
+    .unwrap();
+    assert_eq!(created.graph_source_id, "new:main");
+    assert_eq!(created.mappings.len(), 1);
+    let record = world
+        .fluree
+        .nameservice()
+        .lookup_graph_source("new:main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.source_type.to_type_string(), "f:ApiMapping");
+}
+
+/// A `BIND` binds its variable as far as planning can tell. A row it fails on
+/// is an error when the block runs, before any request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bind_that_fails_is_an_error_before_any_call() {
+    let world = world(3).await;
+    let ask = |bind: &str| {
+        let query =
+            format!("SELECT * WHERE {{ {LOCAL} BIND({bind} AS ?x) G{{ ?x ex:status ?s }} }}");
+        sparql("FROM <payments:main>", "payee-api:main", &query)
+    };
+    let error = refused(&world, "bind", &ask("IRI(?n + 1)")).await;
+    assert!(error.contains("?x is unbound on some row"), "{error}");
+    let bound = ask(&format!("IRI(CONCAT(\"{PAYEE}\", SUBSTR(?n, 2)))"));
+    // "ghost" and "other" give IRIs of no payee.
+    assert_eq!(run(&world.fluree, &bound).await.unwrap().len(), 3);
+    assert_eq!(world.asked().len(), 3);
+}
+
+/// A decimal is the number the API wrote, digit for digit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decimal_keeps_its_digits() {
+    let world = world(1).await;
+    let query = format!(
+        "SELECT ?l WHERE {{ {} G{{ ?payee ex:limit ?l }} }}",
+        payees(&[1])
+    );
+    let query = sparql("FROM <payments:main>", "payee-api:main", &query);
+    let answer = world
+        .fluree
+        .query_from()
+        .sparql(&query)
+        .execute_formatted()
+        .await
+        .unwrap();
+    assert_eq!(answer["results"]["bindings"][0]["l"]["value"], "3000.10");
+}
+
+/// A graph crawl from the source reads the subject it is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subject_can_be_expanded_from_the_source() {
+    let world = world(3).await;
+    let query = json!({
+        "@context": {"ex": PAY},
+        "from": "payee-api:main",
+        "select": {format!("{PAYEE}1"): ["*"]},
+    });
+    let answer = world
+        .fluree
+        .query_from()
+        .jsonld(&query)
+        .execute_formatted()
+        .await
+        .unwrap();
+    assert_eq!(answer[0]["ex:status"], "PENDING", "{answer}");
+    assert_eq!(answer[0]["ex:bank"]["@id"], "https://example.org/bank/1");
+    assert_eq!(world.asked(), ["/balances/1", "/payees/1"]);
+}

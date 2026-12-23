@@ -114,6 +114,13 @@ fn require_iceberg_backed(
              available for Delta graph sources; query it directly instead"
         )));
     }
+    #[cfg(feature = "http")]
+    if record.source_type == GraphSourceType::Api {
+        return Err(QueryError::InvalidQuery(format!(
+            "Graph source '{graph_source_id}' is an API, which answers only about subjects a \
+             query has already found; it cannot be read as a whole or materialized"
+        )));
+    }
     let _ = (record, graph_source_id);
     Ok(())
 }
@@ -279,15 +286,16 @@ fn table_columns(
 pub(crate) const REGISTRATION_PROBE_BUDGET: std::time::Duration =
     std::time::Duration::from_secs(10);
 
-/// The R2RML mapping reference carried by a mapped graph-source record, per
-/// source family. `None` for a non-mapped type, an unparseable config, or a
-/// record registered without a mapping.
-pub(crate) fn mapping_source_of(
-    record: &fluree_db_nameservice::GraphSourceRecord,
-) -> Option<fluree_db_iceberg::config::MappingSource> {
-    mapping_reference(record)
-        .and_then(std::result::Result::ok)
-        .flatten()
+/// The addresses of the mappings a mapped graph-source record refers to: one,
+/// but for an API source, which may have several. Empty for a non-mapped type,
+/// an unparseable config, or a record registered without a mapping.
+pub(crate) fn mapping_sources_of(record: &fluree_db_nameservice::GraphSourceRecord) -> Vec<String> {
+    #[cfg(feature = "http")]
+    if record.source_type == GraphSourceType::Api {
+        return super::api::mapping_cids(record);
+    }
+    let mapping = mapping_reference(record).and_then(std::result::Result::ok);
+    mapping.flatten().map(|m| m.source).into_iter().collect()
 }
 
 /// The mapping a live graph-source record answers queries from: `Ok(None)`
@@ -337,6 +345,8 @@ fn mapping_reference(
         GraphSourceType::Sql => super::sql::mapping_source(record),
         #[cfg(feature = "delta")]
         GraphSourceType::Delta => super::delta::mapping_source(record),
+        #[cfg(feature = "http")]
+        GraphSourceType::Api => super::api::mapping_source(record),
         _ => return None,
     })
 }
@@ -366,6 +376,8 @@ pub(crate) fn policy_config_of(record: &fluree_db_nameservice::GraphSourceRecord
         GraphSourceType::Sql => super::sql::policy_config(record),
         #[cfg(feature = "delta")]
         GraphSourceType::Delta => super::delta::policy_config(record),
+        #[cfg(feature = "http")]
+        GraphSourceType::Api => super::api::policy_config(record),
         _ => SourcePolicy::default(),
     }
 }
@@ -2093,6 +2105,35 @@ pub struct FlureeR2rmlProvider<'a> {
     logical_scans: std::sync::Mutex<
         std::collections::HashMap<(String, String), super::row_filter::LogicalScan>,
     >,
+    /// The record behind each source name this query has looked up, for the
+    /// per-family probes ([`Self::dispatch_record`]).
+    #[cfg(any(feature = "sql", feature = "delta", feature = "http"))]
+    records: PerSource<Option<fluree_db_nameservice::GraphSourceRecord>>,
+    /// The API sources this query has opened, and what it asked them.
+    #[cfg(feature = "http")]
+    api_sources: PerSource<Option<Arc<super::api::ApiSource>>>,
+    #[cfg(feature = "http")]
+    api_session: super::api::ApiSession,
+}
+
+/// What a query decided about each graph source it names.
+#[cfg(any(feature = "sql", feature = "delta", feature = "http"))]
+type PerSource<T> = std::sync::Mutex<std::collections::HashMap<String, T>>;
+
+#[cfg(any(feature = "sql", feature = "delta", feature = "http"))]
+fn recall<T: Clone>(known: &PerSource<T>, id: &str) -> Option<T> {
+    let known = known
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.get(id).cloned()
+}
+
+#[cfg(any(feature = "sql", feature = "delta", feature = "http"))]
+fn remember<T: Clone>(known: &PerSource<T>, id: &str, value: &T) {
+    known
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id.to_string(), value.clone());
 }
 
 /// A [`TableContext`] a provider resolved, when, and under which pin.
@@ -2321,6 +2362,12 @@ impl<'a> FlureeR2rmlProvider<'a> {
             source_times: std::sync::Mutex::new(std::collections::HashMap::new()),
             recent_contexts: std::sync::Mutex::new(std::collections::HashMap::new()),
             logical_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(any(feature = "sql", feature = "delta", feature = "http"))]
+            records: std::sync::Mutex::default(),
+            #[cfg(feature = "http")]
+            api_sources: std::sync::Mutex::default(),
+            #[cfg(feature = "http")]
+            api_session: super::api::ApiSession::default(),
         }
     }
 
@@ -2442,7 +2489,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
     /// source, so it is `Ok(None)` without a lookup. A failed lookup of a
     /// well-formed id still fails the query, so a nameservice outage cannot
     /// quietly send a real source down another plan.
-    #[cfg(any(feature = "sql", feature = "delta"))]
+    #[cfg(any(feature = "sql", feature = "delta", feature = "http"))]
     async fn dispatch_record(
         &self,
         graph_source_id: &str,
@@ -2450,12 +2497,41 @@ impl<'a> FlureeR2rmlProvider<'a> {
         let Ok(id) = fluree_db_core::LedgerId::parse(graph_source_id) else {
             return Ok(None);
         };
-        self.fluree
+        if let Some(record) = recall(&self.records, id.as_str()) {
+            return Ok(record);
+        }
+        let record = self
+            .fluree
             .nameservice()
             .lookup_graph_source(&id)
             .await
             .map(|record| record.filter(|record| !record.retracted))
-            .map_err(|e| QueryError::Nameservice(e.to_string()))
+            .map_err(|e| QueryError::Nameservice(e.to_string()))?;
+        remember(&self.records, id.as_str(), &record);
+        Ok(record)
+    }
+
+    /// The API source behind `graph_source_id`, or `None` for any other
+    /// family. Decided once per query, like [`Self::sql_source`].
+    #[cfg(feature = "http")]
+    async fn api_source(
+        &self,
+        graph_source_id: &str,
+    ) -> QueryResult<Option<Arc<super::api::ApiSource>>> {
+        if let Some(decision) = recall(&self.api_sources, graph_source_id) {
+            return Ok(decision);
+        }
+        let decision = match self.dispatch_record(graph_source_id).await? {
+            Some(record) if record.source_type == GraphSourceType::Api => {
+                super::refuse_unservable(&record)?;
+                Some(Arc::new(
+                    super::api::ApiSource::open(self.fluree, record).await?,
+                ))
+            }
+            _ => None,
+        };
+        remember(&self.api_sources, graph_source_id, &decision);
+        Ok(decision)
     }
 
     /// The SQL source behind `graph_source_id`, or `None` when it is
@@ -3548,6 +3624,15 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
             )));
         }
 
+        #[cfg(feature = "http")]
+        if record.source_type == GraphSourceType::Api {
+            let source = self.api_source(graph_source_id).await?;
+            let source = source.ok_or_else(|| {
+                QueryError::InvalidQuery(format!("Graph source '{graph_source_id}' not found"))
+            })?;
+            return Ok(Arc::clone(&source.mappings.compiled));
+        }
+
         let mapping_config = served_mapping_of(&record)?.ok_or_else(|| {
             QueryError::InvalidQuery(format!(
                 "Graph source '{}' is not an R2RML graph source (type: {:?})",
@@ -3693,6 +3778,15 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         Ok(compiled)
     }
 
+    #[cfg(feature = "http")]
+    async fn lookup_source(
+        &self,
+        graph_source_id: &str,
+    ) -> QueryResult<Option<Arc<fluree_db_query::lookup::LookupDescription>>> {
+        let source = self.api_source(graph_source_id).await?;
+        Ok(source.map(|source| Arc::new(source.describe())))
+    }
+
     /// Report the per-table build watermark from this provider's catalog session
     /// (DEC-003). Every scan of a table this build touches records its pinned
     /// snapshot into `self.session` (see `scan_table_inner`); this surfaces those
@@ -3835,6 +3929,27 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
     /// `record_count` sum only if [`sound_manifest_row_count`] proves it equals a
     /// full scan: no delete manifests, and every `non_null_col` provably zero-null.
     /// Otherwise `Ok(None)` and the caller falls back to the scan.
+    #[cfg(feature = "http")]
+    async fn lookup(
+        &self,
+        graph_source_id: &str,
+        reads: Vec<fluree_db_query::r2rml::LookupRead>,
+        memory: &QueryCancellation,
+    ) -> QueryResult<std::collections::HashMap<String, Vec<fluree_db_tabular::ColumnBatch>>> {
+        let source = self.api_source(graph_source_id).await?.ok_or_else(|| {
+            QueryError::Internal(format!("graph source '{graph_source_id}' is not an API"))
+        })?;
+        source
+            .lookup(self.fluree, &self.api_session, reads, memory)
+            .await
+    }
+
+    #[cfg(feature = "http")]
+    fn set_caller(&self, graph_source_id: &str, caller: Arc<dyn std::any::Any + Send + Sync>) {
+        self.api_session
+            .set_caller(graph_source_id.to_string(), caller);
+    }
+
     async fn pushdown_capabilities(
         &self,
         graph_source_id: &str,
@@ -5516,6 +5631,10 @@ impl FlureeR2rmlProvider<'_> {
         // `SourceTime` pin instead, and `select_snapshot` resolves it for BOTH this
         // scan and `table_row_count_inner`, so a COUNT and a scan in one query
         // read the same snapshot.
+        #[cfg(feature = "http")]
+        if let Some(api) = self.api_source(graph_source_id).await? {
+            return Err(api.no_scan());
+        }
         #[cfg(feature = "sql")]
         if let Some(sql) = self.sql_source(graph_source_id).await? {
             self.refuse_pin_on_sql_source(graph_source_id)?;

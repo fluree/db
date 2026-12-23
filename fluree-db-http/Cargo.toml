@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "JSON-over-HTTP graph source mappings for Fluree DB"
 
+[features]
+# The connection to a live API: its configuration, credentials and requests.
+client = ["dep:fluree-db-iceberg", "dep:reqwest", "dep:tokio", "dep:tracing"]
+
 [dependencies]
 # The ledger's own rules for what a datatype's text may be, and for IRIs.
 fluree-db-core = { path = "../fluree-db-core", default-features = false }
@@ -23,10 +27,25 @@ serde.workspace = true
 # float.
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+# `ConfigValue`, `AuthConfig` and the outbound guard are shared with the other
+# graph sources. The base crate (no `aws` feature) is HTTP + serde only.
+fluree-db-iceberg = { path = "../fluree-db-iceberg", default-features = false, optional = true }
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+wiremock = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 regex = "1"
 serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "client"
+path = "tests/client.rs"
+required-features = ["client"]

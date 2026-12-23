@@ -1,6 +1,9 @@
-//! `fluree api` — check mappings from JSON APIs to RDF.
+//! `fluree api` — mappings from JSON APIs to RDF, and the graph sources over
+//! them.
 //!
-//! These read files only: no project, no ledger, and no call is made.
+//! `test` and `schema` read files only: no project, no ledger, and no call is
+//! made. `list`, `info` and `drop` share the mapped-source implementations in
+//! [`super::iceberg`].
 
 use std::fmt::Write;
 use std::path::Path;
@@ -9,15 +12,171 @@ use fluree_db_http::{
     ApiMapping, HttpSourceError, InputSource, Json, SubjectRule, Values, MAPPING_SCHEMA,
 };
 
-use crate::cli::{ApiAction, ApiTestArgs};
+use crate::cli::{ApiAction, ApiMapArgs, ApiTestArgs};
 use crate::error::{CliError, CliResult};
+use fluree_db_api::server_defaults::FlureeDir;
 
-pub fn run(action: ApiAction) -> CliResult<()> {
+pub async fn run(action: ApiAction, config_path: Option<&Path>) -> CliResult<()> {
+    let dirs = || crate::config::require_fluree_dir(config_path);
     match action {
         ApiAction::Test(args) => print!("{}", test(&args)?),
         ApiAction::Schema => print!("{MAPPING_SCHEMA}"),
+        ApiAction::Map(args) => map(&args, &dirs()?).await?,
+        ApiAction::List { remote } => {
+            super::iceberg::run_iceberg_list(&dirs()?, remote.as_deref()).await?;
+        }
+        ApiAction::Info { name, remote } => {
+            super::iceberg::run_iceberg_info(&name, &dirs()?, remote.as_deref()).await?;
+        }
+        ApiAction::Drop {
+            name,
+            force,
+            remote,
+        } => {
+            super::iceberg::run_iceberg_drop(&name, force, &dirs()?, remote.as_deref()).await?;
+        }
     }
     Ok(())
+}
+
+async fn map(args: &ApiMapArgs, dirs: &FlureeDir) -> CliResult<()> {
+    let body = map_request(args)?;
+    let created = if let Some(remote) = args.remote.as_deref() {
+        let client = crate::context::build_remote_client(remote, dirs).await?;
+        let result = client.api_map(&body).await;
+        crate::context::persist_refreshed_tokens(&client, remote, dirs).await;
+        result.map_err(|e| {
+            CliError::from(e).context(format!("failed to map API graph source on '{remote}'"))
+        })?
+    } else if let Some(client) = crate::context::local_server_client(dirs) {
+        client
+            .api_map(&body)
+            .await
+            .map_err(|e| CliError::from(e).context("failed to map API graph source"))?
+    } else {
+        map_here(&body, dirs).await?
+    };
+    let text = |key: &str| created[key].as_str().unwrap_or("-").to_owned();
+    println!("Mapped API as graph source '{}'", text("graph_source_id"));
+    println!("  Base URL:    {}", text("base_url"));
+    for mapping in created["mappings"].as_array().into_iter().flatten() {
+        println!(
+            "  Mapping:     {} ({})",
+            mapping["name"].as_str().unwrap_or("-"),
+            mapping["source"].as_str().unwrap_or("-")
+        );
+    }
+    if created["ledger"].is_string() {
+        println!("  Ledger:      {}", text("ledger"));
+    }
+    super::iceberg::print_model_warnings(&super::iceberg::model_warnings_of(&created));
+    Ok(())
+}
+
+/// The `api/map` body, for a server or for this process.
+#[cfg(feature = "http")]
+fn map_request(args: &ApiMapArgs) -> CliResult<serde_json::Value> {
+    use super::source_auth::usage;
+    use fluree_db_api::IcebergAuthConfig;
+
+    let mut mappings = serde_json::Map::new();
+    for path in &args.mapping {
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        let name = name.unwrap_or_default();
+        if mappings.contains_key(&name) {
+            return Err(CliError::Usage(format!(
+                "two --mapping files are named '{name}'; rename one"
+            )));
+        }
+        mappings.insert(name, read(path)?.into());
+    }
+    let mut headers = serde_json::Map::new();
+    let mut add = |flag: &str, given: &str, value: &dyn Fn(&str) -> serde_json::Value| {
+        let (name, rest) = given
+            .split_once('=')
+            .ok_or_else(|| CliError::Usage(format!("{flag} expects NAME=…, got '{given}'")))?;
+        match headers.insert(name.trim().to_owned(), value(rest)) {
+            None => Ok(()),
+            Some(_) => Err(CliError::Usage(format!(
+                "the header '{name}' is given twice"
+            ))),
+        }
+    };
+    for given in &args.header {
+        add("--header", given, &|value| value.into())?;
+    }
+    for given in &args.header_env {
+        add(
+            "--header-env",
+            given,
+            &|var| serde_json::json!({ "env_var": var }),
+        )?;
+    }
+    let mut limits = serde_json::Map::new();
+    for given in &args.limit {
+        let limit = given.split_once('=');
+        let limit = limit.and_then(|(name, n)| Some((name, n.parse::<u64>().ok()?)));
+        let (name, n) = limit.ok_or_else(|| {
+            CliError::Usage(format!("--limit expects NAME=NUMBER, got '{given}'"))
+        })?;
+        let known = serde_json::to_value(fluree_db_http::Limits::default());
+        if known.is_ok_and(|known| known.get(name).is_none()) {
+            return Err(CliError::Usage(format!("there is no limit named '{name}'")));
+        }
+        limits.insert(name.to_owned(), n.into());
+    }
+    let auth = args
+        .auth
+        .fields(None)?
+        .into_auth(fluree_db_api::AuthProfile::Catalog)
+        .map_err(usage)?;
+
+    let mut body = serde_json::json!({
+        "name": args.name,
+        "base_url": args.base_url,
+        "mappings": mappings,
+        "headers": headers,
+        "limits": limits,
+    });
+    if auth != IcebergAuthConfig::None {
+        body["auth"] = serde_json::to_value(auth).map_err(|e| CliError::Input(e.to_string()))?;
+    }
+    for (key, value) in [
+        ("branch", &args.branch),
+        ("ledger", &args.ledger),
+        ("model", &args.model),
+    ] {
+        if let Some(value) = value {
+            body[key] = value.clone().into();
+        }
+    }
+    if let Some(allow) = args.default_allow {
+        body["default_allow"] = allow.into();
+    }
+    Ok(body)
+}
+
+#[cfg(feature = "http")]
+async fn map_here(body: &serde_json::Value, dirs: &FlureeDir) -> CliResult<serde_json::Value> {
+    let request: fluree_db_api::ApiMapRequest =
+        serde_json::from_str(&body.to_string()).map_err(|e| CliError::Input(e.to_string()))?;
+    // The CLI names variables of its own process; it has no secret resolver.
+    let config = request.into_config(&fluree_db_api::SecretRules::local(false))?;
+    let fluree = crate::context::build_fluree(dirs).await?;
+    let created = fluree.create_api_graph_source(config).await?;
+    serde_json::to_value(created).map_err(|e| CliError::Input(e.to_string()))
+}
+
+#[cfg(not(feature = "http"))]
+fn map_request(_args: &ApiMapArgs) -> CliResult<serde_json::Value> {
+    Err(CliError::Usage(
+        "API graph source support not compiled. Rebuild with `--features http`.".into(),
+    ))
+}
+
+#[cfg(not(feature = "http"))]
+async fn map_here(_body: &serde_json::Value, _dirs: &FlureeDir) -> CliResult<serde_json::Value> {
+    unreachable!("map_request refused first")
 }
 
 fn read(path: &Path) -> CliResult<String> {
@@ -38,13 +197,7 @@ fn test(args: &ApiTestArgs) -> CliResult<String> {
     let mut out = describe(&mapping);
 
     let mut values = given_values(&mapping, &args.input)?;
-    for (name, value) in [
-        ("new.uuid", uuid::Uuid::new_v4().to_string()),
-        (
-            "new.now",
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        ),
-    ] {
+    for (name, value) in Values::generated() {
         if !values.contains(name) {
             values.insert(name, value);
         }

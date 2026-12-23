@@ -214,10 +214,13 @@ pub struct PrepareConfig<'a> {
     /// graph. Read for the lists its graphs hold ([`crate::list_view`]).
     pub dataset: Option<&'a DataSet<'a>>,
     /// The reader execution resolves graph sources through, when it has one.
-    /// Preparing reads nothing through it: datalog reasoning asks it only to
-    /// say, when it refuses a rule body that names a graph its rules cannot
-    /// read, that the name is a graph source.
+    /// Preparing reads no data through it. It asks which of the graph sources
+    /// a query names answer only by lookup ([`crate::lookup::tag_query`]), and
+    /// datalog reasoning asks it, when it refuses a rule body that names a
+    /// graph its rules cannot read, whether the name is a graph source.
     pub graph_sources: Option<&'a dyn crate::r2rml::R2rmlProvider>,
+    /// What `db` reads, for a query that names no dataset.
+    pub target: crate::dataset::MemberKind,
 }
 
 impl<'a> PrepareConfig<'a> {
@@ -235,6 +238,7 @@ impl<'a> PrepareConfig<'a> {
             request: QueryRequest::default(),
             dataset: None,
             graph_sources: None,
+            target: crate::dataset::MemberKind::Unclassified,
         }
     }
 
@@ -254,6 +258,7 @@ impl<'a> PrepareConfig<'a> {
             request: QueryRequest::default(),
             dataset: None,
             graph_sources: None,
+            target: crate::dataset::MemberKind::Unclassified,
         }
     }
 
@@ -271,6 +276,7 @@ impl<'a> PrepareConfig<'a> {
             request: QueryRequest::default(),
             dataset: None,
             graph_sources: None,
+            target: crate::dataset::MemberKind::Unclassified,
         }
     }
 
@@ -284,6 +290,12 @@ impl<'a> PrepareConfig<'a> {
     /// [`Self::graph_sources`]).
     pub fn with_graph_sources(mut self, provider: &'a dyn crate::r2rml::R2rmlProvider) -> Self {
         self.graph_sources = Some(provider);
+        self
+    }
+
+    /// The query reads `db`, a graph of this kind (see [`Self::target`]).
+    pub fn with_target(mut self, target: crate::dataset::MemberKind) -> Self {
+        self.target = target;
         self
     }
 
@@ -743,6 +755,18 @@ pub async fn prepare_execution_with_config(
             }
             rewritten
         };
+        // Blocks over sources that answer only by lookup, and the refusal of a
+        // query that could run one without its subjects. Before planning, so
+        // it comes before any request.
+        let mut rewritten_query = rewritten_query;
+        crate::lookup::tag_query(
+            &mut rewritten_query,
+            db.snapshot,
+            config.target,
+            config.dataset,
+            config.graph_sources,
+        )
+        .await?;
 
         // ---- plan: build operator tree from rewritten query ----
         // Planning context is computed at the dataset/view layer before

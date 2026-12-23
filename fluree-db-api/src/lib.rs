@@ -346,6 +346,9 @@ pub use graph_source::{
 #[cfg(feature = "sql")]
 pub use graph_source::{SqlCheckResult, SqlCreateConfig, SqlCreateResult};
 
+#[cfg(feature = "http")]
+pub use graph_source::{ApiMapRequest, ApiSourceCreateConfig, ApiSourceCreateResult};
+
 /// A REST catalog's (or SQL endpoint's) auth, in its stored shape.
 #[cfg(feature = "iceberg")]
 pub use fluree_db_iceberg::auth::AuthConfig as IcebergAuthConfig;

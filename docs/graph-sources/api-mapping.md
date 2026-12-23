@@ -4,8 +4,9 @@ An API mapping describes one kind of request to a JSON API and the RDF its
 response holds. It is a JSON file. `fluree api test` checks one and shows what
 it does with a saved response; see [`fluree api`](../cli/api.md).
 
-> This release checks mappings. It does not yet register an API as a graph
-> source, so a mapping cannot be queried.
+To query through one, register it as an [API source](api.md). A source does not
+yet accept everything this format can say: see
+[what works today](api.md#what-a-mapping-can-use-today).
 
 ## An example
 
@@ -149,7 +150,8 @@ Values are escaped for the place they go in. A path segment that a value would
 leave empty, or turn into `.` or `..`, is refused, since it would ask for
 something else. In the path itself, a character that a URL's path cannot hold
 is percent-encoded, such as `%20`. A mapping cannot set `Authorization`, `Cookie` or the headers
-that describe the message: credentials belong to the connection.
+that describe the message: credentials belong to the connection. `Accept` is
+`application/json` unless the mapping or the connection sets it.
 
 ## `node`
 
@@ -186,6 +188,26 @@ An input in an `@id` must be readable back from the IRI. Each placeholder must
 end the IRI, or be followed by a character that a value always escapes, such as
 `/`: `payee/{a}/{b}` works, and `payee/{a}-{b}` does not.
 
+#### How a value is written in an IRI
+
+A value keeps its letters and digits, whatever their script, and the punctuation
+that a path segment can hold: `- . _ ~ ! $ & ' ( ) * + , ; = : @`. Everything
+else is percent-encoded, including white space and invisible characters.
+
+| Value | In the node's IRI | In the request's path |
+|---|---|---|
+| `José` | `José` | `Jos%C3%A9` |
+| `ann@x.com` | `ann@x.com` | `ann%40x.com` |
+| `A/B` | `A%2FB` | `A%2FB` |
+
+The ledger's IRI for a subject must be written the same way. `payee/José` and
+`payee/Jos%C3%A9` are two IRIs, and only the first is one this mapping makes. The
+second gets no request and no values.
+
+SQL and Iceberg sources [percent-encode every character outside
+ASCII](r2rml.md#bound-subject-key-pushdown), so a key with such a letter has
+another IRI there. All other keys are written alike.
+
 ### Values
 
 | Key | Meaning |
@@ -217,7 +239,7 @@ end the IRI, or be followed by a character that a value always escapes, such as
 |---|---|
 | A missing or `null` value | No triple |
 | A missing or `null` value in a node's `@id` | No node |
-| `null` where the root `@from` points | No nodes |
+| `null` where the root `@from` points, or a position past the end of a list, as in `$.data[0]` of `[]` | No nodes |
 | Nothing where the root `@from` points | An error |
 | An array where the path has no `[*]`, or an object where a value was expected | An error |
 | `[]`, `false`, `""` or `0` where one node's object was expected | An error, since the node would otherwise be there |

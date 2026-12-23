@@ -442,6 +442,7 @@ fn kind(source_type: &GraphSourceType) -> String {
         GraphSourceType::R2rml | GraphSourceType::Iceberg => "iceberg".into(),
         GraphSourceType::Sql => "sql".into(),
         GraphSourceType::Delta => "delta".into(),
+        GraphSourceType::Api => "api".into(),
         GraphSourceType::Bm25 => "bm25".into(),
         GraphSourceType::Vector => "vector".into(),
         GraphSourceType::Geo => "geo".into(),
