@@ -2705,18 +2705,17 @@ pub struct BackupRepoArgs {
 
     /// Key everything in the repository is encrypted under: 32 bytes in
     /// base64, as `fluree encryption generate-key` prints. Give the same
-    /// one to every command
-    #[arg(
-        long,
-        value_name = "KEY",
-        env = "FLUREE_BACKUP_KEY",
-        hide_env_values = true
-    )]
+    /// one to every command, here or in FLUREE_BACKUP_KEY
+    #[arg(long, value_name = "KEY")]
     pub repo_key: Option<String>,
 
     /// The repository as a connection config (JSON-LD), in place of --repo
     /// and --repo-key: for a set of keys, or other S3 settings
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["repo", "repo_endpoint"])]
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["repo", "repo_endpoint", "repo_key"]
+    )]
     pub repo_config: Option<PathBuf>,
 }
 

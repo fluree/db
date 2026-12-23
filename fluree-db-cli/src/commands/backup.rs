@@ -346,6 +346,14 @@ fn print_restore(report: &RestoreReport) {
             "!".yellow()
         ),
     }
+    if report.erased_since {
+        println!(
+            "  {} an earlier run had installed this restore, and the repository has learned of \
+             permanent erasures since. They are not applied: erase the data again in the \
+             restored cluster",
+            "!".yellow()
+        );
+    }
     for again in &report.current_again {
         println!(
             "  {} {}: {} value(s) removed after this checkpoint are current again; remove \
@@ -438,16 +446,42 @@ fn location(repo: &BackupRepoArgs) -> String {
     }
 }
 
+/// Holds the repository's key when `--repo-key` does not. Read here and not
+/// by the argument parser, which would take it for the option and refuse it
+/// beside `--repo-config`: a config can name this variable itself.
+const REPO_KEY_VAR: &str = "FLUREE_BACKUP_KEY";
+
+fn repo_key_var() -> CliResult<Option<String>> {
+    match std::env::var(REPO_KEY_VAR) {
+        Ok(key) => Ok(Some(key)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        // The error itself prints the value.
+        Err(std::env::VarError::NotUnicode(_)) => Err(CliError::Usage(format!(
+            "{REPO_KEY_VAR} is not valid UTF-8"
+        ))),
+    }
+}
+
 async fn repo_store(repo: &BackupRepoArgs) -> CliResult<Arc<dyn ObjectStore>> {
+    let key = repo_key_var()?;
     if let Some(config) = &repo.repo_config {
-        return config_store(config, Access::Write).await;
+        let store = config_store(config, Access::Write).await?;
+        if key.is_some() && !store.encrypted() {
+            return Err(CliError::Usage(format!(
+                "{REPO_KEY_VAR} is set, but {} gives the repository no key: name one in it, \
+                 or unset the variable",
+                config.display()
+            )));
+        }
+        return Ok(store);
     }
     let Some(at) = &repo.repo else {
         return Err(CliError::Usage(
             "give the repository with --repo or --repo-config".to_string(),
         ));
     };
-    open::location_store(at, repo.repo_endpoint.as_deref(), repo.repo_key.as_deref())
+    let key = repo.repo_key.as_ref().or(key.as_ref());
+    open::location_store(at, repo.repo_endpoint.as_deref(), key.map(String::as_str))
         .await
         .map_err(|e| backup_err(e).context(format!("repository {at}")))
 }

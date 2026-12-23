@@ -93,6 +93,7 @@ A [permanent erasure](../transactions/permanent-erasure.md) destroys data in the
 
 What to know:
 
+- **A restore needs every record of them.** If the repository has lost one, or holds a damaged one, the restore stops before it writes anything, because it would bring back what was erased. The message names the file. Run `fluree backup sync-erasures` against the cluster to replace it. If the file is damaged rather than gone, delete it first.
 - **The last sync is the limit.** If the cluster is lost after an erasure and before the next sync, the repository never learns of the erasure, and a restore brings the data back. The restore reports the time of the last sync, and `fluree backup list` shows it.
 - **Until the cluster purges an erasure, runs leave out the affected indexes.** The run reports each one, and the first run after the purge copies it.
 - **An erasure covers the commits its request named.** A branch or ledger that was deleted before the request, and that an older checkpoint still holds, was not part of it. If such a copy may hold the data, shorten how long checkpoints are kept with `fluree backup policy`.
@@ -106,7 +107,7 @@ What to know:
 | `--repo <LOCATION>` | The repository: a folder, or `s3://bucket/prefix`. |
 | `--repo-endpoint <URL>` | Endpoint of an S3-compatible service that holds the repository. |
 | `--repo-key <KEY>` | Key the repository is encrypted under: 32 bytes in base64. Also read from `FLUREE_BACKUP_KEY`. See [Encryption](#encryption). |
-| `--repo-config <PATH>` | The repository as a connection config (JSON-LD), in place of `--repo` and `--repo-key`. For a set of keys, or S3 settings the other options do not cover. |
+| `--repo-config <PATH>` | The repository as a connection config (JSON-LD), in place of `--repo`, `--repo-endpoint` and `--repo-key`. For a set of keys, or S3 settings the other options do not cover. The config gives the keys: if it gives none while `FLUREE_BACKUP_KEY` is set, the command stops rather than ignore the key. |
 | `--storage-path <DIR>` | The cluster's store, as the nodes' `--storage-path`. |
 | `--connection-config <PATH>` | The nodes' connection config (JSON-LD), for S3 or encrypted storage. Use this or `--storage-path`. |
 | `--cluster <URL>` | Admin URL of a cluster member (e.g. `http://node-1-private:9090`). Repeat it for each member; the leader answers. |
@@ -255,7 +256,7 @@ Here `--storage-path` or `--connection-config` names the **new** cluster's store
 
 The restore copies the checkpoint's objects into the new store, then installs the checkpoint through the leader. Ledgers and branches appear all at once, at their heads as of the checkpoint.
 
-A restore refuses a store that already holds data. If it stops partway, run the same command again: it resumes in the store it started, and once installed it reports the same result.
+A restore refuses a store that already holds data. If it stops partway, run the same command again: it resumes in the store it started. If the cluster had already installed the restore, for example because only its answer was lost, the new run changes nothing in the store and reports what the first one did. It then also says whether the repository has learned of permanent erasures in between, which the restored cluster still needs.
 
 The report lists what needs attention afterwards:
 
