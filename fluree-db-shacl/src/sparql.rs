@@ -983,6 +983,7 @@ mod tests {
                     cause: "c".into(),
                 },
             ];
+            QueryError::GraphSourceCall(_) => true, [QueryError::GraphSourceCall(s())];
             QueryError::R2rml(_) => true, [
                 QueryError::R2rml(fluree_db_r2rml::R2rmlError::Parse(s())),
             ];
@@ -1009,6 +1010,13 @@ mod tests {
                 QueryError::UngroupedRead(fluree_db_query::ir::UngroupedRead {
                     var: fluree_db_query::VarId(0),
                     stage: fluree_db_query::ir::ReadStage::UnboundAggregateInput,
+                }),
+            ];
+            QueryError::LookupInput(_) => false, [
+                QueryError::LookupInput(fluree_db_query::lookup::LookupRefusal {
+                    var: fluree_db_query::VarId(0),
+                    graph_source_id: s().into(),
+                    missing: fluree_db_query::lookup::Missing::Unbound,
                 }),
             ];
             QueryError::VariableNotFound(_) => false, [QueryError::VariableNotFound(s())];
