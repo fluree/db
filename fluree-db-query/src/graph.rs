@@ -156,7 +156,6 @@ pub struct GraphOperator {
     stream: Option<InnerStream>,
 }
 
-/// One queued inner execution: a parent row's subplan in one graph.
 /// Variables `patterns` binds in every solution: `self_produced_vars`, plus
 /// UNDEF-free VALUES, UNION variables bound by all branches and nested GRAPH
 /// bodies. A variable an earlier OPTIONAL or MINUS reads before anything here
@@ -202,6 +201,7 @@ fn certain_vars(patterns: &[Pattern]) -> HashSet<VarId> {
 /// Row-number column that ties a batched block's solutions to their parent row.
 const PARENT_ROW: VarId = VarId(u16::MAX);
 
+/// One queued inner execution: a parent row's subplan in one graph.
 struct GraphWork {
     row_idx: usize,
     graph_iri: Arc<str>,
@@ -886,11 +886,14 @@ impl GraphOperator {
                         Some(col) if i >= parent_len || reconciled => {
                             crossing.leave_column(col, None)?
                         }
-                        _ if i < parent_len => owners
+                        // As in `leave_batch`: the inner column carries the
+                        // seeded value, or what the block bound over an UNDEF.
+                        Some(col) => col.to_vec(),
+                        None if i < parent_len => owners
                             .iter()
                             .map(|&r| parents.get(r, *var).cloned().unwrap_or(Binding::Unbound))
                             .collect(),
-                        _ => vec![Binding::Unbound; batch.len()],
+                        None => vec![Binding::Unbound; batch.len()],
                     });
                 }
                 let mut keep = vec![true; batch.len()];

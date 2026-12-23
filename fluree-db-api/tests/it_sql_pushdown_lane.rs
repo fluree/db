@@ -4619,9 +4619,7 @@ async fn a_failed_source_lookup_still_fails_the_query() {
 /// must be so whether the block's rows come from a statement or from the
 /// cache, and whether or not the outer side binds another variable to join
 /// on. The block's own `BIND` and `FILTER` run before that join, so they see
-/// `?k` unbound. Lane-only, against the rows SPARQL's bottom-up join gives:
-/// the per-scan lane evaluates the `OPTIONAL` with the outer `?k` already
-/// bound, so it also keeps Cy, whose country is another one.
+/// `?k` unbound. Both lanes give the rows of SPARQL's bottom-up join.
 #[tokio::test]
 async fn an_outer_value_fills_an_optional_variable_the_block_leaves_unbound() {
     let _lock = KILL_SWITCH.lock().await;
@@ -4706,6 +4704,11 @@ async fn an_outer_value_fills_an_optional_variable_the_block_leaves_unbound() {
                 path == "cached",
                 "{path}, {what}: {sent:?}"
             );
+
+            set_fast_paths_disabled(true);
+            let rows = rows_of(&query(&fluree, &format!("{PREFIX}{sparql}")).await);
+            set_fast_paths_disabled(false);
+            assert_eq!(rows, expected, "{path}, {what}, lane off");
         }
     }
 }
