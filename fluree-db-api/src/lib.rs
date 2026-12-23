@@ -267,6 +267,7 @@ pub use query::result_cache::{
 };
 pub use query::{
     QueryExecutionOptions, QueryResult, TrackedErrorResponse, TrackedJson, TrackedQueryResponse,
+    TrackedText,
 };
 pub use rebase::{
     ConflictStrategy, PendingReplay, RebaseConflict, RebaseFailure, RebaseReport, StagedRebase,
