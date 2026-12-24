@@ -456,7 +456,23 @@ impl ApiSource {
         reads: Vec<LookupRead>,
         memory: &QueryCancellation,
     ) -> QueryResult<HashMap<String, Vec<ColumnBatch>>> {
-        let asks = self.allowed(fluree, session, self.asks(&reads)).await?;
+        let (asks, not_made) = self.asks(&reads);
+        let subjects_of = |asks: &[Ask<'_>]| {
+            let subjects = asks.iter().map(|ask| Arc::clone(&ask.subject));
+            subjects.collect::<HashSet<_>>().len()
+        };
+        let made = subjects_of(&asks);
+        let asks = self.allowed(fluree, session, asks).await?;
+        // A lookup that comes back empty looks the same as an API with no answer.
+        // An IRI no mapping makes is `not_made`; one that does not match a
+        // mapping's `subject` is `not_allowed`.
+        tracing::debug!(
+            graph_source_id = %self.id,
+            subjects = reads.len(),
+            not_made,
+            not_allowed = made - subjects_of(&asks),
+            "api subjects"
+        );
         if asks.is_empty() {
             return Ok(HashMap::new());
         }
@@ -491,16 +507,21 @@ impl ApiSource {
     }
 
     /// Each mapping that supplies something read of a subject, with the inputs
-    /// in the subject's IRI. None for an IRI no mapping makes.
-    fn asks(&self, reads: &[LookupRead]) -> Vec<Ask<'_>> {
+    /// in the subject's IRI. None for an IRI no mapping makes: how many
+    /// subjects have only such mappings is counted.
+    fn asks(&self, reads: &[LookupRead]) -> (Vec<Ask<'_>>, usize) {
         let mut asks = Vec::new();
+        let mut not_made = 0;
         for read in reads {
+            let before = asks.len();
+            let mut supplied_any = false;
             for mapping in &self.mappings.each {
                 let supplied = read.predicates.iter().filter(|p| mapping.supplies(p));
                 let predicates: Vec<Arc<str>> = supplied.cloned().collect();
                 if predicates.is_empty() {
                     continue;
                 }
+                supplied_any = true;
                 if let Some(values) = mapping.values_for(&read.subject) {
                     asks.push(Ask {
                         mapping,
@@ -510,8 +531,9 @@ impl ApiSource {
                     });
                 }
             }
+            not_made += usize::from(supplied_any && asks.len() == before);
         }
-        asks
+        (asks, not_made)
     }
 
     /// Those of `asks` whose subject the caller may ask about.

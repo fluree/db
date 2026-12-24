@@ -4,6 +4,9 @@
 
 #![cfg(all(feature = "http", feature = "native"))]
 
+#[path = "support/span_capture.rs"]
+mod span_capture;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1066,6 +1069,42 @@ async fn a_key_keeps_its_letters() {
     expected.sort();
     assert_eq!(rows, expected);
     assert_eq!(world.server.received_requests().await.unwrap().len(), 4);
+}
+
+/// A subject left out of a lookup looks like one the API knows nothing of. The
+/// log tells them apart, by count.
+#[tokio::test(flavor = "current_thread")]
+async fn subjects_that_are_not_asked_about_are_counted_in_the_log() {
+    let world = world(3).await;
+    let turtle = format!(
+        "<{PAYEE}Jos%C3%A9> <{PAY}displayName> \"a\" .\n<{PAYEE}> <{PAY}displayName> \"b\" .\n"
+    );
+    let ledger = world.fluree.ledger("payments:main").await.unwrap();
+    world.fluree.insert_turtle(ledger, &turtle).await.unwrap();
+    let (store, _guard) = span_capture::init_test_tracing();
+    // Both mappings are asked, and a subject still counts once.
+    let query = sparql(
+        "FROM <payments:main>",
+        "payee-api:main",
+        &format!("SELECT * WHERE {{ {LOCAL} OPTIONAL {{ G{{ ?payee ex:status ?s ; ex:balance ?b }} }} }}"),
+    );
+    assert_eq!(run(&world.fluree, &query).await.unwrap().len(), 7);
+    let events = store.find_events("api subjects");
+    let [event] = events.as_slice() else {
+        panic!("one lookup: {events:?}");
+    };
+    // The payees, `nobody`, `urn:other` and these two.
+    let count = |name: &str| event.fields.get(name).map(String::as_str);
+    assert_eq!(count("subjects"), Some("7"), "{event:?}");
+    assert_eq!(count("not_made"), Some("3"), "{event:?}");
+    assert_eq!(count("not_allowed"), Some("0"), "{event:?}");
+
+    let unlisted = format!("<{PAYEE}99> <{PAY}displayName> \"c\" .");
+    let ledger = world.fluree.ledger("payments:main").await.unwrap();
+    world.fluree.insert_turtle(ledger, &unlisted).await.unwrap();
+    run(&world.fluree, &query).await.unwrap();
+    let events = store.find_events("api subjects");
+    assert_eq!(events[1].fields["not_allowed"], "1", "{events:?}");
 }
 
 /// Whether a query that asks about `ids` through `source`, as `opts` says, got

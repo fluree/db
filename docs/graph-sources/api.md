@@ -189,7 +189,10 @@ API does not break queries that never ask for it.
 
 Errors, logs and traces name a request by its template, `GET /payees/{payeeId}`.
 They never hold a key, a credential or part of a response. With debug logging,
-each request is an `api_call` span with its status, attempts, size and time.
+each request is an `api_call` span with its status, attempts, size and time. Each
+batch of subjects also logs how many were not asked about: `not_made` for an IRI
+that no mapping makes, such as `payee/Jos%C3%A9`, and `not_allowed` for one that
+does not match the mapping's `subject`.
 
 ## Time
 
