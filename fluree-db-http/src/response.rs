@@ -9,7 +9,7 @@ use fluree_db_tabular::{BatchSchema, Column as BatchColumn, ColumnBatch, FieldIn
 
 use crate::compile::{ApiMapping, Convert, Field, From, List, Node, Source};
 use crate::context::is_absolute_iri;
-use crate::error::{HttpSourceError, Result};
+use crate::error::{Code, HttpSourceError, Result};
 use crate::json::Json;
 use crate::literal::typed;
 use crate::path::{Hit, Path};
@@ -322,7 +322,7 @@ fn convert(convert: &Convert, json: &Json, at: &str) -> Result<Option<String>> {
                 (None, Some(default)) => Ok(default.clone()),
                 (None, None) => Err(HttpSourceError::UnknownCode {
                     at: at.to_owned(),
-                    code: text.to_owned(),
+                    code: Code(text.to_owned()),
                 }),
             }
         }

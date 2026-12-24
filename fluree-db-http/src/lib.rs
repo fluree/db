@@ -27,7 +27,7 @@ pub mod subject;
 mod template;
 
 pub use compile::{check_together, ApiMapping, Input, InputSource};
-pub use error::{HttpSourceError, Result};
+pub use error::{Code, HttpSourceError, Result};
 pub use fluree_db_r2rml::mapping::TriplesMap;
 pub use json::Json;
 pub use request::{Method, RenderedRequest, Values};

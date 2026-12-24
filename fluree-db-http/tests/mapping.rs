@@ -2,8 +2,8 @@
 //! and a response read into triples.
 
 use fluree_db_http::{
-    check_together, ApiMapping, HttpSourceError, Input, InputSource, Json, Method, SubjectRule,
-    Values,
+    check_together, ApiMapping, Code, HttpSourceError, Input, InputSource, Json, Method,
+    SubjectRule, Values,
 };
 
 const PAYEE: &str = include_str!("fixtures/payee.json");
@@ -451,9 +451,39 @@ fn a_response_that_does_not_fit_says_where() {
         err,
         HttpSourceError::UnknownCode {
             at: "$.a".into(),
-            code: "WIRE".into()
+            code: Code("WIRE".into())
         }
     );
+    assert!(!format!("{err:?}").contains("WIRE"), "{err:?}");
+}
+
+/// A trace prints what `Debug` does, and these hold a caller's keys and session.
+#[test]
+fn debug_leaves_out_the_values_of_a_request() {
+    let mapping = ApiMapping::compile(
+        "test",
+        r#"{"version": 1, "subject": "any",
+            "request": {"post": "/v1/{id}", "query": {"q": "{session.q}"},
+                        "headers": {"X-Customer": "{session.h}"}, "body": {"b": "{session.b}"}},
+            "node": {"@id": "http://ex.org/{id}"}}"#,
+    )
+    .unwrap();
+    let values = values(&[
+        ("id", "secret-1"),
+        ("session.q", "secret-2"),
+        ("session.h", "secret-3"),
+        ("session.b", "secret-4"),
+    ]);
+    let request = mapping.render_request(&values).unwrap();
+    for (shown, names) in [
+        (format!("{values:?}"), ["session.h", "id"]),
+        (format!("{request:?}"), ["Post", "X-Customer"]),
+    ] {
+        assert!(!shown.contains("secret"), "{shown}");
+        for name in names {
+            assert!(shown.contains(name), "{shown}");
+        }
+    }
 }
 
 /// Each of these is how some API writes that there is no such node. One that

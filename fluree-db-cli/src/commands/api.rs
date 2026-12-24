@@ -94,7 +94,9 @@ fn test(args: &ApiTestArgs) -> CliResult<String> {
         })
         .map_err(|e| match &e {
             // The author has to know which code to add.
-            HttpSourceError::UnknownCode { code, .. } => in_file(path, &format!("{e}: `{code}`")),
+            HttpSourceError::UnknownCode { code, .. } => {
+                in_file(path, &format!("{e}: `{}`", code.0))
+            }
             e => in_file(path, e),
         })?;
     let _ = writeln!(out, "\nTriples ({})", triples.len());

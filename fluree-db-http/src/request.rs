@@ -79,13 +79,24 @@ impl Values {
 
 /// A request with every placeholder filled, without what the connection adds:
 /// the scheme, host and base path, and the credentials.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RenderedRequest {
     pub method: Method,
     /// The path, percent-encoded, with its query.
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+}
+
+/// The method and the headers' names: the rest holds what [`Values`] leaves out.
+impl fmt::Debug for RenderedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("RenderedRequest")
+            .field("method", &self.method)
+            .field("headers", &headers)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]

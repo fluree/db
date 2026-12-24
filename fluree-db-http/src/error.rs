@@ -1,8 +1,21 @@
 //! What can go wrong, and where.
 
+use std::fmt;
+
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, HttpSourceError>;
+
+/// A code read from a response. `Debug` leaves the text out, as the message of
+/// [`HttpSourceError::UnknownCode`] does.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Code(pub String);
+
+impl fmt::Debug for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Code(..)")
+    }
+}
 
 /// A fault in a mapping, a request or a response. A response's message names
 /// the place and the kind of value there, never the value: it reaches a caller
@@ -28,7 +41,7 @@ pub enum HttpSourceError {
     /// A code of the response that the mapping does not list. Its author needs
     /// the code itself, which the message leaves out.
     #[error("response, at `{at}`: is a code the @map does not list and has no @default for")]
-    UnknownCode { at: String, code: String },
+    UnknownCode { at: String, code: Code },
     /// Text that is not JSON.
     #[error("not valid JSON: {0}")]
     Json(String),
