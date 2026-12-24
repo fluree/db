@@ -300,6 +300,15 @@ pushable. In that statement:
   memory budget for as long as they are held. An `OPTIONAL` variable is
   never in the key set: a row that leaves it unbound joins any outer value
   and takes it, once the block's own `BIND`s and filters have run;
+- a block inside an `OPTIONAL`, alone or beside `FILTER`s, is sent the same
+  way: a statement per batch of outer rows (gathered about 1,000 at a time,
+  however the patterns before the block produce them), not one per row. An
+  outer row that nothing matched comes out once, with the block's variables
+  unbound, and rows keep the order of the outer rows. A `LIMIT` above it
+  bounds the outer rows and is never part of the statement, where it could
+  cut off a match. A `UNION` branch that is one block, alone or beside
+  `FILTER`s, is batched too. A group that holds anything else beside the
+  block runs once per outer row, and so sends a statement for each;
 - a `BIND` in the block keeps the block on one statement: the statement
   returns the columns the expression reads and the engine computes the
   value per row, before any residual filter (so a `FILTER` over the bound
@@ -331,7 +340,10 @@ pushable. In that statement:
   other character (`LOWER("name") = 'ada' OR "name" !~ '^[ -~]*$'`), and
   the engine decides the rest;
 - `LIMIT`, and `ORDER BY … LIMIT` as a top-k, are pushed when no residual
-  filter could drop rows afterwards. The top-k needs every `ORDER BY` key to
+  filter could drop rows afterwards and the statement carries the outer
+  rows' key set, if there are any to join. An outer row that leaves a key
+  variable unbound sends the block without keys, and the `LIMIT` then stays
+  in the engine. The top-k needs every `ORDER BY` key to
   be a typed, required column (either direction); a key the statement cannot
   order on, a subject IRI say, keeps the whole `LIMIT` in the engine, because
   k rows ordered by a prefix of the keys can be the wrong k among ties;

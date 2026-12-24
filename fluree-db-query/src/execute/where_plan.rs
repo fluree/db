@@ -3192,6 +3192,24 @@ pub fn build_where_operators_seeded_with_needed(
                         }
                     }
 
+                    // A block a SQL-backed source could run as one statement
+                    // per outer batch; decides at open, falls back to the
+                    // general path below.
+                    if let Some(block) =
+                        crate::r2rml::sql_lane::optional_block(inner_patterns, child.schema())
+                    {
+                        operator = Some(Box::new(crate::r2rml::SqlOptionalOperator::new(
+                            child,
+                            block,
+                            inner_patterns.clone(),
+                            stats.clone(),
+                            inner_planning,
+                            augmented_ref,
+                        )));
+                        i += 1;
+                        continue;
+                    }
+
                     let required_schema = Arc::from(child.schema().to_vec().into_boxed_slice());
 
                     let (grouped_optional_triples, grouped_end) =

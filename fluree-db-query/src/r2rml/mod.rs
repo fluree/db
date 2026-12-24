@@ -47,7 +47,9 @@ pub use rewrite::{
     rewrite_patterns_for_r2rml_source, unsupported_outside_graph_scopes,
     unsupported_query_modifiers, unsupported_subscope_error, R2rmlRewriteResult,
 };
-pub use sql_lane::{SqlBlockOperator, SQL_BLOCK_PUSHDOWN_SITE};
+pub use sql_lane::{
+    SqlBlockOperator, SqlOptionalOperator, SQL_BLOCK_PUSHDOWN_SITE, SQL_OPTIONAL_PUSHDOWN_SITE,
+};
 
 /// Read an on/off environment switch that defaults to **on**. Only `0`, `false`,
 /// `off`, or `no` (trimmed, case-insensitive) disable it — the single falsy

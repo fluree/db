@@ -497,6 +497,13 @@ async fn native_rows(fluree: &Fluree, sparql: &str) -> Vec<String> {
 /// SPARQL JSON results as sorted rows of `var=value` pairs (variables in
 /// alphabetical order, which is also the order SPARQL JSON reports them).
 fn rows_of(v: &Value) -> Vec<String> {
+    let mut out = ordered_rows_of(v);
+    out.sort();
+    out
+}
+
+/// [`rows_of`] in the order the query returned them.
+fn ordered_rows_of(v: &Value) -> Vec<String> {
     let mut vars: Vec<String> = v["head"]["vars"]
         .as_array()
         .map(|a| {
@@ -506,7 +513,7 @@ fn rows_of(v: &Value) -> Vec<String> {
         })
         .unwrap_or_default();
     vars.sort();
-    let mut out: Vec<String> = v["results"]["bindings"]
+    v["results"]["bindings"]
         .as_array()
         .unwrap_or_else(|| panic!("not SPARQL JSON: {v}"))
         .iter()
@@ -519,9 +526,7 @@ fn rows_of(v: &Value) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .collect();
-    out.sort();
-    out
+        .collect()
 }
 
 async fn query(fluree: &Fluree, sparql: &str) -> Value {
@@ -3412,6 +3417,51 @@ fn live_cases() -> Vec<LiveCase> {
             ],
         },
         LiveCase {
+            name: "an OPTIONAL block's key set on a string key compares bytes",
+            sparql: "SELECT ?t ?n FROM NAMED <shop-live:main> WHERE { VALUES ?t { <http://example.org/tag/ada> <http://example.org/tag/ADA> <http://example.org/tag/Bo> <http://example.org/tag/Bo%20> } OPTIONAL { GRAPH <shop-live:main> { ?t ex:n ?n } } }",
+            rows: &[
+                "n= t=http://example.org/tag/ADA",
+                "n= t=http://example.org/tag/Bo",
+                "n=2 t=http://example.org/tag/ada",
+                "n=3 t=http://example.org/tag/Bo%20",
+            ],
+            only: &[],
+            sent: &[(Mysql, Sent::Contains("BINARY 'ada'"))],
+        },
+        LiveCase {
+            name: "UNION branch blocks' key sets on a string key compare bytes",
+            sparql: "SELECT ?t ?v FROM NAMED <shop-live:main> WHERE { VALUES ?t { <http://example.org/tag/ada> <http://example.org/tag/ADA> <http://example.org/tag/Bo> <http://example.org/tag/Bo%20> } { GRAPH <shop-live:main> { ?t ex:n ?v } } UNION { GRAPH <shop-live:main> { ?t ex:wordOf ?w . ?w ex:word ?v } } }",
+            rows: &[
+                "t=http://example.org/tag/Bo%20 v=3",
+                "t=http://example.org/tag/Bo%20 v=Bo ",
+                "t=http://example.org/tag/ada v=2",
+                "t=http://example.org/tag/ada v=ada",
+            ],
+            only: &[],
+            sent: &[(Mysql, Sent::Contains("BINARY 'ada'"))],
+        },
+        LiveCase {
+            name: "an OPTIONAL block matches an integer key only as a row writes it",
+            sparql: "SELECT ?c ?n FROM NAMED <shop-live:main> WHERE { VALUES ?c { <http://example.org/customer/1> <http://example.org/customer/01> <http://example.org/customer/9> } OPTIONAL { GRAPH <shop-live:main> { ?c ex:name ?n } } }",
+            rows: &[
+                "c=http://example.org/customer/01 n=",
+                "c=http://example.org/customer/1 n=Ada",
+                "c=http://example.org/customer/9 n=",
+            ],
+            only: &[],
+            sent: &[],
+        },
+        LiveCase {
+            name: "a filter in an OPTIONAL block compares bytes",
+            sparql: "SELECT ?x ?w FROM NAMED <shop-live:main> WHERE { VALUES ?x { <http://example.org/word/1> <http://example.org/word/2> } OPTIONAL { GRAPH <shop-live:main> { ?x ex:word ?w FILTER(?w = \"ada\") } } }",
+            rows: &[
+                "w= x=http://example.org/word/1",
+                "w=ada x=http://example.org/word/2",
+            ],
+            only: &[],
+            sent: &[(Mysql, Sent::Contains("= BINARY 'ada'"))],
+        },
+        LiveCase {
             name: "MIN and MAX of one decimal column fold in the database",
             sparql: "SELECT (MIN(?t) AS ?lo) (MAX(?t) AS ?hi) FROM <shop-live:main> WHERE { ?o ex:total ?t }",
             rows: &["hi=99.500000 lo=5.000000"],
@@ -4840,4 +4890,1074 @@ async fn a_cached_block_counts_against_the_memory_budget() {
         "a failed query returns the cache's charge: {} > {uncached}",
         over_memory.allocated_bytes()
     );
+}
+
+// ---------------------------------------------------------------------------
+// A block under OPTIONAL or in a UNION branch runs once per outer batch
+// ---------------------------------------------------------------------------
+
+const OPTIONAL_SITE: &str = "sql_optional_pushdown";
+
+/// A block below an outer group that the ordinary operators run once per
+/// outer row.
+struct PerRowShape {
+    name: &'static str,
+    select: &'static str,
+    body: &'static str,
+    /// In outer-row order.
+    rows: &'static [&'static str],
+    /// How many block statements the lane sends.
+    statements: usize,
+}
+
+/// `VALUES` rows over the shop's customers: 9 is in no table.
+const ONE_TWO_THREE_NINE: &str = "VALUES ?c { <http://example.org/customer/3> <http://example.org/customer/9> <http://example.org/customer/1> <http://example.org/customer/2> }";
+
+fn per_row_query(shape: &PerRowShape) -> String {
+    let body = shape.body.replace("OUTER", ONE_TWO_THREE_NINE);
+    format!(
+        "{PREFIX}SELECT {} FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {body}",
+        shape.select
+    )
+}
+
+async fn crm_ledger(fluree: &Fluree) {
+    let ledger = fluree.create_ledger("crm:main").await.expect("ledger");
+    fluree
+        .insert(
+            ledger,
+            &json!({"@context": {"ex": "http://example.org/"}, "@graph": [
+                {"@id": "ex:customer/1", "ex:tier": "gold"},
+                {"@id": "ex:customer/3", "ex:tier": "silver"},
+                {"@id": "ex:customer/9", "ex:tier": "none"},
+            ]}),
+        )
+        .await
+        .expect("insert");
+}
+
+/// Run each shape in the lane, then per row with the lanes off, then over the
+/// native twin. The per-row path is the oracle for the rows and their order;
+/// the twin for the rows alone, since the two paths share the mapping.
+async fn check_per_row_shapes(shapes: &[PerRowShape], site: &str) {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    let (store, _tracing_guard) = span_capture::init_test_tracing();
+    set_fast_paths_disabled(false);
+    let mut failures: Vec<String> = Vec::new();
+    for shape in shapes {
+        let sparql = per_row_query(shape);
+        let name = shape.name;
+        let before_events = store.find_events("fast-path outcome").len();
+        let before_stmts = block_statements(&server).await.len();
+        let lane = ordered_rows_of(&query(&fluree, &sparql).await);
+        let sent = block_statements(&server).await[before_stmts..].to_vec();
+        if lane != shape.rows {
+            failures.push(format!(
+                "{name}: rows {lane:#?}\nexpected {:#?}",
+                shape.rows
+            ));
+        }
+        let proceeded = proceeded_sites(&store, before_events);
+        if !proceeded.iter().any(|s| s == site) {
+            failures.push(format!("{name}: `{site}` did not proceed: {proceeded:?}"));
+        }
+        if sent.len() != shape.statements {
+            failures.push(format!(
+                "{name}: expected {} statements, sent {sent:#?}",
+                shape.statements
+            ));
+        }
+        // A match a LIMIT cut off would read as no match.
+        if site == OPTIONAL_SITE && sent.iter().any(|s| s.contains(" LIMIT ")) {
+            failures.push(format!("{name}: a LIMIT in a statement: {sent:#?}"));
+        }
+        set_fast_paths_disabled(true);
+        let per_row = ordered_rows_of(&query(&fluree, &sparql).await);
+        set_fast_paths_disabled(false);
+        if per_row != lane {
+            failures.push(format!(
+                "{name}: per row {per_row:#?}\nin the lane {lane:#?}"
+            ));
+        }
+        let native = native_rows(&fluree, &sparql).await;
+        let mut sorted = lane.clone();
+        sorted.sort();
+        if native != by_value(&sorted) {
+            failures.push(format!(
+                "{name}: native twin {native:#?}\nin the lane {sorted:#?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+#[tokio::test]
+async fn an_optional_block_is_one_statement_per_outer_batch() {
+    check_per_row_shapes(
+        &[
+            PerRowShape {
+                name: "a row with no match comes out once, in its place",
+                select: "?c ?n",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { ?c ex:name ?n } } }",
+                rows: &[
+                    "c=http://example.org/customer/3 n=Cy",
+                    "c=http://example.org/customer/9 n=",
+                    "c=http://example.org/customer/1 n=Ada",
+                    "c=http://example.org/customer/2 n=Bo",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "each of a row's matches",
+                select: "?c ?o",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { ?o ex:customer ?c } } }",
+                rows: &[
+                    "c=http://example.org/customer/3 o=",
+                    "c=http://example.org/customer/9 o=",
+                    "c=http://example.org/customer/1 o=http://example.org/order/10",
+                    "c=http://example.org/customer/1 o=http://example.org/order/11",
+                    "c=http://example.org/customer/2 o=http://example.org/order/12",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "equal outer rows each keep their matches",
+                select: "?c ?o",
+                body: "VALUES ?c { <http://example.org/customer/1> <http://example.org/customer/9> <http://example.org/customer/1> <http://example.org/customer/9> } \
+                       OPTIONAL { GRAPH <shop-sql:main> { ?o ex:customer ?c } } }",
+                rows: &[
+                    "c=http://example.org/customer/1 o=http://example.org/order/10",
+                    "c=http://example.org/customer/1 o=http://example.org/order/11",
+                    "c=http://example.org/customer/9 o=",
+                    "c=http://example.org/customer/1 o=http://example.org/order/10",
+                    "c=http://example.org/customer/1 o=http://example.org/order/11",
+                    "c=http://example.org/customer/9 o=",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "a match the block's filter drops is no match",
+                select: "?c ?t",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { ?o ex:customer ?c ; ex:total ?t FILTER(?t > 50) } } }",
+                rows: &[
+                    "c=http://example.org/customer/3 t=",
+                    "c=http://example.org/customer/9 t=",
+                    "c=http://example.org/customer/1 t=99.50",
+                    "c=http://example.org/customer/2 t=",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "a filter the engine runs, beside the block",
+                select: "?c ?n",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { ?c ex:name ?n } FILTER(STRLEN(?n) = 2) } }",
+                rows: &[
+                    "c=http://example.org/customer/3 n=Cy",
+                    "c=http://example.org/customer/9 n=",
+                    "c=http://example.org/customer/1 n=",
+                    "c=http://example.org/customer/2 n=Bo",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "a filter comparing the block with the outer row",
+                select: "?n ?not",
+                body: "VALUES (?c ?not) { (<http://example.org/customer/1> \"Ada\") (<http://example.org/customer/2> \"Ada\") } \
+                       OPTIONAL { GRAPH <shop-sql:main> { ?c ex:name ?n } FILTER(?n != ?not) } }",
+                rows: &["n= not=Ada", "n=Bo not=Ada"],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "an optional member and a BIND in the block",
+                select: "?c ?k ?z",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { ?c ex:name ?n OPTIONAL { ?c ex:country ?k } BIND(CONCAT(?n, \"!\") AS ?z) } } }",
+                rows: &[
+                    "c=http://example.org/customer/3 k=US z=Cy!",
+                    "c=http://example.org/customer/9 k= z=",
+                    "c=http://example.org/customer/1 k=UK z=Ada!",
+                    "c=http://example.org/customer/2 k= z=Bo!",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "a second OPTIONAL reading the first's variable",
+                select: "?c ?o ?t",
+                body: "VALUES ?c { <http://example.org/customer/2> <http://example.org/customer/1> } \
+                       OPTIONAL { GRAPH <shop-sql:main> { ?o ex:customer ?c } } \
+                       OPTIONAL { GRAPH <shop-sql:main> { ?o ex:total ?t FILTER(?t < 90) } } }",
+                rows: &[
+                    "c=http://example.org/customer/2 o=http://example.org/order/12 t=42.00",
+                    "c=http://example.org/customer/1 o=http://example.org/order/10 t=",
+                    "c=http://example.org/customer/1 o=http://example.org/order/11 t=5.00",
+                ],
+                statements: 2,
+            },
+            PerRowShape {
+                name: "a LIMIT above stays out of the statement",
+                select: "?c ?o",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { ?o ex:customer ?c } } } LIMIT 4",
+                rows: &[
+                    "c=http://example.org/customer/3 o=",
+                    "c=http://example.org/customer/9 o=",
+                    "c=http://example.org/customer/1 o=http://example.org/order/10",
+                    "c=http://example.org/customer/1 o=http://example.org/order/11",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "an ordered sub-select stays in order",
+                select: "?tier ?n",
+                body: "{ SELECT ?c ?tier WHERE { ?c ex:tier ?tier } ORDER BY DESC(?tier) LIMIT 3 } \
+                       OPTIONAL { GRAPH <shop-sql:main> { ?c ex:name ?n } } }",
+                rows: &["n=Cy tier=silver", "n= tier=none", "n=Ada tier=gold"],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "a block that shares no variable",
+                select: "?x ?n",
+                body: "VALUES ?x { 1 2 } OPTIONAL { GRAPH <shop-sql:main> { <http://example.org/customer/2> ex:name ?n } } }",
+                rows: &["n=Bo x=1", "n=Bo x=2"],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "no outer row the block could match sends nothing",
+                select: "?c ?n",
+                body: "VALUES ?c { <http://example.org/order/1> \"x\" } OPTIONAL { GRAPH <shop-sql:main> { ?c ex:name ?n } } }",
+                rows: &["c=http://example.org/order/1 n=", "c=x n="],
+                statements: 0,
+            },
+            PerRowShape {
+                name: "a block the mapping cannot answer sends nothing",
+                select: "?c ?n",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { ?c ex:unmapped ?n } } }",
+                rows: &[
+                    "c=http://example.org/customer/3 n=",
+                    "c=http://example.org/customer/9 n=",
+                    "c=http://example.org/customer/1 n=",
+                    "c=http://example.org/customer/2 n=",
+                ],
+                statements: 0,
+            },
+            PerRowShape {
+                name: "IRIs that spell one key two ways match only as the row writes it",
+                select: "?c ?n",
+                body: "VALUES ?c { <http://example.org/customer/1> <http://example.org/customer/01> <http://example.org/customer/%31> } \
+                       OPTIONAL { GRAPH <shop-sql:main> { ?c ex:name ?n } } }",
+                rows: &[
+                    "c=http://example.org/customer/1 n=Ada",
+                    "c=http://example.org/customer/01 n=",
+                    "c=http://example.org/customer/%31 n=",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "a UNION in the block",
+                select: "?c ?v",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { { ?c ex:name ?v } UNION { ?c ex:country ?v } } } }",
+                rows: &[
+                    "c=http://example.org/customer/3 v=Cy",
+                    "c=http://example.org/customer/3 v=US",
+                    "c=http://example.org/customer/9 v=",
+                    "c=http://example.org/customer/1 v=Ada",
+                    "c=http://example.org/customer/1 v=UK",
+                    "c=http://example.org/customer/2 v=Bo",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "a count needs no column of either side",
+                select: "(COUNT(*) AS ?rows)",
+                body: "OUTER OPTIONAL { GRAPH <shop-sql:main> { ?o ex:customer ?c } } }",
+                rows: &["rows=5"],
+                statements: 1,
+            },
+        ],
+        OPTIONAL_SITE,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_union_branch_block_is_one_statement_per_outer_batch() {
+    check_per_row_shapes(
+        &[
+            PerRowShape {
+                name: "beside a branch over the ledger",
+                select: "?c ?v",
+                body: "?c ex:tier ?tier { GRAPH <shop-sql:main> { ?c ex:name ?v } } UNION { ?c ex:tier ?v } } ORDER BY ?c ?v",
+                rows: &[
+                    "c=http://example.org/customer/1 v=Ada",
+                    "c=http://example.org/customer/1 v=gold",
+                    "c=http://example.org/customer/3 v=Cy",
+                    "c=http://example.org/customer/3 v=silver",
+                    "c=http://example.org/customer/9 v=none",
+                ],
+                statements: 1,
+            },
+            PerRowShape {
+                name: "IRIs that spell one key two ways match only as the row writes it",
+                select: "?c ?v",
+                body: "VALUES ?c { <http://example.org/customer/1> <http://example.org/customer/01> <http://example.org/customer/%31> } \
+                       { GRAPH <shop-sql:main> { ?c ex:name ?v } } UNION { GRAPH <shop-sql:main> { ?c ex:country ?v } } } ORDER BY ?v",
+                rows: &[
+                    "c=http://example.org/customer/1 v=Ada",
+                    "c=http://example.org/customer/1 v=UK",
+                ],
+                statements: 2,
+            },
+            PerRowShape {
+                name: "two block branches, one filtered beside its block",
+                select: "?c ?n ?t",
+                body: "OUTER { GRAPH <shop-sql:main> { ?c ex:name ?n } FILTER(STRLEN(?n) = 2) } \
+                       UNION { GRAPH <shop-sql:main> { ?o ex:customer ?c ; ex:total ?t } } } ORDER BY ?c ?n ?t",
+                rows: &[
+                    "c=http://example.org/customer/1 n= t=5.00",
+                    "c=http://example.org/customer/1 n= t=99.50",
+                    "c=http://example.org/customer/2 n= t=42.00",
+                    "c=http://example.org/customer/2 n=Bo t=",
+                    "c=http://example.org/customer/3 n=Cy t=",
+                ],
+                statements: 2,
+            },
+        ],
+        SITE,
+    )
+    .await;
+}
+
+/// An outer row that leaves the join variable unbound is compatible with every
+/// row of the block and takes its value, beside rows that bind it. Lane-only,
+/// against the rows SPARQL's left join gives: a `GRAPH` run per row keeps the
+/// outer row's unbound `?c`, over a source and over a ledger alike.
+#[tokio::test]
+async fn an_unbound_outer_variable_takes_the_optional_blocks_value() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let sparql = format!(
+        "{PREFIX}SELECT ?c ?n ?tag FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ \
+         VALUES (?tag ?c) {{ (\"a\" <http://example.org/customer/9>) (\"b\" UNDEF) (\"c\" <http://example.org/customer/2>) }} \
+         OPTIONAL {{ GRAPH <shop-sql:main> {{ ?c ex:name ?n }} }} }}"
+    );
+    assert_eq!(
+        ordered_rows_of(&query(&fluree, &sparql).await),
+        [
+            "c=http://example.org/customer/9 n= tag=a",
+            "c=http://example.org/customer/1 n=Ada tag=b",
+            "c=http://example.org/customer/2 n=Bo tag=b",
+            "c=http://example.org/customer/3 n=Cy tag=b",
+            "c=http://example.org/customer/2 n=Bo tag=c",
+        ]
+    );
+    assert_eq!(block_statements(&server).await.len(), 1);
+}
+
+/// A `FILTER` or `BIND` beside a block reads the joined row: a `?k` the block
+/// leaves unbound is the outer row's there. Inside the block, which reads many
+/// outer rows at once, it would be unbound. A filter written in a `UNION` branch
+/// is that branch's own and does not read the outer row.
+#[tokio::test]
+async fn what_stands_beside_a_block_reads_the_joined_row() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    // The source has a country for customer 1 and none for customer 2.
+    let outer = "VALUES (?c ?k) { (<http://example.org/customer/2> \"x\") (<http://example.org/customer/1> UNDEF) (<http://example.org/customer/2> UNDEF) }";
+    let block = "GRAPH <shop-sql:main> { ?c ex:name ?n OPTIONAL { ?c ex:country ?k } }";
+    let unbound = "FILTER(!BOUND(?k))";
+    let mut failures: Vec<String> = Vec::new();
+    for (body, select, expected) in [
+        (
+            format!("OPTIONAL {{ {block} {unbound} }}"),
+            "?c ?k ?n",
+            &[
+                "c=http://example.org/customer/1 k= n=",
+                "c=http://example.org/customer/2 k= n=Bo",
+                "c=http://example.org/customer/2 k=x n=",
+            ][..],
+        ),
+        (format!("{block} {unbound}"), "?k ?n", &["k= n=Bo"]),
+        (
+            format!("{block} BIND(BOUND(?k) AS ?b)"),
+            "?b ?k ?n",
+            &["b=false k= n=Bo", "b=true k=UK n=Ada", "b=true k=x n=Bo"],
+        ),
+        (
+            format!("{{ {block} }} UNION {{ {block} }} {unbound}"),
+            "?k ?n",
+            &["k= n=Bo", "k= n=Bo"],
+        ),
+        (
+            format!("{{ {block} {unbound} }} UNION {{ ?c ex:none ?n }}"),
+            "?k ?n",
+            &["k= n=Bo", "k=x n=Bo"],
+        ),
+    ] {
+        let sparql = format!(
+            "{PREFIX}SELECT {select} FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {outer} {body} }}"
+        );
+        let rows = rows_of(&query(&fluree, &sparql).await);
+        if rows != expected {
+            failures.push(format!("{body}\nrows {rows:#?}\nexpected {expected:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Outer rows scanned from an index come through another scan than those of a
+/// ledger with none. They join a block alike, in one statement.
+#[tokio::test]
+async fn an_indexed_outer_ledger_joins_as_an_unindexed_one() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let name = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let shapes = [
+        (
+            format!("?c ex:tier ?tier . {name}"),
+            &["n=Ada tier=gold", "n=Cy tier=silver"][..],
+        ),
+        (
+            format!("?c ex:tier ?tier OPTIONAL {{ {name} }}"),
+            &["n= tier=none", "n=Ada tier=gold", "n=Cy tier=silver"],
+        ),
+        (
+            format!("?c ex:tier ?tier {{ {name} }} UNION {{ ?c ex:tier ?n }}"),
+            &[
+                "n=Ada tier=gold",
+                "n=Cy tier=silver",
+                "n=gold tier=gold",
+                "n=none tier=none",
+                "n=silver tier=silver",
+            ],
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for indexed in [false, true] {
+        if indexed {
+            fluree
+                .reindex("crm:main", fluree_db_api::ReindexOptions::default())
+                .await
+                .expect("reindex");
+        }
+        let ledger = fluree.ledger("crm:main").await.expect("ledger");
+        assert_eq!(ledger.snapshot.range_provider.is_some(), indexed);
+        for (body, expected) in &shapes {
+            let sparql = format!(
+                "{PREFIX}SELECT ?n ?tier FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {body} }}"
+            );
+            let before = block_statements(&server).await.len();
+            let rows = rows_of(&query(&fluree, &sparql).await);
+            let sent = block_statements(&server).await.len() - before;
+            if rows != *expected || sent != 1 {
+                failures.push(format!(
+                    "{body}\nindexed: {indexed}, {sent} statements\nrows {rows:#?}\nexpected {expected:#?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// The provenance a row takes in a dataset spanning ledgers is the source's
+/// for what the block bound and nothing else: an outer IRI the block never
+/// mentions, or one it leaves unbound, is read by its own ledger's namespaces.
+#[tokio::test]
+async fn an_outer_iri_keeps_its_own_provenance() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let outer = "VALUES ?x { <http://example.org/customer/9> }";
+    let named = "GRAPH <shop-sql:main> { <http://example.org/customer/1> ex:name ?n }";
+    let ordered =
+        "GRAPH <shop-sql:main> { ?o ex:total ?t OPTIONAL { ?o ex:customer ?x } FILTER(?t = 7) }";
+    for (body, select, expected) in [
+        (
+            format!("{outer} {named}"),
+            "?x ?n",
+            "n=Ada x=http://example.org/customer/9",
+        ),
+        (
+            format!("{outer} OPTIONAL {{ {named} }}"),
+            "?x ?n",
+            "n=Ada x=http://example.org/customer/9",
+        ),
+        (
+            format!("{outer} {ordered}"),
+            "?x ?o",
+            "o=http://example.org/order/13 x=http://example.org/customer/9",
+        ),
+    ] {
+        let sparql = format!(
+            "{PREFIX}SELECT {select} FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {body} }}"
+        );
+        assert_eq!(
+            rows_of(&query(&fluree, &sparql).await),
+            vec![expected.to_string()],
+            "{body}"
+        );
+    }
+}
+
+/// An IRI the query writes, in `VALUES`, a `BIND` or a sub-select of either, is
+/// the same term after a block has joined on it: what follows the block still
+/// matches it, and grouping does not split it. The dataset spans ledgers, where
+/// the block's rows carry their ledger.
+#[tokio::test]
+async fn a_written_outer_iri_still_matches_after_a_block() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    let values = "VALUES ?c { <http://example.org/customer/1> <http://example.org/customer/3> }";
+    let bound = "BIND(<http://example.org/customer/1> AS ?c)";
+    let name = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let mut failures: Vec<String> = Vec::new();
+    for (select, body, expected) in [
+        (
+            "?n ?tier",
+            format!("{values} OPTIONAL {{ {name} ?c ex:tier ?tier }}"),
+            &["n=Ada tier=gold", "n=Cy tier=silver"][..],
+        ),
+        (
+            "?n ?tier",
+            format!("{values} OPTIONAL {{ ?c ex:tier ?tier OPTIONAL {{ {name} }} }}"),
+            &["n=Ada tier=gold", "n=Cy tier=silver"],
+        ),
+        (
+            "?n ?tier",
+            format!("{{ SELECT ?c WHERE {{ {values} }} }} OPTIONAL {{ {name} ?c ex:tier ?tier }}"),
+            &["n=Ada tier=gold", "n=Cy tier=silver"],
+        ),
+        (
+            "?n ?tier",
+            format!("{bound} OPTIONAL {{ {name} ?c ex:tier ?tier }}"),
+            &["n=Ada tier=gold"],
+        ),
+        (
+            "?n ?k",
+            format!("{values} OPTIONAL {{ {name} GRAPH <shop-sql:main> {{ ?c ex:country ?k }} }}"),
+            &["k=UK n=Ada", "k=US n=Cy"],
+        ),
+        (
+            "?c (COUNT(*) AS ?rows)",
+            format!("{values} {{ {name} }} UNION {{ ?c ex:tier ?n }}"),
+            &[
+                "c=http://example.org/customer/1 rows=2",
+                "c=http://example.org/customer/3 rows=2",
+            ],
+        ),
+        (
+            "DISTINCT ?c",
+            format!("{values} {{ {name} }} UNION {{ ?c ex:tier ?n }}"),
+            &[
+                "c=http://example.org/customer/1",
+                "c=http://example.org/customer/3",
+            ],
+        ),
+        (
+            "?n",
+            format!("{values} {name} FILTER EXISTS {{ ?c ex:tier \"gold\" }}"),
+            &["n=Ada"],
+        ),
+        // No block: the mismatch is the ledger's own rows against the query's.
+        (
+            "?c",
+            format!("{values} FILTER EXISTS {{ ?c ex:tier \"gold\" }}"),
+            &["c=http://example.org/customer/1"],
+        ),
+    ] {
+        let tail = if select.contains("COUNT") {
+            "GROUP BY ?c"
+        } else {
+            ""
+        };
+        let sparql = format!(
+            "{PREFIX}SELECT {select} FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {body} }} {tail}"
+        );
+        for disabled in [false, true] {
+            set_fast_paths_disabled(disabled);
+            let rows = rows_of(&query(&fluree, &sparql).await);
+            set_fast_paths_disabled(false);
+            if rows != expected {
+                failures.push(format!(
+                    "{sparql}\nfast paths disabled: {disabled}\nrows {rows:#?}\nexpected {expected:#?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Literals that write one number three ways are one key: as three, the row
+/// equal to all of them would come back three times. The join on terms then
+/// keeps the outer row of the column's own datatype, as the per-row path does.
+/// (A ledger matches a bound number by value, so it is no oracle here.)
+#[tokio::test]
+async fn one_number_written_three_ways_matches_a_row_once() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    let sparql = format!(
+        "{PREFIX}SELECT ?tag ?o FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ \
+         VALUES (?tag ?t) {{ (\"decimal\" 42.0) (\"integer\" 42) (\"double\" 4.2e1) }} \
+         OPTIONAL {{ GRAPH <shop-sql:main> {{ ?o ex:total ?t }} }} }}"
+    );
+    let expected = [
+        "o=http://example.org/order/12 tag=decimal",
+        "o= tag=integer",
+        "o= tag=double",
+    ];
+    set_fast_paths_disabled(false);
+    assert_eq!(ordered_rows_of(&query(&fluree, &sparql).await), expected);
+    assert_eq!(block_statements(&server).await.len(), 1);
+    set_fast_paths_disabled(true);
+    let per_row = ordered_rows_of(&query(&fluree, &sparql).await);
+    set_fast_paths_disabled(false);
+    assert_eq!(per_row, expected);
+}
+
+/// A `LIMIT` in a statement counts rows before the outer rows meet them, so it
+/// may go only with the whole key set. An outer row that leaves one variable
+/// unbound sends the block without its keys, and an IRI that spells a key its
+/// row does not would fetch a row that joins nothing.
+#[tokio::test]
+async fn a_limit_counts_only_rows_that_join() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let partly_bound = "VALUES (?c ?n) { (<http://example.org/customer/2> UNDEF) (<http://example.org/customer/3> \"Cy\") }";
+    let aliases = "VALUES ?c { <http://example.org/customer/01> <http://example.org/customer/%32> <http://example.org/customer/3> }";
+    let block = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let union = "{ GRAPH <shop-sql:main> { ?c ex:name ?n } } UNION { GRAPH <shop-sql:main> { ?c ex:absent ?n } }";
+    for (outer, all) in [
+        (
+            partly_bound,
+            vec![
+                "c=http://example.org/customer/2 n=Bo",
+                "c=http://example.org/customer/3 n=Cy",
+            ],
+        ),
+        (aliases, vec!["c=http://example.org/customer/3 n=Cy"]),
+    ] {
+        for body in [block, union] {
+            for order in ["", " ORDER BY ?n"] {
+                let sparql = format!(
+                    "{PREFIX}SELECT ?c ?n FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {outer} {body} }}{order}"
+                );
+                assert_eq!(rows_of(&query(&fluree, &sparql).await), all, "{sparql}");
+                let limited = rows_of(&query(&fluree, &format!("{sparql} LIMIT 1")).await);
+                assert_eq!(limited.len(), 1, "{sparql}");
+                assert!(
+                    if order.is_empty() {
+                        all.contains(&limited[0].as_str())
+                    } else {
+                        limited[0] == all[0]
+                    },
+                    "{sparql}: {limited:?}"
+                );
+            }
+        }
+    }
+
+    // Every outer row bound: the limit still goes with the keys.
+    let before = block_statements(&server).await.len();
+    let sparql = format!(
+        "{PREFIX}SELECT ?c ?n FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ \
+         VALUES ?c {{ <http://example.org/customer/1> <http://example.org/customer/3> }} {block} }} LIMIT 1"
+    );
+    assert_eq!(rows_of(&query(&fluree, &sparql).await).len(), 1);
+    let sent = block_statements(&server).await[before..].to_vec();
+    assert!(
+        sent.len() == 1 && sent[0].ends_with(" LIMIT 1"),
+        "{sent:#?}"
+    );
+}
+
+/// With no outer row there is nothing to ask: the source is not probed, so
+/// one that is down does not fail the query.
+#[tokio::test]
+async fn an_optional_block_without_outer_rows_never_reaches_the_source() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    // Answers nothing from here on, and forgets the requests of the setup.
+    server.reset().await;
+    let sparql = |outer: &str| {
+        format!(
+            "{PREFIX}SELECT ?c ?n FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ \
+             {outer} OPTIONAL {{ GRAPH <shop-sql:main> {{ ?c ex:name ?n }} }} }}"
+        )
+    };
+    let empty = query(&fluree, &sparql("?c ex:tier \"absent\"")).await;
+    assert!(rows_of(&empty).is_empty());
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty());
+    // One outer row does need it.
+    fluree
+        .query_from()
+        .sparql(&sparql("?c ex:tier \"gold\""))
+        .execute_formatted()
+        .await
+        .expect_err("the source is down");
+}
+
+/// Past the key-set cap the block is counted and held, and an outer side of
+/// several batches is several settlements. Neither loses a row, repeats one,
+/// or moves it.
+#[tokio::test]
+async fn an_optional_block_keeps_every_row_of_a_large_outer_side() {
+    const MISSES: usize = 2_500;
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    // A customer with a name at each end and in the middle of the misses.
+    let ids: Vec<usize> = (0..MISSES)
+        .map(|i| match i {
+            0 => 1,
+            1_250 => 2,
+            2_499 => 3,
+            _ => 10_000 + i,
+        })
+        .collect();
+    let values: String = ids
+        .iter()
+        .map(|i| format!("<http://example.org/customer/{i}> "))
+        .collect();
+    let expected: Vec<String> = ids
+        .iter()
+        .map(|i| {
+            let name = ["", "Ada", "Bo", "Cy"].get(*i).copied().unwrap_or("");
+            format!("c=http://example.org/customer/{i} n={name}")
+        })
+        .collect();
+    let sparql = format!(
+        "{PREFIX}SELECT ?c ?n FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ \
+         VALUES ?c {{ {values}}} OPTIONAL {{ GRAPH <shop-sql:main> {{ ?c ex:name ?n }} }} }}"
+    );
+    let before = block_statements(&server).await.len();
+    let rows = ordered_rows_of(&query(&fluree, &sparql).await);
+    assert_eq!(rows.len(), expected.len());
+    assert_eq!(rows, expected);
+    let sent = block_statements(&server).await[before..].to_vec();
+    assert!(
+        sent.len() <= 4 && sent.iter().any(|s| s.starts_with("SELECT COUNT(*)")),
+        "the block was counted once the outer side passed the cap: {} statements",
+        sent.len()
+    );
+}
+
+/// The matches a left join holds until its outer batch is settled count
+/// against the query's memory budget, and are given back.
+#[tokio::test]
+async fn an_optional_blocks_matches_count_against_the_memory_budget() {
+    const EVENTS: i64 = 4_000;
+    const BUDGET: usize = 500_000;
+    let _lock = KILL_SWITCH.lock().await;
+    let events = (1..=EVENTS).map(|id| vec![json!(id), json!(1)]).collect();
+    let server = FakeSql::new()
+        .table(Table::new(
+            "buckets.events",
+            &[("id", "bigint"), ("bucket", "bigint")],
+            events,
+        ))
+        .mount()
+        .await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    fluree
+        .create_sql_graph_source(SqlCreateConfig::new(
+            "buckets-sql",
+            server.uri(),
+            BUCKETS_R2RML.to_string(),
+        ))
+        .await
+        .expect("create sql source");
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let sparql = format!(
+        "{PREFIX}SELECT (COUNT(?e) AS ?n) FROM <crm:main> FROM NAMED <buckets-sql:main> WHERE {{ \
+         VALUES ?k {{ <http://example.org/bucket/1> <http://example.org/bucket/2> }} \
+         OPTIONAL {{ GRAPH <buckets-sql:main> {{ ?e ex:bucket ?k }} }} }}"
+    );
+    let run = |budget: Option<usize>| {
+        let cancellation = fluree_db_api::QueryCancellation::new();
+        if let Some(budget) = budget {
+            cancellation.set_memory_limit(budget);
+        }
+        let query = fluree
+            .query_from()
+            .sparql(&sparql)
+            .cancellation(cancellation.clone());
+        async move { (query.execute_formatted().await, cancellation) }
+    };
+
+    let (free, free_memory) = run(None).await;
+    assert_eq!(rows_of(&free.expect("without a budget")), ["n=4000"]);
+    assert!(
+        free_memory.allocated_bytes() < BUDGET,
+        "a finished query returns the matches' charge: {}",
+        free_memory.allocated_bytes()
+    );
+    let (over, _) = run(Some(BUDGET)).await;
+    match over {
+        Err(fluree_db_api::ApiError::Query(
+            fluree_db_query::QueryError::MemoryBudgetExceeded { used_bytes, .. },
+        )) => assert!(used_bytes > BUDGET, "{used_bytes}"),
+        other => panic!("4,000 matches under the budget: {other:?}"),
+    }
+}
+
+/// A join of local patterns hands its rows on a few at a time, and each hand-on
+/// was an outer batch with a statement of its own. The rows are gathered first,
+/// whichever way the block joins them and however many ledgers they come from.
+#[tokio::test]
+async fn an_outer_side_that_arrives_in_pieces_is_one_statement() {
+    const CUSTOMERS: usize = 24;
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    let customers: Vec<Value> = (1..=CUSTOMERS)
+        .map(|i| {
+            json!({
+                "@id": format!("ex:customer/{i}"),
+                "ex:tier": format!("t{i:02}"),
+                "ex:region": {"@id": format!("ex:region/{}", i % 3)},
+            })
+        })
+        .collect();
+    let regions: Vec<Value> = (0..3)
+        .map(|i| json!({"@id": format!("ex:region/{i}"), "ex:label": format!("r{i}")}))
+        .collect();
+    for (ledger, graph) in [("wide:main", customers), ("regions:main", regions)] {
+        let created = fluree.create_ledger(ledger).await.expect("ledger");
+        fluree
+            .insert(
+                created,
+                &json!({"@context": {"ex": "http://example.org/"}, "@graph": graph}),
+            )
+            .await
+            .expect("insert");
+    }
+    let one = ("FROM <wide:main>", "?c ex:tier ?tier ; ex:region ?r .");
+    let two = (
+        "FROM <wide:main> FROM <regions:main>",
+        "?c ex:tier ?tier ; ex:region ?r . ?r ex:label ?l .",
+    );
+    let name = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let mut failures: Vec<String> = Vec::new();
+    for (from, outer) in [one, two] {
+        for (body, rows) in [
+            (format!("{outer} {name} }}"), 3),
+            (format!("{outer} OPTIONAL {{ {name} }} }}"), CUSTOMERS),
+            (
+                format!("{outer} {{ {name} }} UNION {{ ?c ex:tier ?n }} }}"),
+                CUSTOMERS + 3,
+            ),
+        ] {
+            let sparql = format!(
+                "{PREFIX}SELECT ?tier ?n {from} FROM NAMED <shop-sql:main> WHERE {{ {body}"
+            );
+            set_fast_paths_disabled(false);
+            let before = block_statements(&server).await.len();
+            let lane = rows_of(&query(&fluree, &sparql).await);
+            let sent = block_statements(&server).await.len() - before;
+            set_fast_paths_disabled(true);
+            let per_row = rows_of(&query(&fluree, &sparql).await);
+            set_fast_paths_disabled(false);
+            if lane.len() != rows || lane != per_row {
+                failures.push(format!("{body}: {lane:#?}\nper row {per_row:#?}"));
+            }
+            if sent != 1 {
+                failures.push(format!("{body}\n{from}: {sent} statements"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Every outer row of a left join is at least one result row, so a `LIMIT`
+/// above it needs no more of them than it keeps: no key past that is sent.
+#[tokio::test]
+async fn a_limit_above_an_optional_block_bounds_the_gathered_rows() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    let ledger = fluree.create_ledger("wide:main").await.expect("ledger");
+    let customers: Vec<Value> = (1..=24)
+        .map(|i| {
+            json!({
+                "@id": format!("ex:customer/{i}"),
+                "ex:tier": format!("t{i:02}"),
+                "ex:region": format!("r{}", i % 3),
+            })
+        })
+        .collect();
+    fluree
+        .insert(
+            ledger,
+            &json!({"@context": {"ex": "http://example.org/"}, "@graph": customers}),
+        )
+        .await
+        .expect("insert");
+    set_fast_paths_disabled(false);
+    let sparql = format!(
+        "{PREFIX}SELECT ?c ?n FROM <wide:main> FROM NAMED <shop-sql:main> WHERE {{ \
+         ?c ex:tier ?tier ; ex:region ?r . \
+         OPTIONAL {{ GRAPH <shop-sql:main> {{ ?c ex:name ?n }} }} }} LIMIT 4"
+    );
+    let before = block_statements(&server).await.len();
+    assert_eq!(rows_of(&query(&fluree, &sparql).await).len(), 4);
+    let sent = block_statements(&server).await[before..].to_vec();
+    let [sent] = sent.as_slice() else {
+        panic!("one statement: {sent:#?}");
+    };
+    let keys = sent.split("(VALUES ").nth(1).expect("a key set");
+    let keys = keys.split(") AS ").next().unwrap_or_default();
+    assert_eq!(keys.matches('(').count(), 4, "{sent}");
+}
+
+/// JSON-LD shares the IR, so its `optional` and `union` take the same paths.
+#[tokio::test]
+async fn jsonld_optional_and_union_blocks_are_batched_too() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    let (store, _tracing_guard) = span_capture::init_test_tracing();
+    set_fast_paths_disabled(false);
+    let block = json!(["graph", "shop-sql:main", {"@id": "?c", "ex:name": "?v"}]);
+    let tier = json!({"@id": "?c", "ex:tier": "?tier"});
+    for (where_, site, expected) in [
+        (
+            json!([tier, ["optional", block]]),
+            OPTIONAL_SITE,
+            vec!["tier=gold v=Ada", "tier=none v=", "tier=silver v=Cy"],
+        ),
+        (
+            json!([tier, ["union", [block], {"@id": "?c", "ex:tier": "?v"}]]),
+            SITE,
+            vec![
+                "tier=gold v=Ada",
+                "tier=gold v=gold",
+                "tier=none v=none",
+                "tier=silver v=Cy",
+                "tier=silver v=silver",
+            ],
+        ),
+    ] {
+        let before_events = store.find_events("fast-path outcome").len();
+        let before_stmts = block_statements(&server).await.len();
+        let out = fluree
+            .query_from()
+            .jsonld(&json!({
+                "@context": {"ex": "http://example.org/"},
+                "from": "crm:main",
+                "from-named": ["shop-sql:main"],
+                "select": ["?tier", "?v"],
+                "where": where_,
+            }))
+            .execute_formatted()
+            .await
+            .expect("json-ld query");
+        assert_eq!(jsonld_rows_of(&out, &["?tier", "?v"]), expected);
+        assert!(proceeded_sites(&store, before_events)
+            .iter()
+            .any(|s| s == site));
+        assert_eq!(block_statements(&server).await.len(), before_stmts + 1);
+    }
+}
+
+/// The JSON-LD twin of [`a_written_outer_iri_still_matches_after_a_block`].
+#[tokio::test]
+async fn a_written_outer_iri_still_matches_after_a_jsonld_block() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let values = json!(["values", ["?c", [{"@id": "ex:customer/1"}, {"@id": "ex:customer/3"}]]]);
+    let block = json!(["graph", "shop-sql:main", {"@id": "?c", "ex:name": "?v"}]);
+    let tier = json!({"@id": "?c", "ex:tier": "?tier"});
+    for (query, select, expected) in [
+        (
+            json!({"select": ["?v", "?tier"], "where": [values, ["optional", block, tier]]}),
+            &["?v", "?tier"],
+            ["tier=gold v=Ada", "tier=silver v=Cy"],
+        ),
+        (
+            json!({
+                "select": ["?c", "(as (count ?v) ?rows)"],
+                "where": [values, ["union", [block], {"@id": "?c", "ex:tier": "?v"}]],
+                "groupBy": ["?c"],
+            }),
+            &["?c", "?rows"],
+            [
+                "c=http://example.org/customer/1 rows=2",
+                "c=http://example.org/customer/3 rows=2",
+            ],
+        ),
+    ] {
+        let mut query = query;
+        query["@context"] = json!({"ex": "http://example.org/"});
+        query["from"] = json!("crm:main");
+        query["from-named"] = json!(["shop-sql:main"]);
+        let out = fluree
+            .query_from()
+            .jsonld(&query)
+            .execute_formatted()
+            .await
+            .expect("json-ld query");
+        assert_eq!(jsonld_rows_of(&out, select), expected, "{query}");
+    }
+}
+
+/// The JSON-LD twin of [`what_stands_beside_a_block_reads_the_joined_row`].
+#[tokio::test]
+async fn what_stands_beside_a_jsonld_block_reads_the_joined_row() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let outer = json!(["values", [["?c", "?k"], [
+        [{"@id": "ex:customer/2"}, "x"],
+        [{"@id": "ex:customer/1"}, null],
+        [{"@id": "ex:customer/2"}, null],
+    ]]]);
+    let block = json!(["graph", "shop-sql:main",
+        {"@id": "?c", "ex:name": "?n"},
+        ["optional", {"@id": "?c", "ex:country": "?k"}],
+    ]);
+    let unbound = json!(["filter", "(not (bound ?k))"]);
+    for (where_, expected) in [
+        (
+            json!([outer, ["optional", block, unbound]]),
+            &["k= n=", "k= n=Bo", "k=x n="][..],
+        ),
+        (json!([outer, block, unbound]), &["k= n=Bo"]),
+        (
+            json!([outer, ["union", [block], [block]], unbound]),
+            &["k= n=Bo", "k= n=Bo"],
+        ),
+    ] {
+        let out = fluree
+            .query_from()
+            .jsonld(&json!({
+                "@context": {"ex": "http://example.org/"},
+                "from": "crm:main",
+                "from-named": ["shop-sql:main"],
+                "select": ["?k", "?n"],
+                "where": where_,
+            }))
+            .execute_formatted()
+            .await
+            .expect("json-ld query");
+        assert_eq!(jsonld_rows_of(&out, &["?k", "?n"]), expected, "{where_}");
+    }
 }
