@@ -412,7 +412,7 @@ async fn copy_checkpoint(
         }
     }
     for source in &plan.graph_sources {
-        if let Some(mapping) = &source.mapping {
+        for mapping in &source.mappings {
             copier
                 .ensure(mapping, std::slice::from_ref(&source.namespace))
                 .await?;
@@ -558,7 +558,7 @@ fn manifest(checkpoint: &CheckpointRef, plan: &Plan) -> Manifest {
             .map(|g| GraphSourceEntry {
                 id: g.id.clone(),
                 source_type: g.source_type.clone(),
-                mapping: g.mapping.as_ref().map(ToString::to_string),
+                mappings: g.mappings.iter().map(ToString::to_string).collect(),
             })
             .collect(),
         not_copied: plan.not_copied.clone(),

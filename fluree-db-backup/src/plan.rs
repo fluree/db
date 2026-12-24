@@ -70,8 +70,8 @@ pub(crate) struct GraphSourcePlan {
     pub id: String,
     pub source_type: String,
     pub namespace: StorageNamespace,
-    /// An R2RML mapping stored by content id in the graph source's folder.
-    pub mapping: Option<ContentId>,
+    /// Its mapping documents, stored by content id in its folder.
+    pub mappings: Vec<ContentId>,
 }
 
 /// The longest branch ancestry a plan follows; only a corrupt record
@@ -186,12 +186,10 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
     let mut graph_sources = Vec::new();
     let mut not_copied = Vec::new();
     for (id, record) in &data.graph_sources {
-        let (mapping, external) = mapping_of(record);
-        if let Some(address) = external {
-            not_copied.push(format!(
-                "graph source {id}: mapping at {address} (copy it separately)"
-            ));
-        }
+        let (mappings, external) = mappings_of(record);
+        not_copied.extend(external.into_iter().map(|address| {
+            format!("graph source {id}: mapping at {address} (copy it separately)")
+        }));
         if record.index_id.is_some() && index_recovery(&record.source_type) == IndexRecovery::None {
             not_copied.push(format!(
                 "graph source {id}: its {:?} index, which this release cannot rebuild after a restore",
@@ -202,7 +200,7 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
             id: id.clone(),
             source_type: format!("{:?}", record.source_type),
             namespace: record.storage_namespace(),
-            mapping,
+            mappings,
         });
     }
 
@@ -348,40 +346,44 @@ pub(crate) fn index_recovery(source_type: &GraphSourceType) -> IndexRecovery {
     }
 }
 
-/// A graph source's mapping: stored by content id (copied), or at an
-/// address of the store (reported, not copied). A URL or an inline mapping
-/// is neither.
-fn mapping_of(record: &GraphSourceRecord) -> (Option<ContentId>, Option<String>) {
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(&record.config) else {
-        return (None, None);
-    };
-    let Some(source) = find_mapping_source(&config) else {
-        return (None, None);
-    };
-    if let Some(id) = ContentId::parse_canonical(source) {
-        if id.content_kind() == Some(ContentKind::GraphSourceMapping) {
-            return (Some(id), None);
+/// A graph source's mappings: those stored by content id (copied), and those
+/// at an address of the store (reported, not copied). A URL or an inline
+/// mapping is neither.
+fn mappings_of(record: &GraphSourceRecord) -> (Vec<ContentId>, Vec<String>) {
+    let mut stored = Vec::new();
+    let mut external = Vec::new();
+    let config = serde_json::from_str(&record.config).unwrap_or_default();
+    let mut sources = Vec::new();
+    mapping_sources(&config, &mut sources);
+    for source in sources {
+        match ContentId::parse_canonical(source) {
+            Some(id) if id.content_kind() == Some(ContentKind::GraphSourceMapping) => {
+                stored.push(id);
+            }
+            _ if source.starts_with("fluree:") => external.push(source.to_string()),
+            _ => {}
         }
     }
-    if source.starts_with("fluree:") {
-        return (None, Some(source.to_string()));
-    }
-    (None, None)
+    (stored, external)
 }
 
-fn find_mapping_source(value: &serde_json::Value) -> Option<&str> {
+/// Every `source` of a `mapping`, and of each entry of a `mappings` list,
+/// which is how an API source has them.
+fn mapping_sources<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a str>) {
+    let source = |mapping: &'a serde_json::Value| mapping.get("source")?.as_str();
     match value {
         serde_json::Value::Object(map) => {
-            if let Some(source) = map
-                .get("mapping")
-                .and_then(|m| m.get("source"))
-                .and_then(|s| s.as_str())
-            {
-                return Some(source);
+            found.extend(map.get("mapping").and_then(source));
+            if let Some(serde_json::Value::Array(mappings)) = map.get("mappings") {
+                found.extend(mappings.iter().filter_map(source));
             }
-            map.values().find_map(find_mapping_source)
+            map.values().for_each(|value| mapping_sources(value, found));
         }
-        serde_json::Value::Array(values) => values.iter().find_map(find_mapping_source),
-        _ => None,
+        serde_json::Value::Array(values) => {
+            values
+                .iter()
+                .for_each(|value| mapping_sources(value, found));
+        }
+        _ => {}
     }
 }

@@ -417,7 +417,7 @@ async fn copy(
         }
     }
     for source in &plan.graph_sources {
-        if let Some(mapping) = &source.mapping {
+        for mapping in &source.mappings {
             copier
                 .ensure(mapping, std::slice::from_ref(&source.namespace))
                 .await?;

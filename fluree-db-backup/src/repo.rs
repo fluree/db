@@ -211,8 +211,8 @@ pub struct BranchEntry {
 pub struct GraphSourceEntry {
     pub id: String,
     pub source_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mapping: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mappings: Vec<String>,
 }
 
 /// A branch's index (and reasoning indexes) as copied and verified.

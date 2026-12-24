@@ -40,6 +40,7 @@ ulid = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+fluree-db-api = { path = "../fluree-db-api", features = ["http"] }
 fluree-db-consensus = { path = "../fluree-db-consensus", features = ["raft"] }
 fluree-db-server = { path = "../fluree-db-server", default-features = false, features = ["native", "credential", "raft"] }
 tempfile = "3"
