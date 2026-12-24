@@ -145,9 +145,10 @@ with another account's number.
 
 A `post` must be a safe read: a query may send it more than once, or abandon it.
 
-Values are escaped for the place they go in. A path segment that a value would
-leave empty, or turn into `.` or `..`, is refused, since it would ask for
-something else. In the path itself, a character that a URL's path cannot hold
+Values are escaped for the place they go in. Two are refused, since they would
+ask for something else: an empty value anywhere, because many APIs read `?id=`
+as no filter at all, and one that puts a `.` or `..` between the slashes of the
+path, even escaped ones. In the path itself, a character a URL's path cannot hold
 is percent-encoded, such as `%20`. A mapping cannot set `Authorization`, `Cookie` or the headers
 that describe the message: credentials belong to the connection.
 

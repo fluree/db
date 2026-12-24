@@ -615,19 +615,20 @@ fn a_value_cannot_leave_its_place_in_the_request() {
 
     let request = render("a/b?c&d=é\"").unwrap_err();
     assert!(request.to_string().contains("printable ASCII"), "{request}");
-    let request = render("a/../b?c&d=%\"").unwrap();
+    let request = render("a/..b?c&d=%\"").unwrap();
     assert_eq!(
         request.target,
-        "/v1/a%2F..%2Fb%3Fc%26d%3D%25%22/x?q=a%2F..%2Fb%3Fc%26d%3D%25%22&all=a%20b&all=a%2F..%2Fb%3Fc%26d%3D%25%22"
+        "/v1/a%2F..b%3Fc%26d%3D%25%22/x?q=a%2F..b%3Fc%26d%3D%25%22&all=a%20b&all=a%2F..b%3Fc%26d%3D%25%22"
     );
-    assert_eq!(request.headers[0].1, "<a/../b?c&d=%\">");
+    assert_eq!(request.headers[0].1, "<a/..b?c&d=%\">");
     assert_eq!(
         request.body.as_deref(),
-        Some(r#"[{"k\"":"a/../b?c&d=%\"","n":1.0},null]"#)
+        Some(r#"[{"k\"":"a/..b?c&d=%\"","n":1.0},null]"#)
     );
 
-    // Another resource, or the whole collection.
-    for id in ["..", ".", ""] {
+    // Another resource, also for a gateway that decodes `%2F` or `%5C` before
+    // it resolves `..`.
+    for id in ["..", ".", "a/../b", "../b", "a/..", "a/./b", r"a\..\b"] {
         let err = render(id).unwrap_err().to_string();
         assert!(err.contains("`id` makes the path segment"), "{id}: {err}");
     }
@@ -640,10 +641,8 @@ fn a_value_cannot_leave_its_place_in_the_request() {
     };
     assert_eq!(half("%2e").unwrap().target, "/v1/%2e%252e");
     // The mapping's part of a segment may be an escaped dot of its own.
-    for id in [".", ""] {
-        let err = half(id).unwrap_err().to_string();
-        assert!(err.contains("`id` makes the path segment"), "{id}: {err}");
-    }
+    let err = half(".").unwrap_err().to_string();
+    assert!(err.contains("`id` makes the path segment"), "{err}");
     let err = render("a\r\nX-Admin: 1").unwrap_err().to_string();
     assert!(
         err.contains("line break") && !err.contains("Admin"),
@@ -651,6 +650,36 @@ fn a_value_cannot_leave_its_place_in_the_request() {
     );
     let err = mapping.render_request(&Values::default()).unwrap_err();
     assert_eq!(err.to_string(), "request: no value for the input `id`");
+}
+
+/// An API may read `?id=` as no filter at all, and answer about anything.
+#[test]
+fn an_empty_input_is_refused_wherever_it_goes() {
+    for request in [
+        r#"{"get": "/v1/{id}"}"#,
+        r#"{"get": "/v1/x{id}"}"#,
+        r#"{"get": "/v1", "query": {"id": "{id}"}}"#,
+        r#"{"get": "/v1", "query": {"q": ["a", "id:{id}"]}}"#,
+        r#"{"get": "/v1", "headers": {"X-Id": "{id}"}}"#,
+        r#"{"post": "/v1", "body": {"where": [{"id": "{id}"}]}}"#,
+    ] {
+        let mapping = ApiMapping::compile(
+            "test",
+            &format!(
+                r#"{{"version": 1, "subject": "any", "request": {request},
+                    "node": {{"@id": "http://ex.org/{{id}}"}}}}"#
+            ),
+        )
+        .unwrap();
+        assert!(mapping.render_request(&values(&[("id", "1")])).is_ok());
+        let err = mapping
+            .render_request(&values(&[("id", "")]))
+            .expect_err(request);
+        assert!(
+            err.to_string().contains("`id` is empty"),
+            "{request}: {err}"
+        );
+    }
 }
 
 #[test]

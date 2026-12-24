@@ -194,7 +194,16 @@ impl RequestTemplate {
         inputs
     }
 
+    /// Fill the request. An empty input is refused wherever it goes: `?id=` can
+    /// ask for everything, and the answer would be credited to one subject.
     pub fn render(&self, values: &Values) -> Result<RenderedRequest> {
+        for name in self.inputs() {
+            if values.get(name)?.is_empty() {
+                return Err(HttpSourceError::Request(format!(
+                    "the input `{name}` is empty, which would ask for something else"
+                )));
+            }
+        }
         let mut target = String::new();
         for segment in &self.segments {
             target.push('/');
@@ -254,13 +263,13 @@ fn fill_with(
     Ok(out)
 }
 
-/// A path segment, which its values can neither leave nor empty: `..` would
-/// ask for the parent, and an empty id for the whole collection.
+/// A path segment, which its values cannot leave: `..` would ask for the
+/// parent.
 fn render_segment(segment: &Template, values: &Values) -> Result<String> {
     let text = fill_with(segment, values, |out, value| {
         out.extend(utf8_percent_encode(value, VALUE));
     })?;
-    if segment.as_constant().is_none() && (text.is_empty() || is_dots(&text)) {
+    if segment.as_constant().is_none() && has_dots(&text) {
         let names: Vec<&str> = segment.inputs().collect();
         return Err(HttpSourceError::Request(format!(
             "`{}` makes the path segment `{text}`, which would ask for something else",
@@ -301,7 +310,7 @@ fn segments(json: &Json, at: &str) -> Result<Vec<Template>> {
         }
         let last = i == rest.matches('/').count();
         match segment.as_constant() {
-            Some(text) if is_dots(text) => {
+            Some(text) if has_dots(text) => {
                 return refuse(format!("`{path}` has a `.` or `..` segment"))
             }
             Some("") if !last => return refuse(format!("`{path}` has an empty segment")),
@@ -324,10 +333,14 @@ fn are_escapes_whole(text: &str) -> bool {
     })
 }
 
-/// Whether a segment is `.` or `..`, which a URL parser also takes `%2e` for.
-fn is_dots(segment: &str) -> bool {
+/// Whether a segment is `.` or `..`, which a URL parser also takes `%2e` for,
+/// or holds one between slashes: a gateway may decode `%2F` before it resolves
+/// them.
+fn has_dots(segment: &str) -> bool {
     let bytes: Vec<u8> = percent_decode_str(segment).collect();
-    matches!(bytes.as_slice(), b"." | b"..")
+    bytes
+        .split(|b| matches!(b, b'/' | b'\\'))
+        .any(|part| matches!(part, b"." | b".."))
 }
 
 fn parse_query(json: &Json) -> Result<Vec<(String, Template)>> {
