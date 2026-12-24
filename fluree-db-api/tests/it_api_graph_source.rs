@@ -472,6 +472,19 @@ fn shapes() -> Vec<Shape> {
             "{ SELECT ?payee ?s WHERE { ?payee ex:displayName ?m . G{ ?payee ex:status ?s } } }",
             P,
         ),
+        // Where a pattern waits for the block and the block for it, its place
+        // is a choice, and what an OPTIONAL needs comes first.
+        all(
+            "a local pattern beside the block, in optional",
+            "OPTIONAL { ?payee ex:floor ?f . G{ ?payee ex:tag ?t } }",
+            P,
+        ),
+        all(
+            "a value joined after one optional and before another",
+            "OPTIONAL { G{ ?payee ex:status ?s } } ?payee ex:expects ?s . \
+             ?payee ex:floor ?f OPTIONAL { ?payee ex:floor ?f . G{ ?payee ex:tag ?t } }",
+            P,
+        ),
         bare(
             "block written first",
             "G{ ?payee ex:status ?s } ?payee ex:displayName ?n",
@@ -519,6 +532,73 @@ fn shapes() -> Vec<Shape> {
         )
     });
     shapes
+}
+
+/// Shapes whose blocks ask about other subjects than every payee, so only their
+/// rows are compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_other_patterns_wait_for_answers_as_a_ledger_does() {
+    let world = world(24).await;
+    let banks: String = (1..=24)
+        .map(|id| {
+            format!(
+                "<{PAYEE}{id}> <{PAY}myBank> <https://example.org/bank/{}> ; <{PAY}key> \"{id}\" .\n",
+                id % 3
+            )
+        })
+        .chain((0..3).map(|b| {
+            format!("<https://example.org/bank/{b}> <{PAY}label> \"b{b}\" ; a <{PAY}Payee> .\n")
+        }))
+        .chain((1..=24).map(|id| format!("<urn:row:{id}> <{PAY}means> \"{id}\" .\n")))
+        .collect();
+    let ledger = world.fluree.ledger("payments:main").await.unwrap();
+    world.fluree.insert_turtle(ledger, &banks).await.unwrap();
+    let mut failures = Vec::new();
+    for query in [
+        "SELECT * WHERE { ?payee ex:displayName ?n . \
+         OPTIONAL { G{ ?payee ex:status ?s } } \
+         ?payee ex:expects ?s . ?payee ex:myBank ?b . \
+         OPTIONAL { ?b ex:label ?l . G{ ?b ex:bankName ?x } } }",
+        "SELECT * WHERE { ?payee ex:myBank ?b OPTIONAL { ?b ex:label ?l . G{ ?b ex:bankName ?x } } }",
+        // Only the BIND leads to the block's subject, and only the pattern the
+        // BIND reads holds its key.
+        "SELECT * WHERE { ?row ex:key ?k ; ex:expects ?s . \
+         BIND(IRI(CONCAT(\"https://example.org/payee/\", ?k)) AS ?payee) \
+         G{ ?payee ex:status ?s } }",
+        "SELECT * WHERE { ?k ex:expects ?s . \
+         BIND(IRI(STR(?k)) AS ?payee) G{ ?payee ex:status ?s } }",
+        "SELECT * WHERE { ?payee ex:displayName ?n OPTIONAL { ?payee ex:myBank ?b } \
+         ?payee ex:myBank ?b . ?b ex:label ?l . G{ ?b ex:bankName ?x } }",
+    ] {
+        for from in [
+            "FROM <payments:main>",
+            "FROM <payments:main> FROM <more:main>",
+        ] {
+            let ask = |source: &str| {
+                let text = sparql(from, source, query);
+                let fluree = world.fluree.clone();
+                tokio::spawn(async move { run(&fluree, &text).await })
+            };
+            let mut want = ask("payee-twin:main").await.unwrap().expect(query);
+            want.sort();
+            assert!(!want.is_empty(), "{query}");
+            match ask("payee-api:main").await {
+                Ok(Ok(mut got)) => {
+                    got.sort();
+                    if got != want {
+                        failures.push(format!(
+                            "{query}\n{from}: {} rows, a ledger gives {}",
+                            got.len(),
+                            want.len()
+                        ));
+                    }
+                }
+                Ok(Err(e)) => failures.push(format!("{query}\n{from}: {e}")),
+                Err(panic) => failures.push(format!("{query}\n{from}: {panic}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
 /// Every shape, over one ledger and over two, answers as the ledger holding the

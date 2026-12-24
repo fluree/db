@@ -2864,6 +2864,9 @@ fn reorder_greedy(
 
     let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
     let mut lookups: HashMap<usize, (HashSet<VarId>, Vec<usize>)> = HashMap::new();
+    // By index, what each pattern follows only because requests are fewer or
+    // rows are, and may go ahead of ([`relax_lookup_place`]).
+    let mut preferred: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
     for (i, pattern) in patterns.iter().enumerate() {
         if matches!(
             pattern.order_role(),
@@ -2875,7 +2878,10 @@ fn reorder_greedy(
             let place = place_lookup(i, &wanted, patterns, &barriers, &seed.schema);
             for j in place.behind {
                 barriers[j].push(i);
+                preferred[j].push(i);
             }
+            preferred[i] = place.ahead.clone();
+            preferred[i].retain(|j| !barriers[i].contains(j));
             lookups.insert(i, (wanted, place.ahead));
         }
     }
@@ -3172,6 +3178,21 @@ fn reorder_greedy(
                     Some((_, 0, idx)) => sources.remove(idx),
                     Some((_, _, idx)) => expanders.remove(idx),
                     None => {
+                        if relax_lookup_place(
+                            [&mut sources, &mut expanders],
+                            &mut deferred,
+                            &preferred,
+                            &bound_vars,
+                            &placed_indices,
+                        ) {
+                            drain_ready_deferred(
+                                &mut deferred,
+                                &mut bound_vars,
+                                &mut result,
+                                &mut placed_indices,
+                            );
+                            continue;
+                        }
                         if let Some(dp) = release_barrier_blocker(
                             &mut deferred,
                             [&sources, &expanders],
@@ -3225,6 +3246,21 @@ fn reorder_greedy(
         );
     }
 
+    while relax_lookup_place(
+        [&mut sources, &mut expanders],
+        &mut deferred,
+        &preferred,
+        &bound_vars,
+        &placed_indices,
+    ) {
+        drain_ready_deferred(
+            &mut deferred,
+            &mut bound_vars,
+            &mut result,
+            &mut placed_indices,
+        );
+    }
+
     // Append any remaining deferred patterns (their inputs may never be bound,
     // e.g. referencing variables from an OPTIONAL that hasn't been placed yet).
     deferred.sort_by_key(|dp| dp.orig_index);
@@ -3235,6 +3271,53 @@ fn reorder_greedy(
     result
 }
 
+/// Let one pattern off the place it has around a lookup, when nothing else can
+/// be placed. Returns whether there was one.
+///
+/// A barrier, or a variable that must be bound, says which of two patterns
+/// comes first for a right answer. A place around a lookup ([`LookupPlace`]) is
+/// only the cheaper order, and `preferred` holds those. The two can make
+/// patterns wait for each other: an OPTIONAL that holds a lookup is preferred
+/// after a triple that a barrier holds behind that OPTIONAL. Placed out of turn,
+/// a local pattern costs rows and a lookup costs requests, so a local one goes
+/// first.
+fn relax_lookup_place(
+    candidates: [&mut Vec<RankedPattern>; 2],
+    deferred: &mut [DeferredPattern],
+    preferred: &[Vec<usize>],
+    bound_vars: &HashSet<VarId>,
+    placed: &HashSet<usize>,
+) -> bool {
+    let only_preferred = |after: &[usize], at: usize| {
+        let mut waits = after.iter().filter(|i| !placed.contains(i)).peekable();
+        waits.peek().is_some() && waits.all(|i| preferred[at].contains(i))
+    };
+    let local = candidates
+        .into_iter()
+        .flatten()
+        .filter(|rp| only_preferred(&rp.after_indices, rp.orig_index))
+        .min_by_key(|rp| rp.orig_index);
+    if let Some(rp) = local {
+        rp.after_indices.clear();
+        return true;
+    }
+    let lookup = deferred
+        .iter_mut()
+        .filter(|dp| {
+            dp.required_vars.is_subset(bound_vars)
+                && dp.binders.iter().all(|b| b.settled(placed))
+                && only_preferred(&dp.after_indices, dp.orig_index)
+        })
+        .min_by_key(|dp| dp.orig_index);
+    match lookup {
+        Some(dp) => {
+            dp.after_indices.clear();
+            true
+        }
+        None => false,
+    }
+}
+
 /// Release the deferred pattern a barrier-held candidate is waiting on.
 ///
 /// Every candidate can be held behind an earlier pattern that is itself
@@ -3243,24 +3326,37 @@ fn reorder_greedy(
 /// the barrier holds behind the OPTIONAL. Nothing becomes ready, so the
 /// earliest such blocker is placed as written, which is its algebraic position
 /// and satisfies every barrier.
+///
+/// What blocks can be blocked in turn, as an OPTIONAL that holds a lookup is
+/// deferred too. One with a lookup is released last: without its subjects it
+/// cannot run.
 fn release_barrier_blocker(
     deferred: &mut Vec<DeferredPattern>,
     candidates: [&Vec<RankedPattern>; 2],
     placed: &HashSet<usize>,
 ) -> Option<DeferredPattern> {
-    let blockers: HashSet<usize> = candidates
+    let mut open: Vec<usize> = candidates
         .into_iter()
         .flatten()
         .flat_map(|rp| rp.after_indices.iter().copied())
-        .filter(|i| !placed.contains(i))
         .collect();
+    let mut blockers: HashSet<usize> = HashSet::new();
+    while let Some(i) = open.pop() {
+        if !placed.contains(&i) && blockers.insert(i) {
+            let behind = deferred.iter().filter(|dp| dp.orig_index == i);
+            open.extend(behind.flat_map(|dp| dp.after_indices.iter().copied()));
+        }
+    }
     let idx = deferred
         .iter()
         .enumerate()
         .filter(|(_, dp)| {
             blockers.contains(&dp.orig_index) && dp.after_indices.iter().all(|i| placed.contains(i))
         })
-        .min_by_key(|(_, dp)| dp.orig_index)
+        .min_by_key(|(_, dp)| {
+            let is_lookup = crate::lookup::subjects_wanted(&dp.pattern).is_some();
+            (is_lookup, dp.orig_index)
+        })
         .map(|(idx, _)| idx)?;
     Some(deferred.remove(idx))
 }
@@ -3856,7 +3952,7 @@ fn place_lookup(
         .collect();
     let mut place = LookupPlace::default();
     let mut connected: HashSet<VarId> = wanted.union(seed).copied().collect();
-    connected.extend(crate::lookup::graph_vars(&patterns[i]));
+    connected.extend(crate::lookup::asked_vars(&patterns[i]));
     while let Some(at) = joins
         .iter()
         .position(|&j| read[j].iter().any(|v| connected.contains(v)))

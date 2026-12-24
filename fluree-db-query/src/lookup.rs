@@ -809,18 +809,17 @@ pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
     }
 }
 
-/// The graph variables of the lookups in `pattern`. Bound, each says which
-/// sources to ask, so a pattern that binds one narrows a lookup as one that
-/// binds its subjects does.
-pub(crate) fn graph_vars(pattern: &Pattern) -> HashSet<VarId> {
+/// The variables that say what the lookups in `pattern` ask: their subjects,
+/// also those that `pattern` binds itself, and the graph variables that say
+/// which sources to ask. A pattern that binds one narrows the lookups.
+pub(crate) fn asked_vars(pattern: &Pattern) -> HashSet<VarId> {
     let mut vars = HashSet::new();
     crate::ir::walk::for_each_pattern_in(std::slice::from_ref(pattern), &mut |p| {
-        if let Pattern::Lookup(LookupBlock {
-            name: GraphName::Var(var),
-            ..
-        }) = p
-        {
-            vars.insert(*var);
+        if let Pattern::Lookup(block) = p {
+            vars.extend(block.inputs());
+            if let GraphName::Var(var) = &block.name {
+                vars.insert(*var);
+            }
         }
     });
     vars
@@ -1009,6 +1008,79 @@ mod tests {
             ]),
             2
         );
+    }
+
+    /// Where a lookup's place, a left join and a `BIND` would each have another
+    /// go first, the place gives way. The order that is left keeps every
+    /// barrier and binds each subject before it is asked about.
+    #[test]
+    fn a_lookups_place_gives_way_to_the_order_an_answer_needs() {
+        let (o, x) = (VarId(4), VarId(5));
+        let bind = |from, var| Pattern::Bind {
+            var,
+            expr: Expression::Var(from),
+        };
+        let optional = Pattern::Optional;
+        for group in [
+            // The OPTIONAL binds the subject itself.
+            vec![
+                triple(P, "name", N),
+                optional(vec![
+                    triple(P, "floor", B),
+                    lookup(vec![triple(P, "status", S)]),
+                ]),
+            ],
+            vec![
+                triple(P, "name", N),
+                optional(vec![lookup(vec![triple(P, "status", S)])]),
+                triple(P, "expects", S),
+                triple(P, "bank", B),
+                optional(vec![
+                    triple(B, "label", o),
+                    lookup(vec![triple(B, "balance", x)]),
+                ]),
+            ],
+            // One triple holds what the subject is made of and a value to join.
+            vec![
+                triple(N, "expects", S),
+                bind(N, P),
+                lookup(vec![triple(P, "status", S)]),
+            ],
+            // The triple waits for the OPTIONAL, and that for the BIND.
+            vec![
+                bind(P, N),
+                optional(vec![
+                    triple(P, "a", P),
+                    lookup(vec![triple(P, "status", S)]),
+                ]),
+                triple(P, "b", B),
+                optional(vec![
+                    triple(o, "c", S),
+                    lookup(vec![triple(o, "balance", o)]),
+                ]),
+            ],
+        ] {
+            assert_eq!(missing(&group), None);
+            let order = reorder_patterns(&group, None, &HashSet::new());
+            let text = |p: &Pattern| format!("{p:?}");
+            let at: Vec<usize> = group
+                .iter()
+                .map(|p| order.iter().position(|q| text(q) == text(p)).unwrap())
+                .collect();
+            for (j, barriers) in left_join_order_barriers(&group, &HashSet::new())
+                .iter()
+                .enumerate()
+            {
+                assert!(barriers.iter().all(|&i| at[i] < at[j]), "{order:?}");
+            }
+            let mut within = Around::default();
+            for pattern in &order {
+                check_pattern(pattern, &within).unwrap_or_else(|e| panic!("{e}: {order:?}"));
+                within
+                    .every_row
+                    .extend(must_bind_vars(pattern, BindTargets::Bound));
+            }
+        }
     }
 
     #[test]
