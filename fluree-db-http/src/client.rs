@@ -33,7 +33,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Body(Arc<str>),
-    /// 404 or 410: there is nothing there.
+    /// 404, 410 or 204: there is nothing there.
     Nothing,
 }
 
@@ -239,13 +239,16 @@ impl ApiClient {
 
     async fn read(&self, mut response: reqwest::Response, name: &str) -> Result<Answer> {
         let status = response.status();
-        if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::NO_CONTENT
+        ) {
             return Ok(Answer::Nothing);
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(call(
                 name,
-                format!("the API answered {status}: it refused the connection's credentials"),
+                format!("the API answered {status}: it refused the credentials it was sent"),
             ));
         }
         if status.is_redirection() {

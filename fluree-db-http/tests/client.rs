@@ -108,7 +108,7 @@ async fn a_key_cannot_change_what_is_asked_for() {
 
 #[tokio::test]
 async fn nothing_there_is_an_answer_and_any_other_failure_is_not() {
-    for status in [404, 410] {
+    for status in [404, 410, 204] {
         let server = answering(ResponseTemplate::new(status)).await;
         let answer = ask(&client(&server, |_| {}), "1").await.unwrap();
         assert_eq!(answer, Answer::Nothing);
@@ -118,7 +118,7 @@ async fn nothing_there_is_an_answer_and_any_other_failure_is_not() {
         (403, "credentials"),
         (500, "500"),
         (302, "redirects are not followed"),
-        (204, "204"),
+        (202, "202"),
     ] {
         let response = ResponseTemplate::new(status)
             .insert_header("location", "http://example.com/")

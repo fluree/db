@@ -206,7 +206,7 @@ belongs on the ledger, where the subject check applies it.
 
 | The API | Result |
 |---|---|
-| Answers 404 or 410 | No triples |
+| Answers 404, 410 or 204 | No triples |
 | Answers 429 or 503 | Asked again after `Retry-After`, and never without a pause, up to `retry_secs`, then an error. A `post` is asked again only if its mapping says `repeatable`. |
 | Answers anything else but 200, or a redirect | An error |
 | Times out, or cannot be reached | An error |
