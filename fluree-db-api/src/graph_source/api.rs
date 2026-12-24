@@ -811,9 +811,11 @@ impl ApiSource {
                 super::iceberg_catalog::identity_query_error(refusal)
                     .unwrap_or(QueryError::Internal(message))
             }
-            ConnectionError::Call { .. } => QueryError::GraphSourceCall(message),
+            ConnectionError::Call { .. } | ConnectionError::Auth => {
+                QueryError::GraphSourceCall(message)
+            }
             ConnectionError::Source(_) => QueryError::InvalidQuery(message),
-            ConnectionError::Config(_) | ConnectionError::Auth(_) => QueryError::Internal(message),
+            ConnectionError::Config(_) => QueryError::Internal(message),
         }
     }
 

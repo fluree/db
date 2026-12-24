@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use fluree_db_api::{ApiError, ApiSourceCreateConfig, Fluree, FlureeBuilder};
 use fluree_db_http::{ApiMapping, Json};
+use fluree_db_iceberg::auth::AuthConfig;
 use serde_json::{json, Value};
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -1343,6 +1344,41 @@ async fn a_failed_call_fails_the_query() {
             assert!(!message.contains(hidden), "`{hidden}` in {message}");
         }
     }
+}
+
+/// Nor does a credential that cannot be obtained let a query go on. Whoever
+/// issues it may quote what it was sent, so the error does not say why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_that_is_refused_fails_the_query() {
+    let world = world(1).await;
+    let issuer = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(401).set_body_string("`t-secret` is not valid"))
+        .mount(&issuer)
+        .await;
+    let mut config = world.source(
+        "refused",
+        &[("payees", &with_subject(PAYEES_MAPPING, "\"any\""))],
+    );
+    config.auth = AuthConfig::OAuth2ClientCredentials {
+        token_url: format!("{}/token", issuer.uri()),
+        client_id: "id".into(),
+        client_secret: "t-secret".into(),
+        scope: None,
+        audience: None,
+    };
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    let query = format!("SELECT * WHERE {{ {LOCAL} OPTIONAL {{ G{{ ?payee ex:status ?s }} }} }}");
+    let query = sparql("FROM <payments:main>", "refused:main", &query);
+    let error = run(&world.fluree, &query).await.unwrap_err();
+    assert_eq!(error.status_code(), 502, "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("graph source 'refused:main': the credential could not be obtained"),
+        "{message}"
+    );
+    assert!(!message.contains("t-secret"), "{message}");
+    assert_eq!(world.asked(), [""; 0]);
 }
 
 /// A response is checked where the query reads it, and a fault there names the

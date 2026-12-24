@@ -14,9 +14,10 @@ pub type Result<T> = std::result::Result<T, ConnectionError>;
 pub enum ConnectionError {
     #[error("API source configuration: {0}")]
     Config(String),
-    /// Credential material that could not be resolved or obtained.
-    #[error("API source authentication: {0}")]
-    Auth(String),
+    /// A credential that could not be obtained. It holds no reason: whoever
+    /// issues credentials writes its own, and can quote what it was sent.
+    #[error("the credential could not be obtained; check the source's `auth`")]
+    Auth,
     /// A graph-source identity refusal from the shared auth machinery, kept
     /// typed so it is reported with the same code and status as for an Iceberg
     /// source.
@@ -33,7 +34,7 @@ impl From<IcebergError> for ConnectionError {
         match e {
             IcebergError::Config(reason) => Self::Config(reason),
             e if e.is_identity_refusal() => Self::Identity(e),
-            e => Self::Auth(e.to_string()),
+            _ => Self::Auth,
         }
     }
 }

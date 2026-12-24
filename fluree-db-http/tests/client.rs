@@ -166,6 +166,40 @@ async fn an_api_that_stays_busy_fails_the_call() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
+/// A token endpoint can quote what it was sent, and a query's caller may read
+/// the error.
+#[tokio::test]
+async fn a_refused_credential_is_told_without_the_issuers_words() {
+    let api = answering(ResponseTemplate::new(200).set_body_string("{}")).await;
+    for refusal in [
+        ResponseTemplate::new(401).set_body_string("client_secret `hunter2` is not valid"),
+        ResponseTemplate::new(200).set_body_string("hunter2"),
+    ] {
+        let issuer = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(refusal)
+            .mount(&issuer)
+            .await;
+        let client = client(&api, |config| {
+            config.auth = AuthConfig::OAuth2ClientCredentials {
+                token_url: format!("{}/token", issuer.uri()),
+                client_id: "id".into(),
+                client_secret: "hunter2".into(),
+                scope: None,
+                audience: None,
+            };
+        });
+        let error = ask(&client, "1").await.unwrap_err();
+        assert!(matches!(error, ConnectionError::Auth), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "the credential could not be obtained; check the source's `auth`"
+        );
+        assert!(!issuer.received_requests().await.unwrap().is_empty());
+    }
+    assert!(api.received_requests().await.unwrap().is_empty());
+}
+
 /// Neither no wait at all nor one of any length is taken at its word.
 #[tokio::test]
 async fn an_api_is_not_asked_again_without_a_pause() {
