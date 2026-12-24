@@ -395,7 +395,7 @@ impl Fluree {
             QueryInput::Sparql(_) => crate::format::FormatterConfig::sparql_json(),
             _ => crate::format::FormatterConfig::jsonld(),
         };
-        let mut format_config = format_config.unwrap_or(default_format);
+        let format_config = format_config.unwrap_or(default_format);
 
         // Require primary
         let primary = dataset.primary().ok_or_else(|| {
@@ -482,13 +482,6 @@ impl Fluree {
         )
         .with_dataset_read_view(dataset, derived);
 
-        // CONSTRUCT/DESCRIBE graph results must be formatted as JSON-LD.
-        if query_result.output.construct_template().is_some()
-            && format_config.format != crate::format::OutputFormat::JsonLd
-        {
-            format_config = crate::format::FormatterConfig::jsonld();
-        }
-
         // Format with tracking
         let result = query_result
             .render_for_view_tracked(
@@ -530,7 +523,7 @@ impl Fluree {
             QueryInput::Sparql(_) => crate::format::FormatterConfig::sparql_json(),
             _ => crate::format::FormatterConfig::jsonld(),
         };
-        let mut format_config = format_config.unwrap_or(default_format);
+        let format_config = format_config.unwrap_or(default_format);
 
         let primary = dataset.primary().ok_or_else(|| {
             crate::query::TrackedErrorResponse::new(400, "Dataset has no graphs", tracker.tally())
@@ -606,12 +599,6 @@ impl Fluree {
             primary.binary_graph(),
         )
         .with_dataset_read_view(dataset, derived);
-
-        if query_result.output.construct_template().is_some()
-            && format_config.format != crate::format::OutputFormat::JsonLd
-        {
-            format_config = crate::format::FormatterConfig::jsonld();
-        }
 
         let result = query_result
             .render_for_view_tracked(

@@ -1713,8 +1713,14 @@ pub fn pattern_shares_variables(pattern: &Pattern, bound_vars: &HashSet<VarId>) 
 /// another graph or endpoint, and a pattern nested there would read that one
 /// instead of its own group's. A pattern that reads the graph or endpoint
 /// variable of a `GRAPH ?g` / `SERVICE ?e` stays outside too: that variable
-/// is bound only outside the body.
-fn try_nest_deferred(compound: &mut Pattern, deferred: &DeferredPattern) -> bool {
+/// is bound only outside the body. So does one that would read another row in
+/// a `GRAPH`, there or in a UNION branch: [`reads_differ_in_graph`], where
+/// `before` is what the group has placed ahead of `compound`.
+fn try_nest_deferred(
+    compound: &mut Pattern,
+    deferred: &DeferredPattern,
+    before: &[Pattern],
+) -> bool {
     if matches!(compound, Pattern::Graph { .. } | Pattern::Service(_))
         && deferred.pattern.reads_dataset()
     {
@@ -1735,6 +1741,9 @@ fn try_nest_deferred(compound: &mut Pattern, deferred: &DeferredPattern) -> bool
         _ => None,
     };
     if scoped_var.is_some_and(|v| deferred.pattern.referenced_vars().contains(&v)) {
+        return false;
+    }
+    if reads_differ_in_graph(compound, &deferred.pattern, before) {
         return false;
     }
     match compound {
@@ -1769,6 +1778,48 @@ fn try_nest_deferred(compound: &mut Pattern, deferred: &DeferredPattern) -> bool
         }
         _ => false,
     }
+}
+
+/// Whether `deferred` would read another row inside a `GRAPH` of `compound`
+/// than beside it, after the patterns `before`. See [`either_side_may_bind`].
+/// The row a group is seeded with is not among `before`: a filter written in a
+/// UNION branch is the branch's own, and does not read the row outside it.
+fn reads_differ_in_graph(compound: &Pattern, deferred: &Pattern, before: &[Pattern]) -> bool {
+    match compound {
+        Pattern::Graph { patterns, .. } => {
+            let reads = deferred.referenced_vars();
+            either_side_may_bind(patterns, &reads, |v| {
+                before.iter().any(|p| p.produced_vars().contains(&v))
+            })
+        }
+        Pattern::Union(branches) => branches
+            .iter()
+            .flatten()
+            .any(|p| reads_differ_in_graph(p, deferred, before)),
+        _ => false,
+    }
+}
+
+/// Whether an outer row can bind one of `reads` (`outer`) that `block` can
+/// leave unbound. Beside the block a pattern reads the outer row's value there;
+/// inside a block that is run once for many outer rows, it reads none.
+pub(crate) fn either_side_may_bind(
+    block: &[Pattern],
+    reads: &[VarId],
+    outer: impl Fn(VarId) -> bool,
+) -> bool {
+    let mut either = reads
+        .iter()
+        .filter(|v| block.iter().any(|p| p.produced_vars().contains(v)) && outer(**v))
+        .peekable();
+    if either.peek().is_none() {
+        return false;
+    }
+    let certain: HashSet<VarId> = block
+        .iter()
+        .flat_map(|p| must_bind_vars(p, BindTargets::MayBeUnbound))
+        .collect();
+    either.any(|v| !certain.contains(v))
 }
 
 // =============================================================================
@@ -3666,8 +3717,8 @@ fn drain_ready_deferred(
         for dp in ready {
             let nested = dp.nestable
                 && result
-                    .last_mut()
-                    .is_some_and(|last| try_nest_deferred(last, &dp));
+                    .split_last_mut()
+                    .is_some_and(|(last, before)| try_nest_deferred(last, &dp, before));
 
             // A deferred pattern's produced variables must enter the bound set
             // so later patterns referencing them place after and correlate.
@@ -7747,6 +7798,49 @@ mod tests {
                 sp.patterns.iter().any(is_filter),
                 "Service inner patterns should contain the filter"
             );
+        }
+    }
+
+    #[test]
+    fn a_filter_stays_beside_a_graph_when_either_side_may_bind_what_it_reads() {
+        use crate::binding::Binding;
+
+        let (s, name, k, tier) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        // Binds `?name` on every row and `?k` on some.
+        let graph = || Pattern::Graph {
+            name: GraphName::Iri(Arc::from("http://example.org/g")),
+            patterns: vec![triple(s, "name", name), optional(s, "k", k)],
+        };
+        let union = || Pattern::Union(vec![vec![graph()], vec![graph()]]);
+        let reads =
+            |v| Pattern::Filter(Expression::call(Function::Bound, vec![Expression::Var(v)]));
+        // `UNDEF` leaves the filter waiting for the block.
+        let binds = |v| Pattern::Values {
+            vars: vec![s, v],
+            rows: vec![
+                vec![
+                    Binding::sid(Sid::new(100, "a")),
+                    Binding::lit(FlakeValue::Long(1), Sid::new(2, "long")),
+                ],
+                vec![Binding::sid(Sid::new(100, "b")), Binding::Unbound],
+            ],
+        };
+        for container in [graph(), union()] {
+            for (outer, read, stays) in [
+                (binds(k), k, true),
+                // The block binds `?name` on every row: one value, both sides.
+                (binds(name), name, false),
+                // Nothing outside binds `?k`.
+                (binds(tier), k, false),
+            ] {
+                let patterns = [outer, container.clone(), reads(read)];
+                let reordered = reorder_patterns(&patterns, None, &HashSet::new());
+                assert_eq!(
+                    count_patterns(&reordered, is_filter),
+                    usize::from(stays),
+                    "{reordered:?}"
+                );
+            }
         }
     }
 

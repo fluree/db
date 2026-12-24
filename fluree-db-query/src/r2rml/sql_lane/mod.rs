@@ -10,15 +10,24 @@
 //! limits), each returned page is joined to the outer rows in memory, and
 //! residual filters run in the engine over the returned rows. A `UNION`
 //! runs one statement per branch combination, each with its own residuals.
+//!
+//! An `OPTIONAL` around such a block takes the same path as a left join
+//! ([`SqlOptionalOperator`]), and a `UNION` branch that is one runs over a
+//! whole batch of outer rows ([`single_block`]), so neither sends a statement
+//! per outer row. Outer rows are gathered into full batches first, since the
+//! operators below may hand them on a few at a time.
 
 mod aggregate;
 mod lower;
+mod optional;
 mod terms;
 mod union;
 
 pub use aggregate::{
     detect_sql_block_aggregate, SqlAggregateOperator, SQL_AGGREGATE_PUSHDOWN_SITE,
 };
+pub(crate) use optional::{optional_block, single_block};
+pub use optional::{SqlOptionalOperator, SQL_OPTIONAL_PUSHDOWN_SITE};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -36,6 +45,7 @@ use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcom
 use crate::group_aggregate::TryCollectVec;
 use crate::group_aggregate::{binding_to_group_key_normalized, GroupKeyOwned};
 use crate::ir::{GraphName, Pattern};
+use crate::operator::flush::pull_window;
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::r2rml::policy::{R2rmlPolicyGate, Verdict};
 use crate::r2rml::{ColumnBatchStream, PushdownCapabilities};
@@ -46,32 +56,69 @@ use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
 use fluree_db_r2rml::TableKeys;
 
 use lower::{block_is_admissible, literal_len, lower_block, Decline, LowerInput, Lowered};
+use optional::LeftJoin;
 use terms::{seed_values, Materializer};
 use union::{UnionLayout, UNION_ALIAS};
 
 /// A seed key-set row, hashed for de-duplication.
 ///
-/// `Literal` cannot derive `Eq`/`Hash` because it carries an `f64`, so the
-/// wrapper supplies both, hashing a double by its bits and treating two NaNs
-/// as one key. That is exactly right here: the set exists to avoid sending the
-/// same key twice, and two keys that render identically are the same key.
+/// Two keys the database finds equal must be one: a table row equal to both
+/// would come back twice, and join its outer rows twice. So numbers compare by
+/// value, whichever literal they were written as. The outer rows themselves
+/// are told apart later, by the join on terms.
+///
+/// `Literal` cannot derive `Eq`/`Hash` in any case, because it carries an
+/// `f64`; a double hashes by its bits, and two NaNs are one key.
 #[derive(Clone)]
 pub(super) struct SeedKey(pub(super) Vec<Literal>);
+
+/// The integers a double holds exactly: past it, integers a database tells
+/// apart share one double.
+const EXACT_IN_DOUBLE: f64 = 9_007_199_254_740_992.0;
+
+/// The double nearest a numeric literal, which every way of writing one number
+/// shares.
+fn nearest_double(l: &Literal) -> Option<f64> {
+    let d = match l {
+        Literal::Int(i) => *i as f64,
+        Literal::Double(d) => *d,
+        Literal::Decimal { unscaled, scale } => {
+            format!("{unscaled}e{}", -i32::from(*scale)).parse().ok()?
+        }
+        _ => return None,
+    };
+    // Folds -0 into 0.
+    Some(d + 0.0)
+}
+
+/// An integer or decimal as digits and a power of ten, without trailing zeros.
+fn exact_number(l: &Literal) -> Option<(i128, i32)> {
+    let (mut digits, mut exponent) = match l {
+        Literal::Int(i) => (i128::from(*i), 0),
+        Literal::Decimal { unscaled, scale } => (*unscaled, -i32::from(*scale)),
+        _ => return None,
+    };
+    if digits == 0 {
+        return Some((0, 0));
+    }
+    while digits % 10 == 0 {
+        digits /= 10;
+        exponent += 1;
+    }
+    Some((digits, exponent))
+}
 
 impl SeedKey {
     fn hash_literal<H: std::hash::Hasher>(l: &Literal, state: &mut H) {
         use std::hash::Hash;
+        if let Some(d) = nearest_double(l) {
+            return d.to_bits().hash(state);
+        }
         std::mem::discriminant(l).hash(state);
         match l {
             Literal::Bool(b) => b.hash(state),
-            Literal::Int(i) => i.hash(state),
             Literal::Str(s) | Literal::TemplateKey(s) => s.hash(state),
             Literal::Date(d) => d.hash(state),
-            Literal::Double(d) => d.to_bits().hash(state),
-            Literal::Decimal { unscaled, scale } => {
-                unscaled.hash(state);
-                scale.hash(state);
-            }
             Literal::Timestamp { micros, tz } => {
                 micros.hash(state);
                 tz.hash(state);
@@ -82,12 +129,23 @@ impl SeedKey {
                     Self::hash_literal(i, state);
                 }
             }
+            // Hashed as numbers above; one with no double is told apart by
+            // equality alone.
+            Literal::Int(_) | Literal::Double(_) | Literal::Decimal { .. } => {}
         }
     }
 
     fn eq_literal(a: &Literal, b: &Literal) -> bool {
+        if let (Some(x), Some(y)) = (nearest_double(a), nearest_double(b)) {
+            return match (exact_number(a), exact_number(b)) {
+                (Some(p), Some(q)) => p == q,
+                (None, None) => x.to_bits() == y.to_bits(),
+                // A database compares the two as doubles, or exactly; below
+                // the bound both find what this does.
+                _ => x == y && x.abs() < EXACT_IN_DOUBLE,
+            };
+        }
         match (a, b) {
-            (Literal::Double(x), Literal::Double(y)) => x.to_bits() == y.to_bits(),
             (Literal::Set(x), Literal::Set(y)) => {
                 x.len() == y.len() && x.iter().zip(y).all(|(l, r)| Self::eq_literal(l, r))
             }
@@ -277,16 +335,12 @@ impl SqlBlockOperator {
     }
 }
 
-/// Everything that must be true of the graph, the provider, the mapping and
-/// the policy before a block is lowered; `None` means fall back.
-pub(super) async fn resolve_block(
+/// What the source behind `GRAPH <iri>` can run, when it is one that takes
+/// whole statements; `None` for every other graph.
+pub(crate) async fn source_capabilities(
     ctx: &ExecutionContext<'_>,
-    graph_iri: &Arc<str>,
-    patterns: &[Pattern],
-    child_vars: &[VarId],
-    projection: Option<&[VarId]>,
-) -> Result<Option<Resolved>> {
-    let iri = graph_iri;
+    iri: &Arc<str>,
+) -> Result<Option<PushdownCapabilities>> {
     match ctx.explicit_dataset() {
         // Dataset mode reaches the lane: a `FROM <sql-source>` query builds a
         // dataset in which the source is a named graph, and the lane serves it.
@@ -314,11 +368,27 @@ pub(super) async fn resolve_block(
     if ctx.graph_is_native(iri) {
         return Ok(None);
     }
-    let (Some(provider), Some(table_provider)) = (ctx.r2rml_provider, ctx.r2rml_table_provider)
-    else {
+    let (Some(_), Some(table_provider)) = (ctx.r2rml_provider, ctx.r2rml_table_provider) else {
         return Ok(None);
     };
-    let Some(caps) = table_provider.pushdown_capabilities(iri).await? else {
+    table_provider.pushdown_capabilities(iri).await
+}
+
+/// Everything that must be true of the graph, the provider, the mapping and
+/// the policy before a block is lowered; `None` means fall back.
+pub(super) async fn resolve_block(
+    ctx: &ExecutionContext<'_>,
+    graph_iri: &Arc<str>,
+    patterns: &[Pattern],
+    child_vars: &[VarId],
+    projection: Option<&[VarId]>,
+) -> Result<Option<Resolved>> {
+    let iri = graph_iri;
+    let Some(caps) = source_capabilities(ctx, iri).await? else {
+        return Ok(None);
+    };
+    let (Some(provider), Some(table_provider)) = (ctx.r2rml_provider, ctx.r2rml_table_provider)
+    else {
         return Ok(None);
     };
     let as_of_t = if ctx.explicit_dataset().is_some() {
@@ -587,11 +657,24 @@ struct PendingRow {
     /// The branch that produced it, so the branch's `BIND`s and residual
     /// filters run over a homogeneous batch.
     branch: usize,
+    /// The outer row it extends, by its place in the child batch.
+    child_row: usize,
     values: Vec<Binding>,
     /// The outer values, by column, of the variables the block left unbound.
     /// The block's `BIND`s and residual filters see those variables unbound,
     /// as its statement does, so the values go in after them.
     outer: Vec<(usize, Binding)>,
+}
+
+/// Pending rows of one branch taken as a batch, its `BIND`s computed and its
+/// residual filters still to run.
+struct Run {
+    branch: usize,
+    batch: Batch,
+    /// Each row's [`PendingRow::child_row`].
+    child_rows: Vec<usize>,
+    /// Each row's [`PendingRow::outer`], as `(row, column, value)`.
+    outer: Vec<(usize, usize, Binding)>,
 }
 
 /// A branch's rows, fetched once and joined to every outer batch in memory.
@@ -695,9 +778,14 @@ struct SqlBlockSource {
     out_pos: HashMap<VarId, usize>,
     /// Outer rows seen so far, the statistic behind [`BlockCache`].
     outer_rows: usize,
+    /// How many outer rows are worth gathering when a `LIMIT` above needs no
+    /// more of them.
+    outer_goal: Option<usize>,
     caches: Vec<BlockCache>,
     /// The branches run as one statement (see [`UnionLayout`]).
     grouped: bool,
+    /// Set when every outer row comes out, matched or not.
+    left: Option<LeftJoin>,
 }
 
 impl SqlBlockSource {
@@ -733,13 +821,24 @@ impl SqlBlockSource {
             child_done: false,
             out_pos,
             outer_rows: 0,
+            outer_goal: None,
             caches,
             grouped,
+            left: None,
         }
     }
 
     fn lowered(&self, branch: usize) -> &Lowered {
         &self.resolved.branches[branch].lowered
+    }
+
+    /// Whether a `LIMIT` may go into a statement for `branch`: each row it
+    /// returns must then join an outer row. A block that takes keys may be
+    /// sent without them (an outer row left one unbound, or one was too
+    /// long), and the rows the limit kept need not be the ones that join.
+    fn limit_holds(&self, branch: usize, keyset: Option<&KeySet>) -> bool {
+        let lowered = self.lowered(branch);
+        lowered.limit_is_exact && (keyset.is_some() || lowered.seeds.is_empty())
     }
 
     /// The statement for a group of branches and a key-set chunk (or
@@ -759,6 +858,8 @@ impl SqlBlockSource {
             .union
             .as_ref()
             .expect("grouped branches have a layout");
+        // Grouped branches seed alike and agree on whether a limit is exact.
+        let limit_holds = self.limit_holds(branches[0], keyset.as_ref());
         // The branches go unseeded; the key set joins the union once, on
         // the slots the seeds' columns share (the grouping precondition).
         let plans = branches
@@ -798,7 +899,7 @@ impl SqlBlockSource {
         }
         let mut order_by = Vec::new();
         let mut limit = None;
-        if layout.limit_is_exact {
+        if limit_holds {
             match &self.topk {
                 Some((ordering, k)) => {
                     if let Some(keys) = layout.order_keys(ordering) {
@@ -855,10 +956,11 @@ impl SqlBlockSource {
     /// modifiers the engine's LIMIT / top-k channels allow.
     fn plan_for(&self, branch: usize, keyset: Option<KeySet>) -> RelPlan {
         let lowered = self.lowered(branch);
+        let limit_holds = self.limit_holds(branch, keyset.as_ref());
         let root = self.seeded_root(branch, keyset);
         let mut order_by = Vec::new();
         let mut limit = None;
-        if lowered.limit_is_exact {
+        if limit_holds {
             match &self.topk {
                 // The statement answers exactly k rows, so the LIMIT goes only
                 // with the whole ORDER BY: a prefix of the keys would pick a
@@ -1439,79 +1541,172 @@ impl SqlBlockSource {
         }
         self.pending.push_back(PendingRow {
             branch,
+            child_row: child_row_idx,
             values: row,
             outer,
         });
         Ok(())
     }
 
+    /// The next pending rows, up to a batch of one branch's. `all` takes a
+    /// short run; otherwise it waits for a full batch to be pending.
+    fn take_run(&mut self, ctx: &ExecutionContext<'_>, all: bool) -> Result<Option<Run>> {
+        let Some(&PendingRow { branch, .. }) = self.pending.front() else {
+            return Ok(None);
+        };
+        if !all && self.pending.len() < ctx.batch_size {
+            return Ok(None);
+        }
+        let n = self
+            .pending
+            .iter()
+            .take(ctx.batch_size)
+            .take_while(|r| r.branch == branch)
+            .count();
+        let mut columns: Vec<Vec<Binding>> = (0..self.schema.len())
+            .map(|_| Vec::with_capacity(n))
+            .collect();
+        let mut child_rows = Vec::with_capacity(n);
+        let mut outer: Vec<(usize, usize, Binding)> = Vec::new();
+        for row_idx in 0..n {
+            let row = self.pending.pop_front().unwrap();
+            child_rows.push(row.child_row);
+            for (i, b) in row.values.into_iter().enumerate() {
+                columns[i].push(b);
+            }
+            outer.extend(row.outer.into_iter().map(|(pos, b)| (row_idx, pos, b)));
+        }
+        let mut batch = Batch::from_parts(Arc::clone(&self.schema), columns, n)
+            .map_err(|e| QueryError::Internal(e.to_string()))?;
+        for (var, expr) in &self.lowered(branch).binds {
+            let mut computed = Vec::with_capacity(batch.len());
+            for row in batch.rows() {
+                computed.push(if ctx.strict_bind_errors {
+                    expr.try_eval_to_binding(&row, Some(ctx))?
+                } else {
+                    expr.try_eval_to_binding_non_strict(&row, Some(ctx))?
+                });
+            }
+            let (schema, mut columns, len) = batch.into_parts();
+            columns[self.out_pos[var]] = computed;
+            batch = Batch::from_parts(schema, columns, len)
+                .map_err(|e| QueryError::Internal(e.to_string()))?;
+        }
+        Ok(Some(Run {
+            branch,
+            batch,
+            child_rows,
+            outer,
+        }))
+    }
+
+    /// `batch` with the source's provenance on the values `branch` bound, where
+    /// the dataset spans ledgers. The outer row's other columns are not the
+    /// source's: read by its namespaces, their IRIs would be others or none.
+    fn stamp(&self, branch: usize, batch: Batch, ctx: &ExecutionContext<'_>) -> Result<Batch> {
+        let ledger_id = match ctx.dataset {
+            Some(ds) if ds.spans_multiple_ledgers() => ds
+                .named_graph(self.graph_iri.as_ref())
+                .map(|g| Arc::clone(&g.ledger_id)),
+            _ => None,
+        };
+        let Some(ledger_id) = ledger_id else {
+            return Ok(batch);
+        };
+        let lowered = self.lowered(branch);
+        let mut own: Vec<usize> = lowered
+            .block_vars
+            .iter()
+            .chain(lowered.binds.iter().map(|(var, _)| var))
+            .filter_map(|var| self.out_pos.get(var).copied())
+            .collect();
+        own.sort_unstable();
+        own.dedup();
+        let (schema, mut columns, len) = batch.into_parts();
+        let bound = Batch::from_parts(
+            own.iter().map(|&pos| schema[pos]).collect(),
+            own.iter()
+                .map(|&pos| std::mem::take(&mut columns[pos]))
+                .collect(),
+            len,
+        )
+        .map_err(|e| QueryError::Internal(e.to_string()))?;
+        let (_, stamped, _) =
+            crate::dataset_operator::stamp_provenance(bound, &ledger_id, ctx)?.into_parts();
+        for (pos, column) in own.into_iter().zip(stamped) {
+            columns[pos] = column;
+        }
+        Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))
+    }
+
     /// The next batch of pending rows: one branch's rows at a time, its
     /// residual filters applied. `all` flushes short runs.
     fn take_batch(&mut self, ctx: &ExecutionContext<'_>, all: bool) -> Result<Option<Batch>> {
-        loop {
-            let Some(&PendingRow { branch, .. }) = self.pending.front() else {
-                return Ok(None);
-            };
-            if !all && self.pending.len() < ctx.batch_size {
-                return Ok(None);
-            }
-            let n = self
-                .pending
-                .iter()
-                .take(ctx.batch_size)
-                .take_while(|r| r.branch == branch)
-                .count();
-            let mut columns: Vec<Vec<Binding>> = (0..self.schema.len())
-                .map(|_| Vec::with_capacity(n))
-                .collect();
-            let mut outer: Vec<(usize, usize, Binding)> = Vec::new();
-            for row_idx in 0..n {
-                let row = self.pending.pop_front().unwrap();
-                for (i, b) in row.values.into_iter().enumerate() {
-                    columns[i].push(b);
-                }
-                outer.extend(row.outer.into_iter().map(|(pos, b)| (row_idx, pos, b)));
-            }
-            let mut batch = Batch::new(Arc::clone(&self.schema), columns)
-                .map_err(|e| QueryError::Internal(e.to_string()))?;
-            for (var, expr) in &self.lowered(branch).binds {
-                let mut computed = Vec::with_capacity(batch.len());
-                for row in batch.rows() {
-                    computed.push(if ctx.strict_bind_errors {
-                        expr.try_eval_to_binding(&row, Some(ctx))?
-                    } else {
-                        expr.try_eval_to_binding_non_strict(&row, Some(ctx))?
-                    });
-                }
-                let (schema, mut columns, len) = batch.into_parts();
-                columns[self.out_pos[var]] = computed;
-                batch = Batch::from_parts(schema, columns, len)
-                    .map_err(|e| QueryError::Internal(e.to_string()))?;
-            }
-            let residuals = &self.resolved.branches[branch].residuals;
-            let kept = if outer.is_empty() {
-                let mut kept = Some(batch);
+        while let Some(run) = self.take_run(ctx, all)? {
+            let residuals = &self.resolved.branches[run.branch].residuals;
+            if run.outer.is_empty() {
+                let mut kept = Some(run.batch);
                 for f in residuals {
                     let Some(b) = kept.take() else { break };
                     kept = crate::filter::filter_batch(b, f, ctx)?;
                 }
-                kept
-            } else {
-                filter_then_fill(batch, residuals, outer, ctx)?
-            };
-            let Some(batch) = kept else { continue };
-            let stamp_ledger_id = match ctx.dataset {
-                Some(ds) if ds.spans_multiple_ledgers() => ds
-                    .named_graph(self.graph_iri.as_ref())
-                    .map(|g| Arc::clone(&g.ledger_id)),
-                _ => None,
-            };
-            return Ok(Some(match stamp_ledger_id {
-                Some(ledger_id) => {
-                    crate::dataset_operator::stamp_provenance(batch, &ledger_id, ctx)?
+                match kept {
+                    Some(batch) => return self.stamp(run.branch, batch, ctx).map(Some),
+                    None => continue,
                 }
-                None => batch,
-            }));
+            }
+            // The outer values go in once the filters have run without them.
+            let keep = residual_mask(&run.batch, residuals, ctx)?;
+            let (schema, mut columns, len) = self.stamp(run.branch, run.batch, ctx)?.into_parts();
+            for (row_idx, pos, value) in run.outer {
+                columns[pos][row_idx] = value;
+            }
+            let batch = Batch::from_parts(schema, columns, len)
+                .map_err(|e| QueryError::Internal(e.to_string()))?;
+            if let Some(batch) = batch.filter_rows(&keep) {
+                return Ok(Some(batch));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Hand the pending rows that pass their residual filters to the left
+    /// join, by the outer row each extends. `all` as for [`Self::take_run`].
+    fn absorb(&mut self, ctx: &ExecutionContext<'_>, all: bool) -> Result<()> {
+        while let Some(run) = self.take_run(ctx, all)? {
+            // [`Run::outer`] is dropped: the left join takes a variable the
+            // outer row binds from the outer row itself.
+            let keep = residual_mask(
+                &run.batch,
+                &self.resolved.branches[run.branch].residuals,
+                ctx,
+            )?;
+            let Some(batch) = run.batch.filter_rows(&keep) else {
+                continue;
+            };
+            let batch = self.stamp(run.branch, batch, ctx)?;
+            let child_rows = run
+                .child_rows
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(row, kept)| kept.then_some(row));
+            if let Some(left) = &mut self.left {
+                left.add(batch, child_rows, ctx)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every statement for `child_batch` has been read. A left join can now
+    /// tell which of its rows matched; an inner join has nothing to do.
+    fn settle(&mut self, child_batch: &Batch, ctx: &ExecutionContext<'_>) -> Result<()> {
+        if self.left.is_none() {
+            return Ok(());
+        }
+        self.absorb(ctx, true)?;
+        match &mut self.left {
+            Some(left) => left.settle(child_batch, ctx),
+            None => Ok(()),
         }
     }
 }
@@ -1534,14 +1729,12 @@ fn join_key(b: &Binding, ctx: &ExecutionContext<'_>) -> Result<GroupKeyOwned> {
     }
 }
 
-/// The rows of `batch` the block's residual filters keep, with each `outer`
-/// value (its row, column and value) filled in once they have run.
-fn filter_then_fill(
-    batch: Batch,
+/// The rows of `batch` every residual filter keeps.
+fn residual_mask(
+    batch: &Batch,
     residuals: &[PreparedBoolExpression],
-    outer: Vec<(usize, usize, Binding)>,
     ctx: &ExecutionContext<'_>,
-) -> Result<Option<Batch>> {
+) -> Result<Vec<bool>> {
     let mut keep = vec![true; batch.len()];
     for f in residuals {
         for (row, keep) in batch.rows().zip(&mut keep) {
@@ -1550,13 +1743,7 @@ fn filter_then_fill(
             }
         }
     }
-    let (schema, mut columns, len) = batch.into_parts();
-    for (row_idx, pos, value) in outer {
-        columns[pos][row_idx] = value;
-    }
-    let batch =
-        Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))?;
-    Ok(batch.filter_rows(&keep))
+    Ok(keep)
 }
 
 /// `full` on the join variables at `positions` only.
@@ -1714,14 +1901,19 @@ impl Operator for SqlBlockSource {
         if self.state == OperatorState::Exhausted {
             return Ok(None);
         }
-        if self.resolved.branches.is_empty() {
+        if self.resolved.branches.is_empty() && self.left.is_none() {
             self.state = OperatorState::Exhausted;
             return Ok(None);
         }
         let graph_ctx = ctx.with_active_graph(Arc::clone(&self.graph_iri));
         loop {
             graph_ctx.checkpoint()?;
-            if let Some(batch) = self.take_batch(&graph_ctx, false)? {
+            if let Some(left) = &mut self.left {
+                if let Some(batch) = left.next_ready() {
+                    return Ok(Some(batch));
+                }
+                self.absorb(&graph_ctx, false)?;
+            } else if let Some(batch) = self.take_batch(&graph_ctx, false)? {
                 return Ok(Some(batch));
             }
             if let Some(mut inflight) = self.inflight.take() {
@@ -1783,6 +1975,8 @@ impl Operator for SqlBlockSource {
                     graph_ctx.tracker.record_statement(&self.graph_iri, &sql);
                     inflight.stream = Some((group, stream));
                     self.inflight = Some(inflight);
+                } else {
+                    self.settle(&inflight.child_batch, &graph_ctx)?;
                 }
                 continue;
             }
@@ -1793,7 +1987,12 @@ impl Operator for SqlBlockSource {
                 self.state = OperatorState::Exhausted;
                 return Ok(None);
             }
-            match self.child.next_batch(ctx).await? {
+            // A join below can hand on a row at a time, and each of its
+            // batches would be a statement.
+            let window = self
+                .outer_goal
+                .map_or(ctx.batch_size, |goal| goal.clamp(1, ctx.batch_size));
+            match pull_window(&mut self.child, &mut None, window, false, ctx).await? {
                 Some(child_batch) => {
                     self.outer_rows += child_batch.len();
                     let outgrown = self.outer_rows > self.resolved.caps.keyset_max_rows;
@@ -1835,6 +2034,7 @@ impl Operator for SqlBlockSource {
                         }
                     }
                     if chunks.is_empty() && cached.is_empty() {
+                        self.settle(&child_batch, &graph_ctx)?;
                         continue;
                     }
                     self.inflight = Some(InFlight {
@@ -1855,9 +2055,65 @@ impl Operator for SqlBlockSource {
         self.child.close();
         self.inflight = None;
         self.pending.clear();
+        if let Some(left) = &mut self.left {
+            left.clear();
+        }
         self.caches
             .iter_mut()
             .for_each(|c| *c = BlockCache::Untried);
         self.state = OperatorState::Closed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn distinct(keys: &[Literal]) -> usize {
+        keys.iter()
+            .map(|l| SeedKey(vec![l.clone()]))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    fn decimal(unscaled: i128, scale: i8) -> Literal {
+        Literal::Decimal { unscaled, scale }
+    }
+
+    #[test]
+    fn one_number_is_one_key_however_it_is_written() {
+        assert_eq!(
+            distinct(&[
+                Literal::Int(420),
+                decimal(420, 0),
+                decimal(42, -1),
+                decimal(42_000, 2),
+                Literal::Double(420.0),
+            ]),
+            1
+        );
+        assert_eq!(distinct(&[decimal(1, 1), Literal::Double(0.1)]), 1);
+        assert_eq!(
+            distinct(&[Literal::Int(0), decimal(0, 2), Literal::Double(-0.0)]),
+            1
+        );
+    }
+
+    #[test]
+    fn different_values_stay_different_keys() {
+        assert_eq!(distinct(&[decimal(1, 1), decimal(11, 2)]), 2);
+        // One double, three integers.
+        let big = 1i64 << 53;
+        assert_eq!(
+            distinct(&[
+                Literal::Int(big),
+                Literal::Int(big + 1),
+                Literal::Double(big as f64),
+            ]),
+            3
+        );
+        // A template key is text: `1` and `01` are two rows' keys.
+        let key = |s: &str| Literal::TemplateKey(s.into());
+        assert_eq!(distinct(&[key("1"), key("01"), Literal::Int(1)]), 3);
     }
 }
