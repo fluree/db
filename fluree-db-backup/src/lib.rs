@@ -19,17 +19,23 @@ pub mod backup;
 pub mod cluster;
 mod collect;
 mod copy;
+mod history;
 mod missing;
 pub mod open;
 mod plan;
+mod progress;
+mod provider;
 pub mod repo;
 pub mod restore;
+#[cfg(feature = "aws")]
+mod s3;
 pub mod store;
 #[cfg(test)]
 mod tests;
 
 pub use backup::{run_backup, BackupOptions, BackupReport, UncoveredIndex};
 pub use cluster::{AdminClient, Cluster};
+pub use copy::CopyCounts;
 pub use missing::MissingTransaction;
 pub use repo::{Job, JobKind, Policy, RepoState, Repository};
 pub use restore::{
@@ -75,6 +81,15 @@ pub enum Error {
     #[error("job {0} was taken over by another run")]
     LeaseLost(String),
 
+    /// The repository is being collected.
+    #[error("the repository is being collected")]
+    Collecting,
+
+    /// The run reached its time limit, and left its job for another run
+    /// unless it had none yet.
+    #[error("{}", time_limit(job.as_deref(), *objects))]
+    TimeLimit { job: Option<String>, objects: u64 },
+
     #[error("{0}")]
     NotFound(String),
 
@@ -92,6 +107,18 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+fn time_limit(job: Option<&str>, objects: u64) -> String {
+    match job {
+        Some(job) => format!(
+            "the time limit was reached after {objects} objects were copied; the next run \
+             continues job {job}"
+        ),
+        None => "the time limit was reached while the repository was being collected; nothing \
+                 was copied"
+            .to_string(),
+    }
+}
 
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()

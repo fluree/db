@@ -6,16 +6,18 @@
 //! `docs/operations/raft-clusters.md` for the procedure.
 
 use crate::cli::{BackupAction, BackupClusterArgs, BackupRepoArgs, BackupStoreArgs};
-use crate::error::{CliError, CliResult};
+use crate::error::{CliError, CliResult, EXIT_BACKUP_UNFINISHED};
 use colored::Colorize;
 use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
 use fluree_db_backup::{
-    abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster, JobKind,
-    MissingTransaction, ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
+    abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster,
+    CopyCounts, JobKind, MissingTransaction, ObjectStore, Policy, Repository, RestoreOptions,
+    RestoreReport,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub async fn run(action: BackupAction) -> CliResult<()> {
     match action {
@@ -50,17 +52,31 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             store,
             cluster,
             no_collect,
+            time_limit,
             json,
         } => {
+            let time_limit = time_limit
+                .map(|limit| super::token::parse_duration(&limit))
+                .transpose()?
+                .map(Duration::from_secs);
+            if time_limit.is_some_and(|limit| limit.is_zero()) {
+                return Err(CliError::Usage(
+                    "--time-limit must be longer than zero".to_string(),
+                ));
+            }
             let repository = open_repo(&repo).await?;
             let live = cluster_store(&store, Access::ReadLive).await?;
             let options = BackupOptions {
                 collect: !no_collect,
+                time_limit,
                 ..BackupOptions::default()
             };
-            let report = run_backup(live, &repository, &admin_client(&cluster), &options)
-                .await
-                .map_err(backup_err)?;
+            let ran = run_backup(live, &repository, &admin_client(&cluster), &options).await;
+            if let Err(e @ fluree_db_backup::Error::TimeLimit { .. }) = &ran {
+                eprintln!("{} {e}", "!".yellow());
+                return Err(CliError::ExitCode(EXIT_BACKUP_UNFINISHED));
+            }
+            let report = ran.map_err(backup_err)?;
             if json {
                 print_json(&report)
             } else {
@@ -160,13 +176,12 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
     } else {
         let mut table = crate::output::new_table();
         table.set_content_arrangement(ContentArrangement::Dynamic);
-        table.set_header(vec!["CHECKPOINT", "TERM", "INDEX", "CAPTURED", "PINNED"]);
+        table.set_header(vec!["CHECKPOINT", "SOURCE", "CAPTURED", "PINNED"]);
         for checkpoint in state.checkpoints.iter().rev() {
             let pinned = state.pins.iter().any(|p| p.checkpoint == checkpoint.id);
             table.add_row(vec![
                 checkpoint.id.clone(),
-                checkpoint.term.to_string(),
-                checkpoint.index.to_string(),
+                checkpoint.source.to_string(),
                 timestamp(checkpoint.captured_at_ms),
                 if pinned { "yes" } else { "" }.to_string(),
             ]);
@@ -194,7 +209,12 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
     if !state.expired.is_empty() {
         println!(
             "Expired, waiting for collection: {}",
-            state.expired.join(", ")
+            state
+                .expired
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     Ok(())
@@ -203,11 +223,10 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
 fn print_backup(report: &BackupReport) {
     match &report.published {
         Some(checkpoint) => println!(
-            "{} published checkpoint {} (term {}, index {}): {} branches",
+            "{} published checkpoint {} ({}): {} branches",
             "✓".green().bold(),
             checkpoint.id,
-            checkpoint.term,
-            checkpoint.index,
+            checkpoint.source,
             report.branches
         ),
         None => println!(
@@ -232,6 +251,7 @@ fn print_backup(report: &BackupReport) {
         copied.objects_present,
         copied.commits_read
     );
+    print_provider_copies(copied);
     for index in &report.uncovered {
         let which = match &index.reasoning_index {
             Some(id) => format!("reasoning index {id}"),
@@ -301,6 +321,7 @@ fn print_restore(report: &RestoreReport) {
         bytes(copied.bytes_written),
         copied.objects_present
     );
+    print_provider_copies(copied);
     for what in &report.not_copied {
         println!("  {} not restored: {what}", "!".yellow());
     }
@@ -350,6 +371,15 @@ fn print_restore(report: &RestoreReport) {
         for source in &report.cannot_rebuild {
             println!("    {} ({})", source.id, source.source_type);
         }
+    }
+}
+
+fn print_provider_copies(copied: &CopyCounts) {
+    if copied.copied_by_provider > 0 {
+        println!(
+            "  {} of the objects written were copied within S3",
+            copied.copied_by_provider
+        );
     }
 }
 

@@ -18,15 +18,17 @@ use fluree_db_core::reasoning_index::{ReasoningIndexId, ReasoningIndexes, Regist
 use fluree_db_nameservice::DroppedLedger;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::backup::chains;
-use crate::copy::{Copier, CopyCounts, CopyError, IndexOutcome, NoProgress};
+use crate::backup::LEDGERS;
+use crate::copy::{gather, Copier, CopyCounts, CopyError, CopyResult, IndexOutcome};
+use crate::history::Head;
 use crate::missing::{self, MissingTransaction};
-use crate::plan::{index_recovery, plan, IndexRecovery, Plan};
+use crate::plan::{by_ledger, index_recovery, plan, BranchPlan, IndexRecovery, Plan};
+use crate::progress::{Recorder, SEGMENT};
 use crate::repo::{
-    checkpoint_file_key, job_key, Job, JobKind, JobRecord, LeaseKeeper, Repository, Vouched,
-    OBJECTS,
+    checkpoint_file_key, job_key, progress_into, Job, JobKind, JobRecord, LeaseKeeper, Manifest,
+    Repository, OBJECTS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{Cluster, Error, Result};
@@ -98,7 +100,10 @@ pub async fn run_restore(
 ) -> Result<RestoreReport> {
     let holder = ulid::Ulid::new().to_string().to_lowercase();
     crate::collect::finish_abandoned(repo, &holder).await?;
-    let (job, resumed) = claim_restore(repo, &holder, options.wait_for_collection).await?;
+    let until = Instant::now() + options.wait_for_collection;
+    let (job, resumed) = repo
+        .claim_after_collection(JobKind::Restore, &holder, until)
+        .await?;
     let lease = LeaseKeeper::start(repo.clone(), job.clone());
     // A job that wrote to its target stays registered when it fails, so a
     // later run resumes it there.
@@ -178,11 +183,10 @@ async fn restore(
                     None => "the repository has no published checkpoint".to_string(),
                 })
             })?;
-            let manifest = repo.manifest(&chosen.id).await?;
             let record = JobRecord {
                 id: job.id.clone(),
                 kind: JobKind::Restore,
-                checkpoint: Some(manifest.checkpoint),
+                checkpoint: Some(chosen.checkpoint()),
                 recaptures: 0,
                 operation: Some(job.id.clone()),
                 installed_at_index: None,
@@ -217,39 +221,56 @@ async fn restore(
         message: e.to_string(),
     })?;
     let plan = plan(&checkpoint)?;
+    // The checkpoint restores without its manifest, by rebuilding indexes.
+    let state = repo.state().await?;
+    let gaps = missing::listed(repo, state.missing_transactions.as_deref()).await?;
+    let published = state
+        .checkpoints
+        .into_iter()
+        .find(|c| c.id == checkpoint_ref.id)
+        .ok_or_else(|| Error::NotFound(format!("checkpoint {}", checkpoint_ref.id)))?;
+    let manifest = match repo.manifest(&published).await {
+        Ok(manifest) => Some(manifest),
+        Err(e @ Error::Store(_)) => return Err(e),
+        Err(e) => {
+            tracing::warn!(error = %e, "indexes not restored; they will be rebuilt");
+            None
+        }
+    };
 
-    claim_target(target, &operation, &checkpoint_ref.id).await?;
+    let claimed = claim_target(target, &operation, &checkpoint_ref.id).await?;
     let resumed = std::mem::replace(touched, true);
     if !cluster.reads_store_of(&operation).await? {
-        // Nothing but the marker is there yet: leave the store as it was.
-        if !resumed {
+        // Leave a store this run took as it was.
+        if !claimed.before {
             target.delete(RESTORE_MARKER_KEY).await?;
-            *touched = false;
         }
+        *touched = resumed;
         return Err(Error::Restore(
             "the cluster does not read the store this restore was given, so nothing was \
              restored; give the store the cluster's nodes run with"
                 .to_string(),
         ));
     }
+    let records = progress_into(&job.id, &claimed.store);
+    let missing_transactions = missing::of(&plan, &gaps);
     let mut copier = Copier::new(
         Area::new(Arc::clone(repo.store()), OBJECTS),
         Area::new(Arc::clone(target), ""),
         None,
+        Recorder::load(repo, lease, Arc::clone(target), records, SEGMENT).await?,
     );
-    copier.revisit = resumed;
-    let listed = repo.state().await?.missing_transactions;
-    let gaps = missing::listed(repo, listed.as_deref()).await?;
-    let missing_transactions = missing::of(&plan, &gaps);
     copier.missing = Mutex::new(gaps);
-    let covered = copy(repo, &checkpoint_ref.id, &plan, &copier, lease)
-        .await
-        .map_err(|e| match e {
-            CopyError::Missing(why) => Error::Restore(format!(
-                "the repository cannot restore this checkpoint: {why}"
-            )),
-            CopyError::Fatal(e) => e,
-        })?;
+    let copied = copy(manifest.as_ref(), &plan, &copier, lease).await;
+    let recorded = copier.recorder.flush().await;
+    let covered = copied.map_err(|e| match e {
+        CopyError::Missing(why) => Error::Restore(format!(
+            "the repository cannot restore this checkpoint: {why}"
+        )),
+        CopyError::OutOfTime => unreachable!("a restore has no time limit"),
+        CopyError::Fatal(e) => e,
+    })?;
+    recorded?;
 
     target.sync().await?;
     let installing = install_file(checkpoint, &covered)?;
@@ -274,31 +295,12 @@ async fn restore(
     })
 }
 
-async fn claim_restore(
-    repo: &Repository,
-    holder: &str,
-    wait: Duration,
-) -> Result<(crate::repo::Job, bool)> {
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        let claimed = repo
-            .claim_job(JobKind::Restore, holder, |state, _| {
-                if state.jobs.iter().any(|j| j.kind == JobKind::Collect) {
-                    return Err(Error::Busy("the repository is being collected".to_string()));
-                }
-                Ok(())
-            })
-            .await;
-        match claimed {
-            Err(Error::Busy(why)) if why.contains("collected") => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(Error::Busy(why));
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            other => return other,
-        }
-    }
+/// A target store taken for a restore.
+struct Claimed {
+    /// The marker's name for it.
+    store: String,
+    /// The marker was there: an earlier run took the store.
+    before: bool,
 }
 
 /// Take the target for `operation`: it must be empty, or hold this
@@ -308,15 +310,14 @@ async fn claim_target(
     target: &Arc<dyn ObjectStore>,
     operation: &str,
     checkpoint: &str,
-) -> Result<()> {
-    let marker = RestoreMarker {
-        operation: operation.to_string(),
-        checkpoint: checkpoint.to_string(),
-    };
+) -> Result<Claimed> {
     if let Some(bytes) = target.get(RESTORE_MARKER_KEY).await? {
         let found: RestoreMarker = crate::repo::from_json(RESTORE_MARKER_KEY, &bytes)?;
-        if found == marker {
-            return Ok(());
+        if found.operation == operation && found.checkpoint == checkpoint {
+            return Ok(Claimed {
+                store: found.store,
+                before: true,
+            });
         }
         return Err(Error::Restore(format!(
             "the target store holds another restore ({} of checkpoint {})",
@@ -328,6 +329,11 @@ async fn claim_target(
             "the target store is not empty; a restore needs an empty store".to_string(),
         ));
     }
+    let marker = RestoreMarker {
+        operation: operation.to_string(),
+        checkpoint: checkpoint.to_string(),
+        store: ulid::Ulid::new().to_string().to_lowercase(),
+    };
     let bytes = crate::repo::to_json(&marker);
     target.put(RESTORE_MARKER_KEY, &bytes).await?;
     if target.get(RESTORE_MARKER_KEY).await?.as_deref() != Some(&bytes[..]) {
@@ -335,7 +341,10 @@ async fn claim_target(
             "another restore took the target store".to_string(),
         ));
     }
-    Ok(())
+    Ok(Claimed {
+        store: marker.store,
+        before: false,
+    })
 }
 
 /// What the restore copied of each branch's indexes.
@@ -347,83 +356,86 @@ struct Covered {
 }
 
 async fn copy(
-    repo: &Repository,
-    checkpoint: &str,
+    manifest: Option<&Manifest>,
     plan: &Plan,
-    copier: &Copier,
+    copier: &Copier<'_>,
     lease: &LeaseKeeper,
-) -> std::result::Result<Covered, CopyError> {
-    let lost = copier
-        .walk_commits(
-            plan.heads(),
-            &chains(plan),
-            &mut HashSet::new(),
-            &mut NoProgress,
-        )
-        .await?;
-    if let Some(lost) = lost.first() {
+) -> CopyResult<Covered> {
+    let heads: Vec<Head> = plan
+        .branches
+        .iter()
+        .map(|branch| Head {
+            branch,
+            gained: branch.t,
+        })
+        .collect();
+    let history = copier.copy_history(&heads).await?;
+    if let Some(lost) = history.unlisted.first() {
         return Err(CopyError::Missing(lost.to_string()));
     }
+    let sources: Vec<_> = plan.graph_sources.iter().collect();
+    copier.copy_mappings(&sources).await?;
+    let ledgers = gather(by_ledger(&plan.branches), LEDGERS, |branches| async move {
+        let mut covered = Covered::default();
+        for branch in branches {
+            lease.confirm().await?;
+            copier.copy_settings(branch).await?;
+            copy_indexes(manifest, branch, copier, &mut covered).await?;
+        }
+        Ok(covered)
+    })
+    .await?;
     let mut covered = Covered::default();
-    for branch in &plan.branches {
-        lease.confirm().await?;
-        for config in &branch.configs {
-            copier.ensure(config, &branch.chain).await?;
-        }
-        if let Some(retention) = &branch.retention {
-            copier.copy_retention(retention, &branch.chain).await?;
-        }
-        if let Some(commit) = &branch.commit {
-            copier.ensure(commit, &branch.chain).await?;
-        }
-
-        let root = branch.index.as_ref().map(|(root, _)| root);
-        let reasoning = match repo.vouched(checkpoint, &branch.key, root).await? {
-            Vouched::Nothing => continue,
-            Vouched::Untrusted(why) => {
-                tracing::warn!(branch = %branch.key, %why, "indexes not restored; they will be rebuilt");
-                continue;
-            }
-            Vouched::Covered { index, reasoning } => {
-                if let Some(root) = root.filter(|_| index) {
-                    match copier.copy_index(root, &branch.chain, None).await? {
-                        IndexOutcome::Covered { .. } => {
-                            covered.indexes.insert(branch.key.clone());
-                        }
-                        IndexOutcome::Uncovered(why) => {
-                            tracing::warn!(branch = %branch.key, %why, "index not restored; it will be rebuilt");
-                        }
-                    }
-                }
-                reasoning
-            }
-        };
-        for (index_id, head) in &branch.reasoning {
-            if !reasoning.contains(index_id) {
-                continue;
-            }
-            match copier.copy_reasoning(index_id, head, &branch.chain).await? {
-                IndexOutcome::Covered { .. } => {
-                    covered
-                        .reasoning
-                        .entry(branch.key.clone())
-                        .or_default()
-                        .insert(index_id.clone());
-                }
-                IndexOutcome::Uncovered(why) => {
-                    tracing::warn!(branch = %branch.key, %index_id, %why, "reasoning index not restored");
-                }
-            }
-        }
-    }
-    for source in &plan.graph_sources {
-        for mapping in &source.mappings {
-            copier
-                .ensure(mapping, std::slice::from_ref(&source.namespace))
-                .await?;
-        }
+    for ledger in ledgers {
+        covered.indexes.extend(ledger.indexes);
+        covered.reasoning.extend(ledger.reasoning);
     }
     Ok(covered)
+}
+
+/// Copy the indexes the repository covers of `branch`.
+async fn copy_indexes(
+    manifest: Option<&Manifest>,
+    branch: &BranchPlan,
+    copier: &Copier<'_>,
+    covered: &mut Covered,
+) -> CopyResult<()> {
+    let coverage = match manifest.map(|m| m.coverage(branch)) {
+        None => return Ok(()),
+        Some(Ok(coverage)) => coverage,
+        Some(Err(why)) => {
+            tracing::warn!(branch = %branch.key, %why, "indexes not restored; they will be rebuilt");
+            return Ok(());
+        }
+    };
+    if let Some((root, _)) = branch.index.as_ref().filter(|_| coverage.index) {
+        match copier.copy_index(root, &branch.chain, None).await? {
+            IndexOutcome::Covered { .. } => {
+                covered.indexes.insert(branch.key.clone());
+            }
+            IndexOutcome::Uncovered(why) => {
+                tracing::warn!(branch = %branch.key, %why, "index not restored; it will be rebuilt");
+            }
+        }
+    }
+    for (index_id, head) in &branch.reasoning {
+        if !coverage.reasoning.contains(index_id) {
+            continue;
+        }
+        match copier.copy_reasoning(index_id, head, &branch.chain).await? {
+            IndexOutcome::Covered { .. } => {
+                covered
+                    .reasoning
+                    .entry(branch.key.clone())
+                    .or_default()
+                    .insert(index_id.clone());
+            }
+            IndexOutcome::Uncovered(why) => {
+                tracing::warn!(branch = %branch.key, %index_id, %why, "reasoning index not restored");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The checkpoint file to install, and what it leaves to rebuild.

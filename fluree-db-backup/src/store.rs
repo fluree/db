@@ -21,7 +21,7 @@ pub struct StoreError {
 }
 
 impl StoreError {
-    fn new(key: &str, message: impl ToString) -> Self {
+    pub(crate) fn new(key: &str, message: impl ToString) -> Self {
         Self {
             key: key.to_string(),
             message: message.to_string(),
@@ -30,6 +30,42 @@ impl StoreError {
 }
 
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
+
+/// Where a storage provider keeps an object, for another store of the same
+/// provider to copy it from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderObject {
+    /// The endpoint of the service that holds it, `None` for the provider's
+    /// own.
+    pub endpoint: Option<String>,
+    pub bucket: String,
+    pub key: String,
+}
+
+/// How [`ObjectStore::copy_within`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderCopy {
+    /// Copied. `sha256` is the digest the provider gives for the object it
+    /// wrote, when it gives one.
+    Copied {
+        sha256: Option<[u8; 32]>,
+    },
+    /// An object is at the key already; it was left as it is.
+    Exists,
+    SourceMissing,
+    /// The object is not with this store's provider.
+    Unsupported,
+}
+
+/// A storage provider that copies objects itself.
+#[async_trait]
+pub trait Provider: Debug + Send + Sync {
+    /// Where the object at `address` is.
+    fn object(&self, address: &str) -> StoreResult<ProviderObject>;
+
+    /// Copy `source` to `address`, unless an object is there.
+    async fn copy(&self, source: &ProviderObject, address: &str) -> StoreResult<ProviderCopy>;
+}
 
 /// What the backup needs of a store.
 #[async_trait]
@@ -41,6 +77,13 @@ pub trait ObjectStore: Debug + Send + Sync {
 
     /// Every key under `prefix`, in no particular order.
     async fn list(&self, prefix: &str) -> StoreResult<Vec<String>>;
+
+    /// [`Self::list`], with each object's size where the store lists it, and
+    /// 0 where it does not.
+    async fn list_sized(&self, prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        let keys = self.list(prefix).await?;
+        Ok(keys.into_iter().map(|key| (key, 0)).collect())
+    }
 
     /// Write `bytes` at `key`. For objects whose key decides their bytes,
     /// and for records only one job holder writes.
@@ -62,10 +105,32 @@ pub trait ObjectStore: Debug + Send + Sync {
     /// Remove the object at `key`; removing an absent object succeeds.
     async fn delete(&self, key: &str) -> StoreResult<()>;
 
+    /// [`Self::delete`] every key of `keys`.
+    async fn delete_all(&self, keys: &[String]) -> StoreResult<()> {
+        for key in keys {
+            self.delete(key).await?;
+        }
+        Ok(())
+    }
+
     /// Put every write made so far on the device, before something that
     /// names those objects is published.
     async fn sync(&self) -> StoreResult<()> {
         Ok(())
+    }
+
+    /// Where the provider keeps the object at `key`, `None` for a store
+    /// whose provider does not copy objects itself.
+    fn provider_object(&self, key: &str) -> StoreResult<Option<ProviderObject>> {
+        let _ = key;
+        Ok(None)
+    }
+
+    /// Have the provider copy `source` to `key` unless an object is there,
+    /// without its bytes passing through this process.
+    async fn copy_within(&self, source: &ProviderObject, key: &str) -> StoreResult<ProviderCopy> {
+        let _ = (source, key);
+        Ok(ProviderCopy::Unsupported)
     }
 }
 
@@ -73,11 +138,23 @@ pub trait ObjectStore: Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct StorageStore<S> {
     storage: S,
+    provider: Option<Arc<dyn Provider>>,
 }
 
 impl<S> StorageStore<S> {
     pub fn new(storage: S) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            provider: None,
+        }
+    }
+
+    /// A store whose provider copies objects itself.
+    pub fn with_provider(storage: S, provider: Arc<dyn Provider>) -> Self {
+        Self {
+            storage,
+            provider: Some(provider),
+        }
     }
 }
 
@@ -133,6 +210,24 @@ where
             .collect())
     }
 
+    async fn list_sized(&self, prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        // Only a remote store lists sizes, and there one request does both.
+        if prefix.is_empty() || !self.storage.is_remote() {
+            let keys = self.list(prefix).await?;
+            return Ok(keys.into_iter().map(|key| (key, 0)).collect());
+        }
+        let listed = self
+            .storage
+            .list_prefix_with_metadata(&self.address(prefix))
+            .await
+            .map_err(|e| StoreError::new(prefix, e))?;
+        Ok(listed
+            .into_iter()
+            .map(|object| (key_of(&object.address).to_string(), object.size_bytes))
+            .filter(|(key, _)| key.starts_with(prefix))
+            .collect())
+    }
+
     async fn put(&self, key: &str, bytes: &[u8]) -> StoreResult<()> {
         self.storage
             .write_bytes(&self.address(key), bytes)
@@ -174,11 +269,31 @@ where
         }
     }
 
+    async fn delete_all(&self, keys: &[String]) -> StoreResult<()> {
+        let addresses: Vec<String> = keys.iter().map(|key| self.address(key)).collect();
+        match self.storage.delete_many(&addresses).await.pop() {
+            None => Ok(()),
+            Some((address, e)) => Err(StoreError::new(key_of(&address), e)),
+        }
+    }
+
     async fn sync(&self) -> StoreResult<()> {
         self.storage
             .sync()
             .await
             .map_err(|e| StoreError::new("", e))
+    }
+
+    fn provider_object(&self, key: &str) -> StoreResult<Option<ProviderObject>> {
+        let provider = self.provider.as_ref();
+        provider.map(|p| p.object(&self.address(key))).transpose()
+    }
+
+    async fn copy_within(&self, source: &ProviderObject, key: &str) -> StoreResult<ProviderCopy> {
+        match &self.provider {
+            Some(provider) => provider.copy(source, &self.address(key)).await,
+            None => Ok(ProviderCopy::Unsupported),
+        }
     }
 }
 
@@ -215,11 +330,19 @@ impl ObjectStore for TieredStore {
     }
 
     async fn list(&self, prefix: &str) -> StoreResult<Vec<String>> {
-        let mut keys = self.commit.list(prefix).await?;
-        keys.retain(|key| fluree_db_api::tier_routes_to_commit(key));
-        let mut index = self.index.list(prefix).await?;
-        index.retain(|key| !fluree_db_api::tier_routes_to_commit(key));
-        keys.extend(index);
+        let listed = self.list_sized(prefix).await?;
+        Ok(listed.into_iter().map(|(key, _)| key).collect())
+    }
+
+    async fn list_sized(&self, prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        let mut keys = self.commit.list_sized(prefix).await?;
+        keys.retain(|(key, _)| fluree_db_api::tier_routes_to_commit(key));
+        // A prefix that names the commit tier holds nothing of the other.
+        if !fluree_db_api::tier_routes_to_commit(prefix) {
+            let mut index = self.index.list_sized(prefix).await?;
+            index.retain(|(key, _)| !fluree_db_api::tier_routes_to_commit(key));
+            keys.extend(index);
+        }
         Ok(keys)
     }
 
@@ -244,9 +367,26 @@ impl ObjectStore for TieredStore {
         self.route(key).delete(key).await
     }
 
+    async fn delete_all(&self, keys: &[String]) -> StoreResult<()> {
+        let (commit, index): (Vec<String>, Vec<String>) = keys
+            .iter()
+            .cloned()
+            .partition(|key| fluree_db_api::tier_routes_to_commit(key));
+        self.commit.delete_all(&commit).await?;
+        self.index.delete_all(&index).await
+    }
+
     async fn sync(&self) -> StoreResult<()> {
         self.commit.sync().await?;
         self.index.sync().await
+    }
+
+    fn provider_object(&self, key: &str) -> StoreResult<Option<ProviderObject>> {
+        self.route(key).provider_object(key)
+    }
+
+    async fn copy_within(&self, source: &ProviderObject, key: &str) -> StoreResult<ProviderCopy> {
+        self.route(key).copy_within(source, key).await
     }
 }
 
@@ -270,6 +410,18 @@ impl Area {
         format!("{}{live_key}", self.prefix)
     }
 
+    pub fn provider_object(&self, live_key: &str) -> StoreResult<Option<ProviderObject>> {
+        self.store.provider_object(&self.key(live_key))
+    }
+
+    pub async fn copy_within(
+        &self,
+        source: &ProviderObject,
+        live_key: &str,
+    ) -> StoreResult<ProviderCopy> {
+        self.store.copy_within(source, &self.key(live_key)).await
+    }
+
     pub async fn get(&self, live_key: &str) -> StoreResult<Option<Vec<u8>>> {
         self.store.get(&self.key(live_key)).await
     }
@@ -284,10 +436,17 @@ impl Area {
 
     /// Live keys under `live_prefix`.
     pub async fn list(&self, live_prefix: &str) -> StoreResult<Vec<String>> {
-        let keys = self.store.list(&self.key(live_prefix)).await?;
-        Ok(keys
+        let listed = self.list_sized(live_prefix).await?;
+        Ok(listed.into_iter().map(|(key, _)| key).collect())
+    }
+
+    /// Live keys under `live_prefix`, with [`ObjectStore::list_sized`]'s
+    /// sizes.
+    pub async fn list_sized(&self, live_prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        let listed = self.store.list_sized(&self.key(live_prefix)).await?;
+        Ok(listed
             .into_iter()
-            .filter_map(|key| key.strip_prefix(&self.prefix).map(str::to_string))
+            .filter_map(|(key, size)| Some((key.strip_prefix(&self.prefix)?.to_string(), size)))
             .collect())
     }
 }
@@ -372,6 +531,10 @@ pub(crate) mod tests {
             self.counts.creates.fetch_add(1, Ordering::SeqCst);
             self.inner.put(key, bytes).await
         }
+        async fn delete_all(&self, keys: &[String]) -> StoreResult<()> {
+            self.counts.deletes.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete_all(keys).await
+        }
         async fn create(&self, key: &str, bytes: &[u8]) -> StoreResult<bool> {
             self.counts.creates.fetch_add(1, Ordering::SeqCst);
             self.inner.create(key, bytes).await
@@ -388,6 +551,16 @@ pub(crate) mod tests {
         async fn delete(&self, key: &str) -> StoreResult<()> {
             self.counts.deletes.fetch_add(1, Ordering::SeqCst);
             self.inner.delete(key).await
+        }
+        fn provider_object(&self, key: &str) -> StoreResult<Option<ProviderObject>> {
+            self.inner.provider_object(key)
+        }
+        async fn copy_within(
+            &self,
+            source: &ProviderObject,
+            key: &str,
+        ) -> StoreResult<ProviderCopy> {
+            self.inner.copy_within(source, key).await
         }
     }
 

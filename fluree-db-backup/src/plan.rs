@@ -12,8 +12,10 @@ use fluree_db_core::{ContentId, ContentKind, LedgerId, StorageNamespace, Storage
 use fluree_db_nameservice::{
     ConfigValue, DroppedLedger, GraphSourceRecord, GraphSourceType, NameBinding, NsRecord,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
+use crate::repo::Coverage;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone)]
@@ -22,16 +24,6 @@ pub(crate) struct Plan {
     pub graph_sources: Vec<GraphSourcePlan>,
     /// Objects the checkpoint names that a backup does not copy.
     pub not_copied: Vec<String>,
-}
-
-impl Plan {
-    /// Every branch's head commit, with the branch's key.
-    pub fn heads(&self) -> Vec<(ContentId, String)> {
-        let heads = self.branches.iter();
-        heads
-            .filter_map(|b| Some((b.commit.clone()?, b.key.clone())))
-            .collect()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +64,71 @@ pub(crate) struct GraphSourcePlan {
     pub namespace: StorageNamespace,
     /// Its mapping documents, stored by content id in its folder.
     pub mappings: Vec<ContentId>,
+}
+
+/// Names what [`BranchPlan::fingerprint`] stands for having copied. Raised
+/// when a release copies more of a branch than the one before it, so that
+/// it does not take a branch an older release backed up as complete.
+const COPIED: u32 = 1;
+
+impl BranchPlan {
+    /// A digest of everything the checkpoint names for the branch. Two
+    /// checkpoints that give a branch the same one reach the same objects
+    /// of it, but for the removal journal, which grows under its lineage's
+    /// name.
+    pub fn fingerprint(&self) -> String {
+        let named = serde_json::json!({
+            "copied": COPIED,
+            "key": self.key,
+            "chain": self
+                .chain
+                .iter()
+                .map(|ns| (ns.root().to_string(), ns.branch_prefix().to_string()))
+                .collect::<Vec<_>>(),
+            "commit": self.commit.as_ref().map(ToString::to_string),
+            "index": self.index.as_ref().map(|(id, _)| id.to_string()),
+            "configs": self.configs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "retention": self.retention.as_ref().map(|r| {
+                (
+                    &r.chunks,
+                    r.schedule.as_ref().map(ToString::to_string),
+                    r.lineage.as_ref().map(ToString::to_string),
+                )
+            }),
+            "reasoning": self.reasoning,
+        });
+        hex::encode(Sha256::digest(named.to_string().as_bytes()))
+    }
+
+    /// Whether `coverage` has every index the checkpoint names for the
+    /// branch.
+    pub fn covered_by(&self, coverage: &Coverage) -> bool {
+        (self.index.is_none() || coverage.index)
+            && self
+                .reasoning
+                .iter()
+                .all(|(id, _)| coverage.reasoning.contains(id))
+    }
+}
+
+/// `branches` by the ledger they belong to, a branch after those it came
+/// from. Branches of one ledger share objects (a fork starts with its
+/// parent's index), so a copy takes them in turn.
+pub(crate) fn by_ledger<'b>(
+    branches: impl IntoIterator<Item = &'b BranchPlan>,
+) -> Vec<Vec<&'b BranchPlan>> {
+    let mut ledgers: BTreeMap<String, Vec<&BranchPlan>> = BTreeMap::new();
+    for branch in branches {
+        ledgers
+            .entry(branch.chain[0].root().to_string())
+            .or_default()
+            .push(branch);
+    }
+    let mut ledgers: Vec<_> = ledgers.into_values().collect();
+    for branches in &mut ledgers {
+        branches.sort_by_key(|branch| branch.chain.len());
+    }
+    ledgers
 }
 
 /// The longest branch ancestry a plan follows; only a corrupt record

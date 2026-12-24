@@ -72,10 +72,26 @@ async fn s3_from(config: fluree_db_storage_aws::S3Config) -> Result<Arc<dyn Obje
     let sdk = fluree_db_connection::aws::get_or_init_sdk_config()
         .await
         .map_err(|e| Error::Unsupported(format!("AWS configuration: {e}")))?;
+    s3_with(sdk, config).await
+}
+
+#[cfg(feature = "aws")]
+pub(crate) async fn s3_with(
+    sdk: &aws_config::SdkConfig,
+    config: fluree_db_storage_aws::S3Config,
+) -> Result<Arc<dyn ObjectStore>> {
+    let endpoint = config.endpoint.clone();
     let storage = fluree_db_storage_aws::S3Storage::new(sdk, config)
         .await
         .map_err(|e| Error::Unsupported(format!("S3: {e}")))?;
-    Ok(Arc::new(StorageStore::new(storage)))
+    let provider = crate::s3::S3Provider {
+        storage: storage.clone(),
+        endpoint,
+    };
+    Ok(Arc::new(StorageStore::with_provider(
+        storage,
+        Arc::new(provider),
+    )))
 }
 
 #[cfg(not(feature = "aws"))]
