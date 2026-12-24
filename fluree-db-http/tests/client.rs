@@ -200,6 +200,39 @@ async fn a_refused_credential_is_told_without_the_issuers_words() {
     assert!(api.received_requests().await.unwrap().is_empty());
 }
 
+/// The last of these waits longer than `retry_secs` for its turn. The API has not
+/// seen it yet, so it still has all of that to be asked again.
+#[tokio::test]
+async fn a_wait_for_a_slot_is_not_a_wait_on_the_api() {
+    let server = MockServer::start().await;
+    let asked = std::sync::Mutex::new(std::collections::HashSet::new());
+    Mock::given(method("GET"))
+        .respond_with(move |request: &wiremock::Request| {
+            let first = asked.lock().unwrap().insert(request.url.path().to_owned());
+            let answer = match first {
+                true => ResponseTemplate::new(429),
+                false => ResponseTemplate::new(200).set_body_string("{}"),
+            };
+            answer.set_delay(Duration::from_millis(200))
+        })
+        .mount(&server)
+        .await;
+    let client = client(&server, |config| {
+        config.limits.in_flight = 1;
+        config.limits.retry_secs = 1;
+    });
+    let client = Arc::new(client);
+    let mut asking = tokio::task::JoinSet::new();
+    for id in 1..=7 {
+        let client = Arc::clone(&client);
+        asking.spawn(async move { ask(&client, &id.to_string()).await });
+    }
+    while let Some(answer) = asking.join_next().await {
+        answer.unwrap().unwrap();
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 14);
+}
+
 /// Neither no wait at all nor one of any length is taken at its word.
 #[tokio::test]
 async fn an_api_is_not_asked_again_without_a_pause() {

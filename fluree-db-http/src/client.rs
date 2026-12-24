@@ -104,7 +104,7 @@ impl ApiClient {
         );
         let started = Instant::now();
         async {
-            let answer = self.get_patiently(request, name, started).await;
+            let answer = self.get_patiently(request, name).await;
             let span = tracing::Span::current();
             span.record("elapsed_ms", started.elapsed().as_millis() as u64);
             if let Ok(Answer::Body(body)) = &answer {
@@ -120,20 +120,19 @@ impl ApiClient {
         .await
     }
 
-    async fn get_patiently(
-        &self,
-        request: &RenderedRequest,
-        name: &str,
-        started: Instant,
-    ) -> Result<Answer> {
+    async fn get_patiently(&self, request: &RenderedRequest, name: &str) -> Result<Answer> {
         let url = self.url(request)?;
         let patience = Duration::from_secs(self.limits.retry_secs);
         let mut wait = FIRST_WAIT;
         let mut attempts = 0;
+        // Since the first request went out: a wait for this server's own other
+        // requests is not a wait on the API.
+        let mut first_sent = None;
         loop {
             attempts += 1;
             // Held for the attempt alone, so waiting blocks no other request.
             let permit = self.in_flight.acquire().await;
+            let started = *first_sent.get_or_insert_with(Instant::now);
             let response = self.send(&url, request, name).await?;
             let status = response.status();
             tracing::Span::current()
