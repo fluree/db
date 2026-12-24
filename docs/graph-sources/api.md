@@ -157,7 +157,7 @@ The host of the query gives the values. A query cannot name or change one.
   verified bearer token or a header of the request:
 
   ```bash
-  fluree server run \
+  fluree server run -- \
     --data-auth-session-value customerId=claim:customer_id \
     --data-auth-session-value accessToken=header:x-customer-token
   ```
