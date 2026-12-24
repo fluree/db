@@ -70,7 +70,9 @@ that both a mapping and the connection set is refused.
 ## Subjects must be found first
 
 A block runs only when every subject it reads is bound, on every row. Otherwise
-the query is refused before any request is made, and the error says why:
+the query is refused before any request is made, and the error says why. The one
+thing a query cannot tell in advance is a `BIND` that fails on some rows: that is
+an error when such a row is reached, after requests for the rows before it.
 
 ```text
 graph source 'payee-api:main' answers only about subjects the query has already
