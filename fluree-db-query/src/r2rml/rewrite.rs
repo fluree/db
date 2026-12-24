@@ -964,16 +964,20 @@ pub fn rewrite_patterns_for_r2rml(
         });
         // A folded constant keeps a wildcard row only when that ROW holds it,
         // while the graph keeps every triple of a subject holding it on any of
-        // its rows: fold only where each subject is one row's and no other
-        // triples map can mint the same subjects without naming the folded
+        // its rows: fold only where each subject is one row's and no map the
+        // wildcard reads can hold such a subject without naming the folded
         // predicate(s).
         let const_preds: Vec<&str> = const_members
             .iter()
             .filter_map(|m| m.predicate_filter.as_deref())
             .collect();
+        let class = wildcard.and_then(|idx| match &result_patterns[idx] {
+            Pattern::R2rml(rp) => rp.class_filter.as_deref(),
+            _ => None,
+        });
         let can_fold = wildcard.is_some()
             && !cannot_rise
-            && wildcard_const_fold_is_safe(mapping, &const_preds)
+            && wildcard_const_fold_is_safe(mapping, class, &const_preds)
             && one_row_per_subject(mapping, keys, const_preds.iter().copied());
         match wildcard {
             Some(idx) if can_fold => {
@@ -1492,53 +1496,37 @@ fn one_row_per_subject<'p>(
         })
 }
 
-/// Whether folding constant constraints on `predicates` onto a wildcard scan
-/// cannot drop triples from another TriplesMap.
+/// Whether folding constants on `predicates` onto a wildcard that reads the
+/// maps of `class` (every map when `None`) cannot drop triples.
 ///
-/// The folded `star_constraints` keep a row only when its own TriplesMap names
-/// every predicate in `predicates`. Any TriplesMap that does not name all of
-/// them fails the check on every row. That is sound only when no non-covering
-/// map can mint the same subject as any map naming at least one predicate in
-/// `predicates` (covering or partial-covering). If any predicate is unmapped,
-/// no subject can satisfy the constants at all, so the folded scan returning
-/// empty is exact.
+/// The folded constants are checked on each row, so every row of a map that
+/// lacks one of the predicates fails. That loses nothing when no subject of
+/// that map can hold every constant: some predicate it lacks comes only from
+/// maps whose subjects never meet its own, or from no map at all.
 fn wildcard_const_fold_is_safe(
     mapping: Option<&CompiledR2rmlMapping>,
+    class: Option<&str>,
     predicates: &[&str],
 ) -> bool {
     let Some(mapping) = mapping else {
         return false;
     };
-    if predicates.iter().any(|p| {
-        mapping
-            .triples_maps
-            .values()
-            .all(|tm| tm.predicate_object_maps_for(p).next().is_none())
-    }) {
-        return true;
-    }
-    let names_any: Vec<&TriplesMap> = mapping
+    let names = |tm: &TriplesMap, pred: &str| tm.predicate_object_maps_for(pred).next().is_some();
+    // A class goes onto a wildcard only when no other map shares its subjects
+    // (`wildcard_class_fusion_is_safe`), so the maps outside it play no part.
+    let read: Vec<&TriplesMap> = mapping
         .triples_maps
         .values()
-        .filter(|tm| {
-            predicates
-                .iter()
-                .any(|p| tm.predicate_object_maps_for(p).next().is_some())
-        })
+        .filter(|tm| class.is_none_or(|class| tm.classes().iter().any(|c| c == class)))
         .collect();
-    mapping
-        .triples_maps
-        .values()
-        .filter(|tm| {
-            !predicates
-                .iter()
-                .all(|p| tm.predicate_object_maps_for(p).next().is_some())
-        })
-        .all(|other| {
-            names_any
-                .iter()
-                .all(|m| std::ptr::eq(other, *m) || other.subjects_provably_disjoint(m))
-        })
+    read.iter().all(|tm| {
+        predicates.iter().all(|p| names(tm, p))
+            || predicates.iter().filter(|p| !names(tm, p)).any(|p| {
+                read.iter()
+                    .filter(|other| names(other, p))
+                    .all(|other| tm.subjects_provably_disjoint(other))
+            })
+    })
 }
 
 /// Rewrite `patterns` for the R2RML graph source `graph_source_id`
@@ -3562,6 +3550,61 @@ mod tests {
             "disjoint map cannot share subjects, constant may fold: {folded:?}"
         );
         assert_eq!(folded[0].star_constraints.len(), 1);
+    }
+
+    #[test]
+    fn the_wildcard_const_fold_guard_judges_only_maps_that_can_lose_rows() {
+        const WHOLE: &str = "http://example.org/Whole";
+        const LINE_NO: &str = "http://example.org/lineNo";
+        const EXTRA: &str = "http://example.org/extra";
+        const NOTE: &str = "http://example.org/note";
+        let map = |iri: &str, template: &str, predicates: &[&str]| {
+            predicates.iter().fold(
+                TriplesMap::new(iri, "order_lines").with_subject_template(template),
+                |tm, p| tm.with_predicate_object(pom(p, "line_id")),
+            )
+        };
+        let line = "http://example.org/line/{line_id}";
+
+        // One subject split over two maps, beside a class one map holds whole.
+        // The split maps refuse the fold only while the wildcard reads them.
+        let mapping = CompiledR2rmlMapping::new(vec![
+            map("#LineA", line, &[LINE_NO]),
+            map("#LineB", line, &[EXTRA]),
+            map("#Whole", "http://example.org/whole/{line_id}", &[LINE_NO]).with_class(WHOLE),
+        ]);
+        assert!(!wildcard_const_fold_is_safe(
+            Some(&mapping),
+            None,
+            &[LINE_NO]
+        ));
+        assert!(wildcard_const_fold_is_safe(
+            Some(&mapping),
+            Some(WHOLE),
+            &[LINE_NO]
+        ));
+
+        // Two constants: `#LineB` shares its subjects with the map naming
+        // `lineNo`, but no line can hold `note`, so its rows are no loss.
+        let mapping = CompiledR2rmlMapping::new(vec![
+            map("#LineA", line, &[LINE_NO]),
+            map("#LineB", line, &[EXTRA]),
+            map(
+                "#Note",
+                "http://example.org/note/{line_id}",
+                &[LINE_NO, NOTE],
+            ),
+        ]);
+        assert!(!wildcard_const_fold_is_safe(
+            Some(&mapping),
+            None,
+            &[LINE_NO]
+        ));
+        assert!(wildcard_const_fold_is_safe(
+            Some(&mapping),
+            None,
+            &[LINE_NO, NOTE]
+        ));
     }
 
     // W4-1b: the crawl-wildcard finder tolerates an already-set class_filter /
