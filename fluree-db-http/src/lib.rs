@@ -43,12 +43,12 @@ pub use compile::{check_together, ApiMapping, Input, InputSource};
 pub use config::{ApiGsConfig, Limits, StoredMapping};
 #[cfg(feature = "client")]
 pub use connection_error::ConnectionError;
-pub use error::{HttpSourceError, Result};
+pub use error::{Code, HttpSourceError, Result};
 pub use fluree_db_r2rml::mapping::TriplesMap;
 pub use json::Json;
 pub use lookup::RequestIdentity;
 pub use request::{Method, RenderedRequest, Values};
-pub use response::Table;
+pub use response::{Skipped, Table};
 pub use subject::{Shape, ShapeValue, SubjectRule, Term};
 
 /// The version of the mapping format this crate reads.

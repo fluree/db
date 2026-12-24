@@ -84,15 +84,15 @@ async fn a_request_goes_under_the_base_path_with_the_connections_headers() {
 async fn a_key_cannot_change_what_is_asked_for() {
     let server = answering(ResponseTemplate::new(200).set_body_string("{}")).await;
     let client = client(&server, |_| {});
-    for id in ["..", ".", ""] {
+    for id in ["..", ".", "", "../admin", r"..\admin"] {
         assert!(ask(&client, id).await.is_err(), "{id:?}");
     }
     for id in [
-        "../admin",
+        "a/b",
         "%2e%2e",
         "a?b=c",
         "a#b",
-        r"..\admin",
+        r"a\b",
         "a b",
         "é",
     ] {

@@ -21,7 +21,7 @@ const VALUE: &AsciiSet = &NON_ALPHANUMERIC
 
 /// Headers a mapping may not set: those that authenticate belong to the
 /// connection, and the rest describe the message itself.
-const RESERVED_HEADERS: [&str; 10] = [
+const RESERVED_HEADERS: [&str; 14] = [
     "authorization",
     "proxy-authorization",
     "cookie",
@@ -29,8 +29,12 @@ const RESERVED_HEADERS: [&str; 10] = [
     "connection",
     "content-length",
     "content-type",
-    "transfer-encoding",
+    "expect",
+    "keep-alive",
+    "proxy-connection",
     "te",
+    "trailer",
+    "transfer-encoding",
     "upgrade",
 ];
 
@@ -84,13 +88,24 @@ impl Values {
 
 /// A request with every placeholder filled, without what the connection adds:
 /// the scheme, host and base path, and the credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RenderedRequest {
     pub method: Method,
     /// The path, percent-encoded, with its query.
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+}
+
+/// The method and the headers' names: the rest holds what [`Values`] leaves out.
+impl fmt::Debug for RenderedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("RenderedRequest")
+            .field("method", &self.method)
+            .field("headers", &headers)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -217,7 +232,16 @@ impl RequestTemplate {
         self.headers.iter().map(|(name, _)| name.as_str())
     }
 
+    /// Fill the request. An empty input is refused wherever it goes: `?id=` can
+    /// ask for everything, and the answer would be credited to one subject.
     pub fn render(&self, values: &Values) -> Result<RenderedRequest> {
+        for name in self.inputs() {
+            if values.get(name)?.is_empty() {
+                return Err(HttpSourceError::Request(format!(
+                    "the input `{name}` is empty, which would ask for something else"
+                )));
+            }
+        }
         let mut target = String::new();
         for segment in &self.segments {
             target.push('/');
@@ -277,13 +301,13 @@ fn fill_with(
     Ok(out)
 }
 
-/// A path segment, which its values can neither leave nor empty: `..` would
-/// ask for the parent, and an empty id for the whole collection.
+/// A path segment, which its values cannot leave: `..` would ask for the
+/// parent.
 fn render_segment(segment: &Template, values: &Values) -> Result<String> {
     let text = fill_with(segment, values, |out, value| {
         out.extend(utf8_percent_encode(value, VALUE));
     })?;
-    if segment.as_constant().is_none() && (text.is_empty() || is_dots(&text)) {
+    if segment.as_constant().is_none() && has_dots(&text) {
         let names: Vec<&str> = segment.inputs().collect();
         return Err(HttpSourceError::Request(format!(
             "`{}` makes the path segment `{text}`, which would ask for something else",
@@ -324,7 +348,7 @@ fn segments(json: &Json, at: &str) -> Result<Vec<Template>> {
         }
         let last = i == rest.matches('/').count();
         match segment.as_constant() {
-            Some(text) if is_dots(text) => {
+            Some(text) if has_dots(text) => {
                 return refuse(format!("`{path}` has a `.` or `..` segment"))
             }
             Some("") if !last => return refuse(format!("`{path}` has an empty segment")),
@@ -347,16 +371,33 @@ fn are_escapes_whole(text: &str) -> bool {
     })
 }
 
-/// Whether a segment is `.` or `..`, which a URL parser also takes `%2e` for.
-fn is_dots(segment: &str) -> bool {
+/// Whether a segment is `.` or `..`, which a URL parser also takes `%2e` for,
+/// or holds one between slashes: a gateway may decode `%2F` before it resolves
+/// them.
+fn has_dots(segment: &str) -> bool {
     let bytes: Vec<u8> = percent_decode_str(segment).collect();
-    matches!(bytes.as_slice(), b"." | b"..")
+    bytes
+        .split(|b| matches!(b, b'/' | b'\\'))
+        .any(|part| matches!(part, b"." | b".."))
+}
+
+/// Refuse a placeholder in the name of a query parameter or of a body's member:
+/// names are sent as they are written.
+fn check_name(name: &str, at: &str) -> Result<()> {
+    if name.contains(['{', '}']) {
+        return Err(HttpSourceError::mapping(
+            at,
+            "a name is sent as it is written, so it cannot hold a placeholder",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_query(json: &Json) -> Result<Vec<(String, Template)>> {
     let mut query = Vec::new();
     for (name, value) in members(json, "request > query")? {
         let at = format!("request > query > {name}");
+        check_name(name, &at)?;
         let values = match value {
             Json::Array(values) => values.as_slice(),
             one => std::slice::from_ref(one),
@@ -421,7 +462,9 @@ impl Body {
                 members
                     .iter()
                     .map(|(name, value)| {
-                        let value = Self::parse(value, &format!("{at} > {name}"))?;
+                        let at = format!("{at} > {name}");
+                        check_name(name, &at)?;
+                        let value = Self::parse(value, &at)?;
                         Ok((name.clone(), value))
                     })
                     .collect::<Result<_>>()?,

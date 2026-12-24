@@ -65,6 +65,14 @@ Triples (10)
   …
 ```
 
+A node whose `@id` reads something its object does not have is left out. The
+last lines count those, by the place in the mapping:
+
+```text
+Skipped
+  3 nodes: no value at `$.id` for `node > ex:order > ex:line > @id`
+```
+
 A mistake in either file is an error that names the file and the place in it:
 
 ```text

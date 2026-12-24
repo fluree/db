@@ -9,7 +9,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 use fluree_db_http::{
-    ApiMapping, HttpSourceError, InputSource, Json, SubjectRule, Values, MAPPING_SCHEMA,
+    ApiMapping, HttpSourceError, InputSource, Json, Skipped, SubjectRule, Values, MAPPING_SCHEMA,
 };
 
 use crate::cli::{ApiAction, ApiMapArgs, ApiTestArgs};
@@ -239,17 +239,33 @@ fn test(args: &ApiTestArgs) -> CliResult<String> {
         return Ok(out);
     };
     let response = Json::parse(&read(path)?).map_err(|e| in_file(path, &e))?;
-    let triples = mapping
+    let (tables, triples) = mapping
         .read_response(&response, &values)
-        .and_then(|tables| mapping.triples(&tables))
+        .and_then(|tables| {
+            let triples = mapping.triples(&tables)?;
+            Ok((tables, triples))
+        })
         .map_err(|e| match &e {
             // The author has to know which code to add.
-            HttpSourceError::UnknownCode { code, .. } => in_file(path, &format!("{e}: `{code}`")),
+            HttpSourceError::UnknownCode { code, .. } => {
+                in_file(path, &format!("{e}: `{}`", code.0))
+            }
             e => in_file(path, e),
         })?;
     let _ = writeln!(out, "\nTriples ({})", triples.len());
     for triple in triples {
         let _ = writeln!(out, "  {triple}");
+    }
+    let skipped: Vec<_> = tables.iter().flat_map(|table| &table.skipped).collect();
+    if !skipped.is_empty() {
+        out.push_str("\nSkipped\n");
+    }
+    for Skipped { at, path, nodes } in skipped {
+        let plural = if *nodes == 1 { "node" } else { "nodes" };
+        let _ = writeln!(
+            out,
+            "  {nodes} {plural}: no value at `{path}` for `{at} > @id`"
+        );
     }
     Ok(out)
 }

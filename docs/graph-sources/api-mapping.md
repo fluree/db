@@ -87,7 +87,8 @@ A string in a mapping is one of three things:
 | `ACTIVE` | Text as it is |
 
 A brace or a backslash that is not part of a placeholder is written `\{`, `\}`
-or `\\`, which in a JSON file is `\\{` and so on.
+or `\\`, which in a JSON file is `\\{` and so on. Text that starts as a path does
+is written with `\$`: `"\\$"` is a dollar sign.
 
 Paths are a small part of JSONPath: `$.name`, `$['any name']`, `$[0]` and
 `$.items[*]`, which reads every element. There are no filters, slices or
@@ -146,12 +147,17 @@ with another account's number.
 
 A `post` must be a safe read: a query may send it more than once, or abandon it.
 
-Values are escaped for the place they go in. A path segment that a value would
-leave empty, or turn into `.` or `..`, is refused, since it would ask for
-something else. In the path itself, a character that a URL's path cannot hold
+Values are escaped for the place they go in. Two are refused, since they would
+ask for something else: an empty value anywhere, because many APIs read `?id=`
+as no filter at all, and one that puts a `.` or `..` between the slashes of the
+path, even escaped ones. In the path itself, a character a URL's path cannot hold
 is percent-encoded, such as `%20`. A mapping cannot set `Authorization`, `Cookie` or the headers
 that describe the message: credentials belong to the connection. `Accept` is
 `application/json` unless the mapping or the connection sets it.
+
+An API key in any other header, such as `X-Api-Key`, belongs there too. The
+check cannot tell one from an ordinary value, and a mapping is a file that people
+commit and share.
 
 ## `node`
 
@@ -182,7 +188,14 @@ A node is built from a JSON object. It may also be built from:
   `["m1", 3000.10]`. The node reads it by position: `$[0]`.
 
 A nested node's `@id` may use the inputs. A `{$.path}` in it is always relative
-to its own object.
+to its own object, and nothing yet reads a value of the node around it. So a
+child's own id has to be unique by itself. Order lines numbered 1, 2, 3 within
+each order are not: `ex:line/{$.no}` makes one node of every order's line 1.
+
+A node read with `[*]`, or nested in one that is, must have a `{$.path}` in its
+`@id`, or a path for it. Otherwise all of them would be one node. A nested node
+that reads nothing of the response, such as a fixed publisher, is one node, and
+may have a fixed `@id`.
 
 An input in an `@id` must be readable back from the IRI. Each placeholder must
 end the IRI, or be followed by a character that a value always escapes, such as
@@ -238,13 +251,16 @@ another IRI there. All other keys are written alike.
 | In the response | Result |
 |---|---|
 | A missing or `null` value | No triple |
-| A missing or `null` value in a node's `@id` | No node |
+| A missing or `null` value in a node's `@id` | No node. `fluree api test` counts them. |
 | `null` where the root `@from` points, or a position past the end of a list, as in `$.data[0]` of `[]` | No nodes |
 | Nothing where the root `@from` points | An error |
 | An array where the path has no `[*]`, or an object where a value was expected | An error |
 | `[]`, `false`, `""` or `0` where one node's object was expected | An error, since the node would otherwise be there |
 | A value that does not fit its `@type` or `@format` | An error |
 | A code missing from `@map`, with no `@default` | An error |
+
+A response is read as the whole answer. When an API returns a list in pages, the
+nodes of the page in the response are the only ones there are.
 
 An error names the place in the response, such as `$.data.methods[2].type`, and
 the kind of value found there. It leaves the value itself out. `fluree api test`

@@ -591,6 +591,7 @@ crate takes plain IRIs, which is what makes it testable without a ledger.
 - fluree-db-core
 - fluree-db-r2rml
 - fluree-db-tabular
+- fluree-graph-ir
 - fluree-vocab
 
 ## Search Crates

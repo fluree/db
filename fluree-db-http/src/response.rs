@@ -9,10 +9,10 @@ use fluree_db_tabular::{BatchSchema, Column as BatchColumn, ColumnBatch, FieldIn
 
 use crate::compile::{ApiMapping, Convert, Field, From, List, Node, Source};
 use crate::context::is_absolute_iri;
-use crate::error::{HttpSourceError, Result};
+use crate::error::{Code, HttpSourceError, Result};
 use crate::json::Json;
 use crate::literal::typed;
-use crate::path::Hit;
+use crate::path::{Hit, Path};
 use crate::request::Values;
 use crate::template::{Part, Template};
 
@@ -25,9 +25,32 @@ pub struct Table {
     pub name: String,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    /// The nodes that have no row, since a value of their `@id` is missing.
+    pub skipped: Vec<Skipped>,
+}
+
+/// Nodes a response does not hold for want of a value in their `@id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The place of the node in the mapping.
+    pub at: String,
+    /// What the `@id` reads of each and does not find.
+    pub path: Path,
+    pub nodes: usize,
 }
 
 impl Table {
+    fn skip(&mut self, at: &str, path: &Path) {
+        match self.skipped.iter_mut().find(|s| s.path == *path) {
+            Some(skipped) => skipped.nodes += 1,
+            None => self.skipped.push(Skipped {
+                at: at.to_owned(),
+                path: path.clone(),
+                nodes: 1,
+            }),
+        }
+    }
+
     pub fn to_batch(&self) -> ColumnBatch {
         let fields = self
             .columns
@@ -122,6 +145,7 @@ fn add_tables(node: &Node, tables: &mut Vec<Table>) {
         name: name.to_owned(),
         columns,
         rows: Vec::new(),
+        skipped: Vec::new(),
     };
     let names = node.columns.iter().map(|c| c.name.clone()).collect();
     tables.push(table(&node.table, names));
@@ -194,7 +218,13 @@ fn read_node(
         };
         if column.key {
             // As in R2RML, no node without a value for its IRI.
-            let Some(key) = &cell else { return Ok(()) };
+            let Some(key) = &cell else {
+                let table = tables.iter_mut().find(|t| t.name == node.table);
+                if let (Some(table), Some(path)) = (table, column.source.path()) {
+                    table.skip(&node.at, path);
+                }
+                return Ok(());
+            };
             keys.insert(column.name.as_str(), key.clone());
         }
         row.push(cell);
@@ -322,7 +352,7 @@ fn convert(convert: &Convert, json: &Json, at: &str) -> Result<Option<String>> {
                 (None, Some(default)) => Ok(default.clone()),
                 (None, None) => Err(HttpSourceError::UnknownCode {
                     at: at.to_owned(),
-                    code: text.to_owned(),
+                    code: Code(text.to_owned()),
                 }),
             }
         }

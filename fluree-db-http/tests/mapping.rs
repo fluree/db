@@ -2,8 +2,8 @@
 //! and a response read into triples.
 
 use fluree_db_http::{
-    check_together, ApiMapping, HttpSourceError, Input, InputSource, Json, Method, SubjectRule,
-    Values,
+    check_together, ApiMapping, Code, HttpSourceError, Input, InputSource, Json, Method,
+    SubjectRule, Values,
 };
 
 const PAYEE: &str = include_str!("fixtures/payee.json");
@@ -195,6 +195,15 @@ fn a_property_reads_a_value_text_or_a_reference() {
         ),
         (r#""$.a[*]""#, r#"{"a": []}"#, vec![]),
         (r#""$.a[1]""#, r#"{"a": ["x", "y"]}"#, vec!["\"y\"".into()]),
+        // A `$` that starts no path.
+        (r#""\\$""#, "{}", vec!["\"$\"".into()]),
+        (r#"{"@value": "\\$.a"}"#, "{}", vec!["\"$.a\"".into()]),
+        (r#""\\${$.n}""#, r#"{"n": 7.50}"#, vec!["\"$7.50\"".into()]),
+        (
+            r#"{"@value": "$.a", "@map": {"USD": "\\$", "EUR": "€"}}"#,
+            r#"{"a": "USD"}"#,
+            vec!["\"$\"".into()],
+        ),
         // Numbers keep their own text; what the datatype cannot write is
         // rewritten exactly.
         (
@@ -458,9 +467,39 @@ fn a_response_that_does_not_fit_says_where() {
         err,
         HttpSourceError::UnknownCode {
             at: "$.a".into(),
-            code: "WIRE".into()
+            code: Code("WIRE".into())
         }
     );
+    assert!(!format!("{err:?}").contains("WIRE"), "{err:?}");
+}
+
+/// A trace prints what `Debug` does, and these hold a caller's keys and session.
+#[test]
+fn debug_leaves_out_the_values_of_a_request() {
+    let mapping = ApiMapping::compile(
+        "test",
+        r#"{"version": 1, "subject": "any",
+            "request": {"post": "/v1/{id}", "query": {"q": "{session.q}"},
+                        "headers": {"X-Customer": "{session.h}"}, "body": {"b": "{session.b}"}},
+            "node": {"@id": "http://ex.org/{id}"}}"#,
+    )
+    .unwrap();
+    let values = values(&[
+        ("id", "secret-1"),
+        ("session.q", "secret-2"),
+        ("session.h", "secret-3"),
+        ("session.b", "secret-4"),
+    ]);
+    let request = mapping.render_request(&values).unwrap();
+    for (shown, names) in [
+        (format!("{values:?}"), ["session.h", "id"]),
+        (format!("{request:?}"), ["Post", "X-Customer"]),
+    ] {
+        assert!(!shown.contains("secret"), "{shown}");
+        for name in names {
+            assert!(shown.contains(name), "{shown}");
+        }
+    }
 }
 
 /// Each of these is how some API writes that there is no such node. One that
@@ -629,19 +668,20 @@ fn a_value_cannot_leave_its_place_in_the_request() {
 
     let request = render("a/b?c&d=é\"").unwrap_err();
     assert!(request.to_string().contains("printable ASCII"), "{request}");
-    let request = render("a/../b?c&d=%\"").unwrap();
+    let request = render("a/..b?c&d=%\"").unwrap();
     assert_eq!(
         request.target,
-        "/v1/a%2F..%2Fb%3Fc%26d%3D%25%22/x?q=a%2F..%2Fb%3Fc%26d%3D%25%22&all=a%20b&all=a%2F..%2Fb%3Fc%26d%3D%25%22"
+        "/v1/a%2F..b%3Fc%26d%3D%25%22/x?q=a%2F..b%3Fc%26d%3D%25%22&all=a%20b&all=a%2F..b%3Fc%26d%3D%25%22"
     );
-    assert_eq!(request.headers[0].1, "<a/../b?c&d=%\">");
+    assert_eq!(request.headers[0].1, "<a/..b?c&d=%\">");
     assert_eq!(
         request.body.as_deref(),
-        Some(r#"[{"k\"":"a/../b?c&d=%\"","n":1.0},null]"#)
+        Some(r#"[{"k\"":"a/..b?c&d=%\"","n":1.0},null]"#)
     );
 
-    // Another resource, or the whole collection.
-    for id in ["..", ".", ""] {
+    // Another resource, also for a gateway that decodes `%2F` or `%5C` before
+    // it resolves `..`.
+    for id in ["..", ".", "a/../b", "../b", "a/..", "a/./b", r"a\..\b"] {
         let err = render(id).unwrap_err().to_string();
         assert!(err.contains("`id` makes the path segment"), "{id}: {err}");
     }
@@ -654,10 +694,8 @@ fn a_value_cannot_leave_its_place_in_the_request() {
     };
     assert_eq!(half("%2e").unwrap().target, "/v1/%2e%252e");
     // The mapping's part of a segment may be an escaped dot of its own.
-    for id in [".", ""] {
-        let err = half(id).unwrap_err().to_string();
-        assert!(err.contains("`id` makes the path segment"), "{id}: {err}");
-    }
+    let err = half(".").unwrap_err().to_string();
+    assert!(err.contains("`id` makes the path segment"), "{err}");
     let err = render("a\r\nX-Admin: 1").unwrap_err().to_string();
     assert!(
         err.contains("line break") && !err.contains("Admin"),
@@ -665,6 +703,76 @@ fn a_value_cannot_leave_its_place_in_the_request() {
     );
     let err = mapping.render_request(&Values::default()).unwrap_err();
     assert_eq!(err.to_string(), "request: no value for the input `id`");
+}
+
+/// Every method's address would be one node, with the values of all of them.
+#[test]
+fn a_node_within_many_needs_an_id_of_its_own() {
+    let within = |inner: &str| {
+        with_node(&format!(
+            r#""ex:method": {{"@from": "$.methods[*]", "@id": "ex:method/{{$.id}}",
+                              "ex:in": {inner}}}"#
+        ))
+    };
+    for inner in [
+        r#"{"@from": "$.address", "@id": "ex:item/{id}/address", "ex:city": "$.city"}"#,
+        r#"{"@id": "ex:item", "ex:city": "in {$.city}"}"#,
+        r#"{"@id": "ex:item", "ex:tag": "$.tags[*]"}"#,
+        r#"{"@id": "ex:item", "ex:to": {"@from": "$.to", "@id": "ex:to/{$.id}"}}"#,
+        // Two levels down.
+        r#"{"@from": "$.a", "@id": "ex:a/{$.id}",
+            "ex:b": {"@from": "$.b", "@id": "ex:b", "ex:c": "$.c"}}"#,
+    ] {
+        let err = compile_error(&within(inner));
+        assert!(
+            err.contains("read with `[*]`") && err.contains("is the same IRI for each"),
+            "{inner}: {err}"
+        );
+    }
+    for inner in [
+        r#"{"@from": "$.address", "@id": "ex:address/{$.id}", "ex:city": "$.city"}"#,
+        r#"{"@from": "$.address", "@id": "$.url", "ex:city": "$.city"}"#,
+        // The same node each time, with the same triples.
+        r#"{"@id": "ex:publisher", "@type": "ex:Publisher", "ex:name": "Us",
+            "ex:of": "thing {id}"}"#,
+    ] {
+        if let Err(e) = ApiMapping::compile("test", &within(inner)) {
+            panic!("{inner}: {e}");
+        }
+    }
+    // Not within many: there is one address.
+    let one = r#""ex:in": {"@from": "$.address", "@id": "ex:item/{id}/address", "ex:c": "$.c"}"#;
+    assert!(ApiMapping::compile("test", &with_node(one)).is_ok());
+}
+
+/// An API may read `?id=` as no filter at all, and answer about anything.
+#[test]
+fn an_empty_input_is_refused_wherever_it_goes() {
+    for request in [
+        r#"{"get": "/v1/{id}"}"#,
+        r#"{"get": "/v1/x{id}"}"#,
+        r#"{"get": "/v1", "query": {"id": "{id}"}}"#,
+        r#"{"get": "/v1", "query": {"q": ["a", "id:{id}"]}}"#,
+        r#"{"get": "/v1", "headers": {"X-Id": "{id}"}}"#,
+        r#"{"post": "/v1", "body": {"where": [{"id": "{id}"}]}}"#,
+    ] {
+        let mapping = ApiMapping::compile(
+            "test",
+            &format!(
+                r#"{{"version": 1, "subject": "any", "request": {request},
+                    "node": {{"@id": "http://ex.org/{{id}}"}}}}"#
+            ),
+        )
+        .unwrap();
+        assert!(mapping.render_request(&values(&[("id", "1")])).is_ok());
+        let err = mapping
+            .render_request(&values(&[("id", "")]))
+            .expect_err(request);
+        assert!(
+            err.to_string().contains("`id` is empty"),
+            "{request}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -950,10 +1058,22 @@ fn a_mapping_that_cannot_work_is_refused_when_it_is_read() {
         (
             base(
                 r#""any""#,
-                r#"{"get": "/p/{id}", "headers": {"authorization": "x"}}"#,
+                r#"{"get": "/p/{id}", "query": {"{id}": "x"}}"#,
                 node,
             ),
-            "credentials belong to the connection",
+            "`request > query > {id}`: a name is sent as it is written",
+        ),
+        (
+            base(
+                r#""any""#,
+                r#"{"post": "/p/{id}", "body": {"in": [{"a{id}": "x"}]}}"#,
+                node,
+            ),
+            "`request > body > in > a{id}`: a name is sent as it is written",
+        ),
+        (
+            base(r#""any""#, get, node).replace("\"ex\":", "\"urn\": \"http://u.org/\", \"ex\":"),
+            "`@context > urn`: cannot be a prefix",
         ),
         (
             base(
@@ -986,6 +1106,42 @@ fn a_mapping_that_cannot_work_is_refused_when_it_is_read() {
             "expected `{message}`:\n{err}\n{document}"
         );
     }
+}
+
+/// However it is spelled: names of headers have no case.
+#[test]
+fn headers_that_are_not_the_mappings_to_set_are_refused() {
+    let with_header = |name: &str| {
+        format!(
+            r#"{{"version": 1, "subject": "any",
+                "request": {{"get": "/p/{{id}}", "headers": {{"{name}": "x"}}}},
+                "node": {{"@id": "http://ex.org/{{id}}"}}}}"#
+        )
+    };
+    for name in [
+        "Authorization",
+        "authorization",
+        "Proxy-Authorization",
+        "Cookie",
+        "Host",
+        "Connection",
+        "Content-Length",
+        "Content-Type",
+        "Expect",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "TE",
+        "Trailer",
+        "Transfer-Encoding",
+        "Upgrade",
+    ] {
+        let err = compile_error(&with_header(name));
+        assert!(
+            err.contains("credentials belong to the connection"),
+            "{name}: {err}"
+        );
+    }
+    assert!(ApiMapping::compile("test", &with_header("X-Customer")).is_ok());
 }
 
 #[test]

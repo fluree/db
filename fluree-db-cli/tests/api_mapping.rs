@@ -134,6 +134,56 @@ fn a_code_that_is_not_listed_is_shown() {
     );
 }
 
+/// Each line's `@id` reads the order's id, and `$.id` is looked for on the line.
+/// Without a word, the lines would just not be there.
+#[test]
+fn nodes_with_no_value_for_their_id_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let mapping = file(
+        "orders.json",
+        r#"{"version": 1, "@context": {"ex": "http://ex.org/"}, "subject": "any",
+            "request": {"get": "/customers/{c}/orders"},
+            "node": {"@id": "ex:customer/{c}",
+                     "ex:order": {"@from": "$.orders[*]", "@id": "ex:order/{$.id}",
+                                  "ex:line": {"@from": "$.lines[*]",
+                                              "@id": "ex:order/{$.id}/line/{$.no}",
+                                              "ex:item": "$.item"}}}}"#,
+    );
+    let response = file(
+        "response.json",
+        r#"{"orders": [{"id": "A", "lines": [{"no": 1, "item": "x"}, {"no": 2, "item": "y"}]},
+                       {"id": "B", "lines": [{"no": 1, "item": "z"}]},
+                       {"lines": []}]}"#,
+    );
+    api(&["test", &mapping, "--input", "c=1", "--response", &response])
+        .success()
+        .stdout(
+            predicate::str::contains("Triples (2)").and(predicate::str::contains(
+                "\nSkipped\n  \
+                 1 node: no value at `$.id` for `node > ex:order > @id`\n  \
+                 3 nodes: no value at `$.id` for `node > ex:order > ex:line > @id`\n",
+            )),
+        );
+    let whole = fixture("payee.response.json");
+    api(&[
+        "test",
+        fixture("payee.json").to_str().unwrap(),
+        "--response",
+        whole.to_str().unwrap(),
+        "--input",
+        "payeeId=8f2",
+        "--input",
+        "session.customerId=42",
+    ])
+    .success()
+    .stdout(predicate::str::contains("Skipped").not());
+}
+
 #[test]
 fn prints_the_schema() {
     api(&["schema"]).success().stdout(predicate::str::contains(

@@ -1,5 +1,6 @@
 //! Text with `{placeholders}`, in R2RML's template syntax: `\{`, `\}` and `\\`
-//! stand for a brace or a backslash.
+//! stand for a brace or a backslash. `\$` is this format's own: text that
+//! starts with a bare `$` is a path.
 
 use fluree_db_r2rml::mapping::{template_parts, TemplatePart};
 
@@ -38,7 +39,14 @@ impl std::fmt::Display for Template {
 impl Template {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut parts: Vec<Part> = Vec::new();
-        for part in template_parts(text) {
+        let pieces = between_dollars(text)
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, run)| {
+                let dollar = (i > 0).then_some(Ok(TemplatePart::Literal("$")));
+                dollar.into_iter().chain(template_parts(run))
+            });
+        for part in pieces {
             let part = match part.map_err(|e| e.to_string())? {
                 TemplatePart::Literal(more) => match parts.last_mut() {
                     Some(Part::Text(text)) => {
@@ -86,6 +94,28 @@ impl Template {
     pub fn reads_response(&self) -> bool {
         self.parts.iter().any(|part| matches!(part, Part::Value(_)))
     }
+}
+
+/// What is before, between and after each `\$` of `text` outside a placeholder.
+fn between_dollars(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut runs = Vec::new();
+    let (mut start, mut i, mut inside) = (0, 0, false);
+    while let Some(byte) = bytes.get(i) {
+        match byte {
+            b'\\' if !inside && bytes.get(i + 1) == Some(&b'$') => {
+                runs.push(&text[start..i]);
+                start = i + 2;
+            }
+            b'{' => inside = true,
+            b'}' => inside = false,
+            _ => {}
+        }
+        // An escape is two bytes, so `\\$` is a backslash and a bare `$`.
+        i += if *byte == b'\\' { 2 } else { 1 };
+    }
+    runs.push(&text[start..]);
+    runs
 }
 
 /// Whether `name` is supplied with the call rather than by the subject.
@@ -138,6 +168,30 @@ mod tests {
             Template::parse("plain").unwrap().as_constant(),
             Some("plain")
         );
+    }
+
+    #[test]
+    fn an_escaped_dollar_is_text() {
+        for (text, expected) in [
+            (r"\$", "$"),
+            (r"\$.a", "$.a"),
+            (r"US\$ and US$", "US$ and US$"),
+            (r"\\$", r"\$"),
+            (r"\\\$", r"\$"),
+            (r"\$\{é\}\$", "${é}$"),
+        ] {
+            let t = Template::parse(text).unwrap();
+            assert_eq!(t.as_constant(), Some(expected), "{text}");
+        }
+        let t = Template::parse(r"\${$.price}").unwrap();
+        assert_eq!(
+            t.parts,
+            [
+                Part::Text("$".into()),
+                Part::Value(Path::parse("$.price").unwrap())
+            ]
+        );
+        assert!(Template::parse(r"{\$.a}").is_err());
     }
 
     #[test]
