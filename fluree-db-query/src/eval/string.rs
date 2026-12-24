@@ -11,6 +11,7 @@ use crate::ir::Expression;
 use fluree_db_core::FlakeValue;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use regex::NoExpand;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::helpers::{build_regex_with_flags, check_arity};
@@ -531,8 +532,12 @@ pub fn eval_str_after<R: RowAccess>(
 ///
 /// `$N` is group N, `\$` a literal `$` and `\\` a literal backslash. A
 /// multi-digit `$N` above `groups` gives up trailing digits as literals.
-/// Anything else is passed through unchanged.
-fn xpath_replacement(replacement: &str, groups: usize) -> String {
+/// `${name}` keeps its `regex` meaning, any other `$` is a literal, and the
+/// rest is passed through unchanged.
+fn xpath_replacement(replacement: &str, groups: usize) -> Cow<'_, str> {
+    if !replacement.contains(['$', '\\']) {
+        return Cow::Borrowed(replacement);
+    }
     let mut out = String::with_capacity(replacement.len());
     let mut chars = replacement.chars().peekable();
     while let Some(c) = chars.next() {
@@ -545,7 +550,10 @@ fn xpath_replacement(replacement: &str, groups: usize) -> String {
             '$' if chars.next_if_eq(&'$').is_some() => out.push_str("$$"),
             '$' => {
                 let Some(first) = chars.next_if(char::is_ascii_digit) else {
-                    out.push('$');
+                    // Only `${name}` keeps its `regex` meaning. Any other `$` is
+                    // text, so it can't name a group that isn't there.
+                    let named = chars.peek() == Some(&'{');
+                    out.push_str(if named { "$" } else { "$$" });
                     continue;
                 };
                 let mut group = first.to_digit(10).unwrap_or_default() as usize;
@@ -563,7 +571,7 @@ fn xpath_replacement(replacement: &str, groups: usize) -> String {
             c => out.push(c),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 pub fn eval_replace<R: RowAccess>(
@@ -608,7 +616,7 @@ pub fn eval_replace<R: RowAccess>(
                 re.replace_all(s, NoExpand(r))
             } else {
                 let replacement = xpath_replacement(r, re.captures_len() - 1);
-                re.replace_all(s, replacement.as_str())
+                re.replace_all(s, replacement.as_ref())
             };
             Ok(Some(string_with_lang(&replaced, lang)))
         }
@@ -1250,6 +1258,9 @@ mod tests {
         assert_eq!(replace("ab", "a", r"\$", ""), "$b");
         assert_eq!(replace("ab", "(a)", r"\$1", ""), "$1b");
         assert_eq!(replace("ab", "(a)", r"\\$1", ""), r"\ab");
+        assert_eq!(replace("ab", "a", "$cost", ""), "$costb");
+        assert_eq!(replace("ab", "(a)", r"$\$1", ""), "$$1b");
+        assert_eq!(replace("ab", "(a)", "${1}x", ""), "axb");
         assert_eq!(replace("ab", "a", r"$1\$", "q"), r"$1\$b");
     }
 

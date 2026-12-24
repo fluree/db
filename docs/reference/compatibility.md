@@ -409,6 +409,17 @@ Related changes, all toward applying what a request asks for:
 
 See [fluree query](../cli/query.md#policy-flags) and [Testing policies from the CLI](../security/policy-in-queries.md#testing-policies-from-the-cli).
 
+#### `REPLACE` reads its replacement by XPath's rules (breaking)
+
+`REPLACE`, and `replace` in a JSON-LD query, read the replacement string in the syntax of the regex library beneath them, where `$1x` and `$2_` name groups. There is no such group, so the reference was dropped with the text joined to it, without an error. Both now follow XPath's `fn:replace`, as SPARQL 1.1 §17.4.3.15 requires, so with the pattern `([0-9]+)-([0-9]+)`, `$2_$1` turns `2026-12` into `12_2026` rather than `2026`:
+
+- `$N` is group N, whatever follows it. With fewer groups than N, the last digits are text: with one group, `$10` is group 1 and a `0`.
+- `\$` is a dollar sign and `\\` a backslash. Both used to keep the backslash.
+- A `$` before anything but a digit or `{` is text, so `$cost` stays `$cost`, and `$$` still writes one `$`. XPath makes both an error.
+- Under the `q` flag, the replacement is taken literally.
+
+`${1}` and `${name}` still name a group, as an extension.
+
 #### A list of lists is stored as one list (breaking)
 
 A list holding lists, a Turtle or SPARQL `((1 2) 3)` or a JSON-LD `{"@list": [{"@list": [1, 2]}, 3]}`, is stored as one list: every value in it is a value of the property that holds it, so `ex:s ex:p ?o` binds `1`, `2` and `3`, and the list keeps its shape. Since 4.2.5 a Turtle or SPARQL `((1 2) 3)` stored the inner list as its `rdf:first` / `rdf:rest` triples, its head a member of the outer list, so `ex:s ex:p ?o` bound that blank node and `3`; JSON-LD refused a nested `@list`, and an array inside the value of a term whose `@container` is `@list`, which JSON-LD 1.1 reads as an inner list and Fluree now does too. Bulk import now stores a list of lists as a transaction does.
