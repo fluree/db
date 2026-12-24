@@ -211,6 +211,7 @@ belongs on the ledger, where the subject check applies it.
 | Answers anything else but 200, or a redirect | An error |
 | Times out, or cannot be reached | An error |
 | Never asked, as no credential could be obtained for it | An error. It does not say why, since whoever issues the credential can quote what it was sent. |
+| Answers 200, and says in the body that the request failed | An error, if the mapping names [where it says so](api-mapping.md#failure) |
 | Answers something the mapping cannot read | An error that names the place in the response |
 
 An error fails the query (`502`, `err:db/GraphSourceCall`), also inside an

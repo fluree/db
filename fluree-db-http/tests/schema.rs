@@ -123,6 +123,7 @@ fn everything() -> Value {
             "body": { "who": "{session.user}", "n": 1.50, "deep": [true, null, "x"] },
             "repeatable": true
         },
+        "failure": ["$.fault", "$.results[*].errors"],
         "node": {
             "@from": "$.items[0]",
             "@id": "ex:item/{id}",
@@ -163,7 +164,7 @@ fn the_schema_accepts_what_compiles() {
 #[test]
 fn the_schema_refuses_the_mistakes_it_can_see() {
     let schema = schema();
-    let breakages: [(&str, Value); 22] = [
+    let breakages: [(&str, Value); 24] = [
         ("/version", json!(2)),
         ("/version", json!("1")),
         ("/$schema", json!(1)),
@@ -177,6 +178,8 @@ fn the_schema_refuses_the_mistakes_it_can_see() {
         ("/request/post", json!("v1/{id}")),
         ("/request/post", json!("/v1?id={id}")),
         ("/request/headers", json!({ "X-A": 1 })),
+        ("/failure", json!("fault")),
+        ("/failure", json!(["$"])),
         ("/node", json!({ "ex:a": "$.a" })),
         ("/node/@from", json!("items")),
         ("/node/ex:fixed", json!(5)),

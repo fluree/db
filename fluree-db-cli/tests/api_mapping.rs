@@ -184,6 +184,33 @@ fn nodes_with_no_value_for_their_id_are_counted() {
     .stdout(predicate::str::contains("Skipped").not());
 }
 
+/// As with a code, only the mapping's author sees what the API said.
+#[test]
+fn a_reported_failure_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let mapping = file(
+        "transfers.json",
+        r#"{"version": 1, "subject": "any", "request": {"get": "/t/{id}"},
+            "failure": "$.fault",
+            "node": {"@from": "$.info", "@id": "http://ex.org/{id}", "http://ex.org/a": "$.a"}}"#,
+    );
+    let response = file(
+        "fault.json",
+        r#"{"fault": {"code": "LIMIT"}, "info": null}"#,
+    );
+    api(&["test", &mapping, "--input", "id=1", "--response", &response])
+        .failure()
+        .stderr(
+            predicate::str::contains("fault.json: response, at `$.fault`: the API reports a")
+                .and(predicate::str::contains(r#"{"code":"LIMIT"}"#)),
+        );
+}
+
 #[test]
 fn prints_the_schema() {
     api(&["schema"]).success().stdout(predicate::str::contains(

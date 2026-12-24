@@ -71,6 +71,7 @@ A key it does not know is an error.
 | `@context` | Prefixes and terms that stand for IRIs. Nothing else of JSON-LD's contexts. |
 | `subject` | Which subjects may be looked up |
 | `request` | What to ask the API |
+| `failure` | Where a response says that the request failed. Only for an API that says so in a 200. |
 | `node` | What the response holds |
 
 `fluree api schema` prints a JSON Schema for editors. Point a mapping at your
@@ -162,6 +163,21 @@ where keys can have such letters.
 An API key in any other header, such as `X-Api-Key`, belongs there too. The
 check cannot tell one from an ordinary value, and a mapping is a file that people
 commit and share.
+
+## `failure`
+
+Some APIs answer 200 and put the error in the body. Read for its nodes, such a
+response would say that there are none. Name the place where one reports a
+failure, or a list of places:
+
+```json
+"failure": "$.fault"
+```
+
+If anything is there but `null`, `false`, `""`, `[]` or `{}`, the call has failed,
+whatever else the response holds. The error names the place, and leaves out what
+the API said. `fluree api test` shows it. A code that means success, such as `0`
+or `"OK"`, counts as something, so name a field that only a failure has.
 
 ## `node`
 
@@ -268,4 +284,4 @@ nodes of the page in the response are the only ones there are.
 
 An error names the place in the response, such as `$.data.methods[2].type`, and
 the kind of value found there. It leaves the value itself out. `fluree api test`
-adds the code that an `@map` is missing.
+adds the code that an `@map` is missing, and what a `failure` holds.

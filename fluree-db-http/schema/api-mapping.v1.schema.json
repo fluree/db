@@ -19,6 +19,13 @@
       "oneOf": [{ "const": "any" }, { "$ref": "#/$defs/shape" }]
     },
     "request": { "$ref": "#/$defs/request" },
+    "failure": {
+      "description": "Where a response says that the request failed, for an API that says so in a 200. Anything there but null, false, \"\", [] or {} fails the call.",
+      "oneOf": [
+        { "$ref": "#/$defs/failurePath" },
+        { "type": "array", "items": { "$ref": "#/$defs/failurePath" } }
+      ]
+    },
     "node": { "$ref": "#/$defs/node" }
   },
   "$defs": {
@@ -102,6 +109,7 @@
       "type": "string",
       "pattern": "^/[^?#]*$"
     },
+    "failurePath": { "type": "string", "pattern": "^\\$[.\\[]" },
     "node": {
       "description": "A node built from a JSON object of the response.",
       "type": "object",

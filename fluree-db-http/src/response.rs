@@ -9,7 +9,7 @@ use fluree_db_tabular::{BatchSchema, Column as BatchColumn, ColumnBatch, FieldIn
 
 use crate::compile::{ApiMapping, Convert, Field, From, List, Node, Source};
 use crate::context::is_absolute_iri;
-use crate::error::{Code, HttpSourceError, Result};
+use crate::error::{HttpSourceError, Result, Withheld};
 use crate::json::Json;
 use crate::literal::typed;
 use crate::path::{Hit, Path};
@@ -106,6 +106,18 @@ impl ApiMapping {
         wanted: Wanted<'_>,
         subjects: Option<&HashSet<&str>>,
     ) -> Result<Vec<Table>> {
+        for path in &self.failure {
+            let reported = path.find(response, "$")?.into_iter().find_map(|hit| {
+                let report = hit.value.filter(|report| !says_nothing(report))?;
+                Some((hit.at, report))
+            });
+            if let Some((at, report)) = reported {
+                return Err(HttpSourceError::Failed {
+                    at,
+                    report: Withheld(report.to_string()),
+                });
+            }
+        }
         let mut tables = Vec::new();
         add_tables(&self.root, &mut tables);
         let hits = self.root.from.find(response, "$")?;
@@ -153,6 +165,17 @@ impl ApiMapping {
         let mut seen = HashSet::new();
         collector.lines.retain(|line| seen.insert(line.clone()));
         Ok(collector.lines)
+    }
+}
+
+/// Whether an API writes `json` where it has no failure to report.
+fn says_nothing(json: &Json) -> bool {
+    match json {
+        Json::Null | Json::Bool(false) => true,
+        Json::String(text) => text.is_empty(),
+        Json::Array(items) => items.is_empty(),
+        Json::Object(members) => members.is_empty(),
+        Json::Bool(true) | Json::Number(_) => false,
     }
 }
 
@@ -406,7 +429,7 @@ fn convert(convert: &Convert, json: &Json, at: &str) -> Result<Option<String>> {
                 (None, Some(default)) => Ok(default.clone()),
                 (None, None) => Err(HttpSourceError::UnknownCode {
                     at: at.to_owned(),
-                    code: Code(text.to_owned()),
+                    code: Withheld(text.to_owned()),
                 }),
             }
         }

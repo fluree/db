@@ -2,8 +2,8 @@
 //! and a response read into triples.
 
 use fluree_db_http::{
-    check_together, ApiMapping, Code, HttpSourceError, Input, InputSource, Json, Method,
-    SubjectRule, Values,
+    check_together, ApiMapping, HttpSourceError, Input, InputSource, Json, Method, SubjectRule,
+    Values, Withheld,
 };
 
 const PAYEE: &str = include_str!("fixtures/payee.json");
@@ -467,7 +467,7 @@ fn a_response_that_does_not_fit_says_where() {
         err,
         HttpSourceError::UnknownCode {
             at: "$.a".into(),
-            code: Code("WIRE".into())
+            code: Withheld("WIRE".into())
         }
     );
     assert!(!format!("{err:?}").contains("WIRE"), "{err:?}");
@@ -499,6 +499,82 @@ fn debug_leaves_out_the_values_of_a_request() {
         for name in names {
             assert!(shown.contains(name), "{shown}");
         }
+    }
+}
+
+/// Some APIs answer 200 and say in the body that it went wrong. Read for its
+/// nodes, such an answer would say that there are none.
+#[test]
+fn a_response_that_reports_a_failure_is_an_error() {
+    let mapping = |failure: &str| {
+        with_node(r#""@from": "$.info", "ex:p": "$.a""#)
+            .replace("\"node\"", &format!("\"failure\": {failure}, \"node\""))
+    };
+    let read = |failure: &str, response: &str| triples(&mapping(failure), response, &[("id", "1")]);
+    let both = r#"["$.fault", "$.errors[*].message"]"#;
+    for (failure, response, at) in [
+        (
+            r#""$.fault""#,
+            r#"{"fault": {"code": "E-17"}, "info": null}"#,
+            "$.fault",
+        ),
+        (r#""$.fault""#, r#"{"fault": "E-17"}"#, "$.fault"),
+        (
+            r#""$.fault""#,
+            r#"{"fault": true, "info": {"a": "x"}}"#,
+            "$.fault",
+        ),
+        (
+            r#""$.fault""#,
+            r#"{"fault": 0, "info": {"a": "x"}}"#,
+            "$.fault",
+        ),
+        (
+            both,
+            r#"{"errors": [{}, {"message": "E-17"}], "info": {"a": "x"}}"#,
+            "$.errors[1].message",
+        ),
+    ] {
+        let error = read(failure, response).unwrap_err();
+        assert!(
+            error.contains(&format!("at `{at}`: the API reports a failure")),
+            "{response}: {error}"
+        );
+        assert!(!error.contains("E-17"), "{error}");
+    }
+    for nothing in [
+        r#"{}"#,
+        r#"{"fault": null}"#,
+        r#"{"fault": false}"#,
+        r#"{"fault": ""}"#,
+        r#"{"fault": []}"#,
+        r#"{"fault": {}, "errors": []}"#,
+    ] {
+        let response = nothing
+            .replacen('{', r#"{"info": {"a": "x"}, "#, 1)
+            .replace(", }", "}");
+        assert_eq!(read(both, &response).unwrap().len(), 1, "{response}");
+    }
+    let mapping = ApiMapping::compile("test", &mapping(both)).unwrap();
+    let response = Json::parse(r#"{"fault": "E-17"}"#).unwrap();
+    let error = mapping
+        .read_response(&response, &values(&[("id", "1")]))
+        .unwrap_err();
+    assert!(!format!("{error:?}").contains("E-17"), "{error:?}");
+    for (failure, reason) in [
+        (r#""fault""#, "must be a path"),
+        (r#""$""#, "there in every response"),
+        (r#""$.a b""#, "`['a b']`"),
+        ("true", "must be a string"),
+    ] {
+        let error = compile_error(
+            &with_node(r#""ex:p": "$.a""#)
+                .replace("\"node\"", &format!("\"failure\": {failure}, \"node\"")),
+        );
+        assert!(
+            error.contains("at `failure`") && error.contains(reason),
+            "{error}"
+        );
     }
 }
 

@@ -43,7 +43,7 @@ pub use compile::{check_together, ApiMapping, Input, InputSource};
 pub use config::{ApiGsConfig, Limits, StoredMapping};
 #[cfg(feature = "client")]
 pub use connection_error::ConnectionError;
-pub use error::{Code, HttpSourceError, Result};
+pub use error::{HttpSourceError, Result, Withheld};
 pub use fluree_db_r2rml::mapping::TriplesMap;
 pub use json::Json;
 pub use lookup::RequestIdentity;

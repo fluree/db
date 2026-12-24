@@ -67,6 +67,8 @@ pub struct ApiMapping {
     subject: SubjectRule,
     inputs: Vec<Input>,
     request: RequestTemplate,
+    /// Where a response says that the request failed.
+    pub(crate) failure: Vec<Path>,
     pub(crate) root: Node,
     triples_maps: Vec<TriplesMap>,
 }
@@ -254,7 +256,7 @@ impl ApiMapping {
         only(
             object,
             &[
-                "$schema", "version", "@context", "subject", "request", "node",
+                "$schema", "version", "@context", "subject", "request", "failure", "node",
             ],
             "(document)",
         )?;
@@ -281,6 +283,10 @@ impl ApiMapping {
             &context,
         )?;
         let request = RequestTemplate::parse(required("request", "what to ask the API")?)?;
+        let failure = match document.get("failure") {
+            Some(paths) => failure_paths(paths)?,
+            None => Vec::new(),
+        };
         let node = required("node", "what the response holds")?;
 
         let mut compiler = Compiler {
@@ -310,6 +316,7 @@ impl ApiMapping {
             subject,
             inputs,
             request,
+            failure,
             root,
             triples_maps,
         })
@@ -365,6 +372,33 @@ impl ApiMapping {
     pub fn render_request(&self, values: &Values) -> Result<RenderedRequest> {
         self.request.render(values)
     }
+}
+
+/// `failure`: a path, or a list of them.
+fn failure_paths(json: &Json) -> Result<Vec<Path>> {
+    let at = "failure";
+    let paths = match json {
+        Json::Array(paths) => paths.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    paths
+        .iter()
+        .map(|path| {
+            let text = string(path, at)?;
+            let refuse = |reason: String| HttpSourceError::mapping(at, reason);
+            if !Path::is_path(text) {
+                return Err(refuse(format!(
+                    "`{text}` must be a path to what is there when the request failed, such as \
+                     `$.fault`"
+                )));
+            }
+            let path = Path::parse(text).map_err(refuse)?;
+            if path.is_root() {
+                return Err(refuse("`$` is there in every response".into()));
+            }
+            Ok(path)
+        })
+        .collect()
 }
 
 /// Where each input comes from, once every placeholder has a source and every

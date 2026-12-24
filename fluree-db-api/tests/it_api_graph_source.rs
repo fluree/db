@@ -1467,6 +1467,43 @@ async fn a_failed_call_fails_the_query() {
     }
 }
 
+/// Nor does one that the API reports in a 200, which would read as no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_reported_in_a_200_fails_the_query() {
+    let world = world(2).await;
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            let faulty = request.url.path().ends_with("/2");
+            ResponseTemplate::new(200).set_body_string(match faulty {
+                true => r#"{"fault": {"text": "payee two is locked"}, "data": null}"#,
+                false => r#"{"fault": null, "data": {"status": {"code": "ACTIVE"}, "bank": 1}}"#,
+            })
+        })
+        .mount(&server)
+        .await;
+    let mapping = with_subject(PAYEES_MAPPING, "\"any\"")
+        .replace("\"node\"", "\"failure\": \"$.fault\", \"node\"");
+    let mut config = world.source("faulty", &[("payees", &mapping)]);
+    config.base_url = server.uri();
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    let ask = |ids: &[usize]| {
+        let query = format!(
+            "SELECT * WHERE {{ {} OPTIONAL {{ G{{ ?payee ex:status ?s }} }} }}",
+            payees(ids)
+        );
+        sparql("FROM <payments:main>", "faulty:main", &query)
+    };
+    assert_eq!(run(&world.fluree, &ask(&[1])).await.unwrap().len(), 1);
+    let error = run(&world.fluree, &ask(&[1, 2])).await.unwrap_err();
+    assert_eq!(error.status_code(), 502, "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("at `$.fault`: the API reports a failure") && !message.contains("locked"),
+        "{message}"
+    );
+}
+
 /// Nor does a credential that cannot be obtained let a query go on. Whoever
 /// issues it may quote what it was sent, so the error does not say why.
 #[tokio::test(flavor = "multi_thread")]

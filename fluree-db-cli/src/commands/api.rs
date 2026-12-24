@@ -250,6 +250,7 @@ fn test(args: &ApiTestArgs) -> CliResult<String> {
             HttpSourceError::UnknownCode { code, .. } => {
                 in_file(path, &format!("{e}: `{}`", code.0))
             }
+            HttpSourceError::Failed { report, .. } => in_file(path, &format!("{e}: {}", report.0)),
             e => in_file(path, e),
         })?;
     let _ = writeln!(out, "\nTriples ({})", triples.len());

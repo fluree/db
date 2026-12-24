@@ -6,14 +6,14 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, HttpSourceError>;
 
-/// A code read from a response. `Debug` leaves the text out, as the message of
-/// [`HttpSourceError::UnknownCode`] does.
+/// A part of a response that a mapping's author needs to see, and that whoever
+/// runs a query may not. `Debug` leaves it out, as the error's message does.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Code(pub String);
+pub struct Withheld(pub String);
 
-impl fmt::Debug for Code {
+impl fmt::Debug for Withheld {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Code(..)")
+        f.write_str("Withheld(..)")
     }
 }
 
@@ -41,7 +41,10 @@ pub enum HttpSourceError {
     /// A code of the response that the mapping does not list. Its author needs
     /// the code itself, which the message leaves out.
     #[error("response, at `{at}`: is a code the @map does not list and has no @default for")]
-    UnknownCode { at: String, code: Code },
+    UnknownCode { at: String, code: Withheld },
+    /// The response says itself that the request failed.
+    #[error("response, at `{at}`: the API reports a failure here")]
+    Failed { at: String, report: Withheld },
     /// Text that is not JSON.
     #[error("not valid JSON: {0}")]
     Json(String),
