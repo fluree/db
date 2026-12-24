@@ -1,0 +1,11 @@
+{
+  "data": {
+    "id": "8f2",
+    "status": { "code": "ACTIVE" },
+    "enrolled": "03/14/2025",
+    "methods": [
+      { "id": "m1", "type": "BANK", "dailyLimit": 3000.10 },
+      { "id": "m2", "type": "CASH", "dailyLimit": null }
+    ]
+  }
+}

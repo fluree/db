@@ -1,0 +1,32 @@
+[package]
+name = "fluree-db-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "JSON-over-HTTP graph source mappings for Fluree DB"
+
+[dependencies]
+# The ledger's own rules for what a datatype's text may be, and for IRIs.
+fluree-db-core = { path = "../fluree-db-core", default-features = false }
+# The triples-map model a mapping compiles to, and its template syntax.
+fluree-db-r2rml = { path = "../fluree-db-r2rml" }
+fluree-db-tabular = { path = "../fluree-db-tabular" }
+fluree-graph-ir = { path = "../fluree-graph-ir" }
+fluree-vocab = { path = "../fluree-vocab" }
+
+bigdecimal = "0.4"
+chrono.workspace = true
+percent-encoding = "2"
+serde.workspace = true
+# `raw_value` keeps a number's own text, so a decimal never passes through a
+# float.
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+regex = "1"
+serde_json.workspace = true
+
+[lints]
+workspace = true

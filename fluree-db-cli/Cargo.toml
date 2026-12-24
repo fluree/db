@@ -67,6 +67,8 @@ fluree-db-binary-index = { path = "../fluree-db-binary-index" }
 # Shared R2RML media-type resolver (MappingFormat) so the CLI infers the same
 # ext→format table the server uses, instead of a divergent local copy (#1397).
 fluree-db-r2rml = { path = "../fluree-db-r2rml" }
+# Mappings from JSON APIs (`fluree api`); makes no calls
+fluree-db-http = { path = "../fluree-db-http" }
 
 # Developer memory layer (store + CLI subcommands)
 fluree-db-memory = { path = "../fluree-db-memory" }
@@ -88,6 +90,7 @@ fluree-db-server = { path = "../fluree-db-server", optional = true }
 
 clap = { workspace = true }
 chrono.workspace = true
+uuid = { version = "1", features = ["v4"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1848,6 +1848,12 @@ pub enum Commands {
         action: SqlAction,
     },
 
+    /// Check mappings from JSON APIs to RDF, without calling the API
+    Api {
+        #[command(subcommand)]
+        action: ApiAction,
+    },
+
     /// Manage Delta Lake graph sources (R2RML over Delta tables)
     Delta {
         #[command(subcommand)]
@@ -4208,6 +4214,38 @@ pub enum IcebergAction {
         #[arg(long)]
         remote: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ApiAction {
+    /// Check a mapping, and show the request it makes and the triples it reads
+    ///
+    /// Reads files only: no project, no ledger, and no call is made. Without
+    /// --input it checks the mapping and lists the values its request needs.
+    ///
+    /// Examples:
+    ///   fluree api test payees.json
+    ///   fluree api test payees.json --input payeeId=8f2 --response sample.json
+    #[command(verbatim_doc_comment)]
+    Test(ApiTestArgs),
+
+    /// Print the JSON Schema of the mapping format, for an editor
+    Schema,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ApiTestArgs {
+    /// The mapping file (JSON)
+    pub mapping: PathBuf,
+
+    /// A saved response to read triples from (JSON)
+    #[arg(long, value_name = "FILE")]
+    pub response: Option<PathBuf>,
+
+    /// A value for one of the mapping's inputs, by the name in its placeholder,
+    /// such as payeeId=8f2 or session.customerId=42 (repeatable)
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub input: Vec<String>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
