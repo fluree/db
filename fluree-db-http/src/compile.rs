@@ -71,6 +71,8 @@ pub struct ApiMapping {
 /// How a node, and those nested in it, are read from a response.
 #[derive(Debug, Clone)]
 pub(crate) struct Node {
+    /// Its place in the mapping.
+    pub at: String,
     /// From the object of the node around it, or the whole response.
     pub from: Path,
     pub table: String,
@@ -115,6 +117,20 @@ pub(crate) enum Source {
     /// The text of a string, number or boolean.
     Text(Path),
     Field(Field),
+}
+
+impl Source {
+    /// The path it reads, if it is one path of the response.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Text(path)
+            | Self::Field(Field {
+                from: From::Path(path),
+                ..
+            }) => Some(path),
+            Self::Around | Self::Input(_) | Self::Field(_) => None,
+        }
+    }
 }
 
 /// A property that takes a value for each element its path reads.
@@ -508,6 +524,7 @@ impl Compiler<'_> {
         }
         self.triples_maps.insert(place, map);
         Ok(Node {
+            at: at.to_owned(),
             from,
             table,
             columns,

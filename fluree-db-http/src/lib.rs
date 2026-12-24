@@ -31,7 +31,7 @@ pub use error::{HttpSourceError, Result};
 pub use fluree_db_r2rml::mapping::TriplesMap;
 pub use json::Json;
 pub use request::{Method, RenderedRequest, Values};
-pub use response::Table;
+pub use response::{Skipped, Table};
 pub use subject::{Shape, ShapeValue, SubjectRule, Term};
 
 /// The version of the mapping format this crate reads.

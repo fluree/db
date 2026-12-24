@@ -181,7 +181,9 @@ A node is built from a JSON object. It may also be built from:
   `["m1", 3000.10]`. The node reads it by position: `$[0]`.
 
 A nested node's `@id` may use the inputs. A `{$.path}` in it is always relative
-to its own object.
+to its own object, and nothing yet reads a value of the node around it. So a
+child's own id has to be unique by itself. Order lines numbered 1, 2, 3 within
+each order are not: `ex:line/{$.no}` makes one node of every order's line 1.
 
 An input in an `@id` must be readable back from the IRI. Each placeholder must
 end the IRI, or be followed by a character that a value always escapes, such as
@@ -217,7 +219,7 @@ end the IRI, or be followed by a character that a value always escapes, such as
 | In the response | Result |
 |---|---|
 | A missing or `null` value | No triple |
-| A missing or `null` value in a node's `@id` | No node |
+| A missing or `null` value in a node's `@id` | No node. `fluree api test` counts them. |
 | `null` where the root `@from` points | No nodes |
 | Nothing where the root `@from` points | An error |
 | An array where the path has no `[*]`, or an object where a value was expected | An error |
