@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluree_db_http::{Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Values};
+use fluree_db_http::{Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Limits, Values};
 use fluree_db_iceberg::auth::{AuthConfig, IdentityContext};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -217,6 +217,24 @@ async fn an_api_is_not_asked_again_without_a_pause() {
     let server = answering(response).await;
     let error = ask(&client(&server, |c| c.limits.retry_secs = u64::MAX), "1").await;
     assert!(error.unwrap_err().to_string().contains("`retry_secs`"));
+}
+
+/// A limit of any size it accepts is one it can run with.
+#[tokio::test]
+async fn the_largest_limits_can_be_used() {
+    let server = answering(ResponseTemplate::new(200).set_body_string("{}")).await;
+    let client = client(&server, |config| {
+        config.limits = Limits {
+            calls_per_query: usize::MAX,
+            in_flight_per_query: usize::MAX,
+            in_flight: tokio::sync::Semaphore::MAX_PERMITS,
+            timeout_secs: u64::MAX,
+            retry_secs: u64::MAX,
+            response_bytes: usize::MAX,
+            kept_bytes: usize::MAX,
+        };
+    });
+    ask(&client, "1").await.unwrap();
 }
 
 /// Each goes over the one before: the client's own, the mapping's, the

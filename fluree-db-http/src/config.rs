@@ -172,6 +172,11 @@ impl ApiGsConfig {
                 return refuse(format!("the limit `{name}` must be positive"));
             }
         }
+        // What counts them holds no more, and panics.
+        let most = tokio::sync::Semaphore::MAX_PERMITS;
+        if limits.in_flight > most {
+            return refuse(format!("the limit `in_flight` cannot be over {most}"));
+        }
         Ok(())
     }
 
@@ -251,6 +256,7 @@ mod tests {
                 "twice",
             ),
             (&|c| c.limits.in_flight = 0, "`in_flight`"),
+            (&|c| c.limits.in_flight = usize::MAX, "cannot be over"),
         ] {
             let error = with(change).unwrap_err();
             assert!(error.contains(reason), "{reason}: {error}");

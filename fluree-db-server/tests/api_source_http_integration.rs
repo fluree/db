@@ -151,6 +151,15 @@ async fn a_request_cannot_name_an_unlisted_variable_or_an_unknown_field() {
         ),
         (json!({"leger": "payments:main"}), "leger"),
         (
+            json!({"limits": {"calls_per_qurey": 5}}),
+            "limits.calls_per_qurey",
+        ),
+        (json!({"limits": {"calls_per_query": -5}}), "limits"),
+        (
+            json!({"limits": {"in_flight": u64::MAX}}),
+            "`in_flight` cannot be over",
+        ),
+        (
             json!({"base_url": "http://169.254.169.254/latest"}),
             "metadata",
         ),

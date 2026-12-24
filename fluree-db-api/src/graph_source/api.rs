@@ -157,8 +157,8 @@ pub struct ApiMapRequest {
     pub ledger: Option<String>,
     pub model: Option<String>,
     pub default_allow: Option<bool>,
-    #[serde(default)]
-    pub limits: Limits,
+    /// As the stored config has them, such as `{"calls_per_query": 50}`.
+    pub limits: Option<serde_json::Value>,
 }
 
 impl ApiMapRequest {
@@ -168,6 +168,10 @@ impl ApiMapRequest {
         let auth = match self.auth {
             Some(auth) => super::surface::strict::<AuthConfig>("auth", auth)?,
             None => AuthConfig::None,
+        };
+        let limits = match self.limits {
+            Some(limits) => super::surface::strict::<Limits>("limits", limits)?,
+            None => Limits::default(),
         };
         rules.check_auth("auth", &auth)?;
         for (name, value) in &self.headers {
@@ -193,7 +197,7 @@ impl ApiMapRequest {
             ledger: self.ledger,
             model: self.model,
             default_allow: self.default_allow,
-            limits: self.limits,
+            limits,
         })
     }
 }
