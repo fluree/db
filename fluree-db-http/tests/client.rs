@@ -87,15 +87,7 @@ async fn a_key_cannot_change_what_is_asked_for() {
     for id in ["..", ".", "", "../admin", r"..\admin"] {
         assert!(ask(&client, id).await.is_err(), "{id:?}");
     }
-    for id in [
-        "a/b",
-        "%2e%2e",
-        "a?b=c",
-        "a#b",
-        r"a\b",
-        "a b",
-        "é",
-    ] {
+    for id in ["a/b", "%2e%2e", "a?b=c", "a#b", r"a\b", "a b", "é"] {
         ask(&client, id)
             .await
             .unwrap_or_else(|e| panic!("{id}: {e}"));
