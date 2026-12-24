@@ -139,12 +139,12 @@ pub async fn run_iceberg_info(
         .lookup_graph_source(&gs_id)
         .await?
         .ok_or_else(|| {
-            CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+            CliError::NotFound(format!("'{name}' not found as a mapped graph source"))
         })?;
 
     if !is_iceberg_family_source_type(&gs.source_type) {
         return Err(CliError::NotFound(format!(
-            "'{name}' is not an Iceberg graph source"
+            "'{name}' is not a mapped graph source"
         )));
     }
 
@@ -206,12 +206,12 @@ pub async fn run_iceberg_drop(
         .lookup_graph_source(&gs_id)
         .await?
         .ok_or_else(|| {
-            CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+            CliError::NotFound(format!("'{name}' not found as a mapped graph source"))
         })?;
 
     if !is_iceberg_family_source_type(&gs.source_type) {
         return Err(CliError::NotFound(format!(
-            "'{name}' is not an Iceberg graph source"
+            "'{name}' is not a mapped graph source"
         )));
     }
 
@@ -231,13 +231,13 @@ pub async fn run_iceberg_drop(
         }
         fluree_db_api::admin::DropStatus::AlreadyRetracted => {
             println!(
-                "Iceberg graph source '{}:{}' was already dropped",
+                "Graph source '{}:{}' was already dropped",
                 gs_report.name, gs_report.branch
             );
         }
         fluree_db_api::admin::DropStatus::NotFound => {
             return Err(CliError::NotFound(format!(
-                "'{name}' not found as an Iceberg graph source"
+                "'{name}' not found as a mapped graph source"
             )));
         }
     }
@@ -723,15 +723,15 @@ fn print_iceberg_info_remote(name: &str, info: &serde_json::Value) -> CliResult<
 
 fn ensure_remote_iceberg_info(name: &str, info: &serde_json::Value) -> CliResult<()> {
     let view = crate::graph_source_display::graph_source_view(info).ok_or_else(|| {
-        CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+        CliError::NotFound(format!("'{name}' not found as a mapped graph source"))
     })?;
     let info_type = view.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-        CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+        CliError::NotFound(format!("'{name}' not found as a mapped graph source"))
     })?;
 
     if !is_iceberg_family_type_str(info_type) {
         return Err(CliError::NotFound(format!(
-            "'{name}' is not an Iceberg graph source"
+            "'{name}' is not a mapped graph source"
         )));
     }
 
@@ -751,11 +751,11 @@ fn print_remote_drop_response(response: &serde_json::Value) -> CliResult<()> {
     match status {
         "dropped" => println!("Dropped graph source '{ledger_id}'"),
         "already_retracted" => {
-            println!("Iceberg graph source '{ledger_id}' was already dropped");
+            println!("Graph source '{ledger_id}' was already dropped");
         }
         "not_found" => {
             return Err(CliError::NotFound(format!(
-                "'{ledger_id}' not found as an Iceberg graph source"
+                "'{ledger_id}' not found as a mapped graph source"
             )))
         }
         other => {

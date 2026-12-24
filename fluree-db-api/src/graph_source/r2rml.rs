@@ -3919,16 +3919,6 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         .await
     }
 
-    /// The table's exact live row count from the pinned Iceberg manifest — **only
-    /// when it provably equals a full-scan `COUNT(*)`** (see the trait contract).
-    ///
-    /// Resolves the SAME per-query pinned table context the scan uses (via
-    /// [`Self::load_table_context`], sharing `self.session`), so a `COUNT` and a
-    /// scan in one query read one Iceberg snapshot. It then reads that snapshot's
-    /// manifest-list + manifest Avro (never a Parquet/data file), and returns the
-    /// `record_count` sum only if [`sound_manifest_row_count`] proves it equals a
-    /// full scan: no delete manifests, and every `non_null_col` provably zero-null.
-    /// Otherwise `Ok(None)` and the caller falls back to the scan.
     #[cfg(feature = "http")]
     async fn lookup(
         &self,
@@ -3995,6 +3985,16 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         )))
     }
 
+    /// The table's exact live row count from the pinned Iceberg manifest — **only
+    /// when it provably equals a full-scan `COUNT(*)`** (see the trait contract).
+    ///
+    /// Resolves the SAME per-query pinned table context the scan uses (via
+    /// [`Self::load_table_context`], sharing `self.session`), so a `COUNT` and a
+    /// scan in one query read one Iceberg snapshot. It then reads that snapshot's
+    /// manifest-list + manifest Avro (never a Parquet/data file), and returns the
+    /// `record_count` sum only if [`sound_manifest_row_count`] proves it equals a
+    /// full scan: no delete manifests, and every `non_null_col` provably zero-null.
+    /// Otherwise `Ok(None)` and the caller falls back to the scan.
     async fn table_row_count(
         &self,
         graph_source_id: &str,
