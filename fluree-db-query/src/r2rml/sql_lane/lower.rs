@@ -4596,8 +4596,6 @@ mod tests {
         assert!(!same_subject(&a, &b));
     }
 
-    /// The database orders a column as the engine orders its terms only when
-    /// the physical type holds the term's class; a rendered string never.
     #[test]
     fn an_integer_key_fits_only_as_a_row_writes_it() {
         for ty in [FieldType::Int32, FieldType::Int64] {
@@ -4613,6 +4611,8 @@ mod tests {
         assert!(key_fits(None, "01"));
     }
 
+    /// The database orders a column as the engine orders its terms only when
+    /// the physical type holds the term's class; a rendered string never.
     #[test]
     fn orders_as_needs_the_physical_type_to_hold_the_class() {
         use FieldType as F;
