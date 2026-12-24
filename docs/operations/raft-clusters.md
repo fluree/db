@@ -382,6 +382,8 @@ A restore brings back the whole deployment as of one checkpoint, into a new clus
 
 The new cluster keeps its own membership. Ledgers and branches appear all at once at their checkpoint heads, with their full commit history; the new cluster's log starts at the restore. The restore refuses a store that already holds data, and a cluster that does.
 
+A client that retries a write with the same `Idempotency-Key` gets the original receipt if the checkpoint includes that write, and nothing is written twice. A receipt keeps its age across a restore, so this works for as long as it would have on the old cluster: 1 hour after the write, the [idempotency cache TTL](#idempotency-cache-ttl). A write the checkpoint does not include is not in the new cluster, and a retry applies it.
+
 ## Admin HTTP surface
 
 All four `fluree cluster` actions map 1:1 to a single HTTP call. Useful when scripting in environments where the CLI isn't available. The checkpoint and restore routes below are what `fluree backup` uses.
