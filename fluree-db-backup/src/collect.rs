@@ -319,7 +319,6 @@ async fn mark_reasoning(
         .await
         .map_err(|e| corrupt(&head.manifest, e))?;
     digests.extend(reach.iter().map(ContentId::address_digest));
-    digests.insert(head.settled.address_digest());
     digests.insert(head.manifest.address_digest());
     Ok(())
 }

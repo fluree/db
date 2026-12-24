@@ -661,7 +661,6 @@ impl Copier {
             fluree_db_indexer::gc::reasoning_indexes::generation_reach(&store, &generation)
                 .await
                 .map_err(unreadable)?;
-        reach.insert(head.settled.clone());
         reach.remove(&head.manifest);
         self.ensure_all(reach, chain).await?;
         let key = self.ensure(&head.manifest, chain).await?;
