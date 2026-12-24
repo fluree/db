@@ -12,8 +12,10 @@ use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
 use fluree_db_backup::{
     abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster,
-    CopyCounts, JobKind, ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
+    CopyCounts, JobKind, MissingTransaction, ObjectStore, Policy, Repository, RestoreOptions,
+    RestoreReport,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -250,12 +252,22 @@ fn print_backup(report: &BackupReport) {
         copied.commits_read
     );
     print_provider_copies(copied);
-    for (branch, why) in &report.uncovered {
-        println!("  {} {branch}: index not backed up ({why})", "!".yellow());
+    for index in &report.uncovered {
+        let which = match &index.reasoning_index {
+            Some(id) => format!("reasoning index {id}"),
+            None => "index".to_string(),
+        };
+        println!(
+            "  {} {}: {which} not backed up ({})",
+            "!".yellow(),
+            index.branch,
+            index.why
+        );
     }
     for what in &report.not_copied {
         println!("  {} not copied: {what}", "!".yellow());
     }
+    print_missing(&report.missing_transactions);
     if !report.expired.is_empty() {
         println!("  expired: {}", report.expired.join(", "));
     }
@@ -272,6 +284,26 @@ fn print_backup(report: &BackupReport) {
                 "!".yellow()
             );
         }
+    }
+}
+
+/// One line a branch: a ledger cloned without its transactions lacks them
+/// all.
+fn print_missing(missing: &[MissingTransaction]) {
+    let mut branches: BTreeMap<&str, Vec<&MissingTransaction>> = BTreeMap::new();
+    for transaction in missing {
+        let of = branches.entry(&transaction.branch).or_default();
+        of.push(transaction);
+    }
+    for (branch, missing) in branches {
+        let damaged = missing.iter().filter(|m| m.damaged).count();
+        println!(
+            "  {} {branch}: {} commit(s) without their transaction, which the cluster's store \
+             lacks or holds damaged ({damaged} damaged); first is {}",
+            "!".yellow(),
+            missing.len(),
+            missing[0].commit
+        );
     }
 }
 
@@ -293,6 +325,7 @@ fn print_restore(report: &RestoreReport) {
     for what in &report.not_copied {
         println!("  {} not restored: {what}", "!".yellow());
     }
+    print_missing(&report.missing_transactions);
     if !report.reindex.is_empty() {
         println!(
             "  {} these ledgers restored without an index; reindex each \
@@ -301,6 +334,18 @@ fn print_restore(report: &RestoreReport) {
         );
         for ledger in &report.reindex {
             println!("    {ledger}");
+        }
+    }
+    if !report.refresh_reasoning.is_empty() {
+        println!(
+            "  {} these reasoning indexes restored empty; refresh each:",
+            "!".yellow()
+        );
+        for index in &report.refresh_reasoning {
+            println!(
+                "    fluree reasoning-indexes refresh {} --index {}",
+                index.branch, index.index
+            );
         }
     }
     if !report.resync.is_empty() {

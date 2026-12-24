@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use fluree_db_api::{ConflictStrategy, Fluree, FlureeBuilder, ReindexOptions};
 use fluree_db_consensus::raft::checkpoint::{
-    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, CHECKPOINT_FORMAT,
+    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, CHECKPOINT_FORMAT, RESTORE_MARKER_KEY,
 };
 use fluree_db_consensus::raft::state_machine::{
     CheckpointData, CheckpointSource, IndexState, LedgerRecord, NameServiceState, RefEntry, RefKey,
@@ -22,9 +22,13 @@ use std::time::Duration;
 
 mod cost;
 mod faults;
+mod mappings;
+mod missing;
 mod provider;
+mod reasoning;
 #[cfg(feature = "aws-testcontainers")]
 mod s3;
+mod unborn;
 
 use crate::repo::{Policy, Repository};
 use crate::store::tests::{memory, Counting, Counts};
@@ -65,6 +69,10 @@ impl Cluster for FakeCluster {
         } else {
             Ok(queue.front().cloned().expect("a checkpoint"))
         }
+    }
+
+    async fn reads_store_of(&self, _: &str) -> crate::Result<bool> {
+        Ok(true)
     }
 
     async fn restore(&self, operation: &str, file: &[u8]) -> crate::Result<u64> {
@@ -803,6 +811,10 @@ impl Cluster for InstallFails<'_> {
         self.inner.checkpoint().await
     }
 
+    async fn reads_store_of(&self, operation: &str) -> crate::Result<bool> {
+        self.inner.reads_store_of(operation).await
+    }
+
     async fn restore(&self, operation: &str, _file: &[u8]) -> crate::Result<u64> {
         self.attempted.lock().unwrap().push(operation.to_string());
         Err(Error::Cluster("the leader stopped answering".to_string()))
@@ -869,7 +881,7 @@ async fn a_restore_stopped_before_its_install_resumes_in_its_store_and_installs_
     assert!(state.jobs.is_empty() && state.pins.is_empty());
     assert!(
         file_store(target_dir.path())
-            .get(crate::restore::MARKER_KEY)
+            .get(RESTORE_MARKER_KEY)
             .await
             .unwrap()
             .is_none(),

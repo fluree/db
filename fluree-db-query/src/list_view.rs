@@ -1016,6 +1016,7 @@ fn holds(patterns: &[Pattern], is: &dyn Fn(&Pattern) -> bool) -> bool {
                     holds(&sq.patterns, is) || modifiers_hold(&sq.grouping, &sq.order_binds, is)
                 }
                 Pattern::EdgeAnnotation { body, .. } => holds(body, is),
+                Pattern::Lookup(block) => holds(&block.patterns, is),
                 // Runs at its endpoint, which the rewrite leaves as written.
                 Pattern::Service(_) => false,
                 Pattern::Triple(_)

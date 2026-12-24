@@ -321,13 +321,14 @@ struct Match {
 
 /// What turns [`SqlBlockSource`]'s join into a left join: the matches of the
 /// outer batch in flight, and the rows made of them once it is settled.
-pub(super) struct LeftJoin {
+pub(in crate::r2rml) struct LeftJoin {
     /// How many leading columns of a joined row are the outer row's.
     outer_cols: usize,
     /// The output columns, by their place in a joined row.
     out_cols: Vec<usize>,
     out_schema: Arc<[VarId]>,
     unmatched: Binding,
+    keep_unmatched: bool,
     matches: Vec<Match>,
     /// The columns of the batches the matches came in.
     runs: Vec<Vec<Vec<Binding>>>,
@@ -338,7 +339,7 @@ pub(super) struct LeftJoin {
 }
 
 impl LeftJoin {
-    fn new(
+    pub(in crate::r2rml) fn new(
         outer_cols: usize,
         joined_schema: &[VarId],
         out_schema: Arc<[VarId]>,
@@ -355,6 +356,7 @@ impl LeftJoin {
             out_cols,
             out_schema,
             unmatched,
+            keep_unmatched: true,
             matches: Vec::new(),
             runs: Vec::new(),
             ready: VecDeque::new(),
@@ -362,8 +364,14 @@ impl LeftJoin {
         }
     }
 
+    /// Whether an outer row that nothing matched comes out. Without, this is an
+    /// inner join that keeps the outer order.
+    pub(in crate::r2rml) fn keep_unmatched(&mut self, keep: bool) {
+        self.keep_unmatched = keep;
+    }
+
     /// Drop everything held.
-    pub(super) fn clear(&mut self) {
+    pub(in crate::r2rml) fn clear(&mut self) {
         self.matches.clear();
         self.runs.clear();
         self.ready.clear();
@@ -371,7 +379,7 @@ impl LeftJoin {
     }
 
     /// The next batch of a settled outer batch.
-    pub(super) fn next_ready(&mut self) -> Option<Batch> {
+    pub(in crate::r2rml) fn next_ready(&mut self) -> Option<Batch> {
         let batch = self.ready.pop_front();
         if batch.is_none() && self.runs.is_empty() {
             self.charge = None;
@@ -380,7 +388,7 @@ impl LeftJoin {
     }
 
     /// Joined rows that passed the filters, with the outer row each extends.
-    pub(super) fn add(
+    pub(in crate::r2rml) fn add(
         &mut self,
         batch: Batch,
         child_rows: impl Iterator<Item = usize>,
@@ -406,7 +414,11 @@ impl LeftJoin {
     }
 
     /// Emit `child`'s rows in order: each with its matches, or once unmatched.
-    pub(super) fn settle(&mut self, child: &Batch, ctx: &ExecutionContext<'_>) -> Result<()> {
+    pub(in crate::r2rml) fn settle(
+        &mut self,
+        child: &Batch,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<()> {
         let mut runs = std::mem::take(&mut self.runs);
         let mut matches = std::mem::take(&mut self.matches);
         // Statements answer in an order of their own. Stable, so one outer
@@ -417,6 +429,9 @@ impl LeftJoin {
         let mut len = 0;
         for row in 0..child.len() {
             let mut current = matches.next_if(|m| m.child_row == row);
+            if current.is_none() && !self.keep_unmatched {
+                continue;
+            }
             loop {
                 for (&col, out) in self.out_cols.iter().zip(&mut columns) {
                     let from_block = current

@@ -8,6 +8,7 @@
 //! | `seals/plain/<live key>` | Seal of a checkpoint head: everything beneath it is present and verified. |
 //! | `checkpoints/<id>/checkpoint.json` | The checkpoint file as captured. |
 //! | `checkpoints/<id>/manifest-<digest>.json` | What the checkpoint holds, per branch, and which of its indexes were copied and verified. |
+//! | `missing/<digest>.json` | The transactions the live store did not hold, by commit. |
 //! | `jobs/<id>.json`, `jobs/<id>/progress/...` | A job in progress and its walk progress. |
 //!
 //! A checkpoint is published when `state.json` lists it; nothing else
@@ -34,6 +35,7 @@ pub(crate) const OBJECTS: &str = "objects/plain/";
 pub(crate) const SEALS: &str = "seals/plain/";
 pub(crate) const CHECKPOINTS: &str = "checkpoints/";
 pub(crate) const JOBS: &str = "jobs/";
+pub(crate) const MISSING: &str = "missing/";
 
 /// How long a job's holder may go without renewing before another run may
 /// take the job over.
@@ -78,6 +80,10 @@ pub struct RepoState {
     /// looked at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expired: Vec<Published>,
+    /// Digest of the list of transactions the live store did not hold;
+    /// see [`crate::missing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_transactions: Option<String>,
 }
 
 impl RepoState {
@@ -219,7 +225,9 @@ pub struct BranchEntry {
     pub root: String,
     /// Where the branch's own objects live.
     pub namespace: String,
-    pub commit: String,
+    /// Absent for a branch with no commit yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub t: i64,
     /// The index the nameservice names. Usable when `coverage` has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,10 +246,10 @@ pub struct BranchEntry {
 pub struct GraphSourceEntry {
     pub id: String,
     pub source_type: String,
-    /// Where its mapping lives.
+    /// Where its mappings live.
     pub namespace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mapping: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mappings: Vec<String>,
 }
 
 /// Which of a branch's indexes were copied and verified.
@@ -358,6 +366,7 @@ impl Repository {
             pins: Vec::new(),
             jobs: Vec::new(),
             expired: Vec::new(),
+            missing_transactions: None,
         };
         if !store.replace(STATE_KEY, None, to_json(&state)).await? {
             return Err(Error::AlreadyInitialized);

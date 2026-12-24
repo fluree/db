@@ -23,6 +23,7 @@
 
 pub mod cells;
 mod fused_aggregate;
+mod lookup_operator;
 mod operator;
 pub(crate) mod policy;
 pub use policy::class_overlap_warnings;
@@ -35,12 +36,13 @@ pub use fluree_db_tabular::plan;
 pub use fused_aggregate::{
     detect_fused_r2rml_aggregate, FusedR2rmlAggregateOperator, FUSED_CELL_FILTER_SITE,
 };
+pub use lookup_operator::LookupOperator;
 pub use operator::{R2rmlParentMemo, R2rmlScanOperator};
 pub use provider::{
-    effective_table_keys, BatchSchema, ColumnBatchStream, NoOpR2rmlProvider, ObjectConstant,
-    PushdownCapabilities, R2rmlProvider, R2rmlTableProvider, RelPlan, RelSource, ScanCmpOp,
-    ScanFileCounts, ScanFilter, ScanOrder, ScanTopK, ScanValue, SourceTime, TableWatermark,
-    TermOrder,
+    effective_table_keys, BatchSchema, ColumnBatchStream, LookupRead, NoOpR2rmlProvider,
+    ObjectConstant, PushdownCapabilities, R2rmlProvider, R2rmlTableProvider, RelPlan, RelSource,
+    ScanCmpOp, ScanFileCounts, ScanFilter, ScanOrder, ScanTopK, ScanValue, SourceTime,
+    TableWatermark, TermOrder,
 };
 pub use rewrite::{
     convert_triple_to_r2rml, r2rml_unsupported_pattern_error, rewrite_patterns_for_r2rml,

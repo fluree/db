@@ -309,6 +309,7 @@ impl Fluree {
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
         let prepare_config = prepare_config
             .with_graph_sources(&r2rml)
+            .with_target(db.member_kind())
             .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = fluree_db_query::execute::prepare_execution_with_config(
             db_ref,
@@ -318,7 +319,7 @@ impl Fluree {
         .await
         .map_err(|e| e.name_variables(vars))?;
 
-        crate::graph_source::pin_graph_source_times([db], &r2rml)?;
+        crate::graph_source::prepare_graph_sources([db], &r2rml)?;
         view_context_config!(
             config,
             self,
@@ -613,9 +614,11 @@ fn query_error_code(e: &fluree_db_query::QueryError) -> &'static str {
         QE::R2rmlUnsupportedPattern { .. } => "r2rml_unsupported_pattern",
         QE::GraphSourceUnmapped { .. } => "graph_source_unmapped",
         QE::GraphSourceUnsupported { .. } => "graph_source_unsupported",
+        QE::GraphSourceCall(_) => "graph_source_call",
         QE::GraphSourceNotAGraph { .. } => "graph_source_not_a_graph",
         QE::InvalidQuery(_)
         | QE::UngroupedRead(_)
+        | QE::LookupInput(_)
         | QE::InvalidFilter(_)
         | QE::InvalidExpression(_) => "invalid_query",
         _ => "internal",

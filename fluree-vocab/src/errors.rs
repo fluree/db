@@ -152,8 +152,14 @@ pub const GRAPH_SOURCE_UNMAPPED: &str = "err:db/GraphSourceUnmapped";
 
 /// The graph source is of a family this build was compiled without (an
 /// Iceberg / R2RML source without the `iceberg` feature, SQL without `sql`,
-/// Delta without `delta`), so nothing here can read it (HTTP 501).
+/// Delta without `delta`, an API without `http`), so nothing here can read it
+/// (HTTP 501).
 pub const GRAPH_SOURCE_UNSUPPORTED: &str = "err:db/GraphSourceUnsupported";
+
+/// A request a query made to an API graph source failed, or its response does
+/// not fit the source's mapping (HTTP 502). The query has no answer: a value
+/// left out would read as the API saying there is none.
+pub const GRAPH_SOURCE_CALL: &str = "err:db/GraphSourceCall";
 
 /// The graph source is an index (BM25, vector, geo), which has no triples, named
 /// where a graph is read: as the query target, in `FROM` / `FROM NAMED`, or in

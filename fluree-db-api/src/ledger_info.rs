@@ -1460,6 +1460,7 @@ pub fn graph_source_type_label(source_type: &GraphSourceType) -> String {
         GraphSourceType::Iceberg => "Iceberg".to_string(),
         GraphSourceType::Sql => "SQL".to_string(),
         GraphSourceType::Delta => "Delta".to_string(),
+        GraphSourceType::Api => "API".to_string(),
         GraphSourceType::Unknown(s) => format!("Unknown({s})"),
     }
 }

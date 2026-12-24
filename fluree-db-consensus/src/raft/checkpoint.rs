@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "raft")]
 mod live;
 #[cfg(feature = "raft")]
-pub use live::{abort, admin_router, capture, install, CaptureError, InstallError};
+pub use live::{abort, admin_router, capture, install, AttachedStore, CaptureError, InstallError};
 
 /// Most bytes of a checkpoint file one restore part carries.
 pub const PART_BYTES: usize = 128 * 1024;
@@ -37,11 +37,39 @@ pub const RESTORE_PATH: &str = "/restore";
 /// Path of the restore abort route under the cluster admin router.
 pub const RESTORE_ABORT_PATH: &str = "/restore/abort";
 
+/// Path of the route that says whether the cluster reads a restore's store,
+/// under the cluster admin router.
+pub const RESTORE_STORE_PATH: &str = "/restore/store";
+
+/// Where a restore that writes a cluster's store leaves its
+/// [`RestoreMarker`], relative to the store's root.
+pub const RESTORE_MARKER_KEY: &str = "@backup/restore.json";
+
+/// Names the restore that is writing a store, in the store itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreMarker {
+    pub operation: String,
+    pub checkpoint: String,
+    /// Names the store, from when the restore first found it empty. What a
+    /// restore copied is recorded under it, so records of another store, or
+    /// of this one before it was emptied, are never taken for it.
+    pub store: String,
+}
+
+/// The restore store route's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreStore {
+    /// Whether the store this cluster reads holds the operation's marker.
+    pub holds_marker: bool,
+}
+
 /// Largest checkpoint file the restore route accepts, as an install
 /// snapshot body may be.
 pub const RESTORE_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
 
-/// The restore route's query: the operation the install runs as.
+/// The restore routes' query: the operation the install runs as.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreQuery {
     pub operation: String,

@@ -24,6 +24,7 @@ use fluree_db_core::commit::codec::commit_blob_matches;
 use fluree_db_core::reasoning_index::HeadPointer;
 use fluree_db_core::storage::candidate_addresses;
 use fluree_db_core::{ContentBytes, ContentId, ContentKind, ContentStore, StorageNamespace};
+use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
+use crate::missing::{Gap, Gaps, Unlisted};
 use crate::plan::{BranchPlan, GraphSourcePlan, RetentionRoots};
 use crate::progress::Recorder;
 use crate::provider::Within;
@@ -124,33 +126,42 @@ pub struct CopyCounts {
 /// Run `work` on every item, `limit` at once, and collect what it returns
 /// in no particular order. After a failure nothing more starts, but what is
 /// running finishes, so what it copied is recorded.
-pub(crate) async fn gather<T, R, F>(
-    items: impl IntoIterator<Item = T>,
+///
+/// Boxed, or the compiler cannot tell that a run which borrows what it
+/// gathers over may be spawned.
+pub(crate) fn gather<'a, T, R, F, I>(
+    items: I,
     limit: usize,
-    work: impl Fn(T) -> F,
-) -> CopyResult<Vec<R>>
+    work: impl Fn(T) -> F + Send + 'a,
+) -> BoxFuture<'a, CopyResult<Vec<R>>>
 where
-    F: Future<Output = CopyResult<R>>,
+    I: IntoIterator<Item = T>,
+    I::IntoIter: Send + 'a,
+    T: Send + 'a,
+    R: Send + 'a,
+    F: Future<Output = CopyResult<R>> + Send + 'a,
 {
     let mut items = items.into_iter();
-    let mut running = FuturesUnordered::new();
-    let mut done = Vec::new();
-    let mut failed = None;
-    loop {
-        while failed.is_none() && running.len() < limit {
-            match items.next() {
-                Some(item) => running.push(work(item)),
-                None => break,
+    Box::pin(async move {
+        let mut running = FuturesUnordered::new();
+        let mut done = Vec::new();
+        let mut failed = None;
+        loop {
+            while failed.is_none() && running.len() < limit {
+                match items.next() {
+                    Some(item) => running.push(work(item)),
+                    None => break,
+                }
+            }
+            match running.next().await {
+                Some(Ok(result)) => done.push(result),
+                Some(Err(e)) => {
+                    failed.get_or_insert(e);
+                }
+                None => return failed.map_or(Ok(done), Err),
             }
         }
-        match running.next().await {
-            Some(Ok(result)) => done.push(result),
-            Some(Err(e)) => {
-                failed.get_or_insert(e);
-            }
-            None => return failed.map_or(Ok(done), Err),
-        }
-    }
+    })
 }
 
 /// How an index (or reasoning index) copy ended.
@@ -177,6 +188,8 @@ pub(crate) struct Copier<'a> {
     /// reach.
     pub strays: bool,
     pub within: Within,
+    /// Transactions listed as missing: their commits are written without.
+    pub missing: Mutex<Gaps>,
     commit_seals: Mutex<HashMap<String, Arc<OnceCell<Keys>>>>,
     transfers: Semaphore,
     memory: Semaphore,
@@ -199,7 +212,7 @@ pub(crate) fn matches(id: &ContentId, bytes: &[u8]) -> bool {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -217,6 +230,7 @@ impl<'a> Copier<'a> {
             deadline: None,
             strays: false,
             within: Within::default(),
+            missing: Mutex::default(),
             commit_seals: Mutex::new(HashMap::new()),
             transfers: Semaphore::new(TRANSFERS),
             memory: Semaphore::new(MEMORY_MIB as usize),
@@ -349,11 +363,7 @@ impl<'a> Copier<'a> {
         Ok(self.recorder.copied_object(&key).await?)
     }
 
-    async fn copy_parts(
-        &self,
-        ids: impl IntoIterator<Item = ContentId>,
-        chain: &[StorageNamespace],
-    ) -> CopyResult<()> {
+    async fn copy_parts(&self, ids: Vec<ContentId>, chain: &[StorageNamespace]) -> CopyResult<()> {
         gather(ids, INDEX_TRANSFERS, |id| async move {
             self.copy_part(&id, chain).await
         })
@@ -394,6 +404,33 @@ impl<'a> Copier<'a> {
         let (key, bytes) = self.read(id, chain).await?;
         self.write(&key, &bytes).await?;
         Ok(key)
+    }
+
+    /// Those of `commits` whose transactions the source still does not
+    /// hold, or holds damaged. `chains` has each branch's namespaces.
+    pub async fn still_missing(
+        &self,
+        commits: &[Unlisted],
+        chains: &HashMap<&str, &[StorageNamespace]>,
+    ) -> CopyResult<Gaps> {
+        let found = gather(commits.to_vec(), TRANSFERS, |commit| async move {
+            self.in_time()?;
+            let _transfer = self.transfer().await;
+            let chain = chains[commit.branch.as_str()];
+            let damaged = match find_in(&self.src, &commit.transaction, chain).await? {
+                None => false,
+                Some((_, bytes)) if matches(&commit.transaction, &bytes) => return Ok(None),
+                Some(_) => true,
+            };
+            let gap = Gap {
+                commit: commit.commit.to_string(),
+                transaction: commit.transaction.to_string(),
+                damaged,
+            };
+            Ok(Some((commit.key, gap)))
+        })
+        .await?;
+        Ok(found.into_iter().flatten().collect())
     }
 
     async fn sealed_key(
@@ -616,7 +653,6 @@ impl<'a> Copier<'a> {
             fluree_db_indexer::gc::reasoning_indexes::generation_reach(&store, &generation)
                 .await
                 .map_err(unreadable)?;
-        reach.insert(head.settled.clone());
         reach.remove(&head.manifest);
         // A generation shares most of its parts with the one before, which
         // is not at hand to compare with.
@@ -644,18 +680,13 @@ impl<'a> Copier<'a> {
     }
 
     /// Copy the mappings graph sources name.
-    pub async fn copy_mappings<'s>(
-        &self,
-        sources: impl IntoIterator<Item = &'s GraphSourcePlan>,
-    ) -> CopyResult<()> {
-        gather(sources, INDEX_TRANSFERS, |source| async move {
-            match &source.mapping {
-                Some(mapping) => {
-                    self.ensure(mapping, std::slice::from_ref(&source.namespace))
-                        .await
-                }
-                None => Ok(()),
-            }
+    pub async fn copy_mappings(&self, sources: &[&GraphSourcePlan]) -> CopyResult<()> {
+        let mappings: Vec<_> = sources
+            .iter()
+            .flat_map(|source| source.mappings.iter().map(|id| (id, &source.namespace)))
+            .collect();
+        gather(mappings, INDEX_TRANSFERS, |(mapping, ns)| async move {
+            self.ensure(mapping, std::slice::from_ref(ns)).await
         })
         .await?;
         Ok(())

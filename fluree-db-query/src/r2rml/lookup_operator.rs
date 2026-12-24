@@ -1,0 +1,704 @@
+//! Runs a `GRAPH` block over sources that answer only by lookup
+//! ([`crate::lookup`]).
+//!
+//! The operator gathers outer rows into a window, asks each source once about
+//! the subjects those rows name, and holds what it answers as in-memory
+//! tables. The block then runs over the tables as it would over any mapped
+//! source: the same rewrite, joins, filters and view policy, with a table
+//! provider that reads the tables instead of a source. Each outer row carries
+//! its number through that plan, so the operator can join by row, whatever the
+//! block binds, and emit the rows in the order they came.
+//!
+//! A row that leaves a subject unbound is an error. The planner's check
+//! ([`crate::lookup::tag_query`]) should have refused such a query; this one
+//! keeps a plan it did not foresee from returning a partial answer.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use fluree_db_core::FlakeValue;
+use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
+use fluree_db_tabular::ColumnBatch;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::operator::R2rmlParentMemo;
+use super::policy::{R2rmlPolicyGate, Verdict};
+use super::provider::{
+    ColumnBatchStream, LookupRead, R2rmlProvider, R2rmlTableProvider, ScanFilter, ScanTopK,
+};
+use super::sql_lane::optional::LeftJoin;
+use super::sql_lane::terms::iri_of_binding;
+use crate::binding::{Batch, Binding};
+use crate::context::ExecutionContext;
+use crate::error::{QueryError, Result};
+use crate::execute::build_where_operators_seeded;
+use crate::graph::GraphOperator;
+use crate::ir::GraphName;
+use crate::lookup::{Asked, LookupBlock, LookupSource};
+use crate::object_binding::ScopeCrossing;
+use crate::operator::flush::{pull_window, FlushSchedule};
+use crate::operator::{BoxedOperator, Operator, OperatorState};
+use crate::seed::BatchSeedOperator;
+use crate::temporal_mode::PlanningContext;
+use crate::var_registry::VarId;
+
+/// Carries an outer row's number through the block. `VarRegistry` never hands
+/// this id out, and [`crate::property_join`] uses the one above it.
+const ROW: VarId = VarId(u16::MAX - 2);
+
+/// The most subjects a policy may single out before its verdicts are left to
+/// the rows.
+const POLICY_SUBJECT_CAP: usize = 1000;
+
+/// What a source answered about one window's subjects.
+struct Answered {
+    mapping: Arc<CompiledR2rmlMapping>,
+    tables: HashMap<String, Vec<ColumnBatch>>,
+}
+
+impl std::fmt::Debug for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.tables.keys()).finish()
+    }
+}
+
+#[async_trait]
+impl R2rmlProvider for Answered {
+    async fn has_r2rml_mapping(&self, _: &str) -> Result<bool> {
+        Ok(true)
+    }
+
+    async fn compiled_mapping(&self, _: &str, _: Option<i64>) -> Result<Arc<CompiledR2rmlMapping>> {
+        Ok(Arc::clone(&self.mapping))
+    }
+}
+
+#[async_trait]
+impl R2rmlTableProvider for Answered {
+    /// The whole table: a filter is a hint, and the scan applies its own.
+    async fn scan_table(
+        &self,
+        _graph_source_id: &str,
+        table_name: &str,
+        _projection: &[String],
+        _filters: &[ScanFilter],
+        _topk: Option<&ScanTopK>,
+        _as_of_t: Option<i64>,
+    ) -> Result<ColumnBatchStream> {
+        let batches = self.tables.get(table_name).cloned().unwrap_or_default();
+        Ok(Box::pin(futures::stream::iter(batches.into_iter().map(Ok))))
+    }
+}
+
+/// What is left to run over the window in hand.
+enum Step {
+    /// The source at this place in the block, for these of the window's rows.
+    Source(usize, Vec<usize>),
+    /// `GRAPH ?g` over the dataset's other graphs.
+    Others,
+}
+
+/// A plan running over the window in hand.
+struct Running {
+    inner: BoxedOperator,
+    /// `None` for the dataset's other graphs, which [`GraphOperator`] scopes.
+    source: Option<Scoped>,
+}
+
+/// How one source's plan is scoped to it.
+struct Scoped {
+    graph: Arc<str>,
+    answered: Arc<Answered>,
+    /// The tables' own. The query's is keyed by source and table alone, so it
+    /// would answer from another window's rows.
+    parents: R2rmlParentMemo,
+    /// The ledger its rows are stamped with, when the dataset spans several.
+    home: Option<Arc<str>>,
+    crossing: ScopeCrossing,
+}
+
+impl Scoped {
+    fn context<'c>(&'c self, ctx: &ExecutionContext<'c>) -> ExecutionContext<'c> {
+        let mut scope = ctx.with_active_graph(Arc::clone(&self.graph));
+        scope.r2rml_provider = Some(&*self.answered);
+        scope.r2rml_table_provider = Some(&*self.answered);
+        scope.r2rml_parent_memo = R2rmlParentMemo::clone(&self.parents);
+        if let Some(home) = &self.home {
+            scope.eager_materialization = true;
+            scope.scan_provenance_ledger = Some(Arc::clone(home));
+        }
+        scope
+    }
+}
+
+pub struct LookupOperator {
+    child: BoxedOperator,
+    block: LookupBlock,
+    planning: PlanningContext,
+    /// The outer variables, then those only the block binds.
+    joined_schema: Arc<[VarId]>,
+    schema: Arc<[VarId]>,
+    join: LeftJoin,
+    /// `OPTIONAL`: an outer row nothing matched comes out once.
+    optional: bool,
+    row_budget: Option<usize>,
+    /// Outer rows per window. Under a `LIMIT` the first windows are small, as
+    /// each row can cost a request.
+    windows: Option<FlushSchedule>,
+    pending: Option<(Batch, usize)>,
+    window: Option<Batch>,
+    steps: VecDeque<Step>,
+    running: Option<Running>,
+    /// For each source, whether the block can match under the view policy, and
+    /// the predicates it shows. Settled when the source is first asked.
+    viewable: Vec<Option<Option<FxHashSet<Arc<str>>>>>,
+    state: OperatorState,
+}
+
+impl LookupOperator {
+    pub fn new(
+        child: BoxedOperator,
+        block: LookupBlock,
+        optional: bool,
+        planning: PlanningContext,
+        downstream: Option<&[VarId]>,
+    ) -> Self {
+        let mut joined: Vec<VarId> = child.schema().to_vec();
+        for var in block.produced_vars() {
+            if !joined.contains(&var) {
+                joined.push(var);
+            }
+        }
+        let joined_schema: Arc<[VarId]> = joined.into();
+        let schema = crate::operator::compute_trimmed_vars(&joined_schema, downstream)
+            .unwrap_or_else(|| Arc::clone(&joined_schema));
+        let mut join = LeftJoin::new(
+            child.schema().len(),
+            &joined_schema,
+            Arc::clone(&schema),
+            planning.unmatched_optional.binding(),
+        );
+        join.keep_unmatched(optional);
+        Self {
+            child,
+            viewable: vec![None; block.sources.len()],
+            block,
+            planning,
+            joined_schema,
+            schema,
+            join,
+            optional,
+            row_budget: None,
+            windows: None,
+            pending: None,
+            window: None,
+            steps: VecDeque::new(),
+            running: None,
+            state: OperatorState::Created,
+        }
+    }
+
+    fn windows(&self, ctx: &ExecutionContext<'_>) -> FlushSchedule {
+        match self.row_budget {
+            None => FlushSchedule::fixed(ctx.batch_size),
+            // Each outer row is a result row at least.
+            Some(budget) if self.optional => FlushSchedule::ramped_from(budget, ctx.batch_size),
+            Some(budget) => FlushSchedule::budgeted_in_steps(budget, ctx.batch_size),
+        }
+    }
+
+    /// The next window, and what to run over it. `false` once there is none.
+    async fn next_window(&mut self, ctx: &ExecutionContext<'_>) -> Result<bool> {
+        let mut windows = match self.windows.take() {
+            Some(windows) => windows,
+            None => self.windows(ctx),
+        };
+        let size = windows.size();
+        windows.advance();
+        self.windows = Some(windows);
+        // Split a batch only under a budget: a request is saved for each row
+        // the `LIMIT` never needs.
+        let exact = self.row_budget.is_some();
+        let Some(window) =
+            pull_window(&mut self.child, &mut self.pending, size, exact, ctx).await?
+        else {
+            return Ok(false);
+        };
+        let rows = 0..window.len();
+        match &self.block.name {
+            GraphName::Iri(_) => self.steps.push_back(Step::Source(0, rows.collect())),
+            GraphName::Var(var) => {
+                let member_of = |row: usize| -> Result<Option<Arc<str>>> {
+                    match window.get(row, *var) {
+                        None | Some(Binding::Unbound) => Ok(None),
+                        Some(bound) => {
+                            let name = GraphOperator::graph_iri_of(ctx, bound)?;
+                            let member = name.as_ref().and_then(|name| {
+                                ctx.explicit_dataset().and_then(|ds| ds.member_name(name))
+                            });
+                            // Bound to what names no member matches no graph.
+                            Ok(Some(member.unwrap_or_else(|| Arc::from(""))))
+                        }
+                    }
+                };
+                let bound: Vec<Option<Arc<str>>> = rows.map(member_of).collect::<Result<_>>()?;
+                for (place, source) in self.block.sources.iter().enumerate() {
+                    let rows: Vec<usize> = (0..window.len())
+                        .filter(|&row| bound[row].as_ref().is_none_or(|g| *g == source.graph))
+                        .collect();
+                    if !rows.is_empty() {
+                        self.steps.push_back(Step::Source(place, rows));
+                    }
+                }
+                self.steps.push_back(Step::Others);
+            }
+        }
+        self.window = Some(window);
+        Ok(true)
+    }
+
+    async fn start(
+        &mut self,
+        ctx: &ExecutionContext<'_>,
+        window: &Batch,
+        step: Step,
+    ) -> Result<Running> {
+        let (place, rows) = match step {
+            Step::Source(place, rows) => (place, rows),
+            Step::Others => {
+                let seed = numbered(window, &(0..window.len()).collect::<Vec<_>>(), |c| c)?;
+                let mut inner = GraphOperator::new(
+                    Box::new(BatchSeedOperator::from_batch(seed)),
+                    self.block.name.clone(),
+                    self.block.patterns.clone(),
+                    self.planning,
+                );
+                inner.skip_members(
+                    self.block
+                        .sources
+                        .iter()
+                        .map(|source| Arc::clone(&source.graph))
+                        .collect(),
+                );
+                inner.open(ctx).await?;
+                return Ok(Running {
+                    inner: Box::new(inner),
+                    source: None,
+                });
+            }
+        };
+        let source = self.block.sources[place].clone();
+        let home = match ctx.dataset {
+            Some(ds) if ds.spans_multiple_ledgers() => ds
+                .named_graph(&source.graph)
+                .map(|graph| Arc::clone(&graph.ledger_id)),
+            _ => None,
+        };
+        let mapping = &source.description.mapping;
+        // Scoped to the source first, with nothing answered yet, for its policy.
+        let mut scoped = Scoped {
+            graph: Arc::clone(&source.graph),
+            answered: Arc::new(Answered {
+                mapping: Arc::clone(mapping),
+                tables: HashMap::new(),
+            }),
+            parents: R2rmlParentMemo::default(),
+            home,
+            crossing: ScopeCrossing::between(ctx, &ctx.with_active_graph(source.graph.clone())),
+        };
+        if self.viewable[place].is_none() {
+            let scope = scoped.context(ctx);
+            self.viewable[place] = Some(viewable(&scope, &source, mapping).await?);
+        }
+        let reads = match &self.viewable[place] {
+            Some(Some(viewable)) => reads_of(ctx, &source, window, &rows, viewable)?,
+            // Checked all the same: policy does not excuse an unbound subject.
+            _ => {
+                reads_of(ctx, &source, window, &rows, &FxHashSet::default())?;
+                Vec::new()
+            }
+        };
+        if !reads.is_empty() {
+            let provider = ctx.r2rml_table_provider.ok_or_else(|| {
+                QueryError::InvalidQuery("R2RML table provider not configured".into())
+            })?;
+            scoped.answered = Arc::new(Answered {
+                mapping: Arc::clone(mapping),
+                tables: provider
+                    .lookup(&source.graph_source_id, reads, &ctx.cancellation)
+                    .await?,
+            });
+        }
+
+        let scope = scoped.context(ctx);
+        let rewritten = super::rewrite_patterns_for_r2rml_source(
+            &scope,
+            &self.block.patterns,
+            &source.graph,
+            Some(mapping),
+            false,
+        )
+        .await?;
+        if rewritten.unconverted_count > 0 {
+            return Err(super::r2rml_unsupported_pattern_error(
+                &source.graph,
+                rewritten.unconverted_count,
+            ));
+        }
+        if !rewritten.unsupported.is_empty() {
+            return Err(super::unsupported_subscope_error(
+                &[&source.graph],
+                &rewritten.unsupported,
+            ));
+        }
+        let entered = scoped.crossing.enter_batch(window)?;
+        let stamped = scoped.home.is_some();
+        let seed = numbered(&entered, &rows, |column| {
+            if stamped {
+                crate::dataset_operator::stamp_seed_row(column, ctx)
+            } else {
+                column
+            }
+        })?;
+        let mut inner = build_where_operators_seeded(
+            Some(Box::new(BatchSeedOperator::from_batch(seed))),
+            &rewritten.patterns,
+            None,
+            None,
+            &self.planning,
+        )?;
+        inner.open(&scope).await?;
+        Ok(Running {
+            inner,
+            source: Some(scoped),
+        })
+    }
+
+    /// Take the running plan's next batch into the join. `false` once it has
+    /// no more.
+    async fn pull(&mut self, ctx: &ExecutionContext<'_>, running: &mut Running) -> Result<bool> {
+        let batch = match &running.source {
+            None => running.inner.next_batch(ctx).await?,
+            Some(scoped) => {
+                let scope = scoped.context(ctx);
+                match (running.inner.next_batch(&scope).await?, &scoped.home) {
+                    (Some(batch), Some(home)) if !batch.is_empty() => Some(
+                        crate::dataset_operator::stamp_provenance(batch, home, &scope)?,
+                    ),
+                    (batch, _) => batch,
+                }
+            }
+        };
+        let Some(batch) = batch else {
+            running.inner.close();
+            return Ok(false);
+        };
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        let rows = batch
+            .column(ROW)
+            .into_iter()
+            .flatten()
+            .map(|number| match number {
+                Binding::Lit {
+                    val: FlakeValue::Long(row),
+                    ..
+                } => Some(*row as usize),
+                _ => None,
+            })
+            .collect::<Option<Vec<usize>>>()
+            .filter(|rows| rows.len() == batch.len())
+            .ok_or_else(|| QueryError::Internal("a lookup lost its rows' numbers".into()))?;
+        // `None` keeps every row.
+        let (graph, kept) = match (&self.block.name, &running.source) {
+            (GraphName::Var(var), Some(scoped)) => {
+                let kept = self.rows_of_graph(ctx, scoped, *var, &batch, &rows)?;
+                (Some((*var, ctx.iri_binding(&scoped.graph))), kept)
+            }
+            _ => (None, None),
+        };
+        let rows = match &kept {
+            Some(kept) => kept.iter().map(|&row| rows[row]).collect(),
+            None => rows,
+        };
+        let columns = self
+            .joined_schema
+            .iter()
+            .map(|var| match (&graph, batch.column(*var)) {
+                (Some((name, binding)), _) if name == var => Ok(vec![binding.clone(); rows.len()]),
+                (_, None) => Ok(vec![Binding::Unbound; rows.len()]),
+                (_, Some(column)) => match &running.source {
+                    Some(scoped) => scoped.crossing.leave_column(column, kept.as_deref()),
+                    None => Ok(column.to_vec()),
+                },
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let joined = Batch::from_parts(Arc::clone(&self.joined_schema), columns, rows.len())?;
+        self.join.add(joined, rows.into_iter(), ctx)?;
+        Ok(true)
+    }
+
+    /// The rows of `batch` whose `?g`, where the block binds it itself, is the
+    /// graph they are of: `GRAPH ?g` joins its name to the block's solutions,
+    /// as [`GraphOperator`] does. `None` when that is all of them.
+    fn rows_of_graph(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        scoped: &Scoped,
+        var: VarId,
+        batch: &Batch,
+        rows: &[usize],
+    ) -> Result<Option<Vec<usize>>> {
+        let Some(column) = batch.column(var) else {
+            return Ok(None);
+        };
+        // An outer row's own `?g` chose the graph, in whatever form it named it.
+        let outer = self.window.as_ref().and_then(|window| window.column(var));
+        let chosen =
+            |row: usize| outer.is_some_and(|outer| !matches!(outer[row], Binding::Unbound));
+        let scope = scoped.context(ctx);
+        let mut kept = Vec::with_capacity(rows.len());
+        for (at, (bound, &row)) in column.iter().zip(rows).enumerate() {
+            if bound.is_unbound_or_poisoned()
+                || chosen(row)
+                || GraphOperator::graph_iri_of(&scope, bound)?.as_ref() == Some(&scoped.graph)
+            {
+                kept.push(at);
+            }
+        }
+        Ok((kept.len() < rows.len()).then_some(kept))
+    }
+}
+
+/// These rows of `window`, each column through `form`, and their numbers.
+fn numbered(
+    window: &Batch,
+    rows: &[usize],
+    form: impl Fn(Vec<Binding>) -> Vec<Binding>,
+) -> Result<Batch> {
+    let mut schema = window.schema().to_vec();
+    let mut columns: Vec<Vec<Binding>> = (0..schema.len())
+        .map(|col| {
+            let column = rows.iter().map(|&row| window.get_by_col(row, col).clone());
+            form(column.collect())
+        })
+        .collect();
+    schema.push(ROW);
+    let numbers = rows.iter().map(|&row| {
+        Binding::lit(
+            FlakeValue::Long(row as i64),
+            fluree_db_core::Sid::xsd_integer(),
+        )
+    });
+    columns.push(numbers.collect());
+    Ok(Batch::from_parts(schema.into(), columns, rows.len())?)
+}
+
+/// The predicates of `source` that the view policy shows on some subject, or
+/// `None` when it hides one the block cannot match without.
+async fn viewable(
+    scope: &ExecutionContext<'_>,
+    source: &LookupSource,
+    mapping: &CompiledR2rmlMapping,
+) -> Result<Option<FxHashSet<Arc<str>>>> {
+    let asked = source.asks.iter().flat_map(|ask| &ask.predicates).cloned();
+    let mut shown: FxHashSet<Arc<str>> = asked.collect();
+    let verdicts = match R2rmlPolicyGate::build(scope, mapping, &source.graph).await? {
+        None => None,
+        Some(mut gate) => {
+            gate.static_verdicts(scope, mapping, POLICY_SUBJECT_CAP)
+                .await?
+        }
+    };
+    if let Some(verdicts) = verdicts {
+        // A predicate that several maps supply is hidden when all of them are.
+        let mut hidden: FxHashMap<&str, bool> = FxHashMap::default();
+        for ((_, predicate), verdict) in &verdicts {
+            let denied = *verdict == Verdict::Deny;
+            *hidden.entry(predicate).or_insert(true) &= denied;
+        }
+        shown.retain(|p| hidden.get(&**p) != Some(&true));
+        if source
+            .required
+            .iter()
+            .any(|p| hidden.get(&**p) == Some(&true))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(shown))
+}
+
+/// What to ask `source` about these rows of the window.
+fn reads_of(
+    ctx: &ExecutionContext<'_>,
+    source: &LookupSource,
+    window: &Batch,
+    rows: &[usize],
+    viewable: &FxHashSet<Arc<str>>,
+) -> Result<Vec<LookupRead>> {
+    let mut reads: Vec<LookupRead> = Vec::new();
+    let mut places: FxHashMap<Arc<str>, usize> = FxHashMap::default();
+    let mut read = |subject: Arc<str>, predicates: &[Arc<str>]| {
+        if predicates.is_empty() {
+            return;
+        }
+        let place = *places.entry(Arc::clone(&subject)).or_insert_with(|| {
+            reads.push(LookupRead {
+                subject,
+                predicates: Vec::new(),
+            });
+            reads.len() - 1
+        });
+        for predicate in predicates {
+            if !reads[place].predicates.contains(predicate) {
+                reads[place].predicates.push(Arc::clone(predicate));
+            }
+        }
+    };
+    let terms = ctx.term_view();
+    for ask in &source.asks {
+        let predicates: Vec<Arc<str>> = ask
+            .predicates
+            .iter()
+            .filter(|p| viewable.contains(*p))
+            .cloned()
+            .collect();
+        match &ask.subject {
+            Asked::Iri(iri) => read(Arc::clone(iri), &predicates),
+            Asked::Var(var) => {
+                let column = window.column(*var);
+                let mut seen: HashSet<Arc<str>> = HashSet::new();
+                for &row in rows {
+                    let bound = match column.map(|column| &column[row]) {
+                        None | Some(Binding::Unbound) => {
+                            let name = ctx.vars.try_name(*var).unwrap_or("a variable");
+                            return Err(QueryError::InvalidQuery(format!(
+                                "graph source '{}' answers only about subjects the query has \
+                                 already found, and {name} is unbound on some row that reaches \
+                                 the GRAPH block over it",
+                                source.graph_source_id
+                            )));
+                        }
+                        // A null of a Cypher OPTIONAL MATCH: no subject.
+                        Some(Binding::Poisoned) => continue,
+                        Some(bound) => bound,
+                    };
+                    let bound = crate::group_aggregate::materialize_encoded(bound, terms.as_ref())?;
+                    // A literal is no subject either.
+                    if let Some(iri) = iri_of_binding(&bound, Some(ctx.active_snapshot)) {
+                        let iri: Arc<str> = iri.into();
+                        if seen.insert(Arc::clone(&iri)) {
+                            read(iri, &predicates);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(reads)
+}
+
+#[async_trait]
+impl Operator for LookupOperator {
+    fn schema(&self) -> &[VarId] {
+        &self.schema
+    }
+
+    /// The rows wanted, which bound the subjects worth asking about.
+    fn set_row_budget(&mut self, budget: usize) {
+        self.row_budget = Some(budget);
+    }
+
+    fn plan_children(&self) -> Vec<crate::plan_node::PlanChild<'_>> {
+        vec![crate::plan_node::PlanChild::child(self.child.as_ref())]
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut BoxedOperator> {
+        vec![&mut self.child]
+    }
+
+    fn plan_details(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut details = serde_json::Map::new();
+        let sources = self.block.sources.iter().map(|source| {
+            let requests = source.description.requests.iter().map(|request| {
+                serde_json::json!({
+                    "request": request.request,
+                    "subject": request.subject,
+                    "check": request.check.as_deref().unwrap_or("any subject; the API decides"),
+                })
+            });
+            serde_json::json!({
+                "graph": &*source.graph,
+                "requests": requests.collect::<Vec<_>>(),
+            })
+        });
+        details.insert("sources".into(), sources.collect());
+        let mut needs: Vec<String> = self.block.inputs().map(|var| format!("{var:?}")).collect();
+        needs.sort();
+        needs.dedup();
+        details.insert("needs".into(), needs.into());
+        details.insert("optional".into(), self.optional.into());
+        details
+    }
+
+    async fn open(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
+        if !self.state.can_open() {
+            return Err(QueryError::OperatorAlreadyOpened);
+        }
+        if let Some(budget) = self.row_budget.filter(|_| self.optional) {
+            if super::optional_budget_enabled() {
+                self.child.set_row_budget(budget);
+            }
+        }
+        self.child.open(ctx).await?;
+        self.state = OperatorState::Open;
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, ctx: &ExecutionContext<'_>) -> Result<Option<Batch>> {
+        loop {
+            ctx.checkpoint()?;
+            if let Some(batch) = self.join.next_ready() {
+                return Ok(Some(batch));
+            }
+            if self.state != OperatorState::Open {
+                return Ok(None);
+            }
+            if let Some(mut running) = self.running.take() {
+                if self.pull(ctx, &mut running).await? {
+                    self.running = Some(running);
+                }
+                continue;
+            }
+            let Some(window) = self.window.take() else {
+                if !self.next_window(ctx).await? {
+                    self.state = OperatorState::Exhausted;
+                }
+                continue;
+            };
+            match self.steps.pop_front() {
+                Some(step) => self.running = Some(self.start(ctx, &window, step).await?),
+                None => {
+                    self.join.settle(&window, ctx)?;
+                    continue;
+                }
+            }
+            self.window = Some(window);
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(mut running) = self.running.take() {
+            running.inner.close();
+        }
+        self.join.clear();
+        self.steps.clear();
+        self.window = None;
+        self.pending = None;
+        self.child.close();
+        self.state = OperatorState::Closed;
+    }
+}

@@ -20,6 +20,7 @@ pub mod cluster;
 mod collect;
 mod copy;
 mod history;
+mod missing;
 pub mod open;
 mod plan;
 mod progress;
@@ -32,11 +33,14 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-pub use backup::{run_backup, BackupOptions, BackupReport};
+pub use backup::{run_backup, BackupOptions, BackupReport, UncoveredIndex};
 pub use cluster::{AdminClient, Cluster};
 pub use copy::CopyCounts;
+pub use missing::MissingTransaction;
 pub use repo::{Job, JobKind, Policy, RepoState, Repository};
-pub use restore::{abort_job, run_restore, GraphSourceRef, RestoreOptions, RestoreReport};
+pub use restore::{
+    abort_job, run_restore, GraphSourceRef, ReasoningIndexRef, RestoreOptions, RestoreReport,
+};
 pub use store::{ObjectStore, StorageStore, TieredStore};
 
 use store::StoreError;

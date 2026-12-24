@@ -628,6 +628,15 @@ pub fn format_general_pattern(pattern: &Pattern) -> String {
             "TERM COMPONENTS ?v{} ({:?} {:?} {:?})",
             tc.term.0, tc.subject, tc.predicate, tc.object
         ),
+        Pattern::Lookup(block) => {
+            let needs: Vec<String> = block.inputs().map(|v| format!("?v{}", v.0)).collect();
+            format!(
+                "LOOKUP {:?} {{ {} patterns }} FOR ({})",
+                block.name,
+                block.patterns.len(),
+                needs.join(" ")
+            )
+        }
         Pattern::PropertyPath(pp) => format!(
             "PROPERTY PATH {} {:?}",
             format_ref(&pp.subject),

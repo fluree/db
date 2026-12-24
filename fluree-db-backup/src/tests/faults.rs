@@ -79,13 +79,13 @@ async fn a_restore_stopped_as_it_takes_another_store_copies_everything_there() {
 
     let second = memory();
     let claimed_only = Arc::new(Failing {
-        unanswered: Some(crate::restore::MARKER_KEY),
+        unanswered: Some(RESTORE_MARKER_KEY),
         ..Failing::new(Arc::clone(&second))
     });
     restore_stops(&repo, claimed_only, &cluster).await;
     assert_eq!(
         second.list("").await.unwrap(),
-        [crate::restore::MARKER_KEY],
+        [RESTORE_MARKER_KEY],
         "the run stopped once it had the store"
     );
 

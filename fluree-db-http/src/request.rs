@@ -38,7 +38,12 @@ const RESERVED_HEADERS: [&str; 14] = [
     "upgrade",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether a mapping may not set the header `name`.
+pub(crate) fn is_reserved_header(name: &str) -> bool {
+    RESERVED_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
     Get,
     Post,
@@ -83,7 +88,7 @@ impl Values {
 
 /// A request with every placeholder filled, without what the connection adds:
 /// the scheme, host and base path, and the credentials.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RenderedRequest {
     pub method: Method,
     /// The path, percent-encoded, with its query.
@@ -105,7 +110,7 @@ impl fmt::Debug for RenderedRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RequestTemplate {
-    method: Method,
+    pub method: Method,
     /// The path's segments, after its leading `/`.
     segments: Vec<Template>,
     query: Vec<(String, Template)>,
@@ -113,6 +118,20 @@ pub(crate) struct RequestTemplate {
     body: Option<Body>,
     /// A `POST` its author allows to be sent again after a failure.
     pub repeatable: bool,
+}
+
+/// The method and path, and the query's names and values, as written.
+impl fmt::Display for RequestTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ", self.method)?;
+        for segment in &self.segments {
+            write!(f, "/{segment}")?;
+        }
+        for (i, (name, value)) in self.query.iter().enumerate() {
+            write!(f, "{}{name}={value}", if i == 0 { '?' } else { '&' })?;
+        }
+        Ok(())
+    }
 }
 
 /// A JSON body whose strings may hold placeholders.
@@ -209,15 +228,41 @@ impl RequestTemplate {
         inputs
     }
 
-    /// Fill the request. An empty input is refused wherever it goes: `?id=` can
-    /// ask for everything, and the answer would be credited to one subject.
+    pub fn header_names(&self) -> impl Iterator<Item = &str> {
+        self.headers.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// Why a request with `values` would ask for something other than what they
+    /// name: an empty one, as `?id=` can ask for everything, or one that leaves
+    /// its place in the path. An input that has no value yet is not judged.
+    pub fn misdirected(&self, values: &Values) -> Option<HttpSourceError> {
+        let empty = self
+            .inputs()
+            .into_iter()
+            .find(|name| values.get(name).is_ok_and(str::is_empty));
+        if let Some(name) = empty {
+            return Some(HttpSourceError::Request(format!(
+                "the input `{name}` is empty, which would ask for something else"
+            )));
+        }
+        self.segments.iter().find_map(|segment| {
+            let text = render_segment(segment, values).ok()?;
+            let leaves = segment.as_constant().is_none() && has_dots(&text);
+            leaves.then(|| {
+                let names: Vec<&str> = segment.inputs().collect();
+                HttpSourceError::Request(format!(
+                    "`{}` makes the path segment `{text}`, which would ask for something else",
+                    names.join("`, `")
+                ))
+            })
+        })
+    }
+
+    /// Fill the request. One that is [`Self::misdirected`] is refused: its
+    /// answer would be credited to the subject.
     pub fn render(&self, values: &Values) -> Result<RenderedRequest> {
-        for name in self.inputs() {
-            if values.get(name)?.is_empty() {
-                return Err(HttpSourceError::Request(format!(
-                    "the input `{name}` is empty, which would ask for something else"
-                )));
-            }
+        if let Some(refusal) = self.misdirected(values) {
+            return Err(refusal);
         }
         let mut target = String::new();
         for segment in &self.segments {
@@ -278,20 +323,10 @@ fn fill_with(
     Ok(out)
 }
 
-/// A path segment, which its values cannot leave: `..` would ask for the
-/// parent.
 fn render_segment(segment: &Template, values: &Values) -> Result<String> {
-    let text = fill_with(segment, values, |out, value| {
+    fill_with(segment, values, |out, value| {
         out.extend(utf8_percent_encode(value, VALUE));
-    })?;
-    if segment.as_constant().is_none() && has_dots(&text) {
-        let names: Vec<&str> = segment.inputs().collect();
-        return Err(HttpSourceError::Request(format!(
-            "`{}` makes the path segment `{text}`, which would ask for something else",
-            names.join("`, `")
-        )));
-    }
-    Ok(text)
+    })
 }
 
 fn segments(json: &Json, at: &str) -> Result<Vec<Template>> {
@@ -398,7 +433,7 @@ fn parse_headers(json: &Json) -> Result<Vec<(String, Template)>> {
         if !is_token {
             return refuse("is not a header name");
         }
-        if RESERVED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+        if is_reserved_header(name) {
             return refuse(
                 "is not the mapping's to set: credentials belong to the connection, and the \
                  client writes the headers that describe the message",

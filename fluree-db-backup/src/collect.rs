@@ -10,8 +10,8 @@
 //! - in folders still named, index and reasoning artifacts no retained
 //!   checkpoint's covered index reaches, seal first;
 //! - retention registration chunks no retained checkpoint names;
-//! - expired and unpublished checkpoints' files, and files of jobs no longer
-//!   registered.
+//! - expired and unpublished checkpoints' files, files of jobs no longer
+//!   registered, and superseded lists of missing transactions.
 //!
 //! Commit history in a folder still named is kept, including commits a
 //! rebase left behind.
@@ -35,7 +35,7 @@ use crate::copy::ChainStore;
 use crate::plan::{plan, BranchPlan, Plan};
 use crate::repo::{
     checkpoint_file_key, JobKind, LeaseKeeper, Published, RepoState, Repository, CHECKPOINTS, JOBS,
-    OBJECTS, SEALS,
+    MISSING, OBJECTS, SEALS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{now_ms, Error, Result};
@@ -188,11 +188,11 @@ impl Marks {
     /// The store keys of what `area` holds under each prefix and nothing
     /// needs.
     async fn dead(&self, area: &Area, swept: &[(String, Dead)]) -> Result<Vec<String>> {
-        let mut dead: Vec<String> = stream::iter(swept)
+        let mut dead: Vec<String> = stream::iter(swept.to_vec())
             .map(|(prefix, dead)| async move {
-                let mut keys = area.list(prefix).await?;
+                let mut keys = area.list(&prefix).await?;
                 keys.retain(|key| match dead {
-                    Dead::Folder => !in_kept_folder(key, prefix, &self.roots),
+                    Dead::Folder => !in_kept_folder(key, &prefix, &self.roots),
                     Dead::Unmarked => !self.digests.contains(stem(key)),
                     Dead::Chunk => !self.chunks.contains(stem(key)),
                 });
@@ -287,10 +287,11 @@ async fn mark(repo: &Repository, state: &RepoState) -> Result<Marks> {
     // it is looked up from.
     let mut indexes: HashMap<(ContentId, String), Covered> = HashMap::new();
     // A pinned checkpoint never expires, so the state lists it too.
-    let mut loaded = stream::iter(&state.checkpoints)
+    let mut loaded = stream::iter(state.checkpoints.clone())
         .map(|published| async move {
-            let plan = load_plan(repo, published).await;
-            (published, plan, repo.manifest(published).await)
+            let plan = load_plan(repo, &published).await;
+            let manifest = repo.manifest(&published).await;
+            (published, plan, manifest)
         })
         .buffered(CHECKPOINTS_READ);
     while let Some((published, plan, manifest)) = loaded.next().await {
@@ -400,7 +401,6 @@ async fn mark_reasoning(store: &ChainStore, head: &HeadPointer) -> Result<HashSe
         .await
         .map_err(|e| corrupt(&head.manifest, e))?;
     let mut digests: HashSet<String> = reach.iter().map(ContentId::address_digest).collect();
-    digests.insert(head.settled.address_digest());
     digests.insert(head.manifest.address_digest());
     Ok(digests)
 }
@@ -447,8 +447,11 @@ async fn sweep(
     // Folders the expired checkpoints named.
     let mut folders: BTreeSet<String> = BTreeSet::new();
     let mut prefixes: BTreeSet<String> = BTreeSet::new();
-    let mut loaded = stream::iter(&state.expired)
-        .map(|expired| async move { (expired, load_plan(repo, expired).await) })
+    let mut loaded = stream::iter(state.expired.clone())
+        .map(|expired| async move {
+            let plan = load_plan(repo, &expired).await;
+            (expired, plan)
+        })
         .buffered(CHECKPOINTS_READ);
     while let Some((expired, plan)) = loaded.next().await {
         let plan = match plan {
@@ -526,6 +529,9 @@ async fn sweep(
         })
     });
     files.extend(records);
+    let mut lists = store.list(MISSING).await?;
+    lists.retain(|key| state.missing_transactions.as_deref() != Some(stem(key)));
+    files.extend(lists);
     delete(store, lease, files).await?;
     Ok((report, true))
 }

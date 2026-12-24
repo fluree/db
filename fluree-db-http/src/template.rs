@@ -25,6 +25,17 @@ pub(crate) struct Template {
     pub parts: Vec<Part>,
 }
 
+/// As a mapping writes it.
+impl std::fmt::Display for Template {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.parts.iter().try_for_each(|part| match part {
+            Part::Text(text) => f.write_str(text),
+            Part::Input(name) => write!(f, "{{{name}}}"),
+            Part::Value(path) => write!(f, "{{{path}}}"),
+        })
+    }
+}
+
 impl Template {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut parts: Vec<Part> = Vec::new();
