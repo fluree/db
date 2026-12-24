@@ -137,6 +137,12 @@ impl Operator for SqlOptionalOperator {
         &self.schema
     }
 
+    /// At least one row per outer row, the estimate the ordinary `OPTIONAL`
+    /// gives.
+    fn estimated_rows(&self) -> Option<usize> {
+        self.child.as_ref()?.estimated_rows()
+    }
+
     /// Every outer row comes out at least once, so the budget bounds the outer
     /// side, as the ordinary `OPTIONAL` has it.
     fn set_row_budget(&mut self, budget: usize) {
@@ -459,6 +465,7 @@ mod tests {
     use super::*;
     use crate::ir::triple::{Ref, Term, TriplePattern};
     use crate::ir::{Expression, Function};
+    use crate::seed::SeedOperator;
     use fluree_db_core::{FlakeValue, Sid};
 
     const C: VarId = VarId(0);
@@ -517,6 +524,23 @@ mod tests {
         assert!(optional_block(&group, &[C]).is_some());
         // The block binds `?n` on every row, so both read the one value.
         assert!(optional_block(&[named_with_country(), filter_on(N)], &[C, N]).is_some());
+    }
+
+    /// The operator stands for any named graph until it runs, so what it leaves
+    /// out of a plan is lost to ordinary ones too.
+    #[test]
+    fn the_outer_sides_row_estimate_is_reported() {
+        let group = vec![named_with_country()];
+        let seed = SeedOperator::from_row(Arc::from([C]), vec![Binding::Unbound]);
+        let op = SqlOptionalOperator::new(
+            Box::new(seed),
+            optional_block(&group, &[C]).expect("one block"),
+            group,
+            None,
+            PlanningContext::current(),
+            None,
+        );
+        assert_eq!(op.estimated_rows(), Some(1));
     }
 
     #[test]
