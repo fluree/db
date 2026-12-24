@@ -42,6 +42,7 @@ pub mod raft;
 pub mod registry;
 pub mod routes;
 pub mod serde;
+pub mod session;
 pub mod state;
 pub mod telemetry;
 #[cfg(feature = "oidc")]

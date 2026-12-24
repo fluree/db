@@ -46,8 +46,8 @@ one of them, so a query always knows which request to make.
 | Works in queries | Checked by `fluree api test`, but not yet accepted here |
 |---|---|
 | A `get`, or a `post` that only reads | |
-| Inputs from the subject's IRI, and from its properties in the ledger | `{session.…}` values |
-| `{new.uuid}` and `{new.now}` | |
+| Inputs from the subject's IRI, and from its properties in the ledger | |
+| [`{session.…}` values](#values-from-the-callers-session), `{new.uuid}` and `{new.now}` | |
 | One node, or a list of them, with properties of one value or many | A node nested in another |
 
 ### Lists
@@ -96,6 +96,40 @@ only the variables listed in
 
 A mapping cannot name a credential, or set a header that authenticates. A header
 that both a mapping and the connection set is refused.
+
+### Values from the caller's session
+
+An API may need to know which of your customers is asking. A mapping puts a value
+of the caller's session in its request as `{session.customerId}`. When the API
+wants the customer's *own* token and not one credential for all, the connection
+sends it:
+
+```bash
+fluree api map payee-api --base-url https://api.example.com/v1 \
+  --mapping payees.json --ledger payments:main \
+  --session-header 'Authorization=Bearer {session.accessToken}'
+```
+
+The host of the query gives the values. A query cannot name or change one.
+
+- **In a Rust application**, with the query's options:
+  `QueryExecutionOptions::new().with_session_values([("customerId", id), ("accessToken", token)])`.
+- **On a server**, the operator says where each comes from, a claim of the
+  verified bearer token or a header of the request:
+
+  ```bash
+  fluree server run \
+    --data-auth-session-value customerId=claim:customer_id \
+    --data-auth-session-value accessToken=header:x-customer-token
+  ```
+
+  **The caller can put anything in a header.** Take one only for what the API
+  verifies itself, such as a token, and never for an id that the API trusts.
+  Values reach queries over HTTP and GraphQL, and not over Bolt or MCP.
+
+A query that reads a source which needs a value nobody gave is refused before any
+request. The values are sent with each request and never stored, logged or shown.
+Whoever can register a source decides where they are sent.
 
 ## Subjects must be found first
 

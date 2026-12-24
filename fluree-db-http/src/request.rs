@@ -78,6 +78,17 @@ impl Values {
         self.0.contains_key(name)
     }
 
+    /// Whether it has no value for `name`, or an empty one.
+    pub fn is_blank(&self, name: &str) -> bool {
+        self.0.get(name).is_none_or(String::is_empty)
+    }
+
+    /// Add `others`, which win over a value of the same name.
+    pub fn extend(&mut self, others: &Self) {
+        let others = others.0.iter().map(|(k, v)| (k.clone(), v.clone()));
+        self.0.extend(others);
+    }
+
     pub(crate) fn get(&self, name: &str) -> Result<&str> {
         self.0
             .get(name)
@@ -299,7 +310,7 @@ impl RequestTemplate {
 }
 
 /// The template's text with each input as it is.
-fn fill(template: &Template, values: &Values) -> Result<String> {
+pub(crate) fn fill(template: &Template, values: &Values) -> Result<String> {
     fill_with(template, values, String::push_str)
 }
 
@@ -456,7 +467,7 @@ fn parse_headers(json: &Json) -> Result<Vec<(String, Template)>> {
     Ok(headers)
 }
 
-fn is_header_value(text: &str) -> bool {
+pub(crate) fn is_header_value(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
 }
 

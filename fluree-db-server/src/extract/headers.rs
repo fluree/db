@@ -202,6 +202,11 @@ pub struct FlureeHeaders {
     /// (`f:IdentityRestricted`) gates on.
     pub server_identity: Option<fluree_db_core::VerifiedIdentity>,
 
+    /// What API graph sources are told of the caller, set by
+    /// [`crate::routes::policy_auth::bind_authorization`] from where the
+    /// operator says each value comes from.
+    pub session: crate::session::Session,
+
     /// Ledger alias from header (lower precedence than path)
     pub ledger: Option<String>,
 
@@ -264,6 +269,7 @@ impl Default for FlureeHeaders {
             raw: HeaderMap::new(),
             policy_authorization: None,
             server_identity: None,
+            session: Default::default(),
             ledger: None,
             identity: None,
             policy: None,
@@ -603,6 +609,14 @@ impl FlureeHeaders {
             .as_ref()
             .map(|a| a.to_ascii_lowercase().contains("application/ld+json"))
             .unwrap_or(false)
+    }
+
+    /// Who the request's queries run for, as the server has verified it.
+    pub(crate) fn caller(&self) -> crate::session::QueryCaller {
+        crate::session::QueryCaller {
+            identity: self.server_identity.clone(),
+            session: self.session.clone(),
+        }
     }
 
     /// Check if this is a JWT/JWS based on Content-Type

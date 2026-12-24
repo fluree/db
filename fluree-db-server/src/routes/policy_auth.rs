@@ -38,6 +38,11 @@ pub(crate) fn bind_authorization(
         .or_else(|| principal.and_then(|p| p.identity.clone()))
         .map(fluree_db_core::VerifiedIdentity::new);
 
+    // As above, a signed request does not take on what a bearer token says.
+    let session = principal.filter(|_| signed_identity.is_none());
+    let session = session.map_or_else(Default::default, |p| p.session.clone());
+    headers.session = session.with_headers(&state.config.data_auth_session_values, &headers.raw);
+
     let authorization = if let Some(did) = signed_identity {
         Some(CredentialPolicy::Fixed(
             PolicyAuthorization::from_trusted_options(GovernanceOptions {

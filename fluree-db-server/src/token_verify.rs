@@ -16,6 +16,8 @@ use jsonwebtoken::Algorithm;
 pub struct VerifiedToken {
     /// Parsed claims payload.
     pub payload: EventsTokenPayload,
+    /// The payload as signed, for claims that the server itself does not read.
+    pub payload_json: String,
     /// Issuer (did:key for embedded JWK, URL for OIDC).
     pub issuer: String,
     /// Whether this was verified via the OIDC/JWKS path (vs embedded JWK).
@@ -76,6 +78,7 @@ fn verify_embedded_jwk(token: &str) -> Result<VerifiedToken, ServerError> {
 
     Ok(VerifiedToken {
         issuer: verified.did,
+        payload_json: verified.payload,
         payload,
         is_oidc: false,
     })
@@ -117,6 +120,7 @@ async fn verify_via_jwks(
 
     Ok(VerifiedToken {
         issuer: jwt_verified.issuer,
+        payload_json: jwt_verified.payload_json,
         payload,
         is_oidc: true,
     })

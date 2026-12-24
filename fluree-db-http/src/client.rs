@@ -21,7 +21,8 @@ use tracing::Instrument;
 use crate::config::{ApiGsConfig, Limits};
 use crate::connection_error::{ConnectionError, Result};
 use crate::error::HttpSourceError;
-use crate::request::{Method, RenderedRequest};
+use crate::request::{fill, is_header_value, Method, RenderedRequest, Values};
+use crate::template::Template;
 
 /// The least wait after a 429 or 503: it doubles each time, up to the longest.
 /// An API that says to come back at once, or does not say when, is not asked
@@ -42,6 +43,8 @@ pub struct ApiClient {
     http: reqwest::Client,
     base: Url,
     headers: HeaderMap,
+    /// Filled for each request: the client serves every caller.
+    session_headers: Vec<(HeaderName, Template)>,
     auth: Arc<dyn SendCatalogAuth>,
     limits: Limits,
     in_flight: Semaphore,
@@ -81,6 +84,7 @@ impl ApiClient {
             http,
             base,
             headers,
+            session_headers: config.session_templates()?,
             auth,
             in_flight: Semaphore::new(limits.in_flight),
             limits,
@@ -93,12 +97,14 @@ impl ApiClient {
 
     /// Make `request`, which `name` describes in messages. A 429 or 503 is
     /// tried again, as the same request, until the limit on that runs out, if
-    /// the request is `repeatable`.
+    /// the request is `repeatable`. `session` holds the values that the
+    /// connection's own headers take from the caller's session.
     pub async fn send(
         &self,
         request: &RenderedRequest,
         name: &str,
         repeatable: bool,
+        session: &Values,
     ) -> Result<Answer> {
         let span = tracing::debug_span!(
             "api_call",
@@ -110,7 +116,9 @@ impl ApiClient {
         );
         let started = Instant::now();
         async {
-            let answer = self.send_patiently(request, name, repeatable).await;
+            let answer = self
+                .send_patiently(request, name, repeatable, session)
+                .await;
             let span = tracing::Span::current();
             span.record("elapsed_ms", started.elapsed().as_millis() as u64);
             if let Ok(Answer::Body(body)) = &answer {
@@ -131,8 +139,10 @@ impl ApiClient {
         request: &RenderedRequest,
         name: &str,
         repeatable: bool,
+        session: &Values,
     ) -> Result<Answer> {
         let url = self.url(request)?;
+        let session = self.session_headers(session)?;
         let patience = Duration::from_secs(self.limits.retry_secs);
         let mut wait = FIRST_WAIT;
         let mut attempts = 0;
@@ -144,7 +154,7 @@ impl ApiClient {
             // Held for the attempt alone, so waiting blocks no other request.
             let permit = self.in_flight.acquire().await;
             let started = *first_sent.get_or_insert_with(Instant::now);
-            let response = self.send_once(&url, request, name).await?;
+            let response = self.send_once(&url, request, &session, name).await?;
             let status = response.status();
             tracing::Span::current()
                 .record("status", status.as_u16())
@@ -199,10 +209,36 @@ impl ApiClient {
         Ok(url)
     }
 
+    /// The connection's headers for this caller. An error does not hold a value.
+    fn session_headers(&self, session: &Values) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        for (name, template) in &self.session_headers {
+            let mut inputs = template.inputs();
+            if let Some(missing) = inputs.find(|input| session.is_blank(input)) {
+                return Err(source_error(format!(
+                    "the session has no value for `{missing}`, which the header `{name}` needs"
+                )));
+            }
+            let text = fill(template, session)?;
+            let value = HeaderValue::from_str(&text)
+                .ok()
+                .filter(|_| is_header_value(&text));
+            let mut value = value.ok_or_else(|| {
+                source_error(format!(
+                    "the header `{name}` cannot hold what the session gives for it"
+                ))
+            })?;
+            value.set_sensitive(true);
+            headers.insert(name, value);
+        }
+        Ok(headers)
+    }
+
     async fn send_once(
         &self,
         url: &Url,
         request: &RenderedRequest,
+        session: &HeaderMap,
         name: &str,
     ) -> Result<reqwest::Response> {
         let mut headers = HeaderMap::new();
@@ -218,7 +254,7 @@ impl ApiClient {
         }
         // Last, so a mapping's header never stands in for a credential.
         headers.extend(self.auth.request_headers(url.as_str()).await?);
-        for (key, value) in &self.headers {
+        for (key, value) in self.headers.iter().chain(session) {
             headers.insert(key, value.clone());
         }
         let method = match request.method {

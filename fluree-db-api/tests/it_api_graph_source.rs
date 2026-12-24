@@ -10,7 +10,9 @@ mod span_capture;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fluree_db_api::{ApiError, ApiSourceCreateConfig, Fluree, FlureeBuilder};
+use fluree_db_api::{
+    ApiError, ApiSourceCreateConfig, Fluree, FlureeBuilder, QueryExecutionOptions,
+};
 use fluree_db_http::{ApiMapping, Json, Values};
 use fluree_db_iceberg::auth::AuthConfig;
 use serde_json::{json, Value};
@@ -1697,6 +1699,21 @@ async fn registration_refuses_what_no_query_could_use() {
             },
             "is set by the connection and by mapping `a`",
         ),
+        (
+            vec![("a", any.as_str())],
+            &|c| {
+                c.session_headers
+                    .insert("x-request-id".into(), "{session.id}".into());
+            },
+            "is set by the connection and by mapping `a`",
+        ),
+        (
+            vec![("a", any.as_str())],
+            &|c| {
+                c.session_headers.insert("X-Key".into(), "fixed".into());
+            },
+            "takes nothing from the session",
+        ),
         (vec![("a", "{}")], &keep, "version"),
         (vec![], &keep, "at least one mapping"),
         (
@@ -1808,6 +1825,111 @@ async fn a_subject_can_be_expanded_from_the_source() {
     assert_eq!(answer[0]["ex:status"], "PENDING", "{answer}");
     assert_eq!(answer[0]["ex:bank"]["@id"], "https://example.org/bank/1");
     assert_eq!(world.asked(), ["/balances/1", "/payees/1"]);
+}
+
+/// Like [`run`], for a caller whose session holds these values.
+async fn run_as(
+    fluree: &Fluree,
+    sparql: &str,
+    session: &[(&str, &str)],
+) -> Result<Vec<String>, ApiError> {
+    let options = QueryExecutionOptions::new().with_session_values(session.iter().copied());
+    let answer = fluree
+        .query_from()
+        .sparql(sparql)
+        .execution_options(options)
+        .execute_formatted()
+        .await?;
+    Ok(rows_of(&answer))
+}
+
+/// An API that wants its own customer's token, and the customer's id beside it.
+/// Each caller sends theirs, over one connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_caller_sends_their_own_session() {
+    let world = world(3).await;
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            let header = |name: &str| request.headers[name].to_str().unwrap().to_owned();
+            let seen = format!("{} {}", header("authorization"), header("x-customer"));
+            let body = json!({"data": {"status": {"code": seen}, "bank": 1}});
+            ResponseTemplate::new(200).set_body_string(body.to_string())
+        })
+        .mount(&server)
+        .await;
+    let mapping = with_subject(PAYEES_MAPPING, r#"{"@type": "ex:Payee"}"#).replace(
+        r#""X-Request-Id": "{new.uuid}""#,
+        r#""X-Customer": "{session.customerId}""#,
+    );
+    let mut config = world.source("own", &[("payees", &mapping)]);
+    config.base_url = server.uri();
+    config.session_headers.insert(
+        "Authorization".into(),
+        "Bearer {session.accessToken}".into(),
+    );
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    let own = |body: &str| {
+        let query = format!("SELECT ?s WHERE {{ {LOCAL} {body} }}");
+        sparql("FROM <payments:main>", "own:main", &query)
+    };
+    let query = own("?payee ex:displayName \"n1\" . G{ ?payee ex:status ?s }");
+    for (token, customer) in [("ada-token", "42"), ("bo-token", "43")] {
+        let session = [("accessToken", token), ("customerId", customer)];
+        let rows = run_as(&world.fluree, &query, &session).await.unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("one row: {rows:?}");
+        };
+        assert!(row.contains(&format!("Bearer {token} {customer}")), "{row}");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    let options = QueryExecutionOptions::new().with_session_values([("accessToken", "ada-token")]);
+    let shown = format!("{options:?}");
+    assert!(
+        shown.contains("accessToken") && !shown.contains("ada-token"),
+        "{shown}"
+    );
+
+    // Refused before any request, also one that an earlier block could make.
+    let both = format!(
+        "SELECT * WHERE {{ {LOCAL} G{{ ?payee ex:status ?s }} \
+         GRAPH <own:main> {{ ?payee ex:limit ?l }} }}"
+    );
+    let both = sparql("FROM <payments:main>", "payee-api:main", &both).replacen(
+        "FROM NAMED",
+        "FROM NAMED <own:main> FROM NAMED",
+        1,
+    );
+    let any_graph = both
+        .replace("GRAPH <own:main>", "GRAPH ?g")
+        .replace("GRAPH <payee-api:main>", "GRAPH ?h");
+    let some: &[(&str, &str)] = &[("accessToken", "t")];
+    for (query, session, missing) in [
+        (&query, &[][..], "session.accessToken"),
+        (&query, &[("customerId", "42")], "session.accessToken"),
+        (&query, some, "session.customerId"),
+        (
+            &query,
+            &[("accessToken", ""), ("customerId", "42")],
+            "session.accessToken",
+        ),
+        (&both, some, "session.customerId"),
+        (&any_graph, some, "session.customerId"),
+    ] {
+        let error = run_as(&world.fluree, query, session).await.unwrap_err();
+        assert_eq!(error.status_code(), 400, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains("graph source 'own:main' needs") && error.contains(missing),
+            "{missing}: {error}"
+        );
+    }
+    // A query that asks nothing of the source needs nothing for it.
+    let names = "SELECT ?n FROM <payments:main> FROM NAMED <own:main> WHERE { \
+                 ?payee <https://example.org/pay#displayName> ?n }";
+    assert_eq!(run(&world.fluree, names).await.unwrap().len(), 5);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(world.asked(), [""; 0]);
 }
 
 const TRANSFER: &str = "https://example.org/transfer/";

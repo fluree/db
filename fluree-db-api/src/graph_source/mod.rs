@@ -138,7 +138,8 @@ pub(crate) fn source_time_for(
 /// Tell the query's R2RML table provider, before execution, what each
 /// graph-source view of the query says about its source: the time it is pinned
 /// to, and who it is read for. One call site per execution route, so a route
-/// cannot run a pinned view against the source's current state.
+/// cannot run a pinned view against the source's current state. Before the query
+/// is prepared, as that is when a source says what it can be asked.
 ///
 /// A pin is per source for the whole query, so one source read at two states
 /// — including pinned in one view and unpinned in another — is refused rather
@@ -146,8 +147,11 @@ pub(crate) fn source_time_for(
 pub(crate) fn prepare_graph_sources<'v>(
     views: impl IntoIterator<Item = &'v crate::view::GraphDb>,
     table_provider: &dyn fluree_db_query::r2rml::R2rmlTableProvider,
+    options: &crate::QueryExecutionOptions,
 ) -> fluree_db_query::error::Result<()> {
     use fluree_db_query::r2rml::SourceTime;
+    #[cfg(not(feature = "http"))]
+    let _ = options;
     let mut times: std::collections::HashMap<&str, Option<SourceTime>> =
         std::collections::HashMap::new();
     #[cfg(feature = "http")]
@@ -172,9 +176,10 @@ pub(crate) fn prepare_graph_sources<'v>(
                 Some(_) => {}
                 None => table_provider.set_caller(
                     gs_id,
-                    std::sync::Arc::new(api::SourceCaller {
-                        governance: governance.cloned(),
-                    }),
+                    std::sync::Arc::new(api::SourceCaller::new(
+                        governance.cloned(),
+                        options.session_values(),
+                    )),
                 ),
             }
         }

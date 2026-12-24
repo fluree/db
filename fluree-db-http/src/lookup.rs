@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use fluree_db_r2rml::mapping::{constant_prefix, TriplesMap};
 use fluree_db_r2rml::materialize::{expand_template_as, TemplateReverser};
 
-use crate::compile::{predicates_of, ApiMapping, InputSource, INPUT, IRI_ESCAPE};
+use crate::compile::{predicates_of, ApiMapping, INPUT, IRI_ESCAPE};
 use crate::error::Result;
 use crate::request::{RenderedRequest, Values};
 use crate::template::GENERATED;
@@ -93,6 +93,15 @@ impl ApiMapping {
             .any(|map| predicates_of(map).contains(&predicate))
     }
 
+    /// The predicates its nodes can have triples of.
+    pub fn predicates(&self) -> Vec<&str> {
+        let mut predicates: Vec<&str> =
+            self.triples_maps().iter().flat_map(predicates_of).collect();
+        predicates.sort_unstable();
+        predicates.dedup();
+        predicates
+    }
+
     /// The columns that hold what `predicates` read, by table, and the keys of
     /// every node.
     pub(crate) fn columns_for(&self, predicates: &[&str]) -> HashSet<(&str, &str)> {
@@ -131,10 +140,6 @@ impl ApiMapping {
 
     /// Why a query cannot use this mapping yet, although it is a valid one.
     pub fn not_queryable(&self) -> Option<&'static str> {
-        let from = |source| self.inputs().iter().any(|input| input.source == source);
-        if from(InputSource::Session) {
-            return Some("its request uses a `session.` value");
-        }
         if !self.root.children.is_empty() {
             return Some("it has a node nested in another");
         }
@@ -353,18 +358,11 @@ mod tests {
     #[test]
     fn a_mapping_no_query_can_use_yet_says_why() {
         assert_eq!(payee().not_queryable(), None);
-        for (node, request, reason) in [
-            (
-                r#"{"@id": "http://ex/p/{id}", "ex:a": "$.a"}"#,
-                r#"{"get": "/p/{id}", "headers": {"X-C": "{session.customer}"}}"#,
-                "session.",
-            ),
-            (
-                r#"{"@id": "http://ex/p/{id}", "ex:a": {"@id": "http://ex/a/{$.a}", "ex:b": "$.b"}}"#,
-                r#"{"get": "/p/{id}"}"#,
-                "nested",
-            ),
-        ] {
+        for (node, request, reason) in [(
+            r#"{"@id": "http://ex/p/{id}", "ex:a": {"@id": "http://ex/a/{$.a}", "ex:b": "$.b"}}"#,
+            r#"{"get": "/p/{id}"}"#,
+            "nested",
+        )] {
             let why = mapping(node, request).not_queryable();
             assert!(why.is_some_and(|w| w.contains(reason)), "{reason}: {why:?}");
         }

@@ -151,9 +151,7 @@ async fn stream_query_connection_inner(
         // The auth-layer-verified identity gates `f:overrideControl` on the
         // ledgers' reasoning defaults, so planning carries it too.
         let plan_options = params
-            .bind(crate::query_control::options_for_identity(
-                headers.server_identity.as_ref(),
-            ))
+            .bind(headers.caller().options())
             .with_sparql_parse(std::sync::Arc::clone(&parsed));
         let dataset = fluree
             .build_stream_dataset_for_sparql_with_options(
@@ -206,8 +204,7 @@ async fn stream_query_connection_inner(
             }
         }
         enforce_bearer_dataset_scope(&query_json, &bearer, credential.is_signed(), &span)?;
-        let plan_options =
-            crate::query_control::options_for_identity(headers.server_identity.as_ref());
+        let plan_options = headers.caller().options();
         crate::routes::policy_auth::apply_authorization_to_opts(&mut query_json, &headers)?;
         let min_t = collect_jsonld_min_t_requirements(&headers, &query_json, Some(&ledger_id))?;
         await_query_min_t_requirements(state.as_ref(), min_t).await?;
@@ -233,7 +230,7 @@ async fn stream_query_connection_inner(
     };
 
     tracing::info!(status = "start", "connection streaming query started");
-    let mut response = finish_stream(&state, fluree, stream_plan, tracker);
+    let mut response = finish_stream(&state, fluree, stream_plan, tracker, &headers.caller());
     response.headers_mut().extend(warn_headers);
     Ok(response)
 }
@@ -317,9 +314,7 @@ async fn stream_query_inner(
         // (bearer/header), the server default policy class, and the
         // `Fluree-Policy*` / `Fluree-Default-Allow` headers.
         let plan_options = params
-            .bind(crate::query_control::options_for_identity(
-                headers.server_identity.as_ref(),
-            ))
+            .bind(headers.caller().options())
             .with_sparql_parse(std::sync::Arc::clone(&parsed));
         let identity = headers.identity.clone();
         let qc_opts = crate::routes::policy_auth::bound_governance(identity.as_deref(), &headers)?;
@@ -430,8 +425,7 @@ async fn stream_query_inner(
         }
         inject_headers_into_query(&mut query_json, &headers);
         enforce_bearer_dataset_scope(&query_json, &bearer, credential.is_signed(), &span)?;
-        let plan_options =
-            crate::query_control::options_for_identity(headers.server_identity.as_ref());
+        let plan_options = headers.caller().options();
         crate::routes::policy_auth::apply_authorization_to_opts(&mut query_json, &headers)?;
 
         // Freshness barrier + stored-default-context injection, before planning,
@@ -481,7 +475,7 @@ async fn stream_query_inner(
     };
 
     tracing::info!(status = "start", ledger = %ledger, "streaming query started");
-    let mut response = finish_stream(&state, fluree, stream_plan, tracker);
+    let mut response = finish_stream(&state, fluree, stream_plan, tracker, &headers.caller());
     response.headers_mut().extend(warn_headers);
     Ok(response)
 }
@@ -520,9 +514,9 @@ fn finish_stream(
     fluree: Arc<fluree_db_api::Fluree>,
     stream_plan: StreamPlan,
     tracker: Tracker,
+    caller: &crate::session::QueryCaller,
 ) -> Response {
-    let options =
-        crate::query_control::current_query_execution_options(state.config.query_timeout_ms);
+    let options = crate::query_control::streaming_options(state.config.query_timeout_ms, caller);
     // Cancellation handle shared with the operators: a timeout timer already
     // fires on it; the disconnect guard below also fires it (ClientDisconnected)
     // when the client drops the response stream mid-execution.

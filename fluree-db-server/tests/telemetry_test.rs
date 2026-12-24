@@ -75,6 +75,7 @@ fn authorization_events_record_scope_decisions_without_policy_payloads() {
                 write_ledgers: [id("allowed:main")].into(),
                 audit_all: false,
                 audit_ledgers: Default::default(),
+                session: Default::default(),
                 expires_unix: u64::MAX,
                 policy_authorization: authorization,
             };

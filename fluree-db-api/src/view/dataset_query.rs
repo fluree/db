@@ -789,7 +789,7 @@ impl Fluree {
         tracker.record_policy_enforcement(dataset.policy_enforcement());
 
         // Time-pinned graph-source views read that table state, never current.
-        crate::graph_source::prepare_graph_sources(dataset.views(), r2rml.table_provider)
+        crate::graph_source::prepare_graph_sources(dataset.views(), r2rml.table_provider, options)
             .map_err(query_error_to_api_error)?;
 
         let primary = dataset
@@ -1003,7 +1003,7 @@ impl Fluree {
         // aggregated across every graph the dataset can read.
         tracker.record_policy_enforcement(dataset.policy_enforcement());
 
-        crate::graph_source::prepare_graph_sources(dataset.views(), r2rml.table_provider)?;
+        crate::graph_source::prepare_graph_sources(dataset.views(), r2rml.table_provider, options)?;
 
         let primary = dataset.primary().ok_or_else(|| {
             fluree_db_query::QueryError::InvalidQuery("Dataset has no default graphs".into())

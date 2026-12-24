@@ -104,7 +104,7 @@ An input is a value the request needs. Its name says where it comes from:
 |---|---|
 | `{payeeId}`, used in the node's `@id` | The IRI of the subject being looked up |
 | `{branch}`, used in `subject` | Another property of the subject, in the ledger |
-| `{session.customerId}` | The caller's session |
+| `{session.customerId}` | [The caller's session](api.md#values-from-the-callers-session), which the host of the query gives |
 | `{new.uuid}`, `{new.now}` | Made for each call |
 
 Every input from the subject must be used in the request. Otherwise the

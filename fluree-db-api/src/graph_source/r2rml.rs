@@ -3784,7 +3784,7 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
     ) -> QueryResult<Option<Arc<fluree_db_query::lookup::LookupDescription>>> {
         let source = self.api_source(graph_source_id).await?;
-        Ok(source.map(|source| Arc::new(source.describe())))
+        Ok(source.map(|source| Arc::new(source.describe(&self.api_session))))
     }
 
     /// Report the per-table build watermark from this provider's catalog session

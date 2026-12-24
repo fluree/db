@@ -18,8 +18,8 @@ use std::time::Duration;
 use fluree_db_core::{ContentKind, LedgerId, MemoryCharge, QueryCancellation};
 use fluree_db_http::{
     check_together, Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, HttpSourceError,
-    Json, Limits, RequestIdentity, Shape, ShapeValue, StoredMapping, SubjectRule, Table, Term,
-    Values,
+    InputSource, Json, Limits, RequestIdentity, Shape, ShapeValue, StoredMapping, SubjectRule,
+    Table, Term, Values,
 };
 use fluree_db_iceberg::auth::fields::ValueClass;
 use fluree_db_iceberg::auth::AuthConfig;
@@ -27,7 +27,7 @@ use fluree_db_iceberg::ConfigValue;
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 use fluree_db_query::context::checkpoint_handle;
 use fluree_db_query::error::{QueryError, Result as QueryResult};
-use fluree_db_query::lookup::{LookupDescription, LookupRequest};
+use fluree_db_query::lookup::{LookupDescription, LookupRefused, LookupRequest};
 use fluree_db_query::r2rml::LookupRead;
 use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
 use fluree_db_tabular::ColumnBatch;
@@ -57,6 +57,10 @@ pub struct ApiSourceCreateConfig {
     pub headers: BTreeMap<String, ConfigValue>,
     /// The mapping documents, each with the name that messages use for it.
     pub mappings: Vec<(String, String)>,
+    /// Sent with every request, and made from the caller's session, such as
+    /// `"Authorization": "Bearer {session.accessToken}"` (see
+    /// [`QueryExecutionOptions::with_session_values`](crate::QueryExecutionOptions::with_session_values)).
+    pub session_headers: BTreeMap<String, String>,
     /// The ledger a mapping's `subject` shape is checked in. Required when a
     /// mapping has one.
     pub ledger: Option<String>,
@@ -80,6 +84,7 @@ impl ApiSourceCreateConfig {
             base_url: base_url.into(),
             auth: AuthConfig::default(),
             headers: BTreeMap::new(),
+            session_headers: BTreeMap::new(),
             mappings: vec![("mapping".into(), mapping.into())],
             ledger: None,
             model: None,
@@ -128,6 +133,7 @@ impl ApiSourceCreateConfig {
             let set_twice = mapping.header_names().find(|name| {
                 self.headers
                     .keys()
+                    .chain(self.session_headers.keys())
                     .any(|key| key.eq_ignore_ascii_case(name))
             });
             if let Some(name) = set_twice {
@@ -152,6 +158,8 @@ pub struct ApiMapRequest {
     pub auth: Option<serde_json::Value>,
     #[serde(default)]
     pub headers: BTreeMap<String, ConfigValue>,
+    #[serde(default)]
+    pub session_headers: BTreeMap<String, String>,
     /// Each mapping by name: the document itself, or its text in a string.
     /// Kept as it was sent, so a number in it keeps its own digits.
     pub mappings: BTreeMap<String, Box<serde_json::value::RawValue>>,
@@ -194,6 +202,7 @@ impl ApiMapRequest {
             base_url: self.base_url,
             auth,
             headers: self.headers,
+            session_headers: self.session_headers,
             mappings,
             ledger: self.ledger,
             model: self.model,
@@ -258,6 +267,7 @@ impl Fluree {
         let mut stored = ApiGsConfig {
             auth: config.auth.clone(),
             headers: config.headers.clone(),
+            session_headers: config.session_headers.clone(),
             default_allow: config.default_allow,
             limits: config.limits.clone(),
             ..ApiGsConfig::new(config.base_url.clone())
@@ -339,9 +349,28 @@ impl Fluree {
     }
 }
 
-/// Who a query runs for, as its view of the source was governed.
+/// Who a query runs for: how its view of the source was governed, and what the
+/// host gave of their session.
 pub(crate) struct SourceCaller {
-    pub(crate) governance: Option<ViewGovernance>,
+    governance: Option<ViewGovernance>,
+    /// By the name that a placeholder writes, `session.` included.
+    session: Values,
+}
+
+impl SourceCaller {
+    pub(crate) fn new(
+        governance: Option<ViewGovernance>,
+        given: Option<&Arc<crate::query::SessionValues>>,
+    ) -> Self {
+        let mut session = Values::default();
+        for (name, value) in given.iter().flat_map(|given| &given.0) {
+            session.insert(format!("session.{name}"), value);
+        }
+        Self {
+            governance,
+            session,
+        }
+    }
 }
 
 /// What one query asked API sources, and was told.
@@ -376,6 +405,13 @@ impl ApiSession {
         if let Ok(caller) = caller.downcast::<SourceCaller>() {
             lock(&self.callers).insert(source, caller);
         }
+    }
+
+    /// What the host gave of the caller's session.
+    fn values(&self, source: &str) -> Values {
+        let callers = lock(&self.callers);
+        let caller = callers.get(source);
+        caller.map_or_else(Values::default, |caller| caller.session.clone())
     }
 }
 
@@ -437,9 +473,42 @@ impl ApiSource {
         })
     }
 
-    pub(crate) fn describe(&self) -> LookupDescription {
+    /// Why `mapping` cannot be asked with these values of a session.
+    fn refusal(&self, mapping: &ApiMapping, session: &Values) -> Option<String> {
+        let mut needed = match self.config.session_inputs() {
+            Ok(names) => names,
+            Err(e) => return Some(format!("cannot be asked: {e}")),
+        };
+        let inputs = mapping.inputs().iter();
+        let of_session = inputs.filter(|input| input.source == InputSource::Session);
+        needed.extend(of_session.map(|input| input.name.clone()));
+        if let Some(missing) = needed.iter().find(|name| session.is_blank(name)) {
+            return Some(format!(
+                "needs `{missing}` of the caller's session, and whoever runs the query gave no \
+                 value for it"
+            ));
+        }
+        // Not a subject's fault, which would only leave the subject out.
+        mapping.is_misdirected(session).then(|| {
+            "cannot use a value of the caller's session, which would ask for something else".into()
+        })
+    }
+
+    pub(crate) fn describe(&self, session: &ApiSession) -> LookupDescription {
         let ledger = self.config.ledger.as_deref().unwrap_or("its ledger");
+        let session = session.values(&self.id);
         LookupDescription {
+            refused: self
+                .mappings
+                .each
+                .iter()
+                .filter_map(|mapping| {
+                    Some(LookupRefused {
+                        why: self.refusal(mapping, &session)?,
+                        predicates: mapping.predicates().into_iter().map(Arc::from).collect(),
+                    })
+                })
+                .collect(),
             mapping: Arc::clone(&self.mappings.compiled),
             requests: self
                 .mappings
@@ -467,7 +536,16 @@ impl ApiSource {
         reads: Vec<LookupRead>,
         memory: &QueryCancellation,
     ) -> QueryResult<HashMap<String, Vec<ColumnBatch>>> {
-        let (candidates, not_made) = self.candidates(&reads);
+        let (mut candidates, not_made) = self.candidates(&reads);
+        let given = session.values(&self.id);
+        for candidate in &mut candidates {
+            // Refused before the query ran, if it was planned as one is.
+            if let Some(why) = self.refusal(candidate.mapping, &given) {
+                let why = format!("graph source '{}' {why}", self.id);
+                return Err(QueryError::InvalidQuery(why));
+            }
+            candidate.values.extend(&given);
+        }
         let subjects_of = |candidates: &[Candidate<'_>]| {
             let subjects = candidates.iter().map(|c| Arc::clone(&c.subject));
             subjects.collect::<HashSet<_>>().len()
@@ -830,6 +908,7 @@ impl ApiSource {
                 &request,
                 &ask.mapping.describe_request(),
                 ask.mapping.is_repeatable(),
+                &session.values(&self.id),
             )
             .await
             .map_err(|e| self.error(e))?;

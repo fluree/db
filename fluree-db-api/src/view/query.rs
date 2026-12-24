@@ -2806,6 +2806,9 @@ impl Fluree {
         let allow_semantic_elision = union.is_none()
             && executable.graph_policies.is_none()
             && db.policy_enforcer().is_none_or(|p| p.is_root());
+        // A time-pinned graph-source view reads that table state, never current.
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider, options)
+            .map_err(query_error_to_api_error)?;
         let mut prepare_config = PrepareConfig::current_with_semantic_elision(
             db.binary_store.as_ref(),
             allow_semantic_elision,
@@ -2818,10 +2821,6 @@ impl Fluree {
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
-
-        // A time-pinned graph-source view reads that table state, never current.
-        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)
-            .map_err(query_error_to_api_error)?;
 
         view_context_config!(
             config,
@@ -2909,6 +2908,7 @@ impl Fluree {
         let allow_semantic_elision = union.is_none()
             && executable.graph_policies.is_none()
             && db.policy_enforcer().is_none_or(|p| p.is_root());
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider, options)?;
         let mut prepare_config = PrepareConfig::current_with_semantic_elision(
             db.binary_store.as_ref(),
             allow_semantic_elision,
@@ -2923,8 +2923,6 @@ impl Fluree {
             .map_err(|e| e.name_variables(vars))?;
         // A tracked lane: its tally reaches the caller.
         name_reasoned_data_commit(db, &mut prepared, tracker).await;
-
-        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)?;
 
         view_context_config!(
             config,

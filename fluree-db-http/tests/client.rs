@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluree_db_http::{Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Limits, Values};
+use fluree_db_http::{
+    Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Limits, RenderedRequest, Values,
+};
 use fluree_db_iceberg::auth::{AuthConfig, IdentityContext};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -42,12 +44,18 @@ async fn ask_with(client: &ApiClient, mapping: &str, id: &str) -> Result<Answer,
         values.insert(name, value);
     }
     let request = mapping.render_request(&values)?;
+    send(client, &mapping, &request, &Values::default()).await
+}
+
+async fn send(
+    client: &ApiClient,
+    mapping: &ApiMapping,
+    request: &RenderedRequest,
+    session: &Values,
+) -> Result<Answer, ConnectionError> {
+    let name = mapping.describe_request();
     client
-        .send(
-            &request,
-            &mapping.describe_request(),
-            mapping.is_repeatable(),
-        )
+        .send(request, &name, mapping.is_repeatable(), session)
         .await
 }
 
@@ -82,6 +90,50 @@ async fn a_request_goes_under_the_base_path_with_the_connections_headers() {
         ask(&client, "a/b").await.unwrap(),
         Answer::Body(Arc::from(r#"{"status": "OPEN"}"#))
     );
+}
+
+/// One client serves every caller, each with a token of their own.
+#[tokio::test]
+async fn a_connection_can_send_the_callers_own_credential() {
+    let server = answering(ResponseTemplate::new(200).set_body_string("{}")).await;
+    let client = client(&server, |config| {
+        config.session_headers.insert(
+            "Authorization".into(),
+            "Bearer {session.accessToken}".into(),
+        );
+    });
+    let mapping = ApiMapping::compile("payees", MAPPING).unwrap();
+    let mut values = Values::default();
+    for (name, value) in [("id", "1"), ("new.uuid", "u")] {
+        values.insert(name, value);
+    }
+    let request = mapping.render_request(&values).unwrap();
+    for token in ["ada-token", "bo-token"] {
+        let mut session = Values::default();
+        session.insert("session.accessToken", token);
+        send(&client, &mapping, &request, &session).await.unwrap();
+        let sent = server.received_requests().await.unwrap();
+        let sent = &sent.last().unwrap().headers;
+        assert_eq!(sent["authorization"], format!("Bearer {token}"));
+        assert_eq!(sent.get_all("authorization").iter().count(), 1);
+    }
+    for (value, reason) in [
+        (None, "no value for `session.accessToken`"),
+        (Some(""), "no value for `session.accessToken`"),
+        (Some("secret\r\nX-Admin: 1"), "cannot hold"),
+        (Some("secrét"), "cannot hold"),
+    ] {
+        let mut session = Values::default();
+        if let Some(value) = value {
+            session.insert("session.accessToken", value);
+        }
+        let error = send(&client, &mapping, &request, &session)
+            .await
+            .unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains(reason) && !error.contains("secr"), "{error}");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
 /// A segment that a URL parser would resolve away never reaches the API, and

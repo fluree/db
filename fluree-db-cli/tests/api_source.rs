@@ -129,6 +129,23 @@ fn a_mapped_api_answers_a_query_and_is_dropped() {
         .assert()
         .failure();
 
+    // The CLI's own queries are nobody's session.
+    map(
+        "own-api",
+        &[
+            "--ledger",
+            "payments:main",
+            "--session-header",
+            "Authorization=Bearer {session.accessToken}",
+        ],
+    )
+    .success();
+    fluree(&dir)
+        .args(["query", "--sparql", &query.replace("payee-api", "own-api")])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs `session.accessToken`"));
+
     for (more, why) in [
         (&[][..], "must name the ledger"),
         (
@@ -138,6 +155,14 @@ fn a_mapped_api_answers_a_query_and_is_dropped() {
         (
             &["--ledger", "payments", "--header", "X-Api-Key"][..],
             "--header expects NAME=",
+        ),
+        (
+            &["--ledger", "payments", "--session-header", "Authorization"][..],
+            "--session-header expects NAME=",
+        ),
+        (
+            &["--ledger", "payments", "--session-header", "X-Key=fixed"][..],
+            "takes nothing from the session",
         ),
     ] {
         map("other", more)

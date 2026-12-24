@@ -91,6 +91,13 @@ fn map_request(args: &ApiMapArgs) -> CliResult<serde_json::Value> {
         mappings.insert(name, read(path)?.into());
     }
     let mut headers = serde_json::Map::new();
+    let mut session_headers = serde_json::Map::new();
+    for given in &args.session_header {
+        let (name, text) = given.split_once('=').ok_or_else(|| {
+            CliError::Usage(format!("--session-header expects NAME=…, got '{given}'"))
+        })?;
+        session_headers.insert(name.trim().to_owned(), text.into());
+    }
     let mut add = |flag: &str, given: &str, value: &dyn Fn(&str) -> serde_json::Value| {
         let (name, rest) = given
             .split_once('=')
@@ -138,6 +145,9 @@ fn map_request(args: &ApiMapArgs) -> CliResult<serde_json::Value> {
         "headers": headers,
         "limits": limits,
     });
+    if !session_headers.is_empty() {
+        body["session_headers"] = session_headers.into();
+    }
     if auth != IcebergAuthConfig::None {
         body["auth"] = serde_json::to_value(auth).map_err(|e| CliError::Input(e.to_string()))?;
     }

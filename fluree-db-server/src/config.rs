@@ -1,5 +1,6 @@
 //! Server configuration
 
+use crate::session::SessionValueSource;
 use clap::{Parser, ValueEnum};
 use fluree_db_api::server_defaults;
 use std::net::SocketAddr;
@@ -810,6 +811,18 @@ pub struct ServerConfig {
     )]
     pub data_auth_policy_authorities: Vec<String>,
 
+    /// Where a value of the caller's session comes from, for an API graph source
+    /// that sends it as `{session.NAME}` (repeatable, or comma-separated):
+    /// NAME=claim:CLAIM for a claim of the verified token, or
+    /// NAME=header:HEADER for a header of the request
+    #[arg(
+        long = "data-auth-session-value",
+        env = "FLUREE_DATA_AUTH_SESSION_VALUES",
+        value_name = "NAME=SOURCE",
+        value_delimiter = ','
+    )]
+    pub data_auth_session_values: Vec<SessionValueSource>,
+
     /// Default policy class IRI for data API requests (optional)
     #[arg(long, env = "FLUREE_DATA_AUTH_DEFAULT_POLICY_CLASS")]
     pub data_auth_default_policy_class: Option<String>,
@@ -1115,6 +1128,7 @@ impl Default for ServerConfig {
             data_auth_audience: None,
             data_auth_trusted_issuers: Vec::new(),
             data_auth_policy_authorities: Vec::new(),
+            data_auth_session_values: Vec::new(),
             data_auth_default_policy_class: None,
             data_auth_insecure_accept_any_issuer: false,
             // JWKS defaults
@@ -1397,6 +1411,7 @@ impl ServerConfig {
 
         // Validate data auth
         self.data_auth().validate()?;
+        crate::session::validate(&self.data_auth_session_values)?;
 
         // Validate storage proxy
         self.storage_proxy().validate(&events_auth)?;

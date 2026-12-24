@@ -316,7 +316,7 @@ impl FlureeToolService {
         // The identity comes from the authenticated MCP principal, so it is
         // auth-layer verified: it gates `f:overrideControl` as well as policy.
         let server_identity = identity.clone().map(VerifiedIdentity::new);
-        let mut envelope = run_query_task(timeout_ms, server_identity, move || async move {
+        let mut envelope = run_query_task(timeout_ms, server_identity.into(), move || async move {
             let view = match identity.as_deref() {
                 Some(id) => {
                     let opts = fluree_db_api::GovernanceOptions {

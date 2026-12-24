@@ -38,6 +38,16 @@ pub struct LookupDescription {
     pub mapping: Arc<CompiledR2rmlMapping>,
     /// Each request it can make, for `explain`: placeholders, never a value.
     pub requests: Vec<LookupRequest>,
+    /// What it cannot be asked in this query, whatever the query binds.
+    pub refused: Vec<LookupRefused>,
+}
+
+/// Predicates that a source cannot be asked for in one query, and why: their
+/// request needs a value that whoever runs the query did not give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupRefused {
+    pub predicates: Vec<Arc<str>>,
+    pub why: String,
 }
 
 /// One request a source can make, described.
@@ -444,6 +454,17 @@ fn block(
         // block asks for has no answer to give.
         .filter(|source| !source.asks.is_empty() || matches!(name, GraphName::Iri(_)))
         .collect();
+    // Before anything runs, so an earlier block makes no request either.
+    for source in &sources {
+        let asked = |p: &Arc<str>| source.asks.iter().any(|ask| ask.predicates.contains(p));
+        let mut refused = source.description.refused.iter();
+        if let Some(refused) = refused.find(|refused| refused.predicates.iter().any(asked)) {
+            return Err(QueryError::InvalidQuery(format!(
+                "graph source '{}' {}",
+                source.graph_source_id, refused.why
+            )));
+        }
+    }
     if sources.is_empty() {
         out.push(Pattern::Graph { name, patterns });
         return Ok(());
@@ -938,6 +959,7 @@ mod tests {
                     map("balance"),
                 ])),
                 requests: Vec::new(),
+                refused: Vec::new(),
             }),
             asks: Vec::new(),
             required: Vec::new(),
