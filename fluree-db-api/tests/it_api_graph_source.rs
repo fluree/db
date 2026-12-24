@@ -1505,6 +1505,24 @@ async fn a_source_is_never_read_as_a_whole() {
         .materialize_r2rml_graph_source("payee-api:main", "copy:main", false)
         .await;
     assert!(materialized.is_err());
+    // Matching nothing, it would look like the API having no answer.
+    let service = |silent: &str| {
+        format!(
+            "PREFIX ex: <{PAY}> SELECT ?n ?s FROM <payments:main> FROM NAMED <payee-api:main> \
+             WHERE {{ {LOCAL} OPTIONAL {{ SERVICE {silent} <fluree:ledger:payee-api:main> {{ \
+             ?payee ex:status ?s }} }} }}"
+        )
+    };
+    let refused = run(&world.fluree, &service("")).await.unwrap_err();
+    assert_eq!(refused.status_code(), 400, "{refused}");
+    assert!(
+        refused.to_string().contains("Read it in a GRAPH block"),
+        "{refused}"
+    );
+    assert_eq!(
+        run(&world.fluree, &service("SILENT")).await.unwrap().len(),
+        5
+    );
     assert_eq!(world.asked(), [""; 0]);
 }
 

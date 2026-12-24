@@ -99,7 +99,11 @@ refused.
 
 Name the source in `FROM NAMED` (JSON-LD: `fromNamed`). A `GRAPH` block over an
 API source that is missing from the dataset is an error, since matching nothing
-would look like the API having no answer.
+would look like the API having no answer. So is a `SERVICE` that names one.
+
+**An update cannot read an API source.** Its `WHERE` reads the ledger it changes,
+so a `GRAPH` block over the source matches nothing there, without an error.
+To write what an API answers, run a query first and insert its results.
 
 ## How many requests
 

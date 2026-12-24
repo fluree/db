@@ -25,9 +25,10 @@ use crate::dataset::{DataSet, MemberKind};
 use crate::error::{QueryError, Result};
 use crate::ir::pattern::OrderRole;
 use crate::ir::triple::Ref;
-use crate::ir::{Expression, GraphName, Grouping, Pattern, Query};
+use crate::ir::{Expression, GraphName, Grouping, Pattern, Query, ServiceEndpoint, ServicePattern};
 use crate::planner::{left_join_order_barriers, must_bind_vars, BindTargets};
 use crate::r2rml::R2rmlProvider;
+use crate::service::ServiceOperator;
 use crate::var_registry::{VarId, VarRegistry};
 
 /// What a source that answers only by lookup is, as its provider describes it.
@@ -251,6 +252,7 @@ impl Sources {
         provider: &dyn R2rmlProvider,
     ) -> Result<Self> {
         let mut names: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut services: BTreeSet<String> = BTreeSet::new();
         let mut ranges = false;
         crate::ir::walk::for_each_pattern(query, &mut |pattern| match pattern {
             Pattern::Graph {
@@ -263,6 +265,12 @@ impl Sources {
                 name: GraphName::Var(_),
                 ..
             } => ranges = true,
+            // A SILENT one asks for no error.
+            Pattern::Service(ServicePattern {
+                silent: false,
+                endpoint: ServiceEndpoint::Iri(endpoint),
+                ..
+            }) => services.extend(ServiceOperator::parse_fluree_ledger_ref(endpoint)),
             _ => {}
         });
         let mut named = BTreeMap::new();
@@ -310,6 +318,20 @@ impl Sources {
                     )));
                 }
                 None => {}
+            }
+        }
+        // A SERVICE reads its body from the member's own index, and a source has
+        // none there: it would match nothing.
+        for id in services {
+            let member = dataset.service_member(&id).ok().flatten();
+            let Some(graph) = member.filter(|graph| graph.kind != MemberKind::Native) else {
+                continue;
+            };
+            if provider.lookup_source(&graph.ledger_id).await?.is_some() {
+                return Err(QueryError::InvalidQuery(format!(
+                    "SERVICE cannot read the graph source '{id}', which answers only about \
+                     subjects the query has already found. Read it in a GRAPH block"
+                )));
             }
         }
         if ranges {
