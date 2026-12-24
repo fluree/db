@@ -3417,6 +3417,51 @@ fn live_cases() -> Vec<LiveCase> {
             ],
         },
         LiveCase {
+            name: "an OPTIONAL block's key set on a string key compares bytes",
+            sparql: "SELECT ?t ?n FROM NAMED <shop-live:main> WHERE { VALUES ?t { <http://example.org/tag/ada> <http://example.org/tag/ADA> <http://example.org/tag/Bo> <http://example.org/tag/Bo%20> } OPTIONAL { GRAPH <shop-live:main> { ?t ex:n ?n } } }",
+            rows: &[
+                "n= t=http://example.org/tag/ADA",
+                "n= t=http://example.org/tag/Bo",
+                "n=2 t=http://example.org/tag/ada",
+                "n=3 t=http://example.org/tag/Bo%20",
+            ],
+            only: &[],
+            sent: &[(Mysql, Sent::Contains("BINARY 'ada'"))],
+        },
+        LiveCase {
+            name: "UNION branch blocks' key sets on a string key compare bytes",
+            sparql: "SELECT ?t ?v FROM NAMED <shop-live:main> WHERE { VALUES ?t { <http://example.org/tag/ada> <http://example.org/tag/ADA> <http://example.org/tag/Bo> <http://example.org/tag/Bo%20> } { GRAPH <shop-live:main> { ?t ex:n ?v } } UNION { GRAPH <shop-live:main> { ?t ex:wordOf ?w . ?w ex:word ?v } } }",
+            rows: &[
+                "t=http://example.org/tag/Bo%20 v=3",
+                "t=http://example.org/tag/Bo%20 v=Bo ",
+                "t=http://example.org/tag/ada v=2",
+                "t=http://example.org/tag/ada v=ada",
+            ],
+            only: &[],
+            sent: &[(Mysql, Sent::Contains("BINARY 'ada'"))],
+        },
+        LiveCase {
+            name: "an OPTIONAL block matches an integer key only as a row writes it",
+            sparql: "SELECT ?c ?n FROM NAMED <shop-live:main> WHERE { VALUES ?c { <http://example.org/customer/1> <http://example.org/customer/01> <http://example.org/customer/9> } OPTIONAL { GRAPH <shop-live:main> { ?c ex:name ?n } } }",
+            rows: &[
+                "c=http://example.org/customer/01 n=",
+                "c=http://example.org/customer/1 n=Ada",
+                "c=http://example.org/customer/9 n=",
+            ],
+            only: &[],
+            sent: &[],
+        },
+        LiveCase {
+            name: "a filter in an OPTIONAL block compares bytes",
+            sparql: "SELECT ?x ?w FROM NAMED <shop-live:main> WHERE { VALUES ?x { <http://example.org/word/1> <http://example.org/word/2> } OPTIONAL { GRAPH <shop-live:main> { ?x ex:word ?w FILTER(?w = \"ada\") } } }",
+            rows: &[
+                "w= x=http://example.org/word/1",
+                "w=ada x=http://example.org/word/2",
+            ],
+            only: &[],
+            sent: &[(Mysql, Sent::Contains("= BINARY 'ada'"))],
+        },
+        LiveCase {
             name: "MIN and MAX of one decimal column fold in the database",
             sparql: "SELECT (MIN(?t) AS ?lo) (MAX(?t) AS ?hi) FROM <shop-live:main> WHERE { ?o ex:total ?t }",
             rows: &["hi=99.500000 lo=5.000000"],
@@ -5258,6 +5303,62 @@ async fn what_stands_beside_a_block_reads_the_joined_row() {
         let rows = rows_of(&query(&fluree, &sparql).await);
         if rows != expected {
             failures.push(format!("{body}\nrows {rows:#?}\nexpected {expected:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Outer rows scanned from an index come through another scan than those of a
+/// ledger with none. They join a block alike, in one statement.
+#[tokio::test]
+async fn an_indexed_outer_ledger_joins_as_an_unindexed_one() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let name = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let shapes = [
+        (
+            format!("?c ex:tier ?tier . {name}"),
+            &["n=Ada tier=gold", "n=Cy tier=silver"][..],
+        ),
+        (
+            format!("?c ex:tier ?tier OPTIONAL {{ {name} }}"),
+            &["n= tier=none", "n=Ada tier=gold", "n=Cy tier=silver"],
+        ),
+        (
+            format!("?c ex:tier ?tier {{ {name} }} UNION {{ ?c ex:tier ?n }}"),
+            &[
+                "n=Ada tier=gold",
+                "n=Cy tier=silver",
+                "n=gold tier=gold",
+                "n=none tier=none",
+                "n=silver tier=silver",
+            ],
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for indexed in [false, true] {
+        if indexed {
+            fluree
+                .reindex("crm:main", fluree_db_api::ReindexOptions::default())
+                .await
+                .expect("reindex");
+        }
+        let ledger = fluree.ledger("crm:main").await.expect("ledger");
+        assert_eq!(ledger.snapshot.range_provider.is_some(), indexed);
+        for (body, expected) in &shapes {
+            let sparql = format!(
+                "{PREFIX}SELECT ?n ?tier FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {body} }}"
+            );
+            let before = block_statements(&server).await.len();
+            let rows = rows_of(&query(&fluree, &sparql).await);
+            let sent = block_statements(&server).await.len() - before;
+            if rows != *expected || sent != 1 {
+                failures.push(format!(
+                    "{body}\nindexed: {indexed}, {sent} statements\nrows {rows:#?}\nexpected {expected:#?}"
+                ));
+            }
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
