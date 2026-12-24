@@ -1036,14 +1036,6 @@ fn a_mapping_that_cannot_work_is_refused_when_it_is_read() {
         (
             base(
                 r#""any""#,
-                r#"{"get": "/p/{id}", "headers": {"authorization": "x"}}"#,
-                node,
-            ),
-            "credentials belong to the connection",
-        ),
-        (
-            base(
-                r#""any""#,
                 r#"{"get": "/p/{id}", "headers": {"X A": "x"}}"#,
                 node,
             ),
@@ -1072,6 +1064,42 @@ fn a_mapping_that_cannot_work_is_refused_when_it_is_read() {
             "expected `{message}`:\n{err}\n{document}"
         );
     }
+}
+
+/// However it is spelled: names of headers have no case.
+#[test]
+fn headers_that_are_not_the_mappings_to_set_are_refused() {
+    let with_header = |name: &str| {
+        format!(
+            r#"{{"version": 1, "subject": "any",
+                "request": {{"get": "/p/{{id}}", "headers": {{"{name}": "x"}}}},
+                "node": {{"@id": "http://ex.org/{{id}}"}}}}"#
+        )
+    };
+    for name in [
+        "Authorization",
+        "authorization",
+        "Proxy-Authorization",
+        "Cookie",
+        "Host",
+        "Connection",
+        "Content-Length",
+        "Content-Type",
+        "Expect",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "TE",
+        "Trailer",
+        "Transfer-Encoding",
+        "Upgrade",
+    ] {
+        let err = compile_error(&with_header(name));
+        assert!(
+            err.contains("credentials belong to the connection"),
+            "{name}: {err}"
+        );
+    }
+    assert!(ApiMapping::compile("test", &with_header("X-Customer")).is_ok());
 }
 
 #[test]

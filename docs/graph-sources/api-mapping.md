@@ -153,6 +153,10 @@ path, even escaped ones. In the path itself, a character a URL's path cannot hol
 is percent-encoded, such as `%20`. A mapping cannot set `Authorization`, `Cookie` or the headers
 that describe the message: credentials belong to the connection.
 
+An API key in any other header, such as `X-Api-Key`, belongs there too. The
+check cannot tell one from an ordinary value, and a mapping is a file that people
+commit and share.
+
 ## `node`
 
 | Key | Holds |

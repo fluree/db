@@ -21,7 +21,7 @@ const VALUE: &AsciiSet = &NON_ALPHANUMERIC
 
 /// Headers a mapping may not set: those that authenticate belong to the
 /// connection, and the rest describe the message itself.
-const RESERVED_HEADERS: [&str; 10] = [
+const RESERVED_HEADERS: [&str; 14] = [
     "authorization",
     "proxy-authorization",
     "cookie",
@@ -29,8 +29,12 @@ const RESERVED_HEADERS: [&str; 10] = [
     "connection",
     "content-length",
     "content-type",
-    "transfer-encoding",
+    "expect",
+    "keep-alive",
+    "proxy-connection",
     "te",
+    "trailer",
+    "transfer-encoding",
     "upgrade",
 ];
 
