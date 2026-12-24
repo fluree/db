@@ -543,7 +543,7 @@ fn a_response_that_reports_a_failure_is_an_error() {
         assert!(!error.contains("E-17"), "{error}");
     }
     for nothing in [
-        r#"{}"#,
+        "{}",
         r#"{"fault": null}"#,
         r#"{"fault": false}"#,
         r#"{"fault": ""}"#,

@@ -217,6 +217,10 @@ A node read with `[*]`, or nested in one that is, must have a `{$.path}` in its
 that reads nothing of the response, such as a fixed publisher, is one node, and
 may have a fixed `@id`.
 
+Put the inputs in a nested node's `@id` where you can, as in
+`payee/{payeeId}/method/{$.id}`. Its IRI then says which request is about it, so
+[a query can start from it](api.md#nested-nodes).
+
 An input in an `@id` must be readable back from the IRI. Each placeholder must
 end the IRI, or be followed by a character that a value always escapes, such as
 `/`: `payee/{a}/{b}` works, and `payee/{a}-{b}` does not.

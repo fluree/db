@@ -13,7 +13,7 @@
 //! ([`crate::lookup::tag_query`]) should have refused such a query; this one
 //! keeps a plan it did not foresee from returning a partial answer.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -25,7 +25,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::operator::R2rmlParentMemo;
 use super::policy::{R2rmlPolicyGate, Verdict};
 use super::provider::{
-    ColumnBatchStream, LookupRead, R2rmlProvider, R2rmlTableProvider, ScanFilter, ScanTopK,
+    ColumnBatchStream, LookupAnswer, LookupRead, R2rmlProvider, R2rmlTableProvider, ScanFilter,
+    ScanTopK,
 };
 use super::sql_lane::optional::LeftJoin;
 use super::sql_lane::terms::iri_of_binding;
@@ -51,10 +52,13 @@ const ROW: VarId = VarId(u16::MAX - 2);
 /// the rows.
 const POLICY_SUBJECT_CAP: usize = 1000;
 
+/// Rows by the name of the table they are of.
+type Tables = HashMap<String, Vec<ColumnBatch>>;
+
 /// What a source answered about one window's subjects.
 struct Answered {
     mapping: Arc<CompiledR2rmlMapping>,
-    tables: HashMap<String, Vec<ColumnBatch>>,
+    tables: Tables,
 }
 
 impl std::fmt::Debug for Answered {
@@ -95,6 +99,8 @@ impl R2rmlTableProvider for Answered {
 enum Step {
     /// The source at this place in the block, for these of the window's rows.
     Source(usize, Vec<usize>),
+    /// The same, with what it answered about them.
+    Answered(usize, Vec<usize>, Tables),
     /// `GRAPH ?g` over the dataset's other graphs.
     Others,
 }
@@ -264,8 +270,9 @@ impl LookupOperator {
         window: &Batch,
         step: Step,
     ) -> Result<Running> {
-        let (place, rows) = match step {
-            Step::Source(place, rows) => (place, rows),
+        let (place, rows, answered) = match step {
+            Step::Source(place, rows) => (place, rows, None),
+            Step::Answered(place, rows, tables) => (place, rows, Some(tables)),
             Step::Others => {
                 let seed = numbered(window, &(0..window.len()).collect::<Vec<_>>(), |c| c)?;
                 let mut inner = GraphOperator::new(
@@ -311,25 +318,42 @@ impl LookupOperator {
             let scope = scoped.context(ctx);
             self.viewable[place] = Some(viewable(&scope, &source, mapping).await?);
         }
-        let reads = match &self.viewable[place] {
-            Some(Some(viewable)) => reads_of(ctx, &source, window, &rows, viewable)?,
-            // Checked all the same: policy does not excuse an unbound subject.
-            _ => {
-                reads_of(ctx, &source, window, &rows, &FxHashSet::default())?;
-                Vec::new()
+        let (rows, tables) = match answered {
+            Some(tables) => (rows, tables),
+            None => {
+                // Checked though policy hides it all, which does not excuse an
+                // unbound subject.
+                let hidden = FxHashSet::default();
+                let viewable = self.viewable[place].as_ref().and_then(Option::as_ref);
+                let asked = reads_of(ctx, &source, window, &rows, viewable.unwrap_or(&hidden))?;
+                let answers = match asked.reads.is_empty() {
+                    true => Vec::new(),
+                    false => {
+                        let provider = ctx.r2rml_table_provider.ok_or_else(|| {
+                            QueryError::InvalidQuery("R2RML table provider not configured".into())
+                        })?;
+                        provider
+                            .lookup(&source.graph_source_id, asked.reads, &ctx.cancellation)
+                            .await?
+                    }
+                };
+                if source.apart {
+                    let mut parts = apart(&rows, &asked.by_row, &answers).into_iter();
+                    let first = parts.next().unwrap_or_default();
+                    // Next, ahead of the block's other sources.
+                    for (rows, tables) in parts.rev() {
+                        self.steps.push_front(Step::Answered(place, rows, tables));
+                    }
+                    first
+                } else {
+                    (rows, tables_of(answers.iter()))
+                }
             }
         };
-        if !reads.is_empty() {
-            let provider = ctx.r2rml_table_provider.ok_or_else(|| {
-                QueryError::InvalidQuery("R2RML table provider not configured".into())
-            })?;
-            scoped.answered = Arc::new(Answered {
-                mapping: Arc::clone(mapping),
-                tables: provider
-                    .lookup(&source.graph_source_id, reads, &ctx.cancellation)
-                    .await?,
-            });
-        }
+        scoped.answered = Arc::new(Answered {
+            mapping: Arc::clone(mapping),
+            tables,
+        });
 
         let scope = scoped.context(ctx);
         let rewritten = super::rewrite_patterns_for_r2rml_source(
@@ -496,6 +520,41 @@ fn numbered(
     Ok(Batch::from_parts(schema.into(), columns, rows.len())?)
 }
 
+/// The rows of all of `answers`, by table.
+fn tables_of<'a>(answers: impl Iterator<Item = &'a LookupAnswer>) -> Tables {
+    let mut tables = Tables::new();
+    for (name, batch) in answers.flat_map(|answer| &answer.tables) {
+        tables.entry(name.clone()).or_default().push(batch.clone());
+    }
+    tables
+}
+
+/// `rows` in groups that asked about the same subjects, each with the answers
+/// about those alone. `by_row` holds what each row asked, as places among the
+/// reads.
+fn apart(
+    rows: &[usize],
+    by_row: &[Vec<usize>],
+    answers: &[LookupAnswer],
+) -> Vec<(Vec<usize>, Tables)> {
+    let mut places: FxHashMap<&[usize], usize> = FxHashMap::default();
+    let mut groups: Vec<(&[usize], Vec<usize>)> = Vec::new();
+    for (&row, asked) in rows.iter().zip(by_row) {
+        let place = *places.entry(asked).or_insert_with(|| {
+            groups.push((asked, Vec::new()));
+            groups.len() - 1
+        });
+        groups[place].1.push(row);
+    }
+    groups
+        .into_iter()
+        .map(|(asked, rows)| {
+            let theirs = |answer: &&LookupAnswer| answer.reads.iter().any(|r| asked.contains(r));
+            (rows, tables_of(answers.iter().filter(theirs)))
+        })
+        .collect()
+}
+
 /// The predicates of `source` that the view policy shows on some subject, or
 /// `None` when it hides one the block cannot match without.
 async fn viewable(
@@ -503,8 +562,9 @@ async fn viewable(
     source: &LookupSource,
     mapping: &CompiledR2rmlMapping,
 ) -> Result<Option<FxHashSet<Arc<str>>>> {
-    let asked = source.asks.iter().flat_map(|ask| &ask.predicates).cloned();
-    let mut shown: FxHashSet<Arc<str>> = asked.collect();
+    let asks = source.asks.iter();
+    let asked = asks.flat_map(|ask| ask.predicates.iter().chain(&ask.nested));
+    let mut shown: FxHashSet<Arc<str>> = asked.cloned().collect();
     let verdicts = match R2rmlPolicyGate::build(scope, mapping, &source.graph).await? {
         None => None,
         Some(mut gate) => {
@@ -531,6 +591,14 @@ async fn viewable(
     Ok(Some(shown))
 }
 
+/// What to ask a source about some rows of a window.
+#[derive(Default)]
+struct AskedOf {
+    reads: Vec<LookupRead>,
+    /// For each of the rows, the reads about its subjects, by place.
+    by_row: Vec<Vec<usize>>,
+}
+
 /// What to ask `source` about these rows of the window.
 fn reads_of(
     ctx: &ExecutionContext<'_>,
@@ -538,40 +606,51 @@ fn reads_of(
     window: &Batch,
     rows: &[usize],
     viewable: &FxHashSet<Arc<str>>,
-) -> Result<Vec<LookupRead>> {
+) -> Result<AskedOf> {
     let mut reads: Vec<LookupRead> = Vec::new();
+    let mut by_row: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
     let mut places: FxHashMap<Arc<str>, usize> = FxHashMap::default();
-    let mut read = |subject: Arc<str>, predicates: &[Arc<str>]| {
-        if predicates.is_empty() {
-            return;
-        }
-        let place = *places.entry(Arc::clone(&subject)).or_insert_with(|| {
+    let mut read = |subject: &Arc<str>, predicates: &[Arc<str>], nested: &[Arc<str>]| {
+        let place = *places.entry(Arc::clone(subject)).or_insert_with(|| {
             reads.push(LookupRead {
-                subject,
+                subject: Arc::clone(subject),
                 predicates: Vec::new(),
+                nested: Vec::new(),
             });
             reads.len() - 1
         });
-        for predicate in predicates {
-            if !reads[place].predicates.contains(predicate) {
-                reads[place].predicates.push(Arc::clone(predicate));
+        let LookupRead {
+            predicates: of_it,
+            nested: of_nested,
+            ..
+        } = &mut reads[place];
+        for (all, more) in [(of_it, predicates), (of_nested, nested)] {
+            for predicate in more {
+                if !all.contains(predicate) {
+                    all.push(Arc::clone(predicate));
+                }
             }
         }
+        place
     };
     let terms = ctx.term_view();
     for ask in &source.asks {
-        let predicates: Vec<Arc<str>> = ask
-            .predicates
-            .iter()
-            .filter(|p| viewable.contains(*p))
-            .cloned()
-            .collect();
+        let shown = |predicates: &[Arc<str>]| -> Vec<Arc<str>> {
+            let shown = predicates.iter().filter(|p| viewable.contains(*p));
+            shown.cloned().collect()
+        };
+        let (predicates, nested) = (shown(&ask.predicates), shown(&ask.nested));
         match &ask.subject {
-            Asked::Iri(iri) => read(Arc::clone(iri), &predicates),
+            Asked::Iri(iri) => {
+                if !predicates.is_empty() {
+                    let place = read(iri, &predicates, &nested);
+                    by_row.iter_mut().for_each(|asked| asked.push(place));
+                }
+            }
             Asked::Var(var) => {
                 let column = window.column(*var);
-                let mut seen: HashSet<Arc<str>> = HashSet::new();
-                for &row in rows {
+                let mut seen: FxHashMap<Arc<str>, usize> = FxHashMap::default();
+                for (&row, asked) in rows.iter().zip(&mut by_row) {
                     let bound = match column.map(|column| &column[row]) {
                         None | Some(Binding::Unbound) => {
                             let name = ctx.vars.try_name(*var).unwrap_or("a variable");
@@ -589,16 +668,26 @@ fn reads_of(
                     let bound = crate::group_aggregate::materialize_encoded(bound, terms.as_ref())?;
                     // A literal is no subject either.
                     if let Some(iri) = iri_of_binding(&bound, Some(ctx.active_snapshot)) {
-                        let iri: Arc<str> = iri.into();
-                        if seen.insert(Arc::clone(&iri)) {
-                            read(iri, &predicates);
+                        if predicates.is_empty() {
+                            continue;
                         }
+                        let iri: Arc<str> = iri.into();
+                        let place = match seen.get(&iri) {
+                            Some(place) => *place,
+                            None => read(&iri, &predicates, &nested),
+                        };
+                        seen.insert(iri, place);
+                        asked.push(place);
                     }
                 }
             }
         }
     }
-    Ok(reads)
+    for asked in &mut by_row {
+        asked.sort_unstable();
+        asked.dedup();
+    }
+    Ok(AskedOf { reads, by_row })
 }
 
 #[async_trait]

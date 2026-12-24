@@ -3925,7 +3925,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
         reads: Vec<fluree_db_query::r2rml::LookupRead>,
         memory: &QueryCancellation,
-    ) -> QueryResult<std::collections::HashMap<String, Vec<fluree_db_tabular::ColumnBatch>>> {
+    ) -> QueryResult<Vec<fluree_db_query::r2rml::LookupAnswer>> {
         let source = self.api_source(graph_source_id).await?.ok_or_else(|| {
             QueryError::Internal(format!("graph source '{graph_source_id}' is not an API"))
         })?;

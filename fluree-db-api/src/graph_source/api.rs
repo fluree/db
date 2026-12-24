@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use fluree_db_core::{ContentKind, LedgerId, MemoryCharge, QueryCancellation};
 use fluree_db_http::{
-    check_together, Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, HttpSourceError,
-    InputSource, Json, Limits, RequestIdentity, Shape, ShapeValue, StoredMapping, SubjectRule,
-    Table, Term, Values,
+    check_together, Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Guard,
+    HttpSourceError, InputSource, Json, Limits, RequestIdentity, Shape, ShapeValue, StoredMapping,
+    SubjectRule, Table, Term, Values,
 };
 use fluree_db_iceberg::auth::fields::ValueClass;
 use fluree_db_iceberg::auth::AuthConfig;
@@ -28,9 +28,8 @@ use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 use fluree_db_query::context::checkpoint_handle;
 use fluree_db_query::error::{QueryError, Result as QueryResult};
 use fluree_db_query::lookup::{LookupDescription, LookupRefused, LookupRequest};
-use fluree_db_query::r2rml::LookupRead;
-use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
-use fluree_db_tabular::ColumnBatch;
+use fluree_db_query::r2rml::{LookupAnswer, LookupRead};
+use fluree_db_r2rml::mapping::{CompiledR2rmlMapping, EdgeTo, IriForm, NodeKind};
 use futures::StreamExt;
 use tracing::info;
 
@@ -117,12 +116,6 @@ impl ApiSourceCreateConfig {
         }
         let mappings = compile(&self.mappings).map_err(|e| ApiError::Config(e.to_string()))?;
         for mapping in &mappings {
-            if let Some(why) = mapping.not_queryable() {
-                return refuse(format!(
-                    "mapping `{}` cannot be registered: {why}, which queries do not support yet",
-                    mapping.name()
-                ));
-            }
             if matches!(mapping.subject(), SubjectRule::Shape(_)) && self.ledger.is_none() {
                 return refuse(format!(
                     "mapping `{}` has a `subject` shape, so the source must name the ledger to \
@@ -241,16 +234,49 @@ fn compile(documents: &[(String, String)]) -> Result<Vec<ApiMapping>, HttpSource
 pub(crate) struct ApiMappings {
     each: Vec<ApiMapping>,
     pub(crate) compiled: Arc<CompiledR2rmlMapping>,
+    /// For each mapping, its nested kinds that can be a subject of one that
+    /// checks its subjects (see [`Guard`]).
+    guarded: Vec<HashSet<usize>>,
 }
 
 impl ApiMappings {
     fn new(each: Vec<ApiMapping>) -> Self {
         let maps = each.iter().flat_map(ApiMapping::triples_maps).cloned();
+        let guarded = each.iter().map(|mapping| {
+            let nested = mapping.kinds().iter().enumerate().skip(1);
+            let guarded = nested.filter(|(_, kind)| {
+                let mut subjects = each.iter().filter(|other| checks_subjects(other));
+                subjects.any(|other| kind.iri.may_equal(&other.kinds()[0].iri))
+            });
+            guarded.map(|(place, _)| place).collect()
+        });
         Self {
+            guarded: guarded.collect(),
             compiled: Arc::new(CompiledR2rmlMapping::new(maps.collect())),
             each,
         }
     }
+
+    /// The kinds of node that the answers of all of them hold.
+    fn kinds(&self) -> Vec<NodeKind> {
+        let mut kinds: Vec<NodeKind> = Vec::new();
+        for mapping in &self.each {
+            let before = kinds.len();
+            kinds.extend(mapping.kinds().iter().cloned().map(|mut kind| {
+                for (_, to) in &mut kind.edges {
+                    if let EdgeTo::Node(place) = to {
+                        *place += before;
+                    }
+                }
+                kind
+            }));
+        }
+        kinds
+    }
+}
+
+fn checks_subjects(mapping: &ApiMapping) -> bool {
+    matches!(mapping.subject(), SubjectRule::Shape(_))
 }
 
 impl Fluree {
@@ -425,9 +451,15 @@ pub(crate) struct ApiSource {
 }
 
 /// A subject that a mapping's request could be made for.
+#[derive(Clone)]
 struct Candidate<'a> {
+    /// Its place among the source's mappings.
+    place: usize,
     mapping: &'a ApiMapping,
+    /// What the request is about: the node read, or the one around it.
     subject: Arc<str>,
+    /// The read it is for, by place.
+    read: usize,
     /// The inputs known so far.
     values: Values,
     predicates: Vec<Arc<str>>,
@@ -435,11 +467,59 @@ struct Candidate<'a> {
 
 /// One request, and the subjects it is made for: a list can hold many.
 struct Ask<'a> {
+    place: usize,
     mapping: &'a ApiMapping,
     /// Its inputs, but for those made for each call.
     values: Values,
-    subjects: Vec<Arc<str>>,
+    /// Each with the reads it is for.
+    subjects: BTreeMap<Arc<str>, Vec<usize>>,
     predicates: Vec<Arc<str>>,
+}
+
+impl Ask<'_> {
+    fn predicates(&self) -> Vec<&str> {
+        self.predicates.iter().map(|p| &**p).collect()
+    }
+}
+
+/// What was read of one response.
+struct Heard<'a> {
+    ask: &'a Ask<'a>,
+    json: Json,
+    /// The part of the answer that each subject is in.
+    subjects: HashMap<&'a str, usize>,
+    /// For each part, the reads it is for.
+    reads: Vec<Vec<usize>>,
+    parts: Vec<Vec<Table>>,
+    /// The nested nodes read that need a check of their own.
+    met: HashSet<String>,
+}
+
+impl<'a> Heard<'a> {
+    /// Nothing of `json` read yet. What it says of a node inside one subject it
+    /// does not say of the same node inside another, so where a node can be in
+    /// several, each subject is a part of its own.
+    fn of(ask: &'a Ask<'a>, json: Json) -> Self {
+        let apart = ask.mapping.shares_nodes(&ask.predicates());
+        let mut subjects = HashMap::new();
+        let mut reads: Vec<Vec<usize>> = Vec::new();
+        for (subject, theirs) in &ask.subjects {
+            if apart || reads.is_empty() {
+                reads.push(Vec::new());
+            }
+            let place = reads.len() - 1;
+            reads[place].extend(theirs);
+            subjects.insert(&**subject, place);
+        }
+        Self {
+            ask,
+            json,
+            subjects,
+            reads,
+            parts: Vec::new(),
+            met: HashSet::new(),
+        }
+    }
 }
 
 impl ApiSource {
@@ -510,6 +590,7 @@ impl ApiSource {
                 })
                 .collect(),
             mapping: Arc::clone(&self.mappings.compiled),
+            kinds: self.mappings.kinds(),
             requests: self
                 .mappings
                 .each
@@ -535,8 +616,8 @@ impl ApiSource {
         session: &ApiSession,
         reads: Vec<LookupRead>,
         memory: &QueryCancellation,
-    ) -> QueryResult<HashMap<String, Vec<ColumnBatch>>> {
-        let (mut candidates, not_made) = self.candidates(&reads);
+    ) -> QueryResult<Vec<LookupAnswer>> {
+        let (mut candidates, not_made) = self.candidates(&reads)?;
         let given = session.values(&self.id);
         for candidate in &mut candidates {
             // Refused before the query ran, if it was planned as one is.
@@ -547,7 +628,7 @@ impl ApiSource {
             candidate.values.extend(&given);
         }
         let subjects_of = |candidates: &[Candidate<'_>]| {
-            let subjects = candidates.iter().map(|c| Arc::clone(&c.subject));
+            let subjects = candidates.iter().map(|c| c.read);
             subjects.collect::<HashSet<_>>().len()
         };
         let made = subjects_of(&candidates);
@@ -564,67 +645,142 @@ impl ApiSource {
         );
         let asks = asks_of(allowed);
         if asks.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         }
         let answers = self.answers(fluree, session, &asks, memory).await?;
-        let mut tables: HashMap<String, Table> = HashMap::new();
+        let mut heard = Vec::new();
         for (ask, answer) in asks.iter().zip(answers) {
             let Answer::Body(text) = answer else { continue };
-            let predicates: Vec<&str> = ask.predicates.iter().map(|p| &**p).collect();
-            let subjects: HashSet<&str> = ask.subjects.iter().map(|s| &**s).collect();
             // Without the parser's own words, which can quote the response.
             let json = Json::parse(&text).map_err(|_| {
                 let why = "the response is not valid JSON, or an object in it names a member twice";
                 self.response_error(ask.mapping, &why)
             })?;
-            let read = ask
-                .mapping
-                .read_answer(&json, &ask.values, &predicates, &subjects)
-                .map_err(|e| self.response_error(ask.mapping, &e))?;
-            for table in read {
-                match tables.get_mut(&table.name) {
-                    Some(all) => all.rows.extend(table.rows),
-                    None => {
-                        tables.insert(table.name.clone(), table);
-                    }
-                }
+            let mut one = Heard::of(ask, json);
+            self.read(&mut one, &HashSet::new())?;
+            heard.push(one);
+        }
+        let met: HashSet<&String> = heard.iter().flat_map(|one| &one.met).collect();
+        let hidden = self.hidden(fluree, session, met).await?;
+        for one in &mut heard {
+            if !one.met.is_disjoint(&hidden) {
+                self.read(one, &hidden)?;
             }
         }
-        Ok(tables
-            .into_iter()
-            .filter(|(_, table)| !table.rows.is_empty())
-            .map(|(name, table)| (name, vec![table.to_batch()]))
-            .collect())
+        let answers = heard.into_iter().flat_map(|one| {
+            let parts = one.reads.into_iter().zip(one.parts);
+            parts.map(|(reads, tables)| {
+                let tables = tables.into_iter().filter(|table| !table.rows.is_empty());
+                LookupAnswer {
+                    reads,
+                    tables: tables.map(|t| (t.name.clone(), t.to_batch())).collect(),
+                }
+            })
+        });
+        Ok(answers.collect())
     }
 
-    /// Each mapping that supplies something read of a subject, with the inputs
-    /// in the subject's IRI. None for an IRI no mapping makes: how many
-    /// subjects have only such mappings is counted.
-    fn candidates(&self, reads: &[LookupRead]) -> (Vec<Candidate<'_>>, usize) {
+    /// Read what `heard` holds, without the nested nodes that are `hidden`.
+    fn read(&self, heard: &mut Heard<'_>, hidden: &HashSet<String>) -> QueryResult<()> {
+        let ask = heard.ask;
+        let mut guard = Guard {
+            kinds: self.mappings.guarded[ask.place].clone(),
+            hidden: hidden.clone(),
+            met: HashSet::new(),
+        };
+        heard.parts = ask
+            .mapping
+            .read_answer(
+                &heard.json,
+                &ask.values,
+                &ask.predicates(),
+                &heard.subjects,
+                &mut guard,
+            )
+            .map_err(|e| self.response_error(ask.mapping, &e))?;
+        heard.met = guard.met;
+        Ok(())
+    }
+
+    /// Those of `nodes`, which came inside answers about others, that the caller
+    /// could not ask about: a mapping makes such a subject, and it does not match
+    /// the mapping's shape.
+    async fn hidden(
+        &self,
+        fluree: &Fluree,
+        session: &ApiSession,
+        nodes: HashSet<&String>,
+    ) -> QueryResult<HashSet<String>> {
+        let mut hidden = HashSet::new();
+        for mapping in &self.mappings.each {
+            let SubjectRule::Shape(shape) = mapping.subject() else {
+                continue;
+            };
+            let subjects = &mapping.kinds()[0].iri;
+            let could_be = |iri: &str| subjects.may_equal(&IriForm::OneOf(vec![iri.to_owned()]));
+            let nodes: Vec<&str> = nodes
+                .iter()
+                .map(|iri| iri.as_str())
+                .filter(|iri| could_be(iri))
+                .collect();
+            if nodes.is_empty() {
+                continue;
+            }
+            let matching = self.matching(fluree, session, shape, &[], &nodes).await?;
+            let matching: HashSet<usize> = matching.into_iter().map(|(place, _)| place).collect();
+            let missing = nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !matching.contains(i));
+            hidden.extend(missing.map(|(_, iri)| (*iri).to_owned()));
+        }
+        Ok(hidden)
+    }
+
+    /// What to ask about each subject read: a request of each mapping that supplies
+    /// something of it, with the inputs that the subject's IRI holds. None for an
+    /// IRI no mapping makes: how many subjects are only such is counted. One that
+    /// can only be a node inside an answer about another is an error, since what
+    /// the source says of it is not nothing.
+    fn candidates(&self, reads: &[LookupRead]) -> QueryResult<(Vec<Candidate<'_>>, usize)> {
         let mut candidates = Vec::new();
         let mut not_made = 0;
-        for read in reads {
+        for (read_at, read) in reads.iter().enumerate() {
             let before = candidates.len();
+            let wanted: Vec<&str> = read.predicates.iter().map(|p| &**p).collect();
             let mut supplied_any = false;
-            for mapping in &self.mappings.each {
-                let supplied = read.predicates.iter().filter(|p| mapping.supplies(p));
-                let predicates: Vec<Arc<str>> = supplied.cloned().collect();
-                if predicates.is_empty() {
-                    continue;
-                }
-                supplied_any = true;
-                if let Some(values) = mapping.values_for(&read.subject) {
+            let mut only_within = false;
+            for (place, mapping) in self.mappings.each.iter().enumerate() {
+                only_within |= mapping.holds_only_within(&read.subject, &wanted);
+                let supplied = mapping.predicates();
+                let of_mapping = |p: &&Arc<str>| supplied.contains(&&***p);
+                supplied_any |= read.predicates.iter().any(|p| of_mapping(&p));
+                let predicates = read.predicates.iter().chain(&read.nested);
+                let predicates: Vec<Arc<str>> = predicates.filter(of_mapping).cloned().collect();
+                for (subject, values) in mapping.asks_for(&read.subject, &wanted) {
                     candidates.push(Candidate {
+                        place,
                         mapping,
-                        subject: Arc::clone(&read.subject),
+                        subject: subject.into(),
+                        read: read_at,
                         values,
-                        predicates,
+                        predicates: predicates.clone(),
                     });
                 }
             }
-            not_made += usize::from(supplied_any && candidates.len() == before);
+            if candidates.len() == before {
+                if only_within {
+                    return Err(QueryError::InvalidQuery(format!(
+                        "graph source '{}' describes a subject that the query asks about only \
+                         inside its answer about another. Lead to it from that one in the same \
+                         GRAPH block",
+                        self.id
+                    )));
+                }
+                not_made += usize::from(supplied_any);
+            }
         }
-        (candidates, not_made)
+        Ok((candidates, not_made))
     }
 
     /// Those of `candidates` whose subject the caller may ask about, with the
@@ -668,10 +824,8 @@ impl ApiSource {
                 // An empty branch would ask for the account at any branch.
                 if !candidate.mapping.is_misdirected(&values) {
                     allowed.push(Candidate {
-                        mapping: candidate.mapping,
-                        subject: Arc::clone(&candidate.subject),
                         values,
-                        predicates: candidate.predicates.clone(),
+                        ..candidate.clone()
                     });
                 }
             }
@@ -1020,15 +1174,19 @@ fn asks_of(candidates: Vec<Candidate<'_>>) -> Vec<Ask<'_>> {
         let key = (candidate.mapping.name(), candidate.values.clone());
         let place = *places.entry(key).or_insert_with(|| {
             asks.push(Ask {
+                place: candidate.place,
                 mapping: candidate.mapping,
                 values: candidate.values,
-                subjects: Vec::new(),
+                subjects: BTreeMap::new(),
                 predicates: Vec::new(),
             });
             asks.len() - 1
         });
         let ask = &mut asks[place];
-        ask.subjects.push(candidate.subject);
+        ask.subjects
+            .entry(candidate.subject)
+            .or_default()
+            .push(candidate.read);
         for predicate in candidate.predicates {
             if !ask.predicates.contains(&predicate) {
                 ask.predicates.push(predicate);

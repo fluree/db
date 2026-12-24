@@ -13,8 +13,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use fluree_db_r2rml::mapping::{
-    push_template_escaped, template_parts, ConstantValue, IriEscape, ObjectMap, PredicateMap,
-    PredicateObjectMap, SubjectMap, TemplatePart, TermType, TriplesMap,
+    push_template_escaped, template_parts, ConstantValue, EdgeTo, IriEscape, IriForm, NodeKind,
+    ObjectMap, PredicateMap, PredicateObjectMap, SubjectMap, TemplatePart, TermType, TriplesMap,
 };
 use fluree_db_r2rml::materialize::TemplateReverser;
 use fluree_vocab::{rdf, xsd};
@@ -70,6 +70,8 @@ pub struct ApiMapping {
     /// Where a response says that the request failed.
     pub(crate) failure: Vec<Path>,
     pub(crate) root: Node,
+    /// The root's kind first, then those nested in it.
+    kinds: Vec<NodeKind>,
     triples_maps: Vec<TriplesMap>,
 }
 
@@ -78,6 +80,10 @@ pub struct ApiMapping {
 pub(crate) struct Node {
     /// Its place in the mapping.
     pub at: String,
+    /// Its place among the mapping's kinds of node.
+    pub kind: usize,
+    /// How its IRI is made.
+    pub iri: SubjectMap,
     /// From the object of the node around it, or the whole response.
     pub from: Path,
     pub table: String,
@@ -203,6 +209,19 @@ pub(crate) enum Convert {
     },
 }
 
+impl Convert {
+    /// The terms it gives, if they are written out: those of a `@map`.
+    fn iris(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Codes { codes, default } => {
+                let terms = codes.iter().map(|(_, term)| term.clone());
+                Some(terms.chain(default.clone().flatten()).collect())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What makes a node's IRI.
 #[derive(Debug, Clone)]
 enum Id {
@@ -214,6 +233,14 @@ enum Id {
 }
 
 impl Id {
+    fn form(&self) -> IriForm {
+        match self {
+            Self::Constant(iri) => IriForm::OneOf(vec![iri.clone()]),
+            Self::Template(template) => IriForm::Template(template.clone(), IRI_ESCAPE),
+            Self::Column(_) => IriForm::Any,
+        }
+    }
+
     fn subject_map(&self) -> SubjectMap {
         match self {
             Self::Constant(iri) => SubjectMap::constant(iri),
@@ -295,13 +322,16 @@ impl ApiMapping {
             triples_maps: Vec::new(),
             map_iris: 0,
             node_inputs: BTreeSet::new(),
+            kinds: Vec::new(),
         };
         let root = compiler.node(node, "node", "", None)?;
         let Compiler {
             triples_maps,
             node_inputs,
+            mut kinds,
             ..
         } = compiler;
+        mark_askable(&root, &mut kinds);
         let subject_iri: Vec<&str> = root
             .columns
             .iter()
@@ -318,6 +348,7 @@ impl ApiMapping {
             request,
             failure,
             root,
+            kinds,
             triples_maps,
         })
     }
@@ -334,6 +365,12 @@ impl ApiMapping {
     /// Every value the request needs, in the order it uses them.
     pub fn inputs(&self) -> &[Input] {
         &self.inputs
+    }
+
+    /// The kinds of node its answers hold: the node a request is about, then
+    /// those nested in it.
+    pub fn kinds(&self) -> &[NodeKind] {
+        &self.kinds
     }
 
     /// The triples the response holds, over the tables
@@ -371,6 +408,47 @@ impl ApiMapping {
 
     pub fn render_request(&self, values: &Values) -> Result<RenderedRequest> {
         self.request.render(values)
+    }
+}
+
+/// The IRIs that a property's values can be; `None` for literals. `codes` are
+/// those of a `@map`, whose terms are written out.
+fn reference_form(object_map: &ObjectMap, codes: Option<Vec<String>>) -> Option<IriForm> {
+    match object_map {
+        ObjectMap::Constant {
+            value: ConstantValue::Iri(iri),
+        } => Some(IriForm::OneOf(vec![iri.clone()])),
+        ObjectMap::Template {
+            template,
+            term_type: TermType::Iri,
+            ..
+        } => Some(IriForm::Template(template.clone(), IRI_ESCAPE)),
+        ObjectMap::Column {
+            term_type: TermType::Iri,
+            ..
+        } => Some(codes.map_or(IriForm::Any, IriForm::OneOf)),
+        _ => None,
+    }
+}
+
+/// Mark the kinds whose nodes a request can be made for: the root, and a nested
+/// one whose IRI holds every input that the root's does. The root's IRI is then
+/// made from the nested one's.
+fn mark_askable(root: &Node, kinds: &mut [NodeKind]) {
+    let by_input = |column: &&Column| matches!(column.source, Source::Input(_));
+    let keys: Vec<&Column> = root.columns.iter().filter(|column| column.key).collect();
+    let known = keys.iter().all(by_input);
+    for (place, kind) in kinds.iter_mut().enumerate() {
+        let holds_every_input = match &kind.iri {
+            IriForm::Template(template, _) => TemplateReverser::new(template, IRI_ESCAPE)
+                .is_some_and(|reverser| {
+                    keys.iter()
+                        .all(|key| reverser.columns().any(|column| column == key.name))
+                }),
+            IriForm::OneOf(_) => keys.is_empty(),
+            IriForm::Any => false,
+        };
+        kind.askable = place == root.kind || (known && holds_every_input);
     }
 }
 
@@ -479,6 +557,7 @@ struct Compiler<'a> {
     map_iris: usize,
     /// The inputs the node reads, in an `@id` or a value.
     node_inputs: BTreeSet<String>,
+    kinds: Vec<NodeKind>,
 }
 
 /// The node around the one being compiled.
@@ -548,6 +627,16 @@ impl Compiler<'_> {
         if let Some(types) = json.get("@type") {
             map.subject_map.classes = classes(types, self.context, &format!("{at} > @type"))?;
         }
+        let kind = self.kinds.len();
+        self.kinds.push(NodeKind {
+            iri: id.form(),
+            predicates: Vec::new(),
+            edges: Vec::new(),
+            askable: false,
+        });
+        if !map.subject_map.classes.is_empty() {
+            self.kinds[kind].predicates.push(rdf::TYPE.to_owned());
+        }
         // Its place among the maps, ahead of those of what it holds.
         let place = self.triples_maps.len();
         let mut lists = Vec::new();
@@ -571,6 +660,7 @@ impl Compiler<'_> {
                     "the node has this property twice",
                 ));
             }
+            self.kinds[kind].predicates.push(predicate.clone());
             let label = join_label(label, key);
             let with_object = |map: TriplesMap, object_map| {
                 map.with_predicate_object(PredicateObjectMap {
@@ -578,7 +668,24 @@ impl Compiler<'_> {
                     object_map,
                 })
             };
-            match self.property(value, &at, &label, &mut columns)? {
+            let property = self.property(value, &at, &label, &mut columns)?;
+            let to = match &property {
+                Property::Value(object_map, column) => {
+                    let field = column.as_ref().map(|column| &column.source);
+                    let codes = field.and_then(|source| match source {
+                        Source::Field(field) => field.convert.iris(),
+                        _ => None,
+                    });
+                    reference_form(object_map, codes).map(EdgeTo::Reference)
+                }
+                Property::List(object_map, field) => {
+                    reference_form(object_map, field.convert.iris()).map(EdgeTo::Reference)
+                }
+                Property::Node => Some(EdgeTo::Node(self.kinds.len())),
+            };
+            let edge = to.map(|to| (predicate.clone(), to));
+            self.kinds[kind].edges.extend(edge);
+            match property {
                 Property::Value(object_map, column) => {
                     columns.extend(column);
                     map = with_object(map, object_map);
@@ -612,6 +719,8 @@ impl Compiler<'_> {
         self.triples_maps.insert(place, map);
         let node = Node {
             at: at.to_owned(),
+            kind,
+            iri: id.subject_map(),
             from,
             table,
             columns,

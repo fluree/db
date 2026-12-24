@@ -12,6 +12,7 @@ use crate::context::is_absolute_iri;
 use crate::error::{HttpSourceError, Result, Withheld};
 use crate::json::Json;
 use crate::literal::typed;
+use crate::lookup::made_iri;
 use crate::path::{Hit, Path};
 use crate::request::Values;
 use crate::template::{Part, Template};
@@ -78,25 +79,31 @@ impl ApiMapping {
     /// Read `response` into a table for each node, and for each property that
     /// takes many values. `values` are those its request was made with.
     pub fn read_response(&self, response: &Json, values: &Values) -> Result<Vec<Table>> {
-        self.read(response, values, None, None)
+        let parts = self.read(response, values, None, None, &mut Guard::default())?;
+        Ok(parts.into_iter().next().unwrap_or_default())
     }
 
     /// [`Self::read_response`] for a query, which asked about `subjects` and
     /// reads `predicates` of them. Nothing else is read or checked: a fault in a
     /// property the query does not read is no fault of the query's.
     ///
+    /// Each subject comes with its place among the parts returned, so that what
+    /// the response says inside one can be told from what it says inside another.
+    ///
     /// A root node that is none of `subjects` is left out, with what is nested
     /// in it. The API may list more than was asked for, and only the subjects
-    /// have been checked against what the caller may see.
+    /// have been checked against what the caller may see. `guard` says which
+    /// nested nodes need a check of their own.
     pub fn read_answer(
         &self,
         response: &Json,
         values: &Values,
         predicates: &[&str],
-        subjects: &HashSet<&str>,
-    ) -> Result<Vec<Table>> {
+        subjects: &HashMap<&str, usize>,
+        guard: &mut Guard,
+    ) -> Result<Vec<Vec<Table>>> {
         let wanted = self.columns_for(predicates);
-        self.read(response, values, Some(&wanted), Some(subjects))
+        self.read(response, values, Some(&wanted), Some(subjects), guard)
     }
 
     fn read(
@@ -104,8 +111,9 @@ impl ApiMapping {
         response: &Json,
         values: &Values,
         wanted: Wanted<'_>,
-        subjects: Option<&HashSet<&str>>,
-    ) -> Result<Vec<Table>> {
+        subjects: Option<&HashMap<&str, usize>>,
+        guard: &mut Guard,
+    ) -> Result<Vec<Vec<Table>>> {
         for path in &self.failure {
             let reported = path.find(response, "$")?.into_iter().find_map(|hit| {
                 let report = hit.value.filter(|report| !says_nothing(report))?;
@@ -120,6 +128,8 @@ impl ApiMapping {
         }
         let mut tables = Vec::new();
         add_tables(&self.root, &mut tables);
+        let last = subjects.and_then(|subjects| subjects.values().max());
+        let mut parts = vec![tables; last.map_or(1, |last| last + 1)];
         let hits = self.root.from.find(response, "$")?;
         if let Some(missing) = hits.iter().find(|hit| hit.value.is_none()) {
             return Err(HttpSourceError::response(
@@ -129,11 +139,13 @@ impl ApiMapping {
         }
         for hit in hits {
             check_builds(&self.root, &hit)?;
+            let mut part = 0;
             if let Some(subjects) = subjects {
                 let subject = root_keys(&self.root, &hit, values)?;
-                let subject = subject.and_then(|keys| self.subject_of(&keys));
-                if !subject.is_some_and(|subject| subjects.contains(&*subject)) {
-                    continue;
+                let subject = subject.and_then(|keys| made_iri(&self.root.iri, &keys));
+                match subject.and_then(|subject| subjects.get(&*subject)) {
+                    Some(place) => part = *place,
+                    None => continue,
                 }
             }
             read_node(
@@ -142,10 +154,11 @@ impl ApiMapping {
                 &HashMap::new(),
                 values,
                 wanted,
-                &mut tables,
+                guard,
+                &mut parts[part],
             )?;
         }
-        Ok(tables)
+        Ok(parts)
     }
 
     /// The triples in tables that [`Self::read_response`] returned, as
@@ -166,6 +179,20 @@ impl ApiMapping {
         collector.lines.retain(|line| seen.insert(line.clone()));
         Ok(collector.lines)
     }
+}
+
+/// Nested nodes that are subjects themselves, such as a payee within another.
+/// The check of the node they are in does not cover them: an answer about one
+/// payee would show the caller another that the ledger hides from them.
+#[derive(Debug, Default)]
+pub struct Guard {
+    /// The kinds, by their place in [`ApiMapping::kinds`], that need a check.
+    pub kinds: HashSet<usize>,
+    /// Those the caller may not ask about. They are left out, with what is nested
+    /// in them and the edge to them.
+    pub hidden: HashSet<String>,
+    /// Those that were read.
+    pub met: HashSet<String>,
 }
 
 /// Whether an API writes `json` where it has no failure to report.
@@ -258,6 +285,7 @@ fn read_node(
     around: &HashMap<&str, String>,
     values: &Values,
     wanted: Wanted<'_>,
+    guard: &mut Guard,
     tables: &mut Vec<Table>,
 ) -> Result<()> {
     let reads = |table: &str, column: &str| wanted.is_none_or(|w| w.contains(&(table, column)));
@@ -286,6 +314,15 @@ fn read_node(
         }
         row.push(cell);
     }
+    if guard.kinds.contains(&node.kind) {
+        let keys = keys.iter().map(|(k, v)| ((*k).to_owned(), Some(v.clone())));
+        if let Some(iri) = made_iri(&node.iri, &keys.collect()) {
+            if guard.hidden.contains(&iri) {
+                return Ok(());
+            }
+            guard.met.insert(iri);
+        }
+    }
     let key_cells: Vec<Option<String>> = node
         .columns
         .iter()
@@ -308,7 +345,7 @@ fn read_node(
             if !child.from.is_root() {
                 check_builds(child, &hit)?;
             }
-            read_node(child, &hit, &keys, values, wanted, tables)?;
+            read_node(child, &hit, &keys, values, wanted, guard, tables)?;
         }
     }
     Ok(())

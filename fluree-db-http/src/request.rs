@@ -78,6 +78,10 @@ impl Values {
         self.0.contains_key(name)
     }
 
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
     /// Whether it has no value for `name`, or an empty one.
     pub fn is_blank(&self, name: &str) -> bool {
         self.0.get(name).is_none_or(String::is_empty)

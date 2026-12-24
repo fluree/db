@@ -41,14 +41,14 @@ request: there is no subject to ask about yet. Try a mapping first with
 Several mappings can share a connection. Each property of a node must come from
 one of them, so a query always knows which request to make.
 
-### What a mapping can use today
+### What a mapping can use
 
-| Works in queries | Checked by `fluree api test`, but not yet accepted here |
-|---|---|
-| A `get`, or a `post` that only reads | |
-| Inputs from the subject's IRI, and from its properties in the ledger | |
-| [`{session.…}` values](#values-from-the-callers-session), `{new.uuid}` and `{new.now}` | |
-| One node, or a list of them, with properties of one value or many | A node nested in another |
+- A `get`, or a `post` that only reads.
+- Inputs from the subject's IRI, from its properties in the ledger, and from
+  [the caller's session](#values-from-the-callers-session), and `{new.uuid}` and
+  `{new.now}`.
+- One node, or [a list](#lists) of them, with properties of one value or many, and
+  [nodes nested in it](#nested-nodes).
 
 ### Lists
 
@@ -84,6 +84,45 @@ mapping takes the account from the ledger, and reads a node for each element:
   makes no request.
 - The response has to hold the whole list. Of one that comes in pages, only the
   first page is read.
+
+### Nested nodes
+
+An answer about a payee can hold its payment methods, and each of those its bank.
+A mapping reads them as nodes of their own:
+
+```json
+"node": {
+  "@id": "https://example.org/payee/{payeeId}",
+  "ex:status": "$.status",
+  "ex:method": {
+    "@from": "$.methods[*]",
+    "@id": "https://example.org/payee/{payeeId}/method/{$.id}",
+    "ex:dailyLimit": { "@value": "$.limit", "@type": "xsd:decimal" },
+    "ex:bank": {
+      "@from": "$.bank",
+      "@id": "https://example.org/bank/{$.id}",
+      "ex:bankName": "$.name"
+    }
+  }
+}
+```
+
+A query follows the properties to them in one block, for one request a payee:
+
+```sparql
+GRAPH <payee-api:main> { ?payee ex:method ?m . ?m ex:dailyLimit ?limit ; ex:bank/ex:bankName ?bank }
+```
+
+- **Only `?payee` has to be found first.** `?m` comes with the answer about it.
+  That holds where the property that leads to `?m` is in the same group as what is
+  read of `?m`, or in one around it. Two `OPTIONAL`s side by side do not see each
+  other.
+- **A method can be asked about by its own IRI**, since that IRI holds the
+  payee's key. Fluree makes the request about the payee, and checks the payee.
+- **A bank cannot.** No request could be about `bank/7`, so a query that has only
+  its IRI is an error, and not an empty answer.
+- **Two payees' answers may not agree on their bank.** What a query reads of a bank
+  is what the answer about that row's payee says.
 
 ### Credentials
 
@@ -134,9 +173,9 @@ Whoever can register a source decides where they are sent.
 ## Subjects must be found first
 
 A block runs only when every subject it reads is bound, on every row. Otherwise
-the query is refused before any request is made, and the error says why. The one
-thing a query cannot tell in advance is a `BIND` that fails on some rows: that is
-an error when such a row is reached, after requests for the rows before it.
+the query is refused before any request is made, and the error says why. What a
+query cannot tell in advance is a `BIND` that fails on some rows: that is an error
+when such a row is reached, after requests for the rows before it.
 
 ```text
 graph source 'payee-api:main' answers only about subjects the query has already
@@ -148,7 +187,10 @@ found, and nothing binds ?payee. Bind it with a pattern over a ledger, or with V
 | Bound by a pattern, a `VALUES` or a `BIND`, before or after the block | Runs |
 | Bound on some rows only: by an `OPTIONAL`, one branch of a `UNION`, or a `VALUES` with `UNDEF` | Refused. Move the block into the `OPTIONAL` or the branch. |
 | Bound only outside a `MINUS` or a sub-`SELECT` that holds the block | Refused. SPARQL evaluates these on their own, so repeat the pattern that binds it inside. |
-| Bound by another property in the same block | Refused. Read it in one `GRAPH` block, and use it in a second. |
+| Reached from another subject in the block, and [nested in its answer](#nested-nodes) | Runs, with no request of its own |
+| Reached the same way, but in an `OPTIONAL` or a branch beside the one that reads it | Refused. Read both in one group. |
+| Reached the same way, but described by another request, such as a payee's `ex:agent` that is a payee | Refused. Read it in one `GRAPH` block, and use it in a second. |
+| One that is only ever nested in another, such as a bank, with nothing in the block that leads to it | Refused. If only the IRI shows it, as in `?x ?p ?o`, that is known when the row is reached, after requests for the rows before it. |
 | An IRI that the mapping's `@id` does not make | No match, and no request |
 | An IRI whose key is empty, or would put a `.` or `..` in the request's path | No match, and no request, which would ask about something else |
 
@@ -219,6 +261,13 @@ every mapping has a [`subject`](api-mapping.md#subject):
   not exist.
 - **`"any"`**. The API decides. Use it only when every caller of the query may
   see everything the credential can.
+
+The check of a payee covers what its answer holds, such as its methods and their
+banks. **A nested node that could be asked about itself is checked itself.** When
+a payee's `ex:partner` is a payee too, the caller sees it, and that it is the
+partner, only if it passes the shape as well. This is for nodes that the mapping
+reads something of. One it only points at, as in `{ "@id": "…/payee/{$.agent}" }`,
+is a value of the payee like any other.
 
 The check reads the ledger the source names, never one the query adds. It reads
 the ledger as it is now, even when the query reads an earlier time. **Anyone who

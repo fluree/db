@@ -676,6 +676,37 @@ async fn a_block_that_other_patterns_wait_for_answers_as_a_ledger_does() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// Whether `query` has the same rows over the two sources, the first of them the
+/// API. Leaves the calls it made to be looked at.
+async fn same(
+    world: &World,
+    from: &str,
+    [api, twin]: [&str; 2],
+    query: &str,
+    ordered: bool,
+) -> Result<usize, String> {
+    let want = run(&world.fluree, &sparql(from, twin, query)).await;
+    let mut want = want.map_err(|e| format!("over a ledger: {e}"))?;
+    world.asked();
+    let got = run(&world.fluree, &sparql(from, api, query)).await;
+    let mut got = got.map_err(|e| e.to_string())?;
+    if !ordered {
+        want.sort();
+        got.sort();
+    }
+    if want == got {
+        return Ok(got.len());
+    }
+    let show = |rows: &[String]| rows[..rows.len().min(3)].join("\n    ");
+    Err(format!(
+        "{} rows, a ledger gives {}\n  got {}\n  want {}",
+        got.len(),
+        want.len(),
+        show(&got),
+        show(&want)
+    ))
+}
+
 /// Every shape, over one ledger and over two, answers as the ledger holding the
 /// API's triples does, and asks about each payee once at each path it needs.
 #[tokio::test(flavor = "multi_thread")]
@@ -688,31 +719,10 @@ async fn every_shape_answers_as_a_ledger_does() {
         "FROM <payments:main> FROM <more:main>",
     ] {
         for shape in shapes() {
-            let twin = sparql(from, "payee-twin:main", &shape.query);
-            let mut want = run(&world.fluree, &twin).await.expect(shape.name);
-            world.asked();
-            let api = sparql(from, "payee-api:main", &shape.query);
-            let mut got = match run(&world.fluree, &api).await {
-                Ok(rows) => rows,
-                Err(e) => {
-                    failures.push(format!("{} ({from}): {e}", shape.name));
-                    continue;
-                }
-            };
-            if !shape.ordered {
-                want.sort();
-                got.sort();
-            }
-            if want != got {
-                let show = |rows: &[String]| rows[..rows.len().min(3)].join("\n    ");
-                failures.push(format!(
-                    "{} ({from}): {} rows, a ledger gives {}\n  got {}\n  want {}",
-                    shape.name,
-                    got.len(),
-                    want.len(),
-                    show(&got),
-                    show(&want)
-                ));
+            let sources = ["payee-api:main", "payee-twin:main"];
+            if let Err(why) = same(&world, from, sources, &shape.query, shape.ordered).await {
+                failures.push(format!("{} ({from}): {why}", shape.name));
+                continue;
             }
             let asked = world.asked();
             let mut expected: Vec<String> = shape
@@ -813,7 +823,7 @@ async fn a_block_that_may_miss_its_subjects_is_refused_first() {
         (
             "a subject the block itself would find",
             format!("{LOCAL} G{{ ?payee ex:bank ?bank . ?bank ex:bankName ?name }}"),
-            "nothing binds ?bank",
+            "Use it in a second GRAPH block",
         ),
         (
             "a sub-select inside",
@@ -2155,4 +2165,372 @@ async fn a_list_shows_only_the_subjects_the_caller_may_ask_about() {
     assert_eq!(world.asked().len(), 3, "one request a query");
     assert_eq!(ask(&[2], Some(2)).await, 0);
     assert_eq!(world.asked(), [""; 0]);
+}
+
+/// Payees with their payment methods, and each method with its bank. A method's
+/// IRI names its payee, and a bank's does not. The partner is a payee itself.
+const PEOPLE: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "https://example.org/pay#", "xsd": "http://www.w3.org/2001/XMLSchema#"},
+  "subject": SUBJECT,
+  "request": {"get": "/people/{payeeId}"},
+  "node": {
+    "@id": "https://example.org/payee/{payeeId}",
+    "@type": "ex:Payee",
+    "ex:status": "$.status",
+    "ex:agent": {"@id": "https://example.org/payee/{$.agent}"},
+    "ex:method": {
+      "@from": "$.methods[*]",
+      "@id": "https://example.org/payee/{payeeId}/method/{$.no}",
+      "@type": "ex:Method",
+      "ex:kind": "$.kind",
+      "ex:cap": {"@value": "$.cap", "@type": "xsd:integer"},
+      "ex:via": {
+        "@from": "$.bank",
+        "@id": "https://example.org/bank/{$.code}",
+        "ex:bankName": "$.name",
+        "ex:rank": {"@value": "$.rank", "@type": "xsd:integer"}
+      }
+    },
+    "ex:partner": {
+      "@from": "$.partner",
+      "@id": "https://example.org/payee/{$.id}",
+      "ex:nick": "$.nick"
+    }
+  }
+}"#;
+
+const BANK: &str = "https://example.org/bank/";
+
+/// How many payees the ledger knows. The API has nothing on the fifth.
+const PEOPLE_COUNT: usize = 9;
+
+fn methods(id: usize) -> usize {
+    id % 4
+}
+
+fn person(id: usize) -> Option<String> {
+    if !(1..=PEOPLE_COUNT).contains(&id) || id == 5 {
+        return None;
+    }
+    let methods = (0..methods(id)).map(|no| {
+        let cap = if no == 2 {
+            Value::Null
+        } else {
+            json!(id * 100 + no)
+        };
+        let code = (id + no) % 3;
+        // Whoever is asked about names the bank alike, and ranks it their own way.
+        let bank = json!({"code": code, "name": format!("Bank {code}"), "rank": id});
+        json!({"no": no, "kind": (["ACH", "WIRE"][no % 2]), "cap": cap, "bank": bank})
+    });
+    let partner = id % PEOPLE_COUNT + 1;
+    let body = json!({
+        "status": (["ACTIVE", "CLOSED"][id % 2]),
+        "agent": id % 4 + 1,
+        "methods": methods.collect::<Vec<_>>(),
+        "partner": (!id.is_multiple_of(3)).then(|| json!({"id": partner, "nick": format!("nick{partner}")})),
+    });
+    Some(body.to_string())
+}
+
+/// `payments:main` as in [`world`], in which a payee also names a method, a bank
+/// and a payee; the source `people`; and what it says in `people-twin:main`.
+async fn people() -> World {
+    let calls = Calls::default();
+    let server = MockServer::start().await;
+    let seen = Arc::clone(&calls);
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let path = request.url.path().to_owned();
+            let id = path.strip_prefix("/people/").and_then(|id| id.parse().ok());
+            seen.lock().unwrap().push((path, Instant::now()));
+            match id.and_then(person) {
+                Some(body) => ResponseTemplate::new(200).set_body_string(body),
+                None => ResponseTemplate::new(404),
+            }
+        })
+        .mount(&server)
+        .await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ids = 1..=PEOPLE_COUNT;
+    let links: String = ids
+        .clone()
+        .map(|id| {
+            format!(
+                "<{PAYEE}{id}> <{PAY}prefers> <{PAYEE}{id}/method/1> ; \
+                 <{PAY}banksAt> <{BANK}{}> ; <{PAY}knows> <{PAYEE}{}> .\n",
+                id % 3,
+                (id * 2) % PEOPLE_COUNT + 1
+            )
+        })
+        .collect();
+    let known = local(ids.clone(), "n") + &links;
+    insert(&fluree, "payments:main", &known).await;
+    let other = "<http://zzz.org/a> <http://yyy.org/b> <http://xxx.org/c> .\n";
+    let more = format!("{other}{}{links}", local(1..=4, "more"));
+    insert(&fluree, "more:main", &more).await;
+
+    let mapping = ApiMapping::compile("people", &with_subject(PEOPLE, "\"any\"")).unwrap();
+    let mut twin = String::new();
+    for id in ids {
+        let Some(text) = person(id) else { continue };
+        let values = mapping.values_for(&format!("{PAYEE}{id}")).unwrap();
+        let response = Json::parse(&text).unwrap();
+        let tables = mapping.read_response(&response, &values).unwrap();
+        for triple in mapping.triples(&tables).unwrap() {
+            twin += &format!("{triple}\n");
+        }
+    }
+    insert(&fluree, "people-twin:main", &twin).await;
+    let world = World {
+        fluree,
+        calls,
+        server,
+    };
+    let mapping = with_subject(PEOPLE, r#"{"@type": "ex:Payee"}"#);
+    let config = world.source("people", &[("people", &mapping)]);
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    world
+}
+
+/// The calls that ask once about each payee of `ids`.
+fn people_asked(ids: impl IntoIterator<Item = usize>) -> Vec<String> {
+    ids.into_iter().map(|id| format!("/people/{id}")).collect()
+}
+
+/// What an answer holds inside the subject asked about is read with it, wherever
+/// the block follows the way there, and costs no request of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_nodes_answer_as_a_ledger_does() {
+    let world = people().await;
+    let mut failures = Vec::new();
+    for body in [
+        "G{ ?payee ex:method ?m . ?m ex:cap ?c }",
+        "G{ ?m ex:cap ?c . ?payee ex:method ?m }",
+        "G{ ?payee ex:status ?s ; ex:method ?m . ?m ex:kind ?k ; ex:cap ?c }",
+        "OPTIONAL { G{ ?payee ex:method ?m . ?m ex:cap ?c } }",
+        "G{ ?payee ex:status ?s OPTIONAL { ?payee ex:method ?m . ?m ex:cap ?c } }",
+        "G{ ?payee ex:method ?m OPTIONAL { ?m ex:cap ?c } }",
+        "OPTIONAL { G{ ?payee ex:method ?m OPTIONAL { ?m ex:cap ?c } } FILTER(BOUND(?m)) }",
+        "G{ ?payee ex:method ?m . ?m ex:via ?b . ?b ex:bankName ?bn }",
+        "G{ ?payee ex:method/ex:via/ex:bankName ?bn }",
+        "G{ ?payee ex:method ?m OPTIONAL { ?m ex:via ?b OPTIONAL { ?b ex:bankName ?bn } } }",
+        "G{ ?m ^ex:method ?payee ; ex:cap ?c }",
+        "G{ ?payee ex:method ?m . ?m ?p ?o }",
+        "G{ ?payee ?e ?m . ?m ex:cap ?c }",
+        "G{ ?payee ex:method ?m . ?m a ex:Method }",
+        "G{ ?payee ex:method ?m . ?m ex:kind \"WIRE\" }",
+        "G{ ?payee ex:method ?m . ?m ex:cap ?c FILTER(?c > 300) }",
+        "G{ ?payee ex:status ?s FILTER EXISTS { ?payee ex:method ?m . ?m ex:kind \"WIRE\" } }",
+        "G{ ?payee ex:method ?m FILTER NOT EXISTS { ?m ex:cap ?c } }",
+        "G{ ?payee ex:method ?m MINUS { ?m ex:kind \"WIRE\" } }",
+        "G{ ?payee ex:method ?m { ?m ex:kind ?x } UNION { ?m ex:cap ?x } }",
+        "G{ { ?payee ex:method ?m . ?m ex:kind ?x } UNION { ?payee ex:status ?x } }",
+        "G{ ?payee ex:method ?m . ?m ex:kind \"ACH\" . ?payee ex:method ?w . ?w ex:kind \"WIRE\" }",
+        "G{ ?payee ex:partner ?q . ?q ex:nick ?k }",
+        "G{ ?payee ex:partner ?q OPTIONAL { ?q ex:nick ?k } }",
+        "G{ ?payee ex:method ?m . ?m ex:via <BANK/1> . <BANK/1> ex:bankName ?bn }",
+        "FILTER NOT EXISTS { G{ ?payee ex:method ?m . ?m ex:kind \"WIRE\" } }",
+        "FILTER EXISTS { G{ ?payee ex:method ?m . ?m ex:via ?b . ?b ex:bankName \"Bank 1\" } }",
+        "?payee ex:banksAt ?b . G{ ?payee ex:method ?m . ?m ex:via ?b . ?b ex:bankName ?bn }",
+        "?payee ex:prefers ?m . G{ ?payee ex:method ?m . ?m ex:cap ?c }",
+        "?payee ex:floor ?f . G{ ?payee ex:method ?m . ?m ex:cap ?c } FILTER(?c > ?f)",
+        // Asked about by its own IRI, which names the payee it is in.
+        "?payee ex:prefers ?m . G{ ?m ex:cap ?c }",
+        "?payee ex:prefers ?m OPTIONAL { G{ ?m ex:kind ?k ; ex:via ?b . ?b ex:bankName ?bn } }",
+        // A second block, for what another answer describes.
+        "G{ ?payee ex:method ?m } G{ ?m ex:cap ?c }",
+        // More than the subject is asked about, and each once.
+        "?payee ex:knows ?o . G{ ?payee ex:status ?s . ?o ex:method ?m . ?m ex:cap ?c }",
+        "G{ ?payee ex:agent ?a } G{ ?a ex:method ?m . ?m ex:cap ?c }",
+        "G{ ?payee ex:partner ?q } G{ ?q ex:status ?s }",
+    ] {
+        let body = body.replace("<BANK/", &format!("<{BANK}"));
+        for (from, select) in [
+            ("FROM <payments:main>", "*"),
+            ("FROM <payments:main> FROM <more:main>", "*"),
+            ("FROM <payments:main>", "(COUNT(*) AS ?count)"),
+        ] {
+            let query = format!("SELECT {select} WHERE {{ {LOCAL} {body} }}");
+            let sources = ["people:main", "people-twin:main"];
+            match same(&world, from, sources, &query, false).await {
+                Err(why) => failures.push(format!("{body} ({from}): {why}")),
+                Ok(0) => failures.push(format!("{body}: no rows, which shows nothing")),
+                Ok(_) => {}
+            }
+            let asked = world.asked();
+            if asked != people_asked(1..=PEOPLE_COUNT) {
+                failures.push(format!("{body} ({from}): asked {asked:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Two answers can hold one node and not agree on it. What a query reads of it is
+/// what the answer about its own subject says, whichever others it asks about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_in_two_answers_is_read_from_the_one_that_leads_to_it() {
+    let world = people().await;
+    let ask = |first: &str, rest: &str| {
+        let query = format!(
+            "SELECT ?payee ?m ?b ?r WHERE {{ {first} {LOCAL} \
+             G{{ ?payee ex:method ?m . ?m ex:via ?b . ?b ex:rank ?r }} {rest} }}"
+        );
+        sparql("FROM <payments:main>", "people:main", &query)
+    };
+    let mut together = run(&world.fluree, &ask("", "")).await.unwrap();
+    assert_eq!(world.asked(), people_asked(1..=PEOPLE_COUNT));
+    let mut alone = Vec::new();
+    for id in 1..=PEOPLE_COUNT {
+        let rows = run(&world.fluree, &ask(&payees(&[id]), "")).await.unwrap();
+        let expected = if id == 5 { 0 } else { methods(id) };
+        assert_eq!(rows.len(), expected, "one rank for each method of {id}");
+        for row in &rows {
+            let row: Value = serde_json::from_str(row).unwrap();
+            assert_eq!(row["r"]["value"], id.to_string(), "{row}");
+        }
+        alone.extend(rows);
+    }
+    together.sort();
+    alone.sort();
+    assert_eq!(together, alone);
+    world.asked();
+    let limited = run(&world.fluree, &ask("", "FILTER(?r < 4)"))
+        .await
+        .unwrap();
+    assert_eq!(limited.len(), (1..4).map(methods).sum::<usize>());
+}
+
+/// The check of a payee covers what its answer holds, but for another payee: the
+/// caller sees that one only if they could have asked about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_subject_is_checked_as_one_asked_about() {
+    let world = people().await;
+    let ask = |ids: &[usize], hidden: Option<usize>, pattern: Value| {
+        let iris = ids.iter().map(|id| json!({"@id": format!("{PAYEE}{id}")}));
+        let policy = hidden.map(|id| {
+            json!({"policy": [{
+                "@id": "ex:deny",
+                "@type": "f:AccessPolicy",
+                "f:action": {"@id": "https://ns.flur.ee/db#view"},
+                "f:onSubject": [{"@id": format!("{PAYEE}{id}")}],
+                "f:allow": false,
+            }], "default-allow": true})
+        });
+        let query = json!({
+            "@context": {"ex": PAY},
+            "from": "payments:main",
+            "fromNamed": ["people:main"],
+            "select": ["?payee", "?x"],
+            "where": [
+                ["values", ["?payee", iris.collect::<Vec<_>>()]],
+                ["graph", "people:main", pattern]
+            ],
+            "opts": policy.unwrap_or_else(|| json!({})),
+        });
+        let fluree = world.fluree.clone();
+        async move {
+            let rows = fluree.query_from().jsonld(&query).execute_formatted().await;
+            let rows = rows.unwrap_or_else(|e| panic!("{e}\n{query}"));
+            let rows = rows.as_array().unwrap().iter();
+            let mut rows: Vec<String> = rows.map(ToString::to_string).collect();
+            rows.sort();
+            rows
+        }
+    };
+    let nick = || json!({"@id": "?payee", "ex:partner": {"@id": "?q", "ex:nick": "?x"}});
+    let edge = || json!({"@id": "?payee", "ex:partner": "?x"});
+    let row = |id: usize, x: &str| json!([format!("{PAYEE}{id}"), x]).to_string();
+    let both = [row(1, "nick2"), row(2, "nick3")];
+    assert_eq!(ask(&[1, 2], None, nick()).await, both);
+    // The payee is left out, and that the other has it for a partner.
+    assert_eq!(ask(&[1, 2], Some(3), nick()).await, both[..1]);
+    let edges = ask(&[1, 2], Some(3), edge()).await;
+    assert_eq!(edges, [row(1, &format!("{PAYEE}2"))]);
+    assert_eq!(world.asked().len(), 6, "a payee a query");
+    // An IRI that the answer says no more of is a value like any other, and so is
+    // a method, which is no payee.
+    let agent = json!({"@id": "?payee", "ex:agent": "?x"});
+    let agents = ask(&[2], Some(3), agent).await;
+    assert_eq!(agents, [row(2, &format!("{PAYEE}3"))]);
+    let kind = json!({"@id": "?payee", "ex:method": {"@id": "?m", "ex:kind": "?x"}});
+    assert_eq!(ask(&[1], Some(3), kind).await, [row(1, "ACH")]);
+    // Asked about by its method's IRI, a payee is checked all the same.
+    let cap = |id: usize| json!({"@id": format!("{PAYEE}{id}/method/0"), "ex:cap": "?x"});
+    world.asked();
+    assert_eq!(ask(&[1], Some(2), cap(3)).await.len(), 1);
+    assert_eq!(world.asked(), people_asked([3]));
+    assert_eq!(ask(&[1], Some(3), cap(3)).await, [""; 0]);
+    assert_eq!(world.asked(), [""; 0]);
+}
+
+/// A nested node that nothing leads to is refused before any request, with what
+/// to write instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_node_that_nothing_leads_to_is_refused() {
+    let world = people().await;
+    for (body, why) in [
+        (
+            "G{ ?payee ex:status ?s OPTIONAL { ?payee ex:method ?m } OPTIONAL { ?m ex:cap ?c } }",
+            "?m is bound in this block on some rows only. Read it in the same OPTIONAL",
+        ),
+        (
+            "G{ OPTIONAL { ?m ex:cap ?c } ?payee ex:method ?m }",
+            "?m is bound in this block on some rows only",
+        ),
+        (
+            "G{ ?payee ex:agent ?a . ?a ex:status ?s }",
+            "?a is a value of this block that another request describes. Use it in a second",
+        ),
+        (
+            "G{ ?payee ex:partner ?q . ?q ex:status ?s }",
+            "?q is a value of this block that another request describes",
+        ),
+        ("G{ ?m ex:cap ?c }", "nothing binds ?m"),
+        (
+            "?payee ex:banksAt ?b . G{ ?b ex:bankName ?bn }",
+            "gives <https://example.org/pay#bankName> only of a node inside its answer about \
+             another. Lead to it from that one in the same GRAPH block",
+        ),
+        (
+            "G{ ?payee ex:method ?m OPTIONAL { ?m ex:via ?b } OPTIONAL { ?b ex:bankName ?bn } }",
+            "Read both in one group",
+        ),
+    ] {
+        let query = format!("SELECT * WHERE {{ {LOCAL} {body} }}");
+        let query = sparql("FROM <payments:main>", "people:main", &query);
+        let error = refused(&world, body, &query).await;
+        assert!(error.contains(why), "{body}: {error}");
+    }
+    // Known only when it runs: a bank's IRI, where a payee's would do.
+    let query = "SELECT * WHERE { ?payee ex:banksAt ?b . G{ ?b ?p ?o } }";
+    let query = sparql("FROM <payments:main>", "people:main", query);
+    let error = refused(&world, "a bank's IRI", &query).await;
+    assert!(error.contains("only inside its answer"), "{error}");
+}
+
+/// A payee can be read whole, though another's answer says something of it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subject_that_others_hold_is_read_from_its_own_answer() {
+    let world = people().await;
+    let body = "G{ ?payee ?p ?o } FILTER(?p != ex:nick)";
+    let query = format!("SELECT * WHERE {{ {LOCAL} {body} }}");
+    let sources = ["people:main", "people-twin:main"];
+    let rows = same(&world, "FROM <payments:main>", sources, &query, false).await;
+    assert!(rows.as_ref().is_ok_and(|rows| *rows > 0), "{rows:?}");
+    assert_eq!(world.asked(), people_asked(1..=PEOPLE_COUNT));
+
+    let expand = |iri: String| json!({"@context": {"ex": PAY}, "from": "people:main", "select": {iri: ["*"]}});
+    let query = expand(format!("{PAYEE}3"));
+    let answer = world.fluree.query_from().jsonld(&query);
+    let answer = answer.execute_formatted().await.unwrap();
+    assert_eq!(answer[0]["ex:status"], "CLOSED", "{answer}");
+    assert_eq!(answer[0]["ex:method"].as_array().unwrap().len(), 3);
+    let query = expand(format!("{PAYEE}3/method/1"));
+    let answer = world.fluree.query_from().jsonld(&query);
+    let answer = answer.execute_formatted().await.unwrap();
+    assert_eq!(answer[0]["ex:cap"], 301, "{answer}");
+    assert_eq!(world.asked(), people_asked([3, 3]));
 }

@@ -30,8 +30,19 @@ pub use fluree_db_tabular::BatchSchema;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookupRead {
     pub subject: Arc<str>,
-    /// The predicates read. An answer may hold others.
+    /// The predicates read of it. An answer may hold others.
     pub predicates: Vec<Arc<str>>,
+    /// Those read of the nodes inside the answer.
+    pub nested: Vec<Arc<str>>,
+}
+
+/// What a source answered about some of the subjects it was asked about.
+#[derive(Debug, Default)]
+pub struct LookupAnswer {
+    /// Their places among the reads.
+    pub reads: Vec<usize>,
+    /// Rows of its mapping's tables, by table name.
+    pub tables: std::collections::HashMap<String, ColumnBatch>,
 }
 
 /// Comparison operator for a pushed-down scan filter.
@@ -626,10 +637,11 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
 
     /// Ask a source that answers only by lookup
     /// ([`R2rmlProvider::lookup_source`]) about these subjects, and return
-    /// what it holds as rows of its mapping's tables, by table name. A subject
-    /// it knows nothing about, or that the caller may not ask about, has no
-    /// rows. Any other failure is an error: an answer that is missing would
-    /// read as the source saying there is none.
+    /// what it holds as rows of its mapping's tables. An answer is about several
+    /// subjects only if a row about one of them may read it all. A subject it
+    /// knows nothing about, or that the caller may not ask about, is in none.
+    /// Any other failure is an error: an answer that is missing would read as
+    /// the source saying there is none.
     ///
     /// One provider serves one query, so asking twice about a subject gives
     /// the same answer. What it keeps for that is charged to `memory`.
@@ -638,7 +650,7 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
         graph_source_id: &str,
         reads: Vec<LookupRead>,
         memory: &fluree_db_core::QueryCancellation,
-    ) -> Result<std::collections::HashMap<String, Vec<ColumnBatch>>> {
+    ) -> Result<Vec<LookupAnswer>> {
         let _ = (reads, memory);
         Err(crate::error::QueryError::Internal(format!(
             "graph source '{graph_source_id}' cannot be asked about single subjects"

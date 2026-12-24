@@ -5,6 +5,7 @@
 //! by the term materialization and query integration layers.
 
 mod compiled;
+mod node_kind;
 mod ref_object_map;
 mod sql_subset;
 mod template;
@@ -13,6 +14,7 @@ mod triples_map;
 mod uniqueness;
 
 pub use compiled::CompiledR2rmlMapping;
+pub use node_kind::{EdgeTo, IriForm, NodeKind};
 pub use ref_object_map::{JoinCondition, RefObjectMap};
 pub use sql_subset::{RestrictedSelect, RowCmpOp, RowCondition, SqlLiteral, UnsupportedSql};
 pub use template::{
