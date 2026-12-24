@@ -16,7 +16,9 @@ use fluree_db_backup::{
 use fluree_db_consensus::raft::admin::{
     AddLearnerRequest, ChangeMembershipRequest, ClusterStatus, InitializeRequest, NodeAddrs,
 };
-use fluree_db_consensus::raft::checkpoint::{checkpoint_digest, RestoreAbort, PART_BYTES};
+use fluree_db_consensus::raft::checkpoint::{
+    checkpoint_digest, RestoreAbort, PART_BYTES, RESTORE_MARKER_KEY,
+};
 use fluree_db_consensus::raft::state_machine::RestoreCommand;
 use fluree_db_consensus::{Command, NodeId, Response};
 use fluree_db_server::raft::{RaftBootstrapConfig, RaftIntegration};
@@ -416,6 +418,10 @@ impl Cluster for StopsAfterStaging<'_> {
         self.client.checkpoint().await
     }
 
+    async fn reads_store_of(&self, operation: &str) -> fluree_db_backup::Result<bool> {
+        self.client.reads_store_of(operation).await
+    }
+
     async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {
         let begin = RestoreCommand::Begin {
             operation: operation.to_string(),
@@ -451,6 +457,10 @@ struct AnswerLost<'a>(&'a AdminClient);
 impl Cluster for AnswerLost<'_> {
     async fn checkpoint(&self) -> fluree_db_backup::Result<Vec<u8>> {
         self.0.checkpoint().await
+    }
+
+    async fn reads_store_of(&self, operation: &str) -> fluree_db_backup::Result<bool> {
+        self.0.reads_store_of(operation).await
     }
 
     async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {
@@ -586,4 +596,40 @@ async fn an_aborted_restore_frees_its_cluster_and_an_installed_one_is_finished_i
     assert_eq!(finished.log_index, log_index);
     assert!(repo.state().await.unwrap().jobs.is_empty());
     assert_eq!(names(&http, &installed).await, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_into_a_store_its_cluster_does_not_read_copies_nothing() {
+    let http = client();
+    let source_data = TempDir::new().unwrap();
+    let (source, source_client) = new_cluster(&http, &source_data).await;
+    create_ledger(&http, &source, LEDGER).await;
+    assert!(insert(&http, &source.public_url, "a").await);
+    let repo_dir = TempDir::new().unwrap();
+    let repo = Repository::init(store(&repo_dir), Policy { keep_days: None })
+        .await
+        .unwrap();
+    let live = file_store(source_data.path().to_str().unwrap(), Access::ReadLive);
+    run_backup(live, &repo, &source_client, &BackupOptions::default())
+        .await
+        .unwrap();
+
+    // The cluster's own store holds the marker of another restore.
+    let data = TempDir::new().unwrap();
+    let (node, client) = new_cluster(&http, &data).await;
+    let other = br#"{"operation": "another", "checkpoint": "c"}"#;
+    store(&data).put(RESTORE_MARKER_KEY, other).await.unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let options = RestoreOptions::default();
+    let refused = run_restore(&repo, store(&elsewhere), &client, &options).await;
+    assert!(matches!(refused, Err(Error::Restore(_))), "{refused:?}");
+    let left = store(&elsewhere).list("").await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(repo.state().await.unwrap().jobs.is_empty());
+
+    store(&data).delete(RESTORE_MARKER_KEY).await.unwrap();
+    run_restore(&repo, store(&data), &client, &options)
+        .await
+        .unwrap();
+    assert_eq!(names(&http, &node).await, BTreeSet::from(["a".to_string()]));
 }

@@ -2,7 +2,8 @@
 
 use async_trait::async_trait;
 use fluree_db_consensus::raft::checkpoint::{
-    RestoreAbort, Restored, CHECKPOINT_PATH, RESTORE_ABORT_PATH, RESTORE_PATH,
+    RestoreAbort, RestoreStore, Restored, CHECKPOINT_PATH, RESTORE_ABORT_PATH, RESTORE_PATH,
+    RESTORE_STORE_PATH,
 };
 use reqwest::StatusCode;
 
@@ -13,6 +14,10 @@ pub trait Cluster: Send + Sync {
     /// A checkpoint file of the nameservice, from the leader after a
     /// linearizable read.
     async fn checkpoint(&self) -> Result<Vec<u8>>;
+
+    /// Whether the store the deployment reads holds the marker of restore
+    /// `operation`, so that what the restore copies is what it will read.
+    async fn reads_store_of(&self, operation: &str) -> Result<bool>;
 
     /// Install a checkpoint file into a deployment that holds no data, as
     /// `operation`. Repeating it after it succeeded answers the same log
@@ -104,6 +109,23 @@ impl Cluster for AdminClient {
             .await
             .map_err(|e| Error::Cluster(format!("checkpoint: {e}")))?
             .to_vec())
+    }
+
+    async fn reads_store_of(&self, operation: &str) -> Result<bool> {
+        let response = self
+            .to_leader("restore store", |base| {
+                self.http
+                    .get(format!("{base}{RESTORE_STORE_PATH}?operation={operation}"))
+            })
+            .await?;
+        if !response.status().is_success() {
+            return Err(failure("restore store", response).await);
+        }
+        let store: RestoreStore = response
+            .json()
+            .await
+            .map_err(|e| Error::Cluster(format!("restore store answer: {e}")))?;
+        Ok(store.holds_marker)
     }
 
     async fn restore(&self, operation: &str, file: &[u8]) -> Result<u64> {

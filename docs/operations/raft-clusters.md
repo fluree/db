@@ -484,6 +484,16 @@ Returns `{"log_index": N}`, the log entry that installed it. The new cluster kee
 
 The install is resumable: if it stops, post the same file with the same `operation` again, and it sends only what the cluster has not staged. Once installed, the same request answers with the same `log_index`. `409 Conflict` if the cluster holds data, if another operation is restoring, or if this operation is restoring a different file. `400 Bad Request` for a file this release cannot read. Every member of a cluster being restored must run a release that has this route.
 
+### `GET /cluster/restore/store?operation=<id>`
+
+Against the leader. Says whether the store the cluster reads holds the marker of a restore, `@backup/restore.json` with that `operation` in it:
+
+```bash
+curl 'http://new-1-private:9090/cluster/restore/store?operation=restore-2026-12-20'
+```
+
+Returns `{"holdsMarker": true}` or `{"holdsMarker": false}`. `fluree backup restore` asks this once it has written the marker, so that it does not copy a deployment into a store the cluster never reads. `POST /cluster/restore` does not need it. `421 Misdirected Request` from a member that does not lead.
+
 ### `POST /cluster/restore/abort?operation=<id>`
 
 Against the leader of the cluster being restored. Discards what the operation staged, so another operation can restore into the cluster:

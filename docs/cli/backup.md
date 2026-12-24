@@ -139,6 +139,8 @@ Here `--storage-path` or `--connection-config` names the **new** cluster's store
 
 The restore copies the checkpoint's objects into the new store, then installs the checkpoint through the leader. Ledgers and branches appear all at once, at their heads as of the checkpoint.
 
+Before it copies anything, the restore asks the cluster whether it reads the store the command was given, and stops if it does not. The leader looks in its own store for the marker the restore left there, `@backup/restore.json`, so a mistyped path or bucket is found at once.
+
 A restore refuses a store that already holds data. If it stops partway, run the same command again: it resumes in the store it started, and once installed it reports the same result.
 
 The report lists what needs attention afterwards:

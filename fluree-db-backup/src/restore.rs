@@ -11,7 +11,9 @@
 //! installs under the same operation, and the deployment answers a repeated
 //! install with the log index of the first.
 
-use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, RestoreAbort};
+use fluree_db_consensus::raft::checkpoint::{
+    NameServiceCheckpoint, RestoreAbort, RestoreMarker, RESTORE_MARKER_KEY,
+};
 use fluree_db_core::reasoning_index::ReasoningIndexes;
 use fluree_db_nameservice::DroppedLedger;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -28,10 +30,6 @@ use crate::repo::{
 };
 use crate::store::{Area, ObjectStore};
 use crate::{Cluster, Error, Result};
-
-/// The marker a restore leaves in the target store while it runs, so a
-/// resumed restore recognises the objects it copied.
-pub(crate) const MARKER_KEY: &str = "@backup/restore.json";
 
 #[derive(Debug, Clone)]
 pub struct RestoreOptions {
@@ -78,13 +76,6 @@ pub struct RestoreReport {
 pub struct GraphSourceRef {
     pub id: String,
     pub source_type: String,
-}
-
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Marker {
-    operation: String,
-    checkpoint: String,
 }
 
 /// Restore a checkpoint from `repo` into the deployment `cluster` runs over
@@ -219,6 +210,18 @@ async fn restore(
 
     claim_target(target, &operation, &checkpoint_ref.id).await?;
     let resumed = std::mem::replace(touched, true);
+    if !cluster.reads_store_of(&operation).await? {
+        // Nothing but the marker is there yet: leave the store as it was.
+        if !resumed {
+            target.delete(RESTORE_MARKER_KEY).await?;
+            *touched = false;
+        }
+        return Err(Error::Restore(
+            "the cluster does not read the store this restore was given, so nothing was \
+             restored; give the store the cluster's nodes run with"
+                .to_string(),
+        ));
+    }
     let mut copier = Copier::new(
         Area::new(Arc::clone(repo.store()), OBJECTS),
         Area::new(Arc::clone(target), ""),
@@ -246,7 +249,7 @@ async fn restore(
     lease.put_json(&job_key(&job.id), &record).await?;
 
     repo.finish_job(&job).await?;
-    target.delete(MARKER_KEY).await?;
+    target.delete(RESTORE_MARKER_KEY).await?;
     Ok(RestoreReport {
         checkpoint: checkpoint_ref.id,
         operation,
@@ -288,18 +291,19 @@ async fn claim_restore(
 }
 
 /// Take the target for `operation`: it must be empty, or hold this
-/// operation's marker.
+/// operation's marker. The marker lets a resumed restore recognise the
+/// objects it copied, and the cluster its own store.
 async fn claim_target(
     target: &Arc<dyn ObjectStore>,
     operation: &str,
     checkpoint: &str,
 ) -> Result<()> {
-    let marker = Marker {
+    let marker = RestoreMarker {
         operation: operation.to_string(),
         checkpoint: checkpoint.to_string(),
     };
-    if let Some(bytes) = target.get(MARKER_KEY).await? {
-        let found: Marker = crate::repo::from_json(MARKER_KEY, &bytes)?;
+    if let Some(bytes) = target.get(RESTORE_MARKER_KEY).await? {
+        let found: RestoreMarker = crate::repo::from_json(RESTORE_MARKER_KEY, &bytes)?;
         if found == marker {
             return Ok(());
         }
@@ -314,8 +318,8 @@ async fn claim_target(
         ));
     }
     let bytes = crate::repo::to_json(&marker);
-    target.put(MARKER_KEY, &bytes).await?;
-    if target.get(MARKER_KEY).await?.as_deref() != Some(&bytes[..]) {
+    target.put(RESTORE_MARKER_KEY, &bytes).await?;
+    if target.get(RESTORE_MARKER_KEY).await?.as_deref() != Some(&bytes[..]) {
         return Err(Error::Restore(
             "another restore took the target store".to_string(),
         ));
