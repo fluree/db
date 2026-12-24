@@ -652,6 +652,46 @@ fn a_value_cannot_leave_its_place_in_the_request() {
     assert_eq!(err.to_string(), "request: no value for the input `id`");
 }
 
+/// Every method's address would be one node, with the values of all of them.
+#[test]
+fn a_node_within_many_needs_an_id_of_its_own() {
+    let within = |inner: &str| {
+        with_node(&format!(
+            r#""ex:method": {{"@from": "$.methods[*]", "@id": "ex:method/{{$.id}}",
+                              "ex:in": {inner}}}"#
+        ))
+    };
+    for inner in [
+        r#"{"@from": "$.address", "@id": "ex:item/{id}/address", "ex:city": "$.city"}"#,
+        r#"{"@id": "ex:item", "ex:city": "in {$.city}"}"#,
+        r#"{"@id": "ex:item", "ex:tag": "$.tags[*]"}"#,
+        r#"{"@id": "ex:item", "ex:to": {"@from": "$.to", "@id": "ex:to/{$.id}"}}"#,
+        // Two levels down.
+        r#"{"@from": "$.a", "@id": "ex:a/{$.id}",
+            "ex:b": {"@from": "$.b", "@id": "ex:b", "ex:c": "$.c"}}"#,
+    ] {
+        let err = compile_error(&within(inner));
+        assert!(
+            err.contains("read with `[*]`") && err.contains("is the same IRI for each"),
+            "{inner}: {err}"
+        );
+    }
+    for inner in [
+        r#"{"@from": "$.address", "@id": "ex:address/{$.id}", "ex:city": "$.city"}"#,
+        r#"{"@from": "$.address", "@id": "$.url", "ex:city": "$.city"}"#,
+        // The same node each time, with the same triples.
+        r#"{"@id": "ex:publisher", "@type": "ex:Publisher", "ex:name": "Us",
+            "ex:of": "thing {id}"}"#,
+    ] {
+        if let Err(e) = ApiMapping::compile("test", &within(inner)) {
+            panic!("{inner}: {e}");
+        }
+    }
+    // Not within many: there is one address.
+    let one = r#""ex:in": {"@from": "$.address", "@id": "ex:item/{id}/address", "ex:c": "$.c"}"#;
+    assert!(ApiMapping::compile("test", &with_node(one)).is_ok());
+}
+
 /// An API may read `?id=` as no filter at all, and answer about anything.
 #[test]
 fn an_empty_input_is_refused_wherever_it_goes() {

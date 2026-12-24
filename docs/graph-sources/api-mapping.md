@@ -185,6 +185,11 @@ to its own object, and nothing yet reads a value of the node around it. So a
 child's own id has to be unique by itself. Order lines numbered 1, 2, 3 within
 each order are not: `ex:line/{$.no}` makes one node of every order's line 1.
 
+A node read with `[*]`, or nested in one that is, must have a `{$.path}` in its
+`@id`, or a path for it. Otherwise all of them would be one node. A nested node
+that reads nothing of the response, such as a fixed publisher, is one node, and
+may have a fixed `@id`.
+
 An input in an `@id` must be readable back from the IRI. Each placeholder must
 end the IRI, or be followed by a character that a value always escapes, such as
 `/`: `payee/{a}/{b}` works, and `payee/{a}-{b}` does not.

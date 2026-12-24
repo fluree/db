@@ -99,6 +99,26 @@ impl Node {
         let mut children = self.children.iter();
         by_column || children.any(|child| child.from.is_root() && child.reads_itself())
     }
+
+    /// Whether it, or a node nested in it, reads a value of the response.
+    fn reads_response(&self) -> bool {
+        let by_column = self.columns.iter().any(|column| match &column.source {
+            Source::Around | Source::Input(_) => false,
+            Source::Text(_) => true,
+            Source::Field(field) => match &field.from {
+                From::Path(_) => true,
+                From::Template(template) => template.reads_response(),
+            },
+        });
+        by_column || !self.lists.is_empty() || self.children.iter().any(Self::reads_response)
+    }
+
+    /// Whether its `@id` is built from a value of its own object.
+    fn is_told_apart(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|c| c.key && matches!(c.source, Source::Text(_) | Source::Field(_)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -403,6 +423,8 @@ struct Around<'a> {
     id: &'a Id,
     keys: Vec<String>,
     predicate: &'a str,
+    /// Whether it, or a node around it, is one of many.
+    of_many: bool,
 }
 
 /// A property, compiled.
@@ -445,7 +467,8 @@ impl Compiler<'_> {
             .collect();
         let id_text = string(id, &id_at)?;
         let id = self.id(id_text, &id_at, label, &mut columns)?;
-        self.check_id(&id, id_text, &from, &id_at, &columns)?;
+        Self::check_id(&id, id_text, &id_at)?;
+        let within_many = around.is_some_and(|around| around.of_many);
 
         // The edge from the node around this one, read from this one's rows.
         if let Some(around) = around {
@@ -517,20 +540,38 @@ impl Compiler<'_> {
                             .map(|column| column.name.clone())
                             .collect(),
                         predicate: &predicate,
+                        of_many: within_many || from.is_many(),
                     };
                     children.push(self.node(value, &at, &label, Some(&around))?);
                 }
             }
         }
         self.triples_maps.insert(place, map);
-        Ok(Node {
+        let node = Node {
             at: at.to_owned(),
             from,
             table,
             columns,
             lists,
             children,
-        })
+        };
+        // One IRI for many nodes would put the values of all of them on it.
+        let is_many = node.from.is_many();
+        if !node.is_told_apart() && (is_many || (within_many && node.reads_response())) {
+            let many = if is_many {
+                format!("`{}` reads many nodes", node.from)
+            } else {
+                "a node around this one is read with `[*]`".to_owned()
+            };
+            return Err(HttpSourceError::mapping(
+                id_at,
+                format!(
+                    "{many}, and `{id_text}` is the same IRI for each; build it from a value of \
+                     the node, such as `{{$.id}}`"
+                ),
+            ));
+        }
+        Ok(node)
     }
 
     fn next_map_iri(&mut self) -> String {
@@ -538,28 +579,8 @@ impl Compiler<'_> {
         format!("urn:fluree:api-mapping:{}#{}", self.name, self.map_iris)
     }
 
-    /// Refuse an `@id` that a subject could not be looked up by, or that is
-    /// one IRI for many nodes.
-    fn check_id(
-        &self,
-        id: &Id,
-        written: &str,
-        from: &Path,
-        at: &str,
-        columns: &[Column],
-    ) -> Result<()> {
-        let varies = columns
-            .iter()
-            .any(|c| c.key && matches!(c.source, Source::Text(_) | Source::Field(_)));
-        if from.is_many() && !varies {
-            return Err(HttpSourceError::mapping(
-                at,
-                format!(
-                    "`{from}` reads many nodes, and `{written}` is the same IRI for each; \
-                     build it from a value of the node, such as `{{$.id}}`"
-                ),
-            ));
-        }
+    /// Refuse an `@id` that a subject could not be looked up by.
+    fn check_id(id: &Id, written: &str, at: &str) -> Result<()> {
         if let Id::Template(template) = id {
             let has_input = template_parts(template).any(
                 |part| matches!(part, Ok(TemplatePart::Column(name)) if name.starts_with(INPUT)),
