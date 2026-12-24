@@ -338,13 +338,13 @@ async fn copy(
     copier: &Copier,
     lease: &LeaseKeeper,
 ) -> std::result::Result<Covered, CopyError> {
-    let heads = plan
-        .branches
-        .iter()
-        .map(|b| (b.commit.clone(), b.key.clone()))
-        .collect();
     let lost = copier
-        .walk_commits(heads, &chains(plan), &mut HashSet::new(), &mut NoProgress)
+        .walk_commits(
+            plan.heads(),
+            &chains(plan),
+            &mut HashSet::new(),
+            &mut NoProgress,
+        )
         .await?;
     if let Some(lost) = lost.first() {
         return Err(CopyError::Missing(lost.to_string()));
@@ -358,7 +358,9 @@ async fn copy(
         if let Some(retention) = &branch.retention {
             copier.copy_retention(retention, &branch.chain).await?;
         }
-        copier.ensure(&branch.commit, &branch.chain).await?;
+        if let Some(commit) = &branch.commit {
+            copier.ensure(commit, &branch.chain).await?;
+        }
 
         let root = branch.index.as_ref().map(|(root, _)| root);
         let reasoning = match repo.vouched(checkpoint, &branch.key, root).await? {

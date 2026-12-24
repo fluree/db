@@ -195,7 +195,9 @@ pub struct BranchEntry {
     pub root: String,
     /// Where the branch's own objects live.
     pub namespace: String,
-    pub commit: String,
+    /// Absent for a branch with no commit yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub t: i64,
     /// The index the nameservice names. Usable when the branch has coverage.
     #[serde(default, skip_serializing_if = "Option::is_none")]

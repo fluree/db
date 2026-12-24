@@ -24,6 +24,16 @@ pub(crate) struct Plan {
     pub not_copied: Vec<String>,
 }
 
+impl Plan {
+    /// Every branch's head commit, with the branch's key.
+    pub fn heads(&self) -> Vec<(ContentId, String)> {
+        let heads = self.branches.iter();
+        heads
+            .filter_map(|b| Some((b.commit.clone()?, b.key.clone())))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BranchPlan {
     pub key: String,
@@ -34,7 +44,9 @@ pub(crate) struct BranchPlan {
     /// The branch's own namespace first, then its ancestors', in the order
     /// a branched store falls back through them.
     pub chain: Vec<StorageNamespace>,
-    pub commit: ContentId,
+    /// `None` for a branch with no commit yet, which can still have
+    /// configuration.
+    pub commit: Option<ContentId>,
     pub t: i64,
     pub index: Option<(ContentId, i64)>,
     /// Configuration and default-context objects.
@@ -104,8 +116,19 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
     }
 
     let refs: HashMap<&RefKey, &RefEntry> = data.refs.iter().map(|(k, v)| (k, v)).collect();
+    // A branch has a ref once it has a commit.
+    let unborn: Vec<RefKey> = data
+        .ledgers
+        .iter()
+        .flat_map(|(name, ledger)| {
+            let branches = ledger.branches.iter();
+            branches.map(|branch| RefKey::new(name.clone(), branch.clone()))
+        })
+        .filter(|key| !refs.contains_key(key))
+        .collect();
     let mut branches = Vec::new();
-    for (key, entry) in &data.refs {
+    let registered = data.refs.iter().map(|(key, entry)| (key, Some(entry)));
+    for (key, entry) in registered.chain(unborn.iter().map(|key| (key, None))) {
         let namespace = |branch: &str| -> Result<StorageNamespace> {
             Ok(match roots.get(key.ledger_name.as_str()) {
                 Some(root) => root.namespace(branch),
@@ -116,7 +139,7 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
             })
         };
         let mut chain = vec![namespace(&key.branch)?];
-        let mut source = entry.source_branch.clone();
+        let mut source = entry.and_then(|e| e.source_branch.clone());
         while let Some(parent) = source.take() {
             if chain.len() > MAX_ANCESTRY {
                 return Err(corrupt(format!("branch ancestry of {}", key.ledger_id())));
@@ -134,9 +157,11 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
             branch: key.branch.clone(),
             dropped: None,
             chain,
-            commit: entry.head.clone(),
-            t: entry.t,
-            index: entry.index.as_ref().map(|i| (i.head.clone(), i.t)),
+            commit: entry.map(|e| e.head.clone()),
+            t: entry.map_or(0, |e| e.t),
+            index: entry
+                .and_then(|e| e.index.as_ref())
+                .map(|i| (i.head.clone(), i.t)),
             configs: config.map(ConfigPayloadRoots::objects).unwrap_or_default(),
             retention: config
                 .and_then(|c| c.retention.as_ref())
@@ -252,9 +277,6 @@ fn dropped_branches(dropped: &DroppedLedger) -> Result<Vec<BranchPlan>> {
     let configs = dropped.configs.clone().unwrap_or_default();
     let mut out = Vec::new();
     for record in &dropped.branches {
-        let Some(commit) = record.commit_head_id.clone() else {
-            continue;
-        };
         let mut chain = vec![dropped.root.namespace(&record.branch)];
         let mut source = record.source_branch.clone();
         while let Some(parent) = source.take() {
@@ -284,7 +306,7 @@ fn dropped_branches(dropped: &DroppedLedger) -> Result<Vec<BranchPlan>> {
             branch: record.branch.clone(),
             dropped: Some(instance.clone()),
             chain,
-            commit,
+            commit: record.commit_head_id.clone(),
             t: record.commit_t,
             index: record.index_head_id.clone().map(|id| (id, record.index_t)),
             configs: objects,

@@ -111,15 +111,15 @@ pub(crate) fn of(plan: &Plan, gaps: &Gaps) -> Vec<MissingTransaction> {
     let mut folders: HashMap<String, &str> = HashMap::new();
     for own in [true, false] {
         for branch in &plan.branches {
+            let Some(commit) = &branch.commit else {
+                continue;
+            };
             let chain = if own {
                 &branch.chain[..1]
             } else {
                 &branch.chain[1..]
             };
-            for key in chain
-                .iter()
-                .flat_map(|ns| candidate_keys(&branch.commit, ns))
-            {
+            for key in chain.iter().flat_map(|ns| candidate_keys(commit, ns)) {
                 folders
                     .entry(folder(&key).to_string())
                     .or_insert(&branch.key);

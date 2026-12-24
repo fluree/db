@@ -188,10 +188,10 @@ where
     }
 }
 
-async fn create_ledger(http: &reqwest::Client, node: &Node) {
+async fn create_ledger(http: &reqwest::Client, node: &Node, ledger: &str) {
     let response = http
         .post(format!("{}/v1/fluree/create", node.public_url))
-        .json(&json!({ "ledger": LEDGER }))
+        .json(&json!({ "ledger": ledger }))
         .send()
         .await
         .unwrap();
@@ -234,6 +234,10 @@ async fn names(http: &reqwest::Client, node: &Node) -> BTreeSet<String> {
         .collect()
 }
 
+fn context_url(node: &Node) -> String {
+    format!("{}/v1/fluree/context/empty:main", node.public_url)
+}
+
 fn name(i: usize) -> String {
     format!("n{i:05}")
 }
@@ -254,7 +258,17 @@ async fn a_cluster_backed_up_under_writes_restores_to_a_point_in_time_and_keeps_
     initialize(&http, &leader).await;
     add_learner(&http, &leader, &learner).await;
 
-    create_ledger(&http, &leader).await;
+    create_ledger(&http, &leader, LEDGER).await;
+    // A second ledger is given a default context and no commit.
+    create_ledger(&http, &leader, "empty").await;
+    let context = json!({ "ex": "http://example.org/" });
+    let response = http
+        .put(context_url(&leader))
+        .json(&context)
+        .send()
+        .await
+        .unwrap();
+    expect_ok(response, "put context").await;
     for i in 0..20 {
         assert!(
             insert(&http, &leader.public_url, &name(i)).await,
@@ -308,7 +322,7 @@ async fn a_cluster_backed_up_under_writes_restores_to_a_point_in_time_and_keeps_
     stop.store(true, Ordering::SeqCst);
     writer.await.unwrap();
     let published = report.published.expect("a checkpoint is published");
-    assert_eq!(report.branches, 1);
+    assert_eq!(report.branches, 2);
     assert!(report.copied.objects_written > 0);
 
     // The new cluster: one node over an empty store.
@@ -342,6 +356,14 @@ async fn a_cluster_backed_up_under_writes_restores_to_a_point_in_time_and_keeps_
         "{count} names restored; {acked_before_backup} were acknowledged before the backup"
     );
     assert_eq!(found, first(count), "the restore is a prefix of the writes");
+
+    let response = http.get(context_url(&restored)).send().await.unwrap();
+    let answer: serde_json::Value = expect_ok(response, "get context")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["@context"], context);
 
     // The restored cluster takes a follower and accepts writes through it.
     let follower = Node::start(2, target_data.path()).await;
@@ -471,7 +493,7 @@ async fn an_aborted_restore_frees_its_cluster_and_an_installed_one_is_finished_i
     let http = client();
     let source_data = TempDir::new().unwrap();
     let (source, source_client) = new_cluster(&http, &source_data).await;
-    create_ledger(&http, &source).await;
+    create_ledger(&http, &source, LEDGER).await;
     for i in 0..5 {
         assert!(insert(&http, &source.public_url, &name(i)).await);
     }

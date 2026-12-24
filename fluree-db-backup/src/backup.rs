@@ -363,13 +363,7 @@ async fn copy_checkpoint(
     };
     let (mut frontier, mut done) = match sink.load().await? {
         Some(resumed) => resumed,
-        None => (
-            plan.branches
-                .iter()
-                .map(|b| (b.commit.clone(), b.key.clone()))
-                .collect(),
-            HashSet::new(),
-        ),
+        None => (plan.heads(), HashSet::new()),
     };
     let chains = chains(plan);
     loop {
@@ -391,8 +385,11 @@ async fn copy_checkpoint(
         if let Some(retention) = &branch.retention {
             copier.copy_retention(retention, &branch.chain).await?;
         }
-        let head = copier.ensure(&branch.commit, &branch.chain).await?;
-        copied.seal.push(head);
+        if let Some(commit) = &branch.commit {
+            copied
+                .seal
+                .push(copier.ensure(commit, &branch.chain).await?);
+        }
     }
     for source in &plan.graph_sources {
         if let Some(mapping) = &source.mapping {
@@ -529,7 +526,7 @@ fn manifest(checkpoint: &CheckpointRef, plan: &Plan) -> Manifest {
                 dropped: b.dropped.clone(),
                 root: b.chain[0].root().to_string(),
                 namespace: b.chain[0].branch_prefix().to_string(),
-                commit: b.commit.to_string(),
+                commit: b.commit.as_ref().map(ToString::to_string),
                 t: b.t,
                 index: b.index.as_ref().map(|(id, _)| id.to_string()),
                 index_t: b.index.as_ref().map(|(_, t)| *t),
