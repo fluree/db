@@ -155,6 +155,10 @@ is percent-encoded, such as `%20`. A mapping cannot set `Authorization`, `Cookie
 that describe the message: credentials belong to the connection. `Accept` is
 `application/json` unless the mapping or the connection sets it.
 
+A header holds printable ASCII alone. A mapping that puts a subject's key in one
+fails a query that reaches a key such as `José`, so use the path or the query
+where keys can have such letters.
+
 An API key in any other header, such as `X-Api-Key`, belongs there too. The
 check cannot tell one from an ordinary value, and a mapping is a file that people
 commit and share.

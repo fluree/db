@@ -84,6 +84,7 @@ found, and nothing binds ?payee. Bind it with a pattern over a ledger, or with V
 | Bound only outside a `MINUS` or a sub-`SELECT` that holds the block | Refused. SPARQL evaluates these on their own, so repeat the pattern that binds it inside. |
 | Bound by another property in the same block | Refused. Read it in one `GRAPH` block, and use it in a second. |
 | An IRI that the mapping's `@id` does not make | No match, and no request |
+| An IRI whose key is empty, or would put a `.` or `..` in the request's path | No match, and no request, which would ask about something else |
 
 Inside `EXISTS`, `NOT EXISTS`, `OPTIONAL` and `UNION` the block sees the rows
 around it, so it runs with their subjects.

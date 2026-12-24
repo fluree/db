@@ -1022,7 +1022,21 @@ async fn a_key_keeps_its_letters() {
         })
         .mount(&world.server)
         .await;
-    let keys = ["José", "東京", "ann@x.com", "A%2FB", "Jos%C3%A9", "a%40b"];
+    // The mapping would never spell a key as the two after these four are, so no
+    // node is theirs. Nothing can be asked about the rest: a request would be for
+    // all payees, or for another path. They leave the query's other rows alone.
+    let keys = [
+        "José",
+        "東京",
+        "ann@x.com",
+        "A%2FB",
+        "Jos%C3%A9",
+        "a%40b",
+        "",
+        ".",
+        "..",
+        "a%2F..%2Fb",
+    ];
     let turtle = keys.map(|key| format!("<{PAYEE}{key}> a <{PAY}Payee> .\n"));
     let bank = "<https://example.org/bank/Zürich%20(1)> <urn:in> \"CH\" .";
     insert(&world.fluree, "people:main", &(turtle.concat() + bank)).await;
@@ -1036,7 +1050,6 @@ async fn a_key_keeps_its_letters() {
     let query = sparql("FROM <people:main>", "people-api:main", query);
     let mut rows = run(&world.fluree, &query).await.unwrap();
     rows.sort();
-    // The last two spell a key as the mapping never would, so no node is theirs.
     let mut expected = [
         ("A%2FB", "A%2FB"),
         ("José", "Jos%C3%A9"),

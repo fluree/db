@@ -232,15 +232,37 @@ impl RequestTemplate {
         self.headers.iter().map(|(name, _)| name.as_str())
     }
 
-    /// Fill the request. An empty input is refused wherever it goes: `?id=` can
-    /// ask for everything, and the answer would be credited to one subject.
+    /// Why a request with `values` would ask for something other than what they
+    /// name: an empty one, as `?id=` can ask for everything, or one that leaves
+    /// its place in the path. An input that has no value yet is not judged.
+    pub fn misdirected(&self, values: &Values) -> Option<HttpSourceError> {
+        let empty = self
+            .inputs()
+            .into_iter()
+            .find(|name| values.get(name).is_ok_and(str::is_empty));
+        if let Some(name) = empty {
+            return Some(HttpSourceError::Request(format!(
+                "the input `{name}` is empty, which would ask for something else"
+            )));
+        }
+        self.segments.iter().find_map(|segment| {
+            let text = render_segment(segment, values).ok()?;
+            let leaves = segment.as_constant().is_none() && has_dots(&text);
+            leaves.then(|| {
+                let names: Vec<&str> = segment.inputs().collect();
+                HttpSourceError::Request(format!(
+                    "`{}` makes the path segment `{text}`, which would ask for something else",
+                    names.join("`, `")
+                ))
+            })
+        })
+    }
+
+    /// Fill the request. One that is [`Self::misdirected`] is refused: its
+    /// answer would be credited to the subject.
     pub fn render(&self, values: &Values) -> Result<RenderedRequest> {
-        for name in self.inputs() {
-            if values.get(name)?.is_empty() {
-                return Err(HttpSourceError::Request(format!(
-                    "the input `{name}` is empty, which would ask for something else"
-                )));
-            }
+        if let Some(refusal) = self.misdirected(values) {
+            return Err(refusal);
         }
         let mut target = String::new();
         for segment in &self.segments {
@@ -301,20 +323,10 @@ fn fill_with(
     Ok(out)
 }
 
-/// A path segment, which its values cannot leave: `..` would ask for the
-/// parent.
 fn render_segment(segment: &Template, values: &Values) -> Result<String> {
-    let text = fill_with(segment, values, |out, value| {
+    fill_with(segment, values, |out, value| {
         out.extend(utf8_percent_encode(value, VALUE));
-    })?;
-    if segment.as_constant().is_none() && has_dots(&text) {
-        let names: Vec<&str> = segment.inputs().collect();
-        return Err(HttpSourceError::Request(format!(
-            "`{}` makes the path segment `{text}`, which would ask for something else",
-            names.join("`, `")
-        )));
-    }
-    Ok(text)
+    })
 }
 
 fn segments(json: &Json, at: &str) -> Result<Vec<Template>> {

@@ -42,7 +42,10 @@ impl ApiMapping {
 
     /// The request's inputs for `subject`, or `None` for an IRI that is not one
     /// its `@id` makes. One that spells a value another way than the template
-    /// does (`%31` for `1`) is another IRI, and no node has it.
+    /// does (`%31` for `1`) is another IRI, and no node has it. `None` too for a
+    /// key that a request cannot ask about, such as an empty one: no answer
+    /// could be about it, and one such IRI in a ledger would otherwise fail every
+    /// query that reaches it.
     pub fn values_for(&self, subject: &str) -> Option<Values> {
         let map = &self.subjects().subject_map;
         let Some(template) = map.template.as_deref() else {
@@ -59,7 +62,7 @@ impl ApiMapping {
                 values.insert(name, value);
             }
         }
-        Some(values)
+        (!self.is_misdirected(&values)).then_some(values)
     }
 
     /// Whether its nodes can have a triple of `predicate`.
@@ -244,6 +247,26 @@ mod tests {
                 let alike = [one, other].iter().all(|text| ["0", "{id}"].contains(text));
                 assert_eq!(headers(one) == headers(other), alike, "{one} {other}");
             }
+        }
+    }
+
+    /// Wherever the request puts it, and whatever else it needs.
+    #[test]
+    fn a_key_no_request_can_ask_about_is_no_subject_of_it() {
+        let node = r#"{"@id": "http://ex/p/{id}", "ex:a": "$.a"}"#;
+        let asks = |request: &str, key: &str| {
+            let subject = format!("http://ex/p/{key}");
+            mapping(node, request).values_for(&subject).is_some()
+        };
+        let path = r#"{"get": "/p/{id}/{new.uuid}"}"#;
+        let query = r#"{"get": "/p", "query": {"id": "{id}"}}"#;
+        for request in [path, query] {
+            assert!(!asks(request, ""), "{request}");
+            assert!(asks(request, "1") && asks(request, "a%2F..b"), "{request}");
+        }
+        for dots in [".", "..", "a%2F..%2Fb"] {
+            assert!(!asks(path, dots), "{dots}");
+            assert!(asks(query, dots), "{dots}");
         }
     }
 
