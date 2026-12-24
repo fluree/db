@@ -5251,6 +5251,95 @@ async fn an_outer_iri_keeps_its_own_provenance() {
     }
 }
 
+/// An IRI the query writes, in `VALUES`, a `BIND` or a sub-select of either, is
+/// the same term after a block has joined on it: what follows the block still
+/// matches it, and grouping does not split it. The dataset spans ledgers, where
+/// the block's rows carry their ledger.
+#[tokio::test]
+async fn a_written_outer_iri_still_matches_after_a_block() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    let values = "VALUES ?c { <http://example.org/customer/1> <http://example.org/customer/3> }";
+    let bound = "BIND(<http://example.org/customer/1> AS ?c)";
+    let name = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let mut failures: Vec<String> = Vec::new();
+    for (select, body, expected) in [
+        (
+            "?n ?tier",
+            format!("{values} OPTIONAL {{ {name} ?c ex:tier ?tier }}"),
+            &["n=Ada tier=gold", "n=Cy tier=silver"][..],
+        ),
+        (
+            "?n ?tier",
+            format!("{values} OPTIONAL {{ ?c ex:tier ?tier OPTIONAL {{ {name} }} }}"),
+            &["n=Ada tier=gold", "n=Cy tier=silver"],
+        ),
+        (
+            "?n ?tier",
+            format!("{{ SELECT ?c WHERE {{ {values} }} }} OPTIONAL {{ {name} ?c ex:tier ?tier }}"),
+            &["n=Ada tier=gold", "n=Cy tier=silver"],
+        ),
+        (
+            "?n ?tier",
+            format!("{bound} OPTIONAL {{ {name} ?c ex:tier ?tier }}"),
+            &["n=Ada tier=gold"],
+        ),
+        (
+            "?n ?k",
+            format!("{values} OPTIONAL {{ {name} GRAPH <shop-sql:main> {{ ?c ex:country ?k }} }}"),
+            &["k=UK n=Ada", "k=US n=Cy"],
+        ),
+        (
+            "?c (COUNT(*) AS ?rows)",
+            format!("{values} {{ {name} }} UNION {{ ?c ex:tier ?n }}"),
+            &[
+                "c=http://example.org/customer/1 rows=2",
+                "c=http://example.org/customer/3 rows=2",
+            ],
+        ),
+        (
+            "DISTINCT ?c",
+            format!("{values} {{ {name} }} UNION {{ ?c ex:tier ?n }}"),
+            &[
+                "c=http://example.org/customer/1",
+                "c=http://example.org/customer/3",
+            ],
+        ),
+        (
+            "?n",
+            format!("{values} {name} FILTER EXISTS {{ ?c ex:tier \"gold\" }}"),
+            &["n=Ada"],
+        ),
+        // No block: the mismatch is the ledger's own rows against the query's.
+        (
+            "?c",
+            format!("{values} FILTER EXISTS {{ ?c ex:tier \"gold\" }}"),
+            &["c=http://example.org/customer/1"],
+        ),
+    ] {
+        let tail = if select.contains("COUNT") {
+            "GROUP BY ?c"
+        } else {
+            ""
+        };
+        let sparql = format!(
+            "{PREFIX}SELECT {select} FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {body} }} {tail}"
+        );
+        for disabled in [false, true] {
+            set_fast_paths_disabled(disabled);
+            let rows = rows_of(&query(&fluree, &sparql).await);
+            set_fast_paths_disabled(false);
+            if rows != expected {
+                failures.push(format!(
+                    "{sparql}\nfast paths disabled: {disabled}\nrows {rows:#?}\nexpected {expected:#?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
 /// Literals that write one number three ways are one key: as three, the row
 /// equal to all of them would come back three times. The join on terms then
 /// keeps the outer row of the column's own datatype, as the per-row path does.
@@ -5629,5 +5718,48 @@ async fn jsonld_optional_and_union_blocks_are_batched_too() {
             .iter()
             .any(|s| s == site));
         assert_eq!(block_statements(&server).await.len(), before_stmts + 1);
+    }
+}
+
+/// The JSON-LD twin of [`a_written_outer_iri_still_matches_after_a_block`].
+#[tokio::test]
+async fn a_written_outer_iri_still_matches_after_a_jsonld_block() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let values = json!(["values", ["?c", [{"@id": "ex:customer/1"}, {"@id": "ex:customer/3"}]]]);
+    let block = json!(["graph", "shop-sql:main", {"@id": "?c", "ex:name": "?v"}]);
+    let tier = json!({"@id": "?c", "ex:tier": "?tier"});
+    for (query, select, expected) in [
+        (
+            json!({"select": ["?v", "?tier"], "where": [values, ["optional", block, tier]]}),
+            &["?v", "?tier"],
+            ["tier=gold v=Ada", "tier=silver v=Cy"],
+        ),
+        (
+            json!({
+                "select": ["?c", "(as (count ?v) ?rows)"],
+                "where": [values, ["union", [block], {"@id": "?c", "ex:tier": "?v"}]],
+                "groupBy": ["?c"],
+            }),
+            &["?c", "?rows"],
+            [
+                "c=http://example.org/customer/1 rows=2",
+                "c=http://example.org/customer/3 rows=2",
+            ],
+        ),
+    ] {
+        let mut query = query;
+        query["@context"] = json!({"ex": "http://example.org/"});
+        query["from"] = json!("crm:main");
+        query["from-named"] = json!(["shop-sql:main"]);
+        let out = fluree
+            .query_from()
+            .jsonld(&query)
+            .execute_formatted()
+            .await
+            .expect("json-ld query");
+        assert_eq!(jsonld_rows_of(&out, select), expected, "{query}");
     }
 }

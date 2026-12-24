@@ -1616,6 +1616,18 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
+    /// Whether an IRI the query itself writes (a `VALUES` cell, a `BIND`) must
+    /// carry its ledger as scanned ones do: a `Sid` never equals an `IriMatch`,
+    /// so one left plain meets no scanned row, and is a second group beside it.
+    /// Scans stamp inside a body over another ledger
+    /// ([`Self::scan_provenance_ledger`]) and everywhere in a dataset that
+    /// spans ledgers.
+    #[inline]
+    pub(crate) fn stamps_written_iris(&self) -> bool {
+        self.scan_provenance_ledger.is_some()
+            || self.dataset.is_some_and(DataSet::spans_multiple_ledgers)
+    }
+
     /// Whether several ledgers answer the query, so no one table encodes an
     /// IRI for all of them.
     fn binds_iris_unencoded(&self) -> bool {
