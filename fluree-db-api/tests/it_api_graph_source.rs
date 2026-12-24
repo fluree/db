@@ -538,6 +538,75 @@ fn shapes() -> Vec<Shape> {
     shapes
 }
 
+/// A query about one payee, run for a customer whose payee it is not. The ledger
+/// says so, and the API is not asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_asked_when_the_local_part_matches_nothing() {
+    let world = world(4).await;
+    let turtle: String = (1..=4)
+        .map(|id| {
+            format!(
+                "<{PAYEE}{id}> <{PAY}customer> <urn:customer:{}> .\n",
+                id % 2
+            )
+        })
+        .collect();
+    let ledger = world.fluree.ledger("payments:main").await.unwrap();
+    world.fluree.insert_turtle(ledger, &turtle).await.unwrap();
+    let mut failures = Vec::new();
+    for body in [
+        "PAYEE ex:customer CUSTOMER . G{ PAYEE ex:status ?s }",
+        "G{ PAYEE ex:status ?s } PAYEE ex:customer CUSTOMER",
+        "PAYEE ex:customer CUSTOMER ; ex:displayName ?n . G{ PAYEE ex:status ?s }",
+        "PAYEE ex:displayName ?n ; ex:customer CUSTOMER OPTIONAL { G{ PAYEE ex:status ?s } }",
+        "PAYEE ex:customer ?c FILTER(?c = CUSTOMER) G{ PAYEE ex:status ?s }",
+        "G{ PAYEE ex:status ?s } PAYEE ex:customer ?c FILTER(?c = CUSTOMER)",
+        "G{ PAYEE ex:status ?s } FILTER EXISTS { PAYEE ex:customer CUSTOMER }",
+        "PAYEE ex:displayName ?n . G{ PAYEE ex:status ?s } FILTER EXISTS { PAYEE ex:customer CUSTOMER }",
+        "G{ PAYEE ex:status ?s } FILTER EXISTS { PAYEE ex:customer ?c FILTER(?c = CUSTOMER) }",
+        "G{ PAYEE ex:status ?s } FILTER NOT EXISTS { PAYEE ex:customer ?c FILTER(?c != CUSTOMER) }",
+        "PAYEE ex:displayName ?n . G{ PAYEE ex:status ?s } MINUS { PAYEE ex:customer ?c ; ex:displayName ?n FILTER(?c != CUSTOMER) }",
+        "PAYEE ex:displayName ?n . { G{ PAYEE ex:status ?s } } UNION { G{ PAYEE ex:limit ?s } } PAYEE ex:customer CUSTOMER",
+        "VALUES ?p { PAYEE } ?p ex:customer CUSTOMER ; ex:displayName ?n OPTIONAL { G{ ?p ex:status ?s } }",
+        "VALUES ?p { PAYEE } G{ ?p ex:status ?s } ?p ex:customer CUSTOMER",
+        "BIND(PAYEE AS ?p) ?p ex:customer CUSTOMER . G{ ?p ex:status ?s }",
+        "BIND(PAYEE AS ?p) G{ ?p ex:status ?s } ?p ex:customer CUSTOMER",
+        "?p ex:customer CUSTOMER FILTER(?p = PAYEE) G{ ?p ex:status ?s }",
+        "?p ex:displayName \"n1\" . G{ ?p ex:status ?s } FILTER EXISTS { ?p ex:customer CUSTOMER }",
+        "?p ex:displayName \"n1\" . G{ ?p ex:status ?s } FILTER NOT EXISTS { ?p ex:customer ?c FILTER(?c != CUSTOMER) }",
+        "?p ex:displayName \"n1\" . G{ ?p ex:status ?s } MINUS { ?p ex:customer ?c FILTER(?c != CUSTOMER) }",
+        "?p ex:displayName \"n1\" . G{ ?p ex:status ?s } PAYEE ex:customer CUSTOMER",
+        "?p ex:displayName \"n1\" . G{ ?p ex:status ?s } { SELECT ?p WHERE { ?p ex:customer CUSTOMER } }",
+        "?p ex:displayName ?n OPTIONAL { ?p ex:customer ?c } G{ ?p ex:status ?s } FILTER(?n = \"n1\" && ?c = CUSTOMER)",
+        "?p ex:displayName \"n1\" . G{ ?p ex:status ?s } CUSTOMER ex:active true",
+    ] {
+        for (customer, asks) in [("<urn:customer:1>", true), ("<urn:customer:0>", false)] {
+            let body = body
+                .replace("PAYEE", &format!("<{PAYEE}1>"))
+                .replace("CUSTOMER", customer);
+            // Nobody is active.
+            let asks = asks && !body.contains("ex:active");
+            let query = sparql(
+                "FROM <payments:main>",
+                "payee-api:main",
+                &format!("SELECT * WHERE {{ {body} }}"),
+            );
+            let rows = match run(&world.fluree, &query).await {
+                Ok(rows) => rows.len(),
+                Err(e) => {
+                    failures.push(format!("{body}: {e}"));
+                    continue;
+                }
+            };
+            let asked = world.asked().len();
+            if (rows > 0) != asks || (asked > 0) != asks {
+                failures.push(format!("{body}\n    {rows} rows, {asked} requests"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 /// Shapes whose blocks ask about other subjects than every payee, so only their
 /// rows are compared.
 #[tokio::test(flavor = "multi_thread")]

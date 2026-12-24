@@ -2905,22 +2905,39 @@ fn reorder_greedy(
             pattern.order_role(),
             OrderRole::AntiJoin | OrderRole::GroupTest
         ) {
-            // Require all variables produced by preceding patterns (order preservation)
-            let mut required: HashSet<VarId> = patterns[..i]
+            // Require all variables produced by preceding patterns (order
+            // preservation), but for a lookup it does not depend on: the rows it
+            // drops first are not asked about.
+            let preceding: Vec<usize> = (0..i)
+                .filter(|&j| !tests_without_lookup(i, j, patterns))
+                .collect();
+            let mut required: HashSet<VarId> = preceding
                 .iter()
-                .flat_map(super::ir::Pattern::produced_vars)
+                .flat_map(|&j| patterns[j].produced_vars())
                 .collect();
             // If no preceding patterns, require the pattern's own referenced
             // variables so it cannot execute before any sources provide bindings.
             if required.is_empty() {
                 required = pattern.referenced_vars().into_iter().collect();
+                // With only lookups before it that it does not depend on, wait
+                // for what another pattern binds, not for the test's own.
+                if preceding.len() < i {
+                    required.retain(|v| {
+                        (0..patterns.len()).any(|j| {
+                            j != i
+                                && !tests_without_lookup(i, j, patterns)
+                                && patterns[j].produced_vars().contains(v)
+                        })
+                    });
+                }
             }
             deferred.push(DeferredPattern {
                 orig_index: i,
                 required_vars: required,
                 pattern: pattern.clone(),
                 nestable: true,
-                after_indices: (0..i)
+                after_indices: preceding
+                    .into_iter()
                     .filter(|&j| !patterns[j].produced_vars().is_empty())
                     .collect(),
                 binders: Vec::new(),
@@ -3897,7 +3914,8 @@ fn drain_ready_deferred(
 /// Where a lookup runs among the joins of its group.
 #[derive(Default)]
 struct LookupPlace {
-    /// The joins it runs after: each may drop a row, and so save a request.
+    /// The patterns it runs after: each may drop a row, or bind what a filter
+    /// drops one by, and so save a request.
     ahead: Vec<usize>,
     /// The joins that run after it, as only its output connects them to its
     /// subjects. Ahead of it they would multiply with the rest.
@@ -3945,8 +3963,10 @@ fn place_lookup(
     let mut joins: Vec<usize> = (0..patterns.len())
         .filter(|j| !waits.contains(j))
         .filter(|&j| {
-            patterns[j].order_role() == OrderRole::Join
-                && !matches!(patterns[j], Pattern::Bind { .. } | Pattern::Unwind { .. })
+            matches!(
+                patterns[j].order_role(),
+                OrderRole::Join | OrderRole::LeftJoin
+            ) && !matches!(patterns[j], Pattern::Bind { .. } | Pattern::Unwind { .. })
                 && crate::lookup::subjects_wanted(&patterns[j]).is_none()
         })
         .collect();
@@ -3962,9 +3982,35 @@ fn place_lookup(
         place.ahead.push(j);
     }
     let output: HashSet<VarId> = produced[i].iter().copied().collect();
-    joins.retain(|&j| read[j].iter().any(|v| output.contains(v)));
-    place.behind = joins;
+    let (behind, mut apart): (Vec<usize>, Vec<usize>) = joins
+        .into_iter()
+        .partition(|&j| read[j].iter().any(|v| output.contains(v)));
+    // What is left shares nothing with the lookup. It can still match nothing,
+    // such as a triple about a subject the query writes out, and then there is
+    // no row to ask for. Joined to one that runs behind, it follows that one.
+    let mut following: HashSet<VarId> = behind.iter().flat_map(|&j| &read[j]).copied().collect();
+    while let Some(at) = apart
+        .iter()
+        .position(|&j| read[j].iter().any(|v| following.contains(v)))
+    {
+        following.extend(&read[apart.remove(at)]);
+    }
+    place.ahead.extend(apart);
+    place.behind = behind;
     place
+}
+
+/// Whether the test at `i`, a `MINUS`, `EXISTS` or `NOT EXISTS`, keeps the same
+/// rows with the lookup at `j` still to run: it reads nothing the lookup adds.
+fn tests_without_lookup(i: usize, j: usize, patterns: &[Pattern]) -> bool {
+    let Some(wanted) = crate::lookup::subjects_wanted(&patterns[j]) else {
+        return false;
+    };
+    let read = patterns[i].referenced_vars();
+    patterns[j]
+        .produced_vars()
+        .iter()
+        .all(|v| wanted.contains(v) || !read.contains(v))
 }
 
 /// Variables a subquery correlates on: its SELECT-list variables that are also
