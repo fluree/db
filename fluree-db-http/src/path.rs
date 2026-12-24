@@ -26,7 +26,7 @@ pub struct Path {
 pub(crate) struct Hit<'a> {
     /// The place, written as a path from the response's root.
     pub at: String,
-    /// `None` when a member or position on the way is not there.
+    /// `None` when a member on the way is not there.
     pub value: Option<&'a Json>,
 }
 
@@ -196,7 +196,9 @@ fn walk<'a>(steps: &[Step], value: &'a Json, at: String, hits: &mut Vec<Hit<'a>>
             return Ok(());
         }
         (Step::Member(name), Json::Object(_)) => value.get(name),
-        (Step::Index(i), Json::Array(items)) => items.get(*i),
+        // A position past the end reads as `null`: an API that finds nothing
+        // answers a lookup with an empty list.
+        (Step::Index(i), Json::Array(items)) => Some(items.get(*i).unwrap_or(&Json::Null)),
         (Step::Each, Json::Array(items)) => {
             for (i, item) in items.iter().enumerate() {
                 walk(rest, item, format!("{at}[{i}]"), hits)?;
@@ -293,7 +295,8 @@ mod tests {
         assert_eq!(found("$.a.b", r#"{"a":{}}"#), [hit("$.a.b", None)]);
         assert_eq!(found("$.a.b", "{}"), [hit("$.a", None)]);
         assert_eq!(found("$.a.b", r#"{"a":null}"#), [hit("$.a", Some("null"))]);
-        assert_eq!(found("$[2]", "[1]"), [hit("$[2]", None)]);
+        // An empty list is how many APIs say they found nothing.
+        assert_eq!(found("$[2]", "[1]"), [hit("$[2]", Some("null"))]);
         assert_eq!(found("$[*]", "[]"), []);
         assert_eq!(
             found("$.g[*].i[*]", r#"{"g":[{"i":[1,2]},{},{"i":[3]}]}"#),

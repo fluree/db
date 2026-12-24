@@ -2260,6 +2260,9 @@ pub mod ns_types {
 
     /// `https://ns.flur.ee/db#DeltaMapping` - R2RML mapping over Delta Lake tables
     pub const DELTA_MAPPING: &str = "https://ns.flur.ee/db#DeltaMapping";
+
+    /// `https://ns.flur.ee/db#ApiMapping` - mapping over a JSON API
+    pub const API_MAPPING: &str = "https://ns.flur.ee/db#ApiMapping";
 }
 
 /// Graph source nameservice field local names (under `https://ns.flur.ee/db#`)

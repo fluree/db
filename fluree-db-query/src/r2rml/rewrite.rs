@@ -215,6 +215,7 @@ fn collect_unsupported_outside_graph_scopes(
             | Pattern::GeoSearch(_)
             | Pattern::S2Search(_)
             | Pattern::Graph { .. }
+            | Pattern::Lookup(_)
             | Pattern::Service(_)
             | Pattern::EdgeAnnotation { .. }
             | Pattern::TermComponents(_) => {}
@@ -316,6 +317,7 @@ fn for_each_own_expression(pattern: &Pattern, f: &mut dyn FnMut(&Expression)) {
         | Pattern::Exists(_)
         | Pattern::NotExists(_)
         | Pattern::Graph { .. }
+        | Pattern::Lookup(_)
         | Pattern::Service(_)
         | Pattern::DefaultGraphSource { .. }
         | Pattern::EdgeAnnotation { .. } => {}
@@ -366,6 +368,7 @@ fn for_each_own_expression_mut(pattern: &mut Pattern, f: &mut dyn FnMut(&mut Exp
         | Pattern::Exists(_)
         | Pattern::NotExists(_)
         | Pattern::Graph { .. }
+        | Pattern::Lookup(_)
         | Pattern::Service(_)
         | Pattern::DefaultGraphSource { .. }
         | Pattern::EdgeAnnotation { .. } => {}
@@ -625,6 +628,7 @@ pub fn rewrite_patterns_for_r2rml(
             | Pattern::GeoSearch(_)
             | Pattern::S2Search(_)
             | Pattern::Graph { .. }
+            | Pattern::Lookup(_)
             | Pattern::EdgeAnnotation { .. }
             | Pattern::TermComponents(_)
             | Pattern::DefaultGraphSource { .. } => {

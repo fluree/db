@@ -19,8 +19,8 @@
 
 mod aggregate;
 mod lower;
-mod optional;
-mod terms;
+pub(in crate::r2rml) mod optional;
+pub(in crate::r2rml) mod terms;
 mod union;
 
 pub use aggregate::{
