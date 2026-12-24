@@ -48,7 +48,7 @@ S3 credentials come from the standard AWS environment (environment variables, pr
 
 ## fluree backup init
 
-Create an empty repository.
+Create an empty repository. Give each cluster its own: nothing in a repository says which cluster a checkpoint came from, and a restore takes the newest one unless told otherwise.
 
 ```bash
 fluree backup init --repo s3://fluree-backups/prod [--keep-days 30]
@@ -96,6 +96,8 @@ The report gives the published checkpoint's id, term and log index, and what the
 - commits backed up without their transaction payload, by branch. `--json` lists each commit.
 
 A checkpoint identical to the newest one is not published again. One that differs only in its log position is published without copying anything.
+
+If backups run from more than one machine, keep the machines' clocks in sync. Leases and the retention window go by the clock of the machine that runs the command.
 
 One backup runs against a repository at a time; a second run while one is going fails and says how long the first one's lease has left. If a run is stopped partway, its lease ends within 10 minutes, and the next run picks up where it left off instead of starting over.
 
