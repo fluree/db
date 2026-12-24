@@ -26,7 +26,7 @@ use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcom
 use crate::ir::{GraphName, Pattern};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::optional::{OptionalBuilder, OptionalOperator, PlanTreeOptionalBuilder};
-use crate::planner::{must_bind_vars, BindTargets};
+use crate::planner::either_side_may_bind;
 use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
 
@@ -69,23 +69,9 @@ pub(crate) fn optional_block(
             filter => filters.push(filter.clone()),
         }
     }
-    if !filters.is_empty() {
-        let certain: Vec<VarId> = block
-            .iter()
-            .flat_map(|p| must_bind_vars(p, BindTargets::MayBeUnbound))
-            .collect();
-        let either_may_bind = |v: &VarId| {
-            outer.contains(v)
-                && !certain.contains(v)
-                && block.iter().any(|p| p.produced_vars().contains(v))
-        };
-        if filters
-            .iter()
-            .flat_map(Pattern::referenced_vars)
-            .any(|v| either_may_bind(&v))
-        {
-            return None;
-        }
+    let reads: Vec<VarId> = filters.iter().flat_map(Pattern::referenced_vars).collect();
+    if either_side_may_bind(&block, &reads, |v| outer.contains(&v)) {
+        return None;
     }
     block.append(&mut filters);
     Some((iri, block))

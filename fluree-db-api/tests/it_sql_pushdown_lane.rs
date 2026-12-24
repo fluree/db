@@ -5210,6 +5210,59 @@ async fn an_unbound_outer_variable_takes_the_optional_blocks_value() {
     assert_eq!(block_statements(&server).await.len(), 1);
 }
 
+/// A `FILTER` or `BIND` beside a block reads the joined row: a `?k` the block
+/// leaves unbound is the outer row's there. Inside the block, which reads many
+/// outer rows at once, it would be unbound. A filter written in a `UNION` branch
+/// is that branch's own and does not read the outer row.
+#[tokio::test]
+async fn what_stands_beside_a_block_reads_the_joined_row() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    // The source has a country for customer 1 and none for customer 2.
+    let outer = "VALUES (?c ?k) { (<http://example.org/customer/2> \"x\") (<http://example.org/customer/1> UNDEF) (<http://example.org/customer/2> UNDEF) }";
+    let block = "GRAPH <shop-sql:main> { ?c ex:name ?n OPTIONAL { ?c ex:country ?k } }";
+    let unbound = "FILTER(!BOUND(?k))";
+    let mut failures: Vec<String> = Vec::new();
+    for (body, select, expected) in [
+        (
+            format!("OPTIONAL {{ {block} {unbound} }}"),
+            "?c ?k ?n",
+            &[
+                "c=http://example.org/customer/1 k= n=",
+                "c=http://example.org/customer/2 k= n=Bo",
+                "c=http://example.org/customer/2 k=x n=",
+            ][..],
+        ),
+        (format!("{block} {unbound}"), "?k ?n", &["k= n=Bo"]),
+        (
+            format!("{block} BIND(BOUND(?k) AS ?b)"),
+            "?b ?k ?n",
+            &["b=false k= n=Bo", "b=true k=UK n=Ada", "b=true k=x n=Bo"],
+        ),
+        (
+            format!("{{ {block} }} UNION {{ {block} }} {unbound}"),
+            "?k ?n",
+            &["k= n=Bo", "k= n=Bo"],
+        ),
+        (
+            format!("{{ {block} {unbound} }} UNION {{ ?c ex:none ?n }}"),
+            "?k ?n",
+            &["k= n=Bo", "k=x n=Bo"],
+        ),
+    ] {
+        let sparql = format!(
+            "{PREFIX}SELECT {select} FROM <crm:main> FROM NAMED <shop-sql:main> WHERE {{ {outer} {body} }}"
+        );
+        let rows = rows_of(&query(&fluree, &sparql).await);
+        if rows != expected {
+            failures.push(format!("{body}\nrows {rows:#?}\nexpected {expected:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
 /// The provenance a row takes in a dataset spanning ledgers is the source's
 /// for what the block bound and nothing else: an outer IRI the block never
 /// mentions, or one it leaves unbound, is read by its own ledger's namespaces.
@@ -5761,5 +5814,49 @@ async fn a_written_outer_iri_still_matches_after_a_jsonld_block() {
             .await
             .expect("json-ld query");
         assert_eq!(jsonld_rows_of(&out, select), expected, "{query}");
+    }
+}
+
+/// The JSON-LD twin of [`what_stands_beside_a_block_reads_the_joined_row`].
+#[tokio::test]
+async fn what_stands_beside_a_jsonld_block_reads_the_joined_row() {
+    let _lock = KILL_SWITCH.lock().await;
+    let (_server, fluree) = setup().await;
+    crm_ledger(&fluree).await;
+    set_fast_paths_disabled(false);
+    let outer = json!(["values", [["?c", "?k"], [
+        [{"@id": "ex:customer/2"}, "x"],
+        [{"@id": "ex:customer/1"}, null],
+        [{"@id": "ex:customer/2"}, null],
+    ]]]);
+    let block = json!(["graph", "shop-sql:main",
+        {"@id": "?c", "ex:name": "?n"},
+        ["optional", {"@id": "?c", "ex:country": "?k"}],
+    ]);
+    let unbound = json!(["filter", "(not (bound ?k))"]);
+    for (where_, expected) in [
+        (
+            json!([outer, ["optional", block, unbound]]),
+            &["k= n=", "k= n=Bo", "k=x n="][..],
+        ),
+        (json!([outer, block, unbound]), &["k= n=Bo"]),
+        (
+            json!([outer, ["union", [block], [block]], unbound]),
+            &["k= n=Bo", "k= n=Bo"],
+        ),
+    ] {
+        let out = fluree
+            .query_from()
+            .jsonld(&json!({
+                "@context": {"ex": "http://example.org/"},
+                "from": "crm:main",
+                "from-named": ["shop-sql:main"],
+                "select": ["?k", "?n"],
+                "where": where_,
+            }))
+            .execute_formatted()
+            .await
+            .expect("json-ld query");
+        assert_eq!(jsonld_rows_of(&out, &["?k", "?n"]), expected, "{where_}");
     }
 }
