@@ -144,7 +144,11 @@ impl IriEscape {
             '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | ':' | '@' => true,
             c if c.is_ascii() => false,
             // Two keys that read alike would name two things.
-            c => self == Self::Unicode && !(c.is_whitespace() || c.is_control() || is_format(c)),
+            c => {
+                self == Self::Unicode
+                    && is_ucschar(c)
+                    && !(c.is_whitespace() || c.is_control() || is_format(c))
+            }
         }
     }
 
@@ -152,6 +156,17 @@ impl IriEscape {
     /// marks where a value ends. `%` starts every encoding.
     pub fn separates(self, c: char) -> bool {
         !self.keeps(c) && c != '%'
+    }
+}
+
+/// RFC 3987's `ucschar`: what a path segment of an IRI can hold beyond ASCII. It
+/// leaves out private-use characters, specials such as U+FFFD, and code points
+/// that are no characters.
+fn is_ucschar(c: char) -> bool {
+    match u32::from(c) {
+        0xA0..=0xD7FF | 0xF900..=0xFDCF | 0xFDF0..=0xFFEF => true,
+        n @ (0x1_0000..=0xD_FFFF | 0xE_1000..=0xE_FFFF) => n & 0xFFFF <= 0xFFFD,
+        _ => false,
     }
 }
 

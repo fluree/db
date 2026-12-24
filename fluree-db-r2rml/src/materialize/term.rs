@@ -1160,6 +1160,17 @@ mod tests {
             ("a\u{a0}b", "a%C2%A0b", "a%C2%A0b"),
             ("a\u{200b}b", "a%E2%80%8Bb", "a%E2%80%8Bb"),
             ("a\u{85}b", "a%C2%85b", "a%C2%85b"),
+            // No path of an IRI can hold these: private use, a special, and a
+            // code point that is no character.
+            ("\u{e000}", "%EE%80%80", "%EE%80%80"),
+            ("\u{fffd}", "%EF%BF%BD", "%EF%BF%BD"),
+            ("\u{fdd0}", "%EF%B7%90", "%EF%B7%90"),
+            ("\u{1fffe}", "%F0%9F%BF%BE", "%F0%9F%BF%BE"),
+            ("\u{10fffd}", "%F4%8F%BF%BD", "%F4%8F%BF%BD"),
+            // The last of each range that can.
+            ("\u{ffef}", "%EF%BF%AF", "\u{ffef}"),
+            ("😀", "%F0%9F%98%80", "😀"),
+            ("𠮷", "%F0%A0%AE%B7", "𠮷"),
         ] {
             let row = HashMap::from([("v".to_string(), Some(value.to_string()))]);
             for (escape, want) in [(IriEscape::Ascii, ascii), (IriEscape::Unicode, unicode)] {
