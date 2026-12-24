@@ -20,7 +20,10 @@
 //!
 //! The S3 `endpoint` override legitimately targets loopback/private hosts
 //! (MinIO / LocalStack), so it gets the narrower [`validate_s3_endpoint`], which
-//! still refuses the cloud-metadata / link-local range.
+//! still refuses the cloud-metadata / link-local range. A SQL endpoint or an
+//! HTTP API an operator registers is the same: a sidecar beside the server, or
+//! a service on its private network, is the usual case. Those go through
+//! [`service_client_builder`] and [`validate_service_url`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -109,11 +112,16 @@ fn ip_is_metadata_range(ip: IpAddr) -> bool {
 ///
 /// It also pins: `reqwest` connects to exactly the addresses returned here, so
 /// there is no resolve-then-reconnect (TOCTOU) window a rebinding DNS could use.
-#[derive(Debug, Default)]
-struct SsrfGuardResolver;
+#[derive(Debug)]
+struct SsrfGuardResolver {
+    blocked: fn(IpAddr) -> bool,
+    /// What `blocked` refuses, for the message.
+    range: &'static str,
+}
 
 impl Resolve for SsrfGuardResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let Self { blocked, range } = *self;
         Box::pin(async move {
             let host = name.as_str().to_owned();
             // Port 0 — we only need the resolved IPs; the connector supplies the
@@ -122,11 +130,9 @@ impl Resolve for SsrfGuardResolver {
                 Ok(it) => it,
                 Err(e) => return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
             };
-            let allowed: Vec<SocketAddr> = resolved.filter(|sa| !ip_is_blocked(sa.ip())).collect();
+            let allowed: Vec<SocketAddr> = resolved.filter(|sa| !blocked(sa.ip())).collect();
             if allowed.is_empty() {
-                let msg = format!(
-                    "SSRF guard: host '{host}' resolves only to blocked internal addresses"
-                );
+                let msg = format!("SSRF guard: host '{host}' resolves only to {range} addresses");
                 return Err(msg.into());
             }
             Ok(Box::new(allowed.into_iter()) as Addrs)
@@ -140,9 +146,26 @@ impl Resolve for SsrfGuardResolver {
 ///
 /// Callers add their own timeouts / TLS as before.
 pub fn hardened_client_builder() -> reqwest::ClientBuilder {
+    guarded_client_builder(SsrfGuardResolver {
+        blocked: ip_is_blocked,
+        range: "blocked internal",
+    })
+}
+
+/// [`hardened_client_builder`] for a service an operator registers, which may
+/// be on loopback or a private network: only the link-local / cloud-metadata
+/// range is refused.
+pub fn service_client_builder() -> reqwest::ClientBuilder {
+    guarded_client_builder(SsrfGuardResolver {
+        blocked: ip_is_metadata_range,
+        range: "link-local/metadata",
+    })
+}
+
+fn guarded_client_builder(resolver: SsrfGuardResolver) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(SsrfGuardResolver))
+        .dns_resolver(Arc::new(resolver))
 }
 
 /// Up-front validation for a request-supplied outbound URL: an allowed scheme,
@@ -181,17 +204,28 @@ pub fn validate_public_url(raw: &str) -> Result<()> {
 /// to a checked IP — the equivalent of [`hardened_client_builder`]'s resolver —
 /// which is deferred rather than done here.
 pub fn validate_s3_endpoint(raw: &str) -> Result<()> {
+    refuse_metadata_target("s3_endpoint", raw)
+}
+
+/// Up-front validation of the URL of a service an operator registers (`what`,
+/// for the message): `http` or `https`, and not a literal IP in the
+/// link-local / cloud-metadata range. A name that resolves there is refused at
+/// connect time by [`service_client_builder`].
+pub fn validate_service_url(what: &str, raw: &str) -> Result<()> {
+    refuse_metadata_target(what, raw)
+}
+
+fn refuse_metadata_target(what: &str, raw: &str) -> Result<()> {
     let (scheme, host) = parse_scheme_host(raw)?;
     if scheme != "http" && scheme != "https" {
         return Err(IcebergError::Config(format!(
-            "SSRF guard: s3_endpoint scheme '{scheme}' is not allowed (use https or http)"
+            "SSRF guard: {what} scheme '{scheme}' is not allowed (use https or http)"
         )));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if ip_is_metadata_range(ip) {
             return Err(IcebergError::Config(format!(
-                "SSRF guard: s3_endpoint host '{host}' is a blocked \
-                 (link-local/metadata) address"
+                "SSRF guard: {what} host '{host}' is a blocked (link-local/metadata) address"
             )));
         }
     }

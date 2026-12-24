@@ -183,6 +183,16 @@ SELECT ?name ?total FROM <orders-db:main>
 WHERE { ?o ex:customer ?c ; ex:total ?total . ?c ex:name ?name . FILTER(?total > 100) }
 ```
 
+### 5. JSON APIs
+
+**Backend:** A JSON API over HTTP, through a [mapping](api-mapping.md) of its responses to RDF
+
+**Purpose:** Current detail about subjects a query has found in a ledger
+
+An API has no table to scan. It is asked about each subject the rest of the query binds, so a block that could run without its subjects is refused before any request is made.
+
+See [API sources](api.md).
+
 ## Creating Graph Sources
 
 ### Via Rust API

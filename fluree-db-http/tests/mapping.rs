@@ -282,6 +282,13 @@ fn a_property_reads_a_value_text_or_a_reference() {
             r#"{"a": "p q/r"}"#,
             vec!["<http://ex.org/b/p%20q%2Fr>".into()],
         ),
+        // Letters stay, whatever their script, and so does the punctuation a
+        // path segment can hold.
+        (
+            r#"{"@id": "ex:b/{$.a}"}"#,
+            r#"{"a": "José (東京)"}"#,
+            vec!["<http://ex.org/b/José%20(東京)>".into()],
+        ),
         (r#"{"@id": "ex:b/{$.a}"}"#, "{}", vec![]),
         (
             r#"{"@value": "$.a", "@type": "@id"}"#,
@@ -557,6 +564,13 @@ fn a_root_that_is_missing_is_an_error_and_a_null_one_is_empty() {
     let err = read(r#"{"error": "gone"}"#).unwrap_err();
     assert!(err.contains("`$.data`: is not there"), "{err}");
     assert_eq!(read(r#"{"data": null}"#), Ok(vec![]));
+
+    // How many APIs say that a lookup found nothing.
+    let first = with_node(r#""@from": "$.data[0]", "ex:p": "$.a""#);
+    let read = |response: &str| triples(&first, response, &[("id", "1")]);
+    assert_eq!(read(r#"{"data": []}"#), Ok(vec![]));
+    assert_eq!(read(r#"{"data": [{"a": "x"}]}"#).unwrap().len(), 1);
+    assert!(read("{}").unwrap_err().contains("`$.data`: is not there"));
 
     let list = with_node(r#""ex:p": "$.a""#).replace(
         r#""@id": "ex:thing/{id}""#,
@@ -834,6 +848,14 @@ fn a_mapping_that_cannot_work_is_refused_when_it_is_read() {
                 r#""any""#,
                 r#"{"get": "/{a}/{b}"}"#,
                 r#"{"@id": "ex:{a}-{b}"}"#,
+            ),
+            "cannot be read back",
+        ),
+        (
+            base(
+                r#""any""#,
+                r#"{"get": "/{a}/{b}"}"#,
+                r#"{"@id": "ex:{a}é{b}"}"#,
             ),
             "cannot be read back",
         ),

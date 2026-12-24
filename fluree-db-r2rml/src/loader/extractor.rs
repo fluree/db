@@ -8,7 +8,7 @@ use fluree_graph_ir::{Graph, Term, Triple};
 
 use crate::error::{R2rmlError, R2rmlResult};
 use crate::mapping::{
-    ConstantValue, GraphMap, JoinCondition, LogicalTable, ObjectMap, PredicateMap,
+    ConstantValue, GraphMap, IriEscape, JoinCondition, LogicalTable, ObjectMap, PredicateMap,
     PredicateObjectMap, RefObjectMap, SubjectMap, TableKeys, TermType, TriplesMap,
 };
 use crate::vocab::R2RML;
@@ -739,6 +739,7 @@ impl<'a> MappingExtractor<'a> {
                     term_type,
                     datatype,
                     language,
+                    iri_escape: IriEscape::default(),
                 });
             }
         }

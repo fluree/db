@@ -70,6 +70,7 @@ macro_rules! walk {
                             $patterns(branch, visit);
                         }
                     }
+                    Pattern::Lookup(block) => $patterns(&$($mut_)? block.patterns, visit),
                     Pattern::Subquery(sub) => {
                         $patterns(&$($mut_)? sub.patterns, visit);
                         $solution_modifiers(

@@ -23,7 +23,7 @@ name = "fluree_db_server"
 path = "src/lib.rs"
 
 [features]
-default = ["native", "credential", "iceberg", "sql", "delta", "shacl", "bolt", "graphql", "mimalloc"]
+default = ["native", "credential", "iceberg", "sql", "delta", "http", "shacl", "bolt", "graphql", "mimalloc"]
 native = ["fluree-db-api/native"]
 # AWS S3 storage + DynamoDB nameservice (via connection JSON-LD config)
 aws = ["fluree-db-api/aws"]
@@ -40,6 +40,8 @@ oidc = ["fluree-db-credential/oidc", "dep:jsonwebtoken"]
 iceberg = ["fluree-db-api/iceberg"]
 # SQL graph sources (R2RML over a Trino-protocol endpoint)
 sql = ["iceberg", "fluree-db-api/sql"]
+# API graph sources (a mapping over a JSON API)
+http = ["iceberg", "fluree-db-api/http"]
 # Delta Lake graph sources (R2RML over Delta tables). Links Delta Kernel and
 # `object_store`, including a second reqwest major; builds that do not read
 # Delta tables can drop it with `default-features = false`.

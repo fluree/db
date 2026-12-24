@@ -343,7 +343,8 @@ pub(crate) fn index_recovery(source_type: &GraphSourceType) -> IndexRecovery {
         GraphSourceType::R2rml
         | GraphSourceType::Iceberg
         | GraphSourceType::Sql
-        | GraphSourceType::Delta => IndexRecovery::NotNeeded,
+        | GraphSourceType::Delta
+        | GraphSourceType::Api => IndexRecovery::NotNeeded,
     }
 }
 

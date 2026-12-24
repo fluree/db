@@ -117,6 +117,87 @@ impl PredicateMap {
     }
 }
 
+/// Which characters of a column's value an IRI template writes as they are; it
+/// percent-encodes every other one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IriEscape {
+    /// The ASCII a path segment can hold: `José` is written `Jos%C3%A9`. Every
+    /// R2RML mapping's, so that the IRIs of sources in use stay as they are.
+    #[default]
+    Ascii,
+    /// Those, and the letters and symbols of any script: `José` stays `José`.
+    Unicode,
+}
+
+impl IriEscape {
+    /// Left out of a serialized mapping, so that the hash a materialized ledger
+    /// keeps of its mapping stays what it was before there was a choice.
+    pub(super) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether a value's `c` is written as it is.
+    pub fn keeps(self, c: char) -> bool {
+        match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '.' | '_' | '~' => true,
+            // What else RFC 3986 allows in a path segment.
+            '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | ':' | '@' => true,
+            c if c.is_ascii() => false,
+            // Two keys that read alike would name two things.
+            c => {
+                self == Self::Unicode
+                    && is_ucschar(c)
+                    && !(c.is_whitespace() || c.is_control() || is_format(c))
+            }
+        }
+    }
+
+    /// Whether `c` is in no value as written, so that one in a template's text
+    /// marks where a value ends. `%` starts every encoding.
+    pub fn separates(self, c: char) -> bool {
+        !self.keeps(c) && c != '%'
+    }
+}
+
+/// RFC 3987's `ucschar`: what a path segment of an IRI can hold beyond ASCII. It
+/// leaves out private-use characters, specials such as U+FFFD, and code points
+/// that are no characters.
+fn is_ucschar(c: char) -> bool {
+    match u32::from(c) {
+        0xA0..=0xD7FF | 0xF900..=0xFDCF | 0xFDF0..=0xFFEF => true,
+        n @ (0x1_0000..=0xD_FFFF | 0xE_1000..=0xE_FFFF) => n & 0xFFFF <= 0xFFFD,
+        _ => false,
+    }
+}
+
+/// Unicode's format characters (general category `Cf`), which are invisible.
+fn is_format(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
 /// Object map
 ///
 /// Defines how objects are generated. Can be:
@@ -156,6 +237,9 @@ pub enum ObjectMap {
         datatype: Option<String>,
         /// Optional language tag for language-tagged strings
         language: Option<String>,
+        /// How the columns' values are written into it
+        #[serde(default, skip_serializing_if = "IriEscape::is_default")]
+        iri_escape: IriEscape,
     },
 
     /// `rr:parentTriplesMap` - reference to another TriplesMap (join)
@@ -232,6 +316,7 @@ impl ObjectMap {
             term_type: TermType::Iri,
             datatype: None,
             language: None,
+            iri_escape: IriEscape::default(),
         }
     }
 

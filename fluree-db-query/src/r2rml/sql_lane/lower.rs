@@ -29,8 +29,8 @@ use std::sync::Arc;
 use fluree_db_core::{DatatypeConstraint, FlakeValue, LedgerSnapshot};
 use fluree_db_r2rml::mapping::{
     constant_prefix, extract_template_columns, push_template_escaped, template_parts,
-    CompiledR2rmlMapping, ConstantValue, ObjectMap, PredicateMap, TemplatePart, TermType,
-    TriplesMap,
+    CompiledR2rmlMapping, ConstantValue, IriEscape, ObjectMap, PredicateMap, TemplatePart,
+    TermType, TriplesMap,
 };
 use fluree_db_r2rml::materialize::{reverse_subject_template, template_is_injective};
 use fluree_db_r2rml::{RdfTerm, TableKeys};
@@ -1878,9 +1878,10 @@ impl<'a> Lowerer<'a> {
                     let t = sm.template.as_deref()?;
                     let at = slots(alias, &sm.template_columns)?;
                     format!(
-                        "subject template {} {:?} {at:?}",
+                        "subject template {} {:?} {:?} {at:?}",
                         template_skeleton(t)?,
-                        sm.term_type
+                        sm.term_type,
+                        sm.iri_escape
                     )
                 }
             }
@@ -1907,10 +1908,12 @@ impl<'a> Lowerer<'a> {
                         term_type,
                         datatype,
                         language,
+                        iri_escape,
                     } => {
                         let at = slots(alias, columns)?;
                         format!(
-                            "template {} {datatype:?} {language:?} {term_type:?} {at:?}",
+                            "template {} {datatype:?} {language:?} {term_type:?} \
+                             {iri_escape:?} {at:?}",
                             template_skeleton(template)?
                         )
                     }
@@ -4022,7 +4025,7 @@ fn joins_on_subject<'c>(parent: &TriplesMap, cols: impl IntoIterator<Item = &'c 
 /// blank-node template does not escape, so only one over a single column is.
 fn template_renders_apart(template: &str, term_type: TermType, columns: usize) -> bool {
     match term_type {
-        TermType::Iri => template_is_injective(template),
+        TermType::Iri => template_is_injective(template, IriEscape::Ascii),
         _ => columns <= 1,
     }
 }

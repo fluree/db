@@ -361,6 +361,7 @@ fn rename_is_sound_in_body(body: &[Pattern], drop: VarId) -> bool {
         | Pattern::DefaultGraphSource { patterns: inner }
         | Pattern::EdgeAnnotation { body: inner, .. } => nested(inner),
         Pattern::Service(sp) => nested(&sp.patterns),
+        Pattern::Lookup(block) => nested(&block.patterns),
         Pattern::Union(branches) => branches.iter().all(|branch| nested(branch)),
         Pattern::Subquery(_)
         | Pattern::PropertyPath(_)
