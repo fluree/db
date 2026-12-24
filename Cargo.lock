@@ -3497,6 +3497,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluree-db-backup"
+version = "5.0.3"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-s3",
+ "axum 0.7.9",
+ "fluree-db-api",
+ "fluree-db-binary-index",
+ "fluree-db-connection",
+ "fluree-db-consensus",
+ "fluree-db-core",
+ "fluree-db-indexer",
+ "fluree-db-nameservice",
+ "fluree-db-server",
+ "fluree-db-storage-aws",
+ "futures",
+ "hex",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "testcontainers",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
 name = "fluree-db-binary-index"
 version = "5.0.3"
 dependencies = [
@@ -3589,6 +3620,7 @@ dependencies = [
  "dirs 5.0.1",
  "flate2",
  "fluree-db-api",
+ "fluree-db-backup",
  "fluree-db-binary-index",
  "fluree-db-core",
  "fluree-db-credential",

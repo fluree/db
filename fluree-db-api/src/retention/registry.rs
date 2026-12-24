@@ -35,7 +35,8 @@ pub(crate) const CHUNK: usize = 512;
 /// Chunks a process keeps read.
 const CACHED_CHUNKS: usize = 4096;
 
-const OBJECTS_DIR: &str = "@retention/registration";
+/// The folder registration chunks are stored in.
+pub const OBJECTS_DIR: &str = "@retention/registration";
 
 /// Key of the registration in the config record's `extra` map.
 pub const EXTRA_KEY: &str = "retention";
@@ -182,8 +183,9 @@ impl<'a> Objects<'a> {
 
     fn address(&self, hash: &str) -> String {
         format!(
-            "fluree:{}://{OBJECTS_DIR}/{hash}.json",
-            self.storage.storage_method()
+            "fluree:{}://{}",
+            self.storage.storage_method(),
+            chunk_key(hash)
         )
     }
 
@@ -262,6 +264,19 @@ impl<'a> Objects<'a> {
 /// that named a superseded one has caught up.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const CHUNK_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Every chunk a stored registration names, by the SHA-256 of its bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn named_chunks(stored: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::HashSet::new();
+    named_in(stored, &mut out);
+    out.into_iter().collect()
+}
+
+/// The storage key of the registration chunk named `hash`.
+pub fn chunk_key(hash: &str) -> String {
+    format!("{OBJECTS_DIR}/{hash}.json")
+}
 
 /// Every chunk `stored` names, into `out`.
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,5 +1,8 @@
 //! Raft-replicated consensus. Compiled only under the `raft` feature
-//! so non-replicated builds don't take the openraft dependency.
+//! so non-replicated builds don't take the openraft dependency. The
+//! `checkpoint` feature alone builds [`state_machine`] and the
+//! [`checkpoint`] file format, for tools that read or write checkpoints
+//! outside a cluster.
 //!
 //! Submission flow across the cluster:
 //!
@@ -95,23 +98,39 @@
 //! the load-bearing assumption is intentionally not duplicated
 //! per-endpoint.
 
+#[cfg(feature = "raft")]
 pub mod app;
 pub mod checkpoint;
+#[cfg(feature = "raft")]
 pub mod collect;
+#[cfg(feature = "raft")]
 pub mod commit_worker;
+#[cfg(feature = "raft")]
 pub mod embedded;
+#[cfg(feature = "raft")]
 pub mod erasure;
+#[cfg(feature = "raft")]
 pub mod eviction_scheduler;
+#[cfg(feature = "raft")]
 pub mod index_fence;
+#[cfg(feature = "raft")]
 pub mod integration;
+#[cfg(feature = "raft")]
 pub mod liveness_monitor;
+#[cfg(feature = "raft")]
 pub mod nameservice;
+#[cfg(feature = "raft")]
 pub mod network;
+#[cfg(feature = "raft")]
 pub mod ownership;
+#[cfg(feature = "raft")]
 pub mod queued_transactor;
+#[cfg(feature = "raft")]
 pub mod staged_receipt;
 pub mod state_machine;
+#[cfg(feature = "raft")]
 pub mod state_machine_adapter;
+#[cfg(feature = "raft")]
 pub mod waiter;
 
 pub use state_machine::{Command, Response};
@@ -119,13 +138,18 @@ pub use state_machine::{Command, Response};
 // Moved to `fluree-raft-core`. Re-exported at their historical
 // paths so downstream `fluree_db_consensus::raft::storage::...`,
 // `::NodeId`, and `::ClusterNode` imports keep resolving.
+#[cfg(feature = "raft")]
 pub use fluree_raft_core::admin;
+#[cfg(feature = "raft")]
 pub use fluree_raft_core::forward;
+#[cfg(feature = "raft")]
 pub use fluree_raft_core::log_adapter;
+#[cfg(feature = "raft")]
 pub use fluree_raft_core::runtime;
 pub use fluree_raft_core::storage;
 pub use fluree_raft_core::{ClusterNode, NodeId};
 
+#[cfg(feature = "raft")]
 openraft::declare_raft_types!(
     /// Type config wiring [`Command`] / [`Response`] into openraft.
     pub TypeConfig:
@@ -145,6 +169,7 @@ openraft::declare_raft_types!(
 /// `applied_at_millis` on the state-machine command payloads
 /// (`HeadAdvance`, `EntryPoisoning`, `NewLedger`, ...) and as the
 /// `applied_at_millis` on the eligibility / eviction proposes.
+#[cfg(feature = "raft")]
 pub(crate) fn current_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)

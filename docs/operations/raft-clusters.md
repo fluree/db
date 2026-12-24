@@ -9,6 +9,7 @@ Coverage:
 - [Per-node configuration](#per-node-configuration)
 - [Bootstrapping a 3-node cluster](#bootstrapping-a-3-node-cluster)
 - [Day-2 operations](#day-2-operations)
+- [Backup and restore](#backup-and-restore)
 - [Admin HTTP surface](#admin-http-surface)
 - [Client traffic and follower forwarding](#client-traffic-and-follower-forwarding)
 - [Failure modes](#failure-modes)
@@ -323,9 +324,69 @@ A member hands out a ledger's raw history (clones, pulls, commit pages, object r
 `fluree show`) only once it holds what the cluster committed and has installed the erasures among it;
 until then it answers `503`, and the client retries.
 
+## Backup and restore
+
+`fluree backup` backs up a running cluster into a repository and restores a new cluster from it. The repository can be a folder or an S3 location, and its storage does not have to match the cluster's. See [`fluree backup`](../cli/backup.md) for every option and for what a backup holds.
+
+### How a backup stays consistent without pausing the cluster
+
+A backup asks the leader for a checkpoint (`GET /cluster/checkpoint`). The leader first confirms with a quorum that it still leads, so the checkpoint holds every write acknowledged before the request. The checkpoint names commits and index files by content id, and those never change once written, so copying them afterwards reproduces the state as of the checkpoint while the cluster keeps writing.
+
+The one hazard is a file that goes away before the run copies it: an index file that garbage collection reclaimed, or commits a rebase replaced. The run notices the missing file, takes a new checkpoint and goes on, reusing what it already copied. A checkpoint is published only once every file it needs is in the repository, so a run that stops partway publishes nothing and the next run resumes it.
+
+### Taking backups
+
+1. Pick a machine that can reach the admin listeners, read the cluster's store and write the repository, then create the repository once:
+
+   ```bash
+   fluree backup init --repo s3://fluree-backups/prod --keep-days 30
+   ```
+
+2. Run backups on a schedule, from cron or any job runner:
+
+   ```bash
+   fluree backup run \
+     --repo s3://fluree-backups/prod \
+     --connection-config /etc/fluree/s3.jsonld \
+     --cluster http://node-1-private:9090 \
+     --cluster http://node-2-private:9090 \
+     --cluster http://node-3-private:9090
+   ```
+
+   List every member: whichever one leads answers. Pass `--admin-token` (or set `FLUREE_ADMIN_TOKEN`) when the nodes run with `--admin-auth-mode`.
+
+3. Check the run's report. A branch whose index could not be copied is restored without one, and items held outside the store are listed for you to copy separately.
+
+`fluree backup list --repo ...` shows the checkpoints a restore can choose from.
+
+### Restoring into a new cluster
+
+A restore brings back the whole deployment as of one checkpoint, into a new cluster. To get back a ledger that was dropped with `--hard`, restore a checkpoint taken before the drop into a separate cluster.
+
+1. Start the new nodes over an **empty** store, each with its own `--raft-storage-path`, on a release that has the restore route.
+2. Initialize the seed node: `fluree cluster init --addr http://new-1-private:9090 ...`.
+3. Restore. Point `--storage-path` or `--connection-config` at the new cluster's store:
+
+   ```bash
+   fluree backup restore \
+     --repo s3://fluree-backups/prod \
+     --connection-config /etc/fluree/s3-restored.jsonld \
+     --cluster http://new-1-private:9090
+   ```
+
+   This takes the newest checkpoint; pass `--checkpoint <id>` for an earlier one. If the restore stops, run the same command again to resume it. To give it up instead, run `fluree backup abort <job> --cluster <url>` with the job id from `fluree backup list`, then empty the new store before you restore into it again. If the abort answers that the cluster already installed the restore, run the restore command again instead: it finishes the job.
+
+4. Add the other members with `fluree cluster add` and `fluree cluster promote`. They catch up from the leader like any new member.
+5. Reindex each ledger the restore lists, and rebuild each graph source it lists: `fluree bm25 sync --index <name>` for BM25, and `resync_vector_index` in the Rust API for vector indexes. Until a ledger is reindexed, its queries read from commits. Geo graph sources come back without their index, and this release cannot rebuild one; the restore lists them separately.
+6. Point clients at the new cluster.
+
+The new cluster keeps its own membership. Ledgers and branches appear all at once at their checkpoint heads, with their full commit history; the new cluster's log starts at the restore. The restore refuses a store that already holds data, and a cluster that does.
+
+A client that retries a write with the same `Idempotency-Key` gets the original receipt if the checkpoint includes that write, and nothing is written twice. A receipt keeps its age across a restore, so this works for as long as it would have on the old cluster: 1 hour after the write, the [idempotency cache TTL](#idempotency-cache-ttl). A write the checkpoint does not include is not in the new cluster, and a retry applies it.
+
 ## Admin HTTP surface
 
-All four `fluree cluster` actions map 1:1 to a single HTTP call. Useful when scripting in environments where the CLI isn't available.
+All four `fluree cluster` actions map 1:1 to a single HTTP call. Useful when scripting in environments where the CLI isn't available. The checkpoint and restore routes below are what `fluree backup` uses.
 
 When `--admin-auth-mode` is set on a node, these endpoints require an admin token. The CLI does not currently mint admin tokens itself — operators either disable admin auth on the Raft port (acceptable when the listener is behind a trusted network boundary) or front it with a proxy that injects the token.
 
@@ -396,6 +457,52 @@ Returns JSON:
   "learners": []
 }
 ```
+
+### `GET /cluster/checkpoint`
+
+Against the leader. Returns the cluster's nameservice state as a checkpoint file (JSON): every ledger and branch with its commit and index heads, name bindings, configuration, graph sources, dropped ledgers and idempotency answers. Queued transactions, membership and per-node progress are left out. The leader first confirms with a quorum that it still leads and has applied everything committed, so the checkpoint holds every write acknowledged before the request. The file's `source` names the log entry it was taken at.
+
+```bash
+curl -o checkpoint.json http://node-1-private:9090/cluster/checkpoint
+```
+
+`421 Misdirected Request` from a member that does not lead (the body names the leader). `409 Conflict` while permanent erasure has reached any branch, which checkpoints do not carry yet, or while a restore is staged.
+
+A checkpoint names objects in the shared store; it does not contain them. On its own it is not a backup.
+
+### `POST /cluster/restore?operation=<id>`
+
+Against the leader of a **new** cluster that holds no data. Installs a checkpoint file taken from another cluster:
+
+```bash
+curl -X POST 'http://new-1-private:9090/cluster/restore?operation=restore-2026-12-20' \
+  -H 'Content-Type: application/json' \
+  --data-binary @checkpoint.json
+```
+
+Returns `{"log_index": N}`, the log entry that installed it. The new cluster keeps its own membership; ledgers, branches and their heads arrive at once, nothing before. The objects the checkpoint names must already be in the new cluster's store.
+
+The install is resumable: if it stops, post the same file with the same `operation` again, and it sends only what the cluster has not staged. Once installed, the same request answers with the same `log_index`. `409 Conflict` if the cluster holds data, if another operation is restoring, or if this operation is restoring a different file. `400 Bad Request` for a file this release cannot read. Every member of a cluster being restored must run a release that has this route.
+
+### `GET /cluster/restore/store?operation=<id>`
+
+Against the leader. Says whether the store the cluster reads holds the marker of a restore, `@backup/restore.json` with that `operation` in it:
+
+```bash
+curl 'http://new-1-private:9090/cluster/restore/store?operation=restore-2026-12-20'
+```
+
+Returns `{"holdsMarker": true}` or `{"holdsMarker": false}`. `fluree backup restore` asks this once it has written the marker, so that it does not copy a deployment into a store the cluster never reads. `POST /cluster/restore` does not need it. `421 Misdirected Request` from a member that does not lead.
+
+### `POST /cluster/restore/abort?operation=<id>`
+
+Against the leader of the cluster being restored. Discards what the operation staged, so another operation can restore into the cluster:
+
+```bash
+curl -X POST 'http://new-1-private:9090/cluster/restore/abort?operation=restore-2026-12-20'
+```
+
+Returns `{"outcome": "discarded"}` once nothing of the operation is staged. An operation that already installed is not undone: the answer is `{"outcome": "installed", "log_index": N}`. `409 Conflict` if another operation is staged.
 
 ## Client traffic and follower forwarding
 

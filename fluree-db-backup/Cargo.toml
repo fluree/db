@@ -1,0 +1,50 @@
+[package]
+name = "fluree-db-backup"
+description = "Online, incremental backups of a Fluree deployment, and whole-deployment restore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# S3 stores, for the live deployment and for the backup repository.
+aws = ["dep:fluree-db-storage-aws", "dep:aws-config", "fluree-db-connection/aws"]
+# Opt-in LocalStack-backed S3 tests (auto-start via testcontainers; needs Docker).
+aws-testcontainers = ["aws", "dep:testcontainers", "dep:aws-sdk-s3"]
+
+[dependencies]
+fluree-db-api = { path = "../fluree-db-api" }
+fluree-db-binary-index = { path = "../fluree-db-binary-index" }
+fluree-db-connection = { path = "../fluree-db-connection" }
+fluree-db-consensus = { path = "../fluree-db-consensus", features = ["checkpoint"] }
+fluree-db-core = { path = "../fluree-db-core" }
+fluree-db-indexer = { path = "../fluree-db-indexer" }
+fluree-db-nameservice = { path = "../fluree-db-nameservice" }
+fluree-db-storage-aws = { path = "../fluree-db-storage-aws", optional = true }
+aws-config = { workspace = true, optional = true }
+aws-sdk-s3 = { workspace = true, optional = true }
+testcontainers = { version = "0.28", optional = true }
+
+async-trait = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+fluree-db-api = { path = "../fluree-db-api", features = ["http"] }
+fluree-db-consensus = { path = "../fluree-db-consensus", features = ["raft"] }
+fluree-db-server = { path = "../fluree-db-server", default-features = false, features = ["native", "credential", "raft"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
