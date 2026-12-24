@@ -14,7 +14,7 @@
 use fluree_db_consensus::raft::checkpoint::{
     NameServiceCheckpoint, RestoreAbort, RestoreMarker, RESTORE_MARKER_KEY,
 };
-use fluree_db_core::reasoning_index::ReasoningIndexes;
+use fluree_db_core::reasoning_index::{ReasoningIndexId, ReasoningIndexes, RegistrationState};
 use fluree_db_nameservice::DroppedLedger;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,9 @@ pub struct RestoreReport {
     pub copied: CopyCounts,
     /// Branches restored without their index, to reindex.
     pub reindex: Vec<String>,
+    /// Reasoning indexes restored without what they had derived, to refresh.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refresh_reasoning: Vec<ReasoningIndexRef>,
     /// Graph sources restored without their index, to resynchronise from
     /// their ledgers.
     pub resync: Vec<GraphSourceRef>,
@@ -69,6 +72,13 @@ pub struct RestoreReport {
     /// are restored without them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_transactions: Vec<MissingTransaction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningIndexRef {
+    pub branch: String,
+    pub index: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -256,6 +266,7 @@ async fn restore(
         log_index,
         copied: copier.stats.snapshot(),
         reindex: installing.reindex,
+        refresh_reasoning: installing.refresh_reasoning,
         resync: installing.resync,
         cannot_rebuild: installing.cannot_rebuild,
         not_copied: plan.not_copied,
@@ -419,6 +430,7 @@ async fn copy(
 struct Installing {
     file: Vec<u8>,
     reindex: Vec<String>,
+    refresh_reasoning: Vec<ReasoningIndexRef>,
     resync: Vec<GraphSourceRef>,
     cannot_rebuild: Vec<GraphSourceRef>,
 }
@@ -439,10 +451,20 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
             reindex.push(id);
         }
     }
+    let mut refresh_reasoning = Vec::new();
     for (id, stored) in &mut checkpoint.data.reasoning_indexes {
         let mut indexes: ReasoningIndexes =
             serde_json::from_str(&stored.json).map_err(|e| corrupt(e.to_string()))?;
-        if strip_reasoning(&mut indexes, covered.reasoning.get(id.as_str())) {
+        let stripped = strip_reasoning(&mut indexes, covered.reasoning.get(id.as_str()));
+        if !stripped.is_empty() {
+            let active = stripped.into_iter().filter(|index| {
+                let entry = &indexes.indexes[index];
+                matches!(entry.registration.state, RegistrationState::Active)
+            });
+            refresh_reasoning.extend(active.map(|index| ReasoningIndexRef {
+                branch: id.clone(),
+                index: index.as_str().to_string(),
+            }));
             stored.json = serde_json::to_string(&indexes).map_err(|e| corrupt(e.to_string()))?;
         }
     }
@@ -464,7 +486,7 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
         }
         for (branch, indexes) in &mut dropped.reasoning_indexes {
             let key = format!("{}:{branch}@{instance}", dropped.name);
-            changed |= strip_reasoning(indexes, covered.reasoning.get(&key));
+            changed |= !strip_reasoning(indexes, covered.reasoning.get(&key)).is_empty();
         }
         if changed {
             versioned.json =
@@ -490,20 +512,24 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
     Ok(Installing {
         file: checkpoint.to_json(),
         reindex,
+        refresh_reasoning,
         resync,
         cannot_rebuild,
     })
 }
 
 /// Drop the published generation of every reasoning index not in `kept`.
-/// Returns whether anything changed.
-fn strip_reasoning(indexes: &mut ReasoningIndexes, kept: Option<&BTreeSet<String>>) -> bool {
-    let mut changed = false;
+/// Returns those it dropped.
+fn strip_reasoning(
+    indexes: &mut ReasoningIndexes,
+    kept: Option<&BTreeSet<String>>,
+) -> Vec<ReasoningIndexId> {
+    let mut dropped = Vec::new();
     for (id, entry) in &mut indexes.indexes {
         if entry.head.is_some() && !kept.is_some_and(|k| k.contains(id.as_str())) {
             entry.head = None;
-            changed = true;
+            dropped.push(id.clone());
         }
     }
-    changed
+    dropped
 }

@@ -57,9 +57,9 @@ pub struct BackupReport {
     pub resumed: bool,
     pub recaptures: u32,
     pub branches: usize,
-    /// Branches whose index was not copied, with why. They restore by
-    /// rebuilding the index.
-    pub uncovered: Vec<(String, String)>,
+    /// Indexes that were not copied. Their branches restore without them,
+    /// to rebuild.
+    pub uncovered: Vec<UncoveredIndex>,
     pub not_copied: Vec<String>,
     /// Transactions the store did not hold, now or in an earlier backup.
     /// Their commits are in the backup without them.
@@ -69,6 +69,17 @@ pub struct BackupReport {
     pub expired: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collected: Option<CollectReport>,
+}
+
+/// An index of a branch that was not copied, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UncoveredIndex {
+    pub branch: String,
+    /// The reasoning index it is; `None` for the branch's own index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_index: Option<String>,
+    pub why: String,
 }
 
 /// Back up the deployment `cluster` checkpoints, whose objects are in
@@ -271,7 +282,7 @@ pub(crate) struct Copied {
     /// Keys to seal, dependencies first.
     seal: Vec<String>,
     coverage: Vec<Coverage>,
-    uncovered: Vec<(String, String)>,
+    uncovered: Vec<UncoveredIndex>,
 }
 
 pub(crate) fn chains(plan: &Plan) -> HashMap<String, Vec<StorageNamespace>> {
@@ -333,7 +344,11 @@ async fn copy_checkpoint(
                 }
                 IndexOutcome::Uncovered(why) => {
                     tracing::warn!(branch = %branch.key, %why, "index not copied");
-                    copied.uncovered.push((branch.key.clone(), why));
+                    copied.uncovered.push(UncoveredIndex {
+                        branch: branch.key.clone(),
+                        reasoning_index: None,
+                        why,
+                    });
                 }
             }
         }
@@ -345,6 +360,11 @@ async fn copy_checkpoint(
                 }
                 IndexOutcome::Uncovered(why) => {
                     tracing::warn!(branch = %branch.key, %index_id, %why, "reasoning index not copied");
+                    copied.uncovered.push(UncoveredIndex {
+                        branch: branch.key.clone(),
+                        reasoning_index: Some(index_id.clone()),
+                        why,
+                    });
                 }
             }
         }

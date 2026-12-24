@@ -89,7 +89,7 @@ fluree backup run \
 
 The report gives the published checkpoint's id, term and log index, and what the run copied. It also flags:
 
-- each branch whose index could not be copied,
+- each index that could not be copied, reasoning indexes included,
 - each item it did not copy, such as data held outside the store,
 - commits backed up without their transaction payload, by branch. `--json` lists each commit.
 
@@ -146,6 +146,7 @@ A restore refuses a store that already holds data. If it stops partway, run the 
 The report lists what needs attention afterwards:
 
 - **Ledgers to reindex.** Their index was not in the backup, so queries read from commits until a reindex runs: `fluree reindex <ledger> --remote <name>`, or `POST /v1/fluree/reindex`.
+- **Reasoning indexes to refresh.** Their registrations are restored, but what they had derived was not in the backup: `fluree reasoning-indexes refresh <ledger> --index <id>`.
 - **Graph sources to rebuild.** BM25 indexes rebuild with `fluree bm25 sync --index <name>` or `POST /v1/fluree/bm25/sync`. Vector indexes rebuild with `resync_vector_index` in the Rust API.
 - **Graph sources this release cannot rebuild.** Geo graph sources come back without their index (`cannotRebuild` in the JSON report).
 

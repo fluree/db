@@ -232,8 +232,17 @@ fn print_backup(report: &BackupReport) {
         copied.objects_present,
         copied.commits_read
     );
-    for (branch, why) in &report.uncovered {
-        println!("  {} {branch}: index not backed up ({why})", "!".yellow());
+    for index in &report.uncovered {
+        let which = match &index.reasoning_index {
+            Some(id) => format!("reasoning index {id}"),
+            None => "index".to_string(),
+        };
+        println!(
+            "  {} {}: {which} not backed up ({})",
+            "!".yellow(),
+            index.branch,
+            index.why
+        );
     }
     for what in &report.not_copied {
         println!("  {} not copied: {what}", "!".yellow());
@@ -304,6 +313,18 @@ fn print_restore(report: &RestoreReport) {
         );
         for ledger in &report.reindex {
             println!("    {ledger}");
+        }
+    }
+    if !report.refresh_reasoning.is_empty() {
+        println!(
+            "  {} these reasoning indexes restored empty; refresh each:",
+            "!".yellow()
+        );
+        for index in &report.refresh_reasoning {
+            println!(
+                "    fluree reasoning-indexes refresh {} --index {}",
+                index.branch, index.index
+            );
         }
     }
     if !report.resync.is_empty() {

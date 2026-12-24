@@ -102,3 +102,46 @@ async fn a_reasoning_index_answers_in_the_restored_deployment() {
     let indexes = &installed.data.reasoning_indexes[0].1.json;
     assert!(indexes.contains("manifest"), "{indexes}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reasoning_index_that_is_not_backed_up_is_reported() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let live = file_store(live_dir.path());
+    let (fluree, index) = with_reasoning_index(live_dir.path()).await;
+    let file = with_indexes(live_dir.path(), &fluree, 10).await;
+    let indexes = fluree.reasoning_indexes("bk:main").await.unwrap();
+    let manifest = &indexes.indexes[&index].head.as_ref().unwrap().manifest;
+
+    for stored in [true, false] {
+        if !stored {
+            let mut keys = live.list("").await.unwrap();
+            keys.retain(|key| key.contains(&manifest.address_digest()));
+            assert_eq!(keys.len(), 1);
+            live.delete(&keys[0]).await.unwrap();
+        }
+        let cluster = FakeCluster::with([file.clone()]);
+        let repo = Repository::init(memory(), Policy { keep_days: None })
+            .await
+            .unwrap();
+        let backup = run_backup(Arc::clone(&live), &repo, &cluster, &options())
+            .await
+            .unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let target = file_store(target.path());
+        let restore = run_restore(&repo, target, &cluster, &RestoreOptions::default())
+            .await
+            .unwrap();
+        assert!(restore.reindex.is_empty(), "{:?}", restore.reindex);
+        let uncovered = backup.uncovered.iter().map(|u| {
+            assert_eq!(u.branch, "bk:main");
+            u.reasoning_index.as_deref().unwrap()
+        });
+        let refresh = restore.refresh_reasoning.iter().map(|r| {
+            assert_eq!(r.branch, "bk:main");
+            r.index.as_str()
+        });
+        let expected = if stored { vec![] } else { vec![index.as_str()] };
+        assert_eq!(uncovered.collect::<Vec<_>>(), expected);
+        assert_eq!(refresh.collect::<Vec<_>>(), expected);
+    }
+}
