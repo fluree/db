@@ -29,6 +29,8 @@ Not included:
 - A mapping document stored at a `fluree:` address of its own. The run reports each one; copy them separately.
 - The cluster's membership, Raft log and queued transactions. A restored cluster keeps its own membership.
 
+**Protect the repository as you protect the cluster's own store.** It holds all of your data, and any credential stored with a graph source: a definition created with a literal secret is copied with the secret in it. To keep secrets out of both, name an environment variable instead, as with [`azure_client_secret_env`](../graph-sources/delta.md) and the other `_env` settings.
+
 A backup refuses an encrypted store, and the cluster refuses a checkpoint while permanent erasure has reached any branch.
 
 ## Common options
