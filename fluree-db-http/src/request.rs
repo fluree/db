@@ -358,10 +358,23 @@ fn has_dots(segment: &str) -> bool {
         .any(|part| matches!(part, b"." | b".."))
 }
 
+/// Refuse a placeholder in the name of a query parameter or of a body's member:
+/// names are sent as they are written.
+fn check_name(name: &str, at: &str) -> Result<()> {
+    if name.contains(['{', '}']) {
+        return Err(HttpSourceError::mapping(
+            at,
+            "a name is sent as it is written, so it cannot hold a placeholder",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_query(json: &Json) -> Result<Vec<(String, Template)>> {
     let mut query = Vec::new();
     for (name, value) in members(json, "request > query")? {
         let at = format!("request > query > {name}");
+        check_name(name, &at)?;
         let values = match value {
             Json::Array(values) => values.as_slice(),
             one => std::slice::from_ref(one),
@@ -426,7 +439,9 @@ impl Body {
                 members
                     .iter()
                     .map(|(name, value)| {
-                        let value = Self::parse(value, &format!("{at} > {name}"))?;
+                        let at = format!("{at} > {name}");
+                        check_name(name, &at)?;
+                        let value = Self::parse(value, &at)?;
                         Ok((name.clone(), value))
                     })
                     .collect::<Result<_>>()?,

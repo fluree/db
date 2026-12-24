@@ -34,6 +34,12 @@ impl Context {
                     "is not a prefix; a context here only gives names to IRIs",
                 ));
             }
+            if term == "urn" {
+                return Err(HttpSourceError::mapping(
+                    at,
+                    "cannot be a prefix; `urn:` starts an IRI in full",
+                ));
+            }
             match iri.as_str() {
                 Some(iri) if is_absolute_iri(iri) => terms.push((term.clone(), iri.to_owned())),
                 _ => return Err(HttpSourceError::mapping(at, "must be an absolute IRI")),

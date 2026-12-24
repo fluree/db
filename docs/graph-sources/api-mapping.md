@@ -237,6 +237,9 @@ end the IRI, or be followed by a character that a value always escapes, such as
 | A value that does not fit its `@type` or `@format` | An error |
 | A code missing from `@map`, with no `@default` | An error |
 
+A response is read as the whole answer. When an API returns a list in pages, the
+nodes of the page in the response are the only ones there are.
+
 An error names the place in the response, such as `$.data.methods[2].type`, and
 the kind of value found there. It leaves the value itself out. `fluree api test`
 adds the code that an `@map` is missing.

@@ -1036,6 +1036,26 @@ fn a_mapping_that_cannot_work_is_refused_when_it_is_read() {
         (
             base(
                 r#""any""#,
+                r#"{"get": "/p/{id}", "query": {"{id}": "x"}}"#,
+                node,
+            ),
+            "`request > query > {id}`: a name is sent as it is written",
+        ),
+        (
+            base(
+                r#""any""#,
+                r#"{"post": "/p/{id}", "body": {"in": [{"a{id}": "x"}]}}"#,
+                node,
+            ),
+            "`request > body > in > a{id}`: a name is sent as it is written",
+        ),
+        (
+            base(r#""any""#, get, node).replace("\"ex\":", "\"urn\": \"http://u.org/\", \"ex\":"),
+            "`@context > urn`: cannot be a prefix",
+        ),
+        (
+            base(
+                r#""any""#,
                 r#"{"get": "/p/{id}", "headers": {"X A": "x"}}"#,
                 node,
             ),
