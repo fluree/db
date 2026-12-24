@@ -3,6 +3,8 @@
 
 use super::*;
 use fluree_db_api::{CommitOpts, TxnOpts};
+use futures::stream::{self, StreamExt};
+use std::collections::BTreeMap;
 
 /// Insert as [`insert`] does, and have the commit keep its transaction.
 async fn insert_kept(fluree: &Fluree, ledger_id: &str, id: &str, name: &str) {
@@ -302,4 +304,138 @@ async fn a_backup_waits_for_a_collection_no_longer_than_its_limit() {
     let refused = run_backup(memory(), &repo, &FakeCluster::default(), &impatient).await;
     let refused = refused.unwrap_err().to_string();
     assert_eq!(refused, "the repository is being collected");
+}
+
+/// A store on a machine that can lose power: what was written is on the
+/// device once it was synced, or lost.
+#[derive(Debug)]
+struct Volatile {
+    device: Arc<dyn ObjectStore>,
+    unsynced: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Requests left before the power goes.
+    left: Mutex<Option<usize>>,
+}
+
+impl Volatile {
+    fn over(device: Arc<dyn ObjectStore>, left: usize) -> Arc<Self> {
+        Arc::new(Self {
+            device,
+            unsynced: Mutex::default(),
+            left: Mutex::new(Some(left)),
+        })
+    }
+
+    fn request(&self, key: &str) -> crate::store::StoreResult<()> {
+        match self.left.lock().unwrap().as_mut() {
+            Some(0) => Err(gone_away(key)),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Start the machine again, without what it had not synced. Returns how
+    /// many requests were left.
+    fn restart(&self) -> usize {
+        self.unsynced.lock().unwrap().clear();
+        self.left.lock().unwrap().take().unwrap()
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Volatile {
+    async fn get(&self, key: &str) -> crate::store::StoreResult<Option<Vec<u8>>> {
+        self.request(key)?;
+        let unsynced = self.unsynced.lock().unwrap().get(key).cloned();
+        match unsynced {
+            Some(bytes) => Ok(Some(bytes)),
+            None => self.device.get(key).await,
+        }
+    }
+    async fn exists(&self, key: &str) -> crate::store::StoreResult<bool> {
+        self.request(key)?;
+        let unsynced = self.unsynced.lock().unwrap().contains_key(key);
+        Ok(unsynced || self.device.exists(key).await?)
+    }
+    async fn list(&self, prefix: &str) -> crate::store::StoreResult<Vec<String>> {
+        self.request(prefix)?;
+        let mut keys = self.device.list(prefix).await?;
+        let unsynced = self.unsynced.lock().unwrap();
+        keys.extend(unsynced.keys().filter(|k| k.starts_with(prefix)).cloned());
+        Ok(keys)
+    }
+    /// The marker is on the device at once. Were it lost with the rest, the
+    /// next run would take the store for another one and trust no record.
+    async fn put(&self, key: &str, bytes: &[u8]) -> crate::store::StoreResult<()> {
+        self.request(key)?;
+        if key == RESTORE_MARKER_KEY {
+            return self.device.put(key, bytes).await;
+        }
+        let mut unsynced = self.unsynced.lock().unwrap();
+        unsynced.insert(key.to_string(), bytes.to_vec());
+        Ok(())
+    }
+    async fn create(&self, _: &str, _: &[u8]) -> crate::store::StoreResult<bool> {
+        unreachable!("a restore only puts")
+    }
+    async fn replace(
+        &self,
+        _: &str,
+        _: Option<Vec<u8>>,
+        _: Vec<u8>,
+    ) -> crate::store::StoreResult<bool> {
+        unreachable!("a restore only puts")
+    }
+    async fn delete(&self, key: &str) -> crate::store::StoreResult<()> {
+        self.request(key)?;
+        self.unsynced.lock().unwrap().remove(key);
+        self.device.delete(key).await
+    }
+    async fn sync(&self) -> crate::store::StoreResult<()> {
+        self.request("")?;
+        let unsynced = std::mem::take(&mut *self.unsynced.lock().unwrap());
+        for (key, bytes) in unsynced {
+            self.device.put(&key, &bytes).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Restore into a machine that loses power after `requests` requests, then
+/// again once it is back, and check that every object is on its device.
+/// Returns how many requests the first run made.
+async fn restored_past_a_power_cut(requests: usize) -> usize {
+    let (repo, cluster) = backed_up().await;
+    let device = memory();
+    let target = Volatile::over(Arc::clone(&device), requests);
+    let options = RestoreOptions::default();
+    let first = run_restore(&repo, target.clone(), &cluster, &options).await;
+    let left = target.restart();
+    // A run cut off once its job had ended had restored everything.
+    if first.is_err() && !repo.state().await.unwrap().jobs.is_empty() {
+        end_lease(&repo).await;
+        let restored = run_restore(&repo, target, &cluster, &options)
+            .await
+            .unwrap_or_else(|e| panic!("cut after {requests}: {e}"));
+        assert!(restored.reindex.is_empty(), "cut after {requests}");
+    }
+    let mut stored = objects(&device, "").await;
+    stored.remove(RESTORE_MARKER_KEY);
+    let expected = objects(repo.store(), crate::repo::OBJECTS).await;
+    let lost: Vec<_> = expected.difference(&stored).collect();
+    assert!(lost.is_empty(), "cut after {requests}: {lost:?} lost");
+    requests - left
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_past_a_power_cut_has_every_object_on_the_device() {
+    let requests = restored_past_a_power_cut(10_000).await;
+    assert!(requests > 20, "{requests}");
+    stream::iter(0..requests)
+        .map(|n| tokio::spawn(restored_past_a_power_cut(n)))
+        .buffer_unordered(8)
+        .for_each(|run| async move { assert!(run.is_ok(), "{run:?}") })
+        .await;
 }
