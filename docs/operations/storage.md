@@ -725,6 +725,8 @@ fluree server run --storage-path /var/lib/fluree
 
 ## Backup and Recovery
 
+A Raft cluster is backed up while it runs with [`fluree backup`](../cli/backup.md), into a repository on any storage, and restored from one into a new cluster. See [Backup and restore](raft-clusters.md#backup-and-restore). The approaches below are for a single server.
+
 ### Memory Storage
 
 No native backup (data is ephemeral):

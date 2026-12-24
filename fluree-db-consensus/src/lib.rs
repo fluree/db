@@ -28,7 +28,7 @@ pub mod caching;
 // the server's peer-mode forwarder, which does not enable `raft`.
 pub use fluree_raft_core::http;
 pub mod local;
-#[cfg(feature = "raft")]
+#[cfg(feature = "checkpoint")]
 pub mod raft;
 pub mod retention;
 

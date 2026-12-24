@@ -288,27 +288,36 @@ pub enum RestoreCommand {
 }
 
 /// Why a restore command was refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum RestoreRefusal {
     /// The group holds data a restore would mix with.
+    #[error("the group holds data")]
     HoldsData,
     /// Another operation is staged, or installed this group's data.
+    #[error("restore operation {operation} holds this group")]
     OtherOperation { operation: String },
     /// The operation is staged for, or installed, another file or part
     /// count.
+    #[error("the operation is restoring another checkpoint file")]
     OtherCheckpoint,
     /// The operation has no staged parts.
+    #[error("the operation has nothing staged")]
     NotStaged,
     /// The part number is not below the operation's part count.
+    #[error("part {number} is past the operation's {parts} parts")]
     PartOutOfRange { number: u32, parts: u32 },
     /// The part is staged with other bytes.
+    #[error("part {number} is staged with other bytes")]
     PartConflict { number: u32 },
     /// The commit came before these parts.
+    #[error("parts {missing:?} are not staged")]
     MissingParts { missing: Vec<u32> },
     /// The staged parts joined are not the file the operation names: their
     /// digest is `found`.
+    #[error("the staged parts have digest {found}, not the operation's")]
     DigestMismatch { found: String },
     /// The staged file is not a checkpoint this release reads.
+    #[error(transparent)]
     Unreadable(UnreadableCheckpoint),
 }
 

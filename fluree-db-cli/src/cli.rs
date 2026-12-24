@@ -753,6 +753,13 @@ pub enum Commands {
         action: ClusterAction,
     },
 
+    /// Back up a Raft cluster to a repository, and restore one from it
+    #[cfg(feature = "server")]
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+
     /// Drop a ledger or graph source. A dropped ledger's data is kept until
     /// purged, so it can be restored; `--hard` deletes it now.
     Drop {
@@ -2682,6 +2689,162 @@ pub enum EncryptionAction {
 
     /// Print a fresh base64 AES-256 key for AES256Key / AES256Keys
     GenerateKey,
+}
+
+/// Where a backup repository is: a folder, or `s3://bucket/prefix`.
+#[cfg(feature = "server")]
+#[derive(clap::Args, Debug, Clone)]
+pub struct BackupRepoArgs {
+    /// The repository: a folder, or `s3://bucket/prefix`
+    #[arg(long, value_name = "LOCATION")]
+    pub repo: String,
+
+    /// Endpoint of an S3-compatible service holding the repository
+    #[arg(long, value_name = "URL")]
+    pub repo_endpoint: Option<String>,
+}
+
+/// The store a cluster's nodes keep their ledgers in, as the server is
+/// configured with it.
+#[cfg(feature = "server")]
+#[derive(clap::Args, Debug, Clone)]
+pub struct BackupStoreArgs {
+    /// The cluster's storage folder (the server's --storage-path)
+    #[arg(
+        long,
+        value_name = "DIR",
+        required_unless_present = "connection_config"
+    )]
+    pub storage_path: Option<PathBuf>,
+
+    /// The server's connection config (JSON-LD), for S3 storage
+    #[arg(long, value_name = "PATH", conflicts_with = "storage_path")]
+    pub connection_config: Option<PathBuf>,
+}
+
+/// How to reach a cluster's admin routes.
+#[cfg(feature = "server")]
+#[derive(clap::Args, Debug, Clone)]
+pub struct BackupClusterArgs {
+    /// Admin URL of a cluster member's private listener
+    /// (e.g. http://node-1:9090). Repeat for each member; the leader
+    /// answers.
+    #[arg(long = "cluster", value_name = "URL", required = true)]
+    pub members: Vec<String>,
+
+    /// Bearer token for the admin routes, when the server requires one
+    #[arg(long, env = "FLUREE_ADMIN_TOKEN", hide_env_values = true)]
+    pub admin_token: Option<String>,
+}
+
+/// `backup` subcommands.
+#[cfg(feature = "server")]
+#[derive(Subcommand, Debug)]
+pub enum BackupAction {
+    /// Create an empty repository
+    Init {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// How many days back a restore can reach: a checkpoint expires
+        /// once the one after it is older than this (the newest is always
+        /// kept). Default: keep every checkpoint.
+        #[arg(long)]
+        keep_days: Option<u32>,
+    },
+
+    /// Change how long the repository keeps checkpoints
+    Policy {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// How many days back a restore can reach: a checkpoint expires
+        /// once the one after it is older than this
+        #[arg(long, required_unless_present = "keep_all")]
+        keep_days: Option<u32>,
+
+        /// Keep every checkpoint
+        #[arg(long, conflicts_with = "keep_days")]
+        keep_all: bool,
+    },
+
+    /// Back up the cluster: take a checkpoint, copy what changed, publish it,
+    /// then expire and collect by the repository's policy
+    Run {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        #[command(flatten)]
+        store: BackupStoreArgs,
+
+        #[command(flatten)]
+        cluster: BackupClusterArgs,
+
+        /// Publish without expiring or collecting
+        #[arg(long)]
+        no_collect: bool,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List the repository's checkpoints and jobs
+    List {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// Print the repository state as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Restore a checkpoint into a new cluster whose store is empty
+    Restore {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// The new cluster's store
+        #[command(flatten)]
+        store: BackupStoreArgs,
+
+        #[command(flatten)]
+        cluster: BackupClusterArgs,
+
+        /// The checkpoint to restore. Default: the newest.
+        #[arg(long)]
+        checkpoint: Option<String>,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Drop a job whose run stopped and that no later run should finish,
+    /// such as a restore you are giving up. Refuses a job whose lease is
+    /// live. A restore is aborted in its cluster first, which drops what the
+    /// restore staged; one the cluster already installed is not aborted
+    Abort {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// The job's id, as `fluree backup list` shows it
+        job: String,
+
+        /// For a restore: admin URL of a member of the cluster it restores
+        /// into. Repeat for each member; the leader answers.
+        #[arg(long = "cluster", value_name = "URL")]
+        members: Vec<String>,
+
+        /// Bearer token for the admin routes, when the server requires one
+        #[arg(long, env = "FLUREE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: Option<String>,
+
+        /// For a restore into a cluster you are discarding: drop the job
+        /// without asking the cluster, so whether it installed stays unknown
+        #[arg(long, conflicts_with = "members")]
+        repository_only: bool,
+    },
 }
 
 /// `cluster` subcommands.
