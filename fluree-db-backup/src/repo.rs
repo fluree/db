@@ -4,7 +4,7 @@
 //! | Key | Holds |
 //! |---|---|
 //! | `state.json` | Policy, published checkpoints, pins, registered jobs. Changed only by conditional replace. |
-//! | `objects/plain/<live key>` | Objects, at their live key. Written only if absent. |
+//! | `objects/plain/<live key>` | Objects, at their live key, their bytes checked against the content id. |
 //! | `seals/plain/<live key>` | Seal of a checkpoint head: everything beneath it is present and verified. |
 //! | `checkpoints/<id>/checkpoint.json` | The checkpoint file as captured. |
 //! | `checkpoints/<id>/manifest-<digest>.json` | What the checkpoint holds, per branch, and which of its indexes were copied and verified. |
@@ -13,8 +13,8 @@
 //!
 //! A checkpoint is published when `state.json` lists it; nothing else
 //! publishes it. The state names the checkpoint's file and manifest by
-//! digest, so neither is trusted further than its bytes. `plain` names how objects are stored: as the live store
-//! holds them, unencrypted.
+//! digest, so neither is trusted further than its bytes. `plain` names how
+//! objects are stored: as the live store holds them, unencrypted.
 
 use crate::plan::BranchPlan;
 use crate::store::ObjectStore;
