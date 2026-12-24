@@ -151,6 +151,10 @@ The envelope is released in one place, once the propose loop has settled what be
 - `CompareAndSetRef` — generic CAS over a named ref, gated by an expected-prior CID.
 - `PushStatus`, `PushConfig`, `PublishGraphSource*` — peer / graph-source state.
 
+**Restore:**
+
+- `Restore(Begin | Part | Commit | Abort)` — install a checkpoint file into a group that holds no data, in pieces of at most 128 KiB staged out of sight until the commit checks them against the file's digest and installs it at once. Only a new group restoring a backup proposes them.
+
 The log can carry any of these; the state machine resolves them deterministically against the in-memory `NameServiceState`.
 
 ## Snapshot design

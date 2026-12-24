@@ -5,8 +5,8 @@
 //! across restarts doesn't matter.
 
 use super::{
-    LogEntry, LogId, LogState, RaftLogStore, RaftSnapshotStore, RaftStorage, SnapshotId,
-    SnapshotMeta, StorageError, Vote,
+    fitting_prefix, LogEntry, LogId, LogState, RaftLogStore, RaftSnapshotStore, RaftStorage,
+    SnapshotId, SnapshotMeta, StorageError, Vote,
 };
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
@@ -50,6 +50,20 @@ impl RaftLogStore for MemoryRaftLogStore {
     async fn read_range(&self, range: Range<u64>) -> Result<Vec<LogEntry>, StorageError> {
         let state = self.state.read().map_err(|_| lock_poisoned("log store"))?;
         Ok(state.entries.range(range).map(|(_, e)| e.clone()).collect())
+    }
+
+    async fn read_range_within(
+        &self,
+        range: Range<u64>,
+        max_bytes: u64,
+    ) -> Result<Vec<LogEntry>, StorageError> {
+        let state = self.state.read().map_err(|_| lock_poisoned("log store"))?;
+        let entries = state.entries.range(range);
+        let keep = fitting_prefix(
+            entries.clone().map(|(_, e)| e.payload.len() as u64),
+            max_bytes,
+        );
+        Ok(entries.take(keep).map(|(_, e)| e.clone()).collect())
     }
 
     async fn truncate_from(&self, from_index: u64) -> Result<(), StorageError> {
@@ -216,6 +230,26 @@ mod tests {
         assert_eq!(got.len(), 3);
         assert_eq!(got[0].log_id, LogId::new(1, 1));
         assert_eq!(got[2].log_id, LogId::new(1, 3));
+    }
+
+    #[tokio::test]
+    async fn a_bounded_read_returns_the_prefix_that_fits() {
+        let store = MemoryRaftLogStore::new();
+        let sized = |index: u64| LogEntry {
+            log_id: LogId::new(1, index),
+            payload: vec![index as u8; 100],
+        };
+        store
+            .append(&(1..=5).map(sized).collect::<Vec<_>>())
+            .await
+            .unwrap();
+        let read = async |range, max_bytes| -> Vec<u64> {
+            let got = store.read_range_within(range, max_bytes).await.unwrap();
+            got.iter().map(|e| e.log_id.index).collect()
+        };
+        assert_eq!(read(2..6, 250).await, [2, 3]);
+        assert_eq!(read(2..6, 10).await, [2]);
+        assert!(read(6..9, 10).await.is_empty());
     }
 
     #[tokio::test]

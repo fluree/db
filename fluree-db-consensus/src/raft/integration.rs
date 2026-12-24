@@ -282,7 +282,9 @@ impl RaftIntegration {
         let waiter_map = Arc::new(WaiterMap::new());
         let staged_receipts = Arc::new(StagedReceiptMap::new());
         let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
-        let log = LogAdapter::new(Arc::clone(&storage));
+        let log = LogAdapter::new(Arc::clone(&storage)).with_batch_bytes(
+            runtime::append_batch_bytes(&config.network_config.transport),
+        );
         // `open` restores state from storage's current snapshot if one
         // exists; required on restart so openraft's log replay starts
         // from `last_applied + 1` instead of index 0 (the latter
