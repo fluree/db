@@ -690,13 +690,6 @@ fn state_binding(state: &NameServiceState, name: &str) -> Option<NameBinding> {
         .ok()
 }
 
-/// [`NameServiceEvent::LedgerCreated`] for each branch a command made
-/// visible. A binding written active announces every branch it shows that
-/// has a record: the state holds no copy of the binding it replaced, so
-/// branches it already showed are announced again; a new branch is
-/// announced by the write that confirms its create. A record registered
-/// under a binding that already shows its branch, as a mirrored copy's is,
-/// announces that branch.
 /// Every commit head `state` holds, as advances: what a bulk load reports
 /// in place of the per-entry applies that would have.
 fn head_advances(state: &NameServiceState) -> impl Iterator<Item = Effect> + '_ {
@@ -750,6 +743,13 @@ fn bound_branches_created(state: &NameServiceState, name: &str) -> Vec<NameServi
         .collect()
 }
 
+/// [`NameServiceEvent::LedgerCreated`] for each branch a command made
+/// visible. A binding written active announces every branch it shows that
+/// has a record: the state holds no copy of the binding it replaced, so
+/// branches it already showed are announced again; a new branch is
+/// announced by the write that confirms its create. A record registered
+/// under a binding that already shows its branch, as a mirrored copy's is,
+/// announces that branch.
 fn created_events(
     cmd: &Command,
     response: &Response,
