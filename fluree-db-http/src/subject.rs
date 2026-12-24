@@ -171,13 +171,21 @@ pub(crate) fn datatype_and_language(
 
 /// Text with nothing to fill in.
 fn constant(text: &str, at: &str) -> Result<String> {
+    let is_path = crate::path::Path::is_path(text);
     let template = Template::parse(text).map_err(|reason| HttpSourceError::mapping(at, reason))?;
     match template.as_constant() {
-        Some(text) if !crate::path::Path::is_path(text) => Ok(text.to_owned()),
-        _ => Err(HttpSourceError::mapping(
-            at,
-            format!("must be written out, and `{text}` is read from elsewhere"),
-        )),
+        Some(text) if !is_path => Ok(text.to_owned()),
+        _ => {
+            let hint = if is_path {
+                r"; write `\$` for text that starts with one"
+            } else {
+                ""
+            };
+            Err(HttpSourceError::mapping(
+                at,
+                format!("must be written out, and `{text}` is read from elsewhere{hint}"),
+            ))
+        }
     }
 }
 

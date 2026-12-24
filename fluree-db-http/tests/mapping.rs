@@ -195,6 +195,15 @@ fn a_property_reads_a_value_text_or_a_reference() {
         ),
         (r#""$.a[*]""#, r#"{"a": []}"#, vec![]),
         (r#""$.a[1]""#, r#"{"a": ["x", "y"]}"#, vec!["\"y\"".into()]),
+        // A `$` that starts no path.
+        (r#""\\$""#, "{}", vec!["\"$\"".into()]),
+        (r#"{"@value": "\\$.a"}"#, "{}", vec!["\"$.a\"".into()]),
+        (r#""\\${$.n}""#, r#"{"n": 7.50}"#, vec!["\"$7.50\"".into()]),
+        (
+            r#"{"@value": "$.a", "@map": {"USD": "\\$", "EUR": "€"}}"#,
+            r#"{"a": "USD"}"#,
+            vec!["\"$\"".into()],
+        ),
         // Numbers keep their own text; what the datatype cannot write is
         // rewritten exactly.
         (

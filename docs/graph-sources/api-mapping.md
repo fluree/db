@@ -86,7 +86,8 @@ A string in a mapping is one of three things:
 | `ACTIVE` | Text as it is |
 
 A brace or a backslash that is not part of a placeholder is written `\{`, `\}`
-or `\\`, which in a JSON file is `\\{` and so on.
+or `\\`, which in a JSON file is `\\{` and so on. Text that starts as a path does
+is written with `\$`: `"\\$"` is a dollar sign.
 
 Paths are a small part of JSONPath: `$.name`, `$['any name']`, `$[0]` and
 `$.items[*]`, which reads every element. There are no filters, slices or
