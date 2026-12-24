@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fluree_db_api::{ApiError, ApiSourceCreateConfig, Fluree, FlureeBuilder};
-use fluree_db_http::{ApiMapping, Json};
+use fluree_db_http::{ApiMapping, Json, Values};
 use fluree_db_iceberg::auth::AuthConfig;
 use serde_json::{json, Value};
 use wiremock::matchers::any;
@@ -1571,12 +1571,6 @@ async fn registration_refuses_what_no_query_could_use() {
     let world = world(1).await;
     let any = with_subject(PAYEES_MAPPING, "\"any\"");
     let shaped = with_subject(PAYEES_MAPPING, r#"{"@type": "ex:Payee"}"#);
-    let post = r#"{"version": 1, "@context": {"ex": "http://ex/"}, "subject": "any",
-        "request": {"post": "/p", "body": {"id": "{id}"}},
-        "node": {"@id": "http://ex/p/{id}", "ex:a": "$.a"}}"#;
-    // Asked about one subject, it would answer about another, whom the caller
-    // may not see.
-    let another = shaped.replace("payee/{payeeId}", "payee/{payeeId}/{$.bank}");
     let of = |mappings: &[(&str, &str)], change: &dyn Fn(&mut ApiSourceCreateConfig)| {
         let mut config = world.source("new", mappings);
         change(&mut config);
@@ -1586,19 +1580,9 @@ async fn registration_refuses_what_no_query_could_use() {
     let keep = |_: &mut ApiSourceCreateConfig| {};
     for (mappings, change, why) in [
         (
-            vec![("a", post)],
-            &keep as &dyn Fn(&mut ApiSourceCreateConfig),
-            "its request is a POST",
-        ),
-        (
             vec![("a", any.as_str()), ("b", any.as_str())],
-            &keep,
+            &keep as &dyn Fn(&mut ApiSourceCreateConfig),
             "each property of a node must come from one mapping",
-        ),
-        (
-            vec![("a", another.as_str())],
-            &keep,
-            "`@id` takes a value from the response",
         ),
         (
             vec![("a", any.as_str())],
@@ -1718,4 +1702,229 @@ async fn a_subject_can_be_expanded_from_the_source() {
     assert_eq!(answer[0]["ex:status"], "PENDING", "{answer}");
     assert_eq!(answer[0]["ex:bank"]["@id"], "https://example.org/bank/1");
     assert_eq!(world.asked(), ["/balances/1", "/payees/1"]);
+}
+
+const TRANSFER: &str = "https://example.org/transfer/";
+
+/// For an API with no way to fetch one transfer: it lists an account's.
+const TRANSFERS: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "https://example.org/pay#", "xsd": "http://www.w3.org/2001/XMLSchema#"},
+  "subject": {
+    "@type": "ex:Transfer",
+    "ex:account": {"ex:branchCode": "{branch}", "ex:accountNumber": "{account}"}
+  },
+  "request": {
+    "post": "/transfers/search",
+    "headers": {"X-Request-Id": "{new.uuid}"},
+    "body": {"account": {"branch": "{branch}", "number": "{account}"}}
+  },
+  "node": {
+    "@from": "$.transfers[*]",
+    "@id": "https://example.org/transfer/{$.transferId}",
+    "@type": "ex:Transfer",
+    "ex:status": "$.state",
+    "ex:amount": {"@value": "$.amount", "@type": "xsd:decimal"},
+    "ex:note": "$.notes[*]"
+  }
+}"#;
+
+/// What the bank lists for an account: on `0042/7` the transfers 1 to 13, the
+/// last of them on `0042/8` too, and on each one that no ledger knows of.
+fn listed(branch: &str, number: &str) -> Vec<usize> {
+    match (branch, number) {
+        ("0042", "7") => (1..=13).chain([97]).collect(),
+        ("0042", "8") => vec![13, 14, 98],
+        _ => vec![],
+    }
+}
+
+fn transfer(id: usize) -> String {
+    let state = ["SENT", "HELD"][id % 2];
+    let notes: Vec<String> = (0..id % 3).map(|n| format!("\"n{n}\"")).collect();
+    // A fault in one that nobody asks about fails nobody.
+    let amount = if id > 90 {
+        "\"much\"".into()
+    } else {
+        format!("{id}.50")
+    };
+    format!(
+        r#"{{"transferId": "{id}", "state": "{state}", "amount": {amount}, "notes": [{}]}}"#,
+        notes.join(",")
+    )
+}
+
+/// `bank:main` with transfers on accounts, the source `transfers`, and what its
+/// answers say of them in `transfers-twin:main`. 15 names no account, and the
+/// branch of 16's is empty.
+async fn bank() -> World {
+    let calls = Calls::default();
+    let server = MockServer::start().await;
+    let seen = Arc::clone(&calls);
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let body: Value = request.body_json().expect("a JSON body");
+            let text = |key: &str| body["account"][key].as_str().expect("text").to_owned();
+            let (branch, number) = (text("branch"), text("number"));
+            let made = format!("{} {branch}/{number}", request.url.path());
+            seen.lock().unwrap().push((made, Instant::now()));
+            let list: Vec<String> = listed(&branch, &number).into_iter().map(transfer).collect();
+            ResponseTemplate::new(200)
+                .set_body_string(format!(r#"{{"transfers": [{}]}}"#, list.join(",")))
+        })
+        .mount(&server)
+        .await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mut ledger = format!(
+        "<urn:a7> <{PAY}branchCode> \"0042\" ; <{PAY}accountNumber> 7 .\n\
+         <urn:a8> <{PAY}branchCode> \"0042\" ; <{PAY}accountNumber> 8 .\n\
+         <urn:a9> <{PAY}branchCode> \"\" ; <{PAY}accountNumber> 7 .\n"
+    );
+    for id in 1..=16 {
+        let accounts = match id {
+            13 => format!("<{PAY}account> <urn:a7>, <urn:a8> ;"),
+            14 => format!("<{PAY}account> <urn:a8> ;"),
+            15 => String::new(),
+            16 => format!("<{PAY}account> <urn:a9> ;"),
+            _ => format!("<{PAY}account> <urn:a7> ;"),
+        };
+        ledger +=
+            &format!("<{TRANSFER}{id}> a <{PAY}Transfer> ; {accounts} <{PAY}ref> \"r{id}\" .\n");
+    }
+    insert(&fluree, "bank:main", &ledger).await;
+    let mapping = ApiMapping::compile("transfers", TRANSFERS).unwrap();
+    let mut twin = String::new();
+    for id in 1..=14 {
+        let response = Json::parse(&format!(r#"{{"transfers": [{}]}}"#, transfer(id))).unwrap();
+        let tables = mapping
+            .read_response(&response, &Values::default())
+            .unwrap();
+        for triple in mapping.triples(&tables).unwrap() {
+            twin += &format!("{triple}\n");
+        }
+    }
+    insert(&fluree, "transfers-twin:main", &twin).await;
+    let world = World {
+        fluree,
+        calls,
+        server,
+    };
+    let mut config = world.source("transfers", &[("transfers", TRANSFERS)]);
+    config.ledger = Some("bank:main".into());
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    world
+}
+
+/// One request for each account, however many of its transfers are asked about,
+/// and each transfer has what the API says of it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_answers_for_every_subject_that_shares_its_request() {
+    let world = bank().await;
+    const EACH: &[&str] = &["/transfers/search 0042/7", "/transfers/search 0042/8"];
+    for (select, body, calls) in [
+        (
+            "*",
+            "?t ex:ref ?r . G{ ?t ex:status ?s ; ex:amount ?a }",
+            EACH,
+        ),
+        ("*", "?t ex:ref ?r OPTIONAL { G{ ?t ex:status ?s } }", EACH),
+        ("*", "?t ex:ref ?r . G{ ?t ex:note ?n }", EACH),
+        ("*", "?t ex:ref ?r . G{ ?t ?p ?o }", EACH),
+        (
+            "*",
+            "?t ex:ref ?r . G{ ?t ex:status ?s } G{ ?t ex:amount ?a }",
+            EACH,
+        ),
+        (
+            "*",
+            "?t ex:ref ?r FILTER NOT EXISTS { G{ ?t ex:status \"HELD\" } }",
+            EACH,
+        ),
+        (
+            "(COUNT(*) AS ?c)",
+            "?t ex:ref ?r . G{ ?t ex:status ?s }",
+            EACH,
+        ),
+        // A transfer that names two accounts is asked about in each.
+        (
+            "*",
+            "?t ex:ref \"r13\" . G{ ?t ex:status ?s ; ex:amount ?a }",
+            EACH,
+        ),
+        ("*", "?t ex:ref \"r2\" . G{ ?t ex:status ?s }", &EACH[..1]),
+        // The first names no account, and the second an account with no branch.
+        (
+            "*",
+            "?t ex:ref \"r15\" OPTIONAL { G{ ?t ex:status ?s } }",
+            &[],
+        ),
+        (
+            "*",
+            "?t ex:ref \"r16\" OPTIONAL { G{ ?t ex:status ?s } }",
+            &[],
+        ),
+    ] {
+        let query = format!("SELECT {select} WHERE {{ {body} }}");
+        let ask = |source: &str| sparql("FROM <bank:main>", source, &query);
+        let mut want = run(&world.fluree, &ask("transfers-twin:main"))
+            .await
+            .unwrap();
+        assert!(!want.is_empty(), "{body}");
+        let mut got = run(&world.fluree, &ask("transfers:main"))
+            .await
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{body}");
+        assert_eq!(world.asked(), calls, "{body}");
+    }
+}
+
+/// A list brings transfers that were not asked about. One the caller may not see
+/// is not shown because it shares an account with one they may.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_shows_only_the_subjects_the_caller_may_ask_about() {
+    let world = bank().await;
+    let ask = |ids: &[usize], hidden: Option<usize>| {
+        let iris = ids
+            .iter()
+            .map(|id| json!({"@id": format!("{TRANSFER}{id}")}));
+        let policy = hidden.map(|id| {
+            json!({"policy": [{
+                "@id": "ex:deny",
+                "@type": "f:AccessPolicy",
+                "f:action": {"@id": "https://ns.flur.ee/db#view"},
+                "f:onSubject": [{"@id": format!("{TRANSFER}{id}")}],
+                "f:allow": false,
+            }], "default-allow": true})
+        });
+        let query = json!({
+            "@context": {"ex": PAY},
+            "from": "bank:main",
+            "fromNamed": ["transfers:main"],
+            "select": "?s",
+            "where": [
+                ["values", ["?t", iris.collect::<Vec<_>>()]],
+                ["graph", "transfers:main", {"@id": "?t", "ex:status": "?s"}]
+            ],
+            "opts": policy.unwrap_or_else(|| json!({})),
+        });
+        let fluree = world.fluree.clone();
+        async move {
+            let rows = fluree
+                .query_from()
+                .jsonld(&query)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{e}\n{query}"));
+            rows.as_array().unwrap().len()
+        }
+    };
+    assert_eq!(ask(&[1, 2], None).await, 2);
+    assert_eq!(ask(&[1, 2], Some(2)).await, 1);
+    // The API lists it, and the ledger does not.
+    assert_eq!(ask(&[1, 97], None).await, 1);
+    assert_eq!(world.asked().len(), 3, "one request a query");
+    assert_eq!(ask(&[2], Some(2)).await, 0);
+    assert_eq!(world.asked(), [""; 0]);
 }

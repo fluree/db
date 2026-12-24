@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use fluree_db_iceberg::auth::SendCatalogAuth;
 use fluree_db_iceberg::net::service_client_builder;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{StatusCode, Url};
 use tokio::sync::Semaphore;
 use tracing::Instrument;
@@ -21,7 +21,7 @@ use tracing::Instrument;
 use crate::config::{ApiGsConfig, Limits};
 use crate::connection_error::{ConnectionError, Result};
 use crate::error::HttpSourceError;
-use crate::request::RenderedRequest;
+use crate::request::{Method, RenderedRequest};
 
 /// The least wait after a 429 or 503: it doubles each time, up to the longest.
 /// An API that says to come back at once, or does not say when, is not asked
@@ -92,8 +92,14 @@ impl ApiClient {
     }
 
     /// Make `request`, which `name` describes in messages. A 429 or 503 is
-    /// tried again, as the same request, until the limit on that runs out.
-    pub async fn get(&self, request: &RenderedRequest, name: &str) -> Result<Answer> {
+    /// tried again, as the same request, until the limit on that runs out, if
+    /// the request is `repeatable`.
+    pub async fn send(
+        &self,
+        request: &RenderedRequest,
+        name: &str,
+        repeatable: bool,
+    ) -> Result<Answer> {
         let span = tracing::debug_span!(
             "api_call",
             request = name,
@@ -104,7 +110,7 @@ impl ApiClient {
         );
         let started = Instant::now();
         async {
-            let answer = self.get_patiently(request, name).await;
+            let answer = self.send_patiently(request, name, repeatable).await;
             let span = tracing::Span::current();
             span.record("elapsed_ms", started.elapsed().as_millis() as u64);
             if let Ok(Answer::Body(body)) = &answer {
@@ -120,7 +126,12 @@ impl ApiClient {
         .await
     }
 
-    async fn get_patiently(&self, request: &RenderedRequest, name: &str) -> Result<Answer> {
+    async fn send_patiently(
+        &self,
+        request: &RenderedRequest,
+        name: &str,
+        repeatable: bool,
+    ) -> Result<Answer> {
         let url = self.url(request)?;
         let patience = Duration::from_secs(self.limits.retry_secs);
         let mut wait = FIRST_WAIT;
@@ -133,7 +144,7 @@ impl ApiClient {
             // Held for the attempt alone, so waiting blocks no other request.
             let permit = self.in_flight.acquire().await;
             let started = *first_sent.get_or_insert_with(Instant::now);
-            let response = self.send(&url, request, name).await?;
+            let response = self.send_once(&url, request, name).await?;
             let status = response.status();
             tracing::Span::current()
                 .record("status", status.as_u16())
@@ -143,6 +154,15 @@ impl ApiClient {
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
             ) {
                 return self.read(response, name).await;
+            }
+            if !repeatable {
+                return Err(call(
+                    name,
+                    format!(
+                        "the API answered {status}, and the mapping does not say that this \
+                         request is `repeatable`"
+                    ),
+                ));
             }
             let pause = retry_after(&response).unwrap_or_default().max(wait);
             drop((permit, response));
@@ -179,7 +199,7 @@ impl ApiClient {
         Ok(url)
     }
 
-    async fn send(
+    async fn send_once(
         &self,
         url: &Url,
         request: &RenderedRequest,
@@ -201,8 +221,16 @@ impl ApiClient {
         for (key, value) in &self.headers {
             headers.insert(key, value.clone());
         }
-        self.http
-            .get(url.clone())
+        let method = match request.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+        };
+        let mut sending = self.http.request(method, url.clone());
+        if let Some(body) = &request.body {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            sending = sending.body(body.clone());
+        }
+        sending
             .headers(headers)
             .send()
             .await

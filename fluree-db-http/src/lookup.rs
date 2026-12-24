@@ -2,14 +2,14 @@
 //! inputs in the subject's IRI, whether it supplies a property, and which calls
 //! are the same call.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use fluree_db_r2rml::mapping::TriplesMap;
+use fluree_db_r2rml::mapping::{constant_prefix, TriplesMap};
 use fluree_db_r2rml::materialize::{expand_template_as, TemplateReverser};
 
-use crate::compile::{predicates_of, ApiMapping, InputSource, Source, INPUT, IRI_ESCAPE};
+use crate::compile::{predicates_of, ApiMapping, InputSource, INPUT, IRI_ESCAPE};
 use crate::error::Result;
-use crate::request::{Method, RenderedRequest, Values};
+use crate::request::{RenderedRequest, Values};
 use crate::template::GENERATED;
 
 /// Equal for two requests only if they are the same request, but for the values
@@ -40,8 +40,8 @@ impl ApiMapping {
             .replace(INPUT, "")
     }
 
-    /// The request's inputs for `subject`, or `None` for an IRI that is not one
-    /// its `@id` makes. One that spells a value another way than the template
+    /// The request's inputs that `subject`, an IRI, holds, or `None` for one that
+    /// its `@id` does not make. One that spells a value another way than the template
     /// does (`%31` for `1`) is another IRI, and no node has it. `None` too for a
     /// key that a request cannot ask about, such as an empty one: no answer
     /// could be about it, and one such IRI in a ledger would otherwise fail every
@@ -49,9 +49,18 @@ impl ApiMapping {
     pub fn values_for(&self, subject: &str) -> Option<Values> {
         let map = &self.subjects().subject_map;
         let Some(template) = map.template.as_deref() else {
-            return (map.constant.as_deref() == Some(subject)).then(Values::default);
+            // An `@id` that is a whole IRI of the response could be any.
+            let could_be = map.constant.as_deref().is_none_or(|iri| iri == subject);
+            return could_be.then(Values::default);
         };
-        let read = TemplateReverser::new(template, IRI_ESCAPE)?.reverse(subject)?;
+        let Some(reverser) = TemplateReverser::new(template, IRI_ESCAPE) else {
+            // It holds no input, or it would have been refused. What it makes is
+            // compared with `subject` once there is a response.
+            return subject
+                .starts_with(constant_prefix(template))
+                .then(Values::default);
+        };
+        let read = reverser.reverse(subject)?;
         let columns = read.iter().map(|(k, v)| (k.clone(), Some(v.clone())));
         if expand_template_as(template, IRI_ESCAPE, &columns.collect()).ok()? != subject {
             return None;
@@ -63,6 +72,18 @@ impl ApiMapping {
             }
         }
         (!self.is_misdirected(&values)).then_some(values)
+    }
+
+    /// The IRI of the root node with these key cells, by column.
+    pub(crate) fn subject_of(&self, keys: &HashMap<String, Option<String>>) -> Option<String> {
+        let map = &self.subjects().subject_map;
+        if let Some(column) = &map.column {
+            return keys.get(column)?.clone();
+        }
+        match &map.template {
+            Some(template) => expand_template_as(template, IRI_ESCAPE, keys).ok(),
+            None => map.constant.clone(),
+        }
     }
 
     /// Whether its nodes can have a triple of `predicate`.
@@ -110,31 +131,12 @@ impl ApiMapping {
 
     /// Why a query cannot use this mapping yet, although it is a valid one.
     pub fn not_queryable(&self) -> Option<&'static str> {
-        if self.method() != Method::Get {
-            return Some("its request is a POST");
-        }
         let from = |source| self.inputs().iter().any(|input| input.source == source);
         if from(InputSource::Session) {
             return Some("its request uses a `session.` value");
         }
-        if from(InputSource::SubjectShape) {
-            return Some("its `subject` binds an input");
-        }
         if !self.root.children.is_empty() {
             return Some("it has a node nested in another");
-        }
-        if self.root.from.is_many() {
-            return Some("it reads a list of nodes");
-        }
-        // The subject that was checked and asked about would not be the one the
-        // answer is about.
-        let of_response = |source: &Source| !matches!(source, Source::Input(_));
-        let mut keys = self.root.columns.iter().filter(|column| column.key);
-        if keys.any(|key| of_response(&key.source)) {
-            return Some("its node's `@id` takes a value from the response");
-        }
-        if !from(InputSource::SubjectIri) {
-            return Some("its request takes no value from the subject's IRI");
         }
         None
     }
@@ -156,6 +158,8 @@ impl Values {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use crate::json::Json;
     use crate::request::Values;
     use crate::ApiMapping;
@@ -279,8 +283,9 @@ mod tests {
         let response = Json::parse(r#"{"status": "OPEN", "tags": ["a", "b"], "age": 7}"#).unwrap();
         assert!(mapping.read_response(&response, &values).is_err(), "age");
         let rows = |predicates: &[&str]| {
+            let subjects = HashSet::from(["http://ex/payee/1"]);
             let tables = mapping
-                .read_properties(&response, &values, predicates)
+                .read_answer(&response, &values, predicates, &subjects)
                 .unwrap();
             mapping.triples(&tables).unwrap()
         };
@@ -295,15 +300,60 @@ mod tests {
         assert!(mapping.supplies("http://ex/tag") && !mapping.supplies("http://ex/other"));
     }
 
+    /// An API may list more than it was asked for. What it says of the rest is
+    /// not read, so it is neither shown nor able to fail the query.
+    #[test]
+    fn only_the_subjects_asked_about_are_read() {
+        let response = Json::parse(
+            r#"[{"id": 1, "of": "a", "a": "x", "url": "http://u/1"},
+                {"id": 2, "of": "b", "a": {"not": "text"}, "url": "http://u/2"},
+                {"of": "c", "a": "no id"},
+                {"id": 3, "of": "a", "a": "y", "url": "http://u/3"}]"#,
+        )
+        .unwrap();
+        let mut values = Values::default();
+        values.insert("k", "K");
+        let read = |id: &str, subjects: &[&str]| {
+            let node = format!(r#"{{"@from": "$[*]", "@id": "{id}", "ex:a": "$.a"}}"#);
+            let mapping = mapping(&node, r#"{"get": "/l/{new.uuid}"}"#);
+            for subject in subjects {
+                assert!(mapping.values_for(subject).is_some(), "{id}: {subject}");
+            }
+            let subjects = subjects.iter().copied().collect();
+            let tables = mapping
+                .read_answer(&response, &values, &["http://ex/a"], &subjects)
+                .unwrap();
+            let triples = mapping.triples(&tables).unwrap();
+            let subject = |t: &String| t.split(' ').next().unwrap().to_owned();
+            triples.iter().map(subject).collect::<Vec<_>>()
+        };
+        for (id, one, three, other) in [
+            (
+                "http://ex/{$.id}",
+                "http://ex/1",
+                "http://ex/3",
+                "http://ex/9",
+            ),
+            // One that cannot be read back is compared as it is made.
+            (
+                "http://ex/{$.id}-{$.of}",
+                "http://ex/1-a",
+                "http://ex/3-a",
+                "http://ex/9",
+            ),
+            ("$.url", "http://u/1", "http://u/3", "http://ex/9"),
+        ] {
+            let iri = |iri: &str| format!("<{iri}>");
+            assert_eq!(read(id, &[one, other]), [iri(one)], "{id}");
+            assert_eq!(read(id, &[one, three]), [iri(one), iri(three)], "{id}");
+            assert_eq!(read(id, &[other]), [""; 0], "{id}");
+        }
+    }
+
     #[test]
     fn a_mapping_no_query_can_use_yet_says_why() {
         assert_eq!(payee().not_queryable(), None);
         for (node, request, reason) in [
-            (
-                r#"{"@id": "http://ex/p/{id}", "ex:a": "$.a"}"#,
-                r#"{"post": "/p", "body": {"id": "{id}"}}"#,
-                "POST",
-            ),
             (
                 r#"{"@id": "http://ex/p/{id}", "ex:a": "$.a"}"#,
                 r#"{"get": "/p/{id}", "headers": {"X-C": "{session.customer}"}}"#,
@@ -313,26 +363,6 @@ mod tests {
                 r#"{"@id": "http://ex/p/{id}", "ex:a": {"@id": "http://ex/a/{$.a}", "ex:b": "$.b"}}"#,
                 r#"{"get": "/p/{id}"}"#,
                 "nested",
-            ),
-            (
-                r#"{"@from": "$[*]", "@id": "http://ex/p/{$.id}", "ex:a": "$.a"}"#,
-                r#"{"get": "/p"}"#,
-                "list",
-            ),
-            (
-                r#"{"@id": "http://ex/p/{id}/{$.of}", "ex:a": "$.a"}"#,
-                r#"{"get": "/p/{id}"}"#,
-                "from the response",
-            ),
-            (
-                r#"{"@id": "$.url", "ex:a": "$.a"}"#,
-                r#"{"get": "/p"}"#,
-                "from the response",
-            ),
-            (
-                r#"{"@id": "http://ex/status", "ex:a": "$.a"}"#,
-                r#"{"get": "/status"}"#,
-                "no value from the subject",
             ),
         ] {
             let why = mapping(node, request).not_queryable();

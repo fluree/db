@@ -59,7 +59,7 @@ impl fmt::Display for Method {
 }
 
 /// The values of a mapping's inputs, by the name written in its placeholders.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Values(BTreeMap<String, String>);
 
 /// The names alone: the values are a caller's keys and session.

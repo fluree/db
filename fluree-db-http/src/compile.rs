@@ -356,8 +356,9 @@ impl ApiMapping {
     }
 
     /// Whether a request with `values` would ask for something other than what
-    /// they name, and so is refused.
-    pub(crate) fn is_misdirected(&self, values: &Values) -> bool {
+    /// they name, and so is refused. A value that is still missing is not
+    /// judged.
+    pub fn is_misdirected(&self, values: &Values) -> bool {
         self.request.misdirected(values).is_some()
     }
 

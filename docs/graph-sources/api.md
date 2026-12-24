@@ -45,15 +45,45 @@ one of them, so a query always knows which request to make.
 
 | Works in queries | Checked by `fluree api test`, but not yet accepted here |
 |---|---|
-| A `get` whose inputs come from the subject's IRI | A `post` |
-| `{new.uuid}` and `{new.now}` | `{session.…}` values |
-| A `subject` of `"any"`, or a shape of constant values | A shape that binds an input, `"{name}"` |
-| One node, with properties of one value or many | A node nested in another, and a list of nodes |
-| An `@id` made of the request's inputs, `payee/{payeeId}` | An `@id` that also reads the response, `payee/{payeeId}/{$.bank}` |
+| A `get`, or a `post` that only reads | |
+| Inputs from the subject's IRI, and from its properties in the ledger | `{session.…}` values |
+| `{new.uuid}` and `{new.now}` | |
+| One node, or a list of them, with properties of one value or many | A node nested in another |
 
-The last keeps an answer about the subject that was asked for. Its IRI could
-otherwise name another one, which the [subject check](#who-can-look-up-what)
-never saw.
+### Lists
+
+An API may have no way to fetch one transfer, and list an account's instead. The
+mapping takes the account from the ledger, and reads a node for each element:
+
+```json
+{
+  "version": 1,
+  "@context": { "ex": "https://example.org/pay#" },
+  "subject": {
+    "@type": "ex:Transfer",
+    "ex:account": { "ex:branchCode": "{branch}", "ex:accountNumber": "{account}" }
+  },
+  "request": {
+    "post": "/v1/transfers/search",
+    "body": { "account": { "branch": "{branch}", "number": "{account}" } }
+  },
+  "node": {
+    "@from": "$.transfers[*]",
+    "@id": "https://example.org/transfer/{$.transferId}",
+    "ex:status": "$.state"
+  }
+}
+```
+
+- **Transfers that share an account share a request.** A transfer that refers to
+  two accounts is asked about in both.
+- **A query still names its transfers.** It gets those of the list that it asked
+  about and that pass the [subject check](#who-can-look-up-what). The rest of the
+  list is not read, so it cannot show a caller what the ledger hides.
+- **A transfer whose account has no number, or an empty one, is no match,** and
+  makes no request.
+- The response has to hold the whole list. Of one that comes in pages, only the
+  first page is read.
 
 ### Credentials
 
@@ -110,7 +140,8 @@ To write what an API answers, run a query first and insert its results.
 ## How many requests
 
 One request for each subject and mapping the block reads, whatever the shape of
-the query. Within one query:
+the query, and fewer where subjects share one, as in [a list](#lists). Within one
+query:
 
 - **A subject is asked about once.** Two blocks that read the same payee share
   one request and one answer. Nothing is kept between queries.
@@ -176,7 +207,7 @@ belongs on the ledger, where the subject check applies it.
 | The API | Result |
 |---|---|
 | Answers 404 or 410 | No triples |
-| Answers 429 or 503 | Asked again after `Retry-After`, and never without a pause, up to `retry_secs`, then an error |
+| Answers 429 or 503 | Asked again after `Retry-After`, and never without a pause, up to `retry_secs`, then an error. A `post` is asked again only if its mapping says `repeatable`. |
 | Answers anything else but 200, or a redirect | An error |
 | Times out, or cannot be reached | An error |
 | Never asked, as no credential could be obtained for it | An error. It does not say why, since whoever issues the credential can quote what it was sent. |

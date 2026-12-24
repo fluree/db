@@ -42,7 +42,13 @@ async fn ask_with(client: &ApiClient, mapping: &str, id: &str) -> Result<Answer,
         values.insert(name, value);
     }
     let request = mapping.render_request(&values)?;
-    client.get(&request, &mapping.describe_request()).await
+    client
+        .send(
+            &request,
+            &mapping.describe_request(),
+            mapping.is_repeatable(),
+        )
+        .await
 }
 
 async fn answering(response: ResponseTemplate) -> MockServer {
@@ -198,6 +204,64 @@ async fn a_refused_credential_is_told_without_the_issuers_words() {
         assert!(!issuer.received_requests().await.unwrap().is_empty());
     }
     assert!(api.received_requests().await.unwrap().is_empty());
+}
+
+const SEARCH: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "http://ex/"},
+  "subject": "any",
+  "request": {"post": "/search", "body": {"where": {"id": "{id}", "deep": [1.50, null]}}},
+  "node": {"@from": "$.hits[*]", "@id": "http://ex/payee/{$.id}/of/{id}", "ex:status": "$.status"}
+}"#;
+
+/// A `POST` may not be a read twice over, so only its author can say that one is
+/// sent again.
+#[tokio::test]
+async fn a_post_sends_its_body_and_is_repeated_only_if_it_says_so() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let once = client(&server, |_| {});
+    let error = ask_with(&once, SEARCH, "a\"b")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("POST /search: the API answered 429") && error.contains("`repeatable`"),
+        "{error}"
+    );
+    let sent = server.received_requests().await.unwrap();
+    let [sent] = sent.as_slice() else {
+        panic!("one request: {sent:?}");
+    };
+    assert_eq!(sent.headers["content-type"], "application/json");
+    assert_eq!(
+        String::from_utf8_lossy(&sent.body),
+        r#"{"where":{"id":"a\"b","deep":[1.50,null]}}"#
+    );
+
+    server.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let repeatable = SEARCH.replace("\"post\"", "\"repeatable\": true, \"post\"");
+    ask_with(&once, &repeatable, "1").await.unwrap();
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body, sent[1].body);
 }
 
 /// The last of these waits longer than `retry_secs` for its turn. The API has not

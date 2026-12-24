@@ -78,22 +78,34 @@ impl ApiMapping {
     /// Read `response` into a table for each node, and for each property that
     /// takes many values. `values` are those its request was made with.
     pub fn read_response(&self, response: &Json, values: &Values) -> Result<Vec<Table>> {
-        self.read(response, values, None)
+        self.read(response, values, None, None)
     }
 
-    /// [`Self::read_response`], reading and checking only what holds
-    /// `predicates`: a fault in a property a query does not read is no fault
-    /// of the query's.
-    pub fn read_properties(
+    /// [`Self::read_response`] for a query, which asked about `subjects` and
+    /// reads `predicates` of them. Nothing else is read or checked: a fault in a
+    /// property the query does not read is no fault of the query's.
+    ///
+    /// A root node that is none of `subjects` is left out, with what is nested
+    /// in it. The API may list more than was asked for, and only the subjects
+    /// have been checked against what the caller may see.
+    pub fn read_answer(
         &self,
         response: &Json,
         values: &Values,
         predicates: &[&str],
+        subjects: &HashSet<&str>,
     ) -> Result<Vec<Table>> {
-        self.read(response, values, Some(&self.columns_for(predicates)))
+        let wanted = self.columns_for(predicates);
+        self.read(response, values, Some(&wanted), Some(subjects))
     }
 
-    fn read(&self, response: &Json, values: &Values, wanted: Wanted<'_>) -> Result<Vec<Table>> {
+    fn read(
+        &self,
+        response: &Json,
+        values: &Values,
+        wanted: Wanted<'_>,
+        subjects: Option<&HashSet<&str>>,
+    ) -> Result<Vec<Table>> {
         let mut tables = Vec::new();
         add_tables(&self.root, &mut tables);
         let hits = self.root.from.find(response, "$")?;
@@ -105,6 +117,13 @@ impl ApiMapping {
         }
         for hit in hits {
             check_builds(&self.root, &hit)?;
+            if let Some(subjects) = subjects {
+                let subject = root_keys(&self.root, &hit, values)?;
+                let subject = subject.and_then(|keys| self.subject_of(&keys));
+                if !subject.is_some_and(|subject| subjects.contains(&*subject)) {
+                    continue;
+                }
+            }
             read_node(
                 &self.root,
                 &hit,
@@ -187,6 +206,27 @@ fn check_builds(node: &Node, hit: &Hit<'_>) -> Result<()> {
     }
 }
 
+/// What the root node's `@id` is made of, by column. `None` where a value of it
+/// is missing.
+fn root_keys(
+    root: &Node,
+    hit: &Hit<'_>,
+    values: &Values,
+) -> Result<Option<HashMap<String, Option<String>>>> {
+    let Some(object) = hit.present() else {
+        return Ok(None);
+    };
+    let mut keys = HashMap::new();
+    for column in root.columns.iter().filter(|column| column.key) {
+        let cell = read_cell(&column.source, object, &hit.at, None, values)?;
+        if cell.is_none() {
+            return Ok(None);
+        }
+        keys.insert(column.name.clone(), cell);
+    }
+    Ok(Some(keys))
+}
+
 /// Read one node from the object at `hit`, whose surrounding node has the key
 /// columns `around`.
 fn read_node(
@@ -204,17 +244,11 @@ fn read_node(
     let mut row = Vec::with_capacity(node.columns.len());
     let mut keys = HashMap::new();
     for column in &node.columns {
-        let cell = match &column.source {
-            _ if !column.key && !reads(&node.table, &column.name) => None,
-            Source::Around => around.get(column.name.as_str()).cloned(),
-            Source::Input(name) => Some(values.get(name)?.to_owned()),
-            Source::Text(path) => {
-                let hits = path.find(object, &hit.at)?;
-                hits.first().map(text_of).transpose()?.flatten()
-            }
-            Source::Field(field) => read_field(field, object, &hit.at, values)?
-                .into_iter()
-                .next(),
+        let cell = if column.key || reads(&node.table, &column.name) {
+            let around = around.get(column.name.as_str());
+            read_cell(&column.source, object, &hit.at, around, values)?
+        } else {
+            None
         };
         if column.key {
             // As in R2RML, no node without a value for its IRI.
@@ -255,6 +289,26 @@ fn read_node(
         }
     }
     Ok(())
+}
+
+/// The value of a column for the node at `at`. `around` is the same column's in
+/// the node around it.
+fn read_cell(
+    source: &Source,
+    object: &Json,
+    at: &str,
+    around: Option<&String>,
+    values: &Values,
+) -> Result<Option<String>> {
+    Ok(match source {
+        Source::Around => around.cloned(),
+        Source::Input(name) => Some(values.get(name)?.to_owned()),
+        Source::Text(path) => {
+            let hits = path.find(object, at)?;
+            hits.first().map(text_of).transpose()?.flatten()
+        }
+        Source::Field(field) => read_field(field, object, at, values)?.into_iter().next(),
+    })
 }
 
 /// The text of the scalar at `hit`, or `None` when it is missing or `null`.
