@@ -21,12 +21,13 @@ use fluree_db_core::commit::codec::{commit_blob_matches, read_commit_envelope};
 use fluree_db_core::reasoning_index::HeadPointer;
 use fluree_db_core::storage::candidate_addresses;
 use fluree_db_core::{ContentBytes, ContentId, ContentKind, ContentStore, StorageNamespace};
-use futures::stream::{self, TryStreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::missing::{Gap, Gaps, Unlisted};
 use crate::plan::RetentionRoots;
 use crate::repo::{Frontier, Progress};
 use crate::store::{key_of, Area, StoreError};
@@ -133,6 +134,8 @@ pub(crate) struct Copier {
     /// The repository's seals, when copying into it.
     pub seals: Option<Area>,
     commit_seals: Mutex<HashMap<String, Arc<HashSet<String>>>>,
+    /// Transactions listed as missing: their commits are written without.
+    pub missing: Mutex<Gaps>,
     pub stats: CopyStats,
     pub segment_commits: usize,
     /// The destination may already hold commits this job wrote, because
@@ -157,7 +160,7 @@ pub(crate) fn matches(id: &ContentId, bytes: &[u8]) -> bool {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -168,6 +171,7 @@ impl Copier {
             dst,
             seals,
             commit_seals: Mutex::new(HashMap::new()),
+            missing: Mutex::default(),
             stats: CopyStats::default(),
             segment_commits: SEGMENT_COMMITS,
             revisit: false,
@@ -346,14 +350,19 @@ impl Copier {
     /// copies the source's commits into the target's folder, and the
     /// target, which does not look in the source's folder, needs its own
     /// copy even when the source's walk reached the commit first.
+    ///
+    /// Returns the commits it did not write because their transactions are
+    /// missing and not listed. They are not in `done`, and what they reach
+    /// is.
     pub async fn walk_commits(
         &self,
         mut frontier: Vec<(ContentId, String)>,
         chains: &HashMap<String, Vec<StorageNamespace>>,
-        mut done: HashSet<String>,
+        done: &mut HashSet<String>,
         sink: &mut dyn ProgressSink,
-    ) -> CopyResult<()> {
+    ) -> CopyResult<Vec<Unlisted>> {
         let mut finished = Vec::new();
+        let mut unlisted: Vec<Unlisted> = Vec::new();
         while let Some((id, branch)) = frontier.pop() {
             let chain = chains.get(&branch).ok_or_else(|| {
                 CopyError::Missing(format!("branch {branch} left the checkpoint"))
@@ -377,23 +386,34 @@ impl Copier {
             self.check(&id, &key, &bytes)?;
             let envelope = read_commit_envelope(&bytes)
                 .map_err(|e| CopyError::Missing(format!("commit {id} cannot be read: {e}")))?;
-            // A commit is written after its transaction, so one already in
-            // the destination has it too; its parents may not be there yet.
+            frontier.extend(envelope.parents.into_iter().map(|p| (p, branch.clone())));
+            // A commit is written after its transaction, or after the list
+            // that names it, so one already in the destination needs
+            // neither; its parents may not be there yet.
             if self.revisit && self.dst.exists(&key).await? {
                 self.stats.objects_present.fetch_add(1, Ordering::Relaxed);
             } else {
-                if let Some(txn) = &envelope.txn {
-                    self.copy(txn, chain).await?;
+                if let Some(transaction) = envelope.txn {
+                    if !self.copy_transaction(&transaction, &key, chain).await? {
+                        unlisted.push(Unlisted {
+                            key,
+                            commit: id,
+                            branch,
+                            transaction,
+                        });
+                        continue;
+                    }
                 }
                 self.write(&key, &bytes).await?;
             }
-            frontier.extend(envelope.parents.into_iter().map(|p| (p, branch.clone())));
             finished.push(key);
             if finished.len() >= self.segment_commits {
                 sink.segment(Progress {
                     done: std::mem::take(&mut finished),
                     frontier: frontier
                         .iter()
+                        .map(|(commit, branch)| (commit, branch))
+                        .chain(unlisted.iter().map(|u| (&u.commit, &u.branch)))
                         .map(|(commit, branch)| Frontier {
                             commit: commit.to_string(),
                             branch: branch.clone(),
@@ -403,7 +423,54 @@ impl Copier {
                 .await?;
             }
         }
-        Ok(())
+        for commit in &unlisted {
+            done.remove(&commit.key);
+        }
+        Ok(unlisted)
+    }
+
+    /// Copy the transaction of the commit at `commit`. `false` when the
+    /// source does not hold it and it is not listed as missing.
+    async fn copy_transaction(
+        &self,
+        id: &ContentId,
+        commit: &str,
+        chain: &[StorageNamespace],
+    ) -> CopyResult<bool> {
+        match self.copy(id, chain).await {
+            Ok(_) => Ok(true),
+            Err(CopyError::Missing(_)) => Ok(self.missing.lock().unwrap().contains_key(commit)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Those of `commits` whose transactions the source still does not
+    /// hold, or holds damaged.
+    pub async fn still_missing(
+        &self,
+        commits: &[Unlisted],
+        chains: &HashMap<String, Vec<StorageNamespace>>,
+    ) -> CopyResult<Gaps> {
+        stream::iter(commits.to_vec())
+            .map(|commit| async move {
+                let found =
+                    find_in(&self.src, &commit.transaction, &chains[&commit.branch]).await?;
+                let damaged = match &found {
+                    None => false,
+                    Some((_, bytes)) if matches(&commit.transaction, bytes) => return Ok(None),
+                    Some(_) => true,
+                };
+                let gap = Gap {
+                    commit: commit.commit.to_string(),
+                    transaction: commit.transaction.to_string(),
+                    damaged,
+                };
+                Ok(Some((commit.key, gap)))
+            })
+            .buffer_unordered(CONCURRENCY)
+            .try_filter_map(|gap| std::future::ready(Ok(gap)))
+            .try_collect()
+            .await
     }
 
     /// Copy an index root and everything it reaches. With `prev`, the

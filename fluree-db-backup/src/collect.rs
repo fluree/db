@@ -10,8 +10,8 @@
 //! - in folders still named, index and reasoning artifacts no retained
 //!   checkpoint's covered index reaches, seal first;
 //! - retention registration chunks no retained checkpoint names;
-//! - expired and unpublished checkpoints' files, and files of jobs no longer
-//!   registered.
+//! - expired and unpublished checkpoints' files, files of jobs no longer
+//!   registered, and superseded lists of missing transactions.
 //!
 //! Commit history in a folder still named is kept, including commits a
 //! rebase left behind.
@@ -33,7 +33,7 @@ use crate::copy::ChainStore;
 use crate::plan::{plan, BranchPlan, Plan};
 use crate::repo::{
     checkpoint_file_key, JobKind, LeaseKeeper, RepoState, Repository, Vouched, CHECKPOINTS, JOBS,
-    OBJECTS, SEALS,
+    MISSING, OBJECTS, SEALS,
 };
 use crate::store::Area;
 use crate::{now_ms, Error, Result};
@@ -472,6 +472,13 @@ async fn sweep(
             continue;
         };
         if !registered.contains(id) {
+            lease.confirm().await?;
+            store.delete(&key).await?;
+        }
+    }
+
+    for key in store.list(MISSING).await? {
+        if state.missing_transactions.as_deref() != Some(stem(&key)) {
             lease.confirm().await?;
             store.delete(&key).await?;
         }

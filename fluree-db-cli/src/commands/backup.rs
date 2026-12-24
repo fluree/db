@@ -12,8 +12,9 @@ use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
 use fluree_db_backup::{
     abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster, JobKind,
-    ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
+    MissingTransaction, ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub async fn run(action: BackupAction) -> CliResult<()> {
@@ -237,6 +238,7 @@ fn print_backup(report: &BackupReport) {
     for what in &report.not_copied {
         println!("  {} not copied: {what}", "!".yellow());
     }
+    print_missing(&report.missing_transactions);
     if !report.expired.is_empty() {
         println!("  expired: {}", report.expired.join(", "));
     }
@@ -253,6 +255,26 @@ fn print_backup(report: &BackupReport) {
                 "!".yellow()
             );
         }
+    }
+}
+
+/// One line a branch: a ledger cloned without its transactions lacks them
+/// all.
+fn print_missing(missing: &[MissingTransaction]) {
+    let mut branches: BTreeMap<&str, Vec<&MissingTransaction>> = BTreeMap::new();
+    for transaction in missing {
+        let of = branches.entry(&transaction.branch).or_default();
+        of.push(transaction);
+    }
+    for (branch, missing) in branches {
+        let damaged = missing.iter().filter(|m| m.damaged).count();
+        println!(
+            "  {} {branch}: {} commit(s) without their transaction, which the cluster's store \
+             lacks or holds damaged ({damaged} damaged); first is {}",
+            "!".yellow(),
+            missing.len(),
+            missing[0].commit
+        );
     }
 }
 
@@ -273,6 +295,7 @@ fn print_restore(report: &RestoreReport) {
     for what in &report.not_copied {
         println!("  {} not restored: {what}", "!".yellow());
     }
+    print_missing(&report.missing_transactions);
     if !report.reindex.is_empty() {
         println!(
             "  {} these ledgers restored without an index; reindex each \

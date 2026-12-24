@@ -18,7 +18,7 @@ The repository can be a folder or an S3 location, and it does not have to use th
 
 ## What a backup holds
 
-- Every ledger and branch, with its full commit history and transaction payloads. Soft-dropped ledgers are included until they are purged.
+- Every ledger and branch, with its full commit history and transaction payloads. Soft-dropped ledgers are included until they are purged. A commit whose transaction payload the cluster does not have, as in a ledger pushed from a [clone made with `--no-txns`](clone.md), is backed up without it, and so is one whose payload is damaged. No query reads a payload. Each run and each restore lists these commits.
 - Each branch's index, when every file of it can be copied as it stands at the checkpoint. When one cannot, the branch is restored without an index and the restore lists its ledger to reindex.
 - Reasoning indexes, ledger configuration, and retention registrations and schedules.
 - Graph-source definitions, and the R2RML mapping documents stored with them. BM25 and vector indexes are not copied; they are rebuilt from their ledgers after a restore. Geo indexes are not copied either, and this release cannot rebuild one, so each run lists every geo graph source that has an index among the items it did not copy.
@@ -90,7 +90,8 @@ fluree backup run \
 The report gives the published checkpoint's id, term and log index, and what the run copied. It also flags:
 
 - each branch whose index could not be copied,
-- each item it did not copy, such as data held outside the store.
+- each item it did not copy, such as data held outside the store,
+- commits backed up without their transaction payload, by branch. `--json` lists each commit.
 
 A checkpoint identical to the newest one is not published again. One that differs only in its log position is published without copying anything.
 

@@ -9,6 +9,7 @@
 //! | `checkpoints/<id>/checkpoint.json` | The checkpoint file as captured. |
 //! | `checkpoints/<id>/manifest.json` | What the checkpoint holds, per branch. |
 //! | `checkpoints/<id>/coverage/<branch>.json` | Present when the branch's index was copied and verified. |
+//! | `missing/<digest>.json` | The transactions the live store did not hold, by commit. |
 //! | `jobs/<id>.json`, `jobs/<id>/progress/...` | A job in progress and its walk progress. |
 //!
 //! A checkpoint is published when `state.json` lists it; nothing else
@@ -34,6 +35,7 @@ pub(crate) const OBJECTS: &str = "objects/plain/";
 pub(crate) const SEALS: &str = "seals/plain/";
 pub(crate) const CHECKPOINTS: &str = "checkpoints/";
 pub(crate) const JOBS: &str = "jobs/";
+pub(crate) const MISSING: &str = "missing/";
 
 /// How long a job's holder may go without renewing before another run may
 /// take the job over.
@@ -75,6 +77,10 @@ pub struct RepoState {
     /// looked at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expired: Vec<String>,
+    /// Digest of the list of transactions the live store did not hold;
+    /// see [`crate::missing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_transactions: Option<String>,
 }
 
 impl RepoState {
@@ -311,6 +317,7 @@ impl Repository {
             pins: Vec::new(),
             jobs: Vec::new(),
             expired: Vec::new(),
+            missing_transactions: None,
         };
         if !store.replace(STATE_KEY, None, to_json(&state)).await? {
             return Err(Error::AlreadyInitialized);

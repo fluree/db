@@ -9,11 +9,12 @@
 use fluree_db_consensus::raft::checkpoint::{checkpoint_digest, NameServiceCheckpoint};
 use fluree_db_core::{ContentId, StorageNamespace};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::collect::{self, CollectReport};
 use crate::copy::{Copier, CopyCounts, CopyError, IndexOutcome, ProgressSink};
+use crate::missing::{self, MissingTransaction, Unlisted};
 use crate::plan::{plan, Plan};
 use crate::repo::{
     checkpoint_file_key, coverage_key, job_key, manifest_key, progress_key, progress_prefix,
@@ -60,6 +61,10 @@ pub struct BackupReport {
     /// rebuilding the index.
     pub uncovered: Vec<(String, String)>,
     pub not_copied: Vec<String>,
+    /// Transactions the store did not hold, now or in an earlier backup.
+    /// Their commits are in the backup without them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_transactions: Vec<MissingTransaction>,
     pub copied: CopyCounts,
     pub expired: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,7 +154,9 @@ async fn run(
                 operation: None,
                 installed_at_index: None,
             });
-    let newest = repo.state().await?.checkpoints.last().cloned();
+    let state = repo.state().await?;
+    let mut gaps = missing::listed(repo, state.missing_transactions.as_deref()).await?;
+    let newest = state.checkpoints.last().cloned();
     let mut recaptures = 0;
     loop {
         lease.confirm().await?;
@@ -175,6 +182,7 @@ async fn run(
                 if newest.as_ref().is_some_and(|n| n.digest == digest) {
                     let plan = plan(&checkpoint)?;
                     report.branches = plan.branches.len();
+                    report.missing_transactions = missing::of(&plan, &gaps);
                     report.not_copied = plan.not_copied;
                     repo.finish_job(&job).await?;
                     return Ok(());
@@ -211,22 +219,25 @@ async fn run(
         );
         copier.segment_commits = options.segment_commits.max(1);
         copier.revisit = report.resumed || recaptures > 0;
-        match copy_checkpoint(
+        copier.missing = Mutex::new(std::mem::take(&mut gaps));
+        let copied = copy_checkpoint(
             repo,
-            &job.id,
+            cluster,
             &checkpoint_ref,
             &plan,
             newest.as_ref(),
             &copier,
             lease,
         )
-        .await
-        {
+        .await;
+        gaps = std::mem::take(&mut *copier.missing.lock().unwrap());
+        match copied {
             Ok(copied) => {
                 report.copied = copier.stats.snapshot();
                 report.recaptures = recaptures;
                 report.branches = plan.branches.len();
                 report.not_copied = plan.not_copied.clone();
+                report.missing_transactions = missing::of(&plan, &gaps);
                 report.uncovered = copied.uncovered.clone();
                 publish(repo, lease, &checkpoint_ref, &plan, copied).await?;
                 report.published = Some(checkpoint_ref);
@@ -272,7 +283,7 @@ pub(crate) fn chains(plan: &Plan) -> HashMap<String, Vec<StorageNamespace>> {
 
 async fn copy_checkpoint(
     repo: &Repository,
-    job: &str,
+    cluster: &dyn Cluster,
     checkpoint: &CheckpointRef,
     plan: &Plan,
     newest: Option<&Published>,
@@ -346,11 +357,11 @@ async fn copy_checkpoint(
     let mut sink = JobProgress {
         repo,
         lease,
-        job,
+        job: &lease.job().id,
         checkpoint: &checkpoint.id,
         next: 0,
     };
-    let (frontier, done) = match sink.load().await? {
+    let (mut frontier, mut done) = match sink.load().await? {
         Some(resumed) => resumed,
         None => (
             plan.branches
@@ -360,9 +371,17 @@ async fn copy_checkpoint(
             HashSet::new(),
         ),
     };
-    copier
-        .walk_commits(frontier, &chains(plan), done, &mut sink)
-        .await?;
+    let chains = chains(plan);
+    loop {
+        let unlisted = copier
+            .walk_commits(frontier, &chains, &mut done, &mut sink)
+            .await?;
+        if unlisted.is_empty() {
+            break;
+        }
+        list_missing(repo, cluster, copier, lease, &chains, &unlisted).await?;
+        frontier = unlisted.into_iter().map(|u| (u.commit, u.branch)).collect();
+    }
 
     for branch in &plan.branches {
         lease.confirm().await?;
@@ -383,6 +402,45 @@ async fn copy_checkpoint(
         }
     }
     Ok(copied)
+}
+
+/// List the transactions of `unlisted` that the live store does not hold,
+/// so a walk writes their commits without them.
+///
+/// A drop under way takes transactions from the store too. A checkpoint
+/// taken now tells the two apart: while it still has the branch, nothing is
+/// deleting its history.
+async fn list_missing(
+    repo: &Repository,
+    cluster: &dyn Cluster,
+    copier: &Copier,
+    lease: &LeaseKeeper,
+    chains: &HashMap<String, Vec<StorageNamespace>>,
+    unlisted: &[Unlisted],
+) -> std::result::Result<(), CopyError> {
+    let now = self::chains(&plan(&parse(&cluster.checkpoint().await?)?)?);
+    if let Some(gone) = unlisted
+        .iter()
+        .find(|u| now.get(&u.branch) != chains.get(&u.branch))
+    {
+        return Err(CopyError::Missing(gone.to_string()));
+    }
+    let found = copier.still_missing(unlisted, chains).await?;
+    if found.is_empty() {
+        // They are back, so the store changed under the walk. Walking again
+        // here would have no end over a store that keeps changing its answer.
+        return Err(CopyError::Missing(unlisted[0].to_string()));
+    }
+    tracing::warn!(
+        transactions = found.len(),
+        first = %unlisted[0],
+        "backing up commits without their transactions"
+    );
+    let mut gaps = copier.missing.lock().unwrap().clone();
+    gaps.extend(found);
+    missing::list(repo, lease, &gaps).await?;
+    *copier.missing.lock().unwrap() = gaps;
+    Ok(())
 }
 
 /// The sealed root `previous` holds for `branch`, to diff against: the

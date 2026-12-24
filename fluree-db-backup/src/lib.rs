@@ -19,6 +19,7 @@ pub mod backup;
 pub mod cluster;
 mod collect;
 mod copy;
+mod missing;
 pub mod open;
 mod plan;
 pub mod repo;
@@ -29,6 +30,7 @@ mod tests;
 
 pub use backup::{run_backup, BackupOptions, BackupReport};
 pub use cluster::{AdminClient, Cluster};
+pub use missing::MissingTransaction;
 pub use repo::{Job, JobKind, Policy, RepoState, Repository};
 pub use restore::{abort_job, run_restore, GraphSourceRef, RestoreOptions, RestoreReport};
 pub use store::{ObjectStore, StorageStore, TieredStore};

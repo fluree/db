@@ -15,11 +15,12 @@ use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, RestoreAbort}
 use fluree_db_core::reasoning_index::ReasoningIndexes;
 use fluree_db_nameservice::DroppedLedger;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::backup::chains;
 use crate::copy::{Copier, CopyCounts, CopyError, IndexOutcome, NoProgress};
+use crate::missing::{self, MissingTransaction};
 use crate::plan::{index_recovery, plan, IndexRecovery, Plan};
 use crate::repo::{
     checkpoint_file_key, job_key, Job, JobKind, JobRecord, LeaseKeeper, Repository, Vouched,
@@ -66,6 +67,10 @@ pub struct RestoreReport {
     pub cannot_rebuild: Vec<GraphSourceRef>,
     /// What the checkpoint names that the repository does not hold.
     pub not_copied: Vec<String>,
+    /// Transactions the deployment backed up did not hold. Their commits
+    /// are restored without them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_transactions: Vec<MissingTransaction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -220,6 +225,10 @@ async fn restore(
         None,
     );
     copier.revisit = resumed;
+    let listed = repo.state().await?.missing_transactions;
+    let gaps = missing::listed(repo, listed.as_deref()).await?;
+    let missing_transactions = missing::of(&plan, &gaps);
+    copier.missing = Mutex::new(gaps);
     let covered = copy(repo, &checkpoint_ref.id, &plan, &copier, lease)
         .await
         .map_err(|e| match e {
@@ -247,6 +256,7 @@ async fn restore(
         resync: installing.resync,
         cannot_rebuild: installing.cannot_rebuild,
         not_copied: plan.not_copied,
+        missing_transactions,
     })
 }
 
@@ -333,9 +343,12 @@ async fn copy(
         .iter()
         .map(|b| (b.commit.clone(), b.key.clone()))
         .collect();
-    copier
-        .walk_commits(heads, &chains(plan), HashSet::new(), &mut NoProgress)
+    let lost = copier
+        .walk_commits(heads, &chains(plan), &mut HashSet::new(), &mut NoProgress)
         .await?;
+    if let Some(lost) = lost.first() {
+        return Err(CopyError::Missing(lost.to_string()));
+    }
     let mut covered = Covered::default();
     for branch in &plan.branches {
         lease.confirm().await?;
