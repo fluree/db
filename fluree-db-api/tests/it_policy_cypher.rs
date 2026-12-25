@@ -182,6 +182,45 @@ async fn cypher_keys_under_policy_omits_protected_key() {
 }
 
 #[tokio::test]
+async fn cypher_unwind_metadata_under_policy_emits_visible_values() {
+    // UNWIND resolves its list per row like BIND does; without the metadata
+    // resolve the fail-closed synchronous readers dropped every row.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/policy-cypher:unwind";
+    seed(&fluree, ledger_id).await;
+
+    let qc_opts = GovernanceOptions {
+        policy: Some(deny_secret_policy()),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let db_policy = fluree
+        .db_with_policy(ledger_id, &qc_opts)
+        .await
+        .expect("db_with_policy");
+
+    for (q, expected) in [
+        (
+            r#"MATCH (n:Person {name: "Alice"}) UNWIND keys(n) AS k RETURN k"#,
+            json!([["name"]]),
+        ),
+        (
+            r#"MATCH (n:Person {name: "Alice"}) UNWIND labels(n) AS l RETURN l"#,
+            json!([["Person"]]),
+        ),
+    ] {
+        let policed = fluree
+            .query_cypher(&db_policy, q)
+            .await
+            .expect("cypher unwind under policy")
+            .to_jsonld_async(db_policy.as_graph_db_ref())
+            .await
+            .expect("jsonld");
+        assert_eq!(policed, expected, "{q}: {policed}");
+    }
+}
+
+#[tokio::test]
 async fn cypher_where_metadata_filter_under_policy_sees_filtered_flakes() {
     // A WHERE referencing a metadata read must also resolve through the policy
     // filter (FilterOperator's async path), not the synchronous inline path.
