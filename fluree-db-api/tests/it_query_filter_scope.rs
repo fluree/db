@@ -393,6 +393,7 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
 
     let values = "VALUES ?k { \"UK\" }";
     let block = format!("GRAPH <{alias}> {{ ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} }}");
+    let some_k = "VALUES (?p ?k) { (ex:p3 \"x\") (ex:p1 UNDEF) (ex:p3 UNDEF) }";
     let joined = json!([["Ada", "UK"], ["Bo", "UK"]]);
     for (select, body, expected) in [
         ("?n ?k", format!("{values} {block}"), joined.clone()),
@@ -423,6 +424,17 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
             "?n ?k",
             format!("{values} GRAPH <{alias}> {{ ?p ex:name ?n . ?p ex:country ?k }}"),
             json!([["Ada", "UK"]]),
+        ),
+        // A FILTER beside the block reads the joined row.
+        (
+            "?n ?k",
+            format!("{some_k} {block} FILTER(!BOUND(?k))"),
+            json!([["Bo", null]]),
+        ),
+        (
+            "?n ?k",
+            format!("{some_k} OPTIONAL {{ {block} FILTER(!BOUND(?k)) }}"),
+            json!([[null, null], [null, "x"], ["Bo", null]]),
         ),
         // A variable that names a nested GRAPH still reaches it.
         (
@@ -461,7 +473,7 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
         ),
     ] {
         let q = format!(
-            "PREFIX ex: <http://example.org/ns/> SELECT {select} WHERE {{ {body} }} ORDER BY ?n"
+            "PREFIX ex: <http://example.org/ns/> SELECT {select} WHERE {{ {body} }} ORDER BY {select}"
         );
         let rows = query_sparql(&fluree, &ledger, &q)
             .await
