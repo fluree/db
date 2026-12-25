@@ -176,7 +176,7 @@ A purged job reports what the purge could not check under `purge.unverified`. Th
 - **IRIs.** If you erased every fact about a subject, its IRI is still in the index dictionaries. A full reindex after the purge builds an index without it: `fluree reindex people:main`.
 - **Query peers.** Peers that follow the server's `/events` stream evict what they cached. Restart any other process that reads the storage, and peers on an earlier release.
 - **Clones.** See [Carry an erasure to clones](#carry-an-erasure-to-clones).
-- **Backup repositories.** Nothing to do if [`fluree backup run`](../cli/backup.md#permanent-erasures-and-removals) is on a schedule: the first run after the purge deletes the value from every checkpoint. `fluree backup list` says whether checkpoints may still hold erased data.
+- **Backup repositories.** Nothing to do if [`fluree backup run`](../cli/backup.md#permanent-erasures-and-removals) is on a schedule: the first run after the purge deletes the value from every checkpoint. `fluree backup list` says whether checkpoints may still hold erased data. In an S3 bucket with versioning, the value stays in the old versions of the deleted files: add a lifecycle rule that expires noncurrent versions.
 - **Archives and other copies.** An archive made before the erasure still holds the value. Make a new one (`fluree export --format ledger`), which carries each erased commit as its erasure and never as its original, and destroy the old ones.
 - **Disk.** A purge deletes files. With [encryption at rest](../security/encryption.md) the freed blocks are unreadable; without it, the filesystem or SSD may keep them until they are overwritten.
 
