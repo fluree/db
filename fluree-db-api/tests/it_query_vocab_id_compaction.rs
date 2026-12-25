@@ -1,10 +1,10 @@
-//! Regression tests for #1280: the JSON-LD result formatters must not compact
-//! `@id` node identifiers against `@vocab`.
+//! Regression tests for #1280 and #2233: the JSON-LD result formatters must not
+//! compact `@id` node identifiers against `@vocab`, or to a bare term or prefix.
 //!
-//! Per JSON-LD 1.1, `@vocab` governs property names, `@type` values, and
-//! `@type: @vocab` term values — it must NOT be used to shorten node
-//! identifiers (`@id` / reference values). Only `@base` and explicit
-//! term/prefix mappings apply at `@id` positions. Before the fix, a result
+//! Per JSON-LD 1.1, `@vocab` and terms govern property names, `@type` values,
+//! and `@type: @vocab` term values — they must NOT be used to shorten node
+//! identifiers (`@id` / reference values). Only `@base` and explicit prefixes
+//! apply at `@id` positions. Before the #1280 fix, a result
 //! `@id` whose IRI fell under the query `@vocab` was emitted as a bare term
 //! (e.g. `"summer"` for `http://example.org/lists/summer`), which a compliant
 //! JSON-LD processor would re-resolve against `@base`, not `@vocab`.
@@ -298,5 +298,80 @@ async fn vocab_empty_string_maps_to_base() {
             .and_then(JsonValue::as_str),
         Some("led:carol"),
         "@id/@type under @vocab:\"\" should resolve against @base: {result2:#}"
+    );
+}
+
+/// An account defined by `http://example.org/business/`, a node whose IRI is a
+/// whole namespace, and owned by alice.
+async fn seed_business() -> (MemoryFluree, MemoryLedger) {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "it/vocab-id:business").await;
+    let tx = json!({
+        "@id": "http://example.org/business/Account",
+        "http://example.com/ns/definedBy": {"@id": "http://example.org/business/"},
+        "http://example.com/ns/owner": {"@id": "http://example.org/people/alice"}
+    });
+    let committed = fluree.insert(ledger0, &tx).await.expect("insert");
+    (fluree, committed.ledger)
+}
+
+/// #2233: a bare `b` or `alice` in an `@id` is a relative IRI to any other
+/// JSON-LD reader, so a node equal to a prefix's namespace, or to a term's
+/// IRI, is written in full.
+#[tokio::test]
+async fn sparql_construct_does_not_write_a_bare_prefix_as_an_id() {
+    let (fluree, ledger) = seed_business().await;
+    let result = support::query_sparql(
+        &fluree,
+        &ledger,
+        "PREFIX b: <http://example.org/business/> PREFIX ex: <http://example.com/ns/> \
+         CONSTRUCT { ?s ex:definedBy ?o } WHERE { ?s ex:definedBy ?o }",
+    )
+    .await
+    .expect("construct")
+    .to_construct(&ledger.snapshot)
+    .expect("to_construct");
+    let node = &result["@graph"][0];
+    assert_eq!(node["@id"], json!("b:Account"), "{result:#}");
+    assert_eq!(
+        node["ex:definedBy"],
+        json!([{"@id": "http://example.org/business/"}]),
+        "{result:#}"
+    );
+}
+
+#[tokio::test]
+async fn jsonld_select_does_not_write_a_bare_term_as_an_id() {
+    let (fluree, ledger) = seed_business().await;
+    let context = json!({
+        "b": "http://example.org/business/",
+        "alice": "http://example.org/people/alice",
+        "ex": "http://example.com/ns/"
+    });
+    let flat = json!({
+        "@context": context,
+        "select": ["?s", "?by", "?owner"],
+        "where": {"@id": "?s", "ex:definedBy": "?by", "ex:owner": "?owner"}
+    });
+    assert_eq!(
+        query_jsonld_formatted(&fluree, &ledger, &flat)
+            .await
+            .expect("flat"),
+        json!([[
+            "b:Account",
+            "http://example.org/business/",
+            "http://example.org/people/alice"
+        ]])
+    );
+    let whole = json!({"@context": context, "select": {"b:Account": ["*"]}});
+    assert_eq!(
+        query_jsonld_formatted(&fluree, &ledger, &whole)
+            .await
+            .expect("whole"),
+        json!([{
+            "@id": "b:Account",
+            "ex:definedBy": {"@id": "http://example.org/business/"},
+            "ex:owner": {"@id": "http://example.org/people/alice"}
+        }])
     );
 }

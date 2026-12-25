@@ -590,6 +590,10 @@ When the CLI prints CSV or TSV, a node is no longer shortened by `@vocab`, as JS
 
 Every IRI a graph source (R2RML, Iceberg) returns is such a node, so JSON-LD and typed JSON results now compact them too. Earlier only the CLI's SPARQL JSON output compacted them, behind the `FLUREE_R2RML_CURIE_ALIGN` switch. That switch is removed, along with the API only it used: the `from_graph_source` field of `QueryResult`, and `IriCompactor::with_graph_source_iri_compaction` and `compacts_graph_source_iris`. An embedder that set the switch, or built a `QueryResult` by hand, drops them; nothing replaces them, since every result now writes its nodes one way.
 
+#### A node is never written as a bare term or prefix (breaking)
+
+In JSON-LD and typed JSON results, a node whose IRI was exactly a term's IRI, or a prefix's whole namespace, was written as that name alone. With `PREFIX b: <http://example.org/business/>`, the node `http://example.org/business/` came back as `{"@id": "b"}`, which other JSON-LD readers take for a relative IRI, so they read a different node. It is now written in full, or under a shorter prefix or `@base` that covers it. A term is still accepted as an `@id` in a query or a transaction.
+
 #### Python RDF terms compare as RDF terms (breaking)
 
 In the Python binding, `fluree.IRI`, `fluree.BlankNode` and `fluree.LangString` are still `str` subclasses, and print, slice and pass as their text. They no longer equal a plain string with that text: `row.s == "http://example.org/alice"` is now `False`, and so is a `dict` or `set` lookup by the plain string. An `IRI` equals only an `IRI`, a `BlankNode` only a `BlankNode`, and a `LangString` only a `LangString` with the same language and direction. Compare with `fluree.IRI("http://example.org/alice")`, or with `str(row.s)` for the text alone.
