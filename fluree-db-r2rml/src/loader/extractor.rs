@@ -416,6 +416,33 @@ impl<'a> MappingExtractor<'a> {
             }
         }
 
+        // A term map must have exactly one of rr:template, rr:column, or rr:constant (R2RML §7).
+        let sources = [
+            subject_map.template.is_some(),
+            subject_map.column.is_some(),
+            subject_map.constant.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+        if sources == 0 {
+            return Err(R2rmlError::InvalidValue {
+                property: "rr:subjectMap".to_string(),
+                message: "subject map must have exactly one of rr:template, rr:column, or \
+                          rr:constant"
+                    .to_string(),
+            });
+        }
+        if sources > 1 {
+            return Err(R2rmlError::InvalidValue {
+                property: "rr:subjectMap".to_string(),
+                message: format!(
+                    "exactly one of rr:template, rr:column, or rr:constant is allowed, found \
+                     {sources}"
+                ),
+            });
+        }
+
         // Extract rr:class(es)
         for class_obj in self.find_objects(&sm_triples, R2RML::CLASS) {
             if let Some(class_iri) = self.term_to_iri(&class_obj) {
