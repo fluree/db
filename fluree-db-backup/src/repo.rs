@@ -4,10 +4,11 @@
 //! | Key | Holds |
 //! |---|---|
 //! | `state.json` | Policy, published checkpoints, pins, registered jobs. Changed only by conditional replace. |
-//! | `objects/<live key>` | Objects, at their live key. Written only if absent. |
+//! | `objects/<live key>` | Objects, at their live key, their bytes checked against the content id. |
 //! | `seals/<live key>` | Seal of a checkpoint head: everything beneath it is present and verified. |
 //! | `checkpoints/<id>/checkpoint.json` | The checkpoint file as captured. |
 //! | `checkpoints/<id>/manifest-<digest>.json` | What the checkpoint holds, per branch, and which of its indexes were copied and verified. |
+//! | `missing/<digest>.json` | The transactions the live store did not hold, by commit. |
 //! | `erasures/<digest>.json` | The objects that hold the erasures and removals known here; see [`crate::known`]. |
 //! | `jobs/<id>.json`, `jobs/<id>/progress/...` | A job in progress and its walk progress. |
 //!
@@ -41,6 +42,7 @@ pub(crate) const SEALS: &str = "seals/";
 pub(crate) const CHECKPOINTS: &str = "checkpoints/";
 pub(crate) const JOBS: &str = "jobs/";
 pub(crate) const ERASURES: &str = "erasures/";
+pub(crate) const MISSING: &str = "missing/";
 
 /// How long a job's holder may go without renewing before another run may
 /// take the job over.
@@ -88,6 +90,10 @@ pub struct RepoState {
     /// `None` until a run has looked for erasures and removals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erasures: Option<ErasureState>,
+    /// Digest of the list of transactions the live store did not hold;
+    /// see [`crate::missing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_transactions: Option<String>,
 }
 
 /// How far the repository follows the deployment's erasures and removals.
@@ -297,7 +303,9 @@ pub struct BranchEntry {
     pub root: String,
     /// Where the branch's own objects live.
     pub namespace: String,
-    pub commit: String,
+    /// Absent for a branch with no commit yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub t: i64,
     /// The index the nameservice names. Usable when `coverage` has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,10 +324,10 @@ pub struct BranchEntry {
 pub struct GraphSourceEntry {
     pub id: String,
     pub source_type: String,
-    /// Where its mapping lives.
+    /// Where its mappings live.
     pub namespace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mapping: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mappings: Vec<String>,
 }
 
 /// Which of a branch's indexes were copied and verified.
@@ -451,6 +459,7 @@ impl Repository {
             jobs: Vec::new(),
             expired: Vec::new(),
             erasures: None,
+            missing_transactions: None,
         };
         if !store.replace(STATE_KEY, None, to_json(&state)).await? {
             return Err(Error::AlreadyInitialized);

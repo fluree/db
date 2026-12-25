@@ -179,6 +179,9 @@ impl EmbeddedRaftNode {
         if let Some(manager) = fluree.ledger_manager() {
             integration.attach_ledger_manager(Arc::clone(manager));
         }
+        if let Some(store) = fluree.backend().admin_storage_cloned() {
+            integration.attach_store(store);
+        }
         // Its garbage is collected through the cluster, by its leader: set
         // before releases replayed at startup reach the release task, which
         // then deletes nothing.

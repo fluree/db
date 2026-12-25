@@ -14,12 +14,14 @@
 //! first, and leaves an installed deployment as it is.
 
 use fluree_db_api::retention::registry::EXTRA_KEY;
-use fluree_db_consensus::raft::checkpoint::{NameServiceCheckpoint, RestoreAbort};
+use fluree_db_consensus::raft::checkpoint::{
+    NameServiceCheckpoint, RestoreAbort, RestoreMarker, RESTORE_MARKER_KEY,
+};
 use fluree_db_consensus::raft::state_machine::{CanonicalValue, StoredConfig, StoredConfigPayload};
-use fluree_db_core::reasoning_index::ReasoningIndexes;
+use fluree_db_core::reasoning_index::{ReasoningIndexId, ReasoningIndexes, RegistrationState};
 use fluree_db_nameservice::{ConfigValue, DroppedLedger};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::backup::LEDGERS;
@@ -27,6 +29,7 @@ use crate::copy::{gather, Copier, CopyCounts, CopyError, CopyResult, IndexOutcom
 use crate::erasures::{self, Erasures};
 use crate::history::Head;
 use crate::known::Known;
+use crate::missing::{self, MissingTransaction};
 use crate::plan::{by_ledger, index_recovery, plan, BranchPlan, IndexRecovery, Plan};
 use crate::progress::{Recorder, SEGMENT};
 use crate::repo::{
@@ -36,10 +39,6 @@ use crate::repo::{
 use crate::rewind::{self, CurrentAgain, Registrations};
 use crate::store::{Area, ObjectStore};
 use crate::{keep_encrypted, Cluster, Error, Result};
-
-/// The marker a restore leaves in the target store while it runs, so a
-/// resumed restore recognises the objects it copied.
-pub(crate) const MARKER_KEY: &str = "@backup/restore.json";
 
 const NEEDS_FILES: &str = "the checkpoint holds permanently erased commits, which a server reads \
      only over file storage; restore it into a cluster whose members share file storage";
@@ -73,6 +72,9 @@ pub struct RestoreReport {
     pub copied: CopyCounts,
     /// Branches restored without their index, to reindex.
     pub reindex: Vec<String>,
+    /// Reasoning indexes restored without what they had derived, to refresh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refresh_reasoning: Vec<ReasoningIndexRef>,
     /// Graph sources restored without their index, to resynchronise from
     /// their ledgers.
     pub resync: Vec<GraphSourceRef>,
@@ -95,6 +97,17 @@ pub struct RestoreReport {
     /// learned of erasures since. They are not applied: what they erased,
     /// if the restored deployment holds it, is to be erased there again.
     pub erased_since: bool,
+    /// Transactions the deployment backed up did not hold. Their commits
+    /// are restored without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_transactions: Vec<MissingTransaction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningIndexRef {
+    pub branch: String,
+    pub index: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -102,17 +115,6 @@ pub struct RestoreReport {
 pub struct GraphSourceRef {
     pub id: String,
     pub source_type: String,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Marker {
-    operation: String,
-    checkpoint: String,
-    /// Names the store, from when the restore first found it empty. What
-    /// the job copied is recorded under it, so records of another store, or
-    /// of this one before it was emptied, are never taken for it.
-    store: String,
 }
 
 /// Restore a checkpoint from `repo` into the deployment `cluster` runs over
@@ -264,6 +266,7 @@ async fn restore(
     })?;
     let plan = plan(&checkpoint)?;
     let state = repo.state().await?;
+    let gaps = missing::listed(repo, state.missing_transactions.as_deref()).await?;
     // The checkpoint restores without its manifest, by rebuilding indexes.
     let published = state
         .checkpoints
@@ -289,14 +292,28 @@ async fn restore(
     }
 
     let claimed = claim_target(target, &operation, &checkpoint_ref.id).await?;
-    *touched = true;
+    let resumed = std::mem::replace(touched, true);
+    if !cluster.reads_store_of(&operation).await? {
+        // Leave a store this run took as it was.
+        if !claimed.before {
+            target.delete(RESTORE_MARKER_KEY).await?;
+        }
+        *touched = resumed;
+        return Err(Error::Restore(
+            "the cluster does not read the store this restore was given, so nothing was \
+             restored; give the store the cluster's nodes run with"
+                .to_string(),
+        ));
+    }
     let records = progress_into(&job.id, &claimed.store);
+    let missing_transactions = missing::of(&plan, &gaps);
     let mut copier = Copier::new(
         erasures::objects(repo),
         Area::new(Arc::clone(target), ""),
         None,
         Recorder::load(repo, lease, Arc::clone(target), records, SEGMENT).await?,
     );
+    copier.missing = Mutex::new(gaps);
     copier.erasures = erasures;
     let copied = copy(manifest.as_ref(), &plan, &mut copier, lease, claimed.before).await;
     let recorded = copier.recorder.flush().await;
@@ -311,9 +328,11 @@ async fn restore(
         log_index: 0,
         copied: copier.stats.snapshot(),
         reindex: installing.reindex,
+        refresh_reasoning: installing.refresh_reasoning,
         resync: installing.resync,
         cannot_rebuild: installing.cannot_rebuild,
         not_copied: plan.not_copied,
+        missing_transactions,
         erased_commits,
         erasures_synced_at_ms: state.erasures.map(|e| e.synced_at_ms),
         current_again: covered.registrations.current_again,
@@ -338,7 +357,7 @@ async fn finish(
     repo.finish_job(job).await?;
     let marker = marker(target).await?;
     if marker.is_some_and(|m| m.operation == report.operation) {
-        target.delete(MARKER_KEY).await?;
+        target.delete(RESTORE_MARKER_KEY).await?;
     }
     Ok(report)
 }
@@ -362,15 +381,16 @@ struct Claimed {
     before: bool,
 }
 
-async fn marker(target: &Arc<dyn ObjectStore>) -> Result<Option<Marker>> {
-    let bytes = target.get(MARKER_KEY).await?;
+async fn marker(target: &Arc<dyn ObjectStore>) -> Result<Option<RestoreMarker>> {
+    let bytes = target.get(RESTORE_MARKER_KEY).await?;
     bytes
-        .map(|bytes| crate::repo::from_json(MARKER_KEY, &bytes))
+        .map(|bytes| crate::repo::from_json(RESTORE_MARKER_KEY, &bytes))
         .transpose()
 }
 
 /// Take the target for `operation`: it must be empty, or hold this
-/// operation's marker.
+/// operation's marker. The marker lets a resumed restore recognise the
+/// objects it copied, and the cluster its own store.
 async fn claim_target(
     target: &Arc<dyn ObjectStore>,
     operation: &str,
@@ -393,14 +413,14 @@ async fn claim_target(
             "the target store is not empty; a restore needs an empty store".to_string(),
         ));
     }
-    let marker = Marker {
+    let marker = RestoreMarker {
         operation: operation.to_string(),
         checkpoint: checkpoint.to_string(),
         store: ulid::Ulid::new().to_string().to_lowercase(),
     };
     let bytes = crate::repo::to_json(&marker);
-    target.put(MARKER_KEY, &bytes).await?;
-    if target.get(MARKER_KEY).await?.as_deref() != Some(&bytes[..]) {
+    target.put(RESTORE_MARKER_KEY, &bytes).await?;
+    if target.get(RESTORE_MARKER_KEY).await?.as_deref() != Some(&bytes[..]) {
         return Err(Error::Restore(
             "another restore took the target store".to_string(),
         ));
@@ -439,6 +459,9 @@ async fn copy(
         })
         .collect();
     let history = copier.copy_history(&heads).await?;
+    if let Some(lost) = history.unlisted.first() {
+        return Err(CopyError::Missing(lost.to_string()));
+    }
     let erased = copier
         .erasures
         .place(history.walked.iter().map(AsRef::as_ref));
@@ -450,7 +473,8 @@ async fn copy(
         rewind::take_back(copier, plan, &history).await?;
     }
     rewind::write_erasures(copier, plan, &history).await?;
-    copier.copy_mappings(&plan.graph_sources).await?;
+    let sources: Vec<_> = plan.graph_sources.iter().collect();
+    copier.copy_mappings(&sources).await?;
     let ledgers = gather(by_ledger(&plan.branches), LEDGERS, |branches| async move {
         let mut covered = Covered::default();
         for branch in branches {
@@ -522,6 +546,7 @@ async fn copy_indexes(
 struct Installing {
     file: Vec<u8>,
     reindex: Vec<String>,
+    refresh_reasoning: Vec<ReasoningIndexRef>,
     resync: Vec<GraphSourceRef>,
     cannot_rebuild: Vec<GraphSourceRef>,
 }
@@ -542,10 +567,20 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
             reindex.push(id);
         }
     }
+    let mut refresh_reasoning = Vec::new();
     for (id, stored) in &mut checkpoint.data.reasoning_indexes {
         let mut indexes: ReasoningIndexes =
             serde_json::from_str(&stored.json).map_err(|e| corrupt(e.to_string()))?;
-        if strip_reasoning(&mut indexes, covered.reasoning.get(id.as_str())) {
+        let stripped = strip_reasoning(&mut indexes, covered.reasoning.get(id.as_str()));
+        if !stripped.is_empty() {
+            let active = stripped.into_iter().filter(|index| {
+                let entry = &indexes.indexes[index];
+                matches!(entry.registration.state, RegistrationState::Active)
+            });
+            refresh_reasoning.extend(active.map(|index| ReasoningIndexRef {
+                branch: id.clone(),
+                index: index.as_str().to_string(),
+            }));
             stored.json = serde_json::to_string(&indexes).map_err(|e| corrupt(e.to_string()))?;
         }
     }
@@ -583,7 +618,7 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
         }
         for (branch, indexes) in &mut dropped.reasoning_indexes {
             let key = format!("{}:{branch}@{instance}", dropped.name);
-            changed |= strip_reasoning(indexes, covered.reasoning.get(&key));
+            changed |= !strip_reasoning(indexes, covered.reasoning.get(&key)).is_empty();
         }
         if changed {
             versioned.json =
@@ -609,6 +644,7 @@ fn install_file(mut checkpoint: NameServiceCheckpoint, covered: &Covered) -> Res
     Ok(Installing {
         file: checkpoint.to_json(),
         reindex,
+        refresh_reasoning,
         resync,
         cannot_rebuild,
     })
@@ -639,14 +675,17 @@ fn register(configs: &mut Vec<(String, StoredConfig)>, key: &str, stored: &serde
 }
 
 /// Drop the published generation of every reasoning index not in `kept`.
-/// Returns whether anything changed.
-fn strip_reasoning(indexes: &mut ReasoningIndexes, kept: Option<&BTreeSet<String>>) -> bool {
-    let mut changed = false;
+/// Returns those it dropped.
+fn strip_reasoning(
+    indexes: &mut ReasoningIndexes,
+    kept: Option<&BTreeSet<String>>,
+) -> Vec<ReasoningIndexId> {
+    let mut dropped = Vec::new();
     for (id, entry) in &mut indexes.indexes {
         if entry.head.is_some() && !kept.is_some_and(|k| k.contains(id.as_str())) {
             entry.head = None;
-            changed = true;
+            dropped.push(id.clone());
         }
     }
-    changed
+    dropped
 }

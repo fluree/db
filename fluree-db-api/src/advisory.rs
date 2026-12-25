@@ -68,6 +68,7 @@ fn pattern_reads_default_graph(pattern: &Pattern) -> bool {
         // answers for the graph it reads.
         Pattern::TermComponents(_) => false,
         Pattern::Graph { .. }
+        | Pattern::Lookup(_)
         | Pattern::Service(_)
         | Pattern::Values { .. }
         | Pattern::IndexSearch(_)

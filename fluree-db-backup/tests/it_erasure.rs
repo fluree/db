@@ -13,8 +13,8 @@ use fluree_db_api::{DropMode, Fluree, FlureeBuilder, NameServiceMode, ReindexOpt
 use fluree_db_backup::open::{config_store, file_store, Access};
 use fluree_db_backup::store::StoreResult;
 use fluree_db_backup::{
-    abort_job, run_backup, run_restore, sync_erasures, BackupOptions, BackupReport, Cluster, Error,
-    ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
+    abort_job, run_backup, run_restore, sync_erasures, AdminClient, BackupOptions, BackupReport,
+    Cluster, Error, ObjectStore, Policy, Repository, RestoreOptions, RestoreReport,
 };
 use fluree_db_consensus::raft::checkpoint::{self, RestoreAbort};
 use fluree_db_consensus::raft::embedded::{EmbeddedRaftConfig, EmbeddedRaftNode};
@@ -55,6 +55,7 @@ struct Deployment {
     integration: Arc<RaftIntegration>,
     fluree: Arc<Fluree>,
     node: EmbeddedRaftNode,
+    admin: AdminClient,
     _raft: TempDir,
 }
 
@@ -80,6 +81,7 @@ impl Deployment {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        let admin = format!("http://127.0.0.1:{port}/cluster/nameservice");
         let ns: Arc<dyn NameServicePublisher> = integration.nameservice();
         let mut fluree = FlureeBuilder::file(data.path().to_string_lossy());
         if let Some(key) = key {
@@ -119,6 +121,7 @@ impl Deployment {
             integration,
             fluree,
             node,
+            admin: AdminClient::new(vec![admin], None),
             _raft: raft,
         }
     }
@@ -288,6 +291,10 @@ impl Cluster for Deployment {
     async fn checkpoint(&self) -> fluree_db_backup::Result<Vec<u8>> {
         let taken = checkpoint::capture(&self.integration.shared_state).await;
         Ok(taken.unwrap().to_json())
+    }
+
+    async fn reads_store_of(&self, operation: &str) -> fluree_db_backup::Result<bool> {
+        self.admin.reads_store_of(operation).await
     }
 
     async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {
@@ -759,6 +766,10 @@ impl Cluster for Stopped<'_> {
         self.0.checkpoint().await
     }
 
+    async fn reads_store_of(&self, operation: &str) -> fluree_db_backup::Result<bool> {
+        self.0.reads_store_of(operation).await
+    }
+
     async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {
         use fluree_db_consensus::raft::state_machine::RestoreCommand;
         let begin = RestoreCommand::Begin {
@@ -924,6 +935,10 @@ struct AnswerLost<'a>(&'a Deployment);
 impl Cluster for AnswerLost<'_> {
     async fn checkpoint(&self) -> fluree_db_backup::Result<Vec<u8>> {
         self.0.checkpoint().await
+    }
+
+    async fn reads_store_of(&self, operation: &str) -> fluree_db_backup::Result<bool> {
+        self.0.reads_store_of(operation).await
     }
 
     async fn restore(&self, operation: &str, file: &[u8]) -> fluree_db_backup::Result<u64> {

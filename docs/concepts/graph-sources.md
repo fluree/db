@@ -154,6 +154,21 @@ See the [R2RML documentation](../graph-sources/r2rml.md) for details.
 
 See [SQL graph sources](../graph-sources/sql.md) for details.
 
+### JSON APIs
+
+**Differentiator**: Properties are fetched from a JSON API for the subjects a query has already found, so an answer joins what a ledger knows with what a service says now.
+
+**Use Cases:**
+- A status, balance or limit that must be current
+- Data that may not leave the system that owns it
+
+**Key Features:**
+- A JSON mapping from responses to RDF, checked offline with `fluree api test`
+- One request per subject, overlapping up to a limit; a query that would need to list the API is refused
+- The ledger decides, under the caller's own policy, which subjects may be looked up
+
+See [API sources](../graph-sources/api.md) for details.
+
 ## Graph Source Lifecycle
 
 ### Creation

@@ -134,6 +134,9 @@ pub struct RaftIntegration {
     /// [`attach_ledger_manager`](Self::attach_ledger_manager) once
     /// `Fluree` exists.
     ledger_manager: Arc<OnceLock<Arc<fluree_db_api::LedgerManager>>>,
+    /// Late-binding slot for the store the engine reads, which the restore
+    /// routes look in; filled by [`attach_store`](Self::attach_store).
+    store: checkpoint::AttachedStore,
     /// File-registry adoption inputs, when the embedder configured
     /// them (see [`RaftBootstrapConfig::adopt_file_registry`]):
     /// where the predecessor registry lives, and the marker file
@@ -232,6 +235,7 @@ impl RaftIntegration {
             index_fence,
             release_rx: Arc::new(Mutex::new(Some(release_rx))),
             ledger_manager,
+            store: Arc::default(),
             adoption: None,
         }
     }
@@ -244,6 +248,14 @@ impl RaftIntegration {
     pub fn attach_ledger_manager(&self, manager: Arc<fluree_db_api::LedgerManager>) {
         if self.ledger_manager.set(manager).is_err() {
             tracing::warn!("ledger manager already attached; keeping the first");
+        }
+    }
+
+    /// Fill the slot for the store the engine reads. A second call is
+    /// ignored with a warning.
+    pub fn attach_store(&self, store: Arc<dyn fluree_db_core::Storage>) {
+        if self.store.set(store).is_err() {
+            tracing::warn!("store already attached; keeping the first");
         }
     }
 
@@ -666,6 +678,7 @@ impl RaftIntegration {
         raft_admin::router(Arc::clone(&self.raft)).merge(checkpoint::admin_router(
             Arc::clone(&self.raft),
             self.shared_state.clone(),
+            Arc::clone(&self.store),
         ))
     }
 

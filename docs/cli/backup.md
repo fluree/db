@@ -20,10 +20,10 @@ The command backs up Raft clusters only. A deployment that keeps its nameservice
 
 ## What a backup holds
 
-- Every ledger and branch, with its full commit history and transaction payloads. Soft-dropped ledgers are included until they are purged.
+- Every ledger and branch, with its full commit history and transaction payloads. Soft-dropped ledgers are included until they are purged. A commit whose transaction payload the cluster does not have, as in a ledger pushed from a [clone made with `--no-txns`](clone.md), is backed up without it, and so is one whose payload is damaged. No query reads a payload. Each run and each restore lists these commits.
 - Each branch's index, when every file of it can be copied as it stands at the checkpoint. When one cannot, the branch is restored without an index and the restore lists its ledger to reindex.
 - Reasoning indexes, ledger configuration, and retention registrations and schedules.
-- Graph-source definitions, and the R2RML mapping documents stored with them. BM25 and vector indexes are not copied; they are rebuilt from their ledgers after a restore. Geo indexes are not copied either, and this release cannot rebuild one, so each run lists every geo graph source that has an index among the items it did not copy.
+- Graph-source definitions, and the mapping documents stored with them. BM25 and vector indexes are not copied; they are rebuilt from their ledgers after a restore. Geo indexes are not copied either, and this release cannot rebuild one, so each run lists every geo graph source that has an index among the items it did not copy.
 
 Not included:
 
@@ -32,6 +32,8 @@ Not included:
 - The cluster's membership, Raft log and queued transactions. A restored cluster keeps its own membership.
 
 Permanently erased commits are held as their erasures, never as the originals; see [Permanent erasures and removals](#permanent-erasures-and-removals).
+
+**Protect the repository as you protect the cluster's own store.** It holds all of your data, [encrypted](#encryption) only if you give it a key, and any credential stored with a graph source: a definition created with a literal secret is copied with the secret in it. To keep secrets out of both, name an environment variable instead, as with [`azure_client_secret_env`](../graph-sources/delta.md) and the other `_env` settings.
 
 ## Encryption
 
@@ -125,7 +127,7 @@ When the repository and the cluster's store are both on the same S3 service, S3 
 
 ## fluree backup init
 
-Create an empty repository.
+Create an empty repository. Give each cluster its own: nothing in a repository says which cluster a checkpoint came from, and a restore takes the newest one unless told otherwise.
 
 ```bash
 fluree backup init --repo s3://fluree-backups/prod [--keep-days 30]
@@ -172,10 +174,13 @@ fluree backup run \
 
 The report gives the published checkpoint's id, term and log index, and what the run copied. It also flags:
 
-- each branch whose index could not be copied,
-- each item it did not copy, such as data held outside the store.
+- each index that could not be copied, reasoning indexes included,
+- each item it did not copy, such as data held outside the store,
+- commits backed up without their transaction payload, by branch. `--json` lists each commit.
 
 A checkpoint identical to the newest one is not published again. One that differs only in its log position is published without copying anything.
+
+If backups run from more than one machine, keep the machines' clocks in sync. Leases and the retention window go by the clock of the machine that runs the command.
 
 One backup runs against a repository at a time; a second run while one is going fails and says how long the first one's lease has left. If a run is stopped partway, its lease ends within 10 minutes, and the next run picks up where it left off instead of starting over: it keeps the same checkpoint and does not copy again what the stopped run recorded as copied.
 
@@ -256,11 +261,14 @@ Here `--storage-path` or `--connection-config` names the **new** cluster's store
 
 The restore copies the checkpoint's objects into the new store, then installs the checkpoint through the leader. Ledgers and branches appear all at once, at their heads as of the checkpoint.
 
+Before it copies anything, the restore asks the cluster whether it reads the store the command was given, and stops if it does not. The leader looks in its own store for the marker the restore left there, `@backup/restore.json`, so a mistyped path or bucket is found at once.
+
 A restore refuses a store that already holds data. If it stops partway, run the same command again: it resumes in the store it started. If the cluster had already installed the restore, for example because only its answer was lost, the new run changes nothing in the store and reports what the first one did. It then also says whether the repository has learned of permanent erasures in between, which the restored cluster still needs.
 
 The report lists what needs attention afterwards:
 
 - **Ledgers to reindex.** Their index was not in the backup, so queries read from commits until a reindex runs: `fluree reindex <ledger> --remote <name>`, or `POST /v1/fluree/reindex`.
+- **Reasoning indexes to refresh.** Their registrations are restored, but what they had derived was not in the backup: `fluree reasoning-indexes refresh <ledger> --index <id>`.
 - **Graph sources to rebuild.** BM25 indexes rebuild with `fluree bm25 sync --index <name>` or `POST /v1/fluree/bm25/sync`. Vector indexes rebuild with `resync_vector_index` in the Rust API.
 - **Values that are current again.** They were removed after the checkpoint and not erased. Make the removal again.
 - **Graph sources this release cannot rebuild.** Geo graph sources come back without their index (`cannotRebuild` in the JSON report).

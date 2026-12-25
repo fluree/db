@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::copy::{candidate_keys, gather, Copier, CopyError, CopyResult};
 use crate::erasures::read_replacement;
+use crate::missing::Unlisted;
 use crate::plan::BranchPlan;
 
 /// Commits read at once, one chain needing one at a time.
@@ -92,6 +93,8 @@ enum Txn {
     ToRead(ContentId),
     /// Its key and bytes.
     Read(String, Vec<u8>),
+    /// The source does not hold it, or holds it damaged.
+    Gone(ContentId),
 }
 
 type Ahead = HashMap<Arc<str>, Read>;
@@ -112,6 +115,9 @@ pub(crate) struct History {
     pub walked: HashSet<Arc<str>>,
     /// Those of them that have no parents.
     pub roots: Vec<Arc<str>>,
+    /// Commits not written, because their transactions are missing and not
+    /// listed. What they reach is written.
+    pub unlisted: Vec<Unlisted>,
 }
 
 impl History {
@@ -143,7 +149,7 @@ impl Copier<'_> {
         let mut pending: Vec<(ContentId, usize)> = heads
             .iter()
             .enumerate()
-            .map(|(i, head)| (head.branch.commit.clone(), i))
+            .filter_map(|(i, head)| Some((head.branch.commit.clone()?, i)))
             .collect();
         let chain = |i: usize| -> &[StorageNamespace] { &heads[i].branch.chain };
         let read = |id: ContentId, i: usize| async move {
@@ -157,11 +163,13 @@ impl Copier<'_> {
         let write = |commit: Read, i: usize| async move {
             let size = commit.size;
             let _transfer = self.transfer().await;
-            (size, self.write_commit(commit, chain(i)).await)
+            let written = self.write_commit(commit, &heads[i].branch.key, chain(i));
+            (size, written.await)
         };
         let mut reading = FuturesUnordered::new();
         let mut writing = FuturesUnordered::new();
         let mut held = 0;
+        let mut unlisted = Vec::new();
         let mut failed: Option<CopyError> = None;
         loop {
             while failed.is_none()
@@ -203,8 +211,11 @@ impl Copier<'_> {
                 biased;
                 Some((size, written)) = writing.next(), if !writing.is_empty() => {
                     held -= size;
-                    if let Err(e) = written {
-                        failed.get_or_insert(e);
+                    match written {
+                        Ok(commit) => unlisted.extend(commit),
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                        }
                     }
                 }
                 Some((i, commit)) = reading.next(), if !reading.is_empty() => match commit {
@@ -233,7 +244,7 @@ impl Copier<'_> {
             heads: heads
                 .iter()
                 .filter_map(|head| {
-                    let key = keys_in(&head.branch.commit, &head.branch.chain)
+                    let key = keys_in(head.branch.commit.as_ref()?, &head.branch.chain)
                         .iter()
                         .find_map(|key| visited.get(key.as_str()).cloned())?;
                     Some((head.branch.key.clone(), key))
@@ -241,6 +252,7 @@ impl Copier<'_> {
                 .collect(),
             walked: visited,
             roots,
+            unlisted,
         })
     }
 
@@ -326,21 +338,51 @@ impl Copier<'_> {
         })
     }
 
-    /// Write a commit after its transaction, so one in the destination has
-    /// it too.
-    async fn write_commit(&self, commit: Read, chain: &[StorageNamespace]) -> CopyResult<()> {
-        let txn = match commit.txn {
-            Some(Txn::ToRead(id)) => Some(self.read(&id, chain).await?),
-            Some(Txn::Read(key, bytes)) => Some((key, bytes)),
-            None => None,
+    /// Read a transaction that was not looked for yet.
+    async fn read_txn(&self, txn: Txn, chain: &[StorageNamespace]) -> CopyResult<Txn> {
+        let Txn::ToRead(id) = txn else {
+            return Ok(txn);
         };
-        if let Some((key, bytes)) = txn {
-            self.write(&key, &bytes).await?;
+        match self.read(&id, chain).await {
+            Ok((key, bytes)) => Ok(Txn::Read(key, bytes)),
+            Err(CopyError::Missing(_)) => Ok(Txn::Gone(id)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_listed(&self, commit: &str) -> bool {
+        self.missing.lock().unwrap().contains_key(commit)
+    }
+
+    /// Write a commit after its transaction, or after the list that names
+    /// it, so one in the destination needs neither. Returns a commit that
+    /// has to be listed first, unwritten.
+    async fn write_commit(
+        &self,
+        commit: Read,
+        branch: &str,
+        chain: &[StorageNamespace],
+    ) -> CopyResult<Option<Unlisted>> {
+        if let Some(txn) = commit.txn {
+            match self.read_txn(txn, chain).await? {
+                Txn::Read(key, bytes) => self.write(&key, &bytes).await?,
+                Txn::ToRead(transaction) | Txn::Gone(transaction) => {
+                    if !self.is_listed(&commit.key) {
+                        return Ok(Some(Unlisted {
+                            key: commit.key.to_string(),
+                            commit: commit.id,
+                            branch: branch.to_string(),
+                            transaction,
+                        }));
+                    }
+                }
+            }
         }
         let bytes = match commit.bytes {
             Bytes::Erased => {
                 let recorder = &self.recorder;
-                return Ok(recorder.copied_commit(commit.key, commit.parents).await?);
+                recorder.copied_commit(commit.key, commit.parents).await?;
+                return Ok(None);
             }
             Bytes::Read(bytes) => bytes,
             Bytes::LetGo => {
@@ -354,7 +396,7 @@ impl Copier<'_> {
         self.recorder
             .copied_commit(commit.key, commit.parents)
             .await?;
-        Ok(())
+        Ok(None)
     }
 
     /// Read the commits the destination lacks of every folder worth
@@ -415,8 +457,12 @@ impl Copier<'_> {
                     return Ok(());
                 }
             };
-            if self.strays {
-                return self.write_commit(commit, chain).await;
+            // One to be listed first is left to the walk, which knows
+            // whether the checkpoint reaches it.
+            let gone = matches!(commit.txn, Some(Txn::Gone(_)));
+            if self.strays && (!gone || self.is_listed(&commit.key)) {
+                self.write_commit(commit, &head.branch.key, chain).await?;
+                return Ok(());
             }
             if kept.fetch_add(commit.size, Ordering::Relaxed) + commit.size > KEPT {
                 commit.bytes = Bytes::LetGo;
@@ -440,9 +486,10 @@ impl Copier<'_> {
         };
         self.stats.objects_read.fetch_add(1, Ordering::Relaxed);
         let mut commit = self.read_commit(id, key, bytes)?;
-        if let (true, Some(Txn::ToRead(id))) = (self.strays, &commit.txn) {
-            let (key, bytes) = self.read(id, chain).await?;
-            commit.txn = Some(Txn::Read(key, bytes));
+        if self.strays {
+            if let Some(txn) = commit.txn.take() {
+                commit.txn = Some(self.read_txn(txn, chain).await?);
+            }
         }
         Ok(Some(commit))
     }

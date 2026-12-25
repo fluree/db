@@ -2813,13 +2813,14 @@ impl Fluree {
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
+            .with_target(db.member_kind())
             .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
 
         // A time-pinned graph-source view reads that table state, never current.
-        crate::graph_source::pin_graph_source_times([db], r2rml.table_provider)
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)
             .map_err(query_error_to_api_error)?;
 
         view_context_config!(
@@ -2915,6 +2916,7 @@ impl Fluree {
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
+            .with_target(db.member_kind())
             .for_request(Some(tracker), options.cancellation.as_ref());
         let mut prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
@@ -2922,7 +2924,7 @@ impl Fluree {
         // A tracked lane: its tally reaches the caller.
         name_reasoned_data_commit(db, &mut prepared, tracker).await;
 
-        crate::graph_source::pin_graph_source_times([db], r2rml.table_provider)?;
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)?;
 
         view_context_config!(
             config,

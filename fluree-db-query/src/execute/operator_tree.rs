@@ -2434,6 +2434,7 @@ fn patterns_have_slice(patterns: &[Pattern]) -> bool {
             patterns_have_slice(patterns)
         }
         Pattern::Service(sp) => patterns_have_slice(&sp.patterns),
+        Pattern::Lookup(block) => patterns_have_slice(&block.patterns),
         Pattern::EdgeAnnotation { body, .. } => patterns_have_slice(body),
         Pattern::Triple(_)
         | Pattern::TermComponents(_)

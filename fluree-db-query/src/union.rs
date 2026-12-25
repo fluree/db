@@ -8,9 +8,10 @@
 //! Correlation is essential: each branch must see the bindings from the current
 //! input solution (row).
 //!
-//! A branch that is one block over a SQL source sees them a batch at a time
+//! A branch that is one block over a SQL source, or over one that answers only
+//! by lookup ([`crate::lookup`]), sees them a batch at a time
 //! instead: the block joins its rows to every row it is given, and running it
-//! per row would send a statement for each. The input batches are gathered for
+//! per row would send a request for each. The input batches are gathered for
 //! it, since a join below can hand on a row at a time.
 
 use crate::binding::{Batch, Binding};
@@ -230,10 +231,14 @@ impl UnionOperator {
         Ok(())
     }
 
-    /// Which branches are one block over a SQL source.
+    /// Which branches are one block over a SQL source or a lookup.
     async fn batch_takers(&self, ctx: &ExecutionContext<'_>) -> Result<Vec<bool>> {
         let mut takes = Vec::with_capacity(self.branches.len());
         for branch in &self.branches {
+            if crate::lookup::single_block(branch, self.child.schema()).is_some() {
+                takes.push(true);
+                continue;
+            }
             takes.push(match crate::r2rml::sql_lane::single_block(branch) {
                 Some(iri) => crate::r2rml::sql_lane::source_capabilities(ctx, iri)
                     .await?

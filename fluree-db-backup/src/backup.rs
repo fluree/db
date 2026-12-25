@@ -16,16 +16,17 @@
 
 use fluree_db_api::retention::erasure::ErasedCommit;
 use fluree_db_consensus::raft::checkpoint::{checkpoint_digest, NameServiceCheckpoint};
-use fluree_db_core::ContentId;
+use fluree_db_core::{ContentId, StorageNamespace};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::collect::{self, CollectReport};
 use crate::copy::{gather, Copier, CopyCounts, CopyError, CopyResult, IndexOutcome};
 use crate::erasures::{self, Erasures};
 use crate::history::Head;
+use crate::missing::{self, MissingTransaction, Unlisted};
 use crate::plan::{by_ledger, plan, BranchPlan, GraphSourcePlan, Plan};
 use crate::progress::{Recorder, SEGMENT};
 use crate::repo::{
@@ -84,14 +85,29 @@ pub struct BackupReport {
     pub resumed: bool,
     pub recaptures: u32,
     pub branches: usize,
-    /// Branches whose index was not copied, with why. They restore by
-    /// rebuilding the index.
-    pub uncovered: Vec<(String, String)>,
+    /// Indexes that were not copied. Their branches restore without them,
+    /// to rebuild.
+    pub uncovered: Vec<UncoveredIndex>,
     pub not_copied: Vec<String>,
+    /// Transactions the store did not hold, now or in an earlier backup.
+    /// Their commits are in the backup without them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_transactions: Vec<MissingTransaction>,
     pub copied: CopyCounts,
     pub expired: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collected: Option<CollectReport>,
+}
+
+/// An index of a branch that was not copied, and why.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UncoveredIndex {
+    pub branch: String,
+    /// The reasoning index it is; `None` for the branch's own index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_index: Option<String>,
+    pub why: String,
 }
 
 /// Back up the deployment `cluster` checkpoints, whose objects are in
@@ -174,7 +190,9 @@ async fn run(
                 operation: None,
                 installing: None,
             });
-    let newest = repo.state().await?.checkpoints.last().cloned();
+    let state = repo.state().await?;
+    let gaps = missing::listed(repo, state.missing_transactions.as_deref()).await?;
+    let newest = state.checkpoints.last().cloned();
     let manifest = match &newest {
         Some(newest) => match repo.manifest(newest).await {
             Ok(manifest) => Some(manifest),
@@ -207,6 +225,7 @@ async fn run(
     );
     copier.deadline = deadline;
     copier.strays = true;
+    copier.missing = Mutex::new(gaps);
     let mut recaptures = 0;
     loop {
         lease.confirm().await?;
@@ -232,6 +251,7 @@ async fn run(
                 if newest.as_ref().is_some_and(|n| n.digest == digest) {
                     let plan = plan(&checkpoint)?;
                     report.branches = plan.branches.len();
+                    report.missing_transactions = copier.missing_of(&plan);
                     report.not_copied = plan.not_copied;
                     let synced = erasures::sync(&copier.src, repo, &[], lease).await;
                     synced.map_err(erasures::failure)?;
@@ -264,7 +284,7 @@ async fn run(
 
         // After the checkpoint, so what was erased of it by then is here.
         let copied = match follow_erasures(repo, &plan, &mut copier, lease).await {
-            Ok(()) => copy_checkpoint(&plan, &previous, &copier, lease).await,
+            Ok(()) => copy_checkpoint(repo, cluster, &plan, &previous, &copier, lease).await,
             Err(e) => Err(e),
         };
         // Whatever ended the copy, the next one starts from what it did.
@@ -278,6 +298,7 @@ async fn run(
                 report.branches = plan.branches.len();
                 report.not_copied = plan.not_copied.clone();
                 report.uncovered = copied.uncovered.clone();
+                report.missing_transactions = copier.missing_of(&plan);
                 recorded?;
                 publish(repo, lease, &checkpoint_ref, &plan, copied).await?;
                 report.published = Some(checkpoint_ref);
@@ -321,7 +342,7 @@ struct Copied {
     seal: Vec<String>,
     /// Which of each branch's indexes were copied, by branch key.
     coverage: HashMap<String, Coverage>,
-    uncovered: Vec<(String, String)>,
+    uncovered: Vec<UncoveredIndex>,
 }
 
 /// Bring the repository's erasures up to date, for the copy to follow.
@@ -345,6 +366,8 @@ async fn follow_erasures(
 }
 
 async fn copy_checkpoint(
+    repo: &Repository,
+    cluster: &dyn Cluster,
     plan: &Plan,
     previous: &Previous<'_>,
     copier: &Copier<'_>,
@@ -382,9 +405,7 @@ async fn copy_checkpoint(
     for (key, indexes) in indexes.into_iter().flatten() {
         copied.seal.extend(indexes.seal);
         copied.coverage.insert(key.to_string(), indexes.coverage);
-        copied
-            .uncovered
-            .extend(indexes.uncovered.map(|why| (key.to_string(), why)));
+        copied.uncovered.extend(indexes.uncovered);
     }
     copied.uncovered.sort();
 
@@ -395,9 +416,17 @@ async fn copy_checkpoint(
             gained: branch.t - previous.t_of(branch),
         })
         .collect();
-    let history = copier.copy_history(&heads).await?;
-    let unsealed = history.heads.into_values();
-    copied.seal.extend(unsealed.map(|key| key.to_string()));
+    let unsealed = loop {
+        let history = copier.copy_history(&heads).await?;
+        if history.unlisted.is_empty() {
+            break history.heads;
+        }
+        // Walked again, what was copied costs no request.
+        list_missing(repo, cluster, copier, lease, plan, &history.unlisted).await?;
+    };
+    copied
+        .seal
+        .extend(unsealed.into_values().map(|key| key.to_string()));
 
     gather(&ledgers, LEDGERS, |branches| async move {
         lease.confirm().await?;
@@ -415,12 +444,65 @@ async fn copy_checkpoint(
             .insert(branch.key.clone(), entry.coverage.clone());
     }
 
-    let sources = plan
+    let sources: Vec<&GraphSourcePlan> = plan
         .graph_sources
         .iter()
-        .filter(|source| !previous.graph_sources.contains(&graph_source_entry(source)));
-    copier.copy_mappings(sources).await?;
+        .filter(|source| !previous.graph_sources.contains(&graph_source_entry(source)))
+        .collect();
+    copier.copy_mappings(&sources).await?;
     Ok(copied)
+}
+
+/// List the transactions of `unlisted` that the live store does not hold,
+/// so a walk writes their commits without them.
+///
+/// A drop under way takes transactions from the store too, and so does the
+/// purge of an erasure made since. A checkpoint taken now tells them apart:
+/// while it still has the branch, and no other erasures, nothing is
+/// deleting its history.
+async fn list_missing(
+    repo: &Repository,
+    cluster: &dyn Cluster,
+    copier: &Copier<'_>,
+    lease: &LeaseKeeper,
+    plan: &Plan,
+    unlisted: &[Unlisted],
+) -> CopyResult<()> {
+    let now = self::plan(&parse(&cluster.checkpoint().await?)?)?;
+    if now.activations != plan.activations {
+        return Err(CopyError::Missing(unlisted[0].to_string()));
+    }
+    let (now, chains) = (chains(&now), chains(plan));
+    if let Some(gone) = unlisted
+        .iter()
+        .find(|u| now.get(u.branch.as_str()) != chains.get(u.branch.as_str()))
+    {
+        return Err(CopyError::Missing(gone.to_string()));
+    }
+    let found = copier.still_missing(unlisted, &chains).await?;
+    if found.is_empty() {
+        // They are back, so the store changed under the walk. Walking again
+        // here would have no end over a store that keeps changing its answer.
+        return Err(CopyError::Missing(unlisted[0].to_string()));
+    }
+    tracing::warn!(
+        transactions = found.len(),
+        first = %unlisted[0],
+        "backing up commits without their transactions"
+    );
+    let mut gaps = copier.missing.lock().unwrap().clone();
+    gaps.extend(found);
+    missing::list(repo, lease, &gaps).await?;
+    *copier.missing.lock().unwrap() = gaps;
+    Ok(())
+}
+
+/// Each branch's namespaces, by the branch's key.
+fn chains(plan: &Plan) -> HashMap<&str, &[StorageNamespace]> {
+    let branches = plan.branches.iter();
+    branches
+        .map(|b| (b.key.as_str(), b.chain.as_slice()))
+        .collect()
 }
 
 /// What copying a branch's indexes came to.
@@ -428,16 +510,24 @@ async fn copy_checkpoint(
 struct Indexes {
     seal: Vec<String>,
     coverage: Coverage,
-    /// Why the index was not copied, when it was not.
-    uncovered: Option<String>,
+    uncovered: Vec<UncoveredIndex>,
 }
 
 impl Indexes {
     /// Of a branch whose indexes may hold what an erasure removed.
     fn left_out(branch: &BranchPlan, previous: &Previous<'_>) -> Self {
         let why = "an erasure has reached it and is not yet purged from its index";
+        let index = branch.index.iter().map(|_| None);
+        let reasoning = branch.reasoning.iter().map(|(id, _)| Some(id.clone()));
+        let uncovered = index
+            .chain(reasoning)
+            .map(|reasoning_index| UncoveredIndex {
+                branch: branch.key.clone(),
+                reasoning_index,
+                why: why.to_string(),
+            });
         Self {
-            uncovered: branch.index.as_ref().map(|_| why.to_string()),
+            uncovered: uncovered.collect(),
             coverage: Coverage {
                 base: previous.index_of(branch).map(|(base, _)| base.to_string()),
                 ..Coverage::default()
@@ -453,6 +543,11 @@ async fn copy_indexes(
     copier: &Copier<'_>,
 ) -> CopyResult<Indexes> {
     let mut copied = Indexes::default();
+    let uncovered = |reasoning_index: Option<&String>, why| UncoveredIndex {
+        branch: branch.key.clone(),
+        reasoning_index: reasoning_index.cloned(),
+        why,
+    };
     if let Some((root, _)) = &branch.index {
         let base = previous.index_of(branch);
         if base == Some((root.to_string().as_str(), true)) {
@@ -472,7 +567,7 @@ async fn copy_indexes(
                 }
                 IndexOutcome::Uncovered(why) => {
                     tracing::warn!(branch = %branch.key, %why, "index not copied");
-                    copied.uncovered = Some(why);
+                    copied.uncovered.push(uncovered(None, why));
                     copied.coverage.base = base.map(|(base, _)| base.to_string());
                 }
             }
@@ -486,6 +581,7 @@ async fn copy_indexes(
             }
             IndexOutcome::Uncovered(why) => {
                 tracing::warn!(branch = %branch.key, %index_id, %why, "reasoning index not copied");
+                copied.uncovered.push(uncovered(Some(index_id), why));
             }
         }
     }
@@ -558,10 +654,10 @@ async fn publish(
     copied: Copied,
 ) -> Result<()> {
     let job = lease.job();
-    stream::iter(&copied.seal)
+    stream::iter(copied.seal)
         .map(|key| async move {
             lease.confirm().await?;
-            Ok::<_, Error>(repo.store().put(&seal_key(key), b"{}").await?)
+            Ok::<_, Error>(repo.store().put(&seal_key(&key), b"{}").await?)
         })
         .buffer_unordered(SEAL_WRITES)
         .try_collect::<()>()
@@ -610,7 +706,7 @@ fn manifest(
                 dropped: b.dropped.clone(),
                 root: b.chain[0].root().to_string(),
                 namespace: b.chain[0].branch_prefix().to_string(),
-                commit: b.commit.to_string(),
+                commit: b.commit.as_ref().map(ToString::to_string),
                 t: b.t,
                 index: b.index.as_ref().map(|(id, _)| id.to_string()),
                 index_t: b.index.as_ref().map(|(_, t)| *t),
@@ -628,7 +724,7 @@ fn graph_source_entry(source: &GraphSourcePlan) -> GraphSourceEntry {
         id: source.id.clone(),
         source_type: source.source_type.clone(),
         namespace: source.namespace.branch_prefix().to_string(),
-        mapping: source.mapping.as_ref().map(ToString::to_string),
+        mappings: source.mappings.iter().map(ToString::to_string).collect(),
     }
 }
 

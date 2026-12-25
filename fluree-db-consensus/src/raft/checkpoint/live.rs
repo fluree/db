@@ -8,9 +8,10 @@ use super::super::state_machine::{
 };
 use super::super::{NodeId, TypeConfig};
 use super::{
-    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, RestoreQuery, Restored,
-    UnreadableCheckpoint, CHECKPOINT_PATH, MAX_OPERATION_BYTES, PART_BYTES, RESTORE_ABORT_PATH,
-    RESTORE_MAX_BODY_BYTES, RESTORE_PATH,
+    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, RestoreMarker, RestoreQuery,
+    RestoreStore, Restored, UnreadableCheckpoint, CHECKPOINT_PATH, MAX_OPERATION_BYTES, PART_BYTES,
+    RESTORE_ABORT_PATH, RESTORE_MARKER_KEY, RESTORE_MAX_BODY_BYTES, RESTORE_PATH,
+    RESTORE_STORE_PATH,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -18,10 +19,11 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use fluree_db_core::Storage;
 use openraft::error::{CheckIsLeaderError, ClientWriteError, RaftError};
 use openraft::Raft;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Why a checkpoint could not be captured.
 #[derive(Debug, thiserror::Error)]
@@ -175,10 +177,14 @@ fn refused(response: Response) -> InstallError {
     }
 }
 
+/// The store this node reads ledgers from, once the engine is attached.
+pub type AttachedStore = Arc<OnceLock<Arc<dyn Storage>>>;
+
 #[derive(Clone)]
 struct CheckpointAdmin {
     raft: Arc<Raft<TypeConfig>>,
     state: SharedState,
+    store: AttachedStore,
 }
 
 /// Checkpoint routes, for the cluster admin router and its operator
@@ -192,10 +198,18 @@ struct CheckpointAdmin {
 ///   with [`Restored`]. Posting again resumes the operation.
 /// - `POST` [`RESTORE_ABORT_PATH`]`?operation=<id>`: [`abort`] the
 ///   operation, answered with [`RestoreAbort`].
+/// - `GET` [`RESTORE_STORE_PATH`]`?operation=<id>`: whether `store` holds
+///   the operation's marker, answered with [`RestoreStore`]. A restore asks
+///   before it copies, so one that writes a store this cluster does not
+///   read stops there.
 ///
-/// Both need the leader: a follower answers 421 naming it, as the other
+/// All need the leader: a follower answers 421 naming it, as the other
 /// cluster routes do.
-pub fn admin_router(raft: Arc<Raft<TypeConfig>>, state: SharedState) -> Router {
+pub fn admin_router(
+    raft: Arc<Raft<TypeConfig>>,
+    state: SharedState,
+    store: AttachedStore,
+) -> Router {
     Router::new()
         .route(CHECKPOINT_PATH, get(handle_checkpoint))
         .route(
@@ -203,7 +217,8 @@ pub fn admin_router(raft: Arc<Raft<TypeConfig>>, state: SharedState) -> Router {
             post(handle_restore).layer(DefaultBodyLimit::max(RESTORE_MAX_BODY_BYTES)),
         )
         .route(RESTORE_ABORT_PATH, post(handle_abort))
-        .with_state(CheckpointAdmin { raft, state })
+        .route(RESTORE_STORE_PATH, get(handle_store))
+        .with_state(CheckpointAdmin { raft, state, store })
 }
 
 fn not_leader(leader: Option<NodeId>) -> HttpResponse {
@@ -214,9 +229,12 @@ fn not_leader(leader: Option<NodeId>) -> HttpResponse {
         .into_response()
 }
 
-async fn handle_checkpoint(State(admin): State<CheckpointAdmin>) -> HttpResponse {
-    if let Err(e) = admin.raft.ensure_linearizable().await {
-        return match e {
+/// Fails, with the answer to give, unless this node leads.
+async fn leading(raft: &Raft<TypeConfig>) -> Result<(), HttpResponse> {
+    raft.ensure_linearizable()
+        .await
+        .map(|_| ())
+        .map_err(|e| match e {
             RaftError::APIError(CheckIsLeaderError::ForwardToLeader(to)) => {
                 not_leader(to.leader_id)
             }
@@ -226,7 +244,12 @@ async fn handle_checkpoint(State(admin): State<CheckpointAdmin>) -> HttpResponse
             RaftError::Fatal(fatal) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, fatal.to_string()).into_response()
             }
-        };
+        })
+}
+
+async fn handle_checkpoint(State(admin): State<CheckpointAdmin>) -> HttpResponse {
+    if let Err(answer) = leading(&admin.raft).await {
+        return answer;
     }
     match capture(&admin.state).await {
         Ok(checkpoint) => (
@@ -250,6 +273,27 @@ async fn handle_restore(
         Ok(log_index) => Json(Restored { log_index }).into_response(),
         Err(e) => install_failure(e),
     }
+}
+
+async fn handle_store(
+    State(admin): State<CheckpointAdmin>,
+    Query(query): Query<RestoreQuery>,
+) -> HttpResponse {
+    if let Err(answer) = leading(&admin.raft).await {
+        return answer;
+    }
+    let Some(store) = admin.store.get() else {
+        let why = "this node has no store attached that it can look in";
+        return (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
+    };
+    let address = format!("fluree:{}://{RESTORE_MARKER_KEY}", store.storage_method());
+    let holds_marker = match store.read_bytes(&address).await {
+        Ok(bytes) => serde_json::from_slice::<RestoreMarker>(&bytes)
+            .is_ok_and(|marker| marker.operation == query.operation),
+        Err(fluree_db_core::Error::NotFound(_)) => false,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    Json(RestoreStore { holds_marker }).into_response()
 }
 
 async fn handle_abort(

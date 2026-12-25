@@ -64,7 +64,9 @@ pub(crate) struct BranchPlan {
     /// The branch's own namespace first, then its ancestors', in the order
     /// a branched store falls back through them.
     pub chain: Vec<StorageNamespace>,
-    pub commit: ContentId,
+    /// `None` for a branch with no commit yet, which can still have
+    /// configuration.
+    pub commit: Option<ContentId>,
     pub t: i64,
     pub index: Option<(ContentId, i64)>,
     /// Configuration and default-context objects.
@@ -90,8 +92,8 @@ pub(crate) struct GraphSourcePlan {
     pub id: String,
     pub source_type: String,
     pub namespace: StorageNamespace,
-    /// An R2RML mapping stored by content id in the graph source's folder.
-    pub mapping: Option<ContentId>,
+    /// Its mapping documents, stored by content id in its folder.
+    pub mappings: Vec<ContentId>,
 }
 
 /// Names what [`BranchPlan::fingerprint`] stands for having copied. Raised
@@ -112,7 +114,7 @@ impl BranchPlan {
                 .iter()
                 .map(|ns| (ns.root().to_string(), ns.branch_prefix().to_string()))
                 .collect::<Vec<_>>(),
-            "commit": self.commit.to_string(),
+            "commit": self.commit.as_ref().map(ToString::to_string),
             "index": self.index.as_ref().map(|(id, _)| id.to_string()),
             "configs": self.configs.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "retention": self.retention.as_ref().map(|r| {
@@ -196,8 +198,19 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
     }
 
     let refs: HashMap<&RefKey, &RefEntry> = data.refs.iter().map(|(k, v)| (k, v)).collect();
+    // A branch has a ref once it has a commit.
+    let unborn: Vec<RefKey> = data
+        .ledgers
+        .iter()
+        .flat_map(|(name, ledger)| {
+            let branches = ledger.branches.iter();
+            branches.map(|branch| RefKey::new(name.clone(), branch.clone()))
+        })
+        .filter(|key| !refs.contains_key(key))
+        .collect();
     let mut branches = Vec::new();
-    for (key, entry) in &data.refs {
+    let registered = data.refs.iter().map(|(key, entry)| (key, Some(entry)));
+    for (key, entry) in registered.chain(unborn.iter().map(|key| (key, None))) {
         let namespace = |branch: &str| -> Result<StorageNamespace> {
             Ok(match roots.get(key.ledger_name.as_str()) {
                 Some(root) => root.namespace(branch),
@@ -208,7 +221,7 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
             })
         };
         let mut chain = vec![namespace(&key.branch)?];
-        let mut source = entry.source_branch.clone();
+        let mut source = entry.and_then(|e| e.source_branch.clone());
         while let Some(parent) = source.take() {
             if chain.len() > MAX_ANCESTRY {
                 return Err(corrupt(format!("branch ancestry of {}", key.ledger_id())));
@@ -226,9 +239,11 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
             branch: key.branch.clone(),
             dropped: None,
             chain,
-            commit: entry.head.clone(),
-            t: entry.t,
-            index: entry.index.as_ref().map(|i| (i.head.clone(), i.t)),
+            commit: entry.map(|e| e.head.clone()),
+            t: entry.map_or(0, |e| e.t),
+            index: entry
+                .and_then(|e| e.index.as_ref())
+                .map(|i| (i.head.clone(), i.t)),
             configs: config.map(ConfigPayloadRoots::objects).unwrap_or_default(),
             retention: config
                 .and_then(|c| c.retention.as_ref())
@@ -253,12 +268,10 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
     let mut graph_sources = Vec::new();
     let mut not_copied = Vec::new();
     for (id, record) in &data.graph_sources {
-        let (mapping, external) = mapping_of(record);
-        if let Some(address) = external {
-            not_copied.push(format!(
-                "graph source {id}: mapping at {address} (copy it separately)"
-            ));
-        }
+        let (mappings, external) = mappings_of(record);
+        not_copied.extend(external.into_iter().map(|address| {
+            format!("graph source {id}: mapping at {address} (copy it separately)")
+        }));
         if record.index_id.is_some() && index_recovery(&record.source_type) == IndexRecovery::None {
             not_copied.push(format!(
                 "graph source {id}: its {:?} index, which this release cannot rebuild after a restore",
@@ -269,7 +282,7 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
             id: id.clone(),
             source_type: format!("{:?}", record.source_type),
             namespace: record.storage_namespace(),
-            mapping,
+            mappings,
         });
     }
 
@@ -365,9 +378,6 @@ fn dropped_branches(dropped: &DroppedLedger) -> Result<Vec<BranchPlan>> {
     let configs = dropped.configs.clone().unwrap_or_default();
     let mut out = Vec::new();
     for record in &dropped.branches {
-        let Some(commit) = record.commit_head_id.clone() else {
-            continue;
-        };
         let mut chain = vec![dropped.root.namespace(&record.branch)];
         let mut source = record.source_branch.clone();
         while let Some(parent) = source.take() {
@@ -397,7 +407,7 @@ fn dropped_branches(dropped: &DroppedLedger) -> Result<Vec<BranchPlan>> {
             branch: record.branch.clone(),
             dropped: Some(instance.clone()),
             chain,
-            commit,
+            commit: record.commit_head_id.clone(),
             t: record.commit_t,
             index: record.index_head_id.clone().map(|id| (id, record.index_t)),
             configs: objects,
@@ -434,44 +444,49 @@ pub(crate) fn index_recovery(source_type: &GraphSourceType) -> IndexRecovery {
         GraphSourceType::R2rml
         | GraphSourceType::Iceberg
         | GraphSourceType::Sql
-        | GraphSourceType::Delta => IndexRecovery::NotNeeded,
+        | GraphSourceType::Delta
+        | GraphSourceType::Api => IndexRecovery::NotNeeded,
     }
 }
 
-/// A graph source's mapping: stored by content id (copied), or at an
-/// address of the store (reported, not copied). A URL or an inline mapping
-/// is neither.
-fn mapping_of(record: &GraphSourceRecord) -> (Option<ContentId>, Option<String>) {
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(&record.config) else {
-        return (None, None);
-    };
-    let Some(source) = find_mapping_source(&config) else {
-        return (None, None);
-    };
-    if let Some(id) = ContentId::parse_canonical(source) {
-        if id.content_kind() == Some(ContentKind::GraphSourceMapping) {
-            return (Some(id), None);
+/// A graph source's mappings: those stored by content id (copied), and those
+/// at an address of the store (reported, not copied). A URL or an inline
+/// mapping is neither.
+fn mappings_of(record: &GraphSourceRecord) -> (Vec<ContentId>, Vec<String>) {
+    let mut stored = Vec::new();
+    let mut external = Vec::new();
+    let config = serde_json::from_str(&record.config).unwrap_or_default();
+    let mut sources = Vec::new();
+    mapping_sources(&config, &mut sources);
+    for source in sources {
+        match ContentId::parse_canonical(source) {
+            Some(id) if id.content_kind() == Some(ContentKind::GraphSourceMapping) => {
+                stored.push(id);
+            }
+            _ if source.starts_with("fluree:") => external.push(source.to_string()),
+            _ => {}
         }
     }
-    if source.starts_with("fluree:") {
-        return (None, Some(source.to_string()));
-    }
-    (None, None)
+    (stored, external)
 }
 
-fn find_mapping_source(value: &serde_json::Value) -> Option<&str> {
+/// Every `source` of a `mapping`, and of each entry of a `mappings` list,
+/// which is how an API source has them.
+fn mapping_sources<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a str>) {
+    let source = |mapping: &'a serde_json::Value| mapping.get("source")?.as_str();
     match value {
         serde_json::Value::Object(map) => {
-            if let Some(source) = map
-                .get("mapping")
-                .and_then(|m| m.get("source"))
-                .and_then(|s| s.as_str())
-            {
-                return Some(source);
+            found.extend(map.get("mapping").and_then(source));
+            if let Some(serde_json::Value::Array(mappings)) = map.get("mappings") {
+                found.extend(mappings.iter().filter_map(source));
             }
-            map.values().find_map(find_mapping_source)
+            map.values().for_each(|value| mapping_sources(value, found));
         }
-        serde_json::Value::Array(values) => values.iter().find_map(find_mapping_source),
-        _ => None,
+        serde_json::Value::Array(values) => {
+            values
+                .iter()
+                .for_each(|value| mapping_sources(value, found));
+        }
+        _ => {}
     }
 }

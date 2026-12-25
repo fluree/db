@@ -463,6 +463,13 @@ pub enum Pattern {
         patterns: Vec<Pattern>,
     },
 
+    /// A [`Pattern::Graph`] that reads a source which answers only about
+    /// subjects the query has already found. Written by
+    /// [`crate::lookup::tag_query`] once the dataset is known, never by a
+    /// parser. A variant of its own, so nothing that rewrites a `GRAPH` block
+    /// takes one that may not run without its inputs.
+    Lookup(crate::lookup::LookupBlock),
+
     /// Service pattern - executes patterns against another ledger or endpoint
     ///
     /// SPARQL: `SERVICE <endpoint> { ... }` or `SERVICE SILENT <endpoint> { ... }`
@@ -623,6 +630,7 @@ impl Pattern {
             | Pattern::GeoSearch(_)
             | Pattern::S2Search(_)
             | Pattern::Graph { .. }
+            | Pattern::Lookup(_)
             | Pattern::Service(_)
             | Pattern::DefaultGraphSource { .. }
             | Pattern::EdgeAnnotation { .. } => OrderRole::Join,
@@ -653,6 +661,7 @@ impl Pattern {
             | Pattern::GeoSearch(_)
             | Pattern::S2Search(_)
             | Pattern::Graph { .. }
+            | Pattern::Lookup(_)
             | Pattern::Service(_)
             | Pattern::DefaultGraphSource { .. }
             | Pattern::EdgeAnnotation { .. }
@@ -690,6 +699,10 @@ impl Pattern {
                 name,
                 patterns: f(patterns),
             },
+            Pattern::Lookup(block) => Pattern::Lookup(crate::lookup::LookupBlock {
+                patterns: f(block.patterns),
+                ..block
+            }),
             Pattern::Service(sp) => Pattern::Service(ServicePattern {
                 patterns: f(sp.patterns),
                 ..sp
@@ -779,6 +792,7 @@ impl Pattern {
                     p.substitute_var(old, new);
                 }
             }
+            Pattern::Lookup(block) => block.substitute_var(old, new),
             Pattern::Service(sp) => {
                 if let ServiceEndpoint::Var(v) = &mut sp.endpoint {
                     rename(v);
@@ -903,6 +917,7 @@ impl Pattern {
                 }
                 vars
             }
+            Pattern::Lookup(block) => block.referenced_vars(),
             Pattern::Service(sp) => sp.referenced_vars(),
             Pattern::EdgeAnnotation {
                 edge,
@@ -962,6 +977,7 @@ impl Pattern {
                 }
                 vars
             }
+            Pattern::Lookup(block) => block.produced_vars(),
             Pattern::Service(sp) => sp.produced_vars(),
             Pattern::EdgeAnnotation {
                 edge,
@@ -1012,6 +1028,7 @@ impl Pattern {
             Pattern::Union(branches) => branches.iter().any(|branch| any(branch)),
             Pattern::Subquery(sq) => any(&sq.patterns),
             Pattern::Service(sp) => any(&sp.patterns),
+            Pattern::Lookup(block) => any(&block.patterns),
             Pattern::R2rml(scan) => scan
                 .consumed_filter
                 .as_ref()

@@ -23,6 +23,7 @@ mod encrypt;
 mod erasures;
 mod history;
 mod known;
+mod missing;
 pub mod open;
 mod plan;
 mod progress;
@@ -37,12 +38,15 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-pub use backup::{run_backup, BackupOptions, BackupReport};
+pub use backup::{run_backup, BackupOptions, BackupReport, UncoveredIndex};
 pub use cluster::{AdminClient, Cluster};
 pub use copy::CopyCounts;
 pub use erasures::sync_erasures;
+pub use missing::MissingTransaction;
 pub use repo::{ErasureState, Job, JobKind, Policy, RepoState, Repository};
-pub use restore::{abort_job, run_restore, GraphSourceRef, RestoreOptions, RestoreReport};
+pub use restore::{
+    abort_job, run_restore, GraphSourceRef, ReasoningIndexRef, RestoreOptions, RestoreReport,
+};
 pub use rewind::CurrentAgain;
 pub use store::{ObjectStore, StorageStore, TieredStore};
 

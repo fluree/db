@@ -1855,7 +1855,7 @@ pub enum Commands {
         action: SqlAction,
     },
 
-    /// Check mappings from JSON APIs to RDF, without calling the API
+    /// Manage API graph sources (properties read from a JSON API as a query runs)
     Api {
         #[command(subcommand)]
         action: ApiAction,
@@ -4456,6 +4456,109 @@ pub enum ApiAction {
 
     /// Print the JSON Schema of the mapping format, for an editor
     Schema,
+
+    /// Map a JSON API as a graph source
+    ///
+    /// Queries then read its properties for the subjects they have found, one
+    /// request each, through GRAPH <name:main>. Registering makes no request.
+    ///
+    /// Examples:
+    ///   fluree api map payee-api --base-url https://api.example.com/v1 --mapping payees.json --ledger payments:main --auth-bearer-env PAYEE_API_TOKEN
+    ///   fluree api map crm --base-url http://localhost:9000 --mapping people.json --mapping firms.json --header-env X-Api-Key=CRM_KEY
+    #[command(verbatim_doc_comment)]
+    Map(Box<ApiMapArgs>),
+
+    /// List mapped graph sources (API, SQL, Iceberg, Delta and R2RML)
+    List {
+        /// List graph sources on a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Show details for a mapped graph source
+    Info {
+        /// Graph source name
+        name: String,
+
+        /// Query a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Drop a mapped graph source
+    Drop {
+        /// Graph source name
+        name: String,
+
+        /// Required flag to confirm deletion
+        #[arg(long)]
+        force: bool,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+}
+
+/// Arguments for mapping a JSON API as a graph source.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ApiMapArgs {
+    /// Graph source name (e.g., "payee-api")
+    pub name: String,
+
+    /// Execute against a remote server (by remote name, e.g., "origin")
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// What every request's path is under (e.g., "https://api.example.com/v1")
+    #[arg(long, value_name = "URL")]
+    pub base_url: String,
+
+    /// Mapping file, as `fluree api test` checks it (repeatable). Its file name
+    /// is what messages call the mapping
+    #[arg(long, value_name = "FILE", required = true)]
+    pub mapping: Vec<PathBuf>,
+
+    /// Ledger (name:branch) that a mapping's `subject` shape is checked in,
+    /// before a subject is asked about
+    #[arg(long, value_name = "LEDGER")]
+    pub ledger: Option<String>,
+
+    /// Branch name (defaults to "main")
+    #[arg(long)]
+    pub branch: Option<String>,
+
+    #[command(flatten)]
+    pub auth: CatalogAuthArgs,
+
+    /// Header sent with every request (repeatable). Stored with the graph
+    /// source; for a secret, prefer --header-env
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub header: Vec<String>,
+
+    /// Header whose value an environment variable holds (repeatable), read by
+    /// the process that makes the requests. The value is not stored. With
+    /// --remote, the server must list the variable in
+    /// FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS
+    #[arg(long, value_name = "NAME=VAR")]
+    pub header_env: Vec<String>,
+
+    /// A limit on what one query may ask of the API (repeatable):
+    /// calls_per_query, in_flight_per_query, in_flight, timeout_secs,
+    /// retry_secs, response_bytes, kept_bytes
+    #[arg(long, value_name = "NAME=NUMBER")]
+    pub limit: Vec<String>,
+
+    /// Model ledger (name:branch) governing this source: its default graph
+    /// supplies the view policies (`fluree model access enable <model> ...`)
+    /// and the class/property hierarchy they entail over.
+    #[arg(long, value_name = "LEDGER")]
+    pub model: Option<String>,
+
+    /// Fallback for governed requests that match no policy: `true` keeps the
+    /// source readable under authentication without a model (unset: deny).
+    #[arg(long, value_name = "BOOL")]
+    pub default_allow: Option<bool>,
 }
 
 #[derive(Debug, Clone, Args)]
