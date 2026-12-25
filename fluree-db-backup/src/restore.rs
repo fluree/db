@@ -264,7 +264,7 @@ async fn restore(
         key: checkpoint_file_key(&checkpoint_ref.id),
         message: e.to_string(),
     })?;
-    let plan = plan(&checkpoint)?;
+    let mut plan = plan(&checkpoint)?;
     let state = repo.state().await?;
     let gaps = missing::listed(repo, state.missing_transactions.as_deref()).await?;
     // The checkpoint restores without its manifest, by rebuilding indexes.
@@ -281,6 +281,8 @@ async fn restore(
             None
         }
     };
+
+    plan.recall(manifest.as_ref().map_or(&[], |m| &m.purged));
 
     let known = Known::vouched(repo, state.erasures.as_ref()).await;
     let known = known.map_err(cannot_restore)?.records;

@@ -287,6 +287,10 @@ pub struct Manifest {
     /// What the checkpoint names but the repository does not hold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_copied: Vec<String>,
+    /// The erasure requests that this checkpoint or one before it showed
+    /// purged; see [`Plan::recall`](crate::plan::Plan::recall).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purged: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

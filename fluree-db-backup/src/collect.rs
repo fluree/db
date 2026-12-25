@@ -41,8 +41,8 @@ use crate::erasures;
 use crate::plan::{plan, BranchPlan, Plan};
 use crate::purge::{self, Purge};
 use crate::repo::{
-    checkpoint_file_key, ErasureState, Job, JobKind, LeaseKeeper, Published, RepoState, Repository,
-    CHECKPOINTS, ERASURES, JOBS, MISSING, OBJECTS, SEALS,
+    checkpoint_file_key, ErasureState, Job, JobKind, LeaseKeeper, Manifest, Published, RepoState,
+    Repository, CHECKPOINTS, ERASURES, JOBS, MISSING, OBJECTS, SEALS,
 };
 use crate::store::{Area, ObjectStore};
 use crate::{now_ms, Error, Result};
@@ -311,35 +311,52 @@ impl Covered {
     }
 }
 
-/// The plans of every retained checkpoint, or why one cannot be read.
-async fn retained(repo: &Repository, state: &RepoState) -> Result<Vec<LoadedPlan>> {
-    // A pinned checkpoint never expires, so the state lists it too.
-    let loaded = stream::iter(state.checkpoints.iter().cloned()).map(|published| async move {
-        match load_plan(repo, &published).await {
-            Ok(plan) => Ok((published, Ok(plan))),
-            Err(e) if unreadable(&e) => Ok((published, Err(e.to_string()))),
-            Err(e) => Err(e),
+/// A checkpoint as a collection reads it, or why a part of it cannot be
+/// read.
+struct Loaded {
+    published: Published,
+    plan: std::result::Result<Plan, String>,
+    manifest: std::result::Result<Manifest, String>,
+}
+
+async fn load(repo: &Repository, checkpoints: &[Published]) -> Result<Vec<Loaded>> {
+    let loaded = stream::iter(checkpoints.to_vec()).map(|published| async move {
+        let mut plan = readable(load_plan(repo, &published).await)?;
+        let manifest = readable(repo.manifest(&published).await)?;
+        if let (Ok(plan), Ok(manifest)) = (&mut plan, &manifest) {
+            plan.recall(&manifest.purged);
         }
+        Ok(Loaded {
+            published,
+            plan,
+            manifest,
+        })
     });
     loaded.buffered(CHECKPOINTS_READ).try_collect().await
 }
 
-type LoadedPlan = (Published, std::result::Result<Plan, String>);
+/// `read`, but for a failure of the store.
+fn readable<T>(read: Result<T>) -> Result<std::result::Result<T, String>> {
+    match read {
+        Ok(read) => Ok(Ok(read)),
+        Err(e) if unreadable(&e) => Ok(Err(e.to_string())),
+        Err(e) => Err(e),
+    }
+}
 
-/// What the checkpoints of `plans` need, but for the indexes `purge` is to
+/// What `checkpoints` need, but for the indexes `purge` is to
 /// delete.
-async fn mark(repo: &Repository, plans: &[LoadedPlan], purge: Option<&Purge>) -> Result<Marks> {
+async fn mark(repo: &Repository, checkpoints: &[Loaded], purge: Option<&Purge>) -> Result<Marks> {
     let mut marks = Marks::default();
     // Checkpoints share most indexes. One is walked once for each folder
     // it is looked up from.
     let mut indexes: HashMap<(ContentId, String), Covered> = HashMap::new();
-    let mut loaded = stream::iter(0..plans.len())
-        .map(|i| async move {
-            let (published, plan) = &plans[i];
-            (published, plan, repo.manifest(published).await)
-        })
-        .buffered(CHECKPOINTS_READ);
-    while let Some((published, plan, manifest)) = loaded.next().await {
+    for Loaded {
+        published,
+        plan,
+        manifest,
+    } in checkpoints
+    {
         let id = &published.id;
         let plan = match plan {
             Ok(plan) => plan,
@@ -348,11 +365,6 @@ async fn mark(repo: &Repository, plans: &[LoadedPlan], purge: Option<&Purge>) ->
                 marks.unreadable.push(format!("checkpoint {id}: {e}"));
                 continue;
             }
-        };
-        let manifest = match manifest {
-            Ok(manifest) => Ok(manifest),
-            Err(e) if unreadable(&e) => Err(e.to_string()),
-            Err(e) => return Err(e),
         };
         for branch in &plan.branches {
             for ns in &branch.chain {
@@ -373,7 +385,7 @@ async fn mark(repo: &Repository, plans: &[LoadedPlan], purge: Option<&Purge>) ->
             marks
                 .digests
                 .extend(schedule.map(ContentId::address_digest));
-            let coverage = match &manifest {
+            let coverage = match manifest {
                 Ok(manifest) => manifest.coverage(branch),
                 Err(why) => Err(why.clone()),
             };
@@ -497,10 +509,11 @@ async fn sweep(repo: &Repository, state: &RepoState, lease: &LeaseKeeper) -> Res
     let store = repo.store();
     let objects = Area::new(Arc::clone(store), OBJECTS);
     let seals = Area::new(Arc::clone(store), SEALS);
-    let retained = retained(repo, state).await?;
+    // A pinned checkpoint never expires, so the state lists it too.
+    let retained = load(repo, &state.checkpoints).await?;
     let plans: Vec<&Plan> = retained
         .iter()
-        .filter_map(|(_, p)| p.as_ref().ok())
+        .filter_map(|loaded| loaded.plan.as_ref().ok())
         .collect();
     let erased = state.erasures.as_ref().is_some_and(ErasureState::unpurged);
     let purge = if erased && plans.len() == retained.len() {

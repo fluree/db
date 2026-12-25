@@ -157,23 +157,35 @@ impl Deployment {
     }
 
     async fn erase_email(&self, subject: &str, value: &str) {
-        self.erase_all(ErasureRequest {
+        self.erase_on(LEDGER, subject, value).await;
+    }
+
+    /// Erase an email from every branch, by a request on `ledger_id`.
+    async fn erase_on(&self, ledger_id: &str, subject: &str, value: &str) {
+        let request = ErasureRequest {
             matching: vec![email_of(subject, value)],
             ..Default::default()
-        })
-        .await;
+        };
+        self.erase_all_on(ledger_id, request).await;
     }
 
     async fn erase_all(&self, request: ErasureRequest) {
+        self.erase_all_on(LEDGER, request).await;
+    }
+
+    async fn erase_all_on(&self, ledger_id: &str, request: ErasureRequest) {
         self.fluree
-            .erase_occurrences_with(&self.writer(), LEDGER, request, None)
+            .erase_occurrences_with(&self.writer(), ledger_id, request, None)
             .await
             .unwrap();
         eventually("the erasure to be published", async || {
-            let _ = self.fluree.run_erasure_pass(LEDGER).await;
-            let published = self.job().await.effective_ms().is_some();
+            let _ = self.fluree.run_erasure_pass(ledger_id).await;
+            let published = self.job_on(ledger_id).await.effective_ms().is_some();
             if !published {
-                let _ = self.fluree.reindex(LEDGER, ReindexOptions::default()).await;
+                for ledger_id in self.branches().await {
+                    let options = ReindexOptions::default();
+                    let _ = self.fluree.reindex(&ledger_id, options).await;
+                }
             }
             published
         })
@@ -183,16 +195,20 @@ impl Deployment {
     /// Purge the erasure from the deployment's storage: past the records of
     /// its request, which are kept an hour, in a few passes.
     async fn purge(&self) {
+        self.purge_on(LEDGER).await;
+    }
+
+    async fn purge_on(&self, ledger_id: &str) {
         let evict = Command::EvictIdempotency {
             cutoff_millis: now_ms() as u64 + 1,
             marker_cutoff_millis: now_ms() as u64 + 1,
         };
         self.integration.raft.client_write(evict).await.unwrap();
         for _ in 0..180 {
-            let report = self.fluree.run_purge_pass(LEDGER, Duration::ZERO).await;
+            let report = self.fluree.run_purge_pass(ledger_id, Duration::ZERO).await;
             let report = report.unwrap();
             assert!(report.blocked.is_none(), "{report:?}");
-            if self.job().await.storage_purged() {
+            if self.job_on(ledger_id).await.storage_purged() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -201,8 +217,42 @@ impl Deployment {
     }
 
     async fn job(&self) -> ErasureJob {
-        let status = self.fluree.retention_status(LEDGER).await.unwrap();
+        self.job_on(LEDGER).await
+    }
+
+    async fn job_on(&self, ledger_id: &str) -> ErasureJob {
+        let status = self.fluree.retention_status(ledger_id).await.unwrap();
         status.registration.unwrap().erasures.pop().unwrap()
+    }
+
+    /// The ids of the ledger's live branches.
+    async fn branches(&self) -> Vec<String> {
+        let records = self.fluree.nameservice().all_records().await.unwrap();
+        let live = records.into_iter().filter(|record| !record.retracted);
+        live.map(|record| record.ledger_id.to_string()).collect()
+    }
+
+    async fn branch(&self, name: &str) {
+        let fluree = &self.fluree;
+        fluree.create_branch("bk", name, None, None).await.unwrap();
+    }
+
+    async fn drop_branch(&self, name: &str) {
+        self.fluree.drop_branch("bk", name).await.unwrap();
+    }
+
+    async fn reindex(&self, ledger_id: &str) {
+        let options = ReindexOptions::default();
+        self.fluree.reindex(ledger_id, options).await.unwrap();
+    }
+
+    async fn insert_email(&self, ledger_id: &str, subject: &str, email: &str) {
+        let body = json!({
+            "@context": {"ex": "http://example.org/"},
+            "@id": format!("ex:{subject}"),
+            "ex:email": email
+        });
+        self.insert(ledger_id, body).await;
     }
 
     async fn emails(&self, subject: &str) -> Vec<Value> {
@@ -1142,4 +1192,54 @@ async fn an_erasure_is_followed_between_stores_encrypted_under_their_own_keys() 
     let report = restored.restored(repo, Some(first)).await;
     assert_eq!(report.erased_commits, 1);
     assert_erased(&restored).await;
+}
+
+/// The record of a request goes with the branch it was made on. A backup
+/// that saw it purged remembers, so the other branches keep their indexes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_a_backup_saw_is_remembered_once_its_branch_is_gone() {
+    tokio::join!(
+        branch_gone_after_a_purge(true),
+        branch_gone_after_a_purge(false)
+    );
+}
+
+/// `seen` says whether a backup ran between the purge and the drop.
+async fn branch_gone_after_a_purge(seen: bool) {
+    let source = with_emails().await;
+    let Repo { dir, repo } = &repository().await;
+    source.branch("dev").await;
+    source.backed_up(repo).await;
+    source.erase_on("bk:dev", "alice", SECRET).await;
+    source.purge_on("bk:dev").await;
+    if seen {
+        let purged = source.backed_up(repo).await;
+        assert_eq!(purged.uncovered, []);
+    }
+    source.drop_branch("dev").await;
+    for i in 0..2 {
+        let subject = format!("late{i}");
+        source
+            .insert_email(LEDGER, &subject, "l@kept.example")
+            .await;
+        source.reindex(LEDGER).await;
+        let report = source.backed_up(repo).await;
+        assert!(report.published.is_some());
+        if seen {
+            assert_eq!(report.uncovered, []);
+        } else {
+            assert_eq!(report.uncovered.len(), 1, "{:?}", report.uncovered);
+            let why = &report.uncovered[0].why;
+            assert!(
+                why.contains("the branch it was requested on is gone"),
+                "{why}"
+            );
+        }
+    }
+    assert_eq!(files_holding(dir.path()), Vec::<PathBuf>::new());
+    let restored = Deployment::start().await;
+    let report = restored.restored(repo, None).await;
+    let reindex: &[&str] = if seen { &[] } else { &[LEDGER] };
+    assert_eq!(report.reindex, reindex);
+    assert_eq!(restored.emails("alice").await, Vec::<Value>::new());
 }

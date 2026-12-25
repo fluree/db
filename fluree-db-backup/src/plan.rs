@@ -43,6 +43,16 @@ impl Plan {
             .all(|step| self.erasures.get(&step.request_id) == Some(&true))
     }
 
+    /// Take the requests in `purged`, which a checkpoint before this one or
+    /// the run that took this one saw purged, to be purged here too. The
+    /// record of a request goes with the branch it was made on, and what it
+    /// removed from the other branches stays gone.
+    pub fn recall(&mut self, purged: &[String]) {
+        for request in purged {
+            self.erasures.entry(request.clone()).or_insert(true);
+        }
+    }
+
     /// Whether the deployment has yet to purge some of `chain`. It never
     /// does for a request it has no job of, as when the branch the request
     /// was made on is gone.
