@@ -341,9 +341,12 @@ impl ServiceOperator {
                 let mut merged_row = Vec::with_capacity(self.schema.len());
 
                 // Copy parent bindings first, joining those left out of the seed
+                // and those the parent leaves unbound, which the body may bind
                 for var in self.child.schema() {
                     let parent = parent_batch.get(row_idx, *var);
-                    let binding = if self.reconcile_vars.contains(var) {
+                    let binding = if self.reconcile_vars.contains(var)
+                        || parent.is_none_or(Binding::is_unbound_or_poisoned)
+                    {
                         let inner_value = batch
                             .get(inner_row_idx, *var)
                             .cloned()

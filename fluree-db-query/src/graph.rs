@@ -1073,8 +1073,10 @@ impl GraphOperator {
                                     reconciled.iter().find(|(col, _)| *col == i)
                                 {
                                     kept.iter().map(|&row| values[row].clone()).collect()
-                                } else if i < parent_len {
-                                    // Copy the parent binding into every row.
+                                } else if i < parent_len && !parent_row[i].is_unbound_or_poisoned()
+                                {
+                                    // Copy the parent binding into every row. One the
+                                    // parent leaves unbound is the block's to bind.
                                     vec![parent_row[i].clone(); kept.len()]
                                 } else if let Some((_, name)) =
                                     st.bind_graph.as_ref().filter(|(gvar, _)| gvar == var)

@@ -396,6 +396,8 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
     let body = "{ ?p ex:name ?n OPTIONAL { ?p ex:country ?k } }";
     let service = format!("SERVICE <fluree:ledger:{alias}> {body}");
     let some_k = "VALUES (?p ?k) { (ex:p3 \"x\") (ex:p1 UNDEF) (ex:p3 UNDEF) }";
+    let no_k = "?q ex:wants ?w OPTIONAL { ?q ex:none ?k }";
+    let always = "{ ?p ex:name ?n . ?p ex:country ?k }";
     let joined = json!([["Ada", "UK"], ["Bo", "UK"]]);
     for (select, body, expected) in [
         ("?n ?k", format!("{values} {block}"), joined.clone()),
@@ -510,6 +512,27 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
             format!(
                 "{values} SERVICE <fluree:ledger:{alias}> {{ ?p ex:name ?n . ?p ex:country ?k }}"
             ),
+            json!([["Ada", "UK"]]),
+        ),
+        // What the block binds fills a variable the outer row leaves unbound.
+        (
+            "?n ?k",
+            format!("{no_k} GRAPH <{alias}> {always}"),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        (
+            "?n ?k",
+            format!("{no_k} SERVICE <fluree:ledger:{alias}> {always}"),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        (
+            "?n ?k",
+            format!("{some_k} GRAPH <{alias}> {always}"),
+            json!([["Ada", "UK"]]),
+        ),
+        (
+            "?n ?k",
+            format!("{some_k} SERVICE <fluree:ledger:{alias}> {always}"),
             json!([["Ada", "UK"]]),
         ),
     ] {
