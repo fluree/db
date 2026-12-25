@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::collect::{self, CollectReport};
 use crate::copy::{gather, Copier, CopyCounts, CopyError, CopyResult, IndexOutcome};
 use crate::erasures::{self, Erasures};
-use crate::history::Head;
+use crate::history::{Head, History};
 use crate::missing::{self, MissingTransaction, Unlisted};
 use crate::plan::{by_ledger, plan, BranchPlan, GraphSourcePlan, Plan};
 use crate::progress::{Recorder, SEGMENT};
@@ -302,8 +302,9 @@ async fn run(
                 report.missing_transactions = copier.missing_of(&plan);
                 recorded?;
                 let manifest = Manifest {
+                    previous: manifest.as_ref().map(|m| m.checkpoint.id.clone()),
                     purged: purged_requests(&plan, &copier.erasures),
-                    ..manifest_of(&checkpoint_ref, &plan, copied.coverage)
+                    ..manifest_of(&checkpoint_ref, &plan, copied.coverage, &copied.continues)
                 };
                 publish(repo, lease, &checkpoint_ref, copied.seal, &manifest).await?;
                 report.published = Some(checkpoint_ref);
@@ -348,6 +349,8 @@ struct Copied {
     /// Which of each branch's indexes were copied, by branch key.
     coverage: HashMap<String, Coverage>,
     uncovered: Vec<UncoveredIndex>,
+    /// Branches whose history goes on from the newest checkpoint's.
+    continues: HashSet<String>,
 }
 
 /// Bring the repository's erasures up to date, for the copy to follow.
@@ -421,17 +424,24 @@ async fn copy_checkpoint(
             gained: branch.t - previous.t_of(branch),
         })
         .collect();
-    let unsealed = loop {
+    let history = loop {
         let history = copier.copy_history(&heads).await?;
         if history.unlisted.is_empty() {
-            break history.heads;
+            break history;
         }
         // Walked again, what was copied costs no request.
         list_missing(repo, cluster, copier, lease, plan, &history.unlisted).await?;
     };
     copied
         .seal
-        .extend(unsealed.into_values().map(|key| key.to_string()));
+        .extend(history.heads.values().map(ToString::to_string));
+    let continues = changed
+        .iter()
+        .filter(|branch| previous.leads_to(branch, &history))
+        .chain(&unchanged);
+    copied
+        .continues
+        .extend(continues.map(|branch| branch.key.clone()));
 
     gather(&ledgers, LEDGERS, |branches| async move {
         lease.confirm().await?;
@@ -625,6 +635,23 @@ impl<'a> Previous<'a> {
         })
     }
 
+    /// Whether `branch`, whose history is `walked`, goes on from the commit
+    /// this checkpoint has for it.
+    fn leads_to(&self, branch: &BranchPlan, walked: &History) -> bool {
+        let Some(entry) = self.branches.get(branch.key.as_str()) else {
+            return false;
+        };
+        let Some(commit) = &entry.commit else {
+            return true;
+        };
+        entry.namespace == branch.chain[0].branch_prefix()
+            && commit.parse().is_ok_and(|id: ContentId| {
+                branch.commit.as_ref() == Some(&id)
+                    || walked.sealed.contains(&id)
+                    || walked.holds(&id, &branch.chain)
+            })
+    }
+
     /// Up to which commit the repository holds the branch's history, or
     /// that of the branch it came from.
     fn t_of(&self, branch: &BranchPlan) -> i64 {
@@ -704,10 +731,12 @@ fn manifest_of(
     checkpoint: &CheckpointRef,
     plan: &Plan,
     mut coverage: HashMap<String, Coverage>,
+    continues: &HashSet<String>,
 ) -> Manifest {
     Manifest {
         format: FORMAT,
         checkpoint: checkpoint.clone(),
+        previous: None,
         written_by: format!("fluree {}", env!("CARGO_PKG_VERSION")),
         branches: plan
             .branches
@@ -721,6 +750,7 @@ fn manifest_of(
                 namespace: b.chain[0].branch_prefix().to_string(),
                 commit: b.commit.as_ref().map(ToString::to_string),
                 t: b.t,
+                continues: continues.contains(&b.key),
                 index: b.index.as_ref().map(|(id, _)| id.to_string()),
                 index_t: b.index.as_ref().map(|(_, t)| *t),
                 fingerprint: b.fingerprint(),
@@ -778,7 +808,7 @@ mod tests {
             now_ms(),
         );
         let plan = plan(&checkpoint).unwrap();
-        let manifest = manifest_of(&checkpoint_ref, &plan, HashMap::new());
+        let manifest = manifest_of(&checkpoint_ref, &plan, HashMap::new(), &HashSet::new());
         let seal = vec!["bk/main/commit/a.fcv2".to_string()];
         // The run wakes after the takeover, before its lease was confirmed.
         lease.forget_confirmation();

@@ -115,6 +115,8 @@ pub(crate) struct History {
     pub walked: HashSet<Arc<str>>,
     /// Those of them that have no parents.
     pub roots: Vec<Arc<str>>,
+    /// The sealed commits it stopped at.
+    pub sealed: HashSet<ContentId>,
     /// Commits not written, because their transactions are missing and not
     /// listed. What they reach is written.
     pub unlisted: Vec<Unlisted>,
@@ -153,10 +155,9 @@ impl Copier<'_> {
             .collect();
         let chain = |i: usize| -> &[StorageNamespace] { &heads[i].branch.chain };
         let read = |id: ContentId, i: usize| async move {
-            (
-                i,
-                self.read_unsealed(&heads[i].branch.key, id, chain(i)).await,
-            )
+            let branch = &heads[i].branch.key;
+            let read = self.read_unsealed(branch, id.clone(), chain(i)).await;
+            (id, i, read)
         };
         // Reads take no transfer: a chain is read one commit at a time, and
         // would wait behind the writes at every one.
@@ -170,6 +171,7 @@ impl Copier<'_> {
         let mut writing = FuturesUnordered::new();
         let mut held = 0;
         let mut unlisted = Vec::new();
+        let mut sealed = HashSet::new();
         let mut failed: Option<CopyError> = None;
         loop {
             while failed.is_none()
@@ -218,7 +220,7 @@ impl Copier<'_> {
                         }
                     }
                 }
-                Some((i, commit)) = reading.next(), if !reading.is_empty() => match commit {
+                Some((id, i, commit)) = reading.next(), if !reading.is_empty() => match commit {
                     Ok(Some(commit)) => {
                         if visited.insert(Arc::clone(&commit.key)) {
                             if commit.parents.is_empty() {
@@ -229,7 +231,9 @@ impl Copier<'_> {
                             writing.push(write(commit, i));
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        sealed.insert(id);
+                    }
                     Err(e) => {
                         failed.get_or_insert(e);
                     }
@@ -252,6 +256,7 @@ impl Copier<'_> {
                 .collect(),
             walked: visited,
             roots,
+            sealed,
             unlisted,
         })
     }

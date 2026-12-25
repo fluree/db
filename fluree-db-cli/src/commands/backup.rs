@@ -313,7 +313,7 @@ fn print_backup(report: &BackupReport) {
         );
         if collected.erased_commits > 0 {
             println!(
-                "  nothing in the repository holds what was erased from {} commit(s)",
+                "  what was erased from {} commit(s) is deleted from every checkpoint",
                 collected.erased_commits
             );
         }

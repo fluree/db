@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::repo::Coverage;
 use crate::{Error, Result};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Plan {
     pub branches: Vec<BranchPlan>,
     pub graph_sources: Vec<GraphSourcePlan>,

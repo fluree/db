@@ -37,6 +37,7 @@ mod s3;
 pub mod store;
 #[cfg(test)]
 mod tests;
+mod unreached;
 
 pub use backup::{run_backup, BackupOptions, BackupReport, UncoveredIndex};
 pub use cluster::{AdminClient, Cluster};

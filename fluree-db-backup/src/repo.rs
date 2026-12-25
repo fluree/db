@@ -112,7 +112,7 @@ pub struct ErasureState {
     /// `None` when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub records: Option<String>,
-    /// What `known` was when nothing was left here to delete of it.
+    /// Names the erasures that nothing was left here to delete of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purged: Option<String>,
 }
@@ -280,6 +280,10 @@ impl CheckpointRef {
 pub struct Manifest {
     pub format: u32,
     pub checkpoint: CheckpointRef,
+    /// The checkpoint that was the newest before this one, when its
+    /// manifest could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
     /// The release that wrote it.
     pub written_by: String,
     pub branches: Vec<BranchEntry>,
@@ -311,6 +315,10 @@ pub struct BranchEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     pub t: i64,
+    /// Whether its history is known to go on from the commit that the
+    /// checkpoint before this one has for the branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continues: bool,
     /// The index the nameservice names. Usable when `coverage` has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,

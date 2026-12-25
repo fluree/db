@@ -74,6 +74,11 @@ impl Erasures {
         placed
     }
 
+    /// Every key an original is, or was, stored at.
+    pub fn places(&self) -> impl Iterator<Item = &str> {
+        self.held_at.iter().map(String::as_str)
+    }
+
     /// Whether an original is, or was, stored at `key`.
     pub fn held_at(&self, key: &str) -> bool {
         self.held_at.contains(key)

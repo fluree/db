@@ -184,6 +184,24 @@ pub(crate) enum IndexOutcome {
 
 type Keys = Arc<HashSet<String>>;
 
+/// Room for the objects of a listed size held at once.
+pub(crate) struct Memory(Semaphore);
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self(Semaphore::new(MEMORY_MIB as usize))
+    }
+}
+
+impl Memory {
+    /// Room for an object of `size` bytes. One larger than all the room
+    /// waits for all of it.
+    pub async fn room(&self, size: u64) -> SemaphorePermit<'_> {
+        let mib = size.div_ceil(1024 * 1024).clamp(1, u64::from(MEMORY_MIB));
+        self.0.acquire_many(mib as u32).await.expect("never closed")
+    }
+}
+
 pub(crate) struct Copier<'a> {
     pub src: Area,
     pub dst: Area,
@@ -202,7 +220,7 @@ pub(crate) struct Copier<'a> {
     pub missing: Mutex<Gaps>,
     commit_seals: Mutex<HashMap<String, Arc<OnceCell<Keys>>>>,
     transfers: Semaphore,
-    memory: Semaphore,
+    memory: Memory,
     pub stats: CopyStats,
 }
 
@@ -244,7 +262,7 @@ impl<'a> Copier<'a> {
             missing: Mutex::default(),
             commit_seals: Mutex::new(HashMap::new()),
             transfers: Semaphore::new(TRANSFERS),
-            memory: Semaphore::new(MEMORY_MIB as usize),
+            memory: Memory::default(),
         }
     }
 
@@ -260,14 +278,8 @@ impl<'a> Copier<'a> {
         self.transfers.acquire().await.expect("never closed")
     }
 
-    /// Room for an object of `size` bytes. One larger than all the room
-    /// waits for all of it.
     pub async fn memory(&self, size: u64) -> SemaphorePermit<'_> {
-        let mib = size.div_ceil(1024 * 1024).clamp(1, u64::from(MEMORY_MIB));
-        self.memory
-            .acquire_many(mib as u32)
-            .await
-            .expect("never closed")
+        self.memory.room(size).await
     }
 
     pub fn check(&self, id: &ContentId, key: &str, bytes: &[u8]) -> CopyResult<()> {

@@ -4,7 +4,9 @@
 //! collection deletes from every checkpoint what the erasure removed: the
 //! original commits and their transactions, the replacements a later step
 //! superseded, and the indexes and expiry schedules captured before the
-//! purge. Those checkpoints then restore by rebuilding their indexes.
+//! purge. Those checkpoints then restore by rebuilding their indexes. The
+//! commits and transactions no checkpoint reaches go too
+//! ([`crate::unreached`]).
 //!
 //! It waits for the deployment because until then the newest checkpoint
 //! holds no clean index: deleting the old one would make the next backup
@@ -20,7 +22,6 @@ use std::sync::Arc;
 
 use crate::copy::{candidate_keys, CopyResult};
 use crate::erasures::{self, original, Erasures};
-use crate::known::Known;
 use crate::plan::Plan;
 use crate::repo::{name_of, Repository};
 use crate::store::Area;
@@ -28,24 +29,33 @@ use crate::Result;
 
 /// What of the erasures known here is to be deleted now.
 pub(crate) struct Purge {
-    /// The erasures to delete for, where their originals are.
+    /// The erasures to delete for, where their originals are, those already
+    /// deleted for included.
     pub erasures: Erasures,
+    /// Whether there are others among them than were deleted for before.
+    pub fresh: bool,
     /// The live keys of what goes whatever the indexes hold.
     pub doomed: Vec<String>,
     /// `chains` with the folders their originals were found in, to be
     /// recorded before they go.
     pub placed: ErasureRecords,
-    /// [`name_of`] every erasure known, when all of them are deleted for.
+    /// [`name_of`] `erasures`.
     pub name: Option<String>,
     /// Why the erasure of a commit was left alone.
     pub unverified: Vec<String>,
 }
 
-/// Work out what to delete, given the plans of every retained checkpoint,
-/// newest last. `None` when nothing is due.
-pub(crate) async fn prepare(repo: &Repository, plans: &[&Plan]) -> CopyResult<Option<Purge>> {
+/// Work out what to delete for the erasures in `known`, given the plans of
+/// every retained checkpoint, newest last, and of those that expired. `done`
+/// names the erasures deleted for before. `None` when nothing is due.
+pub(crate) async fn prepare(
+    repo: &Repository,
+    known: &ErasureRecords,
+    plans: &[&Plan],
+    expired: &[&Plan],
+    done: Option<&str>,
+) -> CopyResult<Option<Purge>> {
     let objects = erasures::objects(repo);
-    let known = Known::read(repo).await?.records;
     let Some(newest) = plans.last() else {
         return Ok(None);
     };
@@ -65,17 +75,26 @@ pub(crate) async fn prepare(repo: &Repository, plans: &[&Plan]) -> CopyResult<Op
         return Ok(None);
     }
 
-    let name = (due.len() == known.len())
-        .then(|| name_of(&known))
-        .flatten();
+    let name = name_of(&due);
+    if name.is_none() || name.as_deref() == done {
+        return Ok(Some(Purge {
+            erasures: Erasures::new(due),
+            fresh: false,
+            doomed: Vec::new(),
+            placed: ErasureRecords::default(),
+            name,
+            unverified,
+        }));
+    }
     let chains: Vec<ErasedCommit> = due.chains().cloned().collect();
     let mut erasures = Erasures::new(due);
-    let branches: Vec<_> = plans.iter().flat_map(|plan| &plan.branches).collect();
+    let branches = plans.iter().chain(expired).flat_map(|plan| &plan.branches);
+    let branches: Vec<_> = branches.collect();
     erasures
         .locate(&objects, &chains, branches.iter().copied())
         .await?;
 
-    let mut doomed = superseded(&objects, &known, &erasures, plans).await?;
+    let mut doomed = superseded(&objects, known, &erasures, plans).await?;
     let mut placed = ErasureRecords::default();
     for mut chain in chains {
         let id = original(&chain)?;
@@ -101,6 +120,7 @@ pub(crate) async fn prepare(repo: &Repository, plans: &[&Plan]) -> CopyResult<Op
     }
     Ok(Some(Purge {
         erasures,
+        fresh: true,
         doomed,
         placed,
         name,
