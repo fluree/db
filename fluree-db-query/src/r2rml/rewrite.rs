@@ -215,6 +215,7 @@ fn collect_unsupported_outside_graph_scopes(
             | Pattern::GeoSearch(_)
             | Pattern::S2Search(_)
             | Pattern::Graph { .. }
+            | Pattern::Lookup(_)
             | Pattern::Service(_)
             | Pattern::EdgeAnnotation { .. }
             | Pattern::TermComponents(_) => {}
@@ -316,6 +317,7 @@ fn for_each_own_expression(pattern: &Pattern, f: &mut dyn FnMut(&Expression)) {
         | Pattern::Exists(_)
         | Pattern::NotExists(_)
         | Pattern::Graph { .. }
+        | Pattern::Lookup(_)
         | Pattern::Service(_)
         | Pattern::DefaultGraphSource { .. }
         | Pattern::EdgeAnnotation { .. } => {}
@@ -366,6 +368,7 @@ fn for_each_own_expression_mut(pattern: &mut Pattern, f: &mut dyn FnMut(&mut Exp
         | Pattern::Exists(_)
         | Pattern::NotExists(_)
         | Pattern::Graph { .. }
+        | Pattern::Lookup(_)
         | Pattern::Service(_)
         | Pattern::DefaultGraphSource { .. }
         | Pattern::EdgeAnnotation { .. } => {}
@@ -625,6 +628,7 @@ pub fn rewrite_patterns_for_r2rml(
             | Pattern::GeoSearch(_)
             | Pattern::S2Search(_)
             | Pattern::Graph { .. }
+            | Pattern::Lookup(_)
             | Pattern::EdgeAnnotation { .. }
             | Pattern::TermComponents(_)
             | Pattern::DefaultGraphSource { .. } => {
@@ -964,16 +968,23 @@ pub fn rewrite_patterns_for_r2rml(
         });
         // A folded constant keeps a wildcard row only when that ROW holds it,
         // while the graph keeps every triple of a subject holding it on any of
-        // its rows: fold only where each subject is one row's.
-        let per_subject = one_row_per_subject(
-            mapping,
-            keys,
-            const_members
-                .iter()
-                .filter_map(|m| m.predicate_filter.as_deref()),
-        );
+        // its rows: fold only where each subject is one row's and no map the
+        // wildcard reads can hold such a subject without naming the folded
+        // predicate(s).
+        let const_preds: Vec<&str> = const_members
+            .iter()
+            .filter_map(|m| m.predicate_filter.as_deref())
+            .collect();
+        let class = wildcard.and_then(|idx| match &result_patterns[idx] {
+            Pattern::R2rml(rp) => rp.class_filter.as_deref(),
+            _ => None,
+        });
+        let can_fold = wildcard.is_some()
+            && !cannot_rise
+            && wildcard_const_fold_is_safe(mapping, class, &const_preds)
+            && one_row_per_subject(mapping, keys, const_preds.iter().copied());
         match wildcard {
-            Some(idx) if !cannot_rise && per_subject => {
+            Some(idx) if can_fold => {
                 origins[idx] = origins[idx].min(written);
                 if let Pattern::R2rml(rp) = &mut result_patterns[idx] {
                     for m in const_members {
@@ -1487,6 +1498,39 @@ fn one_row_per_subject<'p>(
                     || (a.same_source_row(b) && predicates.iter().all(|p| a.mints_alike(b, p)))
             })
         })
+}
+
+/// Whether folding constants on `predicates` onto a wildcard that reads the
+/// maps of `class` (every map when `None`) cannot drop triples.
+///
+/// The folded constants are checked on each row, so every row of a map that
+/// lacks one of the predicates fails. That loses nothing when no subject of
+/// that map can hold every constant: some predicate it lacks comes only from
+/// maps whose subjects never meet its own, or from no map at all.
+fn wildcard_const_fold_is_safe(
+    mapping: Option<&CompiledR2rmlMapping>,
+    class: Option<&str>,
+    predicates: &[&str],
+) -> bool {
+    let Some(mapping) = mapping else {
+        return false;
+    };
+    let names = |tm: &TriplesMap, pred: &str| tm.predicate_object_maps_for(pred).next().is_some();
+    // A class goes onto a wildcard only when no other map shares its subjects
+    // (`wildcard_class_fusion_is_safe`), so the maps outside it play no part.
+    let read: Vec<&TriplesMap> = mapping
+        .triples_maps
+        .values()
+        .filter(|tm| class.is_none_or(|class| tm.classes().iter().any(|c| c == class)))
+        .collect();
+    read.iter().all(|tm| {
+        predicates.iter().all(|p| names(tm, p))
+            || predicates.iter().filter(|p| !names(tm, p)).any(|p| {
+                read.iter()
+                    .filter(|other| names(other, p))
+                    .all(|other| tm.subjects_provably_disjoint(other))
+            })
+    })
 }
 
 /// Rewrite `patterns` for the R2RML graph source `graph_source_id`
@@ -3420,6 +3464,151 @@ mod tests {
         let folded = rewrite(&keyed);
         assert_eq!(folded.len(), 1, "the constant folds: {folded:?}");
         assert_eq!(folded[0].star_constraints.len(), 1);
+    }
+
+    #[test]
+    fn a_crawl_constant_does_not_fold_when_overlapping_map_lacks_predicate() {
+        use fluree_db_core::FlakeValue;
+        const LINE_NO: &str = "http://example.org/lineNo";
+        const QTY: &str = "http://example.org/qty";
+        const EXTRA: &str = "http://example.org/extra";
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let map_a = TriplesMap::new("#MapA", "order_lines")
+            .with_subject_template("http://example.org/line/{line_id}")
+            .with_predicate_object(pom(LINE_NO, "line_id"))
+            .with_predicate_object(pom(QTY, "amount"));
+        let map_b_overlapping = TriplesMap::new("#MapB", "order_lines")
+            .with_subject_template("http://example.org/line/{line_id}")
+            .with_predicate_object(pom(EXTRA, "order_id"));
+        let map_b_disjoint = TriplesMap::new("#MapB", "orders")
+            .with_subject_template("http://example.org/order/{order_id}")
+            .with_predicate_object(pom(EXTRA, "order_id"));
+        let patterns = vec![
+            Pattern::Triple(TriplePattern::new(
+                Ref::Var(VarId(0)),
+                Ref::Var(VarId(1)),
+                Term::Var(VarId(2)),
+            )),
+            Pattern::Triple(TriplePattern::new(
+                Ref::Var(VarId(0)),
+                Ref::Iri(LINE_NO.into()),
+                Term::Value(FlakeValue::Long(3)),
+            )),
+        ];
+        let keys =
+            TableKeyEvidence::default().with_known("order_lines", TableKeys::new([["line_id"]]));
+        let rewrite = |mapping: &CompiledR2rmlMapping| -> Vec<R2rmlPattern> {
+            rewrite_patterns_for_r2rml(
+                &patterns,
+                "gs:main",
+                &snapshot,
+                Some(mapping),
+                &keys,
+                false,
+                true,
+            )
+            .patterns
+            .into_iter()
+            .filter_map(|p| match p {
+                Pattern::R2rml(rp) => Some(rp),
+                _ => None,
+            })
+            .collect()
+        };
+
+        // Overlapping map without the constant predicate: must NOT fold, or map_b's
+        // triples (ex:extra) would be dropped by star_constraints.
+        let overlapping = CompiledR2rmlMapping::new(vec![map_a.clone(), map_b_overlapping]);
+        let split = rewrite(&overlapping);
+        assert_eq!(
+            split.len(),
+            2,
+            "overlapping map lacks predicate, constant must stay standalone: {split:?}"
+        );
+        assert!(split.iter().all(|p| p.star_constraints.is_empty()));
+
+        // With empty key evidence, an unsafe overlapping fold must not even ask
+        // for table keys (respecting the `wanted_tables` contract).
+        let empty_keys = TableKeyEvidence::default();
+        let _ = rewrite_patterns_for_r2rml(
+            &patterns,
+            "gs:main",
+            &snapshot,
+            Some(&overlapping),
+            &empty_keys,
+            false,
+            true,
+        );
+        assert!(
+            empty_keys.wanted_tables().is_empty(),
+            "unsafe wildcard fold must not request table keys: {:?}",
+            empty_keys.wanted_tables()
+        );
+
+        // Subject-disjoint map without the constant predicate: safe to fold.
+        let disjoint = CompiledR2rmlMapping::new(vec![map_a, map_b_disjoint]);
+        let folded = rewrite(&disjoint);
+        assert_eq!(
+            folded.len(),
+            1,
+            "disjoint map cannot share subjects, constant may fold: {folded:?}"
+        );
+        assert_eq!(folded[0].star_constraints.len(), 1);
+    }
+
+    #[test]
+    fn the_wildcard_const_fold_guard_judges_only_maps_that_can_lose_rows() {
+        const WHOLE: &str = "http://example.org/Whole";
+        const LINE_NO: &str = "http://example.org/lineNo";
+        const EXTRA: &str = "http://example.org/extra";
+        const NOTE: &str = "http://example.org/note";
+        let map = |iri: &str, template: &str, predicates: &[&str]| {
+            predicates.iter().fold(
+                TriplesMap::new(iri, "order_lines").with_subject_template(template),
+                |tm, p| tm.with_predicate_object(pom(p, "line_id")),
+            )
+        };
+        let line = "http://example.org/line/{line_id}";
+
+        // One subject split over two maps, beside a class one map holds whole.
+        // The split maps refuse the fold only while the wildcard reads them.
+        let mapping = CompiledR2rmlMapping::new(vec![
+            map("#LineA", line, &[LINE_NO]),
+            map("#LineB", line, &[EXTRA]),
+            map("#Whole", "http://example.org/whole/{line_id}", &[LINE_NO]).with_class(WHOLE),
+        ]);
+        assert!(!wildcard_const_fold_is_safe(
+            Some(&mapping),
+            None,
+            &[LINE_NO]
+        ));
+        assert!(wildcard_const_fold_is_safe(
+            Some(&mapping),
+            Some(WHOLE),
+            &[LINE_NO]
+        ));
+
+        // Two constants: `#LineB` shares its subjects with the map naming
+        // `lineNo`, but no line can hold `note`, so its rows are no loss.
+        let mapping = CompiledR2rmlMapping::new(vec![
+            map("#LineA", line, &[LINE_NO]),
+            map("#LineB", line, &[EXTRA]),
+            map(
+                "#Note",
+                "http://example.org/note/{line_id}",
+                &[LINE_NO, NOTE],
+            ),
+        ]);
+        assert!(!wildcard_const_fold_is_safe(
+            Some(&mapping),
+            None,
+            &[LINE_NO]
+        ));
+        assert!(wildcard_const_fold_is_safe(
+            Some(&mapping),
+            None,
+            &[LINE_NO, NOTE]
+        ));
     }
 
     // W4-1b: the crawl-wildcard finder tolerates an already-set class_filter /

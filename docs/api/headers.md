@@ -212,7 +212,10 @@ Content-Length: 5678
 ### Tracking Headers
 
 A request that asks for tracking (see [Fluree Request Headers](#fluree-request-headers)) gets
-its metrics in the response body and in these headers:
+its metrics in the response body and in these headers. An answer in a text format (CSV, TSV,
+SPARQL Results XML, Turtle, N-Triples, RDF/XML, TriG, N-Quads) has no JSON body to carry them:
+its body is the untracked answer, byte for byte, and these headers alone carry the tally (see
+[Tracking and Fuel Limits](../query/tracking-and-fuel.md#text-formats)).
 
 | Header | Content |
 |--------|---------|

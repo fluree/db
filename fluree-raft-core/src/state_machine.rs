@@ -48,7 +48,8 @@ use crate::config::FlureeRaftConfig;
 use crate::log_adapter::{from_openraft_log_id, to_openraft_log_id};
 use crate::node::{ClusterNode, NodeId};
 use crate::storage::{
-    RaftSnapshotStore, RaftStorage, SnapshotId as OurSnapshotId, SnapshotMeta as OurSnapshotMeta,
+    LogId as OurLogId, RaftSnapshotStore, RaftStorage, SnapshotId as OurSnapshotId,
+    SnapshotMeta as OurSnapshotMeta,
 };
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{
@@ -61,7 +62,7 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
@@ -397,12 +398,19 @@ fn membership_view(m: &openraft::Membership<NodeId, ClusterNode>) -> MembershipV
 /// Everything that must change the state goes through a command.
 pub struct ReadOnlyState<A: AppStateMachine> {
     inner: Arc<RwLock<A::State>>,
+    applied: AppliedMark,
 }
+
+/// The last log entry the state was reduced through. Written only while
+/// the state write lock is held, so a reader holding the read lock sees the
+/// entry that produced exactly the state it borrows.
+type AppliedMark = Arc<Mutex<Option<OurLogId>>>;
 
 impl<A: AppStateMachine> Clone for ReadOnlyState<A> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            applied: Arc::clone(&self.applied),
         }
     }
 }
@@ -421,6 +429,20 @@ impl<A: AppStateMachine> ReadOnlyState<A> {
         self.inner.try_read()
     }
 
+    /// Borrow the state together with the last log entry applied to it.
+    ///
+    /// The pair is consistent: the state is the log reduced through
+    /// exactly that entry, and stays so while the guard is held. `None`
+    /// for a node that has applied nothing, and for a view of state
+    /// something else owns.
+    pub async fn read_applied(
+        &self,
+    ) -> (tokio::sync::RwLockReadGuard<'_, A::State>, Option<OurLogId>) {
+        let state = self.inner.read().await;
+        let applied = *self.applied.lock().unwrap_or_else(PoisonError::into_inner);
+        (state, applied)
+    }
+
     /// A read-only view of state something else owns.
     ///
     /// Narrowing only: it removes the ability to write, never grants
@@ -432,7 +454,10 @@ impl<A: AppStateMachine> ReadOnlyState<A> {
     /// a test seeding a scenario, most often — rather than receiving
     /// one from [`StateMachineAdapter::shared_state`].
     pub fn view_of(inner: Arc<RwLock<A::State>>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            applied: AppliedMark::default(),
+        }
     }
 }
 
@@ -447,6 +472,8 @@ where
     /// [`ReadOnlyState`] from [`Self::shared_state`].
     state: Arc<RwLock<A::State>>,
     last_applied: Option<LogId<NodeId>>,
+    /// `last_applied` as readers see it beside the state.
+    applied: AppliedMark,
     last_membership: StoredMembership<NodeId, ClusterNode>,
     storage: Arc<S>,
     /// Monotonic counter for snapshot ids — combined with the
@@ -475,6 +502,7 @@ where
         Self {
             state: Arc::new(RwLock::new(A::initial_state())),
             last_applied: None,
+            applied: AppliedMark::default(),
             last_membership: StoredMembership::default(),
             storage,
             snapshot_counter: AtomicU64::new(0),
@@ -523,18 +551,30 @@ where
         self.observer
             .on_snapshot_loaded(&restored, SnapshotLoad::BootRestore, &mut effects);
 
-        *self.state.write().await = restored;
+        let mut state = self.state.write().await;
+        *state = restored;
         self.last_applied = our_meta.last_applied.map(to_openraft_log_id);
+        self.mark_applied();
+        drop(state);
         self.last_membership = last_membership;
 
         self.observer.publish(effects);
         Ok(())
     }
 
+    /// Show readers `last_applied`. Call only while holding the state
+    /// write lock: that is what makes [`ReadOnlyState::read_applied`]'s
+    /// pair consistent.
+    fn mark_applied(&self) {
+        *self.applied.lock().unwrap_or_else(PoisonError::into_inner) =
+            self.last_applied.map(from_openraft_log_id);
+    }
+
     /// Read handle to the local state — advisory, see the module docs.
     pub fn shared_state(&self) -> ReadOnlyState<A> {
         ReadOnlyState {
             inner: Arc::clone(&self.state),
+            applied: Arc::clone(&self.applied),
         }
     }
 
@@ -602,6 +642,7 @@ where
                     }
                 }
             }
+            self.mark_applied();
         }
         // Lock released: subscribers can't stall apply from here.
         self.observer.publish(effects);
@@ -662,8 +703,11 @@ where
             .await
             .map_err(|e| snapshot_err(ErrorVerb::Write, e))?;
 
-        *self.state.write().await = new_state;
+        let mut state = self.state.write().await;
+        *state = new_state;
         self.last_applied = meta.last_log_id;
+        self.mark_applied();
+        drop(state);
         self.last_membership = meta.last_membership.clone();
 
         self.observer.publish(effects);

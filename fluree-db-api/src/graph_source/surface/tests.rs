@@ -1263,6 +1263,11 @@ fn every_secret_of_every_auth_variant_is_masked_in_a_read_out() {
             let sql = json!({"endpoint": URI, "auth": auth});
             assert_redacted(&read_out(GraphSourceType::Sql, &sql), &sql);
         }
+        #[cfg(feature = "http")]
+        {
+            let api = json!({"base_url": URI, "mappings": [], "auth": auth});
+            assert_redacted(&read_out(GraphSourceType::Api, &api), &api);
+        }
         #[cfg(feature = "delta")]
         {
             let delta = json!({"unity": {"uri": URI, "auth": auth}});
@@ -1346,6 +1351,21 @@ fn a_read_out_masks_by_key_name_what_the_type_holds_as_plain_text() {
         "{out}"
     );
     assert!(out.contains("x_token"), "{out}");
+}
+
+/// An API key is sent in a header, whatever the header is called.
+#[cfg(feature = "http")]
+#[test]
+fn a_read_out_masks_an_api_sources_headers() {
+    use fluree_db_nameservice::GraphSourceType;
+    let stored = json!({"base_url": URI, "mappings": [], "headers": {
+        "X-Api-Key": "SECRET-VALUE",
+        "X.Dotted": "SECRET-VALUE",
+        "X-From-Env": {"env_var": "SECRET_VAR"},
+    }});
+    let out = read_out(GraphSourceType::Api, &stored);
+    assert_redacted(&out, &stored);
+    assert!(out.contains("X-Api-Key") && out.contains(URI), "{out}");
 }
 
 // ---- the flat Iceberg converter's storage identity ----------------------------

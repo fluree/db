@@ -395,7 +395,7 @@ impl Fluree {
             QueryInput::Sparql(_) => crate::format::FormatterConfig::sparql_json(),
             _ => crate::format::FormatterConfig::jsonld(),
         };
-        let mut format_config = format_config.unwrap_or(default_format);
+        let format_config = format_config.unwrap_or(default_format);
 
         // Require primary
         let primary = dataset.primary().ok_or_else(|| {
@@ -482,13 +482,6 @@ impl Fluree {
         )
         .with_dataset_read_view(dataset, derived);
 
-        // CONSTRUCT/DESCRIBE graph results must be formatted as JSON-LD.
-        if query_result.output.construct_template().is_some()
-            && format_config.format != crate::format::OutputFormat::JsonLd
-        {
-            format_config = crate::format::FormatterConfig::jsonld();
-        }
-
         // Format with tracking
         let result = query_result
             .render_for_view_tracked(
@@ -530,7 +523,7 @@ impl Fluree {
             QueryInput::Sparql(_) => crate::format::FormatterConfig::sparql_json(),
             _ => crate::format::FormatterConfig::jsonld(),
         };
-        let mut format_config = format_config.unwrap_or(default_format);
+        let format_config = format_config.unwrap_or(default_format);
 
         let primary = dataset.primary().ok_or_else(|| {
             crate::query::TrackedErrorResponse::new(400, "Dataset has no graphs", tracker.tally())
@@ -606,12 +599,6 @@ impl Fluree {
             primary.binary_graph(),
         )
         .with_dataset_read_view(dataset, derived);
-
-        if query_result.output.construct_template().is_some()
-            && format_config.format != crate::format::OutputFormat::JsonLd
-        {
-            format_config = crate::format::FormatterConfig::jsonld();
-        }
 
         let result = query_result
             .render_for_view_tracked(
@@ -802,7 +789,7 @@ impl Fluree {
         tracker.record_policy_enforcement(dataset.policy_enforcement());
 
         // Time-pinned graph-source views read that table state, never current.
-        crate::graph_source::pin_graph_source_times(dataset.views(), r2rml.table_provider)
+        crate::graph_source::prepare_graph_sources(dataset.views(), r2rml.table_provider)
             .map_err(query_error_to_api_error)?;
 
         let primary = dataset
@@ -1016,7 +1003,7 @@ impl Fluree {
         // aggregated across every graph the dataset can read.
         tracker.record_policy_enforcement(dataset.policy_enforcement());
 
-        crate::graph_source::pin_graph_source_times(dataset.views(), r2rml.table_provider)?;
+        crate::graph_source::prepare_graph_sources(dataset.views(), r2rml.table_provider)?;
 
         let primary = dataset.primary().ok_or_else(|| {
             fluree_db_query::QueryError::InvalidQuery("Dataset has no default graphs".into())

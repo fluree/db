@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "@context": { "ex": "https://example.org/pay#" },
+  "subject": {
+    "@type": "ex:Transfer",
+    "ex:account": { "ex:branchCode": "{branch}", "ex:accountNumber": "{account}" }
+  },
+  "request": {
+    "post": "/v1/transfers/search",
+    "body": { "account": { "branch": "{branch}", "number": "{account}" } }
+  },
+  "node": {
+    "@from": "$.transfers[*]",
+    "@id": "https://example.org/transfer/{$.transferId}",
+    "ex:status": "$.state"
+  }
+}

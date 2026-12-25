@@ -283,7 +283,8 @@ pub(super) fn adds_holders(command: &Command) -> bool {
         | Command::CasDropped { .. }
         | Command::InsertBranchRecord(_)
         | Command::AdoptBranch { .. }
-        | Command::ThawBranch { .. } => true,
+        | Command::ThawBranch { .. }
+        | Command::Restore(super::RestoreCommand::Commit { .. }) => true,
         Command::AdvanceIndexHead(_)
         | Command::RewriteIndexHead(_)
         | Command::DropBranch { .. }
@@ -308,7 +309,8 @@ pub(super) fn adds_holders(command: &Command) -> bool {
         | Command::Collect(_)
         | Command::ClearFrozenIndex { .. }
         | Command::RewriteGraphSourceIndex { .. }
-        | Command::PushReasoningIndexes { .. } => false,
+        | Command::PushReasoningIndexes { .. }
+        | Command::Restore(_) => false,
         Command::Fenced { command, .. }
         | Command::AtGeneration { command, .. }
         | Command::Seen { command, .. } => adds_holders(command),

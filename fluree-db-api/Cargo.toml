@@ -24,6 +24,9 @@ sql = ["iceberg", "dep:fluree-db-sql"]
 # Delta Lake graph sources (R2RML over Delta tables, read through Delta Kernel).
 # Stacks on `iceberg` for the same reason `sql` does.
 delta = ["iceberg", "dep:fluree-db-delta"]
+# API graph sources (a mapping over a JSON API, asked about the subjects a query
+# has found). Stacks on `iceberg` for the same reason `sql` does.
+http = ["iceberg", "dep:fluree-db-http"]
 # Opt-in LocalStack-backed S3/DynamoDB tests (auto-start via testcontainers)
 aws-testcontainers = [
   "dep:fluree-db-storage-aws",
@@ -61,7 +64,7 @@ residency = ["fluree-db-query/residency", "fluree-db-binary-index/residency"]
 # IPFS-backed storage (via Kubo HTTP RPC)
 ipfs = ["dep:fluree-db-storage-ipfs"]
 # Convenience bundle (excludes delta, vector, aws, and test-only features)
-full = ["native", "credential", "iceberg", "sql", "shacl", "ipfs", "graphql"]
+full = ["native", "credential", "iceberg", "sql", "http", "shacl", "ipfs", "graphql"]
 
 [dependencies]
 fluree-db-core = { path = "../fluree-db-core" }
@@ -83,6 +86,7 @@ fluree-db-iceberg = { path = "../fluree-db-iceberg", default-features = false, o
 tokio-util = { version = "0.7", features = ["rt"], optional = true }
 fluree-db-r2rml = { path = "../fluree-db-r2rml", features = ["turtle"] }
 fluree-db-sql = { path = "../fluree-db-sql", optional = true }
+fluree-db-http = { path = "../fluree-db-http", features = ["client"], optional = true }
 fluree-db-delta = { path = "../fluree-db-delta", optional = true }
 fluree-db-tabular = { path = "../fluree-db-tabular" }
 fluree-db-stats = { path = "../fluree-db-stats", features = ["tabular"] }
@@ -351,6 +355,11 @@ required-features = ["delta", "native"]
 name = "it_delta_pushed_filters"
 path = "tests/it_delta_pushed_filters.rs"
 required-features = ["delta", "native"]
+
+[[test]]
+name = "it_api_graph_source"
+path = "tests/it_api_graph_source.rs"
+required-features = ["http", "native"]
 
 [[test]]
 name = "it_sql_graph_source"

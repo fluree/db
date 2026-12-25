@@ -53,6 +53,13 @@ Relational databases and warehouses through a Trino-protocol endpoint:
 - One SQL statement per graph block where its shape allows; typed filter pushdown and exact `COUNT` per table otherwise
 - No database drivers in the Fluree binary
 
+### [API sources](api.md)
+
+Properties read from a JSON API while a query runs:
+- One request for each subject the query has found in a ledger
+- A check in the ledger, as the caller sees it, before a subject is asked about
+- [API mappings](api-mapping.md): the format that maps a response to RDF, checked offline with `fluree api test`
+
 ### [BM25 Graph Source](bm25.md)
 
 Full-text search as graph source:
@@ -267,6 +274,19 @@ See [R2RML](r2rml.md).
 - Lambda deployments (every scan is a stateless HTTP request)
 
 See [SQL endpoints](sql.md).
+
+### JSON APIs
+
+**Purpose:** Read current detail about a ledger's subjects from the service that owns it
+
+**Backend:** Any JSON API over HTTP that can be asked about one thing at a time
+
+**Use Cases:**
+- A status, balance or limit that must be current
+- Data that may not be copied out of its system
+- One query over a ledger and a service
+
+See [API sources](api.md).
 
 ## Architecture
 

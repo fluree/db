@@ -85,3 +85,71 @@ async fn db_reflects_owned_commit_after_cached_read() {
         "db() must reflect the carol commit; got {after_third:?}"
     );
 }
+
+/// An owned-state commit that returns while the ledger is loading, after the
+/// load read the nameservice: the writer's next read joins that load, and it
+/// sees the commit, with no `refresh` between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn db_reflects_owned_commit_made_during_a_load() {
+    use crate::race_nameservice::PausingNameService;
+    use fluree_db_api::{LedgerManagerConfig, NameServiceMode};
+    use std::sync::Arc;
+
+    let storage = fluree_db_core::MemoryStorage::new();
+    let inner = Arc::new(fluree_db_nameservice::memory::MemoryNameService::new());
+    let setup = FlureeBuilder::memory()
+        .build_with(storage.clone(), NameServiceMode::ReadWrite(inner.clone()));
+    let ledger = setup.create_ledger("mydb").await.expect("create");
+    setup
+        .insert(
+            ledger,
+            &json!({ "@context": ctx(), "@id": "ex:alice", "ex:name": "alice" }),
+        )
+        .await
+        .expect("insert alice");
+
+    let pause = Arc::new(PausingNameService::new(inner));
+    let fluree = FlureeBuilder::memory()
+        .with_ledger_cache_config(LedgerManagerConfig::default())
+        .build_with(storage, NameServiceMode::ReadWrite(pause.clone()));
+    // A state held outside the cache, which the cache has not loaded.
+    let held = fluree.ledger("mydb:main").await.expect("ledger");
+    pause.pause_after_next_lookup();
+    let loading = {
+        let fluree = fluree.clone();
+        tokio::spawn(async move { fluree.ledger_cached("mydb:main").await.map(drop) })
+    };
+    pause.entered.notified().await;
+    let writing = {
+        let (fluree, pause) = (fluree.clone(), Arc::clone(&pause));
+        tokio::spawn(async move {
+            fluree
+                .insert(
+                    held,
+                    &json!({ "@context": ctx(), "@id": "ex:bob", "ex:name": "bob" }),
+                )
+                .await
+                .expect("insert bob");
+            // Once the load lands, it reads the record again to catch up on
+            // what it missed. Holding that read leaves the state the load
+            // read in place for a read that joined it.
+            pause.pause_after_next_lookup();
+            let read = fluree.ledger_cached("mydb:main").await.expect("read");
+            read.snapshot().await.to_ledger_state().t()
+        })
+    };
+    // Time for the insert to commit. Without the wait for the load, it would
+    // return now, and its read would join the load, which read `t` 1.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    pause.resume.notify_one();
+    let read_t = writing.await.unwrap();
+    // Release the load's catch-up, if it was held.
+    pause.resume.notify_one();
+    loading.await.unwrap().expect("load");
+
+    assert_eq!(read_t, 2);
+    assert_eq!(
+        names(&fluree, "mydb:main").await,
+        [json!(["alice"]), json!(["bob"])]
+    );
+}

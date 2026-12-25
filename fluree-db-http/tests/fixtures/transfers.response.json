@@ -1,0 +1,7 @@
+{
+  "transfers": [
+    { "transferId": "t/1", "state": "SENT" },
+    { "transferId": 17, "state": "HELD" },
+    { "transferId": "t3", "state": null }
+  ]
+}

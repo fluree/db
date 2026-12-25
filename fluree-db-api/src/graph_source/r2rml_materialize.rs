@@ -5310,6 +5310,7 @@ mod engine_tests {
                     term_type: TermType::BlankNode,
                     datatype: None,
                     language: None,
+                    iri_escape: Default::default(),
                 },
             });
         let mapping = Arc::new(CompiledR2rmlMapping::new(vec![tm]));

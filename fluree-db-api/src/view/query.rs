@@ -1256,7 +1256,7 @@ impl Fluree {
             QueryInput::Sparql(_) => crate::format::FormatterConfig::sparql_json(),
             _ => crate::format::FormatterConfig::jsonld(),
         };
-        let mut format_config = format_config.unwrap_or(default_format);
+        let format_config = format_config.unwrap_or(default_format);
 
         // Lower to common IR (SPARQL reuses the AST parsed above).
         let (vars, mut parsed) = match &input {
@@ -1332,13 +1332,6 @@ impl Fluree {
             db.binary_graph(),
         )
         .with_read_view(db, read);
-
-        // CONSTRUCT/DESCRIBE graph results must be formatted as JSON-LD.
-        if query_result.output.construct_template().is_some()
-            && format_config.format != crate::format::OutputFormat::JsonLd
-        {
-            format_config = crate::format::FormatterConfig::jsonld();
-        }
 
         // Format with tracking (boxed — the hydration crawl can itself recurse;
         // see the note above and fluree/db#1408).
@@ -1428,7 +1421,7 @@ impl Fluree {
             QueryInput::Sparql(_) => crate::format::FormatterConfig::sparql_json(),
             _ => crate::format::FormatterConfig::jsonld(),
         };
-        let mut format_config = format_config.unwrap_or(default_format);
+        let format_config = format_config.unwrap_or(default_format);
 
         let (vars, mut parsed) = match &input {
             QueryInput::JsonLd(json) => {
@@ -1489,12 +1482,6 @@ impl Fluree {
         );
         query_result = query_result.with_read_view(db, read);
         mark_graph_source_result(&mut query_result, db);
-
-        if query_result.output.construct_template().is_some()
-            && format_config.format != crate::format::OutputFormat::JsonLd
-        {
-            format_config = crate::format::FormatterConfig::jsonld();
-        }
 
         let result = query_result
             .render_for_view_tracked(
@@ -1812,15 +1799,29 @@ impl Fluree {
         )))
     }
 
-    /// [`Self::serve_from_reasoning_index`] for a dataset: served only when
-    /// every member is a graph of the primary view's ledger at its `t`, so
-    /// the head, which holds every graph, can stand in for all of them.
+    /// [`Self::serve_from_reasoning_index`] for a dataset.
     pub(crate) async fn serve_dataset_from_reasoning_index(
         &self,
         dataset: &crate::view::DataSetDb,
         executable: &mut ExecutableQuery,
         tracker: Option<&Tracker>,
     ) -> Result<Option<crate::view::DataSetDb>> {
+        let tracked = tracker.is_some_and(Tracker::is_enabled);
+        Ok(self
+            .dataset_index_answer(dataset, executable, tracked)
+            .await?
+            .map(|answer| answer.report(tracker)))
+    }
+
+    /// [`Self::index_answer`] for a dataset: answered only when every member
+    /// is a graph of the primary view's ledger at its `t`, so the head, which
+    /// holds every graph, can stand in for all of them.
+    pub(crate) async fn dataset_index_answer(
+        &self,
+        dataset: &crate::view::DataSetDb,
+        executable: &mut ExecutableQuery,
+        tracked: bool,
+    ) -> Result<Option<IndexAnswer<crate::view::DataSetDb>>> {
         let Some(primary) = dataset.primary() else {
             return Ok(None);
         };
@@ -1871,31 +1872,27 @@ impl Fluree {
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
         let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
         let rules = self
-            .served_rule_tally(tracker, primary, &settled, &served)
+            .served_rule_tally(tracked, primary, &settled, &served)
             .await;
-        record_served(
-            tracker,
-            &served.view,
-            &settled,
-            restricted,
-            rules,
-            served.tally,
-        );
-        Ok(Some(swapped))
+        let reasoning = served_tally(&served.view, &settled, restricted, rules, served.tally);
+        Ok(Some(IndexAnswer {
+            view: swapped,
+            reasoning,
+        }))
     }
 
     /// The rules a served generation of a program over `db` was computed
-    /// with, for a tracked query's tally: `None` when nothing tracks the query
-    /// or no datalog ran. A failure to name them leaves them out of the tally
-    /// rather than failing the answer.
+    /// with, for a tracked query's tally: `None` when the answer is not
+    /// `tracked` or no datalog ran. A failure to name them leaves them out of
+    /// the tally rather than failing the answer.
     async fn served_rule_tally(
         &self,
-        tracker: Option<&Tracker>,
+        tracked: bool,
         db: &GraphDb,
         settled: &fluree_db_query::ir::ReasoningConfig,
         served: &crate::reasoning_index::serve::ServedGeneration,
     ) -> Option<Vec<(String, String)>> {
-        if !tracker.is_some_and(Tracker::is_enabled) || !settled.modes.datalog {
+        if !tracked || !settled.modes.datalog {
             return None;
         }
         match self.served_rules(db, settled, &served.generation).await {
@@ -1920,6 +1917,25 @@ impl Fluree {
         executable: &mut ExecutableQuery,
         tracker: Option<&Tracker>,
     ) -> Result<Option<GraphDb>> {
+        let tracked = tracker.is_some_and(Tracker::is_enabled);
+        Ok(self
+            .index_answer(db, executable, tracked)
+            .await?
+            .map(|answer| answer.report(tracker)))
+    }
+
+    /// The reasoning index that can answer `executable` against `db`, if one
+    /// can: the generation's view to run it against, with reasoning turned
+    /// off in `executable`, and the reasoning outcome that names the index
+    /// (and, when the answer is `tracked`, the rules it was computed with).
+    /// A caller with no tracker at hand yet (a streamed query is planned
+    /// before its run is given one) reports it when it has one.
+    pub(crate) async fn index_answer(
+        &self,
+        db: &GraphDb,
+        executable: &mut ExecutableQuery,
+        tracked: bool,
+    ) -> Result<Option<IndexAnswer<GraphDb>>> {
         if executable.reasoning.modes.datalog {
             let union = super::union_default_dataset(db, executable);
             if !rules_answered_by_an_index(DefaultGraphShape::of(union.as_ref())) {
@@ -1940,16 +1956,12 @@ impl Fluree {
         let served_reasoning =
             crate::reasoning_index::program::served_reasoning(&executable.reasoning);
         let settled = std::mem::replace(&mut executable.reasoning, served_reasoning);
-        let rules = self.served_rule_tally(tracker, db, &settled, &served).await;
-        record_served(
-            tracker,
-            &served.view,
-            &settled,
-            restricted,
-            rules,
-            served.tally,
-        );
-        Ok(Some(served.view))
+        let rules = self.served_rule_tally(tracked, db, &settled, &served).await;
+        let reasoning = served_tally(&served.view, &settled, restricted, rules, served.tally);
+        Ok(Some(IndexAnswer {
+            view: served.view,
+            reasoning,
+        }))
     }
 
     /// Build an executable for a single view.
@@ -2801,13 +2813,14 @@ impl Fluree {
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
+            .with_target(db.member_kind())
             .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
 
         // A time-pinned graph-source view reads that table state, never current.
-        crate::graph_source::pin_graph_source_times([db], r2rml.table_provider)
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)
             .map_err(query_error_to_api_error)?;
 
         view_context_config!(
@@ -2903,6 +2916,7 @@ impl Fluree {
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
+            .with_target(db.member_kind())
             .for_request(Some(tracker), options.cancellation.as_ref());
         let mut prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
@@ -2910,7 +2924,7 @@ impl Fluree {
         // A tracked lane: its tally reaches the caller.
         name_reasoned_data_commit(db, &mut prepared, tracker).await;
 
-        crate::graph_source::pin_graph_source_times([db], r2rml.table_provider)?;
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)?;
 
         view_context_config!(
             config,
@@ -3833,24 +3847,39 @@ fn rules_answered_by_an_index(shape: DefaultGraphShape) -> bool {
     shape.rules_read_it_whole()
 }
 
-/// Report in the tracker's reasoning slot that a reasoning index answered:
-/// the index, the data its generation was computed from (`view`, the
-/// generation's view), where the `settled` reasoning's stored rules come from
-/// when not the graph it reads, and the rules themselves by name and text
-/// digest (`rules`, from [`Fluree::served_rules`]), with the rule set they make
-/// up. A caller under a view policy (`restricted`) is shown what a query-time
+/// A reasoning index answering a query in place of query-time reasoning: what
+/// to run the query against (the generation's view, or a dataset over it)
+/// and the reasoning outcome a tracked answer reports for it.
+pub(crate) struct IndexAnswer<T> {
+    pub(crate) view: T,
+    pub(crate) reasoning: fluree_db_core::ReasoningTally,
+}
+
+impl<T> IndexAnswer<T> {
+    /// Report the index in `tracker`'s reasoning slot, when it tracks, and
+    /// hand back what to run the query against.
+    pub(crate) fn report(self, tracker: Option<&Tracker>) -> T {
+        if let Some(tracker) = tracker.filter(|tracker| tracker.is_enabled()) {
+            tracker.record_reasoning(self.reasoning);
+        }
+        self.view
+    }
+}
+
+/// What a tracked answer reports when a reasoning index answered: the index,
+/// the data its generation was computed from (`view`, the generation's
+/// view), where the `settled` reasoning's stored rules come from when not
+/// the graph it reads, and the rules themselves by name and text digest
+/// (`rules`, from [`Fluree::served_rules`]), with the rule set they make up.
+/// A caller under a view policy (`restricted`) is shown what a query-time
 /// run shows it.
-fn record_served(
-    tracker: Option<&Tracker>,
+fn served_tally(
     view: &GraphDb,
     settled: &fluree_db_query::ir::ReasoningConfig,
     restricted: bool,
     rules: Option<Vec<(String, String)>>,
     tally: fluree_db_core::ReasoningIndexTally,
-) {
-    let Some(tracker) = tracker.filter(|tracker| tracker.is_enabled()) else {
-        return;
-    };
+) -> fluree_db_core::ReasoningTally {
     let reasoning = fluree_db_core::ReasoningTally {
         capped: false,
         capped_reason: None,
@@ -3877,9 +3906,9 @@ fn record_served(
         }),
         index: Some(Box::new(tally)),
     };
-    tracker.record_reasoning(if restricted {
+    if restricted {
         reasoning.for_restricted_view()
     } else {
         reasoning
-    });
+    }
 }

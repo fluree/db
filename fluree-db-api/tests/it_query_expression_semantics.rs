@@ -546,6 +546,57 @@ async fn sparql_regex_q_flag_literal_pattern() {
 }
 
 // =============================================================================
+// REPLACE reads its replacement by XPath's rules (§17.4.3.15): `$2_$1` is
+// group 2, an underscore and group 1, and `\$` is a dollar sign.
+// =============================================================================
+
+async fn seed_replace(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
+    let tx = json!({
+        "@context": ctx(),
+        "@id": "ex:event",
+        "ex:on": "2026-12-21",
+        "ex:price": "5 each"
+    });
+    fluree.insert(ledger0, &tx).await.expect("insert").ledger
+}
+
+#[tokio::test]
+async fn sparql_replace_reads_the_replacement_as_xpath() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_replace(&fluree, "exprsem/replace:sparql").await;
+    let rows = sparql_rows(
+        &fluree,
+        &ledger,
+        r#"PREFIX ex: <http://example.org/ns/>
+           SELECT (REPLACE(?d, "([0-9]+)-([0-9]+)", "$2_$1") AS ?swapped)
+                  (REPLACE(?p, "([0-9]+)", "\\$$1") AS ?priced)
+           WHERE { ex:event ex:on ?d ; ex:price ?p }"#,
+    )
+    .await;
+    assert_eq!(rows, json!([["12_2026-21", "$5 each"]]));
+}
+
+#[tokio::test]
+async fn jsonld_replace_reads_the_replacement_as_xpath() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_replace(&fluree, "exprsem/replace:jsonld").await;
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?swapped", "?priced"],
+        "where": [
+            { "@id": "ex:event", "ex:on": "?d", "ex:price": "?p" },
+            ["bind", "?swapped", ["expr", ["replace", "?d", "([0-9]+)-([0-9]+)", "$2_$1"]]],
+            ["bind", "?priced", ["expr", ["replace", "?p", "([0-9]+)", "\\$$1"]]]
+        ]
+    });
+    assert_eq!(
+        jsonld_rows(&fluree, &ledger, &q).await,
+        json!([["12_2026-21", "$5 each"]])
+    );
+}
+
+// =============================================================================
 // #1319 — bare integers in VALUES/inline data are xsd:integer terms
 // =============================================================================
 

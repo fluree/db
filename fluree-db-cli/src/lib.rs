@@ -210,6 +210,9 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
         #[cfg(feature = "server")]
         Commands::Cluster { action } => commands::cluster::run(action).await,
 
+        #[cfg(feature = "server")]
+        Commands::Backup { action } => commands::backup::run(action).await,
+
         Commands::Encryption { action } => commands::encryption::run(action, config_path).await,
 
         Commands::Drop {
@@ -853,7 +856,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             commands::model::run(&action, &fluree_dir).await
         }
 
-        // Reads files only: no project, no ledger.
+        Commands::Api { action } => commands::api::run(action, config_path).await,
         Commands::Ontology { action } => commands::ontology::run(action),
         Commands::Catalog { action } => commands::ontology::run_catalog(action),
 

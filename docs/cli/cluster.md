@@ -2,7 +2,7 @@
 
 Bootstrap and manage a Raft cluster (replicated transaction servers).
 
-Wraps the Fluree server's private `/cluster/*` admin endpoints over HTTP. Run this from your operator workstation against each node's `--raft-listen-addr` (the VPC-internal admin port — not the client-facing port). The admin endpoints carry no built-in authentication; the CLI assumes reachability over a private network or SSH tunnel.
+Wraps the Fluree server's private `/cluster/*` admin endpoints over HTTP. Run this from your operator workstation against each node's `--raft-listen-addr` (the VPC-internal admin port — not the client-facing port). The CLI assumes reachability over a private network or SSH tunnel. It sends no admin token, so against nodes running with `--admin-auth-mode` it needs a proxy that injects one (see [Security notes](../operations/raft-clusters.md#security-notes)).
 
 For the full deployment recipe and architectural context, see [Raft clusters (replicated writes)](../operations/raft-clusters.md).
 

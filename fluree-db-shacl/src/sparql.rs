@@ -584,6 +584,7 @@ fn raised_whatever_the_severity(e: &QueryError) -> bool {
         | QueryError::GraphDropped { .. }
         | QueryError::GraphSourceUnmapped { .. }
         | QueryError::GraphSourceUnsupported { .. }
+        | QueryError::GraphSourceCall(_)
         | QueryError::R2rml(_)
         | QueryError::Core(_)
         | QueryError::Batch(_)
@@ -602,9 +603,9 @@ fn raised_whatever_the_severity(e: &QueryError) -> bool {
         | QueryError::Arithmetic(_)
         | QueryError::Comparison(_) => false,
         // The caller names the variables first (`QueryError::name_variables`),
-        // which turns an `UngroupedRead` into the `InvalidQuery` above; an
-        // unnamed one gets the same answer.
-        QueryError::UngroupedRead(_) => false,
+        // which turns these into the `InvalidQuery` above; an unnamed one gets
+        // the same answer.
+        QueryError::UngroupedRead(_) | QueryError::LookupInput(_) => false,
         // Constructed nowhere today. Both would describe the constraint's own
         // query (no index serves its pattern; a mode it asks for), not the
         // request.
@@ -982,6 +983,7 @@ mod tests {
                     cause: "c".into(),
                 },
             ];
+            QueryError::GraphSourceCall(_) => true, [QueryError::GraphSourceCall(s())];
             QueryError::R2rml(_) => true, [
                 QueryError::R2rml(fluree_db_r2rml::R2rmlError::Parse(s())),
             ];
@@ -1008,6 +1010,13 @@ mod tests {
                 QueryError::UngroupedRead(fluree_db_query::ir::UngroupedRead {
                     var: fluree_db_query::VarId(0),
                     stage: fluree_db_query::ir::ReadStage::UnboundAggregateInput,
+                }),
+            ];
+            QueryError::LookupInput(_) => false, [
+                QueryError::LookupInput(fluree_db_query::lookup::LookupRefusal {
+                    var: fluree_db_query::VarId(0),
+                    graph_source_id: s().into(),
+                    missing: fluree_db_query::lookup::Missing::Unbound,
                 }),
             ];
             QueryError::VariableNotFound(_) => false, [QueryError::VariableNotFound(s())];

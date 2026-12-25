@@ -80,6 +80,7 @@ fluree query 'SELECT ?name WHERE { ?s <http://example.org/name> ?name }'
 | [`iceberg`](iceberg.md) | Map and manage Iceberg tables as graph sources (map, list, info, drop) |
 | [`delta`](delta.md) | Map and manage Delta Lake tables as graph sources (map, list, info, drop) |
 | [`sql`](sql.md) | Map and manage SQL tables as graph sources through a Trino-protocol endpoint (map, check, list, info, drop) |
+| [`api`](api.md) | Map and manage JSON APIs as graph sources, and check a mapping against a saved response (map, test, schema, list, info, drop) |
 | [`materialize`](materialize.md) | Build a native ledger twin from a virtual (Iceberg/R2RML) graph source |
 | [`bm25`](bm25.md) | Manage BM25 full-text search indexes (create, list, sync, drop) |
 | [`doc`](doc.md) | Ingest a folder of documents into a searchable graph (structure, chunks, embeddings, indexes) and search it |
@@ -108,6 +109,7 @@ fluree query 'SELECT ?name WHERE { ?s <http://example.org/name> ?name }'
 |---------|-------------|
 | [`server`](server.md) | Manage the Fluree HTTP server (run, start, stop, status, restart, logs) |
 | [`cluster`](cluster.md) | Raft cluster administration (init, add, promote, status) |
+| [`backup`](backup.md) | Back up a Raft cluster while it runs, and restore a new cluster from a backup |
 | [`prover`](prover.md) | Install and check the prover that permanent erasure needs (install, status) |
 
 Start a server directly from a project directory — it inherits the same `.fluree/` context (config, storage) as the CLI. See [`server`](server.md) for details.

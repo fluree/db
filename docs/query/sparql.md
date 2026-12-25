@@ -663,7 +663,7 @@ the graphs listed.
 - `LANG(?x)` - Language tag
 - `LANGMATCHES(?lang, ?pattern)` - Language match
 - `REGEX(?str, ?pattern)` - Regular expression
-- `REPLACE(?str, ?pattern, ?replacement)` - Replace
+- `REPLACE(?str, ?pattern, ?replacement)` - Replace. In the replacement, `$1` is the first group, `\$` a dollar sign and `\\` a backslash. SPARQL strings escape the backslash too, so write `"\\$5"` for `$5`
 - `SUBSTR(?str, ?start, ?length)` - Substring
 - `STRLEN(?str)` - String length
 - `UCASE(?str)` - Uppercase

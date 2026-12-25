@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fluree API mapping, version 1",
+  "description": "How to ask a JSON API about a subject, and which triples its response holds. `fluree api test` also checks what a schema cannot: that every placeholder has a source, that IRIs can be read back, and that paths and prefixes are valid.",
+  "type": "object",
+  "required": ["version", "subject", "request", "node"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "const": 1 },
+    "@context": {
+      "description": "Prefixes and terms that stand for IRIs.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[^@:][^:]*$" },
+      "additionalProperties": { "type": "string" }
+    },
+    "subject": {
+      "description": "Which subjects may be looked up. \"any\" when the API itself checks the caller; otherwise the shape a subject must match in the connection's ledger, as the caller sees it.",
+      "oneOf": [{ "const": "any" }, { "$ref": "#/$defs/shape" }]
+    },
+    "request": { "$ref": "#/$defs/request" },
+    "node": { "$ref": "#/$defs/node" }
+  },
+  "$defs": {
+    "name": {
+      "description": "A prefixed name, a term of the @context, or an IRI in full.",
+      "type": "string",
+      "minLength": 1
+    },
+    "names": {
+      "oneOf": [
+        { "$ref": "#/$defs/name" },
+        { "type": "array", "items": { "$ref": "#/$defs/name" } }
+      ]
+    },
+    "shape": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": { "@type": { "$ref": "#/$defs/names" } },
+      "patternProperties": {
+        "^[^@]": {
+          "description": "A value to require, a nested shape, or \"{name}\" to take the value as an input.",
+          "oneOf": [
+            { "$ref": "#/$defs/term" },
+            {
+              "allOf": [{ "$ref": "#/$defs/shape" }, { "not": { "required": ["@value"] } }]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "term": {
+      "description": "A term written out: text, an IRI, or a typed or language-tagged value.",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "required": ["@id"],
+          "properties": { "@id": { "$ref": "#/$defs/name" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["@value"],
+          "properties": {
+            "@value": { "type": "string" },
+            "@type": { "$ref": "#/$defs/name" },
+            "@language": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "request": {
+      "description": "What to ask. Placeholders are inputs: {name} from the subject, {session.name} from the caller, {new.uuid} and {new.now} made for each call.",
+      "type": "object",
+      "oneOf": [{ "required": ["get"] }, { "required": ["post"] }],
+      "properties": {
+        "get": { "$ref": "#/$defs/path" },
+        "post": { "$ref": "#/$defs/path" },
+        "query": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "array", "items": { "type": "string" } }
+            ]
+          }
+        },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "body": { "description": "A JSON body; its strings may hold placeholders." },
+        "repeatable": {
+          "description": "Whether this `post` may be sent again after a failure.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "path": {
+      "description": "The path after the connection's base URL.",
+      "type": "string",
+      "pattern": "^/[^?#]*$"
+    },
+    "node": {
+      "description": "A node built from a JSON object of the response.",
+      "type": "object",
+      "required": ["@id"],
+      "properties": {
+        "@from": {
+          "description": "The object the node is built from, relative to the node around it. A path with [*] makes a node per element.",
+          "type": "string",
+          "pattern": "^\\$"
+        },
+        "@id": {
+          "description": "The node's IRI, with {name} for an input and {$.path} for a value of the response; or the path of a whole IRI.",
+          "type": "string",
+          "minLength": 1
+        },
+        "@type": { "$ref": "#/$defs/names" }
+      },
+      "patternProperties": { "^[^@]": { "$ref": "#/$defs/property" } },
+      "additionalProperties": false
+    },
+    "property": {
+      "description": "A path ($.name), text with placeholders, a value, or a nested node.",
+      "oneOf": [
+        { "type": "string" },
+        { "$ref": "#/$defs/value" },
+        { "$ref": "#/$defs/node" }
+      ]
+    },
+    "value": {
+      "type": "object",
+      "required": ["@value"],
+      "properties": {
+        "@value": { "type": "string" },
+        "@type": {
+          "description": "A datatype, or @id for an IRI. Without one the value must be a string.",
+          "type": "string"
+        },
+        "@language": { "type": "string" },
+        "@format": {
+          "description": "How a date is written when it is not ISO 8601: a pattern such as MM/dd/yyyy, epoch-seconds or epoch-millis.",
+          "type": "string"
+        },
+        "@map": {
+          "description": "The term for each code.",
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/term" }
+        },
+        "@default": {
+          "description": "The term for a code that is not in @map, or null for no value. Without one it is an error.",
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/term" }]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

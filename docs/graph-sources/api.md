@@ -1,0 +1,208 @@
+# API sources
+
+An API graph source reads properties from a JSON API while a query runs. The
+ledger knows that something exists; the API holds its current detail.
+
+```sparql
+PREFIX ex: <https://example.org/pay#>
+SELECT ?name ?status
+FROM <payments:main>
+FROM NAMED <payee-api:main>
+WHERE {
+  ?payee ex:customer <https://example.org/customer/42> ; ex:displayName ?name .
+  OPTIONAL { GRAPH <payee-api:main> { ?payee ex:status ?status } }
+}
+```
+
+The payees come from the ledger. Fluree then asks the API about each one, and
+the query goes on with what it says.
+
+An API is not a table. It is asked about one subject at a time, so it cannot be
+listed, searched or counted. Copy its data into a ledger for that.
+
+## Registering a source
+
+A source is a connection (where the API is, and how to authenticate) and one or
+more [mappings](api-mapping.md) (what to ask, and what the answer means).
+
+```bash
+fluree api map payee-api \
+  --base-url https://api.example.com/v1 \
+  --mapping payees.json \
+  --ledger payments:main \
+  --auth-bearer-env PAYEE_API_TOKEN
+```
+
+[`POST /api/map`](../api/endpoints.md#post-api_base_urlapimap) does the same
+over HTTP, and `Fluree::create_api_graph_source` in Rust. Registering makes no
+request: there is no subject to ask about yet. Try a mapping first with
+[`fluree api test`](../cli/api.md#fluree-api-test).
+
+Several mappings can share a connection. Each property of a node must come from
+one of them, so a query always knows which request to make.
+
+### What a mapping can use today
+
+| Works in queries | Checked by `fluree api test`, but not yet accepted here |
+|---|---|
+| A `get` whose inputs come from the subject's IRI | A `post` |
+| `{new.uuid}` and `{new.now}` | `{session.…}` values |
+| A `subject` of `"any"`, or a shape of constant values | A shape that binds an input, `"{name}"` |
+| One node, with properties of one value or many | A node nested in another, and a list of nodes |
+| An `@id` made of the request's inputs, `payee/{payeeId}` | An `@id` that also reads the response, `payee/{payeeId}/{$.bank}` |
+
+The last keeps an answer about the subject that was asked for. Its IRI could
+otherwise name another one, which the [subject check](#who-can-look-up-what)
+never saw.
+
+### Credentials
+
+`auth` takes the same forms as [an Iceberg catalog](iceberg.md): a bearer token,
+OAuth2 client credentials, or a Google identity. An API key goes in a header of
+the connection, such as `--header-env X-Api-Key=CRM_KEY`. Give either by
+environment variable, so the value is not stored with the source. A server reads
+only the variables listed in
+[`FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS`](../operations/configuration.md).
+
+A mapping cannot name a credential, or set a header that authenticates. A header
+that both a mapping and the connection set is refused.
+
+## Subjects must be found first
+
+A block runs only when every subject it reads is bound, on every row. Otherwise
+the query is refused before any request is made, and the error says why. The one
+thing a query cannot tell in advance is a `BIND` that fails on some rows: that is
+an error when such a row is reached, after requests for the rows before it.
+
+```text
+graph source 'payee-api:main' answers only about subjects the query has already
+found, and nothing binds ?payee. Bind it with a pattern over a ledger, or with VALUES
+```
+
+| The subject is | Result |
+|---|---|
+| Bound by a pattern, a `VALUES` or a `BIND`, before or after the block | Runs |
+| Bound on some rows only: by an `OPTIONAL`, one branch of a `UNION`, or a `VALUES` with `UNDEF` | Refused. Move the block into the `OPTIONAL` or the branch. |
+| Bound only outside a `MINUS` or a sub-`SELECT` that holds the block | Refused. SPARQL evaluates these on their own, so repeat the pattern that binds it inside. |
+| Bound by another property in the same block | Refused. Read it in one `GRAPH` block, and use it in a second. |
+| An IRI that the mapping's `@id` does not make | No match, and no request |
+| An IRI whose key is empty, or would put a `.` or `..` in the request's path | No match, and no request, which would ask about something else |
+
+Inside `EXISTS`, `NOT EXISTS`, `OPTIONAL` and `UNION` the block sees the rows
+around it, so it runs with their subjects.
+
+The order you write patterns in does not matter. The block runs after every join
+that can drop rows, so a filter or another ledger pattern saves requests.
+`GRAPH ?g` ranges over an API source under the same rule.
+
+A block can hold triples, `OPTIONAL`, `UNION`, `FILTER`, `BIND`, `VALUES`,
+`MINUS` and `EXISTS`. A sub-`SELECT` or a path that repeats (`+`, `*`) is
+refused.
+
+Name the source in `FROM NAMED` (JSON-LD: `fromNamed`). A `GRAPH` block over an
+API source that is missing from the dataset is an error, since matching nothing
+would look like the API having no answer. So is a `SERVICE` that names one.
+
+**An update cannot read an API source.** Its `WHERE` reads the ledger it changes,
+so a `GRAPH` block over the source matches nothing there, without an error.
+To write what an API answers, run a query first and insert its results.
+
+## How many requests
+
+One request for each subject and mapping the block reads, whatever the shape of
+the query. Within one query:
+
+- **A subject is asked about once.** Two blocks that read the same payee share
+  one request and one answer. Nothing is kept between queries.
+- **Requests overlap**, up to a limit.
+- **A property nobody reads costs nothing**, if it has a mapping of its own.
+- **A `LIMIT` above the block** makes it ask in small steps: an `OPTIONAL` block
+  under `LIMIT 10` makes 10 requests. An `ORDER BY` needs every row, so put the
+  `ORDER BY` and `LIMIT` in a sub-`SELECT` ahead of the block when it sorts by
+  local values:
+
+```sparql
+SELECT ?name ?status FROM <payments:main> FROM NAMED <payee-api:main> WHERE {
+  { SELECT ?payee ?name WHERE { ?payee ex:displayName ?name } ORDER BY ?name LIMIT 10 }
+  GRAPH <payee-api:main> { ?payee ex:status ?status }
+}
+```
+
+### Limits
+
+Set them with `--limit NAME=NUMBER`. Going over one is an error that names it.
+
+| Limit | Default | Bounds |
+|---|---|---|
+| `calls_per_query` | 1000 | Requests one query makes. Checked before each batch is sent. |
+| `in_flight_per_query` | 8 | Requests of one query at a time |
+| `in_flight` | 32 | Requests of every query on this server at a time |
+| `timeout_secs` | 10 | One request |
+| `retry_secs` | 30 | How long to wait on an API that answers 429 or 503 |
+| `response_bytes` | 1 MiB | One response |
+| `kept_bytes` | 64 MiB | The responses one query keeps. They also count against its memory budget. |
+
+## Who can look up what
+
+A connection often holds one credential for everybody. Without a check, a caller
+could name a subject the ledger hides from them and read it through the API. So
+every mapping has a [`subject`](api-mapping.md#subject):
+
+- **A shape**, such as `{ "@type": "ex:Payee" }`. Before asking, Fluree checks
+  that the subject matches it in the source's `--ledger`, as the caller sees it.
+  One that does not match gives no values and no error, the same as one that does
+  not exist.
+- **`"any"`**. The API decides. Use it only when every caller of the query may
+  see everything the credential can.
+
+The check reads the ledger the source names, never one the query adds. It reads
+the ledger as it is now, even when the query reads an earlier time. **Anyone who
+can write matching triples to that ledger can give themselves a lookup.**
+
+If that ledger is dropped and another created under its name, queries of the
+source fail with `409` until the source is registered again.
+
+### View policy
+
+What comes back is under the source's own view policy, from the model ledger
+named with `--model`, as for [every mapped source](iceberg.md#access-policy). A
+property the policy hides is left out. When the block cannot match without it, no
+request is made. A policy that runs a query (`f:query`) denies here, since there
+is no graph to run it on. A rule such as "customers see only their own payees"
+belongs on the ledger, where the subject check applies it.
+
+## When a request fails
+
+| The API | Result |
+|---|---|
+| Answers 404 or 410 | No triples |
+| Answers 429 or 503 | Asked again after `Retry-After`, and never without a pause, up to `retry_secs`, then an error |
+| Answers anything else but 200, or a redirect | An error |
+| Times out, or cannot be reached | An error |
+| Never asked, as no credential could be obtained for it | An error. It does not say why, since whoever issues the credential can quote what it was sent. |
+| Answers something the mapping cannot read | An error that names the place in the response |
+
+An error fails the query (`502`, `err:db/GraphSourceCall`), also inside an
+`OPTIONAL`. A value left out would read as the API saying there is none, and
+inside `NOT EXISTS` or a total it would change the answer.
+
+Only the properties a query reads are checked, so a change to one field of the
+API does not break queries that never ask for it.
+
+Errors, logs and traces name a request by its template, `GET /payees/{payeeId}`.
+They never hold a key, a credential or part of a response. With debug logging,
+each request is an `api_call` span with its status, attempts, size and time. Each
+batch of subjects also logs how many were not asked about: `not_made` for an IRI
+that no mapping makes, such as `payee/Jos%C3%A9`, and `not_allowed` for one that
+does not match the mapping's `subject`.
+
+## Time
+
+An API answers for now. A time on the source (`@time:`) is refused. A query that
+reads the ledger at an earlier time still gets the API's current values.
+
+## See also
+
+- [API mappings](api-mapping.md): the mapping format
+- [`fluree api`](../cli/api.md)
+- [Graph sources overview](overview.md)

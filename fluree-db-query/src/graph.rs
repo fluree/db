@@ -140,6 +140,9 @@ pub struct GraphOperator {
     /// Graphs an unbound `?g` skips because a quad scan answered them (see
     /// [`crate::quad_block`]).
     skip: Option<Arc<crate::binary_scan::QuadGraphs>>,
+    /// Dataset members another operator answers for
+    /// ([`Self::skip_members`]).
+    skip_members: std::collections::HashSet<Arc<str>>,
     /// A probe taken before `open` (see [`Self::probe_hit_count`]), which
     /// `open` keeps rather than probing again.
     primed_hits: Option<Option<rustc_hash::FxHashSet<GraphId>>>,
@@ -254,6 +257,7 @@ impl GraphOperator {
             seed_graph_var,
             pooled_hits: None,
             skip: None,
+            skip_members: std::collections::HashSet::new(),
             primed_hits: None,
             stream: None,
         }
@@ -273,6 +277,20 @@ impl GraphOperator {
     /// answered them.
     pub(crate) fn skip_graphs(&mut self, graphs: Arc<crate::binary_scan::QuadGraphs>) {
         self.skip = Some(graphs);
+    }
+
+    /// Leave these members of the dataset out, whether `?g` is bound to one or
+    /// ranges over them all: another operator answers for them.
+    pub(crate) fn skip_members(&mut self, members: std::collections::HashSet<Arc<str>>) {
+        self.skip_members = members;
+    }
+
+    /// The graph IRI a binding of `?g` holds, if it can name one.
+    pub(crate) fn graph_iri_of(
+        ctx: &ExecutionContext<'_>,
+        binding: &Binding,
+    ) -> Result<Option<Arc<str>>> {
+        Self::extract_graph_iri_from_binding(ctx, binding)
     }
 
     /// How many pooled graphs the block's probe leaves for an unbound `?g`,
@@ -1023,7 +1041,10 @@ impl Operator for GraphOperator {
                                 // of that name resolves to once here rather than
                                 // at every scan inside.
                                 if let Some(ds) = ctx.explicit_dataset() {
-                                    if let Some(member) = ds.member_name(&bound_iri) {
+                                    if let Some(member) = ds
+                                        .member_name(&bound_iri)
+                                        .filter(|member| !self.skip_members.contains(member))
+                                    {
                                         work.push_back(GraphWork {
                                             row_idx,
                                             graph_iri: member,
@@ -1072,6 +1093,9 @@ impl Operator for GraphOperator {
                             // ?g unbound: iterate ALL named graphs, bind ?g
                             if let Some(ds) = ctx.explicit_dataset() {
                                 for iri in ds.named_graph_iris() {
+                                    if self.skip_members.contains(&iri) {
+                                        continue;
+                                    }
                                     work.push_back(GraphWork {
                                         row_idx,
                                         bind_graph: Some((*var, ctx.iri_binding(&iri))),

@@ -63,6 +63,9 @@ pub struct StreamQueryPlan {
     /// The view execution reads: the one planned against, or a reasoning
     /// index's generation answering in its place with that view's policy.
     view: GraphDb,
+    /// When a reasoning index answers, the reasoning outcome naming it: the
+    /// run reports it in its tracker, as a buffered query does when it plans.
+    served_reasoning: Option<fluree_db_core::ReasoningTally>,
 }
 
 /// A parsed, validated, planned streaming query against a dataset (connection /
@@ -73,8 +76,9 @@ pub struct StreamDatasetPlan {
     parsed: fluree_db_query::ir::Query,
     executable: ExecutableQuery,
     /// The dataset over a reasoning index's generation, when one answers:
-    /// execution reads it in place of the dataset handed to the run.
-    served: Option<DataSetDb>,
+    /// execution reads it in place of the dataset handed to the run, and the
+    /// run reports the index in its tracker.
+    served: Option<super::query::IndexAnswer<DataSetDb>>,
 }
 
 impl StreamDatasetPlan {
@@ -151,16 +155,20 @@ impl Fluree {
         let mut executable = self
             .build_executable_for_view(db, &parsed, options.server_identity.as_ref())
             .await?;
-        let view = self
-            .serve_from_reasoning_index(db, &mut executable, None)
-            .await?
-            .unwrap_or_else(|| db.clone());
+        // Planned before the run has a tracker: the run reports the index. A
+        // streamed run is tracked (its `end` record carries the tally), so the
+        // answer names the rules too.
+        let (view, served_reasoning) = match self.index_answer(db, &mut executable, true).await? {
+            Some(answer) => (answer.view, Some(answer.reasoning)),
+            None => (db.clone(), None),
+        };
 
         Ok(StreamQueryPlan {
             vars,
             parsed,
             executable,
             view,
+            served_reasoning,
         })
     }
 
@@ -200,6 +208,9 @@ impl Fluree {
         }
 
         let graph = plan.view;
+        if let Some(reasoning) = plan.served_reasoning {
+            tracker.record_reasoning(reasoning);
+        }
 
         // Metadata-only result: carries vars/output/context/binary_graph for the
         // formatter; batches stream separately and are never collected here.
@@ -255,6 +266,7 @@ impl Fluree {
                     tracker.current_fuel(),
                     tally.as_ref().and_then(|t| t.time.as_deref()),
                     tally.as_ref().and_then(|t| t.policy_enforcement.as_ref()),
+                    tally.as_ref().and_then(|t| t.reasoning.as_deref()),
                 )
             }
             Err(err) => {
@@ -297,6 +309,7 @@ impl Fluree {
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
         let prepare_config = prepare_config
             .with_graph_sources(&r2rml)
+            .with_target(db.member_kind())
             .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = fluree_db_query::execute::prepare_execution_with_config(
             db_ref,
@@ -306,7 +319,7 @@ impl Fluree {
         .await
         .map_err(|e| e.name_variables(vars))?;
 
-        crate::graph_source::pin_graph_source_times([db], &r2rml)?;
+        crate::graph_source::prepare_graph_sources([db], &r2rml)?;
         view_context_config!(
             config,
             self,
@@ -458,8 +471,10 @@ impl Fluree {
         let mut executable = self
             .build_executable_for_dataset(dataset, &parsed, options.server_identity.as_ref())
             .await?;
+        // Planned before the run has a tracker: the run reports the index,
+        // with its rules, as for a single view.
         let served = self
-            .serve_dataset_from_reasoning_index(dataset, &mut executable, None)
+            .dataset_index_answer(dataset, &mut executable, true)
             .await?;
         Ok(StreamDatasetPlan {
             vars,
@@ -482,7 +497,10 @@ impl Fluree {
         options: QueryExecutionOptions,
         tx: mpsc::Sender<Bytes>,
     ) {
-        let dataset = plan.served.take().unwrap_or(dataset);
+        let dataset = match plan.served.take() {
+            Some(answer) => answer.report(Some(&tracker)),
+            None => dataset,
+        };
         if let Err(e) = crate::query::helpers::charge_query_floor(&tracker) {
             let _ = tx
                 .send(Bytes::from(ndjson_stream::error_record(
@@ -567,6 +585,7 @@ impl Fluree {
                     tracker.current_fuel(),
                     tally.as_ref().and_then(|t| t.time.as_deref()),
                     tally.as_ref().and_then(|t| t.policy_enforcement.as_ref()),
+                    tally.as_ref().and_then(|t| t.reasoning.as_deref()),
                 )
             }
             Err(err) => {
@@ -595,9 +614,11 @@ fn query_error_code(e: &fluree_db_query::QueryError) -> &'static str {
         QE::R2rmlUnsupportedPattern { .. } => "r2rml_unsupported_pattern",
         QE::GraphSourceUnmapped { .. } => "graph_source_unmapped",
         QE::GraphSourceUnsupported { .. } => "graph_source_unsupported",
+        QE::GraphSourceCall(_) => "graph_source_call",
         QE::GraphSourceNotAGraph { .. } => "graph_source_not_a_graph",
         QE::InvalidQuery(_)
         | QE::UngroupedRead(_)
+        | QE::LookupInput(_)
         | QE::InvalidFilter(_)
         | QE::InvalidExpression(_) => "invalid_query",
         _ => "internal",

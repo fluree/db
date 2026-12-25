@@ -214,8 +214,9 @@ answering that instance's queries within that time; one registered through the
 same instance answers at once.
 
 Tracked queries report the index and generation that answered in the
-`reasoning` block (and the `x-fdb-reasoning` header), beside the rules it was
-computed with and the data it holds:
+`reasoning` block (and the `x-fdb-reasoning` header), and a streamed query in
+its `end` record's `reasoning` block, beside the rules it was computed with and
+the data it holds:
 
 ```json
 "reasoning": {

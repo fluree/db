@@ -31,7 +31,7 @@
 
 use crate::raft::erasure::ErasureNode;
 use crate::raft::{
-    admin as raft_admin,
+    admin as raft_admin, checkpoint,
     forward::LeaderForwarder,
     index_fence::{index_fence_router, RaftIndexFence},
     log_adapter::LogAdapter,
@@ -134,6 +134,9 @@ pub struct RaftIntegration {
     /// [`attach_ledger_manager`](Self::attach_ledger_manager) once
     /// `Fluree` exists.
     ledger_manager: Arc<OnceLock<Arc<fluree_db_api::LedgerManager>>>,
+    /// Late-binding slot for the store the engine reads, which the restore
+    /// routes look in; filled by [`attach_store`](Self::attach_store).
+    store: checkpoint::AttachedStore,
     /// File-registry adoption inputs, when the embedder configured
     /// them (see [`RaftBootstrapConfig::adopt_file_registry`]):
     /// where the predecessor registry lives, and the marker file
@@ -232,6 +235,7 @@ impl RaftIntegration {
             index_fence,
             release_rx: Arc::new(Mutex::new(Some(release_rx))),
             ledger_manager,
+            store: Arc::default(),
             adoption: None,
         }
     }
@@ -244,6 +248,14 @@ impl RaftIntegration {
     pub fn attach_ledger_manager(&self, manager: Arc<fluree_db_api::LedgerManager>) {
         if self.ledger_manager.set(manager).is_err() {
             tracing::warn!("ledger manager already attached; keeping the first");
+        }
+    }
+
+    /// Fill the slot for the store the engine reads. A second call is
+    /// ignored with a warning.
+    pub fn attach_store(&self, store: Arc<dyn fluree_db_core::Storage>) {
+        if self.store.set(store).is_err() {
+            tracing::warn!("store already attached; keeping the first");
         }
     }
 
@@ -282,7 +294,9 @@ impl RaftIntegration {
         let waiter_map = Arc::new(WaiterMap::new());
         let staged_receipts = Arc::new(StagedReceiptMap::new());
         let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
-        let log = LogAdapter::new(Arc::clone(&storage));
+        let log = LogAdapter::new(Arc::clone(&storage)).with_batch_bytes(
+            runtime::append_batch_bytes(&config.network_config.transport),
+        );
         // `open` restores state from storage's current snapshot if one
         // exists; required on restart so openraft's log replay starts
         // from `last_applied + 1` instead of index 0 (the latter
@@ -654,13 +668,18 @@ impl RaftIntegration {
     }
 
     /// Cluster admin router — bootstrap and membership-change
-    /// endpoints. Mount under `/cluster` on the private listener and
-    /// wrap with operator-credential middleware before serving. The
-    /// router itself carries no auth; layering happens at the mount
-    /// site so callers can pick their own mechanism (the in-tree
-    /// server applies `routes::admin_auth::require_admin_token`).
+    /// endpoints, and the checkpoint and restore routes
+    /// ([`checkpoint::admin_router`]). Mount under `/cluster` on the
+    /// private listener and wrap with operator-credential middleware
+    /// before serving. The router itself carries no auth; layering
+    /// happens at the mount site so callers can pick their own mechanism
+    /// (the in-tree server applies `routes::admin_auth::require_admin_token`).
     pub fn cluster_admin_router(&self) -> Router {
-        raft_admin::router(Arc::clone(&self.raft))
+        raft_admin::router(Arc::clone(&self.raft)).merge(checkpoint::admin_router(
+            Arc::clone(&self.raft),
+            self.shared_state.clone(),
+            Arc::clone(&self.store),
+        ))
     }
 
     /// Combined unauthenticated private-listener router — `/raft/*`

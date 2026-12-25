@@ -3433,6 +3433,7 @@ dependencies = [
  "fluree-db-delta",
  "fluree-db-erasure",
  "fluree-db-graphql",
+ "fluree-db-http",
  "fluree-db-iceberg",
  "fluree-db-indexer",
  "fluree-db-ledger",
@@ -3493,6 +3494,39 @@ dependencies = [
  "wiremock",
  "xxhash-rust",
  "zstd",
+]
+
+[[package]]
+name = "fluree-db-backup"
+version = "5.0.3"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-s3",
+ "axum 0.7.9",
+ "fluree-db-api",
+ "fluree-db-binary-index",
+ "fluree-db-connection",
+ "fluree-db-consensus",
+ "fluree-db-core",
+ "fluree-db-crypto",
+ "fluree-db-erasure",
+ "fluree-db-indexer",
+ "fluree-db-nameservice",
+ "fluree-db-server",
+ "fluree-db-storage-aws",
+ "futures",
+ "hex",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "testcontainers",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "ulid",
 ]
 
 [[package]]
@@ -3588,6 +3622,7 @@ dependencies = [
  "dirs 5.0.1",
  "flate2",
  "fluree-db-api",
+ "fluree-db-backup",
  "fluree-db-binary-index",
  "fluree-db-core",
  "fluree-db-credential",
@@ -3595,6 +3630,7 @@ dependencies = [
  "fluree-db-docs",
  "fluree-db-erasure",
  "fluree-db-graphql",
+ "fluree-db-http",
  "fluree-db-indexer",
  "fluree-db-mcp",
  "fluree-db-memory",
@@ -3641,6 +3677,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.22",
  "urlencoding",
+ "uuid",
  "zstd",
 ]
 
@@ -3692,6 +3729,7 @@ dependencies = [
  "postcard",
  "reqwest 0.13.5",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2",
  "tempfile",
@@ -3907,6 +3945,30 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "fluree-db-http"
+version = "5.0.3"
+dependencies = [
+ "bigdecimal 0.4.10",
+ "chrono",
+ "fluree-db-core",
+ "fluree-db-iceberg",
+ "fluree-db-r2rml",
+ "fluree-db-tabular",
+ "fluree-graph-ir",
+ "fluree-vocab",
+ "percent-encoding",
+ "regex",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -4489,6 +4551,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "urlencoding",
 ]
 
 [[package]]
