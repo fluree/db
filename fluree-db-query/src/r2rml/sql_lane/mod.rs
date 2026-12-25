@@ -1715,7 +1715,7 @@ impl SqlBlockSource {
 /// ledger `Sid`, an `IriMatch`, a raw `Iri`) keys by its IRI string, so an
 /// outer ledger value joins the block's raw IRI; anything else uses the
 /// engine's normalized key.
-fn join_key(b: &Binding, ctx: &ExecutionContext<'_>) -> Result<GroupKeyOwned> {
+pub(crate) fn join_key(b: &Binding, ctx: &ExecutionContext<'_>) -> Result<GroupKeyOwned> {
     match terms::iri_of_binding(b, Some(ctx.active_snapshot)) {
         Some(iri) => Ok(GroupKeyOwned::MaterializedSid(0, iri.into())),
         None => {

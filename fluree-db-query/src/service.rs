@@ -17,13 +17,15 @@
 //! 1. Receives input solutions from child operator
 //! 2. For each input row, determines the target ledger from the endpoint
 //! 3. Looks up the ledger in the dataset
-//! 4. Executes inner patterns seeded with parent row bindings
-//! 5. Merges results with parent row
+//! 4. Executes inner patterns seeded with parent row bindings, except those the
+//!    patterns bind only in some solutions
+//! 5. Merges results with parent row, joining the bindings left out of the seed
 
 use crate::binding::{Batch, Binding};
 use crate::context::{ExecutionContext, WellKnownDatatypes};
 use crate::error::{QueryError, Result};
 use crate::execute::build_where_operators_seeded;
+use crate::graph::{join_value, vars_to_reconcile};
 use crate::ir::{ServiceEndpoint, ServicePattern};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::remote_service::{is_fluree_remote_endpoint, parse_fluree_remote_ref};
@@ -59,6 +61,9 @@ pub struct ServiceOperator {
     buffer_pos: usize,
     /// Planning context captured at planner-time for the per-row inner subplan.
     planning: PlanningContext,
+    /// Parent columns the patterns bind only in some solutions, joined after a
+    /// local ledger's body runs instead of seeded (as in `GraphOperator`).
+    reconcile_vars: Vec<VarId>,
 }
 
 impl ServiceOperator {
@@ -97,7 +102,14 @@ impl ServiceOperator {
         schema_vec.extend(&new_vars);
         let schema = Arc::from(schema_vec.into_boxed_slice());
 
+        let endpoint_var = match &service.endpoint {
+            ServiceEndpoint::Var(v) => Some(*v),
+            ServiceEndpoint::Iri(_) => None,
+        };
+        let reconcile_vars = vars_to_reconcile(child.schema(), &service.patterns, endpoint_var);
+
         Self {
+            reconcile_vars,
             child,
             service,
             well_known: WellKnownDatatypes::new(),
@@ -248,7 +260,14 @@ impl ServiceOperator {
             .expect("row_idx must be valid for parent batch")
             .to_vec();
         crossing.enter(&mut row)?;
-        let schema: Arc<[VarId]> = Arc::from(parent_batch.schema().to_vec().into_boxed_slice());
+        let (schema, row): (Vec<VarId>, Vec<Binding>) = parent_batch
+            .schema()
+            .iter()
+            .copied()
+            .zip(row)
+            .filter(|(var, _)| !self.reconcile_vars.contains(var))
+            .unzip();
+        let schema: Arc<[VarId]> = Arc::from(schema.into_boxed_slice());
         let seed = match &cross_ledger {
             Some(_) => {
                 SeedOperator::from_row(schema, crate::dataset_operator::stamp_seed_row(row, ctx))
@@ -318,15 +337,28 @@ impl ServiceOperator {
             };
 
             // Merge each inner result with parent row
-            for inner_row_idx in 0..batch.len() {
+            'rows: for inner_row_idx in 0..batch.len() {
                 let mut merged_row = Vec::with_capacity(self.schema.len());
 
-                // Copy parent bindings first
+                // Copy parent bindings first, joining those left out of the seed
+                // and those the parent leaves unbound, which the body may bind
                 for var in self.child.schema() {
-                    let binding = parent_batch
-                        .get(row_idx, *var)
-                        .cloned()
-                        .unwrap_or(Binding::Unbound);
+                    let parent = parent_batch.get(row_idx, *var);
+                    let binding = if self.reconcile_vars.contains(var)
+                        || parent.is_none_or(Binding::is_unbound_or_poisoned)
+                    {
+                        let inner_value = batch
+                            .get(inner_row_idx, *var)
+                            .cloned()
+                            .unwrap_or(Binding::Unbound);
+                        let mut value = crossing.leave(inner_value)?;
+                        if !join_value(&mut value, parent, ctx)? {
+                            continue 'rows;
+                        }
+                        value
+                    } else {
+                        parent.cloned().unwrap_or(Binding::Unbound)
+                    };
                     merged_row.push(binding);
                 }
 

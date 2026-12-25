@@ -289,6 +289,53 @@ async fn service_cross_ledger_join_matches_on_shared_iri() {
     assert_eq!(joined, vec![json!([format!("{SHARED}thing")])]);
 }
 
+/// An IRI the body binds only under OPTIONAL is joined with the outer one after
+/// the body runs, across ledgers that give it different namespace codes
+/// (fluree/db#2521).
+#[tokio::test]
+async fn service_cross_ledger_optional_joins_a_shared_iri() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    const SHARED: &str = "http://shared.example/";
+    seed(
+        &fluree,
+        "xl-alpha-optional:main",
+        json!([{"@id": format!("{ALPHA}a1"), format!("{ALPHA}likes"): {"@id": format!("{SHARED}x")}}]),
+    )
+    .await;
+    seed(
+        &fluree,
+        "xl-beta-optional:main",
+        json!([
+            {"@id": format!("{BETA}b1"), format!("{BETA}tag"): "same", format!("{BETA}ref"): {"@id": format!("{SHARED}x")}},
+            {"@id": format!("{BETA}b2"), format!("{BETA}tag"): "other", format!("{BETA}ref"): {"@id": format!("{SHARED}y")}},
+            {"@id": format!("{BETA}b3"), format!("{BETA}tag"): "none"}
+        ]),
+    )
+    .await;
+    let dataset = dataset_for(&fluree, "xl-alpha-optional:main", "xl-beta-optional:main").await;
+
+    let body = format!("{{ ?s <{BETA}tag> ?t OPTIONAL {{ ?s <{BETA}ref> ?x }} }}");
+    for block in [
+        format!("SERVICE <fluree:ledger:xl-beta-optional:main> {body}"),
+        format!("GRAPH <xl-beta-optional:main> {body}"),
+    ] {
+        let joined = rows(
+            &fluree,
+            &dataset,
+            &format!("SELECT ?t ?x WHERE {{ <{ALPHA}a1> <{ALPHA}likes> ?x . {block} }}"),
+        )
+        .await;
+        assert_eq!(
+            joined,
+            vec![
+                json!(["none", format!("{SHARED}x")]),
+                json!(["same", format!("{SHARED}x")])
+            ],
+            "{block}"
+        );
+    }
+}
+
 /// A SERVICE body with two patterns sharing `?s` must return the joined rows,
 /// exactly as the same body evaluated via `GRAPH` does (issue #1665).
 ///

@@ -27,10 +27,12 @@ use fluree_db_api::{
     execute, ContextConfig, ExecutableQuery, FlureeBuilder, ParsedContext, Pattern, VarRegistry,
 };
 use fluree_db_core::{FlakeValue, GraphDbRef, NoOverlay, Tracker};
+use fluree_db_query::binding::Binding;
 use fluree_db_query::ir::triple::{Ref, Term, TriplePattern};
 use fluree_db_query::ir::GraphName;
 use fluree_db_query::ir::{
     AggregateFn, AggregateSpec, Expression, Function, Grouping, InputSemantics, Query, QueryOutput,
+    SubqueryPattern,
 };
 use fluree_db_query::var_registry::VarId;
 use support::genesis_ledger;
@@ -1357,6 +1359,138 @@ async fn engine_e2e_graph_pattern_r2rml_scan() {
         batches.len(),
         total_rows
     );
+}
+
+/// The batched `GRAPH` scope joins an outer value to a variable its `OPTIONAL`
+/// only sometimes binds, and keeps what the block binds over an outer `UNDEF`.
+#[tokio::test]
+async fn engine_e2e_graph_optional_joins_outer_values() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let mut ledger = genesis_ledger(&fluree, "r2rml-optional:main").await;
+    std::sync::Arc::make_mut(&mut ledger.snapshot)
+        .insert_namespace_code(9_999, "http://example.org/".to_string())
+        .unwrap();
+    let fields = [
+        ("id", FieldType::Int64),
+        ("name", FieldType::String),
+        ("country", FieldType::String),
+        ("iata", FieldType::String),
+    ];
+    let schema = BatchSchema::new(
+        fields
+            .into_iter()
+            .zip(1..)
+            .map(|((name, field_type), field_id)| FieldInfo {
+                name: name.to_string(),
+                field_type,
+                nullable: field_id > 1,
+                field_id,
+            })
+            .collect(),
+    );
+    let strings = |v: [Option<&str>; 3]| Column::String(v.map(|s| s.map(str::to_string)).to_vec());
+    // Ada flies under "UK", Cy under another code, Bo under none.
+    let batch = ColumnBatch::new(
+        Arc::new(schema),
+        vec![
+            Column::Int64(vec![Some(1), Some(2), Some(3)]),
+            strings([Some("Ada"), Some("Cy"), Some("Bo")]),
+            strings([None, None, None]),
+            strings([Some("UK"), Some("US"), None]),
+        ],
+    )
+    .unwrap();
+    let provider = MockR2rmlProvider::new(compile_airline_mapping(), vec![batch]);
+
+    let mut vars = VarRegistry::new();
+    let c = vars.get_or_insert("?c");
+    let n = vars.get_or_insert("?n");
+    let k = vars.get_or_insert("?k");
+    let predicate = |name: &str| {
+        let iri = format!("http://example.org/{name}");
+        Ref::Sid(ledger.snapshot.encode_iri(&iri).unwrap())
+    };
+    let triple = |p: &str, o: VarId| {
+        Pattern::Triple(TriplePattern::new(Ref::Var(c), predicate(p), Term::Var(o)))
+    };
+    let uk = Binding::lit(
+        FlakeValue::String("UK".to_string()),
+        fluree_db_core::Sid::new(2, "string"),
+    );
+
+    let source = || GraphName::Iri("airlines-gs:main".into());
+    let flat = vec![
+        triple("name", n),
+        Pattern::Optional(vec![triple("iata", k)]),
+    ];
+    let inner = Pattern::Graph {
+        name: source(),
+        patterns: flat.clone(),
+    };
+    // A block nested in one that also reconciles carries two row numbers.
+    let mut nested = flat.clone();
+    nested.push(inner.clone());
+    let mut nested_in_optional = flat.clone();
+    nested_in_optional.push(Pattern::Optional(vec![inner]));
+
+    for (outer_vars, row, block) in [
+        (vec![k], vec![uk.clone()], flat.clone()),
+        (vec![c, k], vec![Binding::Unbound, uk.clone()], flat),
+        (vec![k], vec![uk.clone()], nested),
+        (vec![k], vec![uk], nested_in_optional),
+    ] {
+        // A sub-select keeps the `VALUES` ahead of the block.
+        let mut parsed = Query::new(ParsedContext::default());
+        parsed.patterns = vec![
+            Pattern::Subquery(SubqueryPattern::new(
+                outer_vars.clone(),
+                vec![Pattern::Values {
+                    vars: outer_vars.clone(),
+                    rows: vec![row],
+                }],
+            )),
+            Pattern::Graph {
+                name: source(),
+                patterns: block.clone(),
+            },
+        ];
+        parsed.output = QueryOutput::select_all(vec![c, n, k]);
+        let tracker = Tracker::disabled();
+        let batches = execute(
+            GraphDbRef::new(&ledger.snapshot, 0, &NoOverlay, ledger.t()),
+            &vars,
+            &ExecutableQuery::simple(parsed),
+            r2rml_test_config(&tracker, &provider),
+        )
+        .await
+        .expect("query should execute");
+
+        let mut rows: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    let text = |v| match b.get(r, v) {
+                        Some(Binding::Lit {
+                            val: FlakeValue::String(s),
+                            ..
+                        }) => s.clone(),
+                        Some(Binding::Iri(iri)) => iri.to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    format!("{} {} {}", text(c), text(n), text(k))
+                })
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                "http://example.org/airline/1 Ada UK",
+                "http://example.org/airline/3 Bo UK",
+            ],
+            "outer vars {outer_vars:?}, block {block:?}"
+        );
+    }
 }
 
 /// The `rdf:type` IRI, exactly as both SPARQL `a` and FQL `@type` lower it

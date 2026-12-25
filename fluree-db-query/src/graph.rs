@@ -50,8 +50,9 @@ use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::execute::build_where_operators_seeded;
-use crate::ir::{GraphName, Pattern, Ref, Term, TriplePattern};
+use crate::ir::{GraphName, Pattern, Ref, ServiceEndpoint, Term, TriplePattern};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
+use crate::r2rml::sql_lane::join_key as term_key;
 use crate::r2rml::{
     r2rml_unsupported_pattern_error, rewrite_patterns_for_r2rml_source, unsupported_subscope_error,
 };
@@ -62,6 +63,7 @@ use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_core::{FlakeValue, GraphId};
 use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
+use std::collections::HashSet;
 use std::sync::Arc;
 // Note: tracing::debug removed to fix compilation - add tracing dependency if needed
 
@@ -133,6 +135,10 @@ pub struct GraphOperator {
     /// time instead, preserving `?g`-not-in-scope semantics for FILTER-only /
     /// OPTIONAL / UNION references (W3C graph-variable-scope).
     seed_graph_var: bool,
+    /// Parent columns the block binds only in some solutions (under OPTIONAL,
+    /// UNDEF, one UNION branch...). Seeding them would change what the block
+    /// matches, so they are left out of the seed and joined afterwards.
+    reconcile_vars: Vec<VarId>,
     /// Pooled graphs that can produce a solution when `?g` is unbound, from
     /// one probe of the pooled tree per open (see `probe_pooled_graphs`).
     /// Outer `None`: not probed yet; inner `None`: no pruning possible.
@@ -148,6 +154,130 @@ pub struct GraphOperator {
     primed_hits: Option<Option<rustc_hash::FxHashSet<GraphId>>>,
     /// The inner subplan being read, streaming its output batch by batch.
     stream: Option<InnerStream>,
+}
+
+/// Variables `patterns` binds in every solution: `self_produced_vars`, plus
+/// UNDEF-free VALUES, UNION variables bound by all branches, and nested GRAPH
+/// and non-SILENT SERVICE bodies. A variable an earlier OPTIONAL or MINUS reads
+/// before anything here binds it does not count.
+fn certain_vars(patterns: &[Pattern]) -> HashSet<VarId> {
+    let mut certain = HashSet::new();
+    let mut read_early: HashSet<VarId> = HashSet::new();
+    for p in patterns {
+        let bound = match p {
+            Pattern::Optional(inner) | Pattern::Minus(inner) => {
+                for v in inner.iter().flat_map(Pattern::referenced_vars) {
+                    if !certain.contains(&v) {
+                        read_early.insert(v);
+                    }
+                }
+                continue;
+            }
+            Pattern::Values { vars, rows } => vars
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    rows.iter()
+                        .all(|r| !matches!(r[*i], Binding::Unbound | Binding::Poisoned))
+                })
+                .map(|(_, v)| *v)
+                .collect(),
+            Pattern::Union(branches) => branches
+                .iter()
+                .map(|b| certain_vars(b))
+                .reduce(|mut all, branch| {
+                    all.retain(|v| branch.contains(v));
+                    all
+                })
+                .unwrap_or_default(),
+            Pattern::Graph { patterns, .. } | Pattern::DefaultGraphSource { patterns } => {
+                certain_vars(patterns)
+            }
+            // A SILENT service that fails binds nothing.
+            Pattern::Service(sp) if !sp.silent => certain_vars(&sp.patterns),
+            Pattern::TermComponents(tc) => tc.produced_vars().into_iter().collect(),
+            Pattern::EdgeAnnotation {
+                edge,
+                annotation,
+                body,
+                term,
+            } => {
+                let mut bound = certain_vars(body);
+                bound.extend(edge.produced_vars());
+                if let Ref::Var(v) = annotation {
+                    bound.insert(*v);
+                }
+                bound.insert(*term);
+                bound
+            }
+            // A search binds its hit in every row; scores, distances and
+            // locations are left out.
+            Pattern::IndexSearch(isp) => HashSet::from([isp.id_var]),
+            Pattern::VectorSearch(vsp) => HashSet::from([vsp.id_var]),
+            Pattern::GeoSearch(gsp) => HashSet::from([gsp.subject_var]),
+            Pattern::S2Search(s2p) => HashSet::from([s2p.subject_var]),
+            _ => crate::subquery::self_produced_vars(std::slice::from_ref(p)),
+        };
+        certain.extend(bound.into_iter().filter(|v| !read_early.contains(v)));
+    }
+    certain
+}
+
+/// Variables that name a `GRAPH` or `SERVICE` scope anywhere in `patterns`,
+/// SERVICE bodies included (the pattern walk stops at them).
+fn collect_scope_name_vars(patterns: &[Pattern], out: &mut HashSet<VarId>) {
+    crate::ir::walk::for_each_pattern_in(patterns, &mut |p| match p {
+        Pattern::Graph {
+            name: GraphName::Var(v),
+            ..
+        } => {
+            out.insert(*v);
+        }
+        Pattern::Service(sp) => {
+            if let ServiceEndpoint::Var(v) = &sp.endpoint {
+                out.insert(*v);
+            }
+            collect_scope_name_vars(&sp.patterns, out);
+        }
+        _ => {}
+    });
+}
+
+/// Columns of `parent` that a scope over `patterns` binds only in some
+/// solutions: they stay out of its seed and are joined afterwards (see
+/// `join_value`). `scope_var`, the variable naming the scope, stays seeded.
+pub(crate) fn vars_to_reconcile(
+    parent: &[VarId],
+    patterns: &[Pattern],
+    scope_var: Option<VarId>,
+) -> Vec<VarId> {
+    let produced = crate::ir::pattern::produced_vars_of(patterns);
+    let certain = certain_vars(patterns);
+    // A nested `GRAPH ?h` or `SERVICE ?ep` needs the outer value: unseeded,
+    // it would range over every named graph or ledger.
+    let mut names_nested_scope: HashSet<VarId> = HashSet::new();
+    collect_scope_name_vars(patterns, &mut names_nested_scope);
+    parent
+        .iter()
+        .copied()
+        .filter(|v| {
+            produced.contains(v)
+                && !certain.contains(v)
+                && !names_nested_scope.contains(v)
+                && Some(*v) != scope_var
+        })
+        .collect()
+}
+
+/// The id for the row-number column that ties a batched block's solutions to
+/// their parent row: the highest one `schema` does not hold, since a block
+/// nested in another already carries the outer block's.
+fn parent_row_var(schema: &[VarId]) -> VarId {
+    (0..=u16::MAX)
+        .rev()
+        .map(VarId)
+        .find(|v| !schema.contains(v))
+        .expect("a schema cannot hold every VarId")
 }
 
 /// One queued inner execution: a parent row's subplan in one graph.
@@ -177,6 +307,9 @@ struct InnerStream {
     /// The parent row each output row starts with (the per-row path). `None`
     /// for the batched path, whose inner output carries the parent columns.
     parent_row: Option<Vec<Binding>>,
+    /// Batched run that must reconcile: the parent batch, and the column of
+    /// the block's solutions that holds each one's row in it.
+    parents: Option<(Batch, VarId)>,
     /// The graph variable and the name it binds, `graph_iri` as the outer
     /// context binds an IRI (per-row path, `GRAPH ?g`).
     bind_graph: Option<(VarId, Binding)>,
@@ -243,7 +376,14 @@ impl GraphOperator {
             GraphName::Iri(_) => false,
         };
 
+        let graph_var = match &graph_name {
+            GraphName::Var(v) => Some(*v),
+            GraphName::Iri(_) => None,
+        };
+        let reconcile_vars = vars_to_reconcile(child.schema(), &inner_patterns, graph_var);
+
         Self {
+            reconcile_vars,
             child,
             graph_name,
             inner_patterns,
@@ -555,26 +695,29 @@ impl GraphOperator {
             .expect("row_idx must be valid for batch")
             .to_vec();
         crossing.enter(&mut row)?;
-        let seed = match &bind_graph {
-            Some((var, name)) if self.seed_graph_var && !parent_batch.schema().contains(var) => {
-                let mut schema_vec = parent_batch.schema().to_vec();
-                schema_vec.push(*var);
-                row.push(name.clone());
-                if stamp_ledger_id.is_some() {
-                    row = crate::dataset_operator::stamp_seed_row(row, ctx);
-                }
-                SeedOperator::from_row(Arc::from(schema_vec.into_boxed_slice()), row)
-            }
+        if stamp_ledger_id.is_some() {
             // Across a ledger boundary the parent's raw `Sid`s are stamped in
             // the requester's ledger before seeding (see `stamp_seed_row`).
-            _ if stamp_ledger_id.is_some() => SeedOperator::from_row(
-                Arc::from(parent_batch.schema().to_vec().into_boxed_slice()),
-                crate::dataset_operator::stamp_seed_row(row, ctx),
-            ),
-            _ => SeedOperator::from_row(
-                Arc::from(parent_batch.schema().to_vec().into_boxed_slice()),
-                row,
-            ),
+            row = crate::dataset_operator::stamp_seed_row(row, ctx);
+        }
+        let (mut schema_vec, mut row): (Vec<VarId>, Vec<Binding>) = parent_batch
+            .schema()
+            .iter()
+            .copied()
+            .zip(row)
+            .filter(|(var, _)| !self.reconcile_vars.contains(var))
+            .unzip();
+        let seed = match &bind_graph {
+            Some((var, name)) if self.seed_graph_var && !parent_batch.schema().contains(var) => {
+                schema_vec.push(*var);
+                let mut name = vec![name.clone()];
+                if stamp_ledger_id.is_some() {
+                    name = crate::dataset_operator::stamp_seed_row(name, ctx);
+                }
+                row.append(&mut name);
+                SeedOperator::from_row(Arc::from(schema_vec.into_boxed_slice()), row)
+            }
+            _ => SeedOperator::from_row(Arc::from(schema_vec.into_boxed_slice()), row),
         };
         let mut inner = crate::analyze::adopt(
             build_where_operators_seeded(
@@ -587,11 +730,14 @@ impl GraphOperator {
             0,
         );
 
-        if let Some(budget) = self.row_budget {
-            inner.set_row_budget(budget);
-        }
-        if let Some((ordering, k)) = &self.topk {
-            inner.set_topk(ordering, *k);
+        // A reconciling merge drops rows, so a bounded block could under-read.
+        if self.reconcile_vars.is_empty() {
+            if let Some(budget) = self.row_budget {
+                inner.set_row_budget(budget);
+            }
+            if let Some((ordering, k)) = &self.topk {
+                inner.set_topk(ordering, *k);
+            }
         }
         // Rebuild-boundary memory accounting (D1): this correlated inner subplan is
         // rebuilt per parent row and is dropped when it is exhausted, so what it
@@ -619,6 +765,7 @@ impl GraphOperator {
             arm_scan_provenance: stamp_ledger_id.is_some(),
             stamp_ledger_id,
             parent_row: Some(parent_row),
+            parents: None,
             bind_graph,
             crossing,
             charged,
@@ -683,7 +830,29 @@ impl GraphOperator {
         // cannot decode what the outer context binds (an outer union of
         // graphs over a store the source scope does not read).
         let crossing = crate::object_binding::ScopeCrossing::between(ctx, &graph_ctx);
-        let seed = BatchSeedOperator::from_batch(crossing.enter_batch(parent_batch)?);
+        let mut seed_batch = crossing.enter_batch(parent_batch)?;
+        let parents = if self.reconcile_vars.is_empty() {
+            None
+        } else {
+            let (schema, columns, len) = seed_batch.into_parts();
+            let (mut schema, mut columns): (Vec<VarId>, Vec<Vec<Binding>>) = schema
+                .iter()
+                .copied()
+                .zip(columns)
+                .filter(|(var, _)| !self.reconcile_vars.contains(var))
+                .unzip();
+            let datatype = fluree_db_core::Sid::new(2, "long");
+            let row_var = parent_row_var(&schema);
+            schema.push(row_var);
+            columns.push(
+                (0..len)
+                    .map(|i| Binding::lit(FlakeValue::Long(i as i64), datatype.clone()))
+                    .collect(),
+            );
+            seed_batch = Batch::new(Arc::from(schema.into_boxed_slice()), columns)?;
+            Some((parent_batch.clone(), row_var))
+        };
+        let seed = BatchSeedOperator::from_batch(seed_batch);
         let mut inner = crate::analyze::adopt(
             build_where_operators_seeded(
                 Some(Box::new(seed)),
@@ -698,11 +867,14 @@ impl GraphOperator {
         // instead of streaming the whole table out. Correctness
         // is bounded by the outer LIMIT; a per-parent-batch budget can over-read
         // across parent batches but never under-reads.
-        if let Some(budget) = self.row_budget {
-            inner.set_row_budget(budget);
-        }
-        if let Some((ordering, k)) = &self.topk {
-            inner.set_topk(ordering, *k);
+        // A reconciling merge drops rows, so a bounded block could under-read.
+        if self.reconcile_vars.is_empty() {
+            if let Some(budget) = self.row_budget {
+                inner.set_row_budget(budget);
+            }
+            if let Some((ordering, k)) = &self.topk {
+                inner.set_topk(ordering, *k);
+            }
         }
         // Rebuild-boundary memory accounting (D1): this correlated inner subplan is
         // rebuilt per parent batch and is dropped when it is exhausted, so what it
@@ -718,6 +890,7 @@ impl GraphOperator {
             stamp_ledger_id,
             arm_scan_provenance: false,
             parent_row: None,
+            parents,
             bind_graph: None,
             crossing,
             charged,
@@ -766,6 +939,55 @@ impl GraphOperator {
             // Only the columns this scope binds leave through the crossing; the
             // parent columns keep the outer graph's handles.
             let crossing = &st.crossing;
+            if let Some((parents, row_var)) = &st.parents {
+                let owners = batch
+                    .column(*row_var)
+                    .expect("the seeded row number survives the block")
+                    .iter()
+                    .map(|b| match b {
+                        Binding::Lit {
+                            val: FlakeValue::Long(i),
+                            ..
+                        } => *i as usize,
+                        other => unreachable!("parent row number, got {other:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                let mut columns = Vec::with_capacity(self.schema.len());
+                for (i, var) in self.schema.iter().enumerate() {
+                    let reconciled = self.reconcile_vars.contains(var);
+                    columns.push(match batch.column(*var) {
+                        Some(col) if i >= parent_len || reconciled => {
+                            crossing.leave_column(col, None)?
+                        }
+                        // As in `leave_batch`: the inner column carries the
+                        // seeded value, or what the block bound over an UNDEF.
+                        Some(col) => col.to_vec(),
+                        None if i < parent_len => owners
+                            .iter()
+                            .map(|&r| parents.get(r, *var).cloned().unwrap_or(Binding::Unbound))
+                            .collect(),
+                        None => vec![Binding::Unbound; batch.len()],
+                    });
+                }
+                let mut keep = vec![true; batch.len()];
+                for var in &self.reconcile_vars {
+                    let i = self.schema.iter().position(|v| v == var);
+                    let column = &mut columns[i.expect("a parent column")];
+                    for (row, value) in column.iter_mut().enumerate() {
+                        let parent = parents.get(owners[row], *var);
+                        keep[row] &= join_value(value, parent, ctx)?;
+                    }
+                }
+                let kept = keep.iter().filter(|k| **k).count();
+                if kept == 0 {
+                    continue;
+                }
+                for column in &mut columns {
+                    let mut mask = keep.iter();
+                    column.retain(|_| *mask.next().expect("one flag per row"));
+                }
+                return Ok(Some(Batch::new(self.schema.clone(), columns)?));
+            }
             let out = match &st.parent_row {
                 // Batched: the inner output already carries the parent columns
                 // (threaded through the multi-row seed) plus the new vars.
@@ -814,6 +1036,27 @@ impl GraphOperator {
                             kept.push(row);
                         }
                     }
+                    // The parent columns left out of the seed join here.
+                    let mut reconciled = Vec::new();
+                    for (i, var) in self.schema.iter().take(parent_len).enumerate() {
+                        if !self.reconcile_vars.contains(var) {
+                            continue;
+                        }
+                        let values = match batch.column(*var) {
+                            Some(col) => crossing.leave_column(col, None)?,
+                            None => vec![Binding::Unbound; batch.len()],
+                        };
+                        reconciled.push((i, values));
+                    }
+                    for (i, values) in &mut reconciled {
+                        let mut joined = Vec::with_capacity(kept.len());
+                        for &row in &kept {
+                            if join_value(&mut values[row], Some(&parent_row[*i]), ctx)? {
+                                joined.push(row);
+                            }
+                        }
+                        kept = joined;
+                    }
                     if kept.is_empty() {
                         continue;
                     }
@@ -825,24 +1068,32 @@ impl GraphOperator {
                         .iter()
                         .enumerate()
                         .map(|(i, var)| {
-                            Ok(if i < parent_len {
-                                // Copy the parent binding into every row.
-                                vec![parent_row[i].clone(); kept.len()]
-                            } else if let Some((_, name)) =
-                                st.bind_graph.as_ref().filter(|(gvar, _)| gvar == var)
-                            {
-                                // Bind ?g to the graph name as an IRI term (SPARQL
-                                // requires an IRI, not a string literal). The inner
-                                // subplan was seeded with the same value, so this is
-                                // consistent with — not an overwrite of — any inner
-                                // occurrence of the variable.
-                                vec![name.clone(); kept.len()]
-                            } else {
-                                match batch.column(*var) {
-                                    Some(col) => crossing.leave_column(col, Some(&kept))?,
-                                    None => vec![Binding::Unbound; kept.len()],
-                                }
-                            })
+                            Ok(
+                                if let Some((_, values)) =
+                                    reconciled.iter().find(|(col, _)| *col == i)
+                                {
+                                    kept.iter().map(|&row| values[row].clone()).collect()
+                                } else if i < parent_len && !parent_row[i].is_unbound_or_poisoned()
+                                {
+                                    // Copy the parent binding into every row. One the
+                                    // parent leaves unbound is the block's to bind.
+                                    vec![parent_row[i].clone(); kept.len()]
+                                } else if let Some((_, name)) =
+                                    st.bind_graph.as_ref().filter(|(gvar, _)| gvar == var)
+                                {
+                                    // Bind ?g to the graph name as an IRI term (SPARQL
+                                    // requires an IRI, not a string literal). The inner
+                                    // subplan was seeded with the same value, so this is
+                                    // consistent with — not an overwrite of — any inner
+                                    // occurrence of the variable.
+                                    vec![name.clone(); kept.len()]
+                                } else {
+                                    match batch.column(*var) {
+                                        Some(col) => crossing.leave_column(col, Some(&kept))?,
+                                        None => vec![Binding::Unbound; kept.len()],
+                                    }
+                                },
+                            )
                         })
                         .collect::<Result<Vec<Vec<Binding>>>>()?;
                     Batch::new(self.schema.clone(), columns)?
@@ -851,6 +1102,30 @@ impl GraphOperator {
             return Ok(Some(out));
         }
     }
+}
+
+/// Joins a block's `value` with the `parent`'s for the same variable: `false`
+/// when both are bound to different terms, otherwise `value` ends up holding
+/// whichever side is bound.
+pub(crate) fn join_value(
+    value: &mut Binding,
+    parent: Option<&Binding>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<bool> {
+    let Some(parent) = parent else {
+        return Ok(true);
+    };
+    if matches!(parent, Binding::Unbound | Binding::Poisoned) {
+        return Ok(true);
+    }
+    if !matches!(value, Binding::Unbound | Binding::Poisoned)
+        && value != parent
+        && term_key(value, ctx)? != term_key(parent, ctx)?
+    {
+        return Ok(false);
+    }
+    *value = parent.clone();
+    Ok(true)
 }
 
 /// The required triple pattern of a GRAPH block that best narrows a probe:
@@ -1188,6 +1463,77 @@ mod tests {
         }
 
         fn close(&mut self) {}
+    }
+
+    #[test]
+    fn certain_vars_counts_patterns_that_always_bind() {
+        use crate::ir::adapters::{
+            GeoSearchCenter, GeoSearchPattern, IndexSearchPattern, IndexSearchTarget, S2QueryGeom,
+            S2SearchPattern, VectorSearchPattern, VectorSearchTarget,
+        };
+        use crate::ir::term_components::{Component, TermComponentsPattern};
+
+        let triple = |s: u16, o: u16| {
+            TriplePattern::new(
+                Ref::Var(VarId(s)),
+                Ref::Sid(Sid::new(100, "p")),
+                Term::Var(VarId(o)),
+            )
+        };
+        let certain = |p: Pattern| {
+            let mut vars: Vec<u16> = certain_vars(&[p]).into_iter().map(|v| v.0).collect();
+            vars.sort_unstable();
+            vars
+        };
+
+        let components = Pattern::TermComponents(TermComponentsPattern {
+            term: VarId(0),
+            subject: Component::Var(VarId(1)),
+            predicate: Component::Var(VarId(2)),
+            object: Component::Var(VarId(3)),
+        });
+        assert_eq!(certain(components), [0, 1, 2, 3]);
+
+        let annotation = Pattern::EdgeAnnotation {
+            edge: triple(0, 1),
+            annotation: Ref::Var(VarId(2)),
+            term: VarId(3),
+            body: vec![
+                Pattern::Triple(triple(2, 4)),
+                Pattern::Optional(vec![Pattern::Triple(triple(2, 5))]),
+            ],
+        };
+        assert_eq!(certain(annotation), [0, 1, 2, 3, 4]);
+
+        let default_source = Pattern::DefaultGraphSource {
+            patterns: vec![Pattern::Triple(triple(0, 1))],
+        };
+        assert_eq!(certain(default_source), [0, 1]);
+
+        let index = Pattern::IndexSearch(IndexSearchPattern::new(
+            "s:main",
+            IndexSearchTarget::Const("q".to_string()),
+            VarId(0),
+        ));
+        assert_eq!(certain(index), [0]);
+        let vector = Pattern::VectorSearch(VectorSearchPattern::new(
+            "s:main",
+            VectorSearchTarget::Const(vec![1.0]),
+            VarId(1),
+        ));
+        assert_eq!(certain(vector), [1]);
+        let geo = Pattern::GeoSearch(GeoSearchPattern::new(
+            Sid::new(100, "loc"),
+            GeoSearchCenter::Const { lat: 0.0, lng: 0.0 },
+            1.0,
+            VarId(2),
+        ));
+        assert_eq!(certain(geo), [2]);
+        let s2 = Pattern::S2Search(S2SearchPattern::within(
+            VarId(3),
+            S2QueryGeom::Wkt("POINT(0 0)".to_string()),
+        ));
+        assert_eq!(certain(s2), [3]);
     }
 
     #[test]
