@@ -2401,3 +2401,53 @@ async fn bind_into_a_bound_variable_compares_indexed_decimals_by_value() {
         json!([["ex:acct", "ex:floor"]])
     );
 }
+
+/// An event on a day, and that day's own node, whose IRI holds the day as is.
+async fn seed_day(fluree: &MemoryFluree, ledger_id: &str) -> MemoryLedger {
+    let ledger0 = genesis_ledger(fluree, ledger_id).await;
+    let tx = json!({
+        "@context": ctx(),
+        "@graph": [
+            { "@id": "ex:event", "ex:on": "2026-12-21" },
+            { "@id": "http://example.org/ns/day/2026-12-21", "ex:label": "Monday" }
+        ]
+    });
+    fluree.insert(ledger0, &tx).await.expect("insert").ledger
+}
+
+// ENCODE_FOR_URI keeps the RFC 3986 unreserved characters (§17.4.3.11), so an
+// IRI built with it reaches the stored node.
+#[tokio::test]
+async fn sparql_encode_for_uri_builds_the_stored_iri() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_day(&fluree, "exprsem/encode:sparql").await;
+    let rows = sparql_rows(
+        &fluree,
+        &ledger,
+        r#"PREFIX ex: <http://example.org/ns/>
+           SELECT ?label WHERE {
+             ex:event ex:on ?d .
+             BIND(IRI(CONCAT("http://example.org/ns/day/", ENCODE_FOR_URI(?d))) AS ?day)
+             ?day ex:label ?label
+           }"#,
+    )
+    .await;
+    assert_eq!(rows, json!([["Monday"]]));
+}
+
+#[tokio::test]
+async fn jsonld_encode_for_uri_builds_the_stored_iri() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_day(&fluree, "exprsem/encode:jsonld").await;
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?label"],
+        "where": [
+            { "@id": "ex:event", "ex:on": "?d" },
+            ["bind", "?day", ["expr",
+                ["iri", ["concat", "http://example.org/ns/day/", ["encodeForUri", "?d"]]]]],
+            { "@id": "?day", "ex:label": "?label" }
+        ]
+    });
+    assert_eq!(jsonld_rows(&fluree, &ledger, &q).await, json!([["Monday"]]));
+}
