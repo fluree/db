@@ -1,3 +1,5 @@
+#[path = "concurrent_first_queries.rs"]
+mod concurrent_first_queries;
 #[path = "cypher_http_integration.rs"]
 mod cypher_http_integration;
 #[cfg(feature = "delta")]
