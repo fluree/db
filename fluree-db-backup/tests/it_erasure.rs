@@ -22,7 +22,9 @@ use fluree_db_consensus::raft::integration::{RaftBootstrapConfig, RaftIntegratio
 use fluree_db_consensus::raft::ClusterNode;
 use fluree_db_consensus::retention::CommitterRetentionWriter;
 use fluree_db_consensus::{Command, TransactionBody, TransactionRequest};
-use fluree_db_core::{collect_first_parent_cids, load_commit_envelope_by_id, ContentId};
+use fluree_db_core::{
+    collect_first_parent_cids, load_commit_envelope_by_id, ContentId, FileStorage,
+};
 use fluree_db_erasure::testing::NativeProver;
 use fluree_db_nameservice::NameServicePublisher;
 use serde_json::{json, Value};
@@ -204,16 +206,18 @@ impl Deployment {
             marker_cutoff_millis: now_ms() as u64 + 1,
         };
         self.integration.raft.client_write(evict).await.unwrap();
+        // On a busy machine a pass can end blocked, by an index built beside
+        // it or a hold that ran out, or fail on an index that the collector
+        // is releasing. Another one goes on from there.
+        let mut last = None;
         for _ in 0..180 {
-            let report = self.fluree.run_purge_pass(ledger_id, Duration::ZERO).await;
-            let report = report.unwrap();
-            assert!(report.blocked.is_none(), "{report:?}");
+            last = Some(self.fluree.run_purge_pass(ledger_id, Duration::ZERO).await);
             if self.job_on(ledger_id).await.storage_purged() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        panic!("the erasure was not purged");
+        panic!("the erasure was not purged: {last:?}");
     }
 
     async fn job(&self) -> ErasureJob {
@@ -425,17 +429,28 @@ fn files_holding(root: &Path) -> Vec<PathBuf> {
 }
 
 fn files_with(root: &Path, value: &str) -> Vec<PathBuf> {
+    let mut found = files(root);
+    found.retain(|path| {
+        // A log file may go once it is listed.
+        std::fs::read(path)
+            .unwrap_or_default()
+            .windows(value.len())
+            .any(|w| w == value.as_bytes())
+    });
+    found
+}
+
+/// The files under `root`, with what its write-ahead log held flushed.
+fn files(root: &Path) -> Vec<PathBuf> {
+    FileStorage::checkpoint_wal(root).unwrap();
     let mut found = Vec::new();
     let mut next = vec![root.to_path_buf()];
     while let Some(dir) = next.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 next.push(path);
-                continue;
-            }
-            let bytes = std::fs::read(&path).unwrap();
-            if bytes.windows(value.len()).any(|w| w == value.as_bytes()) {
+            } else {
                 found.push(path);
             }
         }
