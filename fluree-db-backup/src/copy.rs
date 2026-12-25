@@ -34,8 +34,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
-use crate::missing::{Gap, Gaps, Unlisted};
-use crate::plan::{BranchPlan, GraphSourcePlan, RetentionRoots};
+use crate::erasures::Erasures;
+use crate::missing::{self, Gap, Gaps, MissingTransaction, Unlisted};
+use crate::plan::{BranchPlan, GraphSourcePlan, Plan, RetentionRoots};
 use crate::progress::Recorder;
 use crate::provider::Within;
 use crate::store::{key_of, Area, StoreError};
@@ -51,12 +52,15 @@ const INDEX_TRANSFERS: usize = 16;
 /// MiB of objects of a listed size held at once.
 const MEMORY_MIB: u32 = 512;
 
-/// Listings of a journal checkpoint retried when an object listed is
-/// compacted away before it is read.
-const JOURNAL_LISTINGS: usize = 4;
-
-/// The magic an object encrypted by the store starts with.
-const ENVELOPE_MAGIC: &[u8] = b"FLU\0";
+/// Why `bytes`, read at `key`, are not the object named `name`.
+fn not_the_object(key: &str, name: &str, bytes: &[u8]) -> CopyError {
+    if bytes.starts_with(fluree_db_crypto::MAGIC) {
+        return CopyError::Fatal(Error::Unsupported(format!(
+            "{key} is encrypted, and its store was opened without a key"
+        )));
+    }
+    CopyError::Missing(format!("{key} does not hold {name}"))
+}
 
 #[derive(Debug)]
 pub(crate) enum CopyError {
@@ -70,7 +74,11 @@ pub(crate) enum CopyError {
 
 impl From<StoreError> for CopyError {
     fn from(e: StoreError) -> Self {
-        Self::Fatal(Error::Store(e))
+        if e.damaged {
+            Self::Missing(e.to_string())
+        } else {
+            Self::Fatal(e.into())
+        }
     }
 }
 
@@ -105,7 +113,7 @@ impl CopyStats {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CopyCounts {
     /// Commits read from the source.
@@ -176,6 +184,24 @@ pub(crate) enum IndexOutcome {
 
 type Keys = Arc<HashSet<String>>;
 
+/// Room for the objects of a listed size held at once.
+pub(crate) struct Memory(Semaphore);
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self(Semaphore::new(MEMORY_MIB as usize))
+    }
+}
+
+impl Memory {
+    /// Room for an object of `size` bytes. One larger than all the room
+    /// waits for all of it.
+    pub async fn room(&self, size: u64) -> SemaphorePermit<'_> {
+        let mib = size.div_ceil(1024 * 1024).clamp(1, u64::from(MEMORY_MIB));
+        self.0.acquire_many(mib as u32).await.expect("never closed")
+    }
+}
+
 pub(crate) struct Copier<'a> {
     pub src: Area,
     pub dst: Area,
@@ -187,12 +213,14 @@ pub(crate) struct Copier<'a> {
     /// Whether the destination may hold commits the checkpoint does not
     /// reach.
     pub strays: bool,
+    /// What is read as its replacement, and never copied.
+    pub erasures: Erasures,
     pub within: Within,
     /// Transactions listed as missing: their commits are written without.
     pub missing: Mutex<Gaps>,
     commit_seals: Mutex<HashMap<String, Arc<OnceCell<Keys>>>>,
     transfers: Semaphore,
-    memory: Semaphore,
+    memory: Memory,
     pub stats: CopyStats,
 }
 
@@ -229,11 +257,12 @@ impl<'a> Copier<'a> {
             recorder,
             deadline: None,
             strays: false,
+            erasures: Erasures::default(),
             within: Within::default(),
             missing: Mutex::default(),
             commit_seals: Mutex::new(HashMap::new()),
             transfers: Semaphore::new(TRANSFERS),
-            memory: Semaphore::new(MEMORY_MIB as usize),
+            memory: Memory::default(),
         }
     }
 
@@ -249,26 +278,15 @@ impl<'a> Copier<'a> {
         self.transfers.acquire().await.expect("never closed")
     }
 
-    /// Room for an object of `size` bytes. One larger than all the room
-    /// waits for all of it.
     pub async fn memory(&self, size: u64) -> SemaphorePermit<'_> {
-        let mib = size.div_ceil(1024 * 1024).clamp(1, u64::from(MEMORY_MIB));
-        self.memory
-            .acquire_many(mib as u32)
-            .await
-            .expect("never closed")
+        self.memory.room(size).await
     }
 
     pub fn check(&self, id: &ContentId, key: &str, bytes: &[u8]) -> CopyResult<()> {
         if matches(id, bytes) {
             return Ok(());
         }
-        if bytes.starts_with(ENVELOPE_MAGIC) {
-            return Err(CopyError::Fatal(Error::Unsupported(format!(
-                "{key} is encrypted by the store; backups of encrypted stores are not supported yet"
-            ))));
-        }
-        Err(CopyError::Missing(format!("{key} does not hold {id}")))
+        Err(not_the_object(key, &id.to_string(), bytes))
     }
 
     pub fn known_kind(id: &ContentId) -> CopyResult<()> {
@@ -404,6 +422,11 @@ impl<'a> Copier<'a> {
         let (key, bytes) = self.read(id, chain).await?;
         self.write(&key, &bytes).await?;
         Ok(key)
+    }
+
+    /// The transactions listed as missing for `plan`'s branches.
+    pub fn missing_of(&self, plan: &Plan) -> Vec<MissingTransaction> {
+        missing::of(plan, &self.missing.lock().unwrap())
     }
 
     /// Those of `commits` whose transactions the source still does not
@@ -668,13 +691,20 @@ impl<'a> Copier<'a> {
         Ok(IndexOutcome::Covered { seal: vec![key] })
     }
 
-    /// Copy the configs and retention objects a branch names.
-    pub async fn copy_settings(&self, branch: &BranchPlan) -> CopyResult<()> {
+    /// Copy the configs and retention objects a branch names, its expiry
+    /// schedule among them only if `schedule`.
+    pub async fn copy_settings(&self, branch: &BranchPlan, schedule: bool) -> CopyResult<()> {
         for config in &branch.configs {
             self.ensure(config, &branch.chain).await?;
         }
         match &branch.retention {
-            Some(retention) => self.copy_retention(retention, &branch.chain).await,
+            Some(retention) => {
+                self.copy_retention(retention, &branch.chain, schedule)
+                    .await?;
+                self.erasures
+                    .copy_proved(&self.src, &self.dst, retention)
+                    .await
+            }
             None => Ok(()),
         }
     }
@@ -697,6 +727,7 @@ impl<'a> Copier<'a> {
         &self,
         roots: &RetentionRoots,
         chain: &[StorageNamespace],
+        schedule: bool,
     ) -> CopyResult<()> {
         for hash in &roots.chunks {
             self.copy_named(&fluree_db_api::retention::registry::chunk_key(hash), hash)
@@ -705,11 +736,8 @@ impl<'a> Copier<'a> {
                     CopyError::Missing(format!("retention chunk {hash} is not in the store"))
                 })?;
         }
-        if let Some(schedule) = &roots.schedule {
+        if let Some(schedule) = roots.schedule.as_ref().filter(|_| schedule) {
             self.ensure(schedule, chain).await?;
-        }
-        if let Some(lineage) = &roots.lineage {
-            self.copy_journal(lineage).await?;
         }
         Ok(())
     }
@@ -727,41 +755,10 @@ impl<'a> Copier<'a> {
         };
         self.stats.objects_read.fetch_add(1, Ordering::Relaxed);
         if sha256_hex(&bytes) != hash {
-            if bytes.starts_with(ENVELOPE_MAGIC) {
-                return Err(CopyError::Fatal(Error::Unsupported(format!(
-                    "{key} is encrypted by the store; backups of encrypted stores are not supported yet"
-                ))));
-            }
-            return Err(CopyError::Missing(format!(
-                "{key} does not hold what its name says"
-            )));
+            return Err(not_the_object(key, "what its name says", &bytes));
         }
         self.write(key, &bytes).await?;
         Ok(Some(()))
-    }
-
-    /// Copy a lineage's removal-journal checkpoint: every object listed
-    /// under it. Objects are compacted away as others replace them, so a
-    /// listing whose object is gone is taken again.
-    pub async fn copy_journal(&self, lineage: &ContentId) -> CopyResult<()> {
-        let prefix = fluree_db_api::retention::journal_key_prefix(lineage);
-        'listing: for _ in 0..JOURNAL_LISTINGS {
-            for key in self.src.list(&prefix).await? {
-                let Some(hash) = key
-                    .strip_prefix(&prefix)
-                    .and_then(|name| name.strip_suffix(".json"))
-                else {
-                    continue;
-                };
-                if self.copy_named(&key, hash).await?.is_none() {
-                    continue 'listing;
-                }
-            }
-            return Ok(());
-        }
-        Err(CopyError::Missing(format!(
-            "the removal journal {prefix} kept changing while it was copied"
-        )))
     }
 }
 

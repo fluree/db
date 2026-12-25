@@ -355,11 +355,15 @@ The one hazard is a file that goes away before the run copies it: an index file 
 
    List every member: whichever one leads answers. Pass `--admin-token` (or set `FLUREE_ADMIN_TOKEN`) when the nodes run with `--admin-auth-mode`.
 
+   If the cluster's storage is encrypted, give the repository a key too: set `FLUREE_BACKUP_KEY` before `init` and for every later command. See [Encryption](../cli/backup.md#encryption).
+
    If the job runner cuts jobs off after a while, add `--time-limit`: the run stops in time and the next one continues it. See [Limiting how long a run takes](../cli/backup.md#limiting-how-long-a-run-takes).
 
 3. Check the run's report. A branch whose index could not be copied is restored without one, and items held outside the store are listed for you to copy separately.
 
 `fluree backup list --repo ...` shows the checkpoints a restore can choose from.
+
+On a cluster that takes [permanent erasures](../transactions/permanent-erasure.md#on-a-cluster), each run also brings the repository's erasures up to date and deletes erased data from its checkpoints. An erasure made after the last run is lost if the cluster is. To shorten that window, run `fluree backup sync-erasures` between backups. See [Permanent erasures and removals](../cli/backup.md#permanent-erasures-and-removals).
 
 ### Restoring into a new cluster
 
@@ -462,13 +466,13 @@ Returns JSON:
 
 ### `GET /cluster/checkpoint`
 
-Against the leader. Returns the cluster's nameservice state as a checkpoint file (JSON): every ledger and branch with its commit and index heads, name bindings, configuration, graph sources, dropped ledgers and idempotency answers. Queued transactions, membership and per-node progress are left out. The leader first confirms with a quorum that it still leads and has applied everything committed, so the checkpoint holds every write acknowledged before the request. The file's `source` names the log entry it was taken at.
+Against the leader. Returns the cluster's nameservice state as a checkpoint file (JSON): every ledger and branch with its commit and index heads, name bindings, configuration, graph sources, dropped ledgers, idempotency answers and permanent erasures. Queued transactions, membership and per-node progress are left out. The leader first confirms with a quorum that it still leads and has applied everything committed, so the checkpoint holds every write acknowledged before the request. The file's `source` names the log entry it was taken at.
 
 ```bash
 curl -o checkpoint.json http://node-1-private:9090/cluster/checkpoint
 ```
 
-`421 Misdirected Request` from a member that does not lead (the body names the leader). `409 Conflict` while permanent erasure has reached any branch, which checkpoints do not carry yet, or while a restore is staged.
+`421 Misdirected Request` from a member that does not lead (the body names the leader). `409 Conflict` while a restore is staged.
 
 A checkpoint names objects in the shared store; it does not contain them. On its own it is not a backup.
 

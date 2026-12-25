@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use fluree_db_api::{ConflictStrategy, Fluree, FlureeBuilder, ReindexOptions};
 use fluree_db_consensus::raft::checkpoint::{
-    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, CHECKPOINT_FORMAT, RESTORE_MARKER_KEY,
+    checkpoint_digest, NameServiceCheckpoint, RestoreAbort, RESTORE_MARKER_KEY,
 };
 use fluree_db_consensus::raft::state_machine::{
     CheckpointData, CheckpointSource, IndexState, LedgerRecord, NameServiceState, RefEntry, RefKey,
@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod cost;
+mod encryption;
 mod faults;
 mod mappings;
 mod missing;
@@ -208,11 +209,10 @@ async fn checkpoint_ids(dir: &Path, fluree: &Fluree, index: u64, ids: &[String])
             },
         );
     }
-    NameServiceCheckpoint {
-        format: CHECKPOINT_FORMAT,
-        source: CheckpointSource { term: 1, index },
-        data: CheckpointData::capture(state).unwrap(),
-    }
+    NameServiceCheckpoint::new(
+        CheckpointSource { term: 1, index },
+        CheckpointData::capture(state).unwrap(),
+    )
     .to_json()
 }
 
@@ -576,10 +576,7 @@ impl Failing {
 }
 
 fn gone_away(key: &str) -> crate::store::StoreError {
-    crate::store::StoreError {
-        key: key.to_string(),
-        message: "the store went away".to_string(),
-    }
+    crate::store::StoreError::new(key, "the store went away")
 }
 
 #[async_trait]

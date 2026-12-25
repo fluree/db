@@ -2,9 +2,10 @@
 //!
 //! A checkpoint ([`NameServiceCheckpoint`]) carries the parts of a
 //! [`NameServiceState`] that describe data: ledgers, branches and their
-//! heads, bindings, configuration, idempotency answers. It leaves out what
-//! belongs to the group that wrote it: queued work, membership, and erasure
-//! and collection progress.
+//! heads, bindings, configuration, idempotency answers, and the erasures its
+//! branches read with. It leaves out what belongs to the group that wrote
+//! it: queued work, membership, and what its members installed, cleaned and
+//! were collecting.
 //!
 //! The install is a run of commands, because one command cannot carry a
 //! large checkpoint. [`RestoreCommand::Begin`] names the checkpoint file by
@@ -23,8 +24,8 @@
 //! one must be on a release that applies them.
 
 use super::{
-    ApplyOutcome, FenceState, LedgerRecord, NameServiceState, RefEntry, RefKey, Response,
-    StoredConfig, StoredReasoningIndexes, StoredStatus, VersionedJson,
+    Activation, ApplyOutcome, FenceState, LedgerRecord, NameServiceState, RefEntry, RefKey,
+    Response, StoredConfig, StoredReasoningIndexes, StoredStatus, VersionedJson,
 };
 use crate::IdempotencyCacheKey;
 use fluree_db_nameservice::GraphSourceRecord;
@@ -35,9 +36,12 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
-/// The format [`NameServiceCheckpoint::to_json`] writes and
-/// [`NameServiceCheckpoint::from_json`] reads.
-pub const CHECKPOINT_FORMAT: u32 = 1;
+/// The newest format [`NameServiceCheckpoint::from_json`] reads.
+pub const CHECKPOINT_FORMAT: u32 = 2;
+
+/// The format of a checkpoint without erasures. One with them is written in
+/// format 2, so a release that would drop them refuses it.
+const WITHOUT_ERASURES: u32 = 1;
 
 /// The nameservice's data as of one applied log entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,16 +74,28 @@ pub struct CheckpointData {
     pub dropped: Vec<(String, VersionedJson)>,
     pub fences: Vec<(RefKey, FenceState)>,
     pub reasoning_indexes: Vec<(String, StoredReasoningIndexes)>,
+    /// `None` in a group that never accepted an erasure request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasure: Option<ErasureData>,
+}
+
+/// The erasures a group's branches read with. Erasure jobs name activations
+/// by number, so a restored group keeps the numbers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErasureData {
+    pub generations: Vec<(RefKey, u64)>,
+    pub activations: Vec<(u64, Activation)>,
+    pub next_activation: u64,
+    /// The activations whose shared storage the leader had purged.
+    pub purged: Vec<u64>,
+    /// Whether the group collected garbage, as a purge needs and as it does
+    /// from its first erasure request on.
+    pub collecting: bool,
 }
 
 /// Why a state cannot be captured as a checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CaptureRefusal {
-    /// Permanent erasure has reached a branch. A restored group would have
-    /// to carry erased commits and the erasure state that reads them, which
-    /// is not supported yet.
-    #[error("permanent erasure has reached {0}; a checkpoint cannot carry erasure state yet")]
-    Erasure(String),
     /// A restore is staged and not yet committed: the state holds none of
     /// its data.
     #[error("a restore is staged and not yet committed")]
@@ -90,7 +106,7 @@ pub enum CaptureRefusal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum UnreadableCheckpoint {
     #[error(
-        "checkpoint format {0} is not supported; this release reads format {CHECKPOINT_FORMAT}"
+        "checkpoint format {0} is not supported; this release reads formats up to {CHECKPOINT_FORMAT}"
     )]
     UnsupportedFormat(u32),
     #[error("checkpoint is malformed: {0}")]
@@ -101,6 +117,18 @@ pub enum UnreadableCheckpoint {
 }
 
 impl NameServiceCheckpoint {
+    /// `data` as captured at `source`, in the oldest format that holds it.
+    pub fn new(source: CheckpointSource, data: CheckpointData) -> Self {
+        Self {
+            format: match data.erasure {
+                None => WITHOUT_ERASURES,
+                Some(_) => CHECKPOINT_FORMAT,
+            },
+            source,
+            data,
+        }
+    }
+
     /// The checkpoint as JSON. Equal checkpoints write equal bytes.
     pub fn to_json(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a checkpoint encodes as JSON")
@@ -115,7 +143,7 @@ impl NameServiceCheckpoint {
         }
         let malformed = |e: serde_json::Error| UnreadableCheckpoint::Malformed(e.to_string());
         let Format { format } = serde_json::from_slice(bytes).map_err(malformed)?;
-        if format != CHECKPOINT_FORMAT {
+        if !(WITHOUT_ERASURES..=CHECKPOINT_FORMAT).contains(&format) {
             return Err(UnreadableCheckpoint::UnsupportedFormat(format));
         }
         let checkpoint: Self = serde_json::from_slice(bytes).map_err(malformed)?;
@@ -176,24 +204,19 @@ fn in_order<'a, K: Debug + 'a>(
 impl CheckpointData {
     /// The data `state` holds.
     pub fn capture(state: NameServiceState) -> Result<Self, CaptureRefusal> {
-        let erasure = &state.erasure;
-        if let Some(ledger_id) = erasure
-            .generations
-            .keys()
-            .chain(erasure.holds.keys())
-            .map(RefKey::ledger_id)
-            .min()
-        {
-            return Err(CaptureRefusal::Erasure(ledger_id));
-        }
-        if !erasure.activations.is_empty() {
-            return Err(CaptureRefusal::Erasure("an activation".into()));
-        }
         if state.restore.staging.is_some() {
             return Err(CaptureRefusal::RestoreStaged);
         }
         let mut retracted: Vec<RefKey> = state.retracted.into_iter().collect();
         retracted.sort_by(by_ref);
+        let reached = state.collect.enabled || state.erasure.next_activation > 0;
+        let erasure = reached.then(|| ErasureData {
+            generations: sorted(state.erasure.generations, by_ref),
+            activations: state.erasure.activations.into_iter().collect(),
+            next_activation: state.erasure.next_activation,
+            purged: state.erasure_cleanup.purged.into_keys().collect(),
+            collecting: state.collect.enabled,
+        });
         Ok(Self {
             refs: sorted(state.refs, by_ref),
             ledgers: sorted(state.ledgers, by_name),
@@ -206,6 +229,7 @@ impl CheckpointData {
             dropped: sorted(state.dropped, by_name),
             fences: sorted(state.fences, by_ref),
             reasoning_indexes: sorted(state.reasoning_indexes, by_name),
+            erasure,
         })
     }
 
@@ -225,7 +249,13 @@ impl CheckpointData {
         in_order("bindings", keys(&self.bindings), by_name)?;
         in_order("dropped", keys(&self.dropped), by_name)?;
         in_order("fences", keys(&self.fences), by_ref)?;
-        in_order("reasoning_indexes", keys(&self.reasoning_indexes), by_name)
+        in_order("reasoning_indexes", keys(&self.reasoning_indexes), by_name)?;
+        let Some(erasure) = &self.erasure else {
+            return Ok(());
+        };
+        in_order("generations", keys(&erasure.generations), by_ref)?;
+        in_order("activations", keys(&erasure.activations), u64::cmp)?;
+        in_order("purged", &erasure.purged, u64::cmp)
     }
 }
 
@@ -492,7 +522,8 @@ fn holds_data(state: &NameServiceState) -> bool {
         && state.fences.is_empty()
         && state.reasoning_indexes.is_empty()
         && state.erasure.generations.is_empty()
-        && state.erasure.activations.is_empty())
+        && state.erasure.next_activation == 0
+        && !state.collect.enabled)
 }
 
 /// Move `data` into `state`, which holds none. Log indexes recorded by the
@@ -500,7 +531,9 @@ fn holds_data(state: &NameServiceState) -> bool {
 /// ledger are recorded as arriving at `log_index`, and so is the index head
 /// revision of every branch with an index. Idempotency answers keep their
 /// recorded index: eviction orders by it only among answers recorded in the
-/// same millisecond, and breaks a tie it leaves on the key.
+/// same millisecond, and breaks a tie it leaves on the key. Every member
+/// installs the erasures and cleans after the purged ones again, as each
+/// starts with what no earlier run reported.
 fn install(state: &mut NameServiceState, data: CheckpointData, log_index: u64) {
     for (key, mut entry) in data.refs {
         entry.last_advanced_index = log_index;
@@ -522,12 +555,25 @@ fn install(state: &mut NameServiceState, data: CheckpointData, log_index: u64) {
     state.dropped.extend(data.dropped);
     state.fences.extend(data.fences);
     state.reasoning_indexes.extend(data.reasoning_indexes);
+    if let Some(erasure) = data.erasure {
+        state.erasure.generations.extend(erasure.generations);
+        for (number, mut activation) in erasure.activations {
+            activation.log_index = log_index;
+            state.erasure.activations.insert(number, activation);
+        }
+        state.erasure.next_activation = erasure.next_activation;
+        let purged = erasure.purged.into_iter().map(|n| (n, log_index));
+        state.erasure_cleanup.purged.extend(purged);
+        // A member that applies a restore checks its writes too.
+        state.collect.enabled |= erasure.collecting;
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::{
-        apply, ApplyRecord, BodyKind, ClearMarker, ClearReason, Command, ConfigUpdate, IndexState,
+        apply, ApplyRecord, BodyKind, Cleaned, ClearMarker, ClearReason, CollectCommand,
+        CollectState, Command, ConfigUpdate, ErasureState, Incarnation, IndexState, Installed,
         NewLedger, PoisonReason, PoisonRecord, QueueSubmission, RecordedTally, StoredConfigPayload,
     };
     use super::*;
@@ -700,7 +746,52 @@ pub(crate) mod tests {
                 json: "[]".into(),
             },
         );
+        state.erasure.generations = [(RefKey::new("a/db", "main"), 2)].into();
+        for number in [0, 1] {
+            state.erasure.activations.insert(
+                number,
+                Activation {
+                    manifest: format!("m{number}"),
+                    holders: vec![RefKey::new("a/db", "main")],
+                    log_index: 46 + number,
+                    applied_at_millis: 3_100,
+                },
+            );
+        }
+        state.erasure.next_activation = 2;
+        state.erasure_cleanup.purged = [(0, 47)].into();
+        state.collect.enabled = true;
         // What belongs to this group alone.
+        let incarnation = Incarnation {
+            process: 1,
+            storage: 1,
+        };
+        state.erasure.tracking = true;
+        state.erasure.holder_set = 5;
+        state.erasure.holds = [(RefKey::new("b/db", "main"), 9_000)].into();
+        state.erasure.installed = [(
+            1,
+            Installed {
+                through: 2,
+                incarnation,
+            },
+        )]
+        .into();
+        state.erasure_cleanup.cleaned = [(
+            1,
+            Cleaned {
+                applied: 47,
+                incarnation,
+            },
+        )]
+        .into();
+        apply(
+            &mut state,
+            Command::Collect(CollectCommand::Condemn {
+                intent: "condemned".into(),
+            }),
+            47,
+        );
         apply(
             &mut state,
             Command::EnqueueCommand(QueueSubmission {
@@ -738,12 +829,7 @@ pub(crate) mod tests {
 
     /// `state`'s data as a checkpoint file captured at [`SOURCE`].
     fn file_of(state: NameServiceState) -> Vec<u8> {
-        NameServiceCheckpoint {
-            format: CHECKPOINT_FORMAT,
-            source: SOURCE,
-            data: CheckpointData::capture(state).unwrap(),
-        }
-        .to_json()
+        NameServiceCheckpoint::new(SOURCE, CheckpointData::capture(state).unwrap()).to_json()
     }
 
     fn file() -> Vec<u8> {
@@ -829,6 +915,9 @@ pub(crate) mod tests {
         for (_, ledger) in &mut data.ledgers {
             ledger.created_index = log_index;
         }
+        for (_, activation) in &mut data.erasure.as_mut().unwrap().activations {
+            activation.log_index = log_index;
+        }
         data
     }
 
@@ -861,6 +950,29 @@ pub(crate) mod tests {
         assert_eq!(target.configured_voters, [7, 8].into());
         assert_eq!(target.worker_eligible_voters, [7, 8].into());
         assert_eq!(target.membership_index, 1);
+        assert_eq!(
+            target.erasure,
+            ErasureState {
+                generations: target.erasure.generations.clone(),
+                activations: target.erasure.activations.clone(),
+                next_activation: 2,
+                ..Default::default()
+            },
+            "no member of this group has installed the erasures yet"
+        );
+        assert_eq!(
+            target.erasure_cleanup.purged,
+            [(0, committed)].into(),
+            "each member cleans after the purge again"
+        );
+        assert!(target.erasure_cleanup.cleaned.is_empty());
+        assert_eq!(
+            target.collect,
+            CollectState {
+                enabled: true,
+                ..Default::default()
+            }
+        );
         assert_eq!(
             target.restore,
             RestoreState {
@@ -1141,28 +1253,34 @@ pub(crate) mod tests {
         assert_eq!(apply(&mut target, begin(&file, 2), 12), other("restore-2"));
     }
 
+    /// A release from before erasures were carried would drop them, and
+    /// serve what they erased: it must refuse the file.
     #[test]
-    fn erasure_state_refuses_a_capture() {
+    fn only_a_checkpoint_with_erasures_is_in_the_second_format() {
         let mut state = source_state();
-        state
-            .erasure
-            .generations
-            .insert(RefKey::new("b/db", "main"), 1);
-        state.erasure.holds.insert(RefKey::new("a/db", "main"), 5);
+        let with =
+            NameServiceCheckpoint::new(SOURCE, CheckpointData::capture(state.clone()).unwrap());
+        assert_eq!(with.format, 2);
+        assert_eq!(NameServiceCheckpoint::from_json(&with.to_json()), Ok(with));
+
+        state.erasure = ErasureState::default();
+        state.erasure_cleanup = Default::default();
+        state.collect = CollectState::default();
+        let without = NameServiceCheckpoint::new(SOURCE, CheckpointData::capture(state).unwrap());
+        assert_eq!(without.format, 1);
+        let json = String::from_utf8(without.to_json()).unwrap();
+        assert!(!json.contains("erasure"), "{json}");
         assert_eq!(
-            CheckpointData::capture(state),
-            Err(CaptureRefusal::Erasure("a/db:main".into()))
+            NameServiceCheckpoint::from_json(json.as_bytes()),
+            Ok(without)
         );
     }
 
     /// A key held twice would install one of its entries silently.
     #[test]
     fn entries_out_of_key_order_are_refused() {
-        let mut checkpoint = NameServiceCheckpoint {
-            format: CHECKPOINT_FORMAT,
-            source: SOURCE,
-            data: CheckpointData::capture(source_state()).unwrap(),
-        };
+        let mut checkpoint =
+            NameServiceCheckpoint::new(SOURCE, CheckpointData::capture(source_state()).unwrap());
         let first = checkpoint.data.ledgers[0].clone();
         checkpoint.data.ledgers.insert(1, first);
         assert_eq!(

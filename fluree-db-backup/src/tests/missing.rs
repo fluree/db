@@ -2,6 +2,7 @@
 
 use super::*;
 use fluree_db_api::{CommitOpts, TxnOpts};
+use fluree_db_consensus::raft::state_machine::Activation;
 use futures::stream::{self, StreamExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -128,7 +129,7 @@ async fn a_transaction_the_repository_lost_stops_a_restore() {
     let repo = new_repo(memory()).await;
     run_backup(live, &repo, &cluster, &options()).await.unwrap();
 
-    let lost = format!("objects/plain/{}", stored[1]);
+    let lost = format!("{}{}", crate::repo::OBJECTS, stored[1]);
     repo.store().delete(&lost).await.unwrap();
     let target_dir = tempfile::tempdir().unwrap();
     let target = file_store(target_dir.path());
@@ -160,6 +161,32 @@ async fn a_transaction_gone_with_its_branch_is_not_listed() {
     assert_eq!(repo.state().await.unwrap().missing_transactions, None);
 }
 
+/// The purge of an erasure takes transactions from the store too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_gone_as_an_erasure_was_made_is_not_listed_at_once() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let live = file_store(live_dir.path());
+    let fluree = with_transactions(live_dir.path()).await;
+    let stored = transactions(live_dir.path()).await;
+    live.delete(&stored[0]).await.unwrap();
+    let before = checkpoint(live_dir.path(), &fluree, 10).await;
+    let mut erasing = NameServiceCheckpoint::from_json(&before).unwrap();
+    let activation = Activation {
+        manifest: "a".repeat(64),
+        holders: Vec::new(),
+        log_index: 1,
+        applied_at_millis: 0,
+    };
+    let erasure = erasing.data.erasure.get_or_insert_default();
+    erasure.activations = vec![(1, activation)];
+    let after = checkpoint(live_dir.path(), &fluree, 11).await;
+    let cluster = FakeCluster::with([before, erasing.to_json(), after]);
+    let repo = new_repo(memory()).await;
+    let report = run_backup(live, &repo, &cluster, &options()).await.unwrap();
+    assert_eq!(report.recaptures, 1);
+    assert_eq!(report.missing_transactions.len(), 1);
+}
+
 /// Fails every write to the repository after a number of them, whatever it
 /// is of.
 #[derive(Debug)]
@@ -171,10 +198,7 @@ struct Cut {
 impl Cut {
     fn spend(&self, key: &str) -> crate::store::StoreResult<()> {
         match self.left.lock().unwrap().as_mut() {
-            Some(0) => Err(crate::store::StoreError {
-                key: key.to_string(),
-                message: "the repository went away".to_string(),
-            }),
+            Some(0) => Err(gone_away(key)),
             Some(left) => {
                 *left -= 1;
                 Ok(())

@@ -9811,3 +9811,68 @@ fn a_writes_own_policy_options_apply_locally() {
         "only the control write committed"
     );
 }
+
+/// A key given for a repository a config describes is never ignored: the
+/// repository would be left unencrypted.
+#[test]
+#[cfg(feature = "server")]
+fn backup_repository_key_is_not_ignored_beside_a_config() {
+    const VAR: &str = "FLUREE_BACKUP_KEY";
+    const KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let tmp = TempDir::new().unwrap();
+    let config = |name: &str, encrypted: bool| {
+        let mut storage = serde_json::json!({
+            "@id": "repository",
+            "@type": "Storage",
+            "filePath": tmp.path().join(name).to_str().unwrap()
+        });
+        if encrypted {
+            storage["AES256Key"] = serde_json::json!({"envVar": VAR});
+        }
+        let config = serde_json::json!({
+            "@context": {"@base": "https://example.org/", "@vocab": "https://ns.flur.ee/system#"},
+            "@graph": [
+                storage,
+                {"@id": "c", "@type": "Connection", "indexStorage": {"@id": "repository"}}
+            ]
+        });
+        let path = tmp.path().join(format!("{name}.jsonld"));
+        std::fs::write(&path, config.to_string()).unwrap();
+        path
+    };
+    let init = |config: &std::path::Path| {
+        let mut cmd = fluree_cmd(&tmp);
+        cmd.env_remove(VAR);
+        cmd.args(["backup", "init", "--repo-config"]).arg(config);
+        cmd
+    };
+    let plain = config("plain", false);
+    init(&plain)
+        .args(["--repo-key", KEY])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+    init(&plain)
+        .env(VAR, KEY)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(VAR))
+        .stderr(predicate::str::contains(KEY).not());
+    assert!(!tmp.path().join("plain/state.json").exists());
+    init(&plain).assert().success();
+
+    // The config names the variable: it is the key.
+    init(&config("encrypted", true))
+        .env(VAR, KEY)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("it is encrypted"));
+    let folder = tmp.path().join("from-the-variable");
+    fluree_cmd(&tmp)
+        .env(VAR, KEY)
+        .args(["backup", "init", "--repo"])
+        .arg(&folder)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("it is encrypted"));
+}

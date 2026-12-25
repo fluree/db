@@ -15,6 +15,8 @@
 //! made against a known head. Queries never filter by wall-clock time: an
 //! expired value disappears when its retraction commits.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod detached;
 mod engine;
 #[cfg(feature = "native")]
 pub mod erasure;

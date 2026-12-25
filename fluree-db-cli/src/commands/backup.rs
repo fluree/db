@@ -11,11 +11,12 @@ use colored::Colorize;
 use comfy_table::ContentArrangement;
 use fluree_db_backup::open::{self, Access};
 use fluree_db_backup::{
-    abort_job, run_backup, run_restore, AdminClient, BackupOptions, BackupReport, Cluster,
-    CopyCounts, JobKind, MissingTransaction, ObjectStore, Policy, Repository, RestoreOptions,
-    RestoreReport,
+    abort_job, run_backup, run_restore, sync_erasures, AdminClient, BackupOptions, BackupReport,
+    Cluster, CopyCounts, ErasureState, JobKind, MissingTransaction, ObjectStore, Policy,
+    Repository, RestoreOptions, RestoreReport,
 };
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,14 +24,20 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
     match action {
         BackupAction::Init { repo, keep_days } => {
             let store = repo_store(&repo).await?;
+            let encrypted = store.encrypted();
             Repository::init(store, Policy { keep_days })
                 .await
                 .map_err(backup_err)?;
             println!(
                 "{} repository initialized at {}",
                 "✓".green().bold(),
-                repo.repo
+                location(&repo)
             );
+            if encrypted {
+                println!("  it is encrypted: without its key, no backup in it can be read");
+            } else {
+                println!("  it is not encrypted; to encrypt one, initialize it with --repo-key");
+            }
             Ok(())
         }
         BackupAction::Policy {
@@ -53,6 +60,7 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             cluster,
             no_collect,
             time_limit,
+            allow_plaintext,
             json,
         } => {
             let time_limit = time_limit
@@ -69,6 +77,7 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             let options = BackupOptions {
                 collect: !no_collect,
                 time_limit,
+                allow_plaintext,
                 ..BackupOptions::default()
             };
             let ran = run_backup(live, &repository, &admin_client(&cluster), &options).await;
@@ -81,6 +90,24 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
                 print_json(&report)
             } else {
                 print_backup(&report);
+                Ok(())
+            }
+        }
+        BackupAction::SyncErasures {
+            repo,
+            store,
+            allow_plaintext,
+            json,
+        } => {
+            let repository = open_repo(&repo).await?;
+            let live = cluster_store(&store, Access::ReadLive).await?;
+            let synced = sync_erasures(live, &repository, allow_plaintext)
+                .await
+                .map_err(backup_err)?;
+            if json {
+                print_json(&synced)
+            } else {
+                println!("{} {}", "✓".green().bold(), describe_erasures(&synced));
                 Ok(())
             }
         }
@@ -144,12 +171,14 @@ pub async fn run(action: BackupAction) -> CliResult<()> {
             store,
             cluster,
             checkpoint,
+            allow_plaintext,
             json,
         } => {
             let repository = open_repo(&repo).await?;
             let target = cluster_store(&store, Access::Write).await?;
             let options = RestoreOptions {
                 checkpoint,
+                allow_plaintext,
                 ..RestoreOptions::default()
             };
             let report = run_restore(&repository, target, &admin_client(&cluster), &options)
@@ -187,6 +216,10 @@ async fn list(repo: &BackupRepoArgs, json: bool) -> CliResult<()> {
             ]);
         }
         println!("{table}");
+    }
+    match &state.erasures {
+        Some(erasures) => println!("{}", describe_erasures(erasures)),
+        None => println!("Erasures and removals have never been synced."),
     }
     let now = chrono::Utc::now().timestamp_millis();
     for job in &state.jobs {
@@ -278,6 +311,12 @@ fn print_backup(report: &BackupReport) {
             collected.seals_deleted,
             collected.checkpoints_removed.len()
         );
+        if collected.erased_commits > 0 {
+            println!(
+                "  what was erased from {} commit(s) is deleted from every checkpoint",
+                collected.erased_commits
+            );
+        }
         for what in &collected.unreadable {
             println!(
                 "  {} unreadable in the repository, kept what it may reach: {what}",
@@ -322,6 +361,39 @@ fn print_restore(report: &RestoreReport) {
         copied.objects_present
     );
     print_provider_copies(copied);
+    if report.erased_commits > 0 {
+        println!(
+            "  {} permanently erased commit(s) restored as their erasures",
+            report.erased_commits
+        );
+    }
+    match report.erasures_synced_at_ms {
+        Some(at) => println!(
+            "  applied every erasure and removal made before {}",
+            timestamp(at)
+        ),
+        None => println!(
+            "  {} the repository never synced erasures and removals: none is applied",
+            "!".yellow()
+        ),
+    }
+    if report.erased_since {
+        println!(
+            "  {} an earlier run had installed this restore, and the repository has learned of \
+             permanent erasures since. They are not applied: erase the data again in the \
+             restored cluster",
+            "!".yellow()
+        );
+    }
+    for again in &report.current_again {
+        println!(
+            "  {} {}: {} value(s) removed after this checkpoint are current again; remove \
+             them again",
+            "!".yellow(),
+            again.ledger,
+            again.occurrences
+        );
+    }
     for what in &report.not_copied {
         println!("  {} not restored: {what}", "!".yellow());
     }
@@ -383,6 +455,22 @@ fn print_provider_copies(copied: &CopyCounts) {
     }
 }
 
+fn describe_erasures(erasures: &ErasureState) -> String {
+    let synced = format!(
+        "Erasures and removals synced up to {}; {} erased commit(s) known.",
+        timestamp(erasures.synced_at_ms),
+        erasures.commits
+    );
+    if erasures.known == erasures.purged {
+        synced
+    } else {
+        format!(
+            "{synced} Checkpoints may still hold what was erased: a run deletes it once the \
+             cluster has purged its own."
+        )
+    }
+}
+
 fn describe_policy(keep_days: Option<u32>) -> String {
     match keep_days {
         Some(days) => format!(
@@ -393,16 +481,59 @@ fn describe_policy(keep_days: Option<u32>) -> String {
     }
 }
 
+/// The repository as its messages name it.
+fn location(repo: &BackupRepoArgs) -> String {
+    match (&repo.repo, &repo.repo_config) {
+        (Some(location), _) => location.clone(),
+        (None, Some(config)) => format!("the location in {}", config.display()),
+        (None, None) => "no location".to_string(),
+    }
+}
+
+/// Holds the repository's key when `--repo-key` does not. Read here and not
+/// by the argument parser, which would take it for the option and refuse it
+/// beside `--repo-config`: a config can name this variable itself.
+const REPO_KEY_VAR: &str = "FLUREE_BACKUP_KEY";
+
+fn repo_key_var() -> CliResult<Option<String>> {
+    match std::env::var(REPO_KEY_VAR) {
+        Ok(key) => Ok(Some(key)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        // The error itself prints the value.
+        Err(std::env::VarError::NotUnicode(_)) => Err(CliError::Usage(format!(
+            "{REPO_KEY_VAR} is not valid UTF-8"
+        ))),
+    }
+}
+
 async fn repo_store(repo: &BackupRepoArgs) -> CliResult<Arc<dyn ObjectStore>> {
-    open::location_store(&repo.repo, repo.repo_endpoint.as_deref())
+    let key = repo_key_var()?;
+    if let Some(config) = &repo.repo_config {
+        let store = config_store(config, Access::Write).await?;
+        if key.is_some() && !store.encrypted() {
+            return Err(CliError::Usage(format!(
+                "{REPO_KEY_VAR} is set, but {} gives the repository no key: name one in it, \
+                 or unset the variable",
+                config.display()
+            )));
+        }
+        return Ok(store);
+    }
+    let Some(at) = &repo.repo else {
+        return Err(CliError::Usage(
+            "give the repository with --repo or --repo-config".to_string(),
+        ));
+    };
+    let key = repo.repo_key.as_ref().or(key.as_ref());
+    open::location_store(at, repo.repo_endpoint.as_deref(), key.map(String::as_str))
         .await
-        .map_err(|e| backup_err(e).context(format!("repository {}", repo.repo)))
+        .map_err(|e| backup_err(e).context(format!("repository {at}")))
 }
 
 async fn open_repo(repo: &BackupRepoArgs) -> CliResult<Repository> {
     Repository::open(repo_store(repo).await?)
         .await
-        .map_err(|e| backup_err(e).context(format!("repository {}", repo.repo)))
+        .map_err(|e| backup_err(e).context(format!("repository {}", location(repo))))
 }
 
 async fn cluster_store(store: &BackupStoreArgs, access: Access) -> CliResult<Arc<dyn ObjectStore>> {
@@ -417,6 +548,10 @@ async fn cluster_store(store: &BackupStoreArgs, access: Access) -> CliResult<Arc
             "give the cluster's store with --storage-path or --connection-config".to_string(),
         ));
     };
+    config_store(config_path, access).await
+}
+
+async fn config_store(config_path: &Path, access: Access) -> CliResult<Arc<dyn ObjectStore>> {
     let text = std::fs::read_to_string(config_path)
         .map_err(|e| CliError::Input(format!("{}: {e}", config_path.display())))?;
     let config: serde_json::Value = serde_json::from_str(&text)
@@ -438,9 +573,11 @@ fn admin_client(cluster: &BackupClusterArgs) -> AdminClient {
 fn backup_err(e: fluree_db_backup::Error) -> CliError {
     use fluree_db_backup::Error;
     match e {
-        Error::NotInitialized | Error::AlreadyInitialized | Error::UnsupportedFormat(_) => {
-            CliError::Config(e.to_string())
-        }
+        Error::NotInitialized
+        | Error::AlreadyInitialized
+        | Error::UnsupportedFormat(_)
+        | Error::NeedsKey => CliError::Config(e.to_string()),
+        Error::Plaintext { .. } => CliError::Usage(format!("{e} (--repo-key, --allow-plaintext)")),
         Error::NotFound(_) => CliError::NotFound(e.to_string()),
         Error::Cluster(_) => CliError::Remote(e.to_string()),
         _ => CliError::Server(e.to_string()),

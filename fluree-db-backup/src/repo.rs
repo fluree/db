@@ -4,21 +4,27 @@
 //! | Key | Holds |
 //! |---|---|
 //! | `state.json` | Policy, published checkpoints, pins, registered jobs. Changed only by conditional replace. |
-//! | `objects/plain/<live key>` | Objects, at their live key, their bytes checked against the content id. |
-//! | `seals/plain/<live key>` | Seal of a checkpoint head: everything beneath it is present and verified. |
+//! | `objects/<live key>` | Objects, at their live key, their bytes checked against the content id. |
+//! | `seals/<live key>` | Seal of a checkpoint head: everything beneath it is present and verified. |
 //! | `checkpoints/<id>/checkpoint.json` | The checkpoint file as captured. |
 //! | `checkpoints/<id>/manifest-<digest>.json` | What the checkpoint holds, per branch, and which of its indexes were copied and verified. |
 //! | `missing/<digest>.json` | The transactions the live store did not hold, by commit. |
+//! | `erasures/<digest>.json` | The objects that hold the erasures and removals known here; see [`crate::known`]. |
 //! | `jobs/<id>.json`, `jobs/<id>/progress/...` | A job in progress and its walk progress. |
 //!
 //! A checkpoint is published when `state.json` lists it; nothing else
-//! publishes it. The state names the checkpoint's file and manifest by
-//! digest, so neither is trusted further than its bytes. `plain` names how
-//! objects are stored: as the live store holds them, unencrypted.
+//! publishes it. The state names the checkpoint's file and manifest, and the
+//! list of what holds the erasures, by digest, so none is trusted further
+//! than its bytes.
+//!
+//! A repository with a key encrypts everything in it, `state.json` included.
 
+use crate::known::Known;
 use crate::plan::BranchPlan;
+use crate::restore::RestoreReport;
 use crate::store::ObjectStore;
 use crate::{now_ms, Error, Result};
+use fluree_db_api::retention::erasure::{records::ErasureRecords, ErasedCommit, Verifier};
 use fluree_db_consensus::raft::checkpoint::checkpoint_digest;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -28,13 +34,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The repository format this release reads and writes.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 pub(crate) const STATE_KEY: &str = "state.json";
-pub(crate) const OBJECTS: &str = "objects/plain/";
-pub(crate) const SEALS: &str = "seals/plain/";
+pub(crate) const OBJECTS: &str = "objects/";
+pub(crate) const SEALS: &str = "seals/";
 pub(crate) const CHECKPOINTS: &str = "checkpoints/";
 pub(crate) const JOBS: &str = "jobs/";
+pub(crate) const ERASURES: &str = "erasures/";
 pub(crate) const MISSING: &str = "missing/";
 
 /// How long a job's holder may go without renewing before another run may
@@ -80,13 +87,73 @@ pub struct RepoState {
     /// looked at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expired: Vec<Published>,
+    /// `None` until a run has looked for erasures and removals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasures: Option<ErasureState>,
     /// Digest of the list of transactions the live store did not hold;
     /// see [`crate::missing`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_transactions: Option<String>,
 }
 
+/// How far the repository follows the deployment's erasures and removals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErasureState {
+    /// Everything the deployment erased or removed before this is known
+    /// here, and applied to every restore.
+    pub synced_at_ms: i64,
+    /// Erased commits known here.
+    pub commits: usize,
+    /// Names every erasure known here; `None` when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    /// Digest of the list of the objects that hold them, and the removals.
+    /// `None` when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records: Option<String>,
+    /// Names the erasures that nothing was left here to delete of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purged: Option<String>,
+}
+
+/// A name for every chain `records` holds, wherever their originals are.
+/// `None` when there is none.
+pub(crate) fn name_of(records: &ErasureRecords) -> Option<String> {
+    let mut chains: Vec<String> = records.chains().map(ErasedCommit::digest).collect();
+    chains.sort();
+    (!chains.is_empty()).then(|| hex::encode(Sha256::digest(chains.join("\n"))))
+}
+
+impl ErasureState {
+    /// Whether the repository may still hold something erased.
+    pub(crate) fn unpurged(&self) -> bool {
+        self.known != self.purged
+    }
+}
+
 impl RepoState {
+    /// The list of what holds the erasures and removals; see
+    /// [`ErasureState::records`].
+    pub(crate) fn erasure_list(&self) -> Option<&str> {
+        self.erasures.as_ref()?.records.as_deref()
+    }
+
+    /// Record that `known`, listed as `list`, is all the repository holds,
+    /// everything the deployment had recorded by `synced_at_ms` included.
+    pub(crate) fn synced(&mut self, synced_at_ms: i64, known: &Known, list: Option<String>) {
+        let before = self.erasures.take();
+        self.erasures = Some(ErasureState {
+            synced_at_ms: before
+                .as_ref()
+                .map_or(synced_at_ms, |b| b.synced_at_ms.max(synced_at_ms)),
+            commits: known.records.len(),
+            known: name_of(&known.records),
+            records: list,
+            purged: before.and_then(|b| b.purged),
+        });
+    }
+
     /// Fails unless `job` is registered and still held by its holder.
     pub(crate) fn check_held(&self, job: &Job) -> Result<()> {
         if self
@@ -154,6 +221,17 @@ pub enum JobKind {
     Backup,
     Restore,
     Collect,
+    /// Bringing the erasures up to date between backups.
+    Sync,
+}
+
+impl JobKind {
+    /// Whether a job of this kind, left by a run that stopped, is finished
+    /// by whichever run comes next. A sync is not: it has nothing to
+    /// resume.
+    pub(crate) fn resumes(self) -> bool {
+        !matches!(self, Self::Sync)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +280,10 @@ impl CheckpointRef {
 pub struct Manifest {
     pub format: u32,
     pub checkpoint: CheckpointRef,
+    /// The checkpoint that was the newest before this one, when its
+    /// manifest could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
     /// The release that wrote it.
     pub written_by: String,
     pub branches: Vec<BranchEntry>,
@@ -209,6 +291,10 @@ pub struct Manifest {
     /// What the checkpoint names but the repository does not hold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_copied: Vec<String>,
+    /// The erasure requests that this checkpoint or one before it showed
+    /// purged; see [`Plan::recall`](crate::plan::Plan::recall).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purged: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +315,10 @@ pub struct BranchEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     pub t: i64,
+    /// Whether its history is known to go on from the commit that the
+    /// checkpoint before this one has for the branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continues: bool,
     /// The index the nameservice names. Usable when `coverage` has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
@@ -281,9 +371,21 @@ pub struct JobRecord {
     /// A restore's target operation id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
-    /// A restore that reached the install step, and what it installed.
+    /// What a restore last asked its cluster to install. Whether the
+    /// cluster did, only the cluster can say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_at_index: Option<u64>,
+    pub installing: Option<Install>,
+}
+
+/// A checkpoint a restore gave its cluster to install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Install {
+    /// What the restore reports once it is installed, but for where.
+    pub report: RestoreReport,
+    /// The erasures applied to it, as [`ErasureState::known`] names them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
 }
 
 /// A segment of a job's progress: what it copied and verified since the
@@ -353,6 +455,8 @@ pub(crate) fn seal_key(live_key: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Repository {
     store: Arc<dyn ObjectStore>,
+    /// Checks the proofs of an erasure before its originals are deleted.
+    verifier: Arc<Verifier>,
 }
 
 impl Repository {
@@ -366,17 +470,36 @@ impl Repository {
             pins: Vec::new(),
             jobs: Vec::new(),
             expired: Vec::new(),
+            erasures: None,
             missing_transactions: None,
         };
         if !store.replace(STATE_KEY, None, to_json(&state)).await? {
             return Err(Error::AlreadyInitialized);
         }
-        Ok(Self { store })
+        Ok(Self::over(store))
+    }
+
+    fn over(store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            store,
+            verifier: Arc::default(),
+        }
+    }
+
+    /// Check proofs with `verifier` in place of this release's, for tests
+    /// that prove without a prover.
+    #[doc(hidden)]
+    pub fn with_verifier(self, verifier: Arc<Verifier>) -> Self {
+        Self { verifier, ..self }
+    }
+
+    pub(crate) fn verifier(&self) -> &Arc<Verifier> {
+        &self.verifier
     }
 
     /// Open the repository at `store`.
     pub async fn open(store: Arc<dyn ObjectStore>) -> Result<Self> {
-        let repo = Self { store };
+        let repo = Self::over(store);
         repo.state().await?;
         Ok(repo)
     }
@@ -395,6 +518,9 @@ impl Repository {
             .get(STATE_KEY)
             .await?
             .ok_or(Error::NotInitialized)?;
+        if bytes.starts_with(fluree_db_crypto::MAGIC) {
+            return Err(Error::NeedsKey);
+        }
         let state: RepoState = from_json(STATE_KEY, &bytes)?;
         if state.format != FORMAT {
             return Err(Error::UnsupportedFormat(state.format));
@@ -810,6 +936,25 @@ mod tests {
         ));
         let repo = Repository::open(store).await.unwrap();
         assert_eq!(repo.state().await.unwrap().policy.keep_days, Some(7));
+    }
+
+    /// Format 1 kept objects and seals elsewhere: one opened as this format
+    /// would take a branch for backed up that no restore finds.
+    #[tokio::test]
+    async fn a_repository_of_another_format_is_refused() {
+        let repo = Repository::init(memory(), Policy { keep_days: None })
+            .await
+            .unwrap();
+        let older = |state: &mut RepoState| {
+            state.format = 1;
+            Ok(())
+        };
+        repo.update(older).await.unwrap();
+        let opened = Repository::open(Arc::clone(repo.store())).await;
+        assert!(
+            matches!(opened, Err(Error::UnsupportedFormat(1))),
+            "{opened:?}"
+        );
     }
 
     #[tokio::test]

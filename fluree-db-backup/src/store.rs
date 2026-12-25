@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub struct StoreError {
     pub key: String,
     pub message: String,
+    /// The object is there, but does not decrypt.
+    pub damaged: bool,
 }
 
 impl StoreError {
@@ -25,6 +27,14 @@ impl StoreError {
         Self {
             key: key.to_string(),
             message: message.to_string(),
+            damaged: false,
+        }
+    }
+
+    pub(crate) fn damaged(key: &str, message: impl ToString) -> Self {
+        Self {
+            damaged: true,
+            ..Self::new(key, message)
         }
     }
 }
@@ -131,6 +141,17 @@ pub trait ObjectStore: Debug + Send + Sync {
     async fn copy_within(&self, source: &ProviderObject, key: &str) -> StoreResult<ProviderCopy> {
         let _ = (source, key);
         Ok(ProviderCopy::Unsupported)
+    }
+
+    /// Whether everything written here is encrypted.
+    fn encrypted(&self) -> bool {
+        false
+    }
+
+    /// Whether a server over this store reads an erased commit as its
+    /// replacement, as it does over one folder of files only.
+    fn holds_erasures(&self) -> bool {
+        false
     }
 }
 
@@ -295,6 +316,10 @@ where
             None => Ok(ProviderCopy::Unsupported),
         }
     }
+
+    fn holds_erasures(&self) -> bool {
+        self.storage.storage_method() == "file"
+    }
 }
 
 /// A live store whose commit history sits apart from its indexes, routed
@@ -387,6 +412,10 @@ impl ObjectStore for TieredStore {
 
     async fn copy_within(&self, source: &ProviderObject, key: &str) -> StoreResult<ProviderCopy> {
         self.route(key).copy_within(source, key).await
+    }
+
+    fn encrypted(&self) -> bool {
+        self.commit.encrypted() && self.index.encrypted()
     }
 }
 
