@@ -327,6 +327,17 @@ impl SequentialStager {
             // leaving the next operation's WHERE unable to translate the
             // subjects this one introduced.
             let store = fluree_db_transact::detach_binary_provider(&mut state_i);
+            // Another state still holds the dictionary (the request's base,
+            // or the enclosing request's state): stage over a layer on it,
+            // as a staged view does, rather than copy every entry the
+            // unindexed commits hold. Its ids are view-local; the commit
+            // derives its own.
+            if Arc::strong_count(&state_i.dict_novelty) > 1 {
+                state_i.dict_novelty =
+                    Arc::new(fluree_db_core::dict_novelty::DictNovelty::layered_over(
+                        Arc::clone(&state_i.dict_novelty),
+                    ));
+            }
             // The `t` this operation staged at, which its own drops took: the
             // virtual state's next, past the request's commit `t` once earlier
             // operations advanced it.
