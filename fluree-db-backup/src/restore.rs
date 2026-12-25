@@ -347,18 +347,20 @@ async fn restore(
     finish(repo, target, &job, report).await
 }
 
-/// End the job of a restore its cluster has installed.
+/// End the job of a restore its cluster has installed. The job ends last:
+/// a run that stops here is finished by the next one, which nothing would
+/// lead back to a store that still held the marker.
 async fn finish(
     repo: &Repository,
     target: &Arc<dyn ObjectStore>,
     job: &Job,
     report: RestoreReport,
 ) -> Result<RestoreReport> {
-    repo.finish_job(job).await?;
     let marker = marker(target).await?;
     if marker.is_some_and(|m| m.operation == report.operation) {
         target.delete(RESTORE_MARKER_KEY).await?;
     }
+    repo.finish_job(job).await?;
     Ok(report)
 }
 

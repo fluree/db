@@ -413,16 +413,16 @@ async fn restored_past_a_power_cut(requests: usize) -> usize {
     let options = RestoreOptions::default();
     let first = run_restore(&repo, target.clone(), &cluster, &options).await;
     let left = target.restart();
-    // A run cut off once its job had ended had restored everything.
-    if first.is_err() && !repo.state().await.unwrap().jobs.is_empty() {
+    if first.is_err() {
         end_lease(&repo).await;
         let restored = run_restore(&repo, target, &cluster, &options)
             .await
             .unwrap_or_else(|e| panic!("cut after {requests}: {e}"));
         assert!(restored.reindex.is_empty(), "cut after {requests}");
     }
-    let mut stored = objects(&device, "").await;
-    stored.remove(RESTORE_MARKER_KEY);
+    let stored = objects(&device, "").await;
+    assert!(!stored.contains(RESTORE_MARKER_KEY), "cut after {requests}");
+    assert!(repo.state().await.unwrap().jobs.is_empty());
     let expected = objects(repo.store(), crate::repo::OBJECTS).await;
     let lost: Vec<_> = expected.difference(&stored).collect();
     assert!(lost.is_empty(), "cut after {requests}: {lost:?} lost");
