@@ -158,8 +158,8 @@ pub struct GraphOperator {
 
 /// Variables `patterns` binds in every solution: `self_produced_vars`, plus
 /// UNDEF-free VALUES, UNION variables bound by all branches, and nested GRAPH
-/// and non-SILENT SERVICE bodies. A variable an earlier OPTIONAL or MINUS reads before anything here
-/// binds it does not count.
+/// and non-SILENT SERVICE bodies. A variable an earlier OPTIONAL or MINUS reads
+/// before anything here binds it does not count.
 fn certain_vars(patterns: &[Pattern]) -> HashSet<VarId> {
     let mut certain = HashSet::new();
     let mut read_early: HashSet<VarId> = HashSet::new();
@@ -241,6 +241,32 @@ fn collect_scope_name_vars(patterns: &[Pattern], out: &mut HashSet<VarId>) {
         }
         _ => {}
     });
+}
+
+/// Columns of `parent` that a scope over `patterns` binds only in some
+/// solutions: they stay out of its seed and are joined afterwards (see
+/// `join_value`). `scope_var`, the variable naming the scope, stays seeded.
+pub(crate) fn vars_to_reconcile(
+    parent: &[VarId],
+    patterns: &[Pattern],
+    scope_var: Option<VarId>,
+) -> Vec<VarId> {
+    let produced = crate::ir::pattern::produced_vars_of(patterns);
+    let certain = certain_vars(patterns);
+    // A nested `GRAPH ?h` or `SERVICE ?ep` needs the outer value: unseeded,
+    // it would range over every named graph or ledger.
+    let mut names_nested_scope: HashSet<VarId> = HashSet::new();
+    collect_scope_name_vars(patterns, &mut names_nested_scope);
+    parent
+        .iter()
+        .copied()
+        .filter(|v| {
+            produced.contains(v)
+                && !certain.contains(v)
+                && !names_nested_scope.contains(v)
+                && Some(*v) != scope_var
+        })
+        .collect()
 }
 
 /// The id for the row-number column that ties a batched block's solutions to
@@ -350,27 +376,11 @@ impl GraphOperator {
             GraphName::Iri(_) => false,
         };
 
-        let produced = crate::ir::pattern::produced_vars_of(&inner_patterns);
-        let certain = certain_vars(&inner_patterns);
         let graph_var = match &graph_name {
             GraphName::Var(v) => Some(*v),
             GraphName::Iri(_) => None,
         };
-        // A nested `GRAPH ?h` or `SERVICE ?ep` needs the outer value: unseeded,
-        // it would range over every named graph or ledger.
-        let mut names_nested_graph: HashSet<VarId> = HashSet::new();
-        collect_scope_name_vars(&inner_patterns, &mut names_nested_graph);
-        let reconcile_vars = child
-            .schema()
-            .iter()
-            .copied()
-            .filter(|v| {
-                produced.contains(v)
-                    && !certain.contains(v)
-                    && !names_nested_graph.contains(v)
-                    && Some(*v) != graph_var
-            })
-            .collect();
+        let reconcile_vars = vars_to_reconcile(child.schema(), &inner_patterns, graph_var);
 
         Self {
             reconcile_vars,
@@ -1095,7 +1105,7 @@ impl GraphOperator {
 /// Joins a block's `value` with the `parent`'s for the same variable: `false`
 /// when both are bound to different terms, otherwise `value` ends up holding
 /// whichever side is bound.
-fn join_value(
+pub(crate) fn join_value(
     value: &mut Binding,
     parent: Option<&Binding>,
     ctx: &ExecutionContext<'_>,

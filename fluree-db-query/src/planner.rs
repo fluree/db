@@ -1717,7 +1717,7 @@ pub fn pattern_shares_variables(pattern: &Pattern, bound_vars: &HashSet<VarId>) 
 /// instead of its own group's. A pattern that reads the graph or endpoint
 /// variable of a `GRAPH ?g` / `SERVICE ?e` stays outside too: that variable
 /// is bound only outside the body. So does one that would read another row in
-/// a `GRAPH`, there or in a UNION branch: [`reads_differ_in_graph`], where
+/// the body, there or in a UNION branch: [`reads_differ_in_body`], where
 /// `before` is what the group has placed ahead of `compound`.
 fn try_nest_deferred(
     compound: &mut Pattern,
@@ -1746,7 +1746,7 @@ fn try_nest_deferred(
     if scoped_var.is_some_and(|v| deferred.pattern.referenced_vars().contains(&v)) {
         return false;
     }
-    if reads_differ_in_graph(compound, &deferred.pattern, before) {
+    if reads_differ_in_body(compound, &deferred.pattern, before) {
         return false;
     }
     match compound {
@@ -1783,13 +1783,14 @@ fn try_nest_deferred(
     }
 }
 
-/// Whether `deferred` would read another row inside a `GRAPH` of `compound`
-/// than beside it, after the patterns `before`. See [`either_side_may_bind`].
+/// Whether `deferred` would read another row inside a `GRAPH` or `SERVICE` of
+/// `compound` than beside it, after the patterns `before`. See [`either_side_may_bind`].
 /// The row a group is seeded with is not among `before`: a filter written in a
 /// UNION branch is the branch's own, and does not read the row outside it.
-fn reads_differ_in_graph(compound: &Pattern, deferred: &Pattern, before: &[Pattern]) -> bool {
+fn reads_differ_in_body(compound: &Pattern, deferred: &Pattern, before: &[Pattern]) -> bool {
     match compound {
-        Pattern::Graph { patterns, .. } => {
+        Pattern::Graph { patterns, .. }
+        | Pattern::Service(crate::ir::ServicePattern { patterns, .. }) => {
             let reads = deferred.referenced_vars();
             either_side_may_bind(patterns, &reads, |v| {
                 before.iter().any(|p| p.produced_vars().contains(&v))
@@ -1798,7 +1799,7 @@ fn reads_differ_in_graph(compound: &Pattern, deferred: &Pattern, before: &[Patte
         Pattern::Union(branches) => branches
             .iter()
             .flatten()
-            .any(|p| reads_differ_in_graph(p, deferred, before)),
+            .any(|p| reads_differ_in_body(p, deferred, before)),
         _ => false,
     }
 }
@@ -8031,14 +8032,22 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_stays_beside_a_graph_when_either_side_may_bind_what_it_reads() {
+    fn a_filter_stays_beside_a_graph_or_service_when_either_side_may_bind_what_it_reads() {
         use crate::binding::Binding;
+        use crate::ir::{ServiceEndpoint, ServicePattern};
 
         let (s, name, k, tier) = (VarId(0), VarId(1), VarId(2), VarId(3));
         // Binds `?name` on every row and `?k` on some.
         let graph = || Pattern::Graph {
             name: GraphName::Iri(Arc::from("http://example.org/g")),
             patterns: vec![triple(s, "name", name), optional(s, "k", k)],
+        };
+        let service = || {
+            Pattern::Service(ServicePattern::new(
+                false,
+                ServiceEndpoint::Iri(Arc::from("fluree:ledger:other")),
+                vec![triple(s, "name", name), optional(s, "k", k)],
+            ))
         };
         let union = || Pattern::Union(vec![vec![graph()], vec![graph()]]);
         let reads =
@@ -8054,7 +8063,7 @@ mod tests {
                 vec![Binding::sid(Sid::new(100, "b")), Binding::Unbound],
             ],
         };
-        for container in [graph(), union()] {
+        for container in [graph(), service(), union()] {
             for (outer, read, stays) in [
                 (binds(k), k, true),
                 // The block binds `?name` on every row: one value, both sides.

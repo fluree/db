@@ -371,9 +371,9 @@ async fn filter_sees_a_value_a_later_triple_fills_after_an_optional() {
     }
 }
 
-/// A GRAPH block that binds a shared variable only under OPTIONAL is joined with
-/// the value bound outside it, not evaluated with that value already set
-/// (fluree/db#2521).
+/// A GRAPH or local SERVICE block that binds a shared variable only under
+/// OPTIONAL is joined with the value bound outside it, not evaluated with that
+/// value already set (fluree/db#2521).
 #[tokio::test]
 async fn graph_optional_joins_a_variable_bound_outside_the_block() {
     use crate::support::{query_jsonld, query_sparql};
@@ -393,6 +393,8 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
 
     let values = "VALUES ?k { \"UK\" }";
     let block = format!("GRAPH <{alias}> {{ ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} }}");
+    let body = "{ ?p ex:name ?n OPTIONAL { ?p ex:country ?k } }";
+    let service = format!("SERVICE <fluree:ledger:{alias}> {body}");
     let some_k = "VALUES (?p ?k) { (ex:p3 \"x\") (ex:p1 UNDEF) (ex:p3 UNDEF) }";
     let joined = json!([["Ada", "UK"], ["Bo", "UK"]]);
     for (select, body, expected) in [
@@ -470,6 +472,45 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
                  SERVICE <fluree:ledger:{alias}> {{ GRAPH ?h {{ ?p ex:country ?c }} }} }}"
             ),
             json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        // A local SERVICE joins as a GRAPH does.
+        ("?n ?k", format!("{values} {service}"), joined.clone()),
+        (
+            "?n ?k",
+            format!("ex:q ex:wants ?k . {service}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{values} SERVICE SILENT <fluree:ledger:{alias}> {body}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("VALUES (?ep ?k) {{ (\"fluree:ledger:{alias}\" \"UK\") }} SERVICE ?ep {body}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{values} SERVICE ?ep {body}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{values} {service} FILTER(?k = \"UK\")"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{some_k} {service} FILTER(!BOUND(?k))"),
+            json!([["Bo", null]]),
+        ),
+        (
+            "?n ?k",
+            format!(
+                "{values} SERVICE <fluree:ledger:{alias}> {{ ?p ex:name ?n . ?p ex:country ?k }}"
+            ),
+            json!([["Ada", "UK"]]),
         ),
     ] {
         let q = format!(
