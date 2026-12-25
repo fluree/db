@@ -177,6 +177,12 @@ pub fn replay_leaflet_at_t_with(
     Ok(replay_leaflet(batch, &[], to_t, order))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rows and history entries this thread has handed to [`replay_leaflet`].
+    pub(crate) static REPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Replay a V3 leaflet to reconstruct its state at `t_target`.
 ///
 /// Returns `Some(ColumnBatch)` with the reconstructed rows, or `None` if
@@ -194,6 +200,9 @@ pub fn replay_leaflet(
     t_target: i64,
     order: RunSortOrder,
 ) -> Option<ColumnBatch> {
+    #[cfg(test)]
+    REPLAYED.with(|n| n.set(n.get() + batch.row_count + history.len()));
+
     // Clamp t_target to u32 range. All on-disk t values are u32.
     // t_target < 0 → "before genesis" → everything is undone → empty batch.
     // t_target > u32::MAX → all t values are ≤ target → no replay needed.

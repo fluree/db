@@ -6850,13 +6850,18 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn empty_store(cs: Arc<dyn ContentStore>) -> BinaryIndexStore {
+        empty_store_at(cs, 1)
+    }
+
+    /// [`empty_store`] indexed at `max_t`.
+    pub(crate) fn empty_store_at(cs: Arc<dyn ContentStore>, max_t: i64) -> BinaryIndexStore {
         let mut store = BinaryIndexStore::empty();
         #[cfg(any(target_arch = "wasm32", feature = "residency"))]
         {
             store.residency_mode = cs.miss_register().is_some();
         }
         store.cas = Some(cs);
-        store.max_t = 1;
+        store.max_t = max_t;
         store
     }
 

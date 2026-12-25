@@ -505,6 +505,16 @@ impl BinaryCursor {
                             ColumnBatch::empty()
                         };
 
+                        // Row-level filter, before any replay. It tests only what
+                        // identifies a fact, which is also what replay matches rows to
+                        // history on, so filtering both sides first leaves the rows that
+                        // filtering the replayed leaflet would. Replay hashes every row
+                        // it is given: without this, a point read below the index `t`
+                        // hashes a whole leaflet to return one row.
+                        if !self.filter.is_empty() && !batch.is_empty() {
+                            batch = filter_batch(&self.filter, &batch, self.order);
+                        }
+
                         // Time-travel replay: if to_t < index_t, reconstruct leaflet state
                         // at to_t using the history sidecar.
                         if self.need_replay() {
@@ -514,22 +524,20 @@ impl BinaryCursor {
                             let needs_leaflet_replay = entry.history_max_t > to_t_u32
                                 || batch_has_rows_above_t(&batch, to_t_u32);
 
-                            if needs_leaflet_replay && entry.history_len > 0 {
-                                let history = leaf
-                                    .handle
-                                    .load_sidecar_segment(self.current_leaflet_idx - 1)?;
-                                // An encoded sidecar segment can contain no
-                                // events. Base assertions newer than `to_t`
-                                // still need to be undone in that case.
+                            if needs_leaflet_replay {
+                                // An encoded sidecar segment can contain no events, and a
+                                // leaflet can have no segment. Base assertions newer than
+                                // `to_t` still need to be undone in either case.
+                                let history = if entry.history_len > 0 {
+                                    leaf.handle.load_sidecar_segment_filtered(
+                                        self.current_leaflet_idx - 1,
+                                        &self.filter,
+                                    )?
+                                } else {
+                                    Vec::new()
+                                };
                                 if let Some(replayed) =
                                     replay_leaflet(&batch, &history, self.to_t, self.order)
-                                {
-                                    batch = replayed;
-                                }
-                            } else if needs_leaflet_replay {
-                                // No sidecar but base rows have t > to_t: filter them out.
-                                if let Some(replayed) =
-                                    replay_leaflet(&batch, &[], self.to_t, self.order)
                                 {
                                     batch = replayed;
                                 }
@@ -544,13 +552,6 @@ impl BinaryCursor {
                             self.current_leaf = Some(leaf);
                             return Err(err);
                         }
-                    };
-
-                    // Apply row-level filter.
-                    let batch = if self.filter.is_empty() || batch.is_empty() {
-                        batch
-                    } else {
-                        filter_batch(&self.filter, &batch, self.order)
                     };
 
                     // Apply overlay merge if we have overlay ops.
@@ -1460,5 +1461,341 @@ mod tests {
         assert!(in_graph.leaflet_decode_set(false).contains(ColumnId::GId));
         let any_graph = narrow(on_predicate);
         assert!(!any_graph.leaflet_decode_set(false).contains(ColumnId::GId));
+    }
+
+    /// One fact's events, `(t, asserted)` in `t` order, alternating from an
+    /// assertion.
+    type Lifecycle = (RunRecordV2, Vec<(u32, bool)>);
+
+    /// Index `facts` at `max_t` in `order`, as a build does: a live fact's
+    /// last assertion is its row, and its earlier events go to the sidecar.
+    fn index_lifecycles(
+        facts: &[Lifecycle],
+        order: RunSortOrder,
+        leaflet_rows: usize,
+        leaf_rows: usize,
+        max_t: i64,
+    ) -> (
+        Arc<BinaryIndexStore>,
+        Arc<crate::format::branch::BranchManifest>,
+    ) {
+        use crate::format::branch::{BranchManifest, LeafEntry};
+        use crate::format::leaf::LeafWriter;
+        use crate::read::binary_index_store::tests::empty_store_at;
+        use fluree_db_core::content_kind::ContentKind;
+        use fluree_db_core::{ContentStore, MemoryContentStore};
+
+        let mut facts = facts.to_vec();
+        let cmp = cmp_v2_for_order(order);
+        facts.sort_by(|a, b| cmp(&a.0, &b.0));
+        let mut writer = LeafWriter::new(order, leaflet_rows, leaf_rows, 1);
+        for (fact, events) in &facts {
+            let at = |t: u32| RunRecordV2 { t, ..*fact };
+            let (last_t, live) = *events.last().unwrap();
+            let past = events.len() - usize::from(live);
+            let transitions: Vec<(RunRecordV2, u8)> = events[..past]
+                .iter()
+                .map(|&(t, asserted)| (at(t), u8::from(asserted)))
+                .collect();
+            writer.push_transitions(&transitions);
+            if live {
+                writer.push_record(at(last_t)).unwrap();
+            }
+        }
+        let mem = MemoryContentStore::new();
+        let put = |kind: ContentKind, bytes: Vec<u8>| {
+            let mem = mem.clone();
+            crate::read::binary_index_store::run_sync_on_runtime(async move {
+                mem.put(kind, &bytes)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))
+            })
+            .unwrap()
+        };
+        let leaves = writer
+            .finish()
+            .unwrap()
+            .into_iter()
+            .map(|leaf| LeafEntry {
+                first_key: leaf.first_key,
+                last_key: leaf.last_key,
+                row_count: leaf.total_rows,
+                leaf_cid: put(ContentKind::IndexLeaf, leaf.leaf_bytes),
+                sidecar_cid: leaf
+                    .sidecar_bytes
+                    .map(|bytes| put(ContentKind::HistorySidecar, bytes)),
+            })
+            .collect();
+        let cs: Arc<dyn ContentStore> = Arc::new(mem);
+        (
+            Arc::new(empty_store_at(cs, max_t)),
+            Arc::new(BranchManifest { leaves }),
+        )
+    }
+
+    /// A row as a test compares it: `(g_id, s_id, p_id, o_key, o_i, t)`.
+    type Row = (u32, u64, u32, u64, u64, u32);
+
+    /// The rows a cursor bound to `filter` reads at `to_t`.
+    fn read_at(
+        store: &Arc<BinaryIndexStore>,
+        branch: &Arc<crate::format::branch::BranchManifest>,
+        order: RunSortOrder,
+        filter: &BinaryFilter,
+        to_t: i64,
+    ) -> Vec<Row> {
+        let bound = |low: bool| RunRecordV2 {
+            s_id: SubjectId(filter.s_id.unwrap_or(if low { 0 } else { u64::MAX })),
+            p_id: filter.p_id.unwrap_or(if low { 0 } else { u32::MAX }),
+            o_type: filter.o_type.unwrap_or(if low { 0 } else { u16::MAX }),
+            o_key: filter.o_key.unwrap_or(if low { 0 } else { u64::MAX }),
+            o_i: filter.o_i.unwrap_or(if low { 0 } else { LIST_INDEX_NONE }),
+            t: 0,
+            g_id: filter.g_id.unwrap_or(if low { 0 } else { u32::MAX }),
+        };
+        let mut cursor = BinaryCursor::new(
+            Arc::clone(store),
+            order,
+            Arc::clone(branch),
+            &bound(true),
+            &bound(false),
+            filter.clone(),
+            ColumnProjection::all(),
+        );
+        cursor.set_to_t(to_t);
+        let mut rows = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            rows.extend((0..batch.row_count).map(|i| {
+                (
+                    batch.g_id.get_or(i, 0),
+                    batch.s_id.get(i),
+                    batch.p_id.get(i),
+                    batch.o_key.get(i),
+                    batch.o_i.get_or(i, LIST_INDEX_NONE),
+                    batch.t.get(i),
+                )
+            }));
+        }
+        rows
+    }
+
+    fn fact(s_id: u64, p_id: u32, o_key: u64) -> RunRecordV2 {
+        RunRecordV2 {
+            o_key,
+            o_type: 3,
+            o_i: LIST_INDEX_NONE,
+            ..make_key(s_id, p_id)
+        }
+    }
+
+    /// A read below the index `t` replays only the facts its filter can
+    /// return, not the leaflet they are in: a join that probes one subject at
+    /// a time replayed the whole leaflet for each.
+    #[test]
+    fn a_point_read_below_the_index_replays_only_its_own_facts() {
+        use crate::read::replay::REPLAYED;
+
+        // 1,000 subjects. Since t 1, every second one has gained a property
+        // and every tenth one's value has changed.
+        let mut facts: Vec<Lifecycle> = Vec::new();
+        for s in 1..=1_000u64 {
+            if s % 10 == 0 {
+                facts.push((fact(s, 1, s), vec![(1, true), (2, false)]));
+                facts.push((fact(s, 1, s + 5_000), vec![(2, true)]));
+            } else {
+                facts.push((fact(s, 1, s), vec![(1, true)]));
+            }
+            if s % 2 == 0 {
+                facts.push((fact(s, 2, 7), vec![(2, true)]));
+            }
+        }
+        let (store, branch) = index_lifecycles(&facts, RunSortOrder::Spot, 10_000, 100_000, 2);
+
+        for (s, at_most) in [(501, 1), (502, 2), (500, 4)] {
+            let filter = BinaryFilter {
+                s_id: Some(s),
+                ..Default::default()
+            };
+            REPLAYED.with(|n| n.set(0));
+            let rows = read_at(&store, &branch, RunSortOrder::Spot, &filter, 1);
+            assert_eq!(
+                rows,
+                [(0, s, 1, s, LIST_INDEX_NONE, 1)],
+                "subject {s} as it stood at t 1"
+            );
+            let replayed = REPLAYED.with(std::cell::Cell::get);
+            assert!(
+                replayed <= at_most,
+                "reading subject {s} replayed {replayed} rows and events, not {at_most}"
+            );
+        }
+    }
+
+    /// Every order, dedicated and pooled, under every filter a read binds, at
+    /// every `t` from before the first commit to the index's own: the rows are
+    /// the facts that stood at that `t`. Facts are retracted and asserted
+    /// again, a property holds several values, and one holds a list that
+    /// repeats a value at different places.
+    #[test]
+    fn filtered_reads_below_the_index_return_the_facts_of_their_t() {
+        const MAX_T: u32 = 6;
+        const SUBJECTS: u64 = 16;
+        const LIST: u32 = 3;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut lifecycles = |graphs: &[u32]| {
+            let mut facts: Vec<Lifecycle> = Vec::new();
+            for &g_id in graphs {
+                for s in 1..=SUBJECTS {
+                    for (p, values, places) in [(1, 2, None), (2, 3, None), (LIST, 2, Some(3))] {
+                        for o in 1..=values {
+                            for o_i in places.map_or(vec![LIST_INDEX_NONE], |n| (0..n).collect()) {
+                                let mut events = Vec::new();
+                                for t in 1..=MAX_T {
+                                    if draw(3) == 0 {
+                                        events.push((t, events.len() % 2 == 0));
+                                    }
+                                }
+                                if !events.is_empty() {
+                                    let fact = RunRecordV2 {
+                                        o_i,
+                                        g_id,
+                                        ..fact(s, p, o)
+                                    };
+                                    facts.push((fact, events));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            facts
+        };
+        let standing = |facts: &[Lifecycle], filter: &BinaryFilter, to_t: u32| {
+            let mut rows: Vec<Row> = facts
+                .iter()
+                .filter(|(f, _)| {
+                    filter.matches(f.s_id.as_u64(), f.p_id, f.o_type, f.o_key, f.o_i)
+                        && filter.matches_graph(f.g_id)
+                })
+                .filter_map(|(f, events)| {
+                    let (t, asserted) = *events.iter().rfind(|(t, _)| *t <= to_t)?;
+                    asserted.then_some((f.g_id, f.s_id.as_u64(), f.p_id, f.o_key, f.o_i, t))
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+
+        let mut filters = vec![BinaryFilter::default()];
+        for s in 1..=SUBJECTS {
+            filters.push(BinaryFilter {
+                s_id: Some(s),
+                ..Default::default()
+            });
+        }
+        for p in 1..=LIST {
+            let p_id = Some(p);
+            filters.push(BinaryFilter {
+                p_id,
+                ..Default::default()
+            });
+            for s in 1..=SUBJECTS {
+                filters.push(BinaryFilter {
+                    s_id: Some(s),
+                    p_id,
+                    ..Default::default()
+                });
+            }
+            for o in 1..=4 {
+                let (o_type, o_key) = (Some(3), Some(o));
+                filters.push(BinaryFilter {
+                    o_type,
+                    o_key,
+                    ..Default::default()
+                });
+                filters.push(BinaryFilter {
+                    p_id,
+                    o_type,
+                    o_key,
+                    ..Default::default()
+                });
+                for s in 1..=SUBJECTS {
+                    filters.push(BinaryFilter {
+                        s_id: Some(s),
+                        p_id,
+                        o_type,
+                        o_key,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        for o_i in 0..3 {
+            filters.push(BinaryFilter {
+                p_id: Some(LIST),
+                o_i: Some(o_i),
+                ..Default::default()
+            });
+            for s in 1..=SUBJECTS {
+                filters.push(BinaryFilter {
+                    s_id: Some(s),
+                    p_id: Some(LIST),
+                    o_type: Some(3),
+                    o_key: Some(1),
+                    o_i: Some(o_i),
+                    ..Default::default()
+                });
+            }
+        }
+
+        let dedicated = lifecycles(&[0]);
+        let pooled = lifecycles(&[1, 2]);
+        let in_graph = |g_id: Option<u32>| {
+            filters
+                .iter()
+                .map(move |f| BinaryFilter { g_id, ..f.clone() })
+        };
+        let mut reads = 0usize;
+        for order in [
+            RunSortOrder::Spot,
+            RunSortOrder::Psot,
+            RunSortOrder::Post,
+            RunSortOrder::Opst,
+            RunSortOrder::Gspo,
+            RunSortOrder::SpotG,
+            RunSortOrder::PsotG,
+            RunSortOrder::PostG,
+            RunSortOrder::OpstG,
+        ] {
+            let (facts, filters): (&[Lifecycle], Vec<BinaryFilter>) = if order.is_pooled() {
+                let graphs = [None, Some(1), Some(2)].into_iter();
+                (&pooled, graphs.flat_map(in_graph).collect())
+            } else {
+                (&dedicated, filters.clone())
+            };
+            for (leaflet_rows, leaf_rows) in [(8, 32), (1_000, 10_000)] {
+                let (store, branch) =
+                    index_lifecycles(facts, order, leaflet_rows, leaf_rows, i64::from(MAX_T));
+                for to_t in 0..=MAX_T {
+                    for filter in &filters {
+                        let mut rows = read_at(&store, &branch, order, filter, i64::from(to_t));
+                        rows.sort_unstable();
+                        assert_eq!(
+                            rows,
+                            standing(facts, filter, to_t),
+                            "{order:?}, {leaflet_rows} rows a leaflet, t {to_t}, {filter:?}"
+                        );
+                        reads += 1;
+                    }
+                }
+            }
+        }
+        assert!(reads > 50_000, "{reads} reads");
     }
 }
