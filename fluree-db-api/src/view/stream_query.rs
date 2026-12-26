@@ -305,12 +305,18 @@ impl Fluree {
         // buffered `execute_view_internal_with_r2rml`); no-op without `iceberg`
         // and never consulted for plain queries.
         let r2rml = crate::r2rml_provider!(self);
-        crate::graph_source::prepare_graph_sources([db], &r2rml, options)?;
+        crate::graph_source::prepare_graph_sources(
+            [db],
+            executable.graph_policies.as_deref(),
+            &r2rml,
+            options,
+        )?;
         let mut prepare_config = PrepareConfig::current(db.binary_store.as_ref());
         prepare_config.planning = prepare_config.planning.with_dataset_scope(union.as_ref());
         let prepare_config = prepare_config
             .with_graph_sources(&r2rml)
             .with_target(db.member_kind())
+            .with_view(super::view_reads(db, executable, union.as_ref()))
             .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = fluree_db_query::execute::prepare_execution_with_config(
             db_ref,

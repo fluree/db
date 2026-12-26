@@ -390,8 +390,15 @@ impl DataSetDb {
     }
 
     /// Attach a history time range (from_t, to_t) for history/changes queries.
+    ///
+    /// A range is of what the graphs stored. No API has a past to ask for.
     pub fn with_history_range(mut self, from_t: i64, to_t: i64) -> Self {
         self.history_range = Some((from_t, to_t));
+        for view in self.default.iter_mut().chain(self.named.values_mut()) {
+            if view.attached().is_some() {
+                *view = view.clone().reading_stored();
+            }
+        }
         self
     }
 

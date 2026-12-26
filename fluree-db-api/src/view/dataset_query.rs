@@ -726,19 +726,10 @@ impl Fluree {
         Vec<crate::Batch>,
         Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
     )> {
-        let noop = crate::NoOpR2rmlProvider::new();
-        self.execute_dataset_internal_with_r2rml(
-            dataset,
-            vars,
-            executable,
-            tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
-            options,
-        )
-        .await
+        let own = super::OwnProvider::of_dataset(self, dataset);
+        let r2rml = own.as_providers();
+        self.execute_dataset_internal_with_r2rml(dataset, vars, executable, tracker, r2rml, options)
+            .await
     }
 
     /// Execute against dataset with explicit R2RML provider.
@@ -789,8 +780,13 @@ impl Fluree {
         tracker.record_policy_enforcement(dataset.policy_enforcement());
 
         // Time-pinned graph-source views read that table state, never current.
-        crate::graph_source::prepare_graph_sources(dataset.views(), r2rml.table_provider, options)
-            .map_err(query_error_to_api_error)?;
+        crate::graph_source::prepare_graph_sources(
+            dataset.views(),
+            None,
+            r2rml.table_provider,
+            options,
+        )
+        .map_err(query_error_to_api_error)?;
 
         let primary = dataset
             .primary()
@@ -845,6 +841,10 @@ impl Fluree {
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
             .for_request(Some(tracker), options.cancellation.as_ref())
+            .with_view(fluree_db_query::lookup::ViewReads {
+                policy: primary.policy_enforcer(),
+                ..Default::default()
+            })
             .with_dataset(&runtime_dataset);
         let prepared = prepare_execution_with_config(db, executable, &prepare_config)
             .await
@@ -969,19 +969,10 @@ impl Fluree {
         ),
         fluree_db_query::QueryError,
     > {
-        let noop = crate::NoOpR2rmlProvider::new();
-        self.execute_dataset_tracked_with_r2rml(
-            dataset,
-            vars,
-            executable,
-            tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
-            options,
-        )
-        .await
+        let own = super::OwnProvider::of_dataset(self, dataset);
+        let r2rml = own.as_providers();
+        self.execute_dataset_tracked_with_r2rml(dataset, vars, executable, tracker, r2rml, options)
+            .await
     }
 
     async fn execute_dataset_tracked_with_r2rml(
@@ -1003,7 +994,12 @@ impl Fluree {
         // aggregated across every graph the dataset can read.
         tracker.record_policy_enforcement(dataset.policy_enforcement());
 
-        crate::graph_source::prepare_graph_sources(dataset.views(), r2rml.table_provider, options)?;
+        crate::graph_source::prepare_graph_sources(
+            dataset.views(),
+            None,
+            r2rml.table_provider,
+            options,
+        )?;
 
         let primary = dataset.primary().ok_or_else(|| {
             fluree_db_query::QueryError::InvalidQuery("Dataset has no default graphs".into())
@@ -1056,6 +1052,10 @@ impl Fluree {
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
             .for_request(Some(tracker), options.cancellation.as_ref())
+            .with_view(fluree_db_query::lookup::ViewReads {
+                policy: primary.policy_enforcer(),
+                ..Default::default()
+            })
             .with_dataset(&runtime_dataset);
         let mut prepared = prepare_execution_with_config(db, executable, &prepare_config)
             .await

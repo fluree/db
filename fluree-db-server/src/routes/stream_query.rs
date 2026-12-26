@@ -492,7 +492,7 @@ async fn plan_with_ledger_defaults(
     let graph = fluree
         .wrap_policy_defaults(GraphDb::from_ledger_state(&ledger_state))
         .await?;
-    if graph.is_root() {
+    if graph.is_unfiltered() {
         let plan = fluree
             .plan_stream_query_with_options(&graph, input, options)
             .await?;

@@ -232,6 +232,10 @@ fn hash_executable<H: Hasher>(
         None => 0u8.hash(h),
         Some(policies) => {
             1u8.hash(h);
+            let mut own = policies.own().flatten();
+            if own.any(|policy| policy.attached().is_some()) {
+                return Err("live values");
+            }
             if !policies.hash_own_policies(h) {
                 return Err("f:query policy");
             }

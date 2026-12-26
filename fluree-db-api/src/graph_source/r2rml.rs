@@ -3923,7 +3923,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
     async fn lookup(
         &self,
         graph_source_id: &str,
-        _graph: Option<fluree_db_core::GraphId>,
+        graph: Option<fluree_db_core::GraphId>,
         reads: Vec<fluree_db_query::r2rml::LookupRead>,
         memory: &QueryCancellation,
     ) -> QueryResult<Vec<fluree_db_query::r2rml::LookupAnswer>> {
@@ -3931,7 +3931,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
             QueryError::Internal(format!("graph source '{graph_source_id}' is not an API"))
         })?;
         source
-            .lookup(self.fluree, &self.api_session, reads, memory)
+            .lookup(self.fluree, &self.api_session, graph, reads, memory)
             .await
     }
 
