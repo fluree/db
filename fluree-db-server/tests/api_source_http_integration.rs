@@ -3,6 +3,9 @@
 #![cfg(feature = "http")]
 
 use axum::body::Body;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ed25519_dalek::{Signer, SigningKey};
 use fluree_db_server::routes::build_router;
 use fluree_db_server::{AppState, ServerConfig, TelemetryConfig};
 use http::{Request, StatusCode};
@@ -15,12 +18,16 @@ use wiremock::matchers::{header, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn server() -> (TempDir, Arc<AppState>) {
+    server_with(ServerConfig::default()).await
+}
+
+async fn server_with(config: ServerConfig) -> (TempDir, Arc<AppState>) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = ServerConfig {
         cors_enabled: false,
         indexing_enabled: false,
         storage_path: Some(tmp.path().to_path_buf()),
-        ..Default::default()
+        ..config
     };
     let telemetry = TelemetryConfig::with_server_config(&cfg);
     let state = Arc::new(AppState::new(cfg, telemetry).await.expect("AppState::new"));
@@ -28,13 +35,25 @@ async fn server() -> (TempDir, Arc<AppState>) {
 }
 
 async fn post(state: &Arc<AppState>, uri: &str, kind: &str, body: String) -> (StatusCode, String) {
-    let request = Request::builder()
+    post_with(state, uri, kind, &[], body).await
+}
+
+async fn post_with(
+    state: &Arc<AppState>,
+    uri: &str,
+    kind: &str,
+    headers: &[(&str, &str)],
+    body: String,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
         .method("POST")
         .uri(format!("/v1/fluree/{uri}"))
         .header("content-type", kind)
-        .header("accept", "application/json")
-        .body(Body::from(body))
-        .unwrap();
+        .header("accept", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::from(body)).unwrap();
     let response = build_router(state.clone()).oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response
@@ -172,4 +191,112 @@ async fn a_request_cannot_name_an_unlisted_variable_or_an_unknown_field() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {text}");
         assert!(text.contains(why), "{why}: {text}");
     }
+}
+
+/// A bearer token with these claims, and the right to do anything with data.
+fn token(claims: Value) -> String {
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let public = key.verifying_key().to_bytes();
+    let mut all = json!({
+        "iss": fluree_db_credential::did_from_pubkey(&public),
+        "exp": std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + 600,
+        "fluree.ledger.read.all": true,
+        "fluree.ledger.write.all": true,
+    });
+    all.as_object_mut()
+        .unwrap()
+        .extend(claims.as_object().unwrap().clone());
+    let encode = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+    let header =
+        json!({"alg": "EdDSA", "jwk": {"kty": "OKP", "crv": "Ed25519", "x": encode(&public)}});
+    let signed = format!(
+        "{}.{}",
+        encode(header.to_string().as_bytes()),
+        encode(all.to_string().as_bytes())
+    );
+    let signature = key.sign(signed.as_bytes()).to_bytes();
+    format!("Bearer {signed}.{}", encode(&signature))
+}
+
+/// The operator names a claim for the customer's id and a header for their
+/// token. Nothing else in a request can set either.
+#[tokio::test]
+async fn an_api_is_sent_the_session_of_whoever_asks() {
+    let api = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(|request: &wiremock::Request| {
+            let header = |name: &str| request.headers[name].to_str().unwrap().to_owned();
+            let status = format!("{} {}", header("authorization"), header("x-customer"));
+            ResponseTemplate::new(200).set_body_string(json!({ "status": status }).to_string())
+        })
+        .mount(&api)
+        .await;
+    let (_tmp, state) = server_with(ServerConfig {
+        data_auth_mode: fluree_db_server::config::DataAuthMode::Optional,
+        data_auth_insecure_accept_any_issuer: true,
+        data_auth_session_values: vec![
+            "customerId=claim:customer_id".parse().unwrap(),
+            "accessToken=header:x-customer-token".parse().unwrap(),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let json = "application/json";
+    let gateway = token(json!({}));
+    let auth = [("authorization", gateway.as_str())];
+    let create = json!({"ledger": "payments:main"}).to_string();
+    let (status, body) = post_with(&state, "create", json, &auth, create).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let payee = json!({
+        "@context": {"ex": "http://ex/"},
+        "ledger": "payments:main",
+        "insert": [{"@id": "http://ex/payee/1", "@type": "ex:Payee", "ex:name": "Ada"}],
+    });
+    let (status, body) = post_with(&state, "update", json, &auth, payee.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut map = map_body(&api.uri());
+    map["headers"] = json!({});
+    map["session_headers"] = json!({"Authorization": "Bearer {session.accessToken}"});
+    map["mappings"]["payees"]["request"]["headers"] = json!({"X-Customer": "{session.customerId}"});
+    let (status, body) = post_with(&state, "api/map", json, &auth, map.to_string()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let sparql = "PREFIX ex: <http://ex/> SELECT ?status FROM <payments:main> \
+                  FROM NAMED <payee-api:main> WHERE { ?payee ex:name ?name . \
+                  GRAPH <payee-api:main> { ?payee ex:status ?status } }";
+    let ada = token(json!({"customer_id": 42}));
+    let bo = token(json!({"customer_id": "43"}));
+    for uri in ["query", "stream/query"] {
+        for (who, own, want) in [
+            (&ada, "ada-token", "Bearer ada-token 42"),
+            (&bo, "bo-token", "Bearer bo-token 43"),
+        ] {
+            let headers = [("authorization", who.as_str()), ("x-customer-token", own)];
+            let kind = "application/sparql-query";
+            let (status, body) = post_with(&state, uri, kind, &headers, sparql.into()).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert!(body.contains(want), "{uri}: {body}");
+        }
+    }
+    let asked = api.received_requests().await.unwrap().len();
+    for (headers, missing) in [
+        (vec![("x-customer-token", "t")], "session.customerId"),
+        (vec![("authorization", ada.as_str())], "session.accessToken"),
+        // A claim that the table does not name, and headers called like values.
+        (
+            vec![
+                ("authorization", gateway.as_str()),
+                ("x-customer-token", "t"),
+                ("customer_id", "42"),
+                ("customerId", "42"),
+            ],
+            "session.customerId",
+        ),
+    ] {
+        let kind = "application/sparql-query";
+        let (status, body) = post_with(&state, "query", kind, &headers, sparql.into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{missing}: {body}");
+        assert!(body.contains(missing), "{missing}: {body}");
+    }
+    assert_eq!(api.received_requests().await.unwrap().len(), asked);
 }

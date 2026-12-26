@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use fluree_db_iceberg::auth::SendCatalogAuth;
 use fluree_db_iceberg::net::service_client_builder;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{StatusCode, Url};
 use tokio::sync::Semaphore;
 use tracing::Instrument;
@@ -21,7 +21,8 @@ use tracing::Instrument;
 use crate::config::{ApiGsConfig, Limits};
 use crate::connection_error::{ConnectionError, Result};
 use crate::error::HttpSourceError;
-use crate::request::RenderedRequest;
+use crate::request::{fill, is_header_value, Method, RenderedRequest, Values};
+use crate::template::Template;
 
 /// The least wait after a 429 or 503: it doubles each time, up to the longest.
 /// An API that says to come back at once, or does not say when, is not asked
@@ -33,7 +34,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Body(Arc<str>),
-    /// 404 or 410: there is nothing there.
+    /// 404, 410 or 204: there is nothing there.
     Nothing,
 }
 
@@ -42,6 +43,8 @@ pub struct ApiClient {
     http: reqwest::Client,
     base: Url,
     headers: HeaderMap,
+    /// Filled for each request: the client serves every caller.
+    session_headers: Vec<(HeaderName, Template)>,
     auth: Arc<dyn SendCatalogAuth>,
     limits: Limits,
     in_flight: Semaphore,
@@ -81,6 +84,7 @@ impl ApiClient {
             http,
             base,
             headers,
+            session_headers: config.session_templates()?,
             auth,
             in_flight: Semaphore::new(limits.in_flight),
             limits,
@@ -92,8 +96,16 @@ impl ApiClient {
     }
 
     /// Make `request`, which `name` describes in messages. A 429 or 503 is
-    /// tried again, as the same request, until the limit on that runs out.
-    pub async fn get(&self, request: &RenderedRequest, name: &str) -> Result<Answer> {
+    /// tried again, as the same request, until the limit on that runs out, if
+    /// the request is `repeatable`. `session` holds the values that the
+    /// connection's own headers take from the caller's session.
+    pub async fn send(
+        &self,
+        request: &RenderedRequest,
+        name: &str,
+        repeatable: bool,
+        session: &Values,
+    ) -> Result<Answer> {
         let span = tracing::debug_span!(
             "api_call",
             request = name,
@@ -104,7 +116,9 @@ impl ApiClient {
         );
         let started = Instant::now();
         async {
-            let answer = self.get_patiently(request, name).await;
+            let answer = self
+                .send_patiently(request, name, repeatable, session)
+                .await;
             let span = tracing::Span::current();
             span.record("elapsed_ms", started.elapsed().as_millis() as u64);
             if let Ok(Answer::Body(body)) = &answer {
@@ -120,8 +134,15 @@ impl ApiClient {
         .await
     }
 
-    async fn get_patiently(&self, request: &RenderedRequest, name: &str) -> Result<Answer> {
+    async fn send_patiently(
+        &self,
+        request: &RenderedRequest,
+        name: &str,
+        repeatable: bool,
+        session: &Values,
+    ) -> Result<Answer> {
         let url = self.url(request)?;
+        let session = self.session_headers(session)?;
         let patience = Duration::from_secs(self.limits.retry_secs);
         let mut wait = FIRST_WAIT;
         let mut attempts = 0;
@@ -133,7 +154,7 @@ impl ApiClient {
             // Held for the attempt alone, so waiting blocks no other request.
             let permit = self.in_flight.acquire().await;
             let started = *first_sent.get_or_insert_with(Instant::now);
-            let response = self.send(&url, request, name).await?;
+            let response = self.send_once(&url, request, &session, name).await?;
             let status = response.status();
             tracing::Span::current()
                 .record("status", status.as_u16())
@@ -143,6 +164,15 @@ impl ApiClient {
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
             ) {
                 return self.read(response, name).await;
+            }
+            if !repeatable {
+                return Err(call(
+                    name,
+                    format!(
+                        "the API answered {status}, and the mapping does not say that this \
+                         request is `repeatable`"
+                    ),
+                ));
             }
             let pause = retry_after(&response).unwrap_or_default().max(wait);
             drop((permit, response));
@@ -179,10 +209,36 @@ impl ApiClient {
         Ok(url)
     }
 
-    async fn send(
+    /// The connection's headers for this caller. An error does not hold a value.
+    fn session_headers(&self, session: &Values) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        for (name, template) in &self.session_headers {
+            let mut inputs = template.inputs();
+            if let Some(missing) = inputs.find(|input| session.is_blank(input)) {
+                return Err(source_error(format!(
+                    "the session has no value for `{missing}`, which the header `{name}` needs"
+                )));
+            }
+            let text = fill(template, session)?;
+            let value = HeaderValue::from_str(&text)
+                .ok()
+                .filter(|_| is_header_value(&text));
+            let mut value = value.ok_or_else(|| {
+                source_error(format!(
+                    "the header `{name}` cannot hold what the session gives for it"
+                ))
+            })?;
+            value.set_sensitive(true);
+            headers.insert(name, value);
+        }
+        Ok(headers)
+    }
+
+    async fn send_once(
         &self,
         url: &Url,
         request: &RenderedRequest,
+        session: &HeaderMap,
         name: &str,
     ) -> Result<reqwest::Response> {
         let mut headers = HeaderMap::new();
@@ -198,11 +254,19 @@ impl ApiClient {
         }
         // Last, so a mapping's header never stands in for a credential.
         headers.extend(self.auth.request_headers(url.as_str()).await?);
-        for (key, value) in &self.headers {
+        for (key, value) in self.headers.iter().chain(session) {
             headers.insert(key, value.clone());
         }
-        self.http
-            .get(url.clone())
+        let method = match request.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+        };
+        let mut sending = self.http.request(method, url.clone());
+        if let Some(body) = &request.body {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            sending = sending.body(body.clone());
+        }
+        sending
             .headers(headers)
             .send()
             .await
@@ -211,13 +275,16 @@ impl ApiClient {
 
     async fn read(&self, mut response: reqwest::Response, name: &str) -> Result<Answer> {
         let status = response.status();
-        if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::NO_CONTENT
+        ) {
             return Ok(Answer::Nothing);
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(call(
                 name,
-                format!("the API answered {status}: it refused the connection's credentials"),
+                format!("the API answered {status}: it refused the credentials it was sent"),
             ));
         }
         if status.is_redirection() {

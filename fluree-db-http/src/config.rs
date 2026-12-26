@@ -10,10 +10,12 @@ use std::sync::Arc;
 use fluree_db_iceberg::auth::AuthConfig;
 use fluree_db_iceberg::net::validate_service_url;
 use fluree_db_iceberg::{ConfigValue, SecretResolver};
+use reqwest::header::HeaderName;
 use serde::{Deserialize, Serialize};
 
 use crate::connection_error::{ConnectionError, Result};
-use crate::request::is_reserved_header;
+use crate::request::{is_header_value, is_reserved_header};
+use crate::template::{Part, Template, SESSION};
 
 /// Persisted configuration of one API graph source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +32,12 @@ pub struct ApiGsConfig {
     /// Sent with every request, such as an API key's header.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, ConfigValue>,
+
+    /// Sent with every request, and made from the session of whoever runs the
+    /// query, such as `"Authorization": "Bearer {session.accessToken}"` for an
+    /// API that wants its own customer's token.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_headers: BTreeMap<String, String>,
 
     pub mappings: Vec<StoredMapping>,
 
@@ -57,6 +65,11 @@ pub struct ApiGsConfig {
     /// (see the Iceberg config's field of the same name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_allow: Option<bool>,
+
+    /// Whether the source is read under the policy of `ledger`, as a query of that
+    /// ledger is, and has no `model` or `default_allow` of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ledger_policy: bool,
 
     #[serde(default)]
     pub limits: Limits,
@@ -111,12 +124,14 @@ impl ApiGsConfig {
             base_url: base_url.into(),
             auth: AuthConfig::default(),
             headers: BTreeMap::new(),
+            session_headers: BTreeMap::new(),
             mappings: Vec::new(),
             ledger: None,
             ledger_instance: None,
             model: None,
             model_instance: None,
             default_allow: None,
+            ledger_policy: false,
             limits: Limits::default(),
         }
     }
@@ -146,7 +161,7 @@ impl ApiGsConfig {
                 "the base URL holds a user name or password; use `auth` or `headers`".into(),
             );
         }
-        for name in self.headers.keys() {
+        for name in self.headers.keys().chain(self.session_headers.keys()) {
             if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
                 return refuse(format!("`{name}` is not a header name"));
             }
@@ -156,9 +171,18 @@ impl ApiGsConfig {
                 return refuse(format!("the header `{name}` is set by the client"));
             }
             if name.eq_ignore_ascii_case("authorization") && self.auth != AuthConfig::None {
-                return refuse("`Authorization` is given twice, by `auth` and by `headers`".into());
+                return refuse("`Authorization` is given twice, by `auth` and by a header".into());
             }
         }
+        for name in self.session_headers.keys() {
+            let mut fixed = self.headers.keys();
+            if fixed.any(|fixed| fixed.eq_ignore_ascii_case(name)) {
+                return refuse(format!(
+                    "the header `{name}` is given twice, by `headers` and by `session_headers`"
+                ));
+            }
+        }
+        self.session_templates()?;
         let limits = &self.limits;
         for (name, zero) in [
             ("calls_per_query", limits.calls_per_query == 0),
@@ -178,6 +202,49 @@ impl ApiGsConfig {
             return refuse(format!("the limit `in_flight` cannot be over {most}"));
         }
         Ok(())
+    }
+
+    /// The session headers, by name, each with what it is made of.
+    pub(crate) fn session_templates(&self) -> Result<Vec<(HeaderName, Template)>> {
+        let templates = self.session_headers.iter().map(|(name, text)| {
+            let refuse = |reason: String| {
+                ConnectionError::Config(format!("the session header `{name}` {reason}"))
+            };
+            let key = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| refuse("is not a header name".into()))?;
+            let template = Template::parse(text).map_err(refuse)?;
+            let from_session = |part: &Part| match part {
+                Part::Text(text) => is_header_value(text),
+                Part::Input(name) => name.starts_with(SESSION),
+                Part::Value(_) => false,
+            };
+            if !template.parts.iter().all(from_session) {
+                return Err(refuse(
+                    "can hold printable ASCII and `{session.name}` alone".into(),
+                ));
+            }
+            if template.as_constant().is_some() {
+                return Err(refuse(
+                    "takes nothing from the session; give it under `headers`".into(),
+                ));
+            }
+            Ok((key, template))
+        });
+        templates.collect()
+    }
+
+    /// The names of the session values that every request needs, as in
+    /// `{session.name}`.
+    pub fn session_inputs(&self) -> Result<Vec<String>> {
+        let mut names: Vec<String> = self
+            .session_templates()?
+            .iter()
+            .flat_map(|(_, template)| template.inputs())
+            .map(ToOwned::to_owned)
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     /// Resolve every `secret_ref`. Fields without one clone through untouched.
@@ -233,6 +300,32 @@ mod tests {
             c.headers.insert("Authorization".into(), "Key k".into());
         })
         .unwrap();
+        let session = |name: &'static str, text: &'static str| {
+            move |c: &mut ApiGsConfig| {
+                c.session_headers.insert(name.into(), text.into());
+            }
+        };
+        with(&session("Authorization", "Bearer {session.token}")).unwrap();
+        let mut config = ApiGsConfig::new("https://api.example.com");
+        session("Authorization", "Bearer {session.token}")(&mut config);
+        session("X-Who", "{session.region}/{session.token}")(&mut config);
+        assert_eq!(
+            config.session_inputs().unwrap(),
+            ["session.region", "session.token"]
+        );
+        for (name, text, reason) in [
+            ("Host", "{session.a}", "set by the client"),
+            ("X A", "{session.a}", "not a header name"),
+            ("X-A", "fixed", "takes nothing from the session"),
+            ("X-A", "{session.a", "never closed"),
+            ("X-A", "{id}", "`{session.name}` alone"),
+            ("X-A", "{new.uuid}", "`{session.name}` alone"),
+            ("X-A", "{$.a}", "`{session.name}` alone"),
+            ("X-A", "é {session.a}", "`{session.name}` alone"),
+        ] {
+            let error = with(&session(name, text)).unwrap_err();
+            assert!(error.contains(reason), "{name}: {text}: {error}");
+        }
         for (change, reason) in [
             (
                 &(|c: &mut ApiGsConfig| c.base_url = "http://169.254.169.254/".into())
@@ -252,6 +345,22 @@ mod tests {
                 &|c| {
                     c.auth = AuthConfig::Bearer { token: "t".into() };
                     c.headers.insert("authorization".into(), "x".into());
+                },
+                "twice",
+            ),
+            (
+                &|c| {
+                    c.auth = AuthConfig::Bearer { token: "t".into() };
+                    c.session_headers
+                        .insert("authorization".into(), "{session.a}".into());
+                },
+                "twice",
+            ),
+            (
+                &|c| {
+                    c.headers.insert("X-Key".into(), "k".into());
+                    c.session_headers
+                        .insert("x-key".into(), "{session.a}".into());
                 },
                 "twice",
             ),

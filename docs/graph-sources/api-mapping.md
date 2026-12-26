@@ -71,6 +71,7 @@ A key it does not know is an error.
 | `@context` | Prefixes and terms that stand for IRIs. Nothing else of JSON-LD's contexts. |
 | `subject` | Which subjects may be looked up |
 | `request` | What to ask the API |
+| `failure` | Where a response says that the request failed. Only for an API that says so in a 200. |
 | `node` | What the response holds |
 
 `fluree api schema` prints a JSON Schema for editors. Point a mapping at your
@@ -103,7 +104,7 @@ An input is a value the request needs. Its name says where it comes from:
 |---|---|
 | `{payeeId}`, used in the node's `@id` | The IRI of the subject being looked up |
 | `{branch}`, used in `subject` | Another property of the subject, in the ledger |
-| `{session.customerId}` | The caller's session |
+| `{session.customerId}` | [The caller's session](api.md#values-from-the-callers-session), which the host of the query gives |
 | `{new.uuid}`, `{new.now}` | Made for each call |
 
 Every input from the subject must be used in the request. Otherwise the
@@ -163,6 +164,21 @@ An API key in any other header, such as `X-Api-Key`, belongs there too. The
 check cannot tell one from an ordinary value, and a mapping is a file that people
 commit and share.
 
+## `failure`
+
+Some APIs answer 200 and put the error in the body. Read for its nodes, such a
+response would say that there are none. Name the place where one reports a
+failure, or a list of places:
+
+```json
+"failure": "$.fault"
+```
+
+If anything is there but `null`, `false`, `""`, `[]` or `{}`, the call has failed,
+whatever else the response holds. The error names the place, and leaves out what
+the API said. `fluree api test` shows it. A code that means success, such as `0`
+or `"OK"`, counts as something, so name a field that only a failure has.
+
 ## `node`
 
 | Key | Holds |
@@ -181,7 +197,9 @@ value is one of:
 | `"$.tags[*]"` | A value for each element |
 | `"Payee {payeeId}"`, `"fixed"` | Text |
 | `{ "@value": …, … }` | A value with a datatype, language, date format or code list |
-| `{ "@id": "ex:bank/{$.bankId}" }` | An edge to a node this mapping says no more about |
+| `{ "@firstOf": […], … }` | The same, from the first of several fields that has one |
+| `{ "@id": "ex:bank/{$.bankId}" }` | An edge to a node, by its IRI alone |
+| `{ "@id": "ex:bank/{$.bankId}", "@sameAnswer": true }` | An edge to a node [described elsewhere in the same answer](#links-within-an-answer) |
 | A node | An edge to that node, and the node's own triples |
 
 A node is built from a JSON object. It may also be built from:
@@ -201,9 +219,38 @@ A node read with `[*]`, or nested in one that is, must have a `{$.path}` in its
 that reads nothing of the response, such as a fixed publisher, is one node, and
 may have a fixed `@id`.
 
+Put the inputs in a nested node's `@id` where you can, as in
+`payee/{payeeId}/method/{$.id}`. Its IRI then says which request is about it, so
+[a query can start from it](api.md#nested-nodes).
+
 An input in an `@id` must be readable back from the IRI. Each placeholder must
 end the IRI, or be followed by a character that a value always escapes, such as
 `/`: `payee/{a}/{b}` works, and `payee/{a}-{b}` does not.
+
+#### Links within an answer
+
+An answer may name a node in one place and describe it in another, such as a
+payee's default method among its methods:
+
+```json
+"ex:defaultMethod": { "@id": "https://example.org/payee/{payeeId}/method/{$.defaultId}" },
+"ex:method": {
+  "@from": "$.methods[*]",
+  "@id": "https://example.org/payee/{payeeId}/method/{$.id}",
+  "ex:dailyLimit": { "@value": "$.limit", "@type": "xsd:decimal" }
+}
+```
+
+A query can go on from the link, in one block and for one request:
+`?payee ex:defaultMethod ?m . ?m ex:dailyLimit ?limit`. Nothing more is needed
+here. Both IRIs hold `{payeeId}`, so a method that the link names can only be in
+the answer about this payee.
+
+The IRI of an account or a bank often holds no input, and then any answer might be
+the one that describes it. Add `"@sameAnswer": true` to the link when the API
+always describes the node in the answer that names it. If it does not, the node
+has no values, and nothing says so. Without the key, a query that goes on from
+such a link is refused.
 
 #### How a value is written in an IRI
 
@@ -230,6 +277,7 @@ another IRI there. All other keys are written alike.
 | Key | Meaning |
 |---|---|
 | `@value` | A path, or text with placeholders |
+| `@firstOf` | Two or more of those, in place of `@value`: the value is the first that is there |
 | `@type` | The datatype, or `@id` for an IRI: `{ "@value": x, "@type": "@id" }` is `{ "@id": x }` |
 | `@language` | The language tag |
 | `@format` | How a date is written, when it is not ISO 8601 |
@@ -242,11 +290,20 @@ another IRI there. All other keys are written alike.
   placeholders.
 - **Numbers are exact.** They are read from the response's own text, never
   through a float: `3000.10` stays `3000.10`.
+- **`@firstOf`** passes over a field that is missing, `null` or `""`, and a code
+  that `@default` gives no value. One that is there and does not fit its `@type`
+  is an error. The last may be text, for when none is there:
+  `{ "@firstOf": ["$.nickname", "$.name", "Unnamed"] }`. It takes one value, so no
+  path of it may hold `[*]`.
 - **`@format`** is for `xsd:date` and `xsd:dateTime`. It is `epoch-seconds`,
   `epoch-millis`, or a pattern of `yyyy`, `MM`, `M`, `MMM` (Mar), `MMMM`
   (March), `dd`, `d`, `HH`, `H`, `hh` or `h` with `a` (AM or PM), `mm`, `ss`,
   `SSS`, and a final `XXX` for an offset. Other letters go in single quotes.
   Text that is not written exactly that way is an error, not a guess.
+- **The date of a time.** An `xsd:date` may be read from any of those that holds a
+  time, and from an ISO 8601 one with `"@format": "iso-date-time"`. It is the date
+  as written, in the time's own offset, and in UTC for an epoch:
+  `2025-03-14T23:30:00-05:00` is March 14, though it is March 15 in UTC.
 - **`@map`** entries are terms: text, `{ "@id": … }`, or `{ "@value": … }` with
   an `@type` or `@language`. All must be the same kind.
 
@@ -268,4 +325,4 @@ nodes of the page in the response are the only ones there are.
 
 An error names the place in the response, such as `$.data.methods[2].type`, and
 the kind of value found there. It leaves the value itself out. `fluree api test`
-adds the code that an `@map` is missing.
+adds the code that an `@map` is missing, and what a `failure` holds.

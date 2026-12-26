@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluree_db_http::{Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Limits, Values};
+use fluree_db_http::{
+    Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Limits, RenderedRequest, Values,
+};
 use fluree_db_iceberg::auth::{AuthConfig, IdentityContext};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -42,7 +44,19 @@ async fn ask_with(client: &ApiClient, mapping: &str, id: &str) -> Result<Answer,
         values.insert(name, value);
     }
     let request = mapping.render_request(&values)?;
-    client.get(&request, &mapping.describe_request()).await
+    send(client, &mapping, &request, &Values::default()).await
+}
+
+async fn send(
+    client: &ApiClient,
+    mapping: &ApiMapping,
+    request: &RenderedRequest,
+    session: &Values,
+) -> Result<Answer, ConnectionError> {
+    let name = mapping.describe_request();
+    client
+        .send(request, &name, mapping.is_repeatable(), session)
+        .await
 }
 
 async fn answering(response: ResponseTemplate) -> MockServer {
@@ -78,6 +92,50 @@ async fn a_request_goes_under_the_base_path_with_the_connections_headers() {
     );
 }
 
+/// One client serves every caller, each with a token of their own.
+#[tokio::test]
+async fn a_connection_can_send_the_callers_own_credential() {
+    let server = answering(ResponseTemplate::new(200).set_body_string("{}")).await;
+    let client = client(&server, |config| {
+        config.session_headers.insert(
+            "Authorization".into(),
+            "Bearer {session.accessToken}".into(),
+        );
+    });
+    let mapping = ApiMapping::compile("payees", MAPPING).unwrap();
+    let mut values = Values::default();
+    for (name, value) in [("id", "1"), ("new.uuid", "u")] {
+        values.insert(name, value);
+    }
+    let request = mapping.render_request(&values).unwrap();
+    for token in ["ada-token", "bo-token"] {
+        let mut session = Values::default();
+        session.insert("session.accessToken", token);
+        send(&client, &mapping, &request, &session).await.unwrap();
+        let sent = server.received_requests().await.unwrap();
+        let sent = &sent.last().unwrap().headers;
+        assert_eq!(sent["authorization"], format!("Bearer {token}"));
+        assert_eq!(sent.get_all("authorization").iter().count(), 1);
+    }
+    for (value, reason) in [
+        (None, "no value for `session.accessToken`"),
+        (Some(""), "no value for `session.accessToken`"),
+        (Some("secret\r\nX-Admin: 1"), "cannot hold"),
+        (Some("secrét"), "cannot hold"),
+    ] {
+        let mut session = Values::default();
+        if let Some(value) = value {
+            session.insert("session.accessToken", value);
+        }
+        let error = send(&client, &mapping, &request, &session)
+            .await
+            .unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains(reason) && !error.contains("secr"), "{error}");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 /// A segment that a URL parser would resolve away never reaches the API, and
 /// neither does one that would leave the base path.
 #[tokio::test]
@@ -102,7 +160,7 @@ async fn a_key_cannot_change_what_is_asked_for() {
 
 #[tokio::test]
 async fn nothing_there_is_an_answer_and_any_other_failure_is_not() {
-    for status in [404, 410] {
+    for status in [404, 410, 204] {
         let server = answering(ResponseTemplate::new(status)).await;
         let answer = ask(&client(&server, |_| {}), "1").await.unwrap();
         assert_eq!(answer, Answer::Nothing);
@@ -112,7 +170,7 @@ async fn nothing_there_is_an_answer_and_any_other_failure_is_not() {
         (403, "credentials"),
         (500, "500"),
         (302, "redirects are not followed"),
-        (204, "204"),
+        (202, "202"),
     ] {
         let response = ResponseTemplate::new(status)
             .insert_header("location", "http://example.com/")
@@ -198,6 +256,64 @@ async fn a_refused_credential_is_told_without_the_issuers_words() {
         assert!(!issuer.received_requests().await.unwrap().is_empty());
     }
     assert!(api.received_requests().await.unwrap().is_empty());
+}
+
+const SEARCH: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "http://ex/"},
+  "subject": "any",
+  "request": {"post": "/search", "body": {"where": {"id": "{id}", "deep": [1.50, null]}}},
+  "node": {"@from": "$.hits[*]", "@id": "http://ex/payee/{$.id}/of/{id}", "ex:status": "$.status"}
+}"#;
+
+/// A `POST` may not be a read twice over, so only its author can say that one is
+/// sent again.
+#[tokio::test]
+async fn a_post_sends_its_body_and_is_repeated_only_if_it_says_so() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let once = client(&server, |_| {});
+    let error = ask_with(&once, SEARCH, "a\"b")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("POST /search: the API answered 429") && error.contains("`repeatable`"),
+        "{error}"
+    );
+    let sent = server.received_requests().await.unwrap();
+    let [sent] = sent.as_slice() else {
+        panic!("one request: {sent:?}");
+    };
+    assert_eq!(sent.headers["content-type"], "application/json");
+    assert_eq!(
+        String::from_utf8_lossy(&sent.body),
+        r#"{"where":{"id":"a\"b","deep":[1.50,null]}}"#
+    );
+
+    server.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let repeatable = SEARCH.replace("\"post\"", "\"repeatable\": true, \"post\"");
+    ask_with(&once, &repeatable, "1").await.unwrap();
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body, sent[1].body);
 }
 
 /// The last of these waits longer than `retry_secs` for its turn. The API has not

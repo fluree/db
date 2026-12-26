@@ -59,7 +59,7 @@ impl fmt::Display for Method {
 }
 
 /// The values of a mapping's inputs, by the name written in its placeholders.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Values(BTreeMap<String, String>);
 
 /// The names alone: the values are a caller's keys and session.
@@ -76,6 +76,21 @@ impl Values {
 
     pub fn contains(&self, name: &str) -> bool {
         self.0.contains_key(name)
+    }
+
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
+    /// Whether it has no value for `name`, or an empty one.
+    pub fn is_blank(&self, name: &str) -> bool {
+        self.0.get(name).is_none_or(String::is_empty)
+    }
+
+    /// Add `others`, which win over a value of the same name.
+    pub fn extend(&mut self, others: &Self) {
+        let others = others.0.iter().map(|(k, v)| (k.clone(), v.clone()));
+        self.0.extend(others);
     }
 
     pub(crate) fn get(&self, name: &str) -> Result<&str> {
@@ -299,7 +314,7 @@ impl RequestTemplate {
 }
 
 /// The template's text with each input as it is.
-fn fill(template: &Template, values: &Values) -> Result<String> {
+pub(crate) fn fill(template: &Template, values: &Values) -> Result<String> {
     fill_with(template, values, String::push_str)
 }
 
@@ -456,7 +471,7 @@ fn parse_headers(json: &Json) -> Result<Vec<(String, Template)>> {
     Ok(headers)
 }
 
-fn is_header_value(text: &str) -> bool {
+pub(crate) fn is_header_value(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
 }
 

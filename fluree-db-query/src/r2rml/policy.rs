@@ -16,6 +16,11 @@
 //!   run them against, so they deny (fail closed) exactly as they would against
 //!   an empty ledger.
 //!
+//! A source may instead be read under the policy of a ledger, decided in that
+//! ledger ([`RulesGraph`]). A subject then also has the classes the ledger
+//! holds for it, and `f:query` policies run there. Both can differ by subject,
+//! so every row is decided on its own.
+//!
 //! Decisions are static per `(TriplesMap, predicate)` unless the policy set
 //! targets specific subjects or the map derives `rdf:type` from a column. In
 //! that common case a window's decision is settled once before its rows are
@@ -28,17 +33,22 @@ use crate::binding::Binding;
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::ir::R2rmlPattern;
+use crate::policy::QueryPolicyExecutor;
 use crate::var_registry::VarId;
 use fluree_db_core::{
     ClassPropertyUsage, ClassStatEntry, FlakeValue, IndexStats, LedgerSnapshot, Sid,
 };
 use fluree_db_policy::{
-    build_policy_set, NoOpQueryExecutor, PolicyAction, PolicyContext, PolicySet, PolicyWrapper,
-    TargetMode,
+    build_policy_set, NoOpQueryExecutor, PolicyAction, PolicyContext, PolicyQuery,
+    PolicyQueryExecutor, PolicyQueryFut, PolicyQueryLanguage, PolicyRestriction, PolicySet,
+    PolicyValue, PolicyWrapper, RulesGraph, TargetMode,
 };
-use fluree_db_r2rml::mapping::{CompiledR2rmlMapping, ConstantValue, ObjectMap, TriplesMap};
+use fluree_db_r2rml::mapping::{
+    CompiledR2rmlMapping, ConstantValue, ObjectMap, PredicateObjectMap, TriplesMap,
+};
 use fluree_vocab::rdf;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// A `(triples map, predicate)` view verdict decided before any row is read.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,9 +75,13 @@ pub(crate) struct R2rmlPolicyGate {
     /// Lane-local policy context: the request's view restrictions re-indexed
     /// against mapping-derived class stats.
     policy: PolicyContext,
-    /// The view set targets specific subjects, so a decision can depend on the
-    /// row's subject IRI (no static memoization).
+    /// The view set targets specific subjects, or reads what a ledger holds of
+    /// a row's, so a decision can depend on the row's subject IRI (no static
+    /// memoization).
     per_subject: bool,
+    /// The ledger's graph whose policy this is, where the source has none of
+    /// its own.
+    rules_graph: Option<Arc<RulesGraph>>,
     /// Any view restriction is class-targeted, so a map with column-derived
     /// `rdf:type` needs each row's classes.
     has_class_policies: bool,
@@ -393,7 +407,11 @@ impl R2rmlPolicyGate {
             return Ok(None);
         };
         let base = enforcer.policy();
-        let snapshot = encoder.as_ref().unwrap_or(ctx.active_snapshot);
+        let rules_graph = base.rules_graph().cloned();
+        let snapshot = match &rules_graph {
+            Some(graph) => &graph.snapshot,
+            None => encoder.as_ref().unwrap_or(ctx.active_snapshot),
+        };
 
         let stats = mapping_class_stats(mapping, snapshot);
         let mut view = build_policy_set(
@@ -431,8 +449,10 @@ impl R2rmlPolicyGate {
                 }
             }
         }
-        let per_subject = !view.by_subject.is_empty();
         let has_class_policies = view.restrictions.iter().any(|r| r.class_policy);
+        let has_conditions = view.restrictions.iter().any(is_conditional);
+        let per_subject = !view.by_subject.is_empty()
+            || (rules_graph.is_some() && (has_class_policies || has_conditions));
         // Every class any restriction is selected by, whatever it targets: a
         // restriction on a property of a class (`f:onProperty` with
         // `f:onClass`) is indexed by its property, not its class, yet its
@@ -454,7 +474,7 @@ impl R2rmlPolicyGate {
         if let Some(subjects) = policy_subjects.as_mut() {
             subjects.sort();
         }
-        report_unevaluable_policies(ctx, graph_source_id, &view);
+        report_unevaluable_policies(ctx, graph_source_id, &view, rules_graph.is_some());
         let mut targeted_any: Vec<String> = Vec::new();
         let mut targeted_by_predicate: HashMap<String, Vec<String>> = HashMap::new();
         for r in view.restrictions.iter().filter(|r| r.class_policy) {
@@ -488,7 +508,7 @@ impl R2rmlPolicyGate {
         for r in view
             .restrictions
             .iter()
-            .filter(|r| r.required || matches!(r.value, fluree_db_policy::PolicyValue::Query(_)))
+            .filter(|r| r.required || is_conditional(r))
         {
             if r.target_mode == TargetMode::OnProperty {
                 enumerate_predicates
@@ -556,6 +576,7 @@ impl R2rmlPolicyGate {
         Ok(Some(Self {
             policy,
             per_subject,
+            rules_graph,
             has_class_policies,
             any_subject: Sid::new(fluree_vocab::namespaces::EMPTY, ""),
             tm_classes,
@@ -591,6 +612,9 @@ impl R2rmlPolicyGate {
         mapping: &CompiledR2rmlMapping,
         subject_cap: usize,
     ) -> Result<Option<HashMap<(String, String), Verdict>>> {
+        if self.rules_graph.is_some() && self.per_subject {
+            return self.possible_verdicts(ctx, mapping).await;
+        }
         let subjects = match (&self.policy_subjects, self.per_subject) {
             (Some(s), true) => s.clone(),
             (None, true) => return Ok(None),
@@ -672,6 +696,106 @@ impl R2rmlPolicyGate {
         Ok(Some(out))
     }
 
+    /// [`Self::static_verdicts`] of a policy that is decided in a ledger, by what
+    /// the ledger holds of each subject. [`Verdict::Deny`] is for what it shows of
+    /// none, whatever that is. [`Verdict::Allow`] is for the rest, which its rows
+    /// decide. `None` where the rules are of a kind this does not follow.
+    async fn possible_verdicts(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        mapping: &CompiledR2rmlMapping,
+    ) -> Result<Option<HashMap<(String, String), Verdict>>> {
+        let restrictions = &self.policy.wrapper().view().restrictions;
+        // One rule that has to hold puts the others out of force, and one that
+        // names a subject may be all that shows it.
+        if restrictions.iter().any(|r| {
+            r.required
+                || (r.target_mode == TargetMode::OnSubject && !matches!(r.value, PolicyValue::Deny))
+        }) {
+            return Ok(None);
+        }
+        let mut out = HashMap::new();
+        for tm in mapping.triples_maps.values() {
+            let constant =
+                |pom: &PredicateObjectMap| pom.predicate_map.as_constant().map(ToOwned::to_owned);
+            let own = static_classes(tm);
+            let predicates = tm.predicate_object_maps.iter().filter_map(constant);
+            for pred in predicates.chain([rdf::TYPE.to_owned()]) {
+                let mut objects = vec![None];
+                if pred == rdf::TYPE {
+                    objects.extend(own.iter().map(Some));
+                }
+                // With no rule that has to hold, another class does more than one
+                // alone only by hiding more.
+                let more = std::iter::once(None).chain(self.policy_classes.iter().map(Some));
+                let mut shown = false;
+                'tried: for class in more {
+                    let classes: Vec<Sid> = own
+                        .iter()
+                        .chain(class)
+                        .map(|class| encode(self.terms(ctx), class))
+                        .collect();
+                    for object in &objects {
+                        let object = object.map(String::as_str);
+                        if self
+                            .evaluate_with(ctx, None, &pred, object, &classes, &EveryCondition)
+                            .await?
+                        {
+                            shown = true;
+                            break 'tried;
+                        }
+                    }
+                }
+                let verdict = if shown { Verdict::Allow } else { Verdict::Deny };
+                out.insert((tm.iri.clone(), pred), verdict);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The snapshot that the policy's terms are encoded against.
+    fn terms<'s>(&'s self, ctx: &ExecutionContext<'s>) -> &'s LedgerSnapshot {
+        match &self.rules_graph {
+            Some(graph) => &graph.snapshot,
+            None => self.encoder.as_ref().unwrap_or(ctx.active_snapshot),
+        }
+    }
+
+    /// The classes of each row, with those that the ledger of `graph` holds for
+    /// its subject.
+    async fn with_stored_classes(
+        &self,
+        graph: &RulesGraph,
+        pattern: &R2rmlPattern,
+        rows: &[Vec<(VarId, Binding)>],
+        row_classes: Option<Vec<Vec<String>>>,
+    ) -> Result<Vec<Vec<String>>> {
+        let of_row: Vec<Option<Sid>> = rows
+            .iter()
+            .map(|row| subject_of(pattern, row).map(|iri| encode(&graph.snapshot, iri)))
+            .collect();
+        let mut subjects: Vec<Sid> = of_row.iter().flatten().cloned().collect();
+        subjects.sort();
+        subjects.dedup();
+        let stored = fluree_db_policy::lookup_subject_classes(&subjects, graph.as_graph_db_ref())
+            .await
+            .map_err(|e| QueryError::Policy(e.to_string()))?;
+        let mut classes = row_classes.unwrap_or_default();
+        classes.resize(rows.len(), Vec::new());
+        for (classes, subject) in classes.iter_mut().zip(&of_row) {
+            let stored = subject.as_ref().and_then(|subject| stored.get(subject));
+            for class in stored.into_iter().flatten() {
+                // A class with no name here is one that no rule names either.
+                if let Some(class) = graph.snapshot.decode_sid(class) {
+                    if !classes.contains(&class) {
+                        classes.push(class);
+                    }
+                }
+            }
+        }
+        Ok(classes)
+    }
+
     /// Whether this map's rows carry classes the mapping cannot know
     /// statically (a column/template/ref `rdf:type` object map) that a class
     /// policy would need — the scan must then project those columns and
@@ -739,8 +863,14 @@ impl R2rmlPolicyGate {
         rows: Vec<Vec<(VarId, Binding)>>,
         row_classes: Option<Vec<Vec<String>>>,
     ) -> Result<Vec<Vec<(VarId, Binding)>>> {
+        let row_classes = match &self.rules_graph {
+            Some(graph) if self.has_class_policies => Some(
+                self.with_stored_classes(graph, pattern, &rows, row_classes)
+                    .await?,
+            ),
+            _ => row_classes,
+        };
         let required = required_predicates(pattern, tm);
-        let subject_var = pattern.subject_var;
         let predicate_var = pattern.predicate_var;
         let type_var = pattern.type_var;
         let needs_type = type_var.is_some() && !required.iter().any(|p| p == rdf::TYPE);
@@ -802,10 +932,7 @@ impl R2rmlPolicyGate {
                 Some(rc) => rc.get(i).map_or(&no_classes, |v| v),
                 None => &no_classes,
             };
-            let subject: Option<&str> = match pattern.subject_constant.as_deref() {
-                Some(s) => Some(s),
-                None => subject_var.and_then(|sv| bound_iri(&row, sv)),
-            };
+            let subject = subject_of(pattern, &row);
             let type_class = type_object(&row);
             let mut ok = true;
             for pred in &required {
@@ -1049,7 +1176,7 @@ impl R2rmlPolicyGate {
         own: &[String],
         chosen: &[&String],
     ) -> Result<bool> {
-        let snapshot = self.encoder.as_ref().unwrap_or(ctx.active_snapshot);
+        let snapshot = self.terms(ctx);
         let classes: Vec<Sid> = own
             .iter()
             .chain(chosen.iter().copied())
@@ -1081,7 +1208,7 @@ impl R2rmlPolicyGate {
                 return Ok(allowed);
             }
         }
-        let snapshot = self.encoder.as_ref().unwrap_or(ctx.active_snapshot);
+        let snapshot = self.terms(ctx);
         let mut classes: Vec<Sid> = self.tm_classes.get(&tm.iri).cloned().unwrap_or_default();
         classes.extend(row_classes.iter().map(|c| encode(snapshot, c)));
         let allowed = self.evaluate(ctx, subject, pred, object, &classes).await?;
@@ -1103,17 +1230,45 @@ impl R2rmlPolicyGate {
         object: Option<&str>,
         classes: &[Sid],
     ) -> Result<bool> {
+        match &self.rules_graph {
+            None => {
+                self.evaluate_with(ctx, subject, pred, object, classes, &NoOpQueryExecutor)
+                    .await
+            }
+            Some(graph) => {
+                let conditions = LedgerConditions(QueryPolicyExecutor::with_overlay(
+                    &graph.snapshot,
+                    &*graph.overlay,
+                    graph.t,
+                ));
+                self.evaluate_with(ctx, subject, pred, object, classes, &conditions)
+                    .await
+            }
+        }
+    }
+
+    /// [`Self::evaluate`], with `conditions` to run `f:query` rules.
+    async fn evaluate_with(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        subject: Option<&str>,
+        pred: &str,
+        object: Option<&str>,
+        classes: &[Sid],
+        conditions: &dyn PolicyQueryExecutor,
+    ) -> Result<bool> {
         #[cfg(test)]
         self.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let snapshot = self.encoder.as_ref().unwrap_or(ctx.active_snapshot);
+        let snapshot = self.terms(ctx);
         let subject_sid = match (self.per_subject, subject) {
             (true, Some(iri)) => encode(snapshot, iri),
             _ => self.any_subject.clone(),
         };
         let pred_sid = encode(snapshot, pred);
         // The object only matters for the schema-flake exception (an rdf:type
-        // whose object is itself a schema class); `f:query` never runs here.
+        // whose object is itself a schema class): no `f:query` that reads it is
+        // run ([`reads_value`]).
         let object = if pred == rdf::TYPE {
             FlakeValue::Ref(
                 object.map_or_else(|| self.any_subject.clone(), |c| encode(snapshot, c)),
@@ -1127,11 +1282,62 @@ impl R2rmlPolicyGate {
                 &pred_sid,
                 &object,
                 classes,
-                &NoOpQueryExecutor,
+                conditions,
                 &ctx.tracker,
             )
             .await
             .map_err(|e| QueryError::Policy(e.to_string()))
+    }
+}
+
+fn is_conditional(restriction: &PolicyRestriction) -> bool {
+    matches!(restriction.value, PolicyValue::Query(_))
+}
+
+/// Whether a condition reads the value it decides on, which a row's decision is
+/// made without. SPARQL writes the variable either way.
+fn reads_value(query: &PolicyQuery) -> bool {
+    let source = &query.source;
+    source.contains("$value")
+        || (query.language == PolicyQueryLanguage::Sparql && source.contains("?value"))
+}
+
+/// Runs `f:query` rules in a ledger. One that [`reads_value`] denies, as every one
+/// does where there is no ledger to run it in.
+struct LedgerConditions<'a>(QueryPolicyExecutor<'a>);
+
+impl PolicyQueryExecutor for LedgerConditions<'_> {
+    fn evaluate_policy_query<'a>(
+        &'a self,
+        query: &'a PolicyQuery,
+        bindings: &'a HashMap<String, FlakeValue>,
+    ) -> PolicyQueryFut<'a> {
+        if reads_value(query) {
+            return Box::pin(async { Ok(false) });
+        }
+        self.0.evaluate_policy_query(query, bindings)
+    }
+}
+
+/// Runs no `f:query` rule and takes its condition to hold, to see what a policy
+/// could show.
+struct EveryCondition;
+
+impl PolicyQueryExecutor for EveryCondition {
+    fn evaluate_policy_query<'a>(
+        &'a self,
+        _query: &'a PolicyQuery,
+        _bindings: &'a HashMap<String, FlakeValue>,
+    ) -> PolicyQueryFut<'a> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+/// The subject of a row that `pattern` matched.
+fn subject_of<'r>(pattern: &'r R2rmlPattern, row: &'r [(VarId, Binding)]) -> Option<&'r str> {
+    match pattern.subject_constant.as_deref() {
+        Some(subject) => Some(subject),
+        None => pattern.subject_var.and_then(|var| bound_iri(row, var)),
     }
 }
 
@@ -1148,17 +1354,18 @@ fn wildcard_type_object<'r>(
     pattern.object_var.and_then(|ov| bound_iri(row, ov))
 }
 
-/// Surface every `f:query` policy in the view set: it cannot run against a
-/// virtual source and denies its targets, which a caller would otherwise only
-/// see as missing rows. Recorded on the tracker (the tracked response's
+/// Surface every `f:query` policy in the view set that cannot run, which is all
+/// of them unless they are a ledger's and run `in_ledger`: it denies its
+/// targets, which a caller would otherwise only see as missing rows. Recorded
+/// on the tracker (the tracked response's
 /// `policy_enforcement.unevaluable_policies`) and logged once per policy per
 /// process — a warning per scan would flood a busy server.
 fn report_unevaluable_policies(
     ctx: &ExecutionContext<'_>,
     graph_source_id: &str,
     view: &PolicySet,
+    in_ledger: bool,
 ) {
-    use fluree_db_policy::PolicyValue;
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     // Keyed by (graph source, policy) because the message names both: two
@@ -1167,7 +1374,10 @@ fn report_unevaluable_policies(
     static WARNED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
 
     for r in &view.restrictions {
-        if !matches!(r.value, PolicyValue::Query(_)) {
+        let PolicyValue::Query(query) = &r.value else {
+            continue;
+        };
+        if in_ledger && !reads_value(query) {
             continue;
         }
         ctx.tracker.record_unevaluable_policy(&r.id);
@@ -1181,9 +1391,10 @@ fn report_unevaluable_policies(
                 policy = %r.id,
                 graph_source = %graph_source_id,
                 "policy uses f:query, which cannot be evaluated against a virtual \
-                 (Iceberg / SQL) graph source; its targets are denied. Use static \
-                 targeting (f:onClass / f:onProperty / f:onSubject with f:allow) for \
-                 policies that govern virtual sources."
+                 graph source; its targets are denied. Use static targeting \
+                 (f:onClass / f:onProperty / f:onSubject with f:allow) for policies \
+                 that govern virtual sources. A source read under its ledger's own \
+                 policy runs an f:query there, unless it reads $value."
             );
         }
     }

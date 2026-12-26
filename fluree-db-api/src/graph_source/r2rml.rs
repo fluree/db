@@ -3784,7 +3784,7 @@ impl R2rmlProvider for FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
     ) -> QueryResult<Option<Arc<fluree_db_query::lookup::LookupDescription>>> {
         let source = self.api_source(graph_source_id).await?;
-        Ok(source.map(|source| Arc::new(source.describe())))
+        Ok(source.map(|source| Arc::new(source.describe(&self.api_session))))
     }
 
     /// Report the per-table build watermark from this provider's catalog session
@@ -3925,7 +3925,7 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         graph_source_id: &str,
         reads: Vec<fluree_db_query::r2rml::LookupRead>,
         memory: &QueryCancellation,
-    ) -> QueryResult<std::collections::HashMap<String, Vec<fluree_db_tabular::ColumnBatch>>> {
+    ) -> QueryResult<Vec<fluree_db_query::r2rml::LookupAnswer>> {
         let source = self.api_source(graph_source_id).await?.ok_or_else(|| {
             QueryError::Internal(format!("graph source '{graph_source_id}' is not an API"))
         })?;

@@ -1184,6 +1184,10 @@ impl Fluree {
             .graph_source_model_config(&record, loads.model_heads(), current)
             .await?;
         db.resolved_config = config;
+        #[cfg(feature = "http")]
+        {
+            db.rules_ledger = self.rules_ledger_of(&record).await?;
+        }
         db.cross_ledger_resolved_heads = Arc::clone(loads.model_heads());
         if let Some((model, head)) = model_version {
             Arc::make_mut(&mut db.cross_ledger_resolved_heads).insert(model, head);
@@ -1260,6 +1264,11 @@ impl Fluree {
         if view.has_policy() {
             return Ok(view);
         }
+        if view.rules_ledger.is_some() {
+            return self
+                .wrap_ledger_policy(view, crate::view::ViewGovernance::Defaults)
+                .await;
+        }
         let view = self.resolve_and_attach_config(view).await?;
         let mut view = if view
             .resolved_config()
@@ -1310,10 +1319,52 @@ impl Fluree {
     /// let view = fluree.wrap_policy(view, &opts).await?;
     /// ```
     pub async fn wrap_policy(&self, view: GraphDb, opts: &GovernanceOptions) -> Result<GraphDb> {
+        if view.rules_ledger.is_some() {
+            let governance = crate::view::ViewGovernance::Request(Arc::new(opts.clone()));
+            return self.wrap_ledger_policy(view, governance).await;
+        }
         let mut view = self.build_policy_wrapper(view, opts).await?;
         // A ledger the request reads on the caller's behalf (a `rulesFrom`)
         // is governed by the same inputs.
         view.governance = Some(crate::view::ViewGovernance::Request(Arc::new(opts.clone())));
+        Ok(view)
+    }
+
+    /// Read `view`, a graph source that follows the policy of a ledger, under what
+    /// that policy is for a read of the ledger itself. The ledger decides what it
+    /// is: whatever its config and the request select there holds here.
+    async fn wrap_ledger_policy(
+        &self,
+        view: GraphDb,
+        governance: crate::view::ViewGovernance,
+    ) -> Result<GraphDb> {
+        let Some(version) = view.rules_ledger.clone() else {
+            return Err(ApiError::internal("the view follows no ledger's policy"));
+        };
+        #[cfg(feature = "iceberg")]
+        self.catch_up_cached_model(&version).await;
+        let (id, head) = version;
+        let mut ledger = self
+            .load_graph_db_at_commit(&id, head.t, head.commit_id.as_ref())
+            .await?;
+        // A model of the ledger's is read at the head the request reads it at.
+        ledger.cross_ledger_resolved_heads = Arc::clone(&view.cross_ledger_resolved_heads);
+        let ledger = Box::pin(self.wrap_policy_as(ledger, &governance)).await?;
+        let mut view = match ledger.policy() {
+            Some(policy) => {
+                let graph = fluree_db_policy::RulesGraph {
+                    snapshot: Arc::clone(&ledger.snapshot),
+                    overlay: Arc::clone(&ledger.overlay),
+                    t: ledger.t,
+                    g_id: ledger.graph_id,
+                };
+                view.with_policy(Arc::new(policy.clone().decided_in(graph)))
+            }
+            None => view,
+        };
+        view.governance = Some(governance);
+        view.cross_ledger_resolved_heads = Arc::clone(&ledger.cross_ledger_resolved_heads);
+        view.rules_view = Some(Arc::new(ledger));
         Ok(view)
     }
 

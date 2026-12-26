@@ -354,6 +354,11 @@ pub struct GraphDb {
     // ========================================================================
     // Graph source context (optional — set when view is created from a graph source)
     // ========================================================================
+    /// The ledger whose policy this graph source is read under, at the version
+    /// this view reads it, when the source has none of its own.
+    pub(crate) rules_ledger: Option<crate::view::ModelVersion>,
+    /// That ledger under the policy it gave this view.
+    pub(crate) rules_view: Option<Arc<GraphDb>>,
     /// When set, this view was created from a graph source (e.g., Iceberg/R2RML)
     /// rather than a real ledger. Query patterns should be auto-wrapped in
     /// `GRAPH <gs_id> { ... }` so the R2RML provider handles them.
@@ -457,6 +462,8 @@ impl GraphDb {
             rules_source_g_id: None,
             cross_ledger_resolved_heads: Arc::new(std::collections::HashMap::new()),
             policy_schema_heads: None,
+            rules_ledger: None,
+            rules_view: None,
             governance: None,
             graph_source_id: None,
             graph_source_time: None,
@@ -727,6 +734,8 @@ impl GraphDb {
             if graph_id != fluree_db_core::DEFAULT_GRAPH_ID {
                 self.graph_source_id = None;
                 self.graph_source_time = None;
+                self.rules_ledger = None;
+                self.rules_view = None;
             }
         }
         self.graph_id = graph_id;
@@ -1465,6 +1474,9 @@ impl GraphDb {
             graph_source_id,
             graph_source_time,
             over_graph_source,
+            // Of graph sources, which are not cached.
+            rules_ledger: _,
+            rules_view: _,
             instance_bits,
             commit_id,
             // `commit_id`'s own `t`: the commit names it.

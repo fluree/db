@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use fluree_db_core::{ContentKind, LedgerId, MemoryCharge, QueryCancellation};
 use fluree_db_http::{
-    check_together, Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, HttpSourceError,
-    Json, Limits, RequestIdentity, Shape, ShapeValue, StoredMapping, SubjectRule, Table, Term,
-    Values,
+    check_together, Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Guard,
+    HttpSourceError, InputSource, Json, Limits, RequestIdentity, Shape, ShapeValue, StoredMapping,
+    SubjectRule, Table, Term, Values,
 };
 use fluree_db_iceberg::auth::fields::ValueClass;
 use fluree_db_iceberg::auth::AuthConfig;
@@ -27,15 +27,15 @@ use fluree_db_iceberg::ConfigValue;
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 use fluree_db_query::context::checkpoint_handle;
 use fluree_db_query::error::{QueryError, Result as QueryResult};
-use fluree_db_query::lookup::{LookupDescription, LookupRequest};
-use fluree_db_query::r2rml::LookupRead;
-use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
-use fluree_db_tabular::ColumnBatch;
+use fluree_db_query::lookup::{LookupDescription, LookupRefused, LookupRequest};
+use fluree_db_query::r2rml::{LookupAnswer, LookupRead};
+use fluree_db_r2rml::mapping::{CompiledR2rmlMapping, EdgeTo, IriForm, NodeKind};
 use futures::StreamExt;
 use tracing::info;
 
 use super::cache::R2rmlCache;
 use super::surface::SecretRules;
+use crate::format::FormatterConfig;
 use crate::view::{GraphDb, ViewGovernance};
 use crate::{ApiError, Fluree};
 
@@ -56,6 +56,10 @@ pub struct ApiSourceCreateConfig {
     pub headers: BTreeMap<String, ConfigValue>,
     /// The mapping documents, each with the name that messages use for it.
     pub mappings: Vec<(String, String)>,
+    /// Sent with every request, and made from the caller's session, such as
+    /// `"Authorization": "Bearer {session.accessToken}"` (see
+    /// [`QueryExecutionOptions::with_session_values`](crate::QueryExecutionOptions::with_session_values)).
+    pub session_headers: BTreeMap<String, String>,
     /// The ledger a mapping's `subject` shape is checked in. Required when a
     /// mapping has one.
     pub ledger: Option<String>,
@@ -64,6 +68,9 @@ pub struct ApiSourceCreateConfig {
     pub model: Option<String>,
     /// Optional `default-allow` for governed requests that match no policy.
     pub default_allow: Option<bool>,
+    /// Read the source under the policy of `ledger`, as a query of that ledger is
+    /// read, in place of `model` and `default_allow`.
+    pub ledger_policy: bool,
     pub limits: Limits,
 }
 
@@ -79,10 +86,12 @@ impl ApiSourceCreateConfig {
             base_url: base_url.into(),
             auth: AuthConfig::default(),
             headers: BTreeMap::new(),
+            session_headers: BTreeMap::new(),
             mappings: vec![("mapping".into(), mapping.into())],
             ledger: None,
             model: None,
             default_allow: None,
+            ledger_policy: false,
             limits: Limits::default(),
         }
     }
@@ -109,14 +118,22 @@ impl ApiSourceCreateConfig {
         if self.mappings.is_empty() {
             return refuse("an API source needs at least one mapping".into());
         }
+        if self.ledger_policy {
+            if self.ledger.is_none() {
+                return refuse(
+                    "to be read under its ledger's policy, the source must name the ledger".into(),
+                );
+            }
+            if self.model.is_some() || self.default_allow.is_some() {
+                return refuse(
+                    "a source read under its ledger's policy takes neither a model nor a \
+                     default-allow: the ledger's own config says both"
+                        .into(),
+                );
+            }
+        }
         let mappings = compile(&self.mappings).map_err(|e| ApiError::Config(e.to_string()))?;
         for mapping in &mappings {
-            if let Some(why) = mapping.not_queryable() {
-                return refuse(format!(
-                    "mapping `{}` cannot be registered: {why}, which queries do not support yet",
-                    mapping.name()
-                ));
-            }
             if matches!(mapping.subject(), SubjectRule::Shape(_)) && self.ledger.is_none() {
                 return refuse(format!(
                     "mapping `{}` has a `subject` shape, so the source must name the ledger to \
@@ -127,6 +144,7 @@ impl ApiSourceCreateConfig {
             let set_twice = mapping.header_names().find(|name| {
                 self.headers
                     .keys()
+                    .chain(self.session_headers.keys())
                     .any(|key| key.eq_ignore_ascii_case(name))
             });
             if let Some(name) = set_twice {
@@ -151,12 +169,16 @@ pub struct ApiMapRequest {
     pub auth: Option<serde_json::Value>,
     #[serde(default)]
     pub headers: BTreeMap<String, ConfigValue>,
+    #[serde(default)]
+    pub session_headers: BTreeMap<String, String>,
     /// Each mapping by name: the document itself, or its text in a string.
     /// Kept as it was sent, so a number in it keeps its own digits.
     pub mappings: BTreeMap<String, Box<serde_json::value::RawValue>>,
     pub ledger: Option<String>,
     pub model: Option<String>,
     pub default_allow: Option<bool>,
+    #[serde(default)]
+    pub ledger_policy: bool,
     /// As the stored config has them, such as `{"calls_per_query": 50}`.
     pub limits: Option<serde_json::Value>,
 }
@@ -193,10 +215,12 @@ impl ApiMapRequest {
             base_url: self.base_url,
             auth,
             headers: self.headers,
+            session_headers: self.session_headers,
             mappings,
             ledger: self.ledger,
             model: self.model,
             default_allow: self.default_allow,
+            ledger_policy: self.ledger_policy,
             limits,
         })
     }
@@ -231,19 +255,95 @@ fn compile(documents: &[(String, String)]) -> Result<Vec<ApiMapping>, HttpSource
 pub(crate) struct ApiMappings {
     each: Vec<ApiMapping>,
     pub(crate) compiled: Arc<CompiledR2rmlMapping>,
+    /// For each mapping, its nested kinds that can be a subject of one that
+    /// checks its subjects (see [`Guard`]).
+    guarded: Vec<HashSet<usize>>,
 }
 
 impl ApiMappings {
     fn new(each: Vec<ApiMapping>) -> Self {
         let maps = each.iter().flat_map(ApiMapping::triples_maps).cloned();
+        let guarded = each.iter().map(|mapping| {
+            let nested = mapping.kinds().iter().enumerate().skip(1);
+            let guarded = nested.filter(|(_, kind)| {
+                let mut subjects = each.iter().filter(|other| checks_subjects(other));
+                subjects.any(|other| kind.iri.may_equal(&other.kinds()[0].iri))
+            });
+            guarded.map(|(place, _)| place).collect()
+        });
         Self {
+            guarded: guarded.collect(),
             compiled: Arc::new(CompiledR2rmlMapping::new(maps.collect())),
             each,
         }
     }
+
+    /// The kinds of node that the answers of all of them hold.
+    fn kinds(&self) -> Vec<NodeKind> {
+        let mut kinds: Vec<NodeKind> = Vec::new();
+        for mapping in &self.each {
+            let before = kinds.len();
+            kinds.extend(mapping.kinds().iter().cloned().map(|mut kind| {
+                for (_, to) in &mut kind.edges {
+                    match to {
+                        EdgeTo::Node(place) => *place += before,
+                        EdgeTo::Reference { within, .. } => {
+                            within.iter_mut().for_each(|place| *place += before);
+                        }
+                    }
+                }
+                kind
+            }));
+        }
+        kinds
+    }
+}
+
+fn checks_subjects(mapping: &ApiMapping) -> bool {
+    matches!(mapping.subject(), SubjectRule::Shape(_))
 }
 
 impl Fluree {
+    /// The ledger whose policy the source `record` follows, at the version that
+    /// governs it now: the head its nameservice record names. `None` for a source
+    /// that follows none.
+    pub(crate) async fn rules_ledger_of(
+        &self,
+        record: &GraphSourceRecord,
+    ) -> crate::Result<Option<crate::view::ModelVersion>> {
+        if record.source_type != GraphSourceType::Api {
+            return Ok(None);
+        }
+        let config = ApiGsConfig::from_json(&record.config).map_err(connection_api_error)?;
+        let Some(ledger) = config.ledger.filter(|_| config.ledger_policy) else {
+            return Ok(None);
+        };
+        let id = LedgerId::parse(&ledger)?;
+        let current = self.nameservice().lookup(&id).await;
+        let current = current.map_err(|e| ApiError::internal(e.to_string()))?;
+        let Some(current) = current.filter(|record| !record.retracted) else {
+            return Err(ApiError::Config(format!(
+                "graph source '{}' is read under the policy of ledger '{ledger}', which does not \
+                 exist",
+                record.graph_source_id
+            )));
+        };
+        if let Some(instance) = current.instance() {
+            super::source_instance::check_registered_instance(
+                record,
+                "is read under the policy of",
+                &ledger,
+                config.ledger_instance.as_deref(),
+                &instance,
+            )?;
+        }
+        let head = crate::cross_ledger::ModelHead {
+            t: current.commit_t,
+            commit_id: current.commit_head_id,
+        };
+        Ok(Some((current.ledger_id, head)))
+    }
+
     /// Register an API graph source: check its mappings, store them in CAS and
     /// publish the record. No request is made, as there is no subject to ask
     /// about.
@@ -257,7 +357,9 @@ impl Fluree {
         let mut stored = ApiGsConfig {
             auth: config.auth.clone(),
             headers: config.headers.clone(),
+            session_headers: config.session_headers.clone(),
             default_allow: config.default_allow,
+            ledger_policy: config.ledger_policy,
             limits: config.limits.clone(),
             ..ApiGsConfig::new(config.base_url.clone())
         };
@@ -338,9 +440,29 @@ impl Fluree {
     }
 }
 
-/// Who a query runs for, as its view of the source was governed.
+/// Who a query runs for: how its view of the source was governed, and what the
+/// host gave of their session.
 pub(crate) struct SourceCaller {
-    pub(crate) governance: Option<ViewGovernance>,
+    governance: Option<ViewGovernance>,
+    /// The source's ledger under the caller's policy, where the source is read
+    /// under the same.
+    ledger: Option<Arc<GraphDb>>,
+    /// By the name that a placeholder writes, `session.` included.
+    session: Values,
+}
+
+impl SourceCaller {
+    pub(crate) fn new(view: &GraphDb, given: Option<&Arc<crate::query::SessionValues>>) -> Self {
+        let mut session = Values::default();
+        for (name, value) in given.iter().flat_map(|given| &given.0) {
+            session.insert(format!("session.{name}"), value);
+        }
+        Self {
+            governance: view.governance().cloned(),
+            ledger: view.rules_view.clone(),
+            session,
+        }
+    }
 }
 
 /// What one query asked API sources, and was told.
@@ -376,6 +498,13 @@ impl ApiSession {
             lock(&self.callers).insert(source, caller);
         }
     }
+
+    /// What the host gave of the caller's session.
+    fn values(&self, source: &str) -> Values {
+        let callers = lock(&self.callers);
+        let caller = callers.get(source);
+        caller.map_or_else(Values::default, |caller| caller.session.clone())
+    }
 }
 
 /// One API source, as its record describes it.
@@ -387,12 +516,76 @@ pub(crate) struct ApiSource {
     pub(crate) mappings: Arc<ApiMappings>,
 }
 
-/// One subject to ask one mapping about.
-struct Ask<'a> {
+/// A subject that a mapping's request could be made for.
+#[derive(Clone)]
+struct Candidate<'a> {
+    /// Its place among the source's mappings.
+    place: usize,
     mapping: &'a ApiMapping,
+    /// What the request is about: the node read, or the one around it.
     subject: Arc<str>,
+    /// The read it is for, by place.
+    read: usize,
+    /// The inputs known so far.
     values: Values,
     predicates: Vec<Arc<str>>,
+}
+
+/// One request, and the subjects it is made for: a list can hold many.
+struct Ask<'a> {
+    place: usize,
+    mapping: &'a ApiMapping,
+    /// Its inputs, but for those made for each call.
+    values: Values,
+    /// Each with the reads it is for.
+    subjects: BTreeMap<Arc<str>, Vec<usize>>,
+    predicates: Vec<Arc<str>>,
+}
+
+impl Ask<'_> {
+    fn predicates(&self) -> Vec<&str> {
+        self.predicates.iter().map(|p| &**p).collect()
+    }
+}
+
+/// What was read of one response.
+struct Heard<'a> {
+    ask: &'a Ask<'a>,
+    json: Json,
+    /// The part of the answer that each subject is in.
+    subjects: HashMap<&'a str, usize>,
+    /// For each part, the reads it is for.
+    reads: Vec<Vec<usize>>,
+    parts: Vec<Vec<Table>>,
+    /// The nested nodes read that need a check of their own.
+    met: HashSet<String>,
+}
+
+impl<'a> Heard<'a> {
+    /// Nothing of `json` read yet. What it says of a node inside one subject it
+    /// does not say of the same node inside another, so where a node can be in
+    /// several, each subject is a part of its own.
+    fn of(ask: &'a Ask<'a>, json: Json) -> Self {
+        let apart = ask.mapping.shares_nodes(&ask.predicates());
+        let mut subjects = HashMap::new();
+        let mut reads: Vec<Vec<usize>> = Vec::new();
+        for (subject, theirs) in &ask.subjects {
+            if apart || reads.is_empty() {
+                reads.push(Vec::new());
+            }
+            let place = reads.len() - 1;
+            reads[place].extend(theirs);
+            subjects.insert(&**subject, place);
+        }
+        Self {
+            ask,
+            json,
+            subjects,
+            reads,
+            parts: Vec::new(),
+            met: HashSet::new(),
+        }
+    }
 }
 
 impl ApiSource {
@@ -426,10 +619,44 @@ impl ApiSource {
         })
     }
 
-    pub(crate) fn describe(&self) -> LookupDescription {
+    /// Why `mapping` cannot be asked with these values of a session.
+    fn refusal(&self, mapping: &ApiMapping, session: &Values) -> Option<String> {
+        let mut needed = match self.config.session_inputs() {
+            Ok(names) => names,
+            Err(e) => return Some(format!("cannot be asked: {e}")),
+        };
+        let inputs = mapping.inputs().iter();
+        let of_session = inputs.filter(|input| input.source == InputSource::Session);
+        needed.extend(of_session.map(|input| input.name.clone()));
+        if let Some(missing) = needed.iter().find(|name| session.is_blank(name)) {
+            return Some(format!(
+                "needs `{missing}` of the caller's session, and whoever runs the query gave no \
+                 value for it"
+            ));
+        }
+        // Not a subject's fault, which would only leave the subject out.
+        mapping.is_misdirected(session).then(|| {
+            "cannot use a value of the caller's session, which would ask for something else".into()
+        })
+    }
+
+    pub(crate) fn describe(&self, session: &ApiSession) -> LookupDescription {
         let ledger = self.config.ledger.as_deref().unwrap_or("its ledger");
+        let session = session.values(&self.id);
         LookupDescription {
+            refused: self
+                .mappings
+                .each
+                .iter()
+                .filter_map(|mapping| {
+                    Some(LookupRefused {
+                        why: self.refusal(mapping, &session)?,
+                        predicates: mapping.predicates().into_iter().map(Arc::from).collect(),
+                    })
+                })
+                .collect(),
             mapping: Arc::clone(&self.mappings.compiled),
+            kinds: self.mappings.kinds(),
             requests: self
                 .mappings
                 .each
@@ -455,14 +682,23 @@ impl ApiSource {
         session: &ApiSession,
         reads: Vec<LookupRead>,
         memory: &QueryCancellation,
-    ) -> QueryResult<HashMap<String, Vec<ColumnBatch>>> {
-        let (asks, not_made) = self.asks(&reads);
-        let subjects_of = |asks: &[Ask<'_>]| {
-            let subjects = asks.iter().map(|ask| Arc::clone(&ask.subject));
+    ) -> QueryResult<Vec<LookupAnswer>> {
+        let (mut candidates, not_made) = self.candidates(&reads)?;
+        let given = session.values(&self.id);
+        for candidate in &mut candidates {
+            // Refused before the query ran, if it was planned as one is.
+            if let Some(why) = self.refusal(candidate.mapping, &given) {
+                let why = format!("graph source '{}' {why}", self.id);
+                return Err(QueryError::InvalidQuery(why));
+            }
+            candidate.values.extend(&given);
+        }
+        let subjects_of = |candidates: &[Candidate<'_>]| {
+            let subjects = candidates.iter().map(|c| c.read);
             subjects.collect::<HashSet<_>>().len()
         };
-        let made = subjects_of(&asks);
-        let asks = self.allowed(fluree, session, asks).await?;
+        let made = subjects_of(&candidates);
+        let allowed = self.allowed(fluree, session, candidates).await?;
         // A lookup that comes back empty looks the same as an API with no answer.
         // An IRI no mapping makes is `not_made`; one that does not match a
         // mapping's `subject` is `not_allowed`.
@@ -470,112 +706,210 @@ impl ApiSource {
             graph_source_id = %self.id,
             subjects = reads.len(),
             not_made,
-            not_allowed = made - subjects_of(&asks),
+            not_allowed = made - subjects_of(&allowed),
             "api subjects"
         );
+        let asks = asks_of(allowed);
         if asks.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         }
         let answers = self.answers(fluree, session, &asks, memory).await?;
-        let mut tables: HashMap<String, Table> = HashMap::new();
+        let mut heard = Vec::new();
         for (ask, answer) in asks.iter().zip(answers) {
             let Answer::Body(text) = answer else { continue };
-            let predicates: Vec<&str> = ask.predicates.iter().map(|p| &**p).collect();
             // Without the parser's own words, which can quote the response.
             let json = Json::parse(&text).map_err(|_| {
                 let why = "the response is not valid JSON, or an object in it names a member twice";
                 self.response_error(ask.mapping, &why)
             })?;
-            let read = ask
-                .mapping
-                .read_properties(&json, &ask.values, &predicates)
-                .map_err(|e| self.response_error(ask.mapping, &e))?;
-            for table in read {
-                match tables.get_mut(&table.name) {
-                    Some(all) => all.rows.extend(table.rows),
-                    None => {
-                        tables.insert(table.name.clone(), table);
-                    }
-                }
+            let mut one = Heard::of(ask, json);
+            self.read(&mut one, &HashSet::new())?;
+            heard.push(one);
+        }
+        let met: HashSet<&String> = heard.iter().flat_map(|one| &one.met).collect();
+        let hidden = self.hidden(fluree, session, met).await?;
+        for one in &mut heard {
+            if !one.met.is_disjoint(&hidden) {
+                self.read(one, &hidden)?;
             }
         }
-        Ok(tables
-            .into_iter()
-            .filter(|(_, table)| !table.rows.is_empty())
-            .map(|(name, table)| (name, vec![table.to_batch()]))
-            .collect())
+        let answers = heard.into_iter().flat_map(|one| {
+            let parts = one.reads.into_iter().zip(one.parts);
+            parts.map(|(reads, tables)| {
+                let tables = tables.into_iter().filter(|table| !table.rows.is_empty());
+                LookupAnswer {
+                    reads,
+                    tables: tables.map(|t| (t.name.clone(), t.to_batch())).collect(),
+                }
+            })
+        });
+        Ok(answers.collect())
     }
 
-    /// Each mapping that supplies something read of a subject, with the inputs
-    /// in the subject's IRI. None for an IRI no mapping makes: how many
-    /// subjects have only such mappings is counted.
-    fn asks(&self, reads: &[LookupRead]) -> (Vec<Ask<'_>>, usize) {
-        let mut asks = Vec::new();
+    /// Read what `heard` holds, without the nested nodes that are `hidden`.
+    fn read(&self, heard: &mut Heard<'_>, hidden: &HashSet<String>) -> QueryResult<()> {
+        let ask = heard.ask;
+        let mut guard = Guard {
+            kinds: self.mappings.guarded[ask.place].clone(),
+            hidden: hidden.clone(),
+            met: HashSet::new(),
+        };
+        heard.parts = ask
+            .mapping
+            .read_answer(
+                &heard.json,
+                &ask.values,
+                &ask.predicates(),
+                &heard.subjects,
+                &mut guard,
+            )
+            .map_err(|e| self.response_error(ask.mapping, &e))?;
+        heard.met = guard.met;
+        Ok(())
+    }
+
+    /// Those of `nodes`, which came inside answers about others, that the caller
+    /// could not ask about: a mapping makes such a subject, and it does not match
+    /// the mapping's shape.
+    async fn hidden(
+        &self,
+        fluree: &Fluree,
+        session: &ApiSession,
+        nodes: HashSet<&String>,
+    ) -> QueryResult<HashSet<String>> {
+        let mut hidden = HashSet::new();
+        for mapping in &self.mappings.each {
+            let SubjectRule::Shape(shape) = mapping.subject() else {
+                continue;
+            };
+            let subjects = &mapping.kinds()[0].iri;
+            let could_be = |iri: &str| subjects.may_equal(&IriForm::OneOf(vec![iri.to_owned()]));
+            let nodes: Vec<&str> = nodes
+                .iter()
+                .map(|iri| iri.as_str())
+                .filter(|iri| could_be(iri))
+                .collect();
+            if nodes.is_empty() {
+                continue;
+            }
+            let matching = self.matching(fluree, session, shape, &[], &nodes).await?;
+            let matching: HashSet<usize> = matching.into_iter().map(|(place, _)| place).collect();
+            let missing = nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !matching.contains(i));
+            hidden.extend(missing.map(|(_, iri)| (*iri).to_owned()));
+        }
+        Ok(hidden)
+    }
+
+    /// What to ask about each subject read: a request of each mapping that supplies
+    /// something of it, with the inputs that the subject's IRI holds. None for an
+    /// IRI no mapping makes: how many subjects are only such is counted. One that
+    /// can only be a node inside an answer about another is an error, since what
+    /// the source says of it is not nothing.
+    fn candidates(&self, reads: &[LookupRead]) -> QueryResult<(Vec<Candidate<'_>>, usize)> {
+        let mut candidates = Vec::new();
         let mut not_made = 0;
-        for read in reads {
-            let before = asks.len();
+        for (read_at, read) in reads.iter().enumerate() {
+            let before = candidates.len();
+            let wanted: Vec<&str> = read.predicates.iter().map(|p| &**p).collect();
             let mut supplied_any = false;
-            for mapping in &self.mappings.each {
-                let supplied = read.predicates.iter().filter(|p| mapping.supplies(p));
-                let predicates: Vec<Arc<str>> = supplied.cloned().collect();
-                if predicates.is_empty() {
-                    continue;
-                }
-                supplied_any = true;
-                if let Some(values) = mapping.values_for(&read.subject) {
-                    asks.push(Ask {
+            let mut only_within = false;
+            for (place, mapping) in self.mappings.each.iter().enumerate() {
+                only_within |= mapping.holds_only_within(&read.subject, &wanted);
+                let supplied = mapping.predicates();
+                let of_mapping = |p: &&Arc<str>| supplied.contains(&&***p);
+                supplied_any |= read.predicates.iter().any(|p| of_mapping(&p));
+                let predicates = read.predicates.iter().chain(&read.nested);
+                let predicates: Vec<Arc<str>> = predicates.filter(of_mapping).cloned().collect();
+                for (subject, values) in mapping.asks_for(&read.subject, &wanted) {
+                    candidates.push(Candidate {
+                        place,
                         mapping,
-                        subject: Arc::clone(&read.subject),
+                        subject: subject.into(),
+                        read: read_at,
                         values,
-                        predicates,
+                        predicates: predicates.clone(),
                     });
                 }
             }
-            not_made += usize::from(supplied_any && asks.len() == before);
+            if candidates.len() == before {
+                if only_within {
+                    return Err(QueryError::InvalidQuery(format!(
+                        "graph source '{}' describes a subject that the query asks about only \
+                         inside its answer about another. Lead to it from that one in the same \
+                         GRAPH block",
+                        self.id
+                    )));
+                }
+                not_made += usize::from(supplied_any);
+            }
         }
-        (asks, not_made)
+        Ok((candidates, not_made))
     }
 
-    /// Those of `asks` whose subject the caller may ask about.
+    /// Those of `candidates` whose subject the caller may ask about, with the
+    /// inputs that the subject's match in the ledger gives. Each way it matches
+    /// is one set of inputs, and so a request of its own.
     async fn allowed<'a>(
         &self,
         fluree: &Fluree,
         session: &ApiSession,
-        asks: Vec<Ask<'a>>,
-    ) -> QueryResult<Vec<Ask<'a>>> {
-        let mut allowed = Vec::with_capacity(asks.len());
-        let mut shaped: Vec<(&Shape, Vec<Ask<'a>>)> = Vec::new();
-        for ask in asks {
-            match ask.mapping.subject() {
-                SubjectRule::Any => allowed.push(ask),
-                SubjectRule::Shape(shape) => match shaped.iter_mut().find(|(s, _)| *s == shape) {
-                    Some((_, asks)) => asks.push(ask),
-                    None => shaped.push((shape, vec![ask])),
+        candidates: Vec<Candidate<'a>>,
+    ) -> QueryResult<Vec<Candidate<'a>>> {
+        let mut allowed = Vec::with_capacity(candidates.len());
+        let mut shaped: Vec<(&SubjectRule, Vec<Candidate<'a>>)> = Vec::new();
+        for candidate in candidates {
+            let rule = candidate.mapping.subject();
+            match rule {
+                SubjectRule::Any => allowed.push(candidate),
+                SubjectRule::Shape(_) => match shaped.iter_mut().find(|(r, _)| *r == rule) {
+                    Some((_, candidates)) => candidates.push(candidate),
+                    None => shaped.push((rule, vec![candidate])),
                 },
             }
         }
-        for (shape, asks) in shaped {
-            let subjects: Vec<&str> = asks.iter().map(|ask| &*ask.subject).collect();
-            let matching = self.matching(fluree, session, shape, &subjects).await?;
-            allowed.extend(
-                asks.into_iter()
-                    .enumerate()
-                    .filter(|(i, _)| matching.contains(i))
-                    .map(|(_, ask)| ask),
-            );
+        for (rule, candidates) in shaped {
+            let SubjectRule::Shape(shape) = rule else {
+                continue;
+            };
+            let subjects: Vec<&str> = candidates.iter().map(|c| &*c.subject).collect();
+            let inputs = rule.inputs();
+            for (place, found) in self
+                .matching(fluree, session, shape, &inputs, &subjects)
+                .await?
+            {
+                let Some(candidate) = candidates.get(place) else {
+                    continue;
+                };
+                let mut values = candidate.values.clone();
+                for (name, value) in inputs.iter().zip(found) {
+                    values.insert(*name, value);
+                }
+                // An empty branch would ask for the account at any branch.
+                if !candidate.mapping.is_misdirected(&values) {
+                    allowed.push(Candidate {
+                        values,
+                        ..candidate.clone()
+                    });
+                }
+            }
         }
         Ok(allowed)
     }
 
-    /// The places in `subjects` of those that match `shape` in the source's
-    /// ledger now, as the query's caller sees it.
+    /// Each way that one of `subjects` matches `shape` in the source's ledger
+    /// now, as the query's caller sees it: the subject's place, and the values
+    /// of `inputs`.
     async fn matching(
         &self,
         fluree: &Fluree,
         session: &ApiSession,
         shape: &Shape,
+        inputs: &[&str],
         subjects: &[&str],
-    ) -> QueryResult<HashSet<usize>> {
+    ) -> QueryResult<Vec<(usize, Vec<String>)>> {
         let view = self.subject_view(fluree, session).await?;
         let rows: Vec<serde_json::Value> = subjects
             .iter()
@@ -585,8 +919,11 @@ impl ApiSource {
         let mut names = 0;
         let mut pattern = shape_pattern(shape, &mut names);
         pattern["@id"] = "?subject".into();
+        let selected: Vec<String> = std::iter::once("?place".into())
+            .chain(inputs.iter().map(|name| input_variable(name)))
+            .collect();
         let query = serde_json::json!({
-            "selectDistinct": ["?place"],
+            "selectDistinct": selected,
             "where": [["values", [["?subject", "?place"], rows]], pattern],
             // Every IRI here is whole, whatever its scheme looks like.
             "opts": { "strictCompactIri": false },
@@ -597,18 +934,27 @@ impl ApiSource {
                 self.id
             ))
         };
-        let found = Box::pin(view.query(fluree).jsonld(&query).execute_formatted())
+        // Its values are text, a number's too, and it tells an IRI from a string.
+        let found = view
+            .query(fluree)
+            .jsonld(&query)
+            .format(FormatterConfig::sparql_json());
+        let found = Box::pin(found.execute_formatted())
             .await
             .map_err(|e| refuse(e.to_string()))?;
-        found
-            .as_array()
-            .into_iter()
+        let rows = found["results"]["bindings"].as_array();
+        rows.into_iter()
             .flatten()
             .map(|row| {
-                let place = row.get(0).unwrap_or(row).as_u64();
-                place
-                    .and_then(|p| usize::try_from(p).ok())
-                    .ok_or_else(|| refuse("its answer has no place in it".into()))
+                let text = |variable: &str| {
+                    let value = row[variable.trim_start_matches('?')]["value"].as_str();
+                    value.ok_or_else(|| refuse(format!("its answer has no {variable}")))
+                };
+                let place = text("?place")?
+                    .parse()
+                    .map_err(|_| refuse("its answer has no place in it".into()))?;
+                let values = selected[1..].iter().map(|v| Ok(text(v)?.to_owned()));
+                Ok((place, values.collect::<QueryResult<_>>()?))
             })
             .collect()
     }
@@ -629,6 +975,11 @@ impl ApiSource {
         };
         let caller = lock(&session.callers).get(&self.id).cloned();
         let caller = caller.ok_or_else(|| refuse("the query names no caller".into()))?;
+        // Checked and read already, for its policy.
+        if let Some(view) = &caller.ledger {
+            views.insert(self.id.clone(), GraphDb::clone(view));
+            return Ok(GraphDb::clone(view));
+        }
         let ledger = self
             .config
             .ledger
@@ -778,7 +1129,12 @@ impl ApiSource {
             .render_request(&values)
             .map_err(|e| self.error(ConnectionError::Source(e)))?;
         let answer = client
-            .get(&request, &ask.mapping.describe_request())
+            .send(
+                &request,
+                &ask.mapping.describe_request(),
+                ask.mapping.is_repeatable(),
+                &session.values(&self.id),
+            )
             .await
             .map_err(|e| self.error(e))?;
         if let Answer::Body(body) = &answer {
@@ -880,8 +1236,44 @@ async fn load(fluree: &Fluree, id: &str, config: &ApiGsConfig) -> QueryResult<Ap
         .map_err(|e| QueryError::Internal(format!("graph source '{id}': {e}")))
 }
 
-/// `shape` as a JSON-LD query pattern. Its inputs would be variables, but no
-/// registered mapping has one yet.
+/// The requests to make for `candidates`: one for all that share a mapping and
+/// its inputs.
+fn asks_of(candidates: Vec<Candidate<'_>>) -> Vec<Ask<'_>> {
+    let mut asks: Vec<Ask<'_>> = Vec::new();
+    let mut places: HashMap<(&str, Values), usize> = HashMap::new();
+    for candidate in candidates {
+        let key = (candidate.mapping.name(), candidate.values.clone());
+        let place = *places.entry(key).or_insert_with(|| {
+            asks.push(Ask {
+                place: candidate.place,
+                mapping: candidate.mapping,
+                values: candidate.values,
+                subjects: BTreeMap::new(),
+                predicates: Vec::new(),
+            });
+            asks.len() - 1
+        });
+        let ask = &mut asks[place];
+        ask.subjects
+            .entry(candidate.subject)
+            .or_default()
+            .push(candidate.read);
+        for predicate in candidate.predicates {
+            if !ask.predicates.contains(&predicate) {
+                ask.predicates.push(predicate);
+            }
+        }
+    }
+    asks
+}
+
+/// The query variable of the input `name`, which none of [`shape_pattern`]'s own
+/// can be.
+fn input_variable(name: &str) -> String {
+    format!("?in_{name}")
+}
+
+/// `shape` as a JSON-LD query pattern, its inputs as variables.
 fn shape_pattern(shape: &Shape, names: &mut usize) -> serde_json::Value {
     let mut node = serde_json::Map::new();
     if !shape.types.is_empty() {
@@ -889,7 +1281,7 @@ fn shape_pattern(shape: &Shape, names: &mut usize) -> serde_json::Value {
     }
     for (predicate, value) in &shape.properties {
         let value = match value {
-            ShapeValue::Input(name) => format!("?{name}").into(),
+            ShapeValue::Input(name) => input_variable(name).into(),
             ShapeValue::Term(Term::Iri(iri)) => serde_json::json!({ "@id": iri }),
             ShapeValue::Term(Term::Literal {
                 value,

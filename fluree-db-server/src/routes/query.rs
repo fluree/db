@@ -883,8 +883,8 @@ pub async fn query(
         Some(input_format),
     );
     let timeout_ms = state.config.query_timeout_ms;
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
+    let caller = headers.caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || async move {
     async move {
     let span = tracing::Span::current();
 
@@ -1298,8 +1298,8 @@ pub async fn query_ledger(
         Some(input_format),
     );
     let timeout_ms = state.config.query_timeout_ms;
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
+    let caller = headers.caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || async move {
     async move {
     let span = tracing::Span::current();
 
@@ -1685,8 +1685,8 @@ pub async fn explain_ledger(
     // As `/query`: `analyze=true` runs the query, so it runs under the
     // request's verified identity, timeout and disconnect handling.
     let timeout_ms = state.config.query_timeout_ms;
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
+    let caller = headers.caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || async move {
     async move {
         let span = tracing::Span::current();
 
@@ -5280,8 +5280,8 @@ pub async fn multi_query(
     );
 
     let timeout_ms = state.config.query_timeout_ms;
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
+    let caller = headers.caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || async move {
         async move {
             let span = tracing::Span::current();
             tracing::info!(status = "start", "multi-query request received");

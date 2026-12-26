@@ -41,19 +41,90 @@ request: there is no subject to ask about yet. Try a mapping first with
 Several mappings can share a connection. Each property of a node must come from
 one of them, so a query always knows which request to make.
 
-### What a mapping can use today
+### What a mapping can use
 
-| Works in queries | Checked by `fluree api test`, but not yet accepted here |
-|---|---|
-| A `get` whose inputs come from the subject's IRI | A `post` |
-| `{new.uuid}` and `{new.now}` | `{session.…}` values |
-| A `subject` of `"any"`, or a shape of constant values | A shape that binds an input, `"{name}"` |
-| One node, with properties of one value or many | A node nested in another, and a list of nodes |
-| An `@id` made of the request's inputs, `payee/{payeeId}` | An `@id` that also reads the response, `payee/{payeeId}/{$.bank}` |
+- A `get`, or a `post` that only reads.
+- Inputs from the subject's IRI, from its properties in the ledger, and from
+  [the caller's session](#values-from-the-callers-session), and `{new.uuid}` and
+  `{new.now}`.
+- One node, or [a list](#lists) of them, with properties of one value or many, and
+  [nodes nested in it](#nested-nodes).
 
-The last keeps an answer about the subject that was asked for. Its IRI could
-otherwise name another one, which the [subject check](#who-can-look-up-what)
-never saw.
+### Lists
+
+An API may have no way to fetch one transfer, and list an account's instead. The
+mapping takes the account from the ledger, and reads a node for each element:
+
+```json
+{
+  "version": 1,
+  "@context": { "ex": "https://example.org/pay#" },
+  "subject": {
+    "@type": "ex:Transfer",
+    "ex:account": { "ex:branchCode": "{branch}", "ex:accountNumber": "{account}" }
+  },
+  "request": {
+    "post": "/v1/transfers/search",
+    "body": { "account": { "branch": "{branch}", "number": "{account}" } }
+  },
+  "node": {
+    "@from": "$.transfers[*]",
+    "@id": "https://example.org/transfer/{$.transferId}",
+    "ex:status": "$.state"
+  }
+}
+```
+
+- **Transfers that share an account share a request.** A transfer that refers to
+  two accounts is asked about in both.
+- **A query still names its transfers.** It gets those of the list that it asked
+  about and that pass the [subject check](#who-can-look-up-what). The rest of the
+  list is not read, so it cannot show a caller what the ledger hides.
+- **A transfer whose account has no number, or an empty one, is no match,** and
+  makes no request.
+- The response has to hold the whole list. Of one that comes in pages, only the
+  first page is read.
+
+### Nested nodes
+
+An answer about a payee can hold its payment methods, and each of those its bank.
+A mapping reads them as nodes of their own:
+
+```json
+"node": {
+  "@id": "https://example.org/payee/{payeeId}",
+  "ex:status": "$.status",
+  "ex:method": {
+    "@from": "$.methods[*]",
+    "@id": "https://example.org/payee/{payeeId}/method/{$.id}",
+    "ex:dailyLimit": { "@value": "$.limit", "@type": "xsd:decimal" },
+    "ex:bank": {
+      "@from": "$.bank",
+      "@id": "https://example.org/bank/{$.id}",
+      "ex:bankName": "$.name"
+    }
+  }
+}
+```
+
+A query follows the properties to them in one block, for one request a payee:
+
+```sparql
+GRAPH <payee-api:main> { ?payee ex:method ?m . ?m ex:dailyLimit ?limit ; ex:bank/ex:bankName ?bank }
+```
+
+- **Only `?payee` has to be found first.** `?m` comes with the answer about it.
+  That holds where the property that leads to `?m` is in the same group as what is
+  read of `?m`, or in one around it. Two `OPTIONAL`s side by side do not see each
+  other.
+- **A method can be asked about by its own IRI**, since that IRI holds the
+  payee's key. Fluree makes the request about the payee, and checks the payee.
+- **A bank cannot.** No request could be about `bank/7`, so a query that has only
+  its IRI is an error, and not an empty answer.
+- **Two payees' answers may not agree on their bank.** What a query reads of a bank
+  is what the answer about that row's payee says.
+- **A link can lead to a node described elsewhere in the answer**, such as a payee's
+  default method. See [links within an answer](api-mapping.md#links-within-an-answer).
 
 ### Credentials
 
@@ -67,12 +138,46 @@ only the variables listed in
 A mapping cannot name a credential, or set a header that authenticates. A header
 that both a mapping and the connection set is refused.
 
+### Values from the caller's session
+
+An API may need to know which of your customers is asking. A mapping puts a value
+of the caller's session in its request as `{session.customerId}`. When the API
+wants the customer's *own* token and not one credential for all, the connection
+sends it:
+
+```bash
+fluree api map payee-api --base-url https://api.example.com/v1 \
+  --mapping payees.json --ledger payments:main \
+  --session-header 'Authorization=Bearer {session.accessToken}'
+```
+
+The host of the query gives the values. A query cannot name or change one.
+
+- **In a Rust application**, with the query's options:
+  `QueryExecutionOptions::new().with_session_values([("customerId", id), ("accessToken", token)])`.
+- **On a server**, the operator says where each comes from, a claim of the
+  verified bearer token or a header of the request:
+
+  ```bash
+  fluree server run -- \
+    --data-auth-session-value customerId=claim:customer_id \
+    --data-auth-session-value accessToken=header:x-customer-token
+  ```
+
+  **The caller can put anything in a header.** Take one only for what the API
+  verifies itself, such as a token, and never for an id that the API trusts.
+  Values reach queries over HTTP and GraphQL, and not over Bolt or MCP.
+
+A query that reads a source which needs a value nobody gave is refused before any
+request. The values are sent with each request and never stored, logged or shown.
+Whoever can register a source decides where they are sent.
+
 ## Subjects must be found first
 
 A block runs only when every subject it reads is bound, on every row. Otherwise
-the query is refused before any request is made, and the error says why. The one
-thing a query cannot tell in advance is a `BIND` that fails on some rows: that is
-an error when such a row is reached, after requests for the rows before it.
+the query is refused before any request is made, and the error says why. What a
+query cannot tell in advance is a `BIND` that fails on some rows: that is an error
+when such a row is reached, after requests for the rows before it.
 
 ```text
 graph source 'payee-api:main' answers only about subjects the query has already
@@ -84,7 +189,10 @@ found, and nothing binds ?payee. Bind it with a pattern over a ledger, or with V
 | Bound by a pattern, a `VALUES` or a `BIND`, before or after the block | Runs |
 | Bound on some rows only: by an `OPTIONAL`, one branch of a `UNION`, or a `VALUES` with `UNDEF` | Refused. Move the block into the `OPTIONAL` or the branch. |
 | Bound only outside a `MINUS` or a sub-`SELECT` that holds the block | Refused. SPARQL evaluates these on their own, so repeat the pattern that binds it inside. |
-| Bound by another property in the same block | Refused. Read it in one `GRAPH` block, and use it in a second. |
+| Reached from another subject in the block, and [nested in its answer](#nested-nodes) | Runs, with no request of its own |
+| Reached the same way, but in an `OPTIONAL` or a branch beside the one that reads it | Refused. Read both in one group. |
+| Reached the same way, but described by another request, such as a payee's `ex:agent` that is a payee | Refused. Read it in one `GRAPH` block, and use it in a second. |
+| One that is only ever nested in another, such as a bank, with nothing in the block that leads to it | Refused. If only the IRI shows it, as in `?x ?p ?o`, that is known when the row is reached, after requests for the rows before it. |
 | An IRI that the mapping's `@id` does not make | No match, and no request |
 | An IRI whose key is empty, or would put a `.` or `..` in the request's path | No match, and no request, which would ask about something else |
 
@@ -110,7 +218,8 @@ To write what an API answers, run a query first and insert its results.
 ## How many requests
 
 One request for each subject and mapping the block reads, whatever the shape of
-the query. Within one query:
+the query, and fewer where subjects share one, as in [a list](#lists). Within one
+query:
 
 - **A subject is asked about once.** Two blocks that read the same payee share
   one request and one answer. Nothing is kept between queries.
@@ -155,6 +264,13 @@ every mapping has a [`subject`](api-mapping.md#subject):
 - **`"any"`**. The API decides. Use it only when every caller of the query may
   see everything the credential can.
 
+The check of a payee covers what its answer holds, such as its methods and their
+banks. **A nested node that could be asked about itself is checked itself.** When
+a payee's `ex:partner` is a payee too, the caller sees it, and that it is the
+partner, only if it passes the shape as well. This is for nodes that the mapping
+reads something of. One it only points at, as in `{ "@id": "…/payee/{$.agent}" }`,
+is a value of the payee like any other.
+
 The check reads the ledger the source names, never one the query adds. It reads
 the ledger as it is now, even when the query reads an earlier time. **Anyone who
 can write matching triples to that ledger can give themselves a lookup.**
@@ -164,22 +280,43 @@ source fail with `409` until the source is registered again.
 
 ### View policy
 
-What comes back is under the source's own view policy, from the model ledger
-named with `--model`, as for [every mapped source](iceberg.md#access-policy). A
-property the policy hides is left out. When the block cannot match without it, no
-request is made. A policy that runs a query (`f:query`) denies here, since there
-is no graph to run it on. A rule such as "customers see only their own payees"
-belongs on the ledger, where the subject check applies it.
+Register a source with `--ledger-policy` to read it under the policy of its
+`--ledger`. Whoever queries it then sees of the API's data what that ledger would
+show them if it held it:
+
+- **The ledger decides which rules apply**, from its own
+  [`f:policyDefaults`](../ledger-config/setting-groups.md#policy-defaults) and the
+  request, wherever the rules are: in the ledger itself, or in another that its
+  `f:policySource` names. An override that the ledger refuses, the source refuses
+  too.
+- **Rules are decided in the ledger.** A payee has the classes the ledger gives it,
+  as well as the mapping's, and a rule that runs a query (`f:query`), such as
+  "customers see only their own payees", runs there. It finds what the ledger
+  holds, and nothing that is only in the answer: a rule about a payment method
+  that no ledger has heard of finds nothing.
+- **A change of the rules applies to the next query.** They are read as they are
+  now, even when the query reads the ledger at an earlier time.
+
+A rule whose query reads the value itself (`?$value`) cannot run here, and denies.
+[The tracked response](iceberg.md#seeing-what-policy-did) names it.
+
+Without `--ledger-policy`, a source has a view policy of its own, from the model
+ledger named with `--model`, as [every mapped source](iceberg.md#access-policy)
+can. A rule that runs a query denies there, since there is no graph to run it on.
+
+Either way, a property the policy hides is left out. When the block cannot match
+without it, and the rules alone show that, no request is made.
 
 ## When a request fails
 
 | The API | Result |
 |---|---|
-| Answers 404 or 410 | No triples |
-| Answers 429 or 503 | Asked again after `Retry-After`, and never without a pause, up to `retry_secs`, then an error |
+| Answers 404, 410 or 204 | No triples |
+| Answers 429 or 503 | Asked again after `Retry-After`, and never without a pause, up to `retry_secs`, then an error. A `post` is asked again only if its mapping says `repeatable`. |
 | Answers anything else but 200, or a redirect | An error |
 | Times out, or cannot be reached | An error |
 | Never asked, as no credential could be obtained for it | An error. It does not say why, since whoever issues the credential can quote what it was sent. |
+| Answers 200, and says in the body that the request failed | An error, if the mapping names [where it says so](api-mapping.md#failure) |
 | Answers something the mapping cannot read | An error that names the place in the response |
 
 An error fails the query (`502`, `err:db/GraphSourceCall`), also inside an

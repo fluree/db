@@ -195,6 +195,8 @@ pub struct AuthEndpointFileConfig {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct DataAuthFileConfig {
     pub policy_authorities: Option<Vec<String>>,
+    /// Where each session value comes from, as for `--data-auth-session-value`.
+    pub session_values: Option<Vec<crate::session::SessionValueSource>>,
     pub mode: Option<String>,
     pub audience: Option<String>,
     pub trusted_issuers: Option<Vec<String>>,
@@ -481,6 +483,7 @@ pub const CONFIG_FILE_ARG_IDS: &[&str] = &[
     "data_auth_audience",
     "data_auth_trusted_issuers",
     "data_auth_policy_authorities",
+    "data_auth_session_values",
     "data_auth_default_policy_class",
     "admin_auth_mode",
     "admin_auth_trusted_issuers",
@@ -760,6 +763,11 @@ pub fn apply_to_server_config(
             if is_default("data_auth_policy_authorities") {
                 if let Some(ref v) = data.policy_authorities {
                     config.data_auth_policy_authorities = v.clone();
+                }
+            }
+            if is_default("data_auth_session_values") {
+                if let Some(ref v) = data.session_values {
+                    config.data_auth_session_values = v.clone();
                 }
             }
             if is_default("data_auth_default_policy_class") {

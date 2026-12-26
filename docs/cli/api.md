@@ -106,7 +106,9 @@ fluree api map <NAME> --base-url <URL> --mapping <FILE>... [OPTIONS]
 | `--oauth2-token-url`, `--oauth2-client-id`, `--oauth2-client-secret` / `--oauth2-client-secret-env`, `--oauth2-scope`, `--oauth2-audience` | OAuth2 client credentials |
 | `--header <NAME=VALUE>` | Header sent with every request (repeatable). Stored with the source. |
 | `--header-env <NAME=VAR>` | Header whose value an environment variable holds (repeatable), such as an API key |
+| `--session-header <NAME=TEXT>` | Header made from the [session](../graph-sources/api.md#values-from-the-callers-session) of whoever runs a query (repeatable), such as `'Authorization=Bearer {session.accessToken}'` |
 | `--limit <NAME=NUMBER>` | A [limit](../graph-sources/api.md#limits) on what a query may ask (repeatable) |
+| `--ledger-policy` | Read the source [under the policy of `--ledger`](../graph-sources/api.md#view-policy), in place of the two below |
 | `--model <LEDGER>` | Model ledger whose default graph supplies the source's view policies |
 | `--default-allow <BOOL>` | Fallback for governed requests that match no policy (unset: deny) |
 | `--remote <NAME>` | Run on a remote server |

@@ -2,14 +2,14 @@
 //! inputs in the subject's IRI, whether it supplies a property, and which calls
 //! are the same call.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use fluree_db_r2rml::mapping::TriplesMap;
+use fluree_db_r2rml::mapping::{constant_prefix, IriForm, SubjectMap, TriplesMap};
 use fluree_db_r2rml::materialize::{expand_template_as, TemplateReverser};
 
-use crate::compile::{predicates_of, ApiMapping, InputSource, Source, INPUT, IRI_ESCAPE};
+use crate::compile::{predicates_of, ApiMapping, INPUT, IRI_ESCAPE};
 use crate::error::Result;
-use crate::request::{Method, RenderedRequest, Values};
+use crate::request::{RenderedRequest, Values};
 use crate::template::GENERATED;
 
 /// Equal for two requests only if they are the same request, but for the values
@@ -40,36 +40,97 @@ impl ApiMapping {
             .replace(INPUT, "")
     }
 
-    /// The request's inputs for `subject`, or `None` for an IRI that is not one
-    /// its `@id` makes. One that spells a value another way than the template
-    /// does (`%31` for `1`) is another IRI, and no node has it. `None` too for a
-    /// key that a request cannot ask about, such as an empty one: no answer
-    /// could be about it, and one such IRI in a ledger would otherwise fail every
-    /// query that reaches it.
+    /// The request's inputs that `subject`, an IRI, holds, or `None` for one that
+    /// the root's `@id` does not make. One that spells a value another way than
+    /// the template does (`%31` for `1`) is another IRI, and no node has it.
+    /// `None` too for a key that a request cannot ask about, such as an empty
+    /// one: no answer could be about it, and one such IRI in a ledger would
+    /// otherwise fail every query that reaches it.
     pub fn values_for(&self, subject: &str) -> Option<Values> {
-        let map = &self.subjects().subject_map;
-        let Some(template) = map.template.as_deref() else {
-            return (map.constant.as_deref() == Some(subject)).then(Values::default);
+        let Some(template) = self.root.iri.template.as_deref() else {
+            // An `@id` that is a whole IRI of the response could be any.
+            let constant = self.root.iri.constant.as_deref();
+            let could_be = constant.is_none_or(|iri| iri == subject);
+            return could_be.then(Values::default);
         };
-        let read = TemplateReverser::new(template, IRI_ESCAPE)?.reverse(subject)?;
-        let columns = read.iter().map(|(k, v)| (k.clone(), Some(v.clone())));
-        if expand_template_as(template, IRI_ESCAPE, &columns.collect()).ok()? != subject {
-            return None;
+        if TemplateReverser::new(template, IRI_ESCAPE).is_none() {
+            // It holds no input, or it would have been refused. What it makes is
+            // compared with `subject` once there is a response.
+            return subject
+                .starts_with(constant_prefix(template))
+                .then(Values::default);
         }
-        let mut values = Values::default();
-        for (column, value) in read {
-            if let Some(name) = column.strip_prefix(INPUT) {
-                values.insert(name, value);
-            }
-        }
+        let values = inputs_in(template, subject)?;
         (!self.is_misdirected(&values)).then_some(values)
     }
 
-    /// Whether its nodes can have a triple of `predicate`.
-    pub fn supplies(&self, predicate: &str) -> bool {
-        self.triples_maps()
+    /// What to ask so that the answer describes the node `iri` and holds one of
+    /// `predicates` of it: the root node to ask about, and the inputs its IRI
+    /// holds. More than one if several kinds of node could be it, and none if no
+    /// request can be about it.
+    pub fn asks_for(&self, iri: &str, predicates: &[&str]) -> Vec<(String, Values)> {
+        let mut asks: Vec<(String, Values)> = Vec::new();
+        for (place, kind) in self.kinds().iter().enumerate() {
+            let supplies = kind.predicates.iter().any(|p| predicates.contains(&&**p));
+            if !supplies || !kind.askable {
+                continue;
+            }
+            let ask = if place == self.root.kind {
+                self.values_for(iri).map(|values| (iri.to_owned(), values))
+            } else {
+                self.root_around(&kind.iri, iri)
+            };
+            asks.extend(ask.filter(|ask| !asks.contains(ask)));
+        }
+        asks
+    }
+
+    /// The root node whose answer describes the nested node `iri`, whose kind
+    /// makes its IRIs as `form`.
+    fn root_around(&self, form: &IriForm, iri: &str) -> Option<(String, Values)> {
+        let values = match form {
+            IriForm::Template(template, _) => inputs_in(template, iri)?,
+            IriForm::OneOf(iris) => iris.iter().any(|one| one == iri).then(Values::default)?,
+            IriForm::Any => return None,
+        };
+        let keys = self.root.columns.iter().filter(|column| column.key);
+        let keys = keys.map(|key| {
+            let name = key.name.strip_prefix(INPUT)?;
+            Some((key.name.clone(), Some(values.value(name)?.to_owned())))
+        });
+        let root = made_iri(&self.root.iri, &keys.collect::<Option<_>>()?)?;
+        let values = self.values_for(&root)?;
+        Some((root, values))
+    }
+
+    /// Whether `iri` could be a node that has one of `predicates` and that no
+    /// request can be about: it is found only in an answer about the node it is
+    /// nested in.
+    pub fn holds_only_within(&self, iri: &str, predicates: &[&str]) -> bool {
+        let one = IriForm::OneOf(vec![iri.to_owned()]);
+        self.kinds().iter().any(|kind| {
+            !kind.askable
+                && kind.iri != IriForm::Any
+                && kind.iri.may_equal(&one)
+                && kind.predicates.iter().any(|p| predicates.contains(&&**p))
+        })
+    }
+
+    /// Whether a node that has one of `predicates` can be in the answers about
+    /// several subjects.
+    pub fn shares_nodes(&self, predicates: &[&str]) -> bool {
+        self.kinds()
             .iter()
-            .any(|map| predicates_of(map).contains(&predicate))
+            .any(|kind| !kind.askable && kind.predicates.iter().any(|p| predicates.contains(&&**p)))
+    }
+
+    /// The predicates its nodes can have triples of.
+    pub fn predicates(&self) -> Vec<&str> {
+        let mut predicates: Vec<&str> =
+            self.triples_maps().iter().flat_map(predicates_of).collect();
+        predicates.sort_unstable();
+        predicates.dedup();
+        predicates
     }
 
     /// The columns that hold what `predicates` read, by table, and the keys of
@@ -107,36 +168,32 @@ impl ApiMapping {
         };
         Ok(RequestIdentity([filled(["0", "0"])?, filled(["1", "2"])?]))
     }
+}
 
-    /// Why a query cannot use this mapping yet, although it is a valid one.
-    pub fn not_queryable(&self) -> Option<&'static str> {
-        if self.method() != Method::Get {
-            return Some("its request is a POST");
+/// The inputs that `iri` holds, if `template` makes it.
+fn inputs_in(template: &str, iri: &str) -> Option<Values> {
+    let read = TemplateReverser::new(template, IRI_ESCAPE)?.reverse(iri)?;
+    let columns = read.iter().map(|(k, v)| (k.clone(), Some(v.clone())));
+    if expand_template_as(template, IRI_ESCAPE, &columns.collect()).ok()? != iri {
+        return None;
+    }
+    let mut values = Values::default();
+    for (column, value) in read {
+        if let Some(name) = column.strip_prefix(INPUT) {
+            values.insert(name, value);
         }
-        let from = |source| self.inputs().iter().any(|input| input.source == source);
-        if from(InputSource::Session) {
-            return Some("its request uses a `session.` value");
-        }
-        if from(InputSource::SubjectShape) {
-            return Some("its `subject` binds an input");
-        }
-        if !self.root.children.is_empty() {
-            return Some("it has a node nested in another");
-        }
-        if self.root.from.is_many() {
-            return Some("it reads a list of nodes");
-        }
-        // The subject that was checked and asked about would not be the one the
-        // answer is about.
-        let of_response = |source: &Source| !matches!(source, Source::Input(_));
-        let mut keys = self.root.columns.iter().filter(|column| column.key);
-        if keys.any(|key| of_response(&key.source)) {
-            return Some("its node's `@id` takes a value from the response");
-        }
-        if !from(InputSource::SubjectIri) {
-            return Some("its request takes no value from the subject's IRI");
-        }
-        None
+    }
+    Some(values)
+}
+
+/// The IRI that `map` makes of these key cells, by column.
+pub(crate) fn made_iri(map: &SubjectMap, keys: &HashMap<String, Option<String>>) -> Option<String> {
+    if let Some(column) = &map.column {
+        return keys.get(column)?.clone();
+    }
+    match &map.template {
+        Some(template) => expand_template_as(template, IRI_ESCAPE, keys).ok(),
+        None => map.constant.clone(),
     }
 }
 
@@ -156,9 +213,11 @@ impl Values {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use crate::json::Json;
     use crate::request::Values;
-    use crate::ApiMapping;
+    use crate::{ApiMapping, Guard};
 
     fn mapping(node: &str, request: &str) -> ApiMapping {
         let text = format!(
@@ -279,10 +338,17 @@ mod tests {
         let response = Json::parse(r#"{"status": "OPEN", "tags": ["a", "b"], "age": 7}"#).unwrap();
         assert!(mapping.read_response(&response, &values).is_err(), "age");
         let rows = |predicates: &[&str]| {
-            let tables = mapping
-                .read_properties(&response, &values, predicates)
+            let subjects = HashMap::from([("http://ex/payee/1", 0)]);
+            let parts = mapping
+                .read_answer(
+                    &response,
+                    &values,
+                    predicates,
+                    &subjects,
+                    &mut Guard::default(),
+                )
                 .unwrap();
-            mapping.triples(&tables).unwrap()
+            mapping.triples(&parts[0]).unwrap()
         };
         assert_eq!(
             rows(&["http://ex/status"]),
@@ -292,51 +358,115 @@ mod tests {
             ]
         );
         assert_eq!(rows(&["http://ex/tag"]).len(), 3);
-        assert!(mapping.supplies("http://ex/tag") && !mapping.supplies("http://ex/other"));
     }
 
+    /// An API may list more than it was asked for. What it says of the rest is
+    /// not read, so it is neither shown nor able to fail the query.
     #[test]
-    fn a_mapping_no_query_can_use_yet_says_why() {
-        assert_eq!(payee().not_queryable(), None);
-        for (node, request, reason) in [
+    fn only_the_subjects_asked_about_are_read() {
+        let response = Json::parse(
+            r#"[{"id": 1, "of": "a", "a": "x", "url": "http://u/1"},
+                {"id": 2, "of": "b", "a": {"not": "text"}, "url": "http://u/2"},
+                {"of": "c", "a": "no id"},
+                {"id": 3, "of": "a", "a": "y", "url": "http://u/3"}]"#,
+        )
+        .unwrap();
+        let mut values = Values::default();
+        values.insert("k", "K");
+        let read = |id: &str, subjects: &[&str]| {
+            let node = format!(r#"{{"@from": "$[*]", "@id": "{id}", "ex:a": "$.a"}}"#);
+            let mapping = mapping(&node, r#"{"get": "/l/{new.uuid}"}"#);
+            for subject in subjects {
+                assert!(mapping.values_for(subject).is_some(), "{id}: {subject}");
+            }
+            let subjects = subjects.iter().enumerate().map(|(i, s)| (*s, i)).collect();
+            let parts = mapping
+                .read_answer(
+                    &response,
+                    &values,
+                    &["http://ex/a"],
+                    &subjects,
+                    &mut Guard::default(),
+                )
+                .unwrap();
+            let subjects = parts.iter().map(|tables| {
+                let triples = mapping.triples(tables).unwrap();
+                let subjects = triples.iter().map(|t| t.split(' ').next().unwrap());
+                subjects.collect::<Vec<_>>().join(" ")
+            });
+            subjects.collect::<Vec<_>>()
+        };
+        for (id, one, three, other) in [
             (
-                r#"{"@id": "http://ex/p/{id}", "ex:a": "$.a"}"#,
-                r#"{"post": "/p", "body": {"id": "{id}"}}"#,
-                "POST",
+                "http://ex/{$.id}",
+                "http://ex/1",
+                "http://ex/3",
+                "http://ex/9",
             ),
+            // One that cannot be read back is compared as it is made.
             (
-                r#"{"@id": "http://ex/p/{id}", "ex:a": "$.a"}"#,
-                r#"{"get": "/p/{id}", "headers": {"X-C": "{session.customer}"}}"#,
-                "session.",
+                "http://ex/{$.id}-{$.of}",
+                "http://ex/1-a",
+                "http://ex/3-a",
+                "http://ex/9",
             ),
-            (
-                r#"{"@id": "http://ex/p/{id}", "ex:a": {"@id": "http://ex/a/{$.a}", "ex:b": "$.b"}}"#,
-                r#"{"get": "/p/{id}"}"#,
-                "nested",
-            ),
-            (
-                r#"{"@from": "$[*]", "@id": "http://ex/p/{$.id}", "ex:a": "$.a"}"#,
-                r#"{"get": "/p"}"#,
-                "list",
-            ),
-            (
-                r#"{"@id": "http://ex/p/{id}/{$.of}", "ex:a": "$.a"}"#,
-                r#"{"get": "/p/{id}"}"#,
-                "from the response",
-            ),
-            (
-                r#"{"@id": "$.url", "ex:a": "$.a"}"#,
-                r#"{"get": "/p"}"#,
-                "from the response",
-            ),
-            (
-                r#"{"@id": "http://ex/status", "ex:a": "$.a"}"#,
-                r#"{"get": "/status"}"#,
-                "no value from the subject",
-            ),
+            ("$.url", "http://u/1", "http://u/3", "http://ex/9"),
         ] {
-            let why = mapping(node, request).not_queryable();
-            assert!(why.is_some_and(|w| w.contains(reason)), "{reason}: {why:?}");
+            let iri = |iri: &str| format!("<{iri}>");
+            let none = String::new;
+            assert_eq!(read(id, &[one, other]), [iri(one), none()], "{id}");
+            assert_eq!(read(id, &[three, one]), [iri(three), iri(one)], "{id}");
+            assert_eq!(read(id, &[other]), [none()], "{id}");
+        }
+    }
+
+    /// A nested node whose IRI names its parent is asked about through it.
+    #[test]
+    fn a_nested_node_is_asked_about_through_the_one_it_is_in() {
+        let mapping = mapping(
+            r#"{"@id": "http://ex/p/{id}", "ex:status": "$.s",
+                "ex:method": {"@from": "$.m[*]", "@id": "http://ex/p/{id}/m/{$.no}", "ex:limit": "$.l",
+                              "ex:kind": {"@from": "$.k", "@id": "http://ex/kind/{$.id}", "ex:label": "$.t"}},
+                "ex:bank": {"@id": "http://ex/bank/{$.bank}"}}"#,
+            r#"{"get": "/p/{id}"}"#,
+        );
+        let askable: Vec<bool> = mapping.kinds().iter().map(|kind| kind.askable).collect();
+        assert_eq!(askable, [true, true, false]);
+        assert!(mapping.shares_nodes(&["http://ex/limit", "http://ex/label"]));
+        assert!(!mapping.shares_nodes(&["http://ex/limit", "http://ex/status"]));
+        let asked = |iri: &str, predicate: &str| {
+            let asks = mapping.asks_for(iri, &[predicate]);
+            let roots = asks.into_iter().map(|(root, values)| {
+                assert_eq!(values.value("id"), root.strip_prefix("http://ex/p/"));
+                root
+            });
+            roots.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            asked("http://ex/p/1", "http://ex/status"),
+            ["http://ex/p/1"]
+        );
+        assert_eq!(
+            asked("http://ex/p/1/m/2", "http://ex/limit"),
+            ["http://ex/p/1"]
+        );
+        // Each has only its own properties.
+        assert_eq!(asked("http://ex/p/1/m/2", "http://ex/status"), [""; 0]);
+        assert_eq!(asked("http://ex/p/1", "http://ex/limit"), [""; 0]);
+        // Its parent's key is one no request can hold.
+        assert_eq!(asked("http://ex/p//m/2", "http://ex/limit"), [""; 0]);
+        assert_eq!(asked("http://ex/p/../m/2", "http://ex/limit"), [""; 0]);
+        assert_eq!(asked("http://ex/kind/7", "http://ex/label"), [""; 0]);
+        for (iri, predicate, within) in [
+            ("http://ex/kind/7", "http://ex/label", true),
+            ("http://ex/kind/7", "http://ex/limit", false),
+            ("http://ex/p/1", "http://ex/label", false),
+        ] {
+            assert_eq!(
+                mapping.holds_only_within(iri, &[predicate]),
+                within,
+                "{iri}"
+            );
         }
     }
 }

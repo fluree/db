@@ -1176,6 +1176,7 @@ mod tests {
                 write_ledgers: Default::default(),
                 audit_all: false,
                 audit_ledgers: Default::default(),
+                session: Default::default(),
                 expires_unix: u64::MAX,
                 policy_authorization: crate::extract::CredentialPolicy::ScopeOnly,
             }),

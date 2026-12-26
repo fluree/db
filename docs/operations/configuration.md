@@ -704,6 +704,7 @@ Protect query/transaction endpoints (including `/v1/fluree/query/{ledger...}`,
 | `--data-auth-audience`             | `FLUREE_DATA_AUTH_AUDIENCE`             | None    |
 | `--data-auth-trusted-issuer`       | `FLUREE_DATA_AUTH_TRUSTED_ISSUERS`      | None    |
 | `--data-auth-policy-authority`     | `FLUREE_DATA_AUTH_POLICY_AUTHORITIES`  | None    |
+| `--data-auth-session-value`        | `FLUREE_DATA_AUTH_SESSION_VALUES`      | None    |
 | `--data-auth-default-policy-class` | `FLUREE_DATA_AUTH_DEFAULT_POLICY_CLASS` | None    |
 
 Modes:
@@ -1139,6 +1140,7 @@ fluree server run \
 | `FLUREE_DATA_AUTH_MODE`                 | Data API auth mode                              | `none`                                                                  |
 | `FLUREE_DATA_AUTH_AUDIENCE`             | Data API expected audience                      | None                                                                    |
 | `FLUREE_DATA_AUTH_TRUSTED_ISSUERS`      | Data API trusted issuers                        | None                                                                    |
+| `FLUREE_DATA_AUTH_SESSION_VALUES`       | Where [API sources](../graph-sources/api.md#values-from-the-callers-session) get values of the caller's session: `NAME=claim:CLAIM` or `NAME=header:HEADER`, comma-separated | None |
 | `FLUREE_DATA_AUTH_DEFAULT_POLICY_CLASS` | Data API default policy class                   | None                                                                    |
 | `FLUREE_ADMIN_AUTH_MODE`                | Admin auth mode                                 | `none`                                                                  |
 | `FLUREE_ADMIN_AUTH_TRUSTED_ISSUERS`     | Admin trusted issuers                           | None                                                                    |

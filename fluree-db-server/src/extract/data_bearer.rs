@@ -20,6 +20,7 @@ use std::sync::Arc;
 use super::CredentialPolicy;
 use crate::config::DataAuthMode;
 use crate::error::ServerError;
+use crate::session::Session;
 use crate::state::AppState;
 use fluree_db_api::LedgerId;
 use fluree_db_credential::jwt_claims::EventsTokenPayload;
@@ -53,6 +54,8 @@ pub struct DataPrincipal {
     pub expires_unix: u64,
     /// Policy selection constructed from verified claims and server configuration.
     pub policy_authorization: CredentialPolicy,
+    /// What API graph sources are told of the caller, from the token's claims.
+    pub session: Session,
 }
 
 impl DataPrincipal {
@@ -151,21 +154,26 @@ pub(crate) async fn verify_data_principal(
 
     // Verify the token and extract claims
     #[cfg(feature = "oidc")]
-    let (payload, issuer, is_oidc) = {
+    let (payload, payload_json, issuer, is_oidc) = {
         let jwks_cache = state.jwks_cache.as_deref();
         let verified = crate::token_verify::verify_bearer_token(token, jwks_cache).await?;
-        (verified.payload, verified.issuer, verified.is_oidc)
+        (
+            verified.payload,
+            verified.payload_json,
+            verified.issuer,
+            verified.is_oidc,
+        )
     };
 
     #[cfg(not(feature = "oidc"))]
-    let (payload, issuer, is_oidc) = {
+    let (payload, payload_json, issuer, is_oidc) = {
         let verified = fluree_db_credential::verify_jws(token)
             .map_err(|e| ServerError::unauthorized(format!("Invalid token: {e}")))?;
         let payload: EventsTokenPayload = serde_json::from_str(&verified.payload)
             .map_err(|e| ServerError::unauthorized(format!("Invalid claims: {e}")))?;
         // Use verified.did (did:key derived from the embedded signing key), NOT
         // payload.iss, so that validate() confirms iss matches the actual signer.
-        (payload, verified.did, false)
+        (payload, verified.payload, verified.did, false)
     };
 
     // Validate claims (path-specific)
@@ -235,7 +243,14 @@ pub(crate) async fn verify_data_principal(
             },
         ))
     };
-    Ok(build_principal(&payload, authorization))
+    let mut principal = build_principal(&payload, authorization);
+    let table = &state.config.data_auth_session_values;
+    if !table.is_empty() {
+        let claims = serde_json::from_str(&payload_json)
+            .map_err(|e| ServerError::unauthorized(format!("Invalid claims: {e}")))?;
+        principal.session = Session::of_claims(table, &claims);
+    }
+    Ok(principal)
 }
 
 /// Parse token ledger scopes once, at verification. An entry that is not a
@@ -286,5 +301,6 @@ fn build_principal(
         audit_all: payload.ledger_audit_all.unwrap_or(false),
         audit_ledgers: parse_scopes(payload.ledger_audit_ledgers.as_ref()),
         expires_unix: payload.exp,
+        session: Session::default(),
     }
 }

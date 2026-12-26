@@ -9,9 +9,10 @@ use fluree_db_tabular::{BatchSchema, Column as BatchColumn, ColumnBatch, FieldIn
 
 use crate::compile::{ApiMapping, Convert, Field, From, List, Node, Source};
 use crate::context::is_absolute_iri;
-use crate::error::{Code, HttpSourceError, Result};
+use crate::error::{HttpSourceError, Result, Withheld};
 use crate::json::Json;
 use crate::literal::typed;
+use crate::lookup::made_iri;
 use crate::path::{Hit, Path};
 use crate::request::Values;
 use crate::template::{Part, Template};
@@ -78,24 +79,57 @@ impl ApiMapping {
     /// Read `response` into a table for each node, and for each property that
     /// takes many values. `values` are those its request was made with.
     pub fn read_response(&self, response: &Json, values: &Values) -> Result<Vec<Table>> {
-        self.read(response, values, None)
+        let parts = self.read(response, values, None, None, &mut Guard::default())?;
+        Ok(parts.into_iter().next().unwrap_or_default())
     }
 
-    /// [`Self::read_response`], reading and checking only what holds
-    /// `predicates`: a fault in a property a query does not read is no fault
-    /// of the query's.
-    pub fn read_properties(
+    /// [`Self::read_response`] for a query, which asked about `subjects` and
+    /// reads `predicates` of them. Nothing else is read or checked: a fault in a
+    /// property the query does not read is no fault of the query's.
+    ///
+    /// Each subject comes with its place among the parts returned, so that what
+    /// the response says inside one can be told from what it says inside another.
+    ///
+    /// A root node that is none of `subjects` is left out, with what is nested
+    /// in it. The API may list more than was asked for, and only the subjects
+    /// have been checked against what the caller may see. `guard` says which
+    /// nested nodes need a check of their own.
+    pub fn read_answer(
         &self,
         response: &Json,
         values: &Values,
         predicates: &[&str],
-    ) -> Result<Vec<Table>> {
-        self.read(response, values, Some(&self.columns_for(predicates)))
+        subjects: &HashMap<&str, usize>,
+        guard: &mut Guard,
+    ) -> Result<Vec<Vec<Table>>> {
+        let wanted = self.columns_for(predicates);
+        self.read(response, values, Some(&wanted), Some(subjects), guard)
     }
 
-    fn read(&self, response: &Json, values: &Values, wanted: Wanted<'_>) -> Result<Vec<Table>> {
+    fn read(
+        &self,
+        response: &Json,
+        values: &Values,
+        wanted: Wanted<'_>,
+        subjects: Option<&HashMap<&str, usize>>,
+        guard: &mut Guard,
+    ) -> Result<Vec<Vec<Table>>> {
+        for path in &self.failure {
+            let reported = path.find(response, "$")?.into_iter().find_map(|hit| {
+                let report = hit.value.filter(|report| !says_nothing(report))?;
+                Some((hit.at, report))
+            });
+            if let Some((at, report)) = reported {
+                return Err(HttpSourceError::Failed {
+                    at,
+                    report: Withheld(report.to_string()),
+                });
+            }
+        }
         let mut tables = Vec::new();
         add_tables(&self.root, &mut tables);
+        let last = subjects.and_then(|subjects| subjects.values().max());
+        let mut parts = vec![tables; last.map_or(1, |last| last + 1)];
         let hits = self.root.from.find(response, "$")?;
         if let Some(missing) = hits.iter().find(|hit| hit.value.is_none()) {
             return Err(HttpSourceError::response(
@@ -105,16 +139,26 @@ impl ApiMapping {
         }
         for hit in hits {
             check_builds(&self.root, &hit)?;
+            let mut part = 0;
+            if let Some(subjects) = subjects {
+                let subject = root_keys(&self.root, &hit, values)?;
+                let subject = subject.and_then(|keys| made_iri(&self.root.iri, &keys));
+                match subject.and_then(|subject| subjects.get(&*subject)) {
+                    Some(place) => part = *place,
+                    None => continue,
+                }
+            }
             read_node(
                 &self.root,
                 &hit,
                 &HashMap::new(),
                 values,
                 wanted,
-                &mut tables,
+                guard,
+                &mut parts[part],
             )?;
         }
-        Ok(tables)
+        Ok(parts)
     }
 
     /// The triples in tables that [`Self::read_response`] returned, as
@@ -134,6 +178,31 @@ impl ApiMapping {
         let mut seen = HashSet::new();
         collector.lines.retain(|line| seen.insert(line.clone()));
         Ok(collector.lines)
+    }
+}
+
+/// Nested nodes that are subjects themselves, such as a payee within another.
+/// The check of the node they are in does not cover them: an answer about one
+/// payee would show the caller another that the ledger hides from them.
+#[derive(Debug, Default)]
+pub struct Guard {
+    /// The kinds, by their place in [`ApiMapping::kinds`], that need a check.
+    pub kinds: HashSet<usize>,
+    /// Those the caller may not ask about. They are left out, with what is nested
+    /// in them and the edge to them.
+    pub hidden: HashSet<String>,
+    /// Those that were read.
+    pub met: HashSet<String>,
+}
+
+/// Whether an API writes `json` where it has no failure to report.
+fn says_nothing(json: &Json) -> bool {
+    match json {
+        Json::Null | Json::Bool(false) => true,
+        Json::String(text) => text.is_empty(),
+        Json::Array(items) => items.is_empty(),
+        Json::Object(members) => members.is_empty(),
+        Json::Bool(true) | Json::Number(_) => false,
     }
 }
 
@@ -187,6 +256,27 @@ fn check_builds(node: &Node, hit: &Hit<'_>) -> Result<()> {
     }
 }
 
+/// What the root node's `@id` is made of, by column. `None` where a value of it
+/// is missing.
+fn root_keys(
+    root: &Node,
+    hit: &Hit<'_>,
+    values: &Values,
+) -> Result<Option<HashMap<String, Option<String>>>> {
+    let Some(object) = hit.present() else {
+        return Ok(None);
+    };
+    let mut keys = HashMap::new();
+    for column in root.columns.iter().filter(|column| column.key) {
+        let cell = read_cell(&column.source, object, &hit.at, None, values)?;
+        if cell.is_none() {
+            return Ok(None);
+        }
+        keys.insert(column.name.clone(), cell);
+    }
+    Ok(Some(keys))
+}
+
 /// Read one node from the object at `hit`, whose surrounding node has the key
 /// columns `around`.
 fn read_node(
@@ -195,6 +285,7 @@ fn read_node(
     around: &HashMap<&str, String>,
     values: &Values,
     wanted: Wanted<'_>,
+    guard: &mut Guard,
     tables: &mut Vec<Table>,
 ) -> Result<()> {
     let reads = |table: &str, column: &str| wanted.is_none_or(|w| w.contains(&(table, column)));
@@ -204,17 +295,11 @@ fn read_node(
     let mut row = Vec::with_capacity(node.columns.len());
     let mut keys = HashMap::new();
     for column in &node.columns {
-        let cell = match &column.source {
-            _ if !column.key && !reads(&node.table, &column.name) => None,
-            Source::Around => around.get(column.name.as_str()).cloned(),
-            Source::Input(name) => Some(values.get(name)?.to_owned()),
-            Source::Text(path) => {
-                let hits = path.find(object, &hit.at)?;
-                hits.first().map(text_of).transpose()?.flatten()
-            }
-            Source::Field(field) => read_field(field, object, &hit.at, values)?
-                .into_iter()
-                .next(),
+        let cell = if column.key || reads(&node.table, &column.name) {
+            let around = around.get(column.name.as_str());
+            read_cell(&column.source, object, &hit.at, around, values)?
+        } else {
+            None
         };
         if column.key {
             // As in R2RML, no node without a value for its IRI.
@@ -228,6 +313,15 @@ fn read_node(
             keys.insert(column.name.as_str(), key.clone());
         }
         row.push(cell);
+    }
+    if guard.kinds.contains(&node.kind) {
+        let keys = keys.iter().map(|(k, v)| ((*k).to_owned(), Some(v.clone())));
+        if let Some(iri) = made_iri(&node.iri, &keys.collect()) {
+            if guard.hidden.contains(&iri) {
+                return Ok(());
+            }
+            guard.met.insert(iri);
+        }
     }
     let key_cells: Vec<Option<String>> = node
         .columns
@@ -251,10 +345,30 @@ fn read_node(
             if !child.from.is_root() {
                 check_builds(child, &hit)?;
             }
-            read_node(child, &hit, &keys, values, wanted, tables)?;
+            read_node(child, &hit, &keys, values, wanted, guard, tables)?;
         }
     }
     Ok(())
+}
+
+/// The value of a column for the node at `at`. `around` is the same column's in
+/// the node around it.
+fn read_cell(
+    source: &Source,
+    object: &Json,
+    at: &str,
+    around: Option<&String>,
+    values: &Values,
+) -> Result<Option<String>> {
+    Ok(match source {
+        Source::Around => around.cloned(),
+        Source::Input(name) => Some(values.get(name)?.to_owned()),
+        Source::Text(path) => {
+            let hits = path.find(object, at)?;
+            hits.first().map(text_of).transpose()?.flatten()
+        }
+        Source::Field(field) => read_field(field, object, at, values)?.into_iter().next(),
+    })
 }
 
 /// The text of the scalar at `hit`, or `None` when it is missing or `null`.
@@ -280,12 +394,22 @@ fn scalar<'a>(json: &'a Json, at: &str) -> Result<&'a str> {
 
 /// The values of a field for the node at `at`.
 fn read_field(field: &Field, object: &Json, at: &str, values: &Values) -> Result<Vec<String>> {
-    match &field.from {
+    read_from(&field.from, &field.convert, object, at, values)
+}
+
+fn read_from(
+    from: &From,
+    convert: &Convert,
+    object: &Json,
+    at: &str,
+    values: &Values,
+) -> Result<Vec<String>> {
+    match from {
         From::Path(path) => {
             let mut out = Vec::new();
             for hit in path.find(object, at)? {
                 if let Some(json) = hit.present() {
-                    out.extend(convert(&field.convert, json, &hit.at)?);
+                    out.extend(convert_json(convert, json, &hit.at)?);
                 }
             }
             Ok(out)
@@ -294,9 +418,24 @@ fn read_field(field: &Field, object: &Json, at: &str, values: &Values) -> Result
             let Some(text) = fill(template, object, at, values)? else {
                 return Ok(Vec::new());
             };
-            Ok(convert(&field.convert, &Json::String(text), at)?
-                .into_iter()
-                .collect())
+            Ok(convert_text(convert, &text, at)?.into_iter().collect())
+        }
+        From::First(each) => {
+            for from in each {
+                // An API that has nothing to say in a field may say it with "".
+                if let From::Path(path) = from {
+                    let hits = path.find(object, at)?;
+                    let is_blank = |hit: &Hit<'_>| matches!(hit.present(), Some(Json::String(text)) if text.is_empty());
+                    if hits.iter().any(is_blank) {
+                        continue;
+                    }
+                }
+                let read = read_from(from, convert, object, at, values)?;
+                if !read.is_empty() {
+                    return Ok(read);
+                }
+            }
+            Ok(Vec::new())
         }
     }
 }
@@ -320,8 +459,13 @@ fn fill(template: &Template, object: &Json, at: &str, values: &Values) -> Result
     Ok(Some(out))
 }
 
+/// [`convert_json`] of a string.
+pub(crate) fn convert_text(convert: &Convert, text: &str, at: &str) -> Result<Option<String>> {
+    convert_json(convert, &Json::String(text.to_owned()), at)
+}
+
 /// The text of the term `json` stands for; `None` for a code with no value.
-fn convert(convert: &Convert, json: &Json, at: &str) -> Result<Option<String>> {
+fn convert_json(convert: &Convert, json: &Json, at: &str) -> Result<Option<String>> {
     let text = scalar(json, at)?;
     let refuse = |reason: String| Err(HttpSourceError::response(at, reason));
     match convert {
@@ -352,7 +496,7 @@ fn convert(convert: &Convert, json: &Json, at: &str) -> Result<Option<String>> {
                 (None, Some(default)) => Ok(default.clone()),
                 (None, None) => Err(HttpSourceError::UnknownCode {
                     at: at.to_owned(),
-                    code: Code(text.to_owned()),
+                    code: Withheld(text.to_owned()),
                 }),
             }
         }

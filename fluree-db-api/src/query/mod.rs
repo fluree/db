@@ -64,6 +64,9 @@ pub struct QueryExecutionOptions {
     /// Same contract as `GovernanceOptions::server_identity`: set by an auth
     /// layer, never derived from the request body or headers.
     pub server_identity: Option<VerifiedIdentity>,
+    /// Values of the caller's session that an API graph source may send (see
+    /// [`Self::with_session_values`]).
+    session_values: Option<Arc<SessionValues>>,
     /// A fuel cap the host sets for the request, in micro-fuel (as
     /// [`TrackingOptions::max_fuel`](fluree_db_core::tracking::TrackingOptions::max_fuel)).
     /// An untracked query runs under the tighter of this and the cap its own
@@ -95,6 +98,17 @@ pub struct QueryExecutionOptions {
     pub(crate) ledger_times: Option<Arc<crate::dataset::LedgerTimes>>,
 }
 
+/// Values of a caller's session, by name. They can be credentials, so `Debug`
+/// prints the names alone.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct SessionValues(pub(crate) std::collections::BTreeMap<String, String>);
+
+impl fmt::Debug for SessionValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
 impl fmt::Debug for QueryExecutionOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QueryExecutionOptions")
@@ -103,6 +117,7 @@ impl fmt::Debug for QueryExecutionOptions {
             .field("deterministic_scans", &self.deterministic_scans)
             .field("rdf_list_view", &self.rdf_list_view)
             .field("server_identity", &self.server_identity)
+            .field("session_values", &self.session_values)
             .field("max_fuel", &self.max_fuel)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("render", &self.render)
@@ -128,6 +143,7 @@ impl QueryExecutionOptions {
             deterministic_scans,
             rdf_list_view,
             server_identity,
+            session_values,
             max_fuel,
             // Neither changes the answer: the limit decides only whether it
             // is sent, and the form is how it is held.
@@ -148,6 +164,7 @@ impl QueryExecutionOptions {
         rdf_list_view.hash(h);
         view_is_the_dataset.hash(h);
         max_fuel.hash(h);
+        session_values.hash(h);
         server_identity
             .as_ref()
             .map(VerifiedIdentity::as_str)
@@ -207,6 +224,28 @@ impl QueryExecutionOptions {
     pub fn with_server_identity(mut self, identity: VerifiedIdentity) -> Self {
         self.server_identity = Some(identity);
         self
+    }
+
+    /// Give the values of the caller's session that a mapping of an API graph
+    /// source writes as `{session.name}`: a customer's id, or their own token.
+    ///
+    /// The host vouches for each one. The API is told that the caller is this
+    /// customer, so a value comes from what the host has verified, and never
+    /// from the query or anything else the caller can choose. A source that
+    /// needs a value the host did not give is refused before any request.
+    pub fn with_session_values<K: Into<String>, V: Into<String>>(
+        mut self,
+        values: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        let values = values.into_iter().map(|(k, v)| (k.into(), v.into()));
+        self.session_values = Some(Arc::new(SessionValues(values.collect())));
+        self
+    }
+
+    /// The caller's session, if the host gave one.
+    #[cfg(feature = "http")]
+    pub(crate) fn session_values(&self) -> Option<&Arc<SessionValues>> {
+        self.session_values.as_ref()
     }
 
     /// Cap the query's fuel at `max_fuel` micro-fuel (see

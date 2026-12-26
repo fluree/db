@@ -18,9 +18,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use fluree_db_core::LedgerSnapshot;
-use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
-use fluree_vocab::rdf;
+use fluree_db_r2rml::mapping::{CompiledR2rmlMapping, NodeKind};
 
+use self::reach::{Asking, Reads};
+
+mod reach;
+
+pub use self::reach::Advice;
 use crate::dataset::{DataSet, MemberKind};
 use crate::error::{QueryError, Result};
 use crate::ir::pattern::OrderRole;
@@ -38,6 +42,18 @@ pub struct LookupDescription {
     pub mapping: Arc<CompiledR2rmlMapping>,
     /// Each request it can make, for `explain`: placeholders, never a value.
     pub requests: Vec<LookupRequest>,
+    /// The kinds of node its answers hold.
+    pub kinds: Vec<NodeKind>,
+    /// What it cannot be asked in this query, whatever the query binds.
+    pub refused: Vec<LookupRefused>,
+}
+
+/// Predicates that a source cannot be asked for in one query, and why: their
+/// request needs a value that whoever runs the query did not give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupRefused {
+    pub predicates: Vec<Arc<str>>,
+    pub why: String,
 }
 
 /// One request a source can make, described.
@@ -71,16 +87,23 @@ pub struct LookupSource {
     pub graph_source_id: Arc<str>,
     pub description: Arc<LookupDescription>,
     pub asks: Vec<Ask>,
+    /// Whether each row reads only the answers about its own subjects. One node
+    /// can be inside several, and they may not agree on it.
+    pub apart: bool,
     /// The predicates every solution of the block has a triple of.
     pub required: Vec<Arc<str>>,
 }
 
-/// What a block reads of one subject.
+/// What a block reads of one subject that nothing in the block leads to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
     pub subject: Asked,
     /// Those the source maps.
     pub predicates: Vec<Arc<str>>,
+    /// Those read of the nodes inside the answer.
+    pub nested: Vec<Arc<str>>,
+    /// What to tell the author if nothing outside the block binds it either.
+    pub advice: Option<Advice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -147,6 +170,8 @@ pub enum Missing {
     Circular,
     /// Bound around a `MINUS` or a sub-`SELECT`, which SPARQL evaluates alone.
     Outside(&'static str),
+    /// Bound in the block itself, in a way that does not do.
+    Within(Advice),
 }
 
 /// A query refused because a block may run without a subject it reads. Typed
@@ -193,6 +218,14 @@ impl LookupRefusal {
             Missing::Circular => format!(
                 "only another GRAPH block binds {var}, and it waits for this one. Bind one of \
                  them with a pattern over a ledger, or with VALUES"
+            ),
+            Missing::Within(Advice::OneGroup) => format!(
+                "{var} is bound in this block on some rows only. Read it in the same OPTIONAL or \
+                 UNION branch that binds it"
+            ),
+            Missing::Within(Advice::SecondBlock) => format!(
+                "{var} is a value of this block that another request describes. Use it in a \
+                 second GRAPH block"
             ),
             Missing::Outside(within) => format!(
                 "SPARQL evaluates {within} on its own, so the {var} bound outside is not the one \
@@ -282,6 +315,7 @@ impl Sources {
                     graph_source_id: Arc::clone(id),
                     description,
                     asks: Vec::new(),
+                    apart: false,
                     required: Vec::new(),
                 },
             );
@@ -427,23 +461,54 @@ fn block(
     out: &mut Vec<Pattern>,
 ) -> Result<()> {
     let mut patterns = crate::list_view::without_list_view(&patterns);
-    let mut asks = BTreeMap::new();
-    collect_asks(&patterns, snapshot, &mut asks)?;
+    let reads = Reads::of(&patterns, snapshot)?;
     let required: Vec<Arc<str>> = patterns
         .iter()
         .filter_map(|pattern| iri_of(&pattern.as_triple()?.p, snapshot))
         .collect();
     let sources: Vec<LookupSource> = sources
         .iter()
-        .map(|source| LookupSource {
-            asks: answerable(&asks, &required, &source.description.mapping),
-            required: required.clone(),
-            ..(*source).clone()
+        .map(|source| {
+            let kinds = &source.description.kinds;
+            // It does not map something every solution has, so nothing matches.
+            let maps = |p: &Arc<str>| {
+                kinds
+                    .iter()
+                    .any(|kind| kind.predicates.contains(&p.to_string()))
+            };
+            let asking = match required.iter().all(maps) {
+                true => reads.asking(&source.graph_source_id, kinds)?,
+                false => Asking::default(),
+            };
+            Ok(LookupSource {
+                asks: asking.asks,
+                apart: asking.apart,
+                required: required.clone(),
+                ..(*source).clone()
+            })
         })
-        // `GRAPH ?g` ranges over each member, and one that maps nothing the
-        // block asks for has no answer to give.
+        .collect::<Result<_>>()?;
+    // `GRAPH ?g` ranges over each member, and one that maps nothing the block
+    // asks for has no answer to give.
+    let sources: Vec<LookupSource> = sources
+        .into_iter()
         .filter(|source| !source.asks.is_empty() || matches!(name, GraphName::Iri(_)))
         .collect();
+    // Before anything runs, so an earlier block makes no request either.
+    for source in &sources {
+        let asks = source.asks.iter();
+        let read: BTreeSet<&Arc<str>> = asks
+            .flat_map(|ask| ask.predicates.iter().chain(&ask.nested))
+            .collect();
+        let asked = |p: &Arc<str>| read.contains(p);
+        let mut refused = source.description.refused.iter();
+        if let Some(refused) = refused.find(|refused| refused.predicates.iter().any(asked)) {
+            return Err(QueryError::InvalidQuery(format!(
+                "graph source '{}' {}",
+                source.graph_source_id, refused.why
+            )));
+        }
+    }
     if sources.is_empty() {
         out.push(Pattern::Graph { name, patterns });
         return Ok(());
@@ -471,68 +536,12 @@ fn block(
     Ok(())
 }
 
-/// A predicate read of a subject; `None` for any.
-type Reads = BTreeSet<Option<Arc<str>>>;
-
 fn iri_of(term: &Ref, snapshot: &LedgerSnapshot) -> Option<Arc<str>> {
     match term {
         Ref::Var(_) => None,
         Ref::Iri(iri) => Some(Arc::clone(iri)),
         Ref::Sid(sid) => snapshot.decode_sid(sid).map(Arc::from),
     }
-}
-
-/// What `patterns` read of each subject, nested groups included.
-fn collect_asks(
-    patterns: &[Pattern],
-    snapshot: &LedgerSnapshot,
-    asks: &mut BTreeMap<Asked, Reads>,
-) -> Result<()> {
-    for pattern in patterns {
-        match pattern {
-            Pattern::Triple(tp) => {
-                let subject = match &tp.s {
-                    Ref::Var(var) => Some(Asked::Var(*var)),
-                    other => iri_of(other, snapshot).map(Asked::Iri),
-                };
-                let predicate = match &tp.p {
-                    Ref::Var(_) => Some(None),
-                    other => iri_of(other, snapshot).map(Some),
-                };
-                // A term this ledger cannot name is one no mapping holds.
-                if let (Some(subject), Some(predicate)) = (subject, predicate) {
-                    asks.entry(subject).or_default().insert(predicate);
-                }
-            }
-            Pattern::Values { .. } => {}
-            Pattern::Filter(expr) | Pattern::Bind { expr, .. } => {
-                let mut result = Ok(());
-                expr.for_each_embedded_patterns(&mut |inner| {
-                    if result.is_ok() {
-                        result = collect_asks(inner, snapshot, asks);
-                    }
-                });
-                result?;
-            }
-            Pattern::Optional(inner)
-            | Pattern::Minus(inner)
-            | Pattern::Exists(inner)
-            | Pattern::NotExists(inner) => collect_asks(inner, snapshot, asks)?,
-            Pattern::Union(branches) => {
-                for branch in branches {
-                    collect_asks(branch, snapshot, asks)?;
-                }
-            }
-            other => {
-                return Err(QueryError::r2rml_unsupported_pattern(format!(
-                    "{} cannot be used inside a GRAPH block over a source that answers only by \
-                     lookup",
-                    kind_of(other)
-                )))
-            }
-        }
-    }
-    Ok(())
 }
 
 /// What a query calls a pattern a block cannot hold.
@@ -547,40 +556,6 @@ fn kind_of(pattern: &Pattern) -> &'static str {
         Pattern::EdgeAnnotation { .. } => "an annotated edge",
         _ => "this kind of pattern",
     }
-}
-
-/// The part of `asks` that `mapping` has an answer for: none of it when it does
-/// not map something every solution has, as the block then matches nothing.
-fn answerable(
-    asks: &BTreeMap<Asked, Reads>,
-    required: &[Arc<str>],
-    mapping: &CompiledR2rmlMapping,
-) -> Vec<Ask> {
-    let mut mapped: BTreeSet<&str> = BTreeSet::new();
-    for map in mapping.triples_maps.values() {
-        if !map.subject_map.classes.is_empty() {
-            mapped.insert(rdf::TYPE);
-        }
-        let predicates = map.predicate_object_maps.iter();
-        mapped.extend(predicates.filter_map(|pom| pom.predicate_map.as_constant()));
-    }
-    if required.iter().any(|p| !mapped.contains(&**p)) {
-        return Vec::new();
-    }
-    asks.iter()
-        .filter_map(|(subject, reads)| {
-            let predicates: Vec<Arc<str>> = if reads.contains(&None) {
-                mapped.iter().map(|p| Arc::from(*p)).collect()
-            } else {
-                let read = reads.iter().flatten();
-                read.filter(|p| mapped.contains(&***p)).cloned().collect()
-            };
-            (!predicates.is_empty()).then(|| Ask {
-                subject: subject.clone(),
-                predicates,
-            })
-        })
-        .collect()
 }
 
 /// Refuse a lookup in the `HAVING`, `SELECT` or `ORDER BY` of a group: its rows
@@ -734,7 +709,7 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
                     let missing = match &around.hidden {
                         _ if around.some_rows.contains(&var) => Missing::OnSomeRows,
                         Some((name, vars)) if vars.contains(&var) => Missing::Outside(name),
-                        _ => Missing::Unbound,
+                        _ => ask.advice.map_or(Missing::Unbound, Missing::Within),
                     };
                     return Err(QueryError::LookupInput(LookupRefusal {
                         var,
@@ -917,8 +892,56 @@ mod tests {
         ))
     }
 
-    /// A block over a source that maps `status` and `balance`.
+    /// A payee with a status, a balance and an `agent` that is a payee too;
+    /// methods in it, whose IRIs hold its key, and one of which it `prefers`; and
+    /// in those a bank, whose do not.
+    fn kinds() -> Vec<NodeKind> {
+        use fluree_db_r2rml::mapping::{EdgeTo, IriEscape, IriForm};
+        let iri = |template: &str| IriForm::Template(template.into(), IriEscape::Unicode);
+        let kind = |template: &str, askable, predicates: &[&str], edges| NodeKind {
+            iri: iri(template),
+            predicates: predicates
+                .iter()
+                .map(|p| format!("http://ex/{p}"))
+                .collect(),
+            edges,
+            askable,
+        };
+        let to = |p: &str, to| (format!("http://ex/{p}"), to);
+        let reference = |template: &str, within: &[usize]| EdgeTo::Reference {
+            iri: iri(template),
+            within: within.to_vec(),
+        };
+        vec![
+            kind(
+                "http://ex/payee/{id}",
+                true,
+                &["status", "balance", "agent", "method", "prefers"],
+                vec![
+                    to("agent", reference("http://ex/payee/{$.agent}", &[])),
+                    to("method", EdgeTo::Node(1)),
+                    to(
+                        "prefers",
+                        reference("http://ex/payee/{id}/method/{$.p}", &[1]),
+                    ),
+                ],
+            ),
+            kind(
+                "http://ex/payee/{id}/method/{$.no}",
+                true,
+                &["limit", "bank", "label"],
+                vec![to("bank", EdgeTo::Node(2))],
+            ),
+            kind("http://ex/bank/{$.id}", false, &["name", "label"], vec![]),
+        ]
+    }
+
+    /// A block over a source that answers with [`kinds`].
     fn lookup(patterns: Vec<Pattern>) -> Pattern {
+        try_lookup(patterns).unwrap()
+    }
+
+    fn try_lookup(patterns: Vec<Pattern>) -> Result<Pattern> {
         let map = |p: &str| {
             TriplesMap::new(p, p)
                 .with_subject_template("http://ex/{id}")
@@ -938,8 +961,11 @@ mod tests {
                     map("balance"),
                 ])),
                 requests: Vec::new(),
+                kinds: kinds(),
+                refused: Vec::new(),
             }),
             asks: Vec::new(),
+            apart: false,
             required: Vec::new(),
         };
         let mut out = Vec::new();
@@ -949,9 +975,8 @@ mod tests {
             &[&source],
             &LedgerSnapshot::genesis("t:main"),
             &mut out,
-        )
-        .unwrap();
-        out.pop().expect("a block")
+        )?;
+        Ok(out.pop().expect("a block"))
     }
 
     fn missing(patterns: &[Pattern]) -> Option<(VarId, Missing)> {
@@ -993,6 +1018,157 @@ mod tests {
         };
         assert!(block.sources[0].asks.is_empty());
         assert_eq!(block.inputs().count(), 0);
+    }
+
+    /// What a block asks: of whom, what, and after a `>` what of the nodes
+    /// inside; and whether each row reads its own answers alone.
+    fn asked(patterns: Vec<Pattern>) -> (Vec<(VarId, String)>, bool) {
+        let Pattern::Lookup(block) = lookup(patterns) else {
+            panic!("a lookup");
+        };
+        let [source] = block.sources.as_slice() else {
+            panic!("one source");
+        };
+        let names = |predicates: &[Arc<str>]| {
+            let names = predicates.iter().map(|p| p.replace("http://ex/", ""));
+            names.collect::<Vec<_>>().join(" ")
+        };
+        let asks = source.asks.iter().map(|ask| match ask.subject {
+            Asked::Var(var) => {
+                let asked = format!("{} > {}", names(&ask.predicates), names(&ask.nested));
+                (var, asked.trim_end_matches([' ', '>']).to_owned())
+            }
+            Asked::Iri(_) => panic!("{ask:?}"),
+        });
+        (asks.collect(), source.apart)
+    }
+
+    /// `N` is a payee's method here, and `B` that method's bank.
+    #[test]
+    fn what_an_answer_holds_inside_its_subject_is_not_asked_for() {
+        let method = || triple(P, "method", N);
+        let limit = || triple(N, "limit", S);
+        let bank = || vec![triple(N, "bank", B), triple(B, "name", S)];
+        let of_p = |asked: &str| vec![(P, asked.to_owned())];
+        let optional = Pattern::Optional;
+        for (patterns, asks, apart) in [
+            (vec![method(), limit()], of_p("method > limit"), false),
+            (vec![limit(), method()], of_p("method > limit"), false),
+            // Around it, or before it.
+            (
+                vec![method(), optional(vec![limit()])],
+                of_p("method > limit"),
+                false,
+            ),
+            (
+                vec![optional(vec![method(), limit()])],
+                of_p("method > limit"),
+                false,
+            ),
+            (
+                vec![method(), Pattern::Minus(vec![limit()])],
+                of_p("method > limit"),
+                false,
+            ),
+            (
+                vec![Pattern::Exists(vec![limit()]), method()],
+                of_p("method > limit"),
+                false,
+            ),
+            // Several payees can have one bank.
+            (
+                [vec![method()], bank()].concat(),
+                of_p("method > bank name"),
+                true,
+            ),
+            // A method is asked about by its own IRI.
+            (vec![limit()], vec![(N, "limit".into())], false),
+            (bank(), vec![(N, "bank > name".into())], true),
+            // Its label is no bank's, as the edge says.
+            (
+                vec![method(), triple(N, "label", S)],
+                of_p("method > label"),
+                true,
+            ),
+            // An agent is a payee, and this one's answer does not describe it.
+            (
+                vec![triple(P, "agent", N), triple(N, "status", S)],
+                vec![(P, "agent".into()), (N, "status".into())],
+                false,
+            ),
+            // One that the payee names is in the same answer, and so is not asked
+            // about, whichever way leads to it.
+            (
+                vec![triple(P, "prefers", N), limit()],
+                of_p("prefers > limit"),
+                false,
+            ),
+            (
+                [vec![triple(P, "prefers", N)], bank()].concat(),
+                of_p("prefers > bank name"),
+                true,
+            ),
+            // The edge may not hold where the method is read.
+            (
+                vec![optional(vec![method()]), optional(vec![limit()])],
+                vec![(P, "method".into()), (N, "limit".into())],
+                false,
+            ),
+            (
+                vec![optional(vec![limit()]), method()],
+                vec![(P, "method".into()), (N, "limit".into())],
+                false,
+            ),
+            // Two that lead to each other: one has to come from outside.
+            (
+                vec![triple(P, "method", N), triple(N, "bank", P)],
+                vec![(P, "method > bank".into())],
+                false,
+            ),
+        ] {
+            let text = format!("{patterns:?}");
+            assert_eq!(asked(patterns), (asks, apart), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_nested_subject_that_nothing_supplies_is_refused_with_what_to_write() {
+        let method = || triple(P, "method", N);
+        let optional = Pattern::Optional;
+        for (patterns, advice) in [
+            (
+                vec![
+                    optional(vec![method()]),
+                    optional(vec![triple(N, "limit", S)]),
+                ],
+                Advice::OneGroup,
+            ),
+            (
+                vec![triple(P, "agent", N), triple(N, "status", S)],
+                Advice::SecondBlock,
+            ),
+        ] {
+            let group = [triple(P, "known", VarId(9)), lookup(patterns)];
+            assert_eq!(missing(&group), Some((N, Missing::Within(advice))));
+        }
+        // No request is about a bank, whatever binds it.
+        for (patterns, how) in [
+            (vec![triple(B, "name", S)], "Lead to it from that one"),
+            (
+                vec![
+                    optional(vec![method(), triple(N, "bank", B)]),
+                    optional(vec![triple(B, "name", S)]),
+                ],
+                "Read both in one group",
+            ),
+        ] {
+            let error = try_lookup(patterns).unwrap_err().to_string();
+            assert!(
+                error.contains("gives <http://ex/name> only of a node inside")
+                    && error.contains(how),
+                "{error}"
+            );
+        }
     }
 
     #[test]

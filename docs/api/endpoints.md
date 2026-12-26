@@ -3929,7 +3929,9 @@ POST {api_base_url}/api/map
 | `branch` | string | Branch name (default: `main`) |
 | `auth` | object | The API's auth, structured as on [`iceberg/map`](#iceberg-connection): a bearer, OAuth2 client credentials, or a Google identity |
 | `headers` | object | Headers sent with every request. A value is a string, or `{"env_var": …}` naming a server environment variable listed in `FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS`. |
+| `session_headers` | object | Headers made from the [session](../graph-sources/api.md#values-from-the-callers-session) of whoever runs a query, such as `{"Authorization": "Bearer {session.accessToken}"}` |
 | `limits` | object | Any of the [limits](../graph-sources/api.md#limits), by name |
+| `ledger_policy` | bool | Read the source [under the policy of `ledger`](../graph-sources/api.md#view-policy). It then takes no `model` or `default_allow`. |
 | `model` | string | Model ledger (`name:branch`) whose default graph supplies the source's view policies and class/property hierarchy. Must be an existing native ledger. See [Iceberg → Access policy](../graph-sources/iceberg.md#access-policy). |
 | `default_allow` | bool | Fallback for governed requests that match no policy; `true` keeps the source readable under authentication without a model (unset: deny). |
 
