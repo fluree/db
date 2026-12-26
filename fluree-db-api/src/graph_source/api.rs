@@ -68,6 +68,9 @@ pub struct ApiSourceCreateConfig {
     pub model: Option<String>,
     /// Optional `default-allow` for governed requests that match no policy.
     pub default_allow: Option<bool>,
+    /// Read the source under the policy of `ledger`, as a query of that ledger is
+    /// read, in place of `model` and `default_allow`.
+    pub ledger_policy: bool,
     pub limits: Limits,
 }
 
@@ -88,6 +91,7 @@ impl ApiSourceCreateConfig {
             ledger: None,
             model: None,
             default_allow: None,
+            ledger_policy: false,
             limits: Limits::default(),
         }
     }
@@ -113,6 +117,20 @@ impl ApiSourceCreateConfig {
         }
         if self.mappings.is_empty() {
             return refuse("an API source needs at least one mapping".into());
+        }
+        if self.ledger_policy {
+            if self.ledger.is_none() {
+                return refuse(
+                    "to be read under its ledger's policy, the source must name the ledger".into(),
+                );
+            }
+            if self.model.is_some() || self.default_allow.is_some() {
+                return refuse(
+                    "a source read under its ledger's policy takes neither a model nor a \
+                     default-allow: the ledger's own config says both"
+                        .into(),
+                );
+            }
         }
         let mappings = compile(&self.mappings).map_err(|e| ApiError::Config(e.to_string()))?;
         for mapping in &mappings {
@@ -159,6 +177,8 @@ pub struct ApiMapRequest {
     pub ledger: Option<String>,
     pub model: Option<String>,
     pub default_allow: Option<bool>,
+    #[serde(default)]
+    pub ledger_policy: bool,
     /// As the stored config has them, such as `{"calls_per_query": 50}`.
     pub limits: Option<serde_json::Value>,
 }
@@ -200,6 +220,7 @@ impl ApiMapRequest {
             ledger: self.ledger,
             model: self.model,
             default_allow: self.default_allow,
+            ledger_policy: self.ledger_policy,
             limits,
         })
     }
@@ -283,6 +304,46 @@ fn checks_subjects(mapping: &ApiMapping) -> bool {
 }
 
 impl Fluree {
+    /// The ledger whose policy the source `record` follows, at the version that
+    /// governs it now: the head its nameservice record names. `None` for a source
+    /// that follows none.
+    pub(crate) async fn rules_ledger_of(
+        &self,
+        record: &GraphSourceRecord,
+    ) -> crate::Result<Option<crate::view::ModelVersion>> {
+        if record.source_type != GraphSourceType::Api {
+            return Ok(None);
+        }
+        let config = ApiGsConfig::from_json(&record.config).map_err(connection_api_error)?;
+        let Some(ledger) = config.ledger.filter(|_| config.ledger_policy) else {
+            return Ok(None);
+        };
+        let id = LedgerId::parse(&ledger)?;
+        let current = self.nameservice().lookup(&id).await;
+        let current = current.map_err(|e| ApiError::internal(e.to_string()))?;
+        let Some(current) = current.filter(|record| !record.retracted) else {
+            return Err(ApiError::Config(format!(
+                "graph source '{}' is read under the policy of ledger '{ledger}', which does not \
+                 exist",
+                record.graph_source_id
+            )));
+        };
+        if let Some(instance) = current.instance() {
+            super::source_instance::check_registered_instance(
+                record,
+                "is read under the policy of",
+                &ledger,
+                config.ledger_instance.as_deref(),
+                &instance,
+            )?;
+        }
+        let head = crate::cross_ledger::ModelHead {
+            t: current.commit_t,
+            commit_id: current.commit_head_id,
+        };
+        Ok(Some((current.ledger_id, head)))
+    }
+
     /// Register an API graph source: check its mappings, store them in CAS and
     /// publish the record. No request is made, as there is no subject to ask
     /// about.
@@ -298,6 +359,7 @@ impl Fluree {
             headers: config.headers.clone(),
             session_headers: config.session_headers.clone(),
             default_allow: config.default_allow,
+            ledger_policy: config.ledger_policy,
             limits: config.limits.clone(),
             ..ApiGsConfig::new(config.base_url.clone())
         };
@@ -382,21 +444,22 @@ impl Fluree {
 /// host gave of their session.
 pub(crate) struct SourceCaller {
     governance: Option<ViewGovernance>,
+    /// The source's ledger under the caller's policy, where the source is read
+    /// under the same.
+    ledger: Option<Arc<GraphDb>>,
     /// By the name that a placeholder writes, `session.` included.
     session: Values,
 }
 
 impl SourceCaller {
-    pub(crate) fn new(
-        governance: Option<ViewGovernance>,
-        given: Option<&Arc<crate::query::SessionValues>>,
-    ) -> Self {
+    pub(crate) fn new(view: &GraphDb, given: Option<&Arc<crate::query::SessionValues>>) -> Self {
         let mut session = Values::default();
         for (name, value) in given.iter().flat_map(|given| &given.0) {
             session.insert(format!("session.{name}"), value);
         }
         Self {
-            governance,
+            governance: view.governance().cloned(),
+            ledger: view.rules_view.clone(),
             session,
         }
     }
@@ -912,6 +975,11 @@ impl ApiSource {
         };
         let caller = lock(&session.callers).get(&self.id).cloned();
         let caller = caller.ok_or_else(|| refuse("the query names no caller".into()))?;
+        // Checked and read already, for its policy.
+        if let Some(view) = &caller.ledger {
+            views.insert(self.id.clone(), GraphDb::clone(view));
+            return Ok(GraphDb::clone(view));
+        }
         let ledger = self
             .config
             .ledger

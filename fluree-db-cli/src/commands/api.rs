@@ -163,6 +163,9 @@ fn map_request(args: &ApiMapArgs) -> CliResult<serde_json::Value> {
     if let Some(allow) = args.default_allow {
         body["default_allow"] = allow.into();
     }
+    if args.ledger_policy {
+        body["ledger_policy"] = true.into();
+    }
     Ok(body)
 }
 

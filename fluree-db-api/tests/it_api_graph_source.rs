@@ -1463,6 +1463,465 @@ async fn the_sources_view_policy_applies() {
     }
 }
 
+const RULES: &str = "https://ns.flur.ee/db#";
+
+/// A ledger with eight payees and `rules` over them, and `<name>-twin` with the same
+/// and what the API says of the payees too. The source `<name>-api` is read under
+/// the policy of the first. `config` is what follows `f:policyDefaults`, with the
+/// ledger's own id for `LEDGER`.
+async fn ruled(world: &World, name: &str, rules: Value, config: Option<&str>) {
+    let mapping = with_subject(PAYEES_MAPPING, "\"any\"");
+    let compiled = ApiMapping::compile("payees", &mapping).unwrap();
+    let mut said = String::new();
+    for id in 1..=8 {
+        let Some(text) = held(&format!("/payees/{id}")) else {
+            continue;
+        };
+        let values = compiled.values_for(&format!("{PAYEE}{id}")).unwrap();
+        let response = Json::parse(&text).unwrap();
+        let tables = compiled.read_response(&response, &values).unwrap();
+        for triple in compiled.triples(&tables).unwrap() {
+            said += &format!("{triple}\n");
+        }
+    }
+    let owned: String = (1..=8)
+        .map(|id| {
+            let owner = ["urn:bob", "urn:alice"][id % 2];
+            let vip = if id % 4 == 0 {
+                format!("<{PAYEE}{id}> a <{PAY}Vip> .\n")
+            } else {
+                String::new()
+            };
+            format!("<{PAYEE}{id}> <{PAY}owner> <{owner}> .\n{vip}")
+        })
+        .collect();
+    let known = format!(
+        "{}{owned}<{PAY}Payee> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <{PAY}Party> .\n",
+        local(1..=8, "n")
+    );
+    for (ledger, turtle) in [
+        (format!("{name}:main"), known.clone()),
+        (format!("{name}-twin:main"), known + &said),
+    ] {
+        insert(&world.fluree, &ledger, &turtle).await;
+        if !rules.is_null() {
+            let state = world.fluree.ledger(&ledger).await.unwrap();
+            let rules = json!({"@context": {"ex": PAY, "f": RULES}, "@graph": rules});
+            world.fluree.insert(state, &rules).await.unwrap();
+        }
+        if let Some(config) = config {
+            let trig = format!(
+                "@prefix f: <{RULES}> . @prefix ex: <{PAY}> .
+                 GRAPH <urn:fluree:{ledger}#config> {{
+                     <urn:cfg> a f:LedgerConfig ; f:policyDefaults <urn:cfg:policy> .
+                     <urn:cfg:policy> {config} .
+                 }}"
+            );
+            let graph = world.fluree.graph(&ledger);
+            let write = graph.transact().upsert_turtle(&trig);
+            write.commit().await.expect("config");
+        }
+    }
+    let mut source = world.source(&format!("{name}-api"), &[("payees", &mapping)]);
+    source.ledger = Some(format!("{name}:main"));
+    source.ledger_policy = true;
+    world.fluree.create_api_graph_source(source).await.unwrap();
+}
+
+/// The values of `property` that a request with `opts` is shown for the payees when
+/// it reads them from `ledger`, or why it is refused.
+async fn shown(
+    world: &World,
+    ledger: &str,
+    property: &str,
+    opts: &Value,
+) -> Result<Vec<String>, String> {
+    ask_payees(world, json!(ledger), None, property, opts).await
+}
+
+/// [`shown`] by the source `<name>-api`, which has to be the same on every way to
+/// it: beside the ledger it follows, beside another too, and alone.
+async fn shown_by_source(
+    world: &World,
+    name: &str,
+    property: &str,
+    opts: &Value,
+) -> Result<Vec<String>, String> {
+    let source = format!("{name}-api:main");
+    let ledger = json!(format!("{name}:main"));
+    let both = json!(["payments:main", ledger]);
+    let shown = ask_payees(world, ledger, Some(&source), property, opts).await;
+    let calls = world.asked();
+    for (from, named) in [(both, Some(source.as_str())), (json!(source), None)] {
+        let again = ask_payees(world, from.clone(), named, property, opts).await;
+        assert_eq!(again, shown, "{name}, {property}, {opts}, from {from}");
+        assert_eq!(
+            world.asked(),
+            calls,
+            "{name}, {property}, {opts}, from {from}"
+        );
+    }
+    // For whoever counts them.
+    let now = Instant::now();
+    *world.calls.lock().unwrap() = calls.into_iter().map(|path| (path, now)).collect();
+    shown
+}
+
+async fn ask_payees(
+    world: &World,
+    from: Value,
+    source: Option<&str>,
+    property: &str,
+    opts: &Value,
+) -> Result<Vec<String>, String> {
+    let iris: Vec<Value> = (1..=8)
+        .map(|id| json!({"@id": format!("{PAYEE}{id}")}))
+        .collect();
+    let mut read = json!({"@id": "?payee", (property): "?v"});
+    if let Some(source) = source {
+        read = json!(["graph", source, read]);
+    }
+    let mut query = json!({
+        "@context": {"ex": PAY},
+        "from": from,
+        "select": ["?payee", "?v"],
+        "where": [["values", ["?payee", iris]], read],
+        "opts": opts,
+    });
+    if let Some(source) = source {
+        query["fromNamed"] = json!([source]);
+    }
+    let answer = world.fluree.query_from().jsonld(&query);
+    let answer = answer.execute_formatted().await;
+    let mut rows: Vec<String> = match answer {
+        // The API's own digits, which a ledger does not keep.
+        Ok(rows) => rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.to_string().replace("3000.10", "3000.1"))
+            .collect(),
+        Err(e) => return Err(format!("{}: {e}", e.status_code())),
+    };
+    rows.sort();
+    Ok(rows)
+}
+
+fn view_rule(id: &str, class: &str, rest: Value) -> Value {
+    let mut rule = json!({"@id": id, "@type": class, "f:action": {"@id": "f:view"}});
+    rule.as_object_mut()
+        .unwrap()
+        .extend(rest.as_object().unwrap().clone());
+    rule
+}
+
+fn condition(query: Value) -> Value {
+    json!({"@type": "@json", "@value": query})
+}
+
+/// Read under its ledger's policy, a source shows of the API's data what the ledger
+/// would if it held it: to whoever asks, and wherever its rules come from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_shows_what_its_ledger_would() {
+    let world = world(1).await;
+    let model = json!({"@context": {"ex": PAY, "f": RULES}, "@graph": [
+        view_rule("ex:noLimit", "ex:Rule", json!({"f:onProperty": {"@id": "ex:limit"}, "f:allow": false})),
+    ]});
+    let created = world.fluree.create_ledger("rules:main").await.unwrap();
+    world.fluree.insert(created, &model).await.unwrap();
+
+    let no_limit = || {
+        let rule = json!({"f:onProperty": {"@id": "ex:limit"}, "f:allow": false});
+        json!([view_rule("ex:noLimit", "ex:Rule", rule)])
+    };
+    // A rule that the request brings, on some of the payees' limits.
+    let inline = |on: Value| {
+        let mut rule = json!({
+            "@id": "ex:inline", "@type": "f:AccessPolicy",
+            "f:action": {"@id": format!("{RULES}view")},
+            "f:onProperty": [{"@id": format!("{PAY}limit")}], "f:allow": false,
+        });
+        let more = on.as_object().unwrap().clone();
+        rule.as_object_mut().unwrap().extend(more);
+        json!({"default-allow": true, "policy": [rule]})
+    };
+    let owns = || {
+        condition(
+            json!({"@context": {"ex": PAY}, "where": {"@id": "?$this", "ex:owner": {"@id": "?$identity"}}}),
+        )
+    };
+    let nobody = || json!({});
+    let alice = || json!({"identity": "urn:alice"});
+    let bob = || json!({"identity": "urn:bob"});
+    let open = || json!({"default-allow": true});
+    let locked_open = "f:defaultAllow true ; f:policyClass ex:Rule";
+    let locked_shut = "f:defaultAllow false ; f:policyClass ex:Rule";
+    // The API gives a status for six of the payees, and a limit for seven.
+    let refused = None;
+    // How many payees' status and limit are shown; `None` for a refusal.
+    type Seen = Option<(usize, usize)>;
+    type Case<'a> = (&'a str, Value, Option<&'a str>, Vec<(Value, Seen)>);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "unruled",
+            Value::Null,
+            None,
+            vec![
+                (nobody(), Some((6, 7))),
+                (alice(), Some((0, 0))),
+                (open(), Some((6, 7))),
+                (inline(json!({})), Some((6, 0))),
+                (
+                    inline(json!({"f:onClass": [{"@id": format!("{PAY}Vip")}]})),
+                    Some((6, 5)),
+                ),
+            ],
+        ),
+        (
+            "by-property",
+            no_limit(),
+            Some(locked_open),
+            vec![
+                (nobody(), Some((6, 0))),
+                (alice(), Some((6, 0))),
+                (json!({"default-allow": false}), Some((0, 0))),
+                (json!({"policy-class": [format!("{PAY}Other")]}), refused),
+            ],
+        ),
+        (
+            "by-superclass",
+            json!([view_rule(
+                "ex:noParty",
+                "ex:Rule",
+                json!({"f:onClass": {"@id": "ex:Party"}, "f:allow": false})
+            )]),
+            Some(locked_open),
+            vec![(nobody(), Some((0, 0)))],
+        ),
+        // A class that the ledger alone gives a payee.
+        (
+            "all-of-a-class",
+            json!([view_rule(
+                "ex:noVip",
+                "ex:Rule",
+                json!({"f:onClass": {"@id": "ex:Vip"}, "f:allow": false})
+            )]),
+            Some(locked_open),
+            vec![(nobody(), Some((4, 5)))],
+        ),
+        (
+            "by-subject",
+            json!([view_rule(
+                "ex:no2",
+                "ex:Rule",
+                json!({"f:onSubject": {"@id": format!("{PAYEE}2")}, "f:allow": false})
+            )]),
+            Some(locked_open),
+            vec![(nobody(), Some((5, 6)))],
+        ),
+        // Each sees their own.
+        (
+            "by-owner",
+            json!([view_rule(
+                "ex:own",
+                "ex:Rule",
+                json!({"f:onClass": {"@id": "ex:Payee"}, "f:query": owns()})
+            )]),
+            Some(locked_shut),
+            vec![
+                (nobody(), Some((0, 0))),
+                (alice(), Some((2, 3))),
+                (bob(), Some((4, 4))),
+                (open(), refused),
+            ],
+        ),
+        (
+            "required",
+            json!([view_rule(
+                "ex:own",
+                "ex:Rule",
+                json!({
+                    "f:required": true, "f:onProperty": {"@id": "ex:status"}, "f:query": owns(),
+                })
+            )]),
+            Some(locked_open),
+            vec![(alice(), Some((2, 7))), (bob(), Some((4, 7)))],
+        ),
+        // The rules are those of the classes that the ledger gives the caller.
+        (
+            "by-identity",
+            json!([
+                view_rule("ex:status1", "ex:Clerk", json!({"f:onProperty": {"@id": "ex:status"}, "f:allow": true})),
+                {"@id": "urn:alice", "f:policyClass": {"@id": "ex:Clerk"}},
+            ]),
+            Some("f:defaultAllow false"),
+            vec![
+                (nobody(), Some((0, 0))),
+                (alice(), Some((6, 0))),
+                (bob(), Some((0, 0))),
+            ],
+        ),
+        (
+            "overridable",
+            no_limit(),
+            Some("f:defaultAllow false ; f:policyClass ex:Rule ; f:overrideControl f:OverrideAll"),
+            vec![(nobody(), Some((0, 0))), (open(), Some((6, 7)))],
+        ),
+        // The rules are in another ledger, which this one names.
+        (
+            "by-model",
+            Value::Null,
+            Some(
+                "f:defaultAllow true ; f:policyClass ex:Rule ; f:policySource <urn:cfg:ref> .
+                 <urn:cfg:ref> a f:GraphRef ; f:graphSource <urn:cfg:source> .
+                 <urn:cfg:source> f:ledger <rules:main> ; f:graphSelector f:defaultGraph",
+            ),
+            vec![(nobody(), Some((6, 0))), (alice(), Some((6, 0)))],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, rules, config, requests) in cases {
+        ruled(&world, name, rules, config).await;
+        for (opts, expected) in requests {
+            let mut counts = Vec::new();
+            for property in ["ex:status", "ex:limit", "ex:tag", "ex:bank"] {
+                let twin = shown(&world, &format!("{name}-twin:main"), property, &opts).await;
+                world.asked();
+                let source = shown_by_source(&world, name, property, &opts).await;
+                let asked = world.asked().len();
+                match (&source, &twin) {
+                    (Ok(source), Ok(twin)) if source == twin => {}
+                    (Err(source), Err(twin)) if source == twin => {}
+                    _ => failures.push(format!(
+                        "{name}, {property}, {opts}: the source shows {source:?} and the ledger {twin:?}"
+                    )),
+                }
+                // Rules on what the ledger holds are decided when there is an answer,
+                // and so is one on a class for a property of many values, which is
+                // read apart from the class.
+                let is_settled =
+                    name != "by-owner" && !(name == "by-superclass" && property == "ex:tag");
+                if is_settled && source.as_ref().is_ok_and(|rows| !rows.is_empty()) != (asked > 0) {
+                    failures.push(format!("{name}, {property}, {opts}: {asked} calls"));
+                }
+                counts.push(source.ok().map(|rows| rows.len()));
+            }
+            let seen = counts[0].zip(counts[1]);
+            if seen != expected {
+                failures.push(format!("{name}, {opts}: {seen:?}, not {expected:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// The ledger is read as it is when a query runs, and its caller is the one whose
+/// lookups are checked there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_ledgers_rules_applies_to_the_next_query() {
+    let world = world(1).await;
+    let owns = condition(
+        json!({"@context": {"ex": PAY}, "where": {"@id": "?$this", "ex:owner": {"@id": "?$identity"}}}),
+    );
+    let rules = json!([view_rule(
+        "ex:own",
+        "ex:Rule",
+        json!({"f:onClass": {"@id": "ex:Payee"}, "f:query": owns})
+    )]);
+    ruled(
+        &world,
+        "acme",
+        rules,
+        Some("f:defaultAllow false ; f:policyClass ex:Rule"),
+    )
+    .await;
+    let mut source = world.source(
+        "acme-shaped",
+        &[(
+            "payees",
+            &with_subject(PAYEES_MAPPING, r#"{"@type": "ex:Payee"}"#),
+        )],
+    );
+    source.ledger = Some("acme:main".into());
+    source.ledger_policy = true;
+    world.fluree.create_api_graph_source(source).await.unwrap();
+    let main = || json!("acme:main");
+    let alice = json!({"identity": "urn:alice"});
+    let ids = [1, 2, 3, 4];
+
+    let (found, asked) = statuses(&world, main(), "acme-shaped:main", &ids, alice.clone()).await;
+    assert_eq!(
+        (found, asked),
+        (2, vec!["/payees/1".into(), "/payees/3".into()])
+    );
+
+    let given = json!({"@context": {"ex": PAY}, "@id": format!("{PAYEE}2"), "ex:owner": {"@id": "urn:alice"}});
+    let ledger = world.fluree.ledger("acme:main").await.unwrap();
+    world.fluree.insert(ledger, &given).await.unwrap();
+    for source in ["acme-shaped:main", "acme-api:main"] {
+        let (found, _) = statuses(&world, main(), source, &ids, alice.clone()).await;
+        assert_eq!(found, 3, "{source}");
+    }
+
+    // Conditions on the value itself, which a source cannot run. They show nothing,
+    // such as the limit of a payee who is not Alice's, and are reported.
+    let ledger = world.fluree.ledger("acme:main").await.unwrap();
+    let on = |id: &str, property: &str, query: Value| {
+        let rest = json!({"f:onProperty": {"@id": property}, "f:query": query});
+        view_rule(id, "ex:Rule", rest)
+    };
+    let active = condition(json!({"where": [["filter", "(= ?$value \"ACTIVE\")"]]}));
+    let sparql_condition = |text: &str| json!({"@type": "f:sparql", "@value": text});
+    let rules = json!({"@context": {"ex": PAY, "f": RULES}, "@graph": [
+        on("ex:active", "ex:status", active),
+        on("ex:known", "ex:limit", sparql_condition("ASK { FILTER(?value != 5) }")),
+        on("ex:known2", "ex:limit", sparql_condition("ASK { FILTER($value != 5) }")),
+    ]});
+    world.fluree.insert(ledger, &rules).await.unwrap();
+    let limits = shown_by_source(&world, "acme", "ex:limit", &alice).await;
+    let of = |id: usize| format!("{PAYEE}{id}\"");
+    let limits = limits.unwrap().join(" ");
+    assert!(
+        limits.contains(&of(1)) && !limits.contains(&of(4)),
+        "{limits}"
+    );
+    let query = json!({
+        "@context": {"ex": PAY},
+        "from": "acme-api:main",
+        "select": ["?s"],
+        "where": [["values", ["?p", [{"@id": format!("{PAYEE}1")}]]], {"@id": "?p", "ex:status": "?s"}],
+        "opts": {"identity": "urn:alice", "meta": {"policy": true}},
+    });
+    let answer = world.fluree.query_from().jsonld(&query);
+    let answer = answer.execute_tracked().await.unwrap();
+    let mut unrun = answer
+        .policy_enforcement
+        .expect("enforced")
+        .unevaluable_policies;
+    unrun.sort();
+    assert_eq!(
+        unrun,
+        ["active", "known", "known2"].map(|id| format!("{PAY}{id}"))
+    );
+
+    // Another ledger under the name is not the one whose rules these are.
+    world
+        .fluree
+        .drop_ledger("acme", fluree_db_api::DropMode::Hard)
+        .await
+        .unwrap();
+    insert(&world.fluree, "acme:main", &local(1..=2, "n")).await;
+    world.asked();
+    let query = sparql(
+        "FROM <payments:main>",
+        "acme-api:main",
+        &format!("SELECT * WHERE {{ {LOCAL} G{{ ?payee ex:status ?s }} }}"),
+    );
+    let error = run(&world.fluree, &query).await.unwrap_err();
+    assert_eq!(error.status_code(), 409, "{error}");
+    assert_eq!(world.asked(), [""; 0]);
+}
+
 /// A failed call fails the query wherever the block is: left out, it would add
 /// rows or change a total.
 #[tokio::test(flavor = "multi_thread")]
@@ -1770,6 +2229,22 @@ async fn registration_refuses_what_no_query_could_use() {
             vec![("a", any.as_str())],
             &|c| c.model = Some("none:main".into()),
             "not found",
+        ),
+        (
+            vec![("a", any.as_str())],
+            &|c| {
+                c.ledger = None;
+                c.ledger_policy = true;
+            },
+            "must name the ledger",
+        ),
+        (
+            vec![("a", any.as_str())],
+            &|c| {
+                c.ledger_policy = true;
+                c.default_allow = Some(true);
+            },
+            "neither a model nor a default-allow",
         ),
         (
             vec![("a", any.as_str())],

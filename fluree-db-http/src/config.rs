@@ -66,6 +66,11 @@ pub struct ApiGsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_allow: Option<bool>,
 
+    /// Whether the source is read under the policy of `ledger`, as a query of that
+    /// ledger is, and has no `model` or `default_allow` of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ledger_policy: bool,
+
     #[serde(default)]
     pub limits: Limits,
 }
@@ -126,6 +131,7 @@ impl ApiGsConfig {
             model: None,
             model_instance: None,
             default_allow: None,
+            ledger_policy: false,
             limits: Limits::default(),
         }
     }

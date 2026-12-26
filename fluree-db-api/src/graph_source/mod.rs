@@ -176,10 +176,7 @@ pub(crate) fn prepare_graph_sources<'v>(
                 Some(_) => {}
                 None => table_provider.set_caller(
                     gs_id,
-                    std::sync::Arc::new(api::SourceCaller::new(
-                        governance.cloned(),
-                        options.session_values(),
-                    )),
+                    std::sync::Arc::new(api::SourceCaller::new(view, options.session_values())),
                 ),
             }
         }

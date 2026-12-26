@@ -90,6 +90,7 @@ fn a_mapped_api_answers_a_query_and_is_dropped() {
         &[
             "--ledger",
             "payments:main",
+            "--ledger-policy",
             "--header-env",
             "X-Api-Key=TEST_PAYEE_API_KEY",
         ],
@@ -148,6 +149,11 @@ fn a_mapped_api_answers_a_query_and_is_dropped() {
 
     for (more, why) in [
         (&[][..], "must name the ledger"),
+        (&["--ledger-policy"][..], "--ledger <LEDGER>"),
+        (
+            &["--ledger", "payments", "--ledger-policy", "--model", "m"][..],
+            "cannot be used with '--model",
+        ),
         (
             &["--ledger", "payments", "--limit", "calls=3"][..],
             "no limit named 'calls'",

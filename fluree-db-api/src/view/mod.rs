@@ -163,6 +163,7 @@ mod types;
 mod union_graph;
 
 pub use dataset::DataSetDb;
+pub(crate) use fluree_ext::ModelVersion;
 pub(crate) use graph_policy::{policy_enforcement, LedgerGraphs};
 pub use query_input::QueryInput;
 pub use stream_query::{OwnedStreamQuery, StreamDatasetPlan, StreamQueryPlan};

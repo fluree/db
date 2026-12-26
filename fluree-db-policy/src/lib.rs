@@ -58,7 +58,7 @@ pub use class_lookup::{lookup_subject_classes, populate_class_cache, populate_cl
 pub use error::{PolicyError, Result};
 pub use evaluate::{
     build_policy_values_clause, filter_by_required, ClassState, PolicyContext, PolicyModelHead,
-    UNBOUND_IDENTITY_PREFIX,
+    RulesGraph, UNBOUND_IDENTITY_PREFIX,
 };
 pub use index::build_policy_set;
 pub use query_eval::{NoOpQueryExecutor, PolicyQueryExecutor, PolicyQueryFut};

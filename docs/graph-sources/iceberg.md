@@ -1431,7 +1431,8 @@ key before declaring it on a governed source (see
 
 A virtual source has no ledger of its own, so its stored policies, the
 identities' `f:policyClass` assignments, and the class hierarchy are held in a
-**model ledger** the source references at registration:
+**model ledger** the source references at registration. (An API source can
+[follow the policy of its own ledger](api.md#view-policy) instead.)
 
 ```bash
 fluree create governance

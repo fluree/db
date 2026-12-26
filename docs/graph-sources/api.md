@@ -280,12 +280,32 @@ source fail with `409` until the source is registered again.
 
 ### View policy
 
-What comes back is under the source's own view policy, from the model ledger
-named with `--model`, as for [every mapped source](iceberg.md#access-policy). A
-property the policy hides is left out. When the block cannot match without it, no
-request is made. A policy that runs a query (`f:query`) denies here, since there
-is no graph to run it on. A rule such as "customers see only their own payees"
-belongs on the ledger, where the subject check applies it.
+Register a source with `--ledger-policy` to read it under the policy of its
+`--ledger`. Whoever queries it then sees of the API's data what that ledger would
+show them if it held it:
+
+- **The ledger decides which rules apply**, from its own
+  [`f:policyDefaults`](../ledger-config/setting-groups.md#policy-defaults) and the
+  request, wherever the rules are: in the ledger itself, or in another that its
+  `f:policySource` names. An override that the ledger refuses, the source refuses
+  too.
+- **Rules are decided in the ledger.** A payee has the classes the ledger gives it,
+  as well as the mapping's, and a rule that runs a query (`f:query`), such as
+  "customers see only their own payees", runs there. It finds what the ledger
+  holds, and nothing that is only in the answer: a rule about a payment method
+  that no ledger has heard of finds nothing.
+- **A change of the rules applies to the next query.** They are read as they are
+  now, even when the query reads the ledger at an earlier time.
+
+A rule whose query reads the value itself (`?$value`) cannot run here, and denies.
+[The tracked response](iceberg.md#seeing-what-policy-did) names it.
+
+Without `--ledger-policy`, a source has a view policy of its own, from the model
+ledger named with `--model`, as [every mapped source](iceberg.md#access-policy)
+can. A rule that runs a query denies there, since there is no graph to run it on.
+
+Either way, a property the policy hides is left out. When the block cannot match
+without it, and the rules alone show that, no request is made.
 
 ## When a request fails
 

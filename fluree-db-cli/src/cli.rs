@@ -4549,6 +4549,12 @@ pub struct ApiMapArgs {
     #[arg(long, value_name = "NAME=TEXT")]
     pub session_header: Vec<String>,
 
+    /// Read the source under the policy of --ledger: whoever queries it sees of
+    /// the API's data what that ledger would show them if it held it. In place of
+    /// --model and --default-allow
+    #[arg(long, requires = "ledger", conflicts_with_all = ["model", "default_allow"])]
+    pub ledger_policy: bool,
+
     /// A limit on what one query may ask of the API (repeatable):
     /// calls_per_query, in_flight_per_query, in_flight, timeout_secs,
     /// retry_secs, response_bytes, kept_bytes

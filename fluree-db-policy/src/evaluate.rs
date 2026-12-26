@@ -14,7 +14,9 @@ use crate::types::{
     TargetMode, WriteFlakeInfo,
 };
 use crate::Result;
-use fluree_db_core::{FlakeValue, GraphDbRef, ReadState, Sid, Tracker};
+use fluree_db_core::{
+    FlakeValue, GraphDbRef, GraphId, LedgerSnapshot, OverlayProvider, ReadState, Sid, Tracker,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use uuid::Uuid;
@@ -108,6 +110,34 @@ pub struct PolicyModelHead {
     pub commit_id: Option<fluree_db_core::ContentId>,
 }
 
+/// A ledger's graph whose rules govern data that is not in it: what a graph
+/// source answers, when the source is read under the ledger's own policy. A
+/// subject's classes and the conditions of `f:query` rules are read here, so
+/// the data is shown as the ledger would show it if it held it.
+#[derive(Clone)]
+pub struct RulesGraph {
+    pub snapshot: Arc<LedgerSnapshot>,
+    pub overlay: Arc<dyn OverlayProvider>,
+    pub t: i64,
+    pub g_id: GraphId,
+}
+
+impl RulesGraph {
+    pub fn as_graph_db_ref(&self) -> GraphDbRef<'_> {
+        GraphDbRef::new(&self.snapshot, self.g_id, &*self.overlay, self.t)
+    }
+}
+
+impl std::fmt::Debug for RulesGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RulesGraph")
+            .field("ledger_id", &self.snapshot.ledger_id)
+            .field("t", &self.t)
+            .field("g_id", &self.g_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Policy context for evaluation
 ///
 /// Holds the policy wrapper, grounded identity, and class cache.
@@ -156,6 +186,9 @@ pub struct PolicyContext {
     /// A term in a namespace that table lacks is held whole, as
     /// `Sid(EMPTY, iri)`; another table may encode it.
     terms_table: Option<fluree_db_core::NamespaceTableId>,
+    /// The graph this policy is decided in, when what it governs is not that
+    /// graph's data. The rules' terms are in its ledger's namespace codes.
+    rules_graph: Option<Arc<RulesGraph>>,
 }
 
 impl PolicyContext {
@@ -175,7 +208,19 @@ impl PolicyContext {
             class_cache: Arc::new(RwLock::new(HashMap::new())),
             model_heads: Arc::default(),
             terms_table: None,
+            rules_graph: None,
         }
+    }
+
+    /// This context, for data outside `graph`, whose policy it is.
+    pub fn decided_in(mut self, graph: RulesGraph) -> Self {
+        self.rules_graph = Some(Arc::new(graph));
+        self
+    }
+
+    /// The graph this policy is decided in, when it governs data outside it.
+    pub fn rules_graph(&self) -> Option<&Arc<RulesGraph>> {
+        self.rules_graph.as_ref()
     }
 
     /// This context, recording the namespace table its rules' terms were
@@ -253,6 +298,10 @@ impl PolicyContext {
         wrapper.is_root().hash(h);
         if wrapper.is_root() {
             return true;
+        }
+        // Another ledger's data decides, which the caller's key does not cover.
+        if self.rules_graph.is_some() {
+            return false;
         }
         wrapper.default_allow().hash(h);
         // Not the requester: `?$identity` and the policy values are read only
