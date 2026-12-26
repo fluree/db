@@ -1405,3 +1405,57 @@ async fn owl2rl_sub_property_keeps_literal_language_tags() {
         );
     }
 }
+
+#[tokio::test]
+async fn owl2rl_sub_property_preserves_superproperty_list() {
+    // prp-spo1 must not copy list positions onto the superproperty; otherwise
+    // a list on the subproperty merges into and corrupts the superproperty's
+    // stored list.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = "owl2rl/sub-property-list";
+    let ledger0 = genesis_ledger(&fluree, id).await;
+
+    let data = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "owl": "http://www.w3.org/2002/07/owl#",
+            "rdfs": "http://www.w3.org/2000/01/rdf-schema#"
+        },
+        "@graph": [
+            {"@id": "ex:altLabels", "@type": "owl:DatatypeProperty", "rdfs:subPropertyOf": {"@id": "ex:labels"}},
+            {"@id": "ex:bob",
+             "ex:labels": {"@list": ["x", "y"]},
+             "ex:altLabels": {"@list": ["a", "b"]}}
+        ]
+    });
+    let _ledger = fluree.insert(ledger0, &data).await.unwrap().ledger;
+
+    let q = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": {"ex:bob": ["ex:labels"]},
+        "reasoning": "owl2rl"
+    });
+    let rows = fluree
+        .graph(id)
+        .query()
+        .jsonld(&q)
+        .execute_formatted()
+        .await
+        .unwrap();
+
+    let labels = rows
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|obj| obj.get("ex:labels"))
+        .and_then(|v| v.as_array())
+        .expect("ex:labels should be an array of values");
+
+    assert!(
+        labels.contains(&json!({"@list": ["x", "y"]})),
+        "superproperty stored list should remain intact, got {labels:?}"
+    );
+    assert!(
+        labels.contains(&json!("a")) && labels.contains(&json!("b")),
+        "derived values from subproperty should be present as plain values, got {labels:?}"
+    );
+}

@@ -3116,3 +3116,66 @@ async fn a_rule_reading_a_missing_graph_publishes_nothing() {
     let doc = fluree.reasoning_indexes(id).await.unwrap();
     assert!(doc.indexes[&index].head.is_none());
 }
+
+#[tokio::test]
+async fn incremental_refresh_keeps_literal_language_tags_through_sub_property() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = "reasoning-indexes/sub-property-lang-incremental:main";
+    let ledger = fluree.create_ledger(id).await.unwrap();
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": ctx(),
+                "@graph": [
+                    {"@id": "ex:altLabel", "@type": "owl:DatatypeProperty", "rdfs:subPropertyOf": {"@id": "ex:label"}},
+                    {"@id": "ex:bob", "ex:label": {"@value": "a", "@language": "fr"}}
+                ]
+            }),
+        )
+        .await
+        .unwrap()
+        .ledger;
+
+    let index = fluree
+        .register_reasoning_index(id, &json!({"reasoning": "owl2rl"}))
+        .await
+        .unwrap();
+    published(fluree.refresh_reasoning_index(id, &index).await.unwrap());
+
+    // Insert the same lexical value in another language on the subproperty and
+    // refresh incrementally.
+    fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": ctx(),
+                "@graph": [
+                    {"@id": "ex:bob", "ex:altLabel": {"@value": "a", "@language": "en"}}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        closure_of(fluree.refresh_reasoning_index(id, &index).await.unwrap()),
+        fluree_db_core::reasoning_index::ClosureMode::Incremental
+    );
+
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?l", "?lang"],
+        "where": [{"@id": "ex:bob", "ex:label": "?l"}, ["bind", "?lang", "(lang ?l)"]],
+        "reasoning": "owl2rl"
+    });
+    let (got, served) = rows(&fluree, id, &q).await;
+    assert!(served.is_some(), "expected reasoning index to serve query");
+    assert_eq!(
+        got,
+        normalize_rows(&json!([
+            [{"@value": "a", "@language": "en"}, "en"],
+            [{"@value": "a", "@language": "fr"}, "fr"]
+        ]))
+    );
+}

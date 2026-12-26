@@ -3,7 +3,7 @@
 //! The DerivedSet tracks all facts derived during reasoning, providing
 //! efficient deduplication and predicate-indexed lookups for rule joins.
 
-use fluree_db_core::flake::{Flake, FlakeMeta};
+use fluree_db_core::flake::Flake;
 use fluree_db_core::value::FlakeValue;
 use fluree_db_core::Sid;
 use hashbrown::{HashMap, HashSet};
@@ -151,7 +151,7 @@ impl DerivedSet {
     /// The object part of a fact's key.
     ///
     /// An IRI object is identified by itself. A literal also carries its
-    /// datatype, language tag and list position.
+    /// datatype and language tag.
     pub(crate) fn term_hash(flake: &Flake) -> u64 {
         use std::hash::{Hash, Hasher};
         let value = Self::object_hash(&flake.o);
@@ -165,11 +165,6 @@ impl DerivedSet {
             .m
             .as_ref()
             .and_then(|m| m.lang.as_ref())
-            .hash(&mut hasher);
-        flake
-            .m
-            .as_ref()
-            .and_then(FlakeMeta::place)
             .hash(&mut hasher);
         hasher.finish()
     }
@@ -246,6 +241,10 @@ impl DerivedSet {
     ///
     /// `o` must be an IRI; use [`Self::contains_flake`] for any other object.
     pub fn contains(&self, s: &Sid, p: &Sid, o: &FlakeValue) -> bool {
+        debug_assert!(
+            matches!(o, FlakeValue::Ref(_)),
+            "contains only supports IRI objects; use contains_flake for literals"
+        );
         self.contains_key(&(s.clone(), p.clone(), Self::object_hash(o)))
     }
 

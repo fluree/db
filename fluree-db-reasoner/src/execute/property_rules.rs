@@ -12,7 +12,7 @@
 //! - `prp-ifp` - Inverse functional property
 //! - `prp-key` - HasKey
 
-use fluree_db_core::flake::Flake;
+use fluree_db_core::flake::{Flake, FlakeMeta};
 use fluree_db_core::value::FlakeValue;
 use fluree_db_core::Sid;
 use hashbrown::{HashMap, HashSet};
@@ -297,8 +297,9 @@ pub(crate) fn fire_sub_property(ontology: &OntologyRL, flake: &Flake, ctx: &mut 
             flake.dt.clone(),
             ctx.t,
             true,
-            // Language tag and list position belong to the literal.
-            flake.m.clone(),
+            // Keep only the language tag; list positions belong to the source
+            // property's list and would corrupt lists on the superproperty.
+            FlakeMeta::from_parts(flake.m.as_ref().and_then(|m| m.lang.as_deref()), None),
         );
 
         if !ctx.derived.contains_flake(&derived_flake) {
