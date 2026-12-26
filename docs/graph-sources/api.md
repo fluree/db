@@ -296,8 +296,9 @@ The graph has to store the class of a subject. It is how a query knows whom to a
 about.
 
 A value the graph stores for a live property is hidden, not deleted: the API's
-answer takes its place, also when the API has none. Writes to the property work as
-before, and what they write shows again when the source is turned off. To keep
+answer takes its place, also when the API has none. Writes to the property still
+[work](#writing-to-a-live-property), and what they write shows again when the source
+is turned off. To keep
 showing the stored values of one property, list it:
 
 ```trig
@@ -341,15 +342,44 @@ GraphQL offers the fields it finds in the data, and a property that has never be
 stored is not among them. Declare it with [a shape or a
 schema](../query/graphql.md).
 
+### Writing to a live property
+
+Inserts, upserts and syncs write to the graph, whatever is attached to it. So does an
+update that replaces the value:
+
+```sparql
+PREFIX ex: <https://example.org/pay#>
+DELETE { ?payee ex:status ?old }
+INSERT { ?payee ex:status "CLOSED" }
+WHERE {
+  ?payee ex:displayName "Acme" .
+  OPTIONAL { ?payee ex:status ?old }
+}
+```
+
+`?old` is the value that the graph stores, and all the update does with it is delete
+it. The same goes for `SET` and `REMOVE` in Cypher. Without the `OPTIONAL`, payees that
+store no value are left alone, as in any update.
+
+An update that uses a live value in another way is an error, once it comes to a
+subject whose values are live. The stored value is out of date, and the API's holds
+only for the moment, so neither is safe to write from:
+
+- A test of it: `FILTER(?old = "OPEN")`, `BOUND(?old)`, `NOT EXISTS`, or a value in
+  place of `?old`
+- A join on it, or a copy of it in the `INSERT`
+- A match that nothing deletes: `WHERE { ?payee ex:status ?old }` alone
+
 ### What reads the stored values
 
-- **Updates.** A `WHERE` that reads the live property of a live subject is an error:
-  it would write what an API said for a moment. Write the new value without reading
-  the old one.
+- **A query that names a time**, such as `payments:main@t:42`, and history. An API has
+  no past. This holds for the latest time too, so the answer is the same once there is
+  a later one, and it is how to see what the graph stores now. `@t:latest` names no
+  time, and reads live values.
+- **Exports**, and a sync of a graph with a file.
 - **SHACL validation, uniqueness, and full-text and vector indexes.** A shape that
   requires a live property fails for a subject that does not store it.
 - **Rules**: policy rules that run a query, and Datalog.
-- **Any earlier time**, and history. An API has no past.
 
 ### Whom live values are shown to
 
@@ -453,7 +483,7 @@ does not match the mapping's `subject`.
 An API answers for now. A time on the source (`@time:`) is refused. A query that
 reads the ledger at an earlier time still gets the API's current values from a
 `GRAPH` block. A source [attached to a graph](#attaching-a-source-to-a-graph) is not
-asked by such a query, which reads what the graph stored then.
+asked by a query that names a time, which reads what the graph stored then.
 
 ## See also
 

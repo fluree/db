@@ -43,6 +43,7 @@ use crate::ir::{TemplateGraph, TemplateTerm, TripleTemplate};
 use fluree_db_core::GraphId;
 use fluree_db_query::ir::GraphName;
 use fluree_db_query::{Pattern, Ref, Term, TriplePattern, VarId};
+use std::collections::HashSet;
 
 /// What the rule needs to know about the WHERE's dataset, in ledger graph
 /// ids: the same resolution the WHERE reads through.
@@ -94,6 +95,83 @@ struct Candidate<'p> {
     triple: &'p TriplePattern,
     graph: ReadGraph<'p>,
     at: Site,
+}
+
+/// The variables that hold a value of the WHERE only to delete it: `?old` in
+/// `DELETE { ?s ex:p ?old } INSERT { ?s ex:p 1 } WHERE { OPTIONAL { ?s ex:p ?old } }`.
+/// Such an update writes the same whatever the value is.
+///
+/// - One WHERE triple has the variable as its object, with no datatype or language of
+///   its own. It is in the group itself, or in OPTIONALs, UNION branches and `GRAPH`s
+///   of it, whose rows the templates see.
+/// - Nothing else in the WHERE mentions it, a FILTER included.
+/// - A DELETE template names that very triple ([`names`]), and no other template
+///   mentions the variable: an INSERT would copy the value, and another DELETE
+///   compare it.
+pub(crate) fn only_deleted(
+    patterns: &[Pattern],
+    deletes: &[TripleTemplate],
+    inserts: &[TripleTemplate],
+    cx: &WitnessContext<'_>,
+) -> HashSet<VarId> {
+    let mut read = Vec::new();
+    triples_read(patterns, ReadGraph::Default, &mut read);
+    let mentions = |v: VarId| {
+        let mentioned = patterns.iter().flat_map(Pattern::referenced_vars);
+        mentioned.filter(|x| *x == v).count()
+    };
+    let is_only_deleted = |(triple, graph): &(&TriplePattern, ReadGraph<'_>)| {
+        let Term::Var(v) = triple.o else {
+            return None;
+        };
+        let mut of_deletes = deletes.iter().filter(|t| in_template(t, v)).peekable();
+        let is = triple.dtc.is_none()
+            && !matches!(triple.s, Ref::Var(s) if s == v)
+            && !matches!(triple.p, Ref::Var(p) if p == v)
+            && of_deletes.peek().is_some()
+            && of_deletes.all(|t| names(t, triple, *graph, cx))
+            && !inserts.iter().any(|t| in_template(t, v))
+            && mentions(v) == 1;
+        is.then_some(v)
+    };
+    read.iter().filter_map(is_only_deleted).collect()
+}
+
+/// The triples whose bindings reach the templates, each with the graph it reads.
+fn triples_read<'p>(
+    patterns: &'p [Pattern],
+    graph: ReadGraph<'p>,
+    out: &mut Vec<(&'p TriplePattern, ReadGraph<'p>)>,
+) {
+    for pattern in patterns {
+        match pattern {
+            Pattern::Triple(triple) => out.push((triple, graph)),
+            Pattern::Optional(group) => triples_read(group, graph, out),
+            Pattern::Union(branches) => {
+                for branch in branches {
+                    triples_read(branch, graph, out);
+                }
+            }
+            Pattern::Graph { name, patterns } => {
+                triples_read(patterns, ReadGraph::Named(name), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn in_template(t: &TripleTemplate, v: VarId) -> bool {
+    fn is(term: &TemplateTerm, v: VarId) -> bool {
+        match term {
+            TemplateTerm::Var(x) => *x == v,
+            TemplateTerm::TripleTerm(term) => is(&term.s, v) || is(&term.p, v) || is(&term.o, v),
+            TemplateTerm::Sid(_) | TemplateTerm::Value(_) | TemplateTerm::BlankNode(_) => false,
+        }
+    }
+    is(&t.subject, v)
+        || is(&t.predicate, v)
+        || is(&t.object, v)
+        || matches!(&t.graph, TemplateGraph::Var(g) if *g == v)
 }
 
 /// The triple an OPTIONAL group or UNION branch holds, when it holds only
@@ -175,19 +253,31 @@ fn witnesses(
     patterns: &[Pattern],
     cx: &WitnessContext<'_>,
 ) -> bool {
+    // (d)
+    let is_alone = |v: VarId| !mentioned_elsewhere(v, patterns, w.at);
+    names(t, w.triple, w.graph, cx) && matches!(w.triple.o, Term::Var(v) if is_alone(v))
+}
+
+/// Whether `t` names the triple that `w` matches in `graph`: (b), (c) and (e).
+fn names(
+    t: &TripleTemplate,
+    w: &TriplePattern,
+    graph: ReadGraph<'_>,
+    cx: &WitnessContext<'_>,
+) -> bool {
     // (c): a variable object, the same variable, no constraint of T's own.
-    let (TemplateTerm::Var(v), Term::Var(wv)) = (&t.object, &w.triple.o) else {
+    let (TemplateTerm::Var(v), Term::Var(wv)) = (&t.object, &w.o) else {
         return false;
     };
     if v != wv || t.dtc.is_some() || t.list_index.is_some() {
         return false;
     }
     // (b)
-    if !same_node(&t.subject, &w.triple.s) || !same_node(&t.predicate, &w.triple.p) {
+    if !same_node(&t.subject, &w.s) || !same_node(&t.predicate, &w.p) {
         return false;
     }
     // (e)
-    let same_graph = match (w.graph, &t.graph) {
+    match (graph, &t.graph) {
         (ReadGraph::Default, TemplateGraph::Default) => cx.default == Some(0),
         (ReadGraph::Default, TemplateGraph::Iri(g)) => {
             cx.default.is_some() && cx.default == (cx.written)(g)
@@ -198,9 +288,7 @@ fn witnesses(
         }
         (ReadGraph::Named(GraphName::Var(read)), TemplateGraph::Var(g)) => read == g,
         _ => false,
-    };
-    // (d)
-    same_graph && !mentioned_elsewhere(*v, patterns, w.at)
+    }
 }
 
 fn same_node(t: &TemplateTerm, r: &Ref) -> bool {
@@ -511,5 +599,88 @@ mod tests {
             &ledger
         ));
         assert!(!check(&[graph_block(GraphName::Var(G))], t_sp_o(), &ledger));
+    }
+
+    fn deleted(
+        patterns: &[Pattern],
+        deletes: &[TripleTemplate],
+        inserts: &[TripleTemplate],
+    ) -> bool {
+        only_deleted(patterns, deletes, inserts, &cx(Some(0))).contains(&O)
+    }
+
+    /// `?s <pred> <object>`, as a template.
+    fn template(pred: &str, object: TemplateTerm) -> TripleTemplate {
+        let pred = TemplateTerm::Sid(Sid::new(100, pred));
+        TripleTemplate::new(TemplateTerm::Var(S), pred, object)
+    }
+
+    #[test]
+    fn a_value_matched_to_replace_it_is_only_deleted() {
+        let new = || template("p", TemplateTerm::Value(FlakeValue::Long(1)));
+        let other = triple(Ref::Var(S), Ref::Sid(Sid::new(100, "q")), Term::Var(X));
+        let nested = vec![Pattern::Union(vec![
+            vec![where_sp_o(), other.clone()],
+            vec![other.clone()],
+        ])];
+        for patterns in [
+            vec![where_sp_o()],
+            vec![other.clone(), where_sp_o()],
+            vec![Pattern::Optional(vec![where_sp_o()])],
+            vec![Pattern::Optional(vec![other.clone(), where_sp_o()])],
+            vec![Pattern::Optional(nested)],
+        ] {
+            assert!(deleted(&patterns, &[t_sp_o()], &[new()]), "{patterns:?}");
+            assert!(deleted(&patterns, &[t_sp_o()], &[]), "{patterns:?}");
+        }
+        // Another property of the subject, copied from one to the other.
+        let copies = [template("r", TemplateTerm::Var(X))];
+        assert!(deleted(&[other, where_sp_o()], &[t_sp_o()], &copies));
+    }
+
+    #[test]
+    fn a_value_that_is_used_otherwise_is_not_only_deleted() {
+        let new = template("p", TemplateTerm::Value(FlakeValue::Long(1)));
+        let reads = |v: VarId| {
+            Pattern::Filter(Expression::Call {
+                func: Function::Bound,
+                args: vec![Expression::Var(v)],
+            })
+        };
+        let twice = triple(Ref::Var(X), Ref::Sid(Sid::new(100, "q")), Term::Var(O));
+        let linked = triple(Ref::Var(O), Ref::Sid(Sid::new(100, "q")), Term::Var(X));
+        let values = Pattern::Values {
+            vars: vec![O],
+            rows: vec![vec![fluree_db_query::Binding::sid(Sid::new(100, "a"))]],
+        };
+        for patterns in [
+            // Tested, joined, or walked on from.
+            vec![where_sp_o(), reads(O)],
+            vec![where_sp_o(), twice],
+            vec![where_sp_o(), linked],
+            vec![values, where_sp_o()],
+            vec![where_sp_o(), where_sp_o()],
+            // A test, whose bindings no template sees.
+            vec![Pattern::Exists(vec![where_sp_o()])],
+            vec![Pattern::NotExists(vec![where_sp_o()])],
+            vec![Pattern::Minus(vec![where_sp_o()])],
+        ] {
+            let is = deleted(&patterns, &[t_sp_o()], std::slice::from_ref(&new));
+            assert!(!is, "{patterns:?}");
+        }
+        let read = [where_sp_o()];
+        // Read and not deleted, copied, or deleted from elsewhere.
+        assert!(!deleted(&read, &[], std::slice::from_ref(&new)));
+        assert!(!deleted(&read, &[t_sp_o()], &[t_sp_o()]));
+        let of_other = template("q", TemplateTerm::Var(O));
+        assert!(!deleted(&read, std::slice::from_ref(&of_other), &[]));
+        assert!(!deleted(&read, &[t_sp_o(), of_other], &[]));
+        let mut elsewhere = t_sp_o();
+        elsewhere.graph = TemplateGraph::Iri(GRAPH_IRI.into());
+        assert!(!deleted(&read, &[elsewhere], &[]));
+        // Of one datatype only.
+        let mut typed = TriplePattern::new(Ref::Var(S), Ref::Sid(pred()), Term::Var(O));
+        typed.dtc = Some(DatatypeConstraint::Explicit(Sid::new(2, "string")));
+        assert!(!deleted(&[Pattern::Triple(typed)], &[t_sp_o()], &[]));
     }
 }

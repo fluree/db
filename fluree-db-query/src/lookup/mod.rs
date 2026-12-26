@@ -363,8 +363,13 @@ pub async fn tag_query<'a>(
 /// Refuse the WHERE of an update, over `dataset`, that reads a live property: before
 /// it runs, if it could read any subject's, or once it comes to a live subject. The
 /// graphs with something attached say so on their members.
+///
+/// `replaced` are the variables that hold a value only to delete it. What the graph
+/// stores is what there is to delete, so the patterns that bind them are left as they
+/// are.
 pub async fn refuse_live(
     patterns: &mut Vec<Pattern>,
+    replaced: HashSet<VarId>,
     db: GraphDbRef<'_>,
     dataset: &DataSet<'_>,
     unmatched_optional: UnmatchedOptional,
@@ -373,6 +378,7 @@ pub async fn refuse_live(
     query.patterns = std::mem::take(patterns);
     let view = ViewReads::default();
     let attachments = Attachments::new(db.snapshot, db.t, db.g_id, Some(dataset), view);
+    let attachments = attachments.replacing(replaced);
     let is_read = attachments.rewrite(&mut query, None).await?;
     *patterns = query.patterns;
     if !is_read {

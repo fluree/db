@@ -12,7 +12,7 @@ use crate::current_facts::{
     graph_id_in, CurrentFacts, DeleteResolver, FactIdentity, FactTerm, ListFree, ResolveStats,
     Retraction, Slot, StoredFact,
 };
-use crate::delete_witness::{witnessed_templates, WitnessContext};
+use crate::delete_witness::{only_deleted, witnessed_templates, WitnessContext};
 use crate::error::{Result, TransactError};
 use crate::generate::{infer_datatype, FlakeAccumulator, FlakeGenerator, WriteGraph};
 use crate::ir::InlineValues;
@@ -3184,18 +3184,21 @@ async fn stream_where_into_accumulator(
     };
     let read = |iri: &str| named_reads.get(iri).copied();
     let written = |iri: &str| graph_names.graph_id(iri);
-    let witnessed = witnessed_templates(
-        &query_patterns,
-        &txn.delete_templates,
-        &WitnessContext {
+    let (witnessed, replaced) = {
+        let (deletes, inserts) = (&txn.delete_templates, &txn.insert_templates);
+        let cx = WitnessContext {
             default: where_default,
             read: &read,
             written: &written,
-        },
-    );
-    if live.is_some() {
+        };
+        let witnessed = witnessed_templates(&query_patterns, deletes, &cx);
+        let replaced = live.map(|_| only_deleted(&query_patterns, deletes, inserts, &cx));
+        (witnessed, replaced)
+    };
+    if let Some(replaced) = replaced {
         fluree_db_query::lookup::refuse_live(
             &mut query_patterns,
+            replaced,
             base_db,
             &runtime_dataset,
             txn.unmatched_optional,

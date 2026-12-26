@@ -35,6 +35,7 @@ use crate::ir::{Expression, GraphName, Grouping, Pattern, Query, ServiceEndpoint
 use crate::policy::{GraphPolicies, QueryPolicyEnforcer};
 use crate::r2rml::R2rmlProvider;
 use crate::service::ServiceOperator;
+use crate::var_registry::VarId;
 
 /// The sources attached to a graph, for whoever reads it under one policy. Carried
 /// by the enforcer of that policy, which reaches every reader of the graph.
@@ -59,8 +60,9 @@ pub type LiveGraphs = HashMap<GraphId, Arc<Attached>>;
 
 /// What an update is told that reads a live property.
 pub(super) const OF_AN_UPDATE: &str =
-    "An update reads only what the graph stores: write the new value without reading the old \
-     one, or list the property in f:keepStored.";
+    "An update reads only what the graph stores. It can match a stored value with a variable \
+     that it uses only to delete that value, and so replace it, but not compare or copy it. To \
+     use the stored value, list the property in f:keepStored.";
 
 /// One attached source.
 #[derive(Debug, Clone)]
@@ -185,6 +187,8 @@ pub(super) struct Attachments<'a> {
     /// What the provider says of each source, once it is known to be read. Nothing, of
     /// one that is not to be asked.
     described: HashMap<Arc<str>, Arc<LookupDescription>>,
+    /// The variables that an update binds to a stored value only to delete it.
+    replaced: HashSet<VarId>,
 }
 
 /// A pattern of a group, by its place there.
@@ -233,7 +237,18 @@ impl<'a> Attachments<'a> {
             dataset,
             view,
             described: HashMap::new(),
+            replaced: HashSet::new(),
         }
+    }
+
+    /// These, for an update that only replaces what `replaced` are bound to.
+    pub(super) fn replacing(mut self, replaced: HashSet<VarId>) -> Self {
+        self.replaced = replaced;
+        self
+    }
+
+    fn is_replaced(&self, triple: &TriplePattern) -> bool {
+        matches!(&triple.o, Term::Var(var) if self.replaced.contains(var))
     }
 
     /// The enforcers of the graphs the query can read.
@@ -342,6 +357,7 @@ impl<'a> Attachments<'a> {
     fn named_in(&self, pattern: &Pattern) -> Vec<String> {
         let iri = |p: &crate::ir::triple::Ref| iri_of(p, self.snapshot).map(|p| p.to_string());
         match pattern {
+            Pattern::Triple(tp) if self.is_replaced(tp) => Vec::new(),
             Pattern::Triple(tp) | Pattern::EdgeAnnotation { edge: tp, .. } => {
                 iri(&tp.p).into_iter().collect()
             }
@@ -479,7 +495,7 @@ impl<'a> Attachments<'a> {
     fn refuse_in_modifiers(
         &self,
         grouping: Option<&Grouping>,
-        order_binds: &[(crate::var_registry::VarId, Expression)],
+        order_binds: &[(VarId, Expression)],
         scope: &Scope,
     ) -> Result<()> {
         if let Some(
@@ -659,6 +675,10 @@ impl<'a> Attachments<'a> {
         let mut components: Vec<Component> = Vec::new();
         let mut types: Vec<Placed> = Vec::new();
         for placed in run {
+            if self.is_replaced(&placed.triple) {
+                out.push((placed.at, placed.pattern));
+                continue;
+            }
             let predicate = iri_of(&placed.triple.p, self.snapshot);
             if predicate.as_deref() == Some(rdf::TYPE) {
                 types.push(placed);

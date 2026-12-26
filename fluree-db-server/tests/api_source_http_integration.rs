@@ -228,16 +228,37 @@ async fn an_attached_source_is_read_over_http() {
         assert!(body.contains("err:db/GraphSourceCall"), "{uri}: {body}");
     }
 
-    let update = "PREFIX ex: <http://ex/>
-        DELETE { ?p ex:status ?s } INSERT { ?p ex:status \"NEW\" }
-        WHERE { ?p a ex:Payee ; ex:status ?s }";
-    let uri = "update/payments:main";
-    let (status, body) = post(&state, uri, "application/sparql-update", update.into()).await;
+    // An update can replace what is stored, but not write by it.
+    let update = |change: &str| {
+        format!(
+            "PREFIX ex: <http://ex/> DELETE {{ ?p ex:status ?s }} INSERT {{ {change} }}
+             WHERE {{ ?p a ex:Payee ; ex:status ?s }}"
+        )
+    };
+    let (uri, kind) = ("update/payments:main", "application/sparql-update");
+    let (status, body) = post(&state, uri, kind, update("?p ex:was ?s")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body.contains("An update reads only what the graph stores"),
-        "{body}"
-    );
+    let why = "An update reads only what the graph stores";
+    assert!(body.contains(why), "{body}");
+    let (status, body) = post(&state, uri, kind, update("?p ex:status \"NEW\"")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A time that is named reads what was stored then.
+    for (at, stored) in [("@t:1", "OLD"), ("@t:2", "NEW")] {
+        let from = format!("FROM <payments:main{at}>");
+        let requests = [
+            ("query".to_string(), of(&from, "Ada")),
+            (format!("query/payments:main{at}"), of("", "Ada")),
+        ];
+        for (uri, query) in requests {
+            let (status, body) = post(&state, &uri, sparql, query).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert!(
+                body.contains(stored) && !body.contains("ACTIVE"),
+                "{uri}: {body}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

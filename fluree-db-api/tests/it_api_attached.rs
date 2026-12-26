@@ -8,7 +8,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use fluree_db_api::{ApiError, ApiSourceCreateConfig, Fluree, FlureeBuilder};
+use fluree_db_api::{
+    ApiError, ApiSourceCreateConfig, Fluree, FlureeBuilder, GraphPayload, GraphSel,
+};
 use fluree_db_http::{ApiMapping, Json};
 use serde_json::{json, Value};
 use wiremock::matchers::any;
@@ -1113,14 +1115,25 @@ async fn an_update_that_reads_a_live_property_is_refused() {
     let set = "DELETE { ?p ex:status ?s } INSERT { ?p ex:status \"NEW\" } WHERE";
     let before = world.fluree.ledger("shop:main").await.unwrap().t();
     for body in [
-        format!("{set} {{ ?p a ex:Payee ; ex:status ?s }}"),
-        format!("{set} {{ ?p ex:status ?s }}"),
-        format!("{set} {{ VALUES ?p {{ {one} }} OPTIONAL {{ ?p ex:status ?s }} }}"),
+        // The old value is tested, ...
+        format!("{set} {{ ?p a ex:Payee ; ex:status ?s FILTER(?s = \"STALE\") }}"),
+        format!("{set} {{ ?p a ex:Payee OPTIONAL {{ ?p ex:status ?s }} FILTER(BOUND(?s)) }}"),
+        "DELETE { ?p ex:status \"STALE\" } INSERT { ?p ex:status \"NEW\" }
+         WHERE { ?p a ex:Payee ; ex:status \"STALE\" }"
+            .to_string(),
+        // ... joined, ...
+        format!("{set} {{ ?p a ex:Payee ; ex:status ?s . ?x a ex:Payment ; ex:status ?s }}"),
+        // ... copied, ...
+        "DELETE { ?p ex:status ?s } INSERT { ?p ex:was ?s }
+         WHERE { ?p a ex:Payee ; ex:status ?s }"
+            .to_string(),
+        // ... or read without being deleted, of any subject at all too.
+        "INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee ; ex:status ?s }".to_string(),
+        "INSERT { ?p ex:flag 1 } WHERE { ?p ex:status ?s }".to_string(),
         "INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee ; ex:status \"ACTIVE\" }".to_string(),
         "INSERT { ?m ex:flag 1 } WHERE { ?p ex:prefers ?m . ?m ex:cap ?c }".to_string(),
         "INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee FILTER NOT EXISTS { ?p ex:status ?s } }"
             .to_string(),
-        format!("DELETE WHERE {{ {one} ex:status ?s }}"),
     ] {
         let error = update(body.clone()).await.err();
         let error = error.unwrap_or_else(|| panic!("{body}: not refused"));
@@ -1135,6 +1148,7 @@ async fn an_update_that_reads_a_live_property_is_refused() {
         "@context": {"ex": PAY},
         "where": {"@id": "?p", "@type": "ex:Payee", "ex:limit": "?l"},
         "delete": {"@id": "?p", "ex:limit": "?l"},
+        "insert": {"@id": "?p", "ex:was": "?l"},
     });
     let graph = world.fluree.graph("shop:main");
     let error = graph.transact().update(&where_).commit().await.err();
@@ -1197,6 +1211,186 @@ async fn an_update_that_reads_a_live_property_is_refused() {
     .await
     .unwrap();
     update(flag()).await.unwrap();
+}
+
+/// An update that matches the old value only to delete it replaces what the graph
+/// stores, however it is written. Nobody sees it until the source is turned off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_can_replace_the_value_of_a_live_property() {
+    let world = world().await;
+    let fluree = &world.fluree;
+    let context = json!({"@vocab": PAY});
+    fluree
+        .set_default_context("shop:main", &context)
+        .await
+        .unwrap();
+    // A query that names a time reads what is stored.
+    let stored = |body: String| {
+        let world = &world;
+        async move {
+            let t = world.fluree.ledger("shop:main").await.unwrap().t();
+            let query = sparql(&format!("FROM <shop:main@t:{t}>"), &body);
+            let rows = world.run(&query).await.unwrap();
+            let values = rows.iter().map(|row| {
+                let row: Value = serde_json::from_str(row).unwrap();
+                row["v"]["value"].as_str().unwrap().to_string()
+            });
+            values.collect::<Vec<_>>()
+        }
+    };
+    let of = |id: usize, property: &str| format!("SELECT ?v WHERE <{PAYEE}{id}> ex:{property} ?v");
+    let before = compare(&world, "shop:main", READS[3]).await.unwrap();
+    world.asked();
+
+    let one = |id: usize| format!("VALUES ?p {{ <{PAYEE}{id}> }}");
+    let set = "DELETE { ?p ex:status ?s } INSERT { ?p ex:status \"NEW\" } WHERE";
+    let both = "DELETE { ?p ex:status ?s ; ex:limit ?l } INSERT { ?p ex:status \"NEW\" ; ex:limit 5 } WHERE";
+    for (id, update, status, limit) in [
+        (
+            1,
+            format!("{set} {{ {} OPTIONAL {{ ?p ex:status ?s }} }}", one(1)),
+            "NEW",
+            "1",
+        ),
+        (
+            2,
+            format!("{set} {{ {} ?p ex:status ?s }}", one(2)),
+            "NEW",
+            "1",
+        ),
+        (
+            3,
+            format!(
+                "{both} {{ {} OPTIONAL {{ ?p ex:status ?s }} OPTIONAL {{ ?p ex:limit ?l }} }}",
+                one(3)
+            ),
+            "NEW",
+            "5",
+        ),
+        (
+            4,
+            format!(
+                "{both} {{ {} OPTIONAL {{ ?p ex:status ?s ; ex:limit ?l }} }}",
+                one(4)
+            ),
+            "NEW",
+            "5",
+        ),
+        (
+            6,
+            format!(
+                "{both} {{ {} OPTIONAL {{ {{ ?p ex:status ?s }} UNION {{ ?p ex:limit ?l }} }} }}",
+                one(6)
+            ),
+            "NEW",
+            "5",
+        ),
+    ] {
+        let update = format!("PREFIX ex: <{PAY}>\n{update}");
+        let graph = fluree.graph("shop:main");
+        let done = graph.transact().sparql_update(&update).commit().await;
+        done.unwrap_or_else(|e| panic!("{update}: {e}"));
+        let now = (
+            stored(of(id, "status")).await,
+            stored(of(id, "limit")).await,
+        );
+        assert_eq!(now, (vec![status.into()], vec![limit.into()]), "{update}");
+    }
+    // As an import writes it: a column that is live beside one that is not.
+    let import = json!({
+        "@context": {"ex": PAY},
+        "values": ["?s", [{"@id": format!("{PAYEE}7")}, {"@id": format!("{PAYEE}8")}]],
+        "where": [["optional", {"@id": "?s", "ex:status": "?v0"}], ["optional", {"@id": "?s", "ex:displayName": "?v1"}]],
+        "delete": [{"@id": "?s", "ex:status": "?v0"}, {"@id": "?s", "ex:displayName": "?v1"}],
+        "insert": [
+            {"@id": format!("{PAYEE}7"), "ex:status": "NEW", "ex:displayName": "seven"},
+            {"@id": format!("{PAYEE}8"), "ex:displayName": "eight"},
+        ],
+    });
+    fluree
+        .graph("shop:main")
+        .transact()
+        .update(&import)
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(stored(of(7, "status")).await, ["NEW"]);
+    assert_eq!(stored(of(7, "displayName")).await, ["seven"]);
+    assert_eq!(stored(of(8, "status")).await, [""; 0]);
+    // Cypher, which looks the old value up for itself.
+    for write in [
+        "MATCH (p:Payee {displayName: 'n9'}) SET p.status = 'NEW', p.limit = 9",
+        "MATCH (p:Payee {displayName: 'n1'}) REMOVE p.tag",
+    ] {
+        let ledger = fluree.ledger("shop:main").await.unwrap();
+        let done = fluree.transact_cypher(ledger, write).await;
+        done.unwrap_or_else(|e| panic!("{write}: {e}"));
+    }
+    assert_eq!(stored(of(9, "status")).await, ["NEW"]);
+    assert_eq!(stored(of(9, "limit")).await, ["9"]);
+    assert_eq!(stored(of(1, "tag")).await, [""; 0]);
+    // Every value of the property, whoever's.
+    let all = format!("PREFIX ex: <{PAY}> DELETE WHERE {{ ?x ex:tag ?t }}");
+    fluree
+        .graph("shop:main")
+        .transact()
+        .sparql_update(&all)
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(stored("SELECT ?v WHERE ?x ex:tag ?v".into()).await, [""; 0]);
+    assert_eq!(world.asked(), [""; 0]);
+
+    // What a query shows has not changed.
+    let live = sparql("FROM <shop:main>", READS[3]);
+    assert_eq!(world.run(&live).await.unwrap().len(), before);
+    let rows = world
+        .run(&sparql("FROM <shop:main>", READS[0]))
+        .await
+        .unwrap();
+    assert!(rows.iter().all(|row| !row.contains("NEW")), "{rows:?}");
+}
+
+/// A writer under a policy replaces what is stored as anyone does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_governed_update_replaces_what_is_stored() {
+    let world = world().await;
+    let graph = world.fluree.graph("shop:main");
+    let update = json!({
+        "@context": {"ex": PAY, "f": "https://ns.flur.ee/db#"},
+        "where": {"@id": "?p", "ex:displayName": "n1", "ex:status": "?s"},
+        "delete": {"@id": "?p", "ex:status": "?s"},
+        "insert": {"@id": "?p", "ex:status": "NEW"},
+    });
+    let rule = |id: &str, action: &str| {
+        json!({
+            "@id": format!("{PAY}{id}"), "@type": "https://ns.flur.ee/db#AccessPolicy",
+            "f:action": {"@id": format!("https://ns.flur.ee/db#{action}")}, "f:allow": true,
+        })
+    };
+    let governance = fluree_db_api::GovernanceOptions {
+        policy: Some(json!([rule("see", "view"), rule("change", "modify")])),
+        default_allow: Some(false),
+        ..Default::default()
+    };
+    let state = world.fluree.ledger("shop:main").await.unwrap();
+    let policy = fluree_db_api::build_policy_context(
+        &state.snapshot,
+        &*state.novelty,
+        Some(&state.novelty),
+        state.t(),
+        &governance,
+    );
+    let policy = policy.await.unwrap();
+    let write = graph.transact().update(&update).policy(policy);
+    write.commit().await.unwrap();
+    let t = world.fluree.ledger("shop:main").await.unwrap().t();
+    let query = format!("VALUES ?p {{ <{PAYEE}1> }} ?p ex:status ?s");
+    let rows = world
+        .run(&sparql(&format!("FROM <shop:main@t:{t}>"), &query))
+        .await;
+    let rows = rows.unwrap();
+    assert!(rows.len() == 1 && rows[0].contains("NEW"), "{rows:?}");
 }
 
 /// A write in Cypher reads as an update does.
@@ -2059,4 +2253,26 @@ async fn rules_of_another_ledger_hold_for_live_values() {
         // The rules alone show that nothing would come of it.
         assert_eq!(world.asked(), [""; 0]);
     }
+}
+
+/// What the graph stores of a live property survives an export of it, and a sync back
+/// from that export finds nothing to change.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_holds_what_is_stored_and_syncs_back_unchanged() {
+    let world = world().await;
+    let fluree = &world.fluree;
+    let mut file = Vec::new();
+    let export = fluree.export("shop:main");
+    export.write_to(&mut file).await.unwrap();
+    let file = String::from_utf8(file).unwrap();
+    assert!(file.contains("STALE") && !file.contains("CLOSED"), "{file}");
+    let t = fluree.ledger("shop:main").await.unwrap().t();
+    let handle = fluree.ledger_cached("shop:main").await.unwrap();
+    let (graph, payload) = (GraphSel::Default, GraphPayload::Rdf(&file));
+    let sync = fluree
+        .stage(&handle)
+        .sync_graph_payload(graph, payload, false);
+    sync.execute().await.unwrap();
+    assert_eq!(fluree.ledger("shop:main").await.unwrap().t(), t);
+    assert_eq!(world.asked(), [""; 0]);
 }
