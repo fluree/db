@@ -153,6 +153,16 @@ impl<'a> OnDemand<'a> {
         }
     }
 
+    fn contains_flake(&self, flake: &Flake) -> bool {
+        if self.derived.contains_flake(flake) {
+            return true;
+        }
+        let o = DerivedSet::term_hash(flake);
+        self.read(ReadKey::Ps(flake.p.clone(), flake.s.clone()))
+            .iter()
+            .any(|f| DerivedSet::term_hash(f) == o)
+    }
+
     fn contains(&self, s: &Sid, p: &Sid, o: &FlakeValue) -> bool {
         if self.derived.contains(s, p, o) {
             return true;
@@ -179,6 +189,14 @@ impl<'a> Known<'a> {
         match self {
             Known::Resident(derived) => derived.contains(s, p, o),
             Known::OnDemand(view) => view.contains(s, p, o),
+        }
+    }
+
+    /// [`Self::contains`] for a fact with any kind of object.
+    pub(crate) fn contains_flake(&self, flake: &Flake) -> bool {
+        match self {
+            Known::Resident(derived) => derived.contains_flake(flake),
+            Known::OnDemand(view) => view.contains_flake(flake),
         }
     }
 
