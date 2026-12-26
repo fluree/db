@@ -20,6 +20,10 @@ the query goes on with what it says.
 An API is not a table. It is asked about one subject at a time, so it cannot be
 listed, searched or counted. Copy its data into a ledger for that.
 
+A source can also be [attached to a graph](#attaching-a-source-to-a-graph). Queries
+of the graph then read `?payee ex:status ?status` like any other property, with no
+`GRAPH` block.
+
 ## Registering a source
 
 A source is a connection (where the API is, and how to authenticate) and one or
@@ -251,6 +255,117 @@ Set them with `--limit NAME=NUMBER`. Going over one is an error that names it.
 | `response_bytes` | 1 MiB | One response |
 | `kept_bytes` | 64 MiB | The responses one query keeps. They also count against its memory budget. |
 
+## Attaching a source to a graph
+
+An attached source supplies some of a graph's own properties. Queries need not know
+that an API is behind them:
+
+```sparql
+PREFIX ex: <https://example.org/pay#>
+SELECT ?name ?status
+FROM <payments:main>
+WHERE { ?payee a ex:Payee ; ex:displayName ?name ; ex:status ?status }
+```
+
+Attach it in the ledger's [config graph](../ledger-config/setting-groups.md#live-defaults),
+once it is registered with `--ledger`:
+
+```trig
+@prefix f: <https://ns.flur.ee/db#> .
+
+GRAPH <urn:fluree:payments:main#config> {
+  <urn:fluree:payments:main:config:ledger> a f:LedgerConfig ;
+    f:liveDefaults <urn:payments:live> .
+  <urn:payments:live> f:liveSource <urn:payments:live:payees> .
+  <urn:payments:live:payees> f:apiSource <payee-api:main> .
+}
+```
+
+Registering a source changes nothing for the queries of a ledger. Attaching it does,
+from the next query on, and `f:liveEnabled false` turns it off again.
+
+### Which values are live
+
+The mapping says which: the properties it gives a node are live for the classes in
+that node's `@type`. With `"@type": "ex:Payee"` and `"ex:status": "$.status"`, the
+status of every `ex:Payee` in the graph comes from the API. The status of an
+`ex:Payment` is still what the graph stores, though both use `ex:status`. A subject
+that is both is live.
+
+The graph has to store the class of a subject. It is how a query knows whom to ask
+about.
+
+A value the graph stores for a live property is hidden, not deleted: the API's
+answer takes its place, also when the API has none. Writes to the property work as
+before, and what they write shows again when the source is turned off. To keep
+showing the stored values of one property, list it:
+
+```trig
+<urn:payments:live:payees> f:apiSource <payee-api:main> ;
+  f:keepStored ex:displayName .
+```
+
+Several sources can be attached to a graph, as long as no two of them supply the
+same property of the same class.
+
+### Reading live values
+
+Every query language reads them, and so do [node
+selections](../query/jsonld-query.md), GraphQL and Cypher. What
+[is found first](#subjects-must-be-found-first) and [how many
+requests](#how-many-requests) are as for a `GRAPH` block: `?payee ex:status "ACTIVE"`
+alone is refused, and `?payee a ex:Payee ; ex:status "ACTIVE"` asks about every
+payee.
+
+A pattern that names no property reads what is stored. `?payee ?p ?o`, a `*`
+in a node selection, `DESCRIBE`, and a whole node in Cypher make no request, and
+leave the live properties out. Name a property to get it:
+
+```json
+{ "select": { "?payee": ["*", "ex:status"] },
+  "where": { "@id": "?payee", "@type": "ex:Payee" } }
+```
+
+These are refused, with an error that names the live property:
+
+- A query that does not narrow down to subjects first
+- A property path that repeats (`ex:partner+`), and a shortest path
+- `GRAPH ?g { … }`, where one of the graphs has a source attached
+- An `EXISTS` in `HAVING`, `ORDER BY` or a `SELECT` expression
+- The reverse of a live property in a node selection
+
+A node that comes inside the answer about another, such as a payment method, is found
+through that one: write `?payee ex:method ?m . ?m ex:limit ?limit` in one group.
+
+GraphQL offers the fields it finds in the data, and a property that has never been
+stored is not among them. Declare it with [a shape or a
+schema](../query/graphql.md).
+
+### What reads the stored values
+
+- **Updates.** A `WHERE` that reads the live property of a live subject is an error:
+  it would write what an API said for a moment. Write the new value without reading
+  the old one.
+- **SHACL validation, uniqueness, and full-text and vector indexes.** A shape that
+  requires a live property fails for a subject that does not store it.
+- **Rules**: policy rules that run a query, and Datalog.
+- **Any earlier time**, and history. An API has no past.
+
+### Whom live values are shown to
+
+Live values are under the policy of the graph, as its stored values are. Whoever may
+not see `ex:limit` does not see it live either, and a rule on some payees holds for
+what the API says of them.
+
+A source can be attached only to graphs of the ledger that it was registered with,
+and must have no model or default of its own: `--model` and `--default-allow false`
+are for sources that queries name. The same source can be attached to a graph and
+named in a `GRAPH` block, which then reads it as registered.
+
+A config that cannot be followed, such as one that names a source that was dropped,
+is an error for every query of the graph. It is not read as attaching nothing, which
+would show the hidden values.
+
 ## Who can look up what
 
 A connection often holds one credential for everybody. Without a check, a caller
@@ -336,7 +451,9 @@ does not match the mapping's `subject`.
 ## Time
 
 An API answers for now. A time on the source (`@time:`) is refused. A query that
-reads the ledger at an earlier time still gets the API's current values.
+reads the ledger at an earlier time still gets the API's current values from a
+`GRAPH` block. A source [attached to a graph](#attaching-a-source-to-a-graph) is not
+asked by such a query, which reads what the graph stored then.
 
 ## See also
 

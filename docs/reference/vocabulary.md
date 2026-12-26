@@ -380,7 +380,17 @@ These predicates define ledger-level configuration stored in the config graph. S
 | `f:datalogDefaults` | `https://ns.flur.ee/db#datalogDefaults` | Datalog rule defaults |
 | `f:transactDefaults` | `https://ns.flur.ee/db#transactDefaults` | Transaction constraint defaults |
 | `f:retentionDefaults` | `https://ns.flur.ee/db#retentionDefaults` | Value lifetime (TTL) defaults |
+| `f:liveDefaults` | `https://ns.flur.ee/db#liveDefaults` | API sources attached to a graph |
 | `f:queryDefaults` | `https://ns.flur.ee/db#queryDefaults` | Query defaults (ledger-scoped: `f:LedgerConfig` only) |
+
+### Live fields
+
+| Predicate | Full IRI | Description |
+|-----------|----------|-------------|
+| `f:liveSource` | `https://ns.flur.ee/db#liveSource` | A source to attach (node) |
+| `f:liveEnabled` | `https://ns.flur.ee/db#liveEnabled` | Whether the attached sources are used (boolean) |
+| `f:apiSource` | `https://ns.flur.ee/db#apiSource` | The API graph source, on an `f:liveSource` node (IRI) |
+| `f:keepStored` | `https://ns.flur.ee/db#keepStored` | Properties whose stored values are shown, on an `f:liveSource` node |
 
 ### Policy fields
 
