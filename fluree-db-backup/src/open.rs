@@ -4,8 +4,10 @@
 
 use fluree_db_connection::config::{ConnectionConfig, StorageConfig, StorageType};
 use fluree_db_core::FileStorage;
+use fluree_db_crypto::{EncryptionKey, MultiKeyProvider};
 use std::sync::Arc;
 
+use crate::encrypt::EncryptedStore;
 use crate::store::{ObjectStore, StorageStore, TieredStore};
 use crate::{Error, Result};
 
@@ -29,11 +31,35 @@ pub fn file_store(path: &str, access: Access) -> Arc<dyn ObjectStore> {
 }
 
 /// The store a repository location names: `s3://bucket[/prefix]`, or a
-/// folder. `endpoint` points S3 at a compatible service.
+/// folder. `endpoint` points S3 at a compatible service, and `key`, 32 bytes
+/// in base64, encrypts everything in the store.
 pub async fn location_store(
     location: &str,
     endpoint: Option<&str>,
+    key: Option<&str>,
 ) -> Result<Arc<dyn ObjectStore>> {
+    let keys = key
+        .map(|key| {
+            let key = EncryptionKey::from_base64(key, 0)?;
+            MultiKeyProvider::new(vec![key], 0)
+        })
+        .transpose()
+        .map_err(|e| Error::Unsupported(e.to_string()))?;
+    let store = bare_location(location, endpoint).await?;
+    Ok(under_keys(store, keys.map(Arc::new)))
+}
+
+fn under_keys(
+    store: Arc<dyn ObjectStore>,
+    keys: Option<Arc<MultiKeyProvider>>,
+) -> Arc<dyn ObjectStore> {
+    match keys {
+        Some(keys) => Arc::new(EncryptedStore::new(store, keys)),
+        None => store,
+    }
+}
+
+async fn bare_location(location: &str, endpoint: Option<&str>) -> Result<Arc<dyn ObjectStore>> {
     match location.strip_prefix("s3://") {
         Some(rest) => {
             let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
@@ -72,10 +98,26 @@ async fn s3_from(config: fluree_db_storage_aws::S3Config) -> Result<Arc<dyn Obje
     let sdk = fluree_db_connection::aws::get_or_init_sdk_config()
         .await
         .map_err(|e| Error::Unsupported(format!("AWS configuration: {e}")))?;
+    s3_with(sdk, config).await
+}
+
+#[cfg(feature = "aws")]
+pub(crate) async fn s3_with(
+    sdk: &aws_config::SdkConfig,
+    config: fluree_db_storage_aws::S3Config,
+) -> Result<Arc<dyn ObjectStore>> {
+    let endpoint = config.endpoint.clone();
     let storage = fluree_db_storage_aws::S3Storage::new(sdk, config)
         .await
         .map_err(|e| Error::Unsupported(format!("S3: {e}")))?;
-    Ok(Arc::new(StorageStore::new(storage)))
+    let provider = crate::s3::S3Provider {
+        storage: storage.clone(),
+        endpoint,
+    };
+    Ok(Arc::new(StorageStore::with_provider(
+        storage,
+        Arc::new(provider),
+    )))
 }
 
 #[cfg(not(feature = "aws"))]
@@ -86,29 +128,28 @@ async fn s3_store(_: &str, _: Option<&str>, _: Option<&str>) -> Result<Arc<dyn O
 }
 
 /// The store a server's connection config (JSON-LD) describes, with its
-/// commit storage routed apart when it has one.
+/// commit storage routed apart when it has one. The keys of its index
+/// storage encrypt both, as they do in the server.
 pub async fn config_store(
     config: &serde_json::Value,
     access: Access,
 ) -> Result<Arc<dyn ObjectStore>> {
     let config = ConnectionConfig::from_json_ld(config)
         .map_err(|e| Error::Unsupported(format!("connection config: {e}")))?;
+    let keys = fluree_db_api::encryption_keys(&config.index_storage)
+        .map_err(|e| Error::Unsupported(e.to_string()))?;
     let index = storage_store(&config.index_storage, access).await?;
-    match &config.commit_storage {
-        Some(commit) => Ok(Arc::new(TieredStore::new(
+    let store = match &config.commit_storage {
+        Some(commit) => Arc::new(TieredStore::new(
             storage_store(commit, access).await?,
             index,
-        ))),
-        None => Ok(index),
-    }
+        )),
+        None => index,
+    };
+    Ok(under_keys(store, keys))
 }
 
 async fn storage_store(config: &StorageConfig, access: Access) -> Result<Arc<dyn ObjectStore>> {
-    if config.aes256_key.is_some() || !config.aes256_keys.is_empty() {
-        return Err(Error::Unsupported(
-            "the store is encrypted; backups of encrypted stores are not supported yet".to_string(),
-        ));
-    }
     match &config.storage_type {
         StorageType::File => {
             let path = config.path.as_deref().ok_or_else(|| {

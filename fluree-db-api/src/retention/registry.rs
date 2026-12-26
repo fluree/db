@@ -568,7 +568,7 @@ pub(crate) async fn resolve(
 /// lists as chunks, those equal to what `current`, the record it replaces,
 /// names named again. Only that record's names are reused: it is the one the
 /// write's compare-and-set expects, so its chunks are not yet swept.
-async fn store(
+pub(crate) async fn store(
     registration: &mut Registration,
     current: Option<&Registration>,
     objects: Option<Objects<'_>>,

@@ -9,7 +9,9 @@ use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::ir::Expression;
 use fluree_db_core::FlakeValue;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use regex::NoExpand;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::helpers::{build_regex_with_flags, check_arity};
@@ -525,6 +527,53 @@ pub fn eval_str_after<R: RowAccess>(
     }
 }
 
+/// Translate an XPath `fn:replace` replacement string (SPARQL 1.1 §17.4.3.15)
+/// into the `regex` crate's expansion syntax.
+///
+/// `$N` is group N, `\$` a literal `$` and `\\` a literal backslash. A
+/// multi-digit `$N` above `groups` gives up trailing digits as literals.
+/// `${name}` keeps its `regex` meaning, any other `$` is a literal, and the
+/// rest is passed through unchanged.
+fn xpath_replacement(replacement: &str, groups: usize) -> Cow<'_, str> {
+    if !replacement.contains(['$', '\\']) {
+        return Cow::Borrowed(replacement);
+    }
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next_if(|&n| n == '$' || n == '\\') {
+                Some('$') => out.push_str("$$"),
+                _ => out.push('\\'),
+            },
+            // `$$` is already a literal `$` for `regex`; keep the pair whole.
+            '$' if chars.next_if_eq(&'$').is_some() => out.push_str("$$"),
+            '$' => {
+                let Some(first) = chars.next_if(char::is_ascii_digit) else {
+                    // Only `${name}` keeps its `regex` meaning. Any other `$` is
+                    // text, so it can't name a group that isn't there.
+                    let named = chars.peek() == Some(&'{');
+                    out.push_str(if named { "$" } else { "$$" });
+                    continue;
+                };
+                let mut group = first.to_digit(10).unwrap_or_default() as usize;
+                while let Some(digit) = chars.peek().and_then(|d| d.to_digit(10)) {
+                    let longer = group.saturating_mul(10).saturating_add(digit as usize);
+                    if longer > groups {
+                        break;
+                    }
+                    group = longer;
+                    chars.next();
+                }
+                // Braced, so a following letter or `_` is not read as a name.
+                out.push_str(&format!("${{{group}}}"));
+            }
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
 pub fn eval_replace<R: RowAccess>(
     args: &[Expression],
     row: &R,
@@ -563,7 +612,12 @@ pub fn eval_replace<R: RowAccess>(
             if let Some(ctx) = ctx {
                 ctx.tracker.consume_fuel(1)?;
             }
-            let replaced = re.replace_all(s, r).into_owned();
+            let replaced = if flags.contains('q') {
+                re.replace_all(s, NoExpand(r))
+            } else {
+                let replacement = xpath_replacement(r, re.captures_len() - 1);
+                re.replace_all(s, replacement.as_ref())
+            };
             Ok(Some(string_with_lang(&replaced, lang)))
         }
         _ => Ok(None),
@@ -661,6 +715,13 @@ pub fn eval_substr<R: RowAccess>(
     Ok(Some(string_with_lang(&result, lang)))
 }
 
+/// `fn:encode-for-uri` escapes everything but the RFC 3986 unreserved characters.
+const ENCODE_FOR_URI_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 pub fn eval_encode_for_uri<R: RowAccess>(
     args: &[Expression],
     row: &R,
@@ -670,7 +731,7 @@ pub fn eval_encode_for_uri<R: RowAccess>(
     match args[0].eval_to_comparable(row, ctx)? {
         Some(v) => match v.as_str() {
             Some(s) => Ok(Some(ComparableValue::String(Arc::from(
-                utf8_percent_encode(s, NON_ALPHANUMERIC).to_string(),
+                utf8_percent_encode(s, ENCODE_FOR_URI_SET).to_string(),
             )))),
             None => Err(QueryError::InvalidFilter(
                 "ENCODE_FOR_URI requires a string argument".to_string(),
@@ -977,6 +1038,26 @@ mod tests {
         assert_eq!(result, Some(ComparableValue::Bool(true)));
     }
 
+    #[test]
+    fn test_encode_for_uri_keeps_unreserved_characters() {
+        let batch = make_string_batch();
+        let row = batch.row_view(0).unwrap();
+        let result = eval_encode_for_uri::<_>(
+            &[Expression::Const(FlakeValue::String(
+                "aZ09-_.~ /?#%é".to_string(),
+            ))],
+            &row,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            Some(ComparableValue::String(Arc::from(
+                "aZ09-_.~%20%2F%3F%23%25%C3%A9"
+            )))
+        );
+    }
+
     // STRBEFORE / STRAFTER — SPARQL 1.1 §17.4.3.7/8 datatyping rules.
 
     fn lang_batch(value: &str, lang: &str) -> Batch {
@@ -1180,6 +1261,34 @@ mod tests {
         .unwrap();
         // REPLACE preserves the input's language tag (§17.4.3.6).
         assert_eq!(r, Some(string_with_lang("f0bar", Some(Arc::from("en")))));
+    }
+
+    #[test]
+    fn test_replace_uses_xpath_replacement_syntax() {
+        let batch = lang_batch("foobar", "en");
+        let row = batch.row_view(0).unwrap();
+        let replace = |input: &str, pattern: &str, replacement: &str, flags: &str| {
+            let args = [
+                s_const(input),
+                s_const(pattern),
+                s_const(replacement),
+                s_const(flags),
+            ];
+            let out = eval_replace::<_>(&args, &row, None).unwrap().unwrap();
+            out.as_str().unwrap().to_string()
+        };
+        let date = "([0-9]+)-([0-9]+)";
+        assert_eq!(replace("2026-12", date, "$2_$1", ""), "12_2026");
+        assert_eq!(replace("2026-12", date, "$1x", ""), "2026x");
+        assert_eq!(replace("ab", "(a)", "$10", ""), "a0b");
+        assert_eq!(replace("ab", "a", "$0$0", ""), "aab");
+        assert_eq!(replace("ab", "a", r"\$", ""), "$b");
+        assert_eq!(replace("ab", "(a)", r"\$1", ""), "$1b");
+        assert_eq!(replace("ab", "(a)", r"\\$1", ""), r"\ab");
+        assert_eq!(replace("ab", "a", "$cost", ""), "$costb");
+        assert_eq!(replace("ab", "(a)", r"$\$1", ""), "$$1b");
+        assert_eq!(replace("ab", "(a)", "${1}x", ""), "axb");
+        assert_eq!(replace("ab", "a", r"$1\$", "q"), r"$1\$b");
     }
 
     #[test]

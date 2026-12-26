@@ -51,6 +51,10 @@ pub const RESTORE_MARKER_KEY: &str = "@backup/restore.json";
 pub struct RestoreMarker {
     pub operation: String,
     pub checkpoint: String,
+    /// Names the store, from when the restore first found it empty. What a
+    /// restore copied is recorded under it, so records of another store, or
+    /// of this one before it was emptied, are never taken for it.
+    pub store: String,
 }
 
 /// The restore store route's answer.

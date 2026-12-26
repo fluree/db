@@ -191,6 +191,48 @@ const LINE_MAP: &str = r#"
         ] .
 "#;
 
+/// One keyed table split over two maps on one subject template: a line's number
+/// and quantity in the first, its order in the second.
+const SPLIT_LINE_MAPS: &str = r#"
+    <http://example.org/mapping#LineA>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.order_lines" ; f:key ( "line_id" ) ] ;
+        rr:subjectMap [ rr:template "http://example.org/line/{line_id}" ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:lineNo ;
+            rr:objectMap [ rr:column "line_id" ; rr:datatype xsd:integer ]
+        ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:qty ;
+            rr:objectMap [ rr:column "amount" ; rr:datatype xsd:integer ]
+        ] .
+
+    <http://example.org/mapping#LineB>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.order_lines" ; f:key ( "line_id" ) ] ;
+        rr:subjectMap [ rr:template "http://example.org/line/{line_id}" ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:extra ;
+            rr:objectMap [ rr:column "order_id" ; rr:datatype xsd:integer ]
+        ] .
+"#;
+
+/// A class whole in one map, beside the split lines: both mint `ex:lineNo`,
+/// and they never share a subject.
+const WHOLE_LINE_MAP: &str = r#"
+    <http://example.org/mapping#Whole>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.order_lines" ; f:key ( "line_id" ) ] ;
+        rr:subjectMap [
+            rr:template "http://example.org/whole/{line_id}" ;
+            rr:class ex:Whole
+        ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:lineNo ;
+            rr:objectMap [ rr:column "line_id" ; rr:datatype xsd:integer ]
+        ] .
+"#;
+
 /// The two regional tables, each keyed by `id`, minting one customer
 /// template: each map mints a subject from one row, but customer 7 is minted
 /// by a row of each.
@@ -375,6 +417,13 @@ const LINES_KEYED: Source = Source {
     native: "sets-lines-native:main",
     maps: &[LINE_MAP],
 };
+/// The order lines, one subject split over two keyed maps, and a class of
+/// lines beside them that one map holds whole.
+const SPLIT_LINES: Source = Source {
+    alias: "sets-split-lines",
+    native: "sets-split-lines-native:main",
+    maps: &[SPLIT_LINE_MAPS, WHOLE_LINE_MAP],
+};
 /// The current table alone, no key declared: its Iceberg identifier field
 /// is the key.
 const IDENT: Source = Source {
@@ -486,6 +535,21 @@ impl Source {
                     "amount",
                     format!("integer:{amount}"),
                 );
+            }
+        }
+        if has(SPLIT_LINE_MAPS) {
+            for (lid, oid, amount) in LINES {
+                let line = ex(&format!("line/{lid}"));
+                add(line.clone(), "lineNo", format!("integer:{lid}"));
+                add(line.clone(), "qty", format!("integer:{amount}"));
+                add(line, "extra", format!("integer:{oid}"));
+            }
+        }
+        if has(WHOLE_LINE_MAP) {
+            for (lid, ..) in LINES {
+                let whole = ex(&format!("whole/{lid}"));
+                add(whole.clone(), "@type", iri(ex("Whole")));
+                add(whole, "lineNo", format!("integer:{lid}"));
             }
         }
         if has(KEYED_MAPS) {
@@ -2016,4 +2080,66 @@ async fn registration_names_each_map_its_queries_deduplicate() {
             .contains("its known keys are (customer_id, valid_from)"),
         "{keyless:?}"
     );
+}
+
+/// A constant beside a wildcard on one subject, over maps that split the
+/// subject's triples between them.
+fn split_line_cases() -> Vec<Case> {
+    let c = |name, constants: &str, twin: Value| {
+        let mut node = twin;
+        node["@id"] = json!("?s");
+        node["?k"] = json!("?v");
+        case(
+            name,
+            &format!("SELECT ?s ?k ?v FROM <{{from}}> WHERE {{ ?s {constants} ; ?k ?v }}"),
+            select(&["s", "k", "v"], node),
+            &["s", "k", "v"],
+        )
+    };
+    vec![
+        c(
+            "a constant of the first map",
+            "ex:qty 50",
+            json!({ ex("qty"): 50 }),
+        )
+        .rows(3),
+        c(
+            "a constant of the second map",
+            "ex:extra 43",
+            json!({ ex("extra"): 43 }),
+        )
+        .rows(3),
+        c(
+            "a constant two subjects hold",
+            "ex:lineNo 3",
+            json!({ ex("lineNo"): 3 }),
+        )
+        .rows(5),
+        c(
+            "a constant from each map",
+            "ex:lineNo 3 ; ex:extra 43",
+            json!({ ex("lineNo"): 3, ex("extra"): 43 }),
+        )
+        .rows(3),
+        // The class is whole in one map, so its scan alone answers.
+        c(
+            "a class one map holds whole",
+            "a ex:Whole ; ex:lineNo 3",
+            json!({ "@type": ex("Whole"), ex("lineNo"): 3 }),
+        )
+        .rows(2)
+        .scans(1, 1),
+    ]
+}
+
+/// A constant folds onto a wildcard's scan only where no map the wildcard
+/// reads would lose a subject's triples by it.
+#[tokio::test]
+async fn a_constant_beside_a_wildcard_keeps_every_map_of_the_subject() {
+    let _serial = SERIAL.lock().await;
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree, &[&SPLIT_LINES]).await;
+    let failures = check(&fluree, &split_line_cases(), &SPLIT_LINES).await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

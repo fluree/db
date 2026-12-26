@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{ApiError, Result};
 
-const DIR: &str = "@retention/erasure";
+pub(crate) const DIR: &str = "@retention/erasure";
 
 /// Map objects a publish finds before it replaces them with their union.
 const COMPACT_AT: usize = 64;
@@ -93,6 +93,12 @@ impl ErasedCommit {
         self.digest_of(self.steps.len())
     }
 
+    /// Whether neither chain continues the other.
+    pub(crate) fn diverges_from(&self, other: &ErasedCommit) -> bool {
+        let shared = self.steps.len().min(other.steps.len());
+        self.steps[..shared] != other.steps[..shared]
+    }
+
     /// The digest of its first `steps` steps: the chain's, when it had them.
     pub(crate) fn digest_of(&self, steps: usize) -> String {
         let canonical = serde_json::to_vec(&(&self.commit, &self.ledger_id, &self.steps[..steps]))
@@ -111,13 +117,59 @@ pub(crate) enum Artifact {
 }
 
 impl Artifact {
-    fn path(self, hex: &str) -> String {
+    pub(crate) fn path(self, hex: &str) -> String {
         match self {
             Artifact::Replacement => format!("replacement/{hex}.fcr"),
             Artifact::Proof => format!("proof/{hex}.receipt"),
             Artifact::Control => format!("control/{hex}.fcv2"),
         }
     }
+}
+
+pub(crate) fn manifest_path(hash: &str) -> String {
+    format!("manifest/{hash}.json")
+}
+
+pub(crate) fn authorization_path(request_id: &str) -> String {
+    format!("authorization/{request_id}.json")
+}
+
+/// `replacement`, once `receipts` verify it as `erased`'s, bound to the
+/// original and its slots.
+pub(crate) async fn verify_chain(
+    verifier: Arc<Verifier>,
+    erased: &ErasedCommit,
+    replacement: Vec<u8>,
+    receipts: Vec<Vec<u8>>,
+    signatures: Vec<fluree_db_erasure::Signatures>,
+) -> Result<Arc<[u8]>> {
+    let original: ContentId = erased
+        .commit
+        .parse()
+        .map_err(|_| ApiError::internal("erasure of an unparsable commit id"))?;
+    let authorized: Vec<Vec<u32>> = erased.steps.iter().map(|s| s.slots.clone()).collect();
+    let ledger_id = erased.ledger_id.clone();
+    tokio::task::spawn_blocking(move || {
+        verifier
+            .verify_chain(
+                &receipts,
+                &replacement,
+                &original.to_bytes(),
+                &ledger_id,
+                &authorized,
+                &signatures,
+            )
+            .map(|_| replacement)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("proof verification task: {e}")))?
+    .map(Into::into)
+    .map_err(|e| {
+        ApiError::internal(format!(
+            "the erasure of {} does not verify: {e}",
+            erased.commit
+        ))
+    })
 }
 
 struct Entry {
@@ -213,12 +265,11 @@ fn txn_digest(address: &str) -> Option<&str> {
 /// What `incoming` makes of the erasure held for its commit: the longer of
 /// the two chains, with the addresses either names it replaced at; `None`
 /// when it changes nothing, or diverges from the held chain.
-fn merged(held: Option<&ErasedCommit>, incoming: ErasedCommit) -> Option<ErasedCommit> {
+pub(crate) fn merged(held: Option<&ErasedCommit>, incoming: ErasedCommit) -> Option<ErasedCommit> {
     let Some(current) = held else {
         return Some(incoming);
     };
-    let shared = current.steps.len().min(incoming.steps.len());
-    if current.steps[..shared] != incoming.steps[..shared] {
+    if current.diverges_from(&incoming) {
         tracing::warn!(commit = %incoming.commit, "divergent erasures; keeping the first");
         return None;
     }
@@ -699,33 +750,14 @@ impl ErasureIndex {
         for step in &erased.steps {
             receipts.push(self.artifact(Artifact::Proof, &step.proof).await?);
         }
-        let original: ContentId = erased
-            .commit
-            .parse()
-            .map_err(|_| ApiError::internal("erasure of an unparsable commit id"))?;
-        let authorized: Vec<Vec<u32>> = erased.steps.iter().map(|s| s.slots.clone()).collect();
-        let verifier = self.verifier.clone();
-        let ledger_id = erased.ledger_id.clone();
-        let checked = replacement.clone();
-        tokio::task::spawn_blocking(move || {
-            verifier.verify_chain(
-                &receipts,
-                &checked,
-                &original.to_bytes(),
-                &ledger_id,
-                &authorized,
-                &signatures,
-            )
-        })
+        verify_chain(
+            self.verifier.clone(),
+            erased,
+            replacement,
+            receipts,
+            signatures,
+        )
         .await
-        .map_err(|e| ApiError::internal(format!("proof verification task: {e}")))?
-        .map_err(|e| {
-            ApiError::internal(format!(
-                "the erasure of {} does not verify: {e}",
-                erased.commit
-            ))
-        })?;
-        Ok(replacement.into())
     }
 
     /// How each of `steps` was authorized to handle the original's
@@ -886,7 +918,7 @@ impl ErasureIndex {
     }
 
     fn authorization_address(&self, request_id: &str) -> String {
-        self.address(&format!("authorization/{request_id}.json"))
+        self.address(&authorization_path(request_id))
     }
 
     /// Record an activation of received erasures, before the first ledger
@@ -962,7 +994,7 @@ impl ErasureIndex {
         let bytes = serde_json::to_vec(erased).map_err(|e| ApiError::internal(e.to_string()))?;
         let hash = sha256_hex(&bytes);
         self.storage
-            .write_bytes(&self.address(&format!("manifest/{hash}.json")), &bytes)
+            .write_bytes(&self.address(&manifest_path(&hash)), &bytes)
             .await?;
         Ok(hash)
     }
@@ -971,7 +1003,7 @@ impl ErasureIndex {
     pub(crate) async fn manifest(&self, hash: &str) -> Result<Vec<ErasedCommit>> {
         let bytes = self
             .storage
-            .read_bytes(&self.address(&format!("manifest/{hash}.json")))
+            .read_bytes(&self.address(&manifest_path(hash)))
             .await?;
         if sha256_hex(&bytes) != hash {
             return Err(ApiError::internal(format!(

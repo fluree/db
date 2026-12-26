@@ -9,9 +9,9 @@ use super::super::state_machine::{
 use super::super::{NodeId, TypeConfig};
 use super::{
     checkpoint_digest, NameServiceCheckpoint, RestoreAbort, RestoreMarker, RestoreQuery,
-    RestoreStore, Restored, UnreadableCheckpoint, CHECKPOINT_FORMAT, CHECKPOINT_PATH,
-    MAX_OPERATION_BYTES, PART_BYTES, RESTORE_ABORT_PATH, RESTORE_MARKER_KEY,
-    RESTORE_MAX_BODY_BYTES, RESTORE_PATH, RESTORE_STORE_PATH,
+    RestoreStore, Restored, UnreadableCheckpoint, CHECKPOINT_PATH, MAX_OPERATION_BYTES, PART_BYTES,
+    RESTORE_ABORT_PATH, RESTORE_MARKER_KEY, RESTORE_MAX_BODY_BYTES, RESTORE_PATH,
+    RESTORE_STORE_PATH,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -67,14 +67,14 @@ pub async fn capture(state: &SharedState) -> Result<NameServiceCheckpoint, Captu
         (guard.clone(), applied)
     };
     let applied = applied.ok_or(CaptureError::NothingApplied)?;
-    Ok(NameServiceCheckpoint {
-        format: CHECKPOINT_FORMAT,
-        source: CheckpointSource {
-            term: applied.term,
-            index: applied.index,
-        },
-        data: CheckpointData::capture(captured)?,
-    })
+    let source = CheckpointSource {
+        term: applied.term,
+        index: applied.index,
+    };
+    Ok(NameServiceCheckpoint::new(
+        source,
+        CheckpointData::capture(captured)?,
+    ))
 }
 
 /// Install the checkpoint file `file` into the group `raft` leads, as
@@ -333,11 +333,10 @@ mod tests {
     use std::sync::Arc;
 
     fn checkpoint() -> NameServiceCheckpoint {
-        NameServiceCheckpoint {
-            format: CHECKPOINT_FORMAT,
-            source: CheckpointSource { term: 2, index: 31 },
-            data: CheckpointData::capture(checkpoint_fixture()).unwrap(),
-        }
+        NameServiceCheckpoint::new(
+            CheckpointSource { term: 2, index: 31 },
+            CheckpointData::capture(checkpoint_fixture()).unwrap(),
+        )
     }
 
     #[test]
@@ -359,10 +358,10 @@ mod tests {
 
     #[test]
     fn an_unknown_format_is_refused_before_anything_else_is_read() {
-        let unknown = br#"{"format": 2, "something": "else"}"#;
+        let unknown = br#"{"format": 3, "something": "else"}"#;
         assert_eq!(
             NameServiceCheckpoint::from_json(unknown),
-            Err(UnreadableCheckpoint::UnsupportedFormat(2))
+            Err(UnreadableCheckpoint::UnsupportedFormat(3))
         );
         assert!(matches!(
             NameServiceCheckpoint::from_json(br#"{"format": 1}"#),

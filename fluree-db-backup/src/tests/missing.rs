@@ -2,8 +2,23 @@
 
 use super::*;
 use fluree_db_api::{CommitOpts, TxnOpts};
+use fluree_db_consensus::raft::state_machine::Activation;
 use futures::stream::{self, StreamExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Insert as [`insert`] does, and have the commit keep its transaction.
+async fn insert_kept(fluree: &Fluree, ledger_id: &str, id: &str) {
+    fluree
+        .insert_with_opts(
+            fluree.ledger(ledger_id).await.unwrap(),
+            &json!({"@context": ctx(), "@id": format!("ex:{id}"), "ex:name": id}),
+            TxnOpts::default().store_raw_txn(true),
+            CommitOpts::default(),
+            &fluree.default_index_config(),
+        )
+        .await
+        .unwrap();
+}
 
 /// The live keys of the transactions stored under `dir`.
 async fn transactions(dir: &Path) -> Vec<String> {
@@ -23,16 +38,7 @@ async fn with_transactions(dir: &Path) -> Fluree {
         ("bk:dev", "t3"),
         ("bk:dev", "t4"),
     ] {
-        fluree
-            .insert_with_opts(
-                fluree.ledger(ledger_id).await.unwrap(),
-                &json!({"@context": ctx(), "@id": format!("ex:{id}"), "ex:name": id}),
-                TxnOpts::default().store_raw_txn(true),
-                CommitOpts::default(),
-                &fluree.default_index_config(),
-            )
-            .await
-            .unwrap();
+        insert_kept(&fluree, ledger_id, id).await;
     }
     assert_eq!(transactions(dir).await.len(), 5);
     fluree
@@ -123,7 +129,7 @@ async fn a_transaction_the_repository_lost_stops_a_restore() {
     let repo = new_repo(memory()).await;
     run_backup(live, &repo, &cluster, &options()).await.unwrap();
 
-    let lost = format!("objects/plain/{}", stored[1]);
+    let lost = format!("{}{}", crate::repo::OBJECTS, stored[1]);
     repo.store().delete(&lost).await.unwrap();
     let target_dir = tempfile::tempdir().unwrap();
     let target = file_store(target_dir.path());
@@ -155,6 +161,32 @@ async fn a_transaction_gone_with_its_branch_is_not_listed() {
     assert_eq!(repo.state().await.unwrap().missing_transactions, None);
 }
 
+/// The purge of an erasure takes transactions from the store too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_gone_as_an_erasure_was_made_is_not_listed_at_once() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let live = file_store(live_dir.path());
+    let fluree = with_transactions(live_dir.path()).await;
+    let stored = transactions(live_dir.path()).await;
+    live.delete(&stored[0]).await.unwrap();
+    let before = checkpoint(live_dir.path(), &fluree, 10).await;
+    let mut erasing = NameServiceCheckpoint::from_json(&before).unwrap();
+    let activation = Activation {
+        manifest: "a".repeat(64),
+        holders: Vec::new(),
+        log_index: 1,
+        applied_at_millis: 0,
+    };
+    let erasure = erasing.data.erasure.get_or_insert_default();
+    erasure.activations = vec![(1, activation)];
+    let after = checkpoint(live_dir.path(), &fluree, 11).await;
+    let cluster = FakeCluster::with([before, erasing.to_json(), after]);
+    let repo = new_repo(memory()).await;
+    let report = run_backup(live, &repo, &cluster, &options()).await.unwrap();
+    assert_eq!(report.recaptures, 1);
+    assert_eq!(report.missing_transactions.len(), 1);
+}
+
 /// Fails every write to the repository after a number of them, whatever it
 /// is of.
 #[derive(Debug)]
@@ -166,10 +198,7 @@ struct Cut {
 impl Cut {
     fn spend(&self, key: &str) -> crate::store::StoreResult<()> {
         match self.left.lock().unwrap().as_mut() {
-            Some(0) => Err(crate::store::StoreError {
-                key: key.to_string(),
-                message: "the repository went away".to_string(),
-            }),
+            Some(0) => Err(gone_away(key)),
             Some(left) => {
                 *left -= 1;
                 Ok(())
@@ -217,7 +246,7 @@ impl ObjectStore for Cut {
 /// again, and restore. Returns how many writes the first run made.
 async fn stopped_after(live: Arc<dyn ObjectStore>, file: Vec<u8>, writes: usize) -> usize {
     let options = BackupOptions {
-        segment_commits: 1,
+        segment: 1,
         ..options()
     };
     let store = Arc::new(Cut {
@@ -328,4 +357,67 @@ async fn a_store_that_keeps_changing_its_answer_does_not_hold_a_backup() {
         matches!(ended, Ok(Err(Error::NoConsistentCheckpoint { .. }))),
         "{ended:?}"
     );
+}
+
+/// As a ledger pushed from a clone made without transactions is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_history_without_transactions_is_still_read_from_a_listing() {
+    const COMMITS: u64 = 60;
+    let live_dir = tempfile::tempdir().unwrap();
+    let live = file_store(live_dir.path());
+    let fluree = open(live_dir.path()).await;
+    fluree.create_ledger(LEDGER).await.unwrap();
+    for i in 0..COMMITS {
+        insert_kept(&fluree, "bk:main", &format!("t{i}")).await;
+    }
+    for key in transactions(live_dir.path()).await {
+        live.delete(&key).await.unwrap();
+    }
+    let file = checkpoint_of(live_dir.path(), &fluree, 10, &["main"]).await;
+    let repo = new_repo(memory()).await;
+    let cluster = FakeCluster::with([file]);
+    let report = run_backup(live, &repo, &cluster, &options()).await.unwrap();
+    assert_eq!(report.missing_transactions.len() as u64, COMMITS);
+    // Once to find what is missing, and once to write the commits.
+    assert_eq!(report.copied.commits_read, 2 * COMMITS);
+    let target = tempfile::tempdir().unwrap();
+    let target = file_store(target.path());
+    let restored = run_restore(&repo, target, &cluster, &RestoreOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(restored.missing_transactions, report.missing_transactions);
+    assert_eq!(restored.copied.commits_read, COMMITS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_keeps_the_list_in_use_and_no_other() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let live = file_store(live_dir.path());
+    let fluree = with_transactions(live_dir.path()).await;
+    let repo = Repository::init(memory(), Policy { keep_days: Some(0) })
+        .await
+        .unwrap();
+    let cluster = FakeCluster::default();
+    let backup = BackupOptions::default();
+    // Each run finds one more missing, and replaces the list. The first
+    // checkpoint has expired by the last.
+    let mut collected = 0;
+    for index in 10..13 {
+        let before = transactions(live_dir.path()).await;
+        insert_kept(&fluree, "bk:main", &format!("late{index}")).await;
+        let mut new = transactions(live_dir.path()).await;
+        new.retain(|key| !before.contains(key));
+        live.delete(&new[0]).await.unwrap();
+        cluster.set(checkpoint(live_dir.path(), &fluree, index).await);
+        let report = run_backup(Arc::clone(&live), &repo, &cluster, &backup)
+            .await
+            .unwrap();
+        assert_eq!(report.missing_transactions.len() as u64, index - 9);
+        collected += usize::from(report.collected.is_some());
+    }
+    assert!(collected > 0);
+    let list = repo.state().await.unwrap().missing_transactions.unwrap();
+    let kept = repo.store().list("missing/").await.unwrap();
+    assert_eq!(kept, [format!("missing/{list}.json")]);
+    assert_restores(&repo, live_dir.path(), &fluree).await;
 }

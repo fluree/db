@@ -5,6 +5,7 @@
 //! `name:branch@instance`, so a dropped ledger and a live ledger of the same
 //! name stay apart.
 
+use fluree_db_api::retention::erasure::{ErasedCommit, ErasureJob};
 use fluree_db_consensus::raft::state_machine::RefKey;
 use fluree_db_consensus::raft::state_machine::{CanonicalValue, NameServiceCheckpoint, RefEntry};
 use fluree_db_core::reasoning_index::{HeadPointer, ReasoningIndexes};
@@ -12,25 +13,54 @@ use fluree_db_core::{ContentId, ContentKind, LedgerId, StorageNamespace, Storage
 use fluree_db_nameservice::{
     ConfigValue, DroppedLedger, GraphSourceRecord, GraphSourceType, NameBinding, NsRecord,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
+use crate::repo::Coverage;
 use crate::{Error, Result};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Plan {
     pub branches: Vec<BranchPlan>,
     pub graph_sources: Vec<GraphSourcePlan>,
     /// Objects the checkpoint names that a backup does not copy.
     pub not_copied: Vec<String>,
+    /// The manifests of the erasure activations the group had applied, by
+    /// hash.
+    pub activations: Vec<String>,
+    /// Every erasure request the checkpoint knows, and whether the
+    /// deployment had purged what it removed from the shared storage.
+    pub erasures: HashMap<String, bool>,
 }
 
 impl Plan {
-    /// Every branch's head commit, with the branch's key.
-    pub fn heads(&self) -> Vec<(ContentId, String)> {
-        let heads = self.branches.iter();
-        heads
-            .filter_map(|b| Some((b.commit.clone()?, b.key.clone())))
-            .collect()
+    /// Whether every request that erased part of `chain` was purged.
+    pub fn purged(&self, chain: &ErasedCommit) -> bool {
+        chain
+            .steps
+            .iter()
+            .all(|step| self.erasures.get(&step.request_id) == Some(&true))
+    }
+
+    /// Take the requests in `purged`, which a checkpoint before this one or
+    /// the run that took this one saw purged, to be purged here too. The
+    /// record of a request goes with the branch it was made on, and what it
+    /// removed from the other branches stays gone.
+    pub fn recall(&mut self, purged: &[String]) {
+        for request in purged {
+            self.erasures.entry(request.clone()).or_insert(true);
+        }
+    }
+
+    /// Whether the deployment has yet to purge some of `chain`. It never
+    /// does for a request it has no job of, as when the branch the request
+    /// was made on is gone.
+    pub fn purging(&self, chain: &ErasedCommit) -> bool {
+        chain
+            .steps
+            .iter()
+            .any(|step| self.erasures.get(&step.request_id) == Some(&false))
     }
 }
 
@@ -58,11 +88,13 @@ pub(crate) struct BranchPlan {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RetentionRoots {
+    /// The registration, as the branch's configuration record holds it.
+    pub stored: Arc<serde_json::Value>,
     /// Registration chunks, by the SHA-256 of their bytes.
     pub chunks: Vec<String>,
     pub schedule: Option<ContentId>,
-    /// Keys the removal journal's checkpoint objects.
-    pub lineage: Option<ContentId>,
+    /// It has erasure requests that are not published yet.
+    pub proving: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +104,66 @@ pub(crate) struct GraphSourcePlan {
     pub namespace: StorageNamespace,
     /// Its mapping documents, stored by content id in its folder.
     pub mappings: Vec<ContentId>,
+}
+
+/// Names what [`BranchPlan::fingerprint`] stands for having copied. Raised
+/// when a release copies more of a branch than the one before it, so that
+/// it does not take a branch an older release backed up as complete.
+const COPIED: u32 = 1;
+
+impl BranchPlan {
+    /// A digest of everything the checkpoint names for the branch. Two
+    /// checkpoints that give a branch the same one reach the same objects
+    /// of it.
+    pub fn fingerprint(&self) -> String {
+        let named = serde_json::json!({
+            "copied": COPIED,
+            "key": self.key,
+            "chain": self
+                .chain
+                .iter()
+                .map(|ns| (ns.root().to_string(), ns.branch_prefix().to_string()))
+                .collect::<Vec<_>>(),
+            "commit": self.commit.as_ref().map(ToString::to_string),
+            "index": self.index.as_ref().map(|(id, _)| id.to_string()),
+            "configs": self.configs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "retention": self.retention.as_ref().map(|r| {
+                (&r.chunks, r.schedule.as_ref().map(ToString::to_string))
+            }),
+            "reasoning": self.reasoning,
+        });
+        hex::encode(Sha256::digest(named.to_string().as_bytes()))
+    }
+
+    /// Whether `coverage` has every index the checkpoint names for the
+    /// branch.
+    pub fn covered_by(&self, coverage: &Coverage) -> bool {
+        (self.index.is_none() || coverage.index)
+            && self
+                .reasoning
+                .iter()
+                .all(|(id, _)| coverage.reasoning.contains(id))
+    }
+}
+
+/// `branches` by the ledger they belong to, a branch after those it came
+/// from. Branches of one ledger share objects (a fork starts with its
+/// parent's index), so a copy takes them in turn.
+pub(crate) fn by_ledger<'b>(
+    branches: impl IntoIterator<Item = &'b BranchPlan>,
+) -> Vec<Vec<&'b BranchPlan>> {
+    let mut ledgers: BTreeMap<String, Vec<&BranchPlan>> = BTreeMap::new();
+    for branch in branches {
+        ledgers
+            .entry(branch.chain[0].root().to_string())
+            .or_default()
+            .push(branch);
+    }
+    let mut ledgers: Vec<_> = ledgers.into_values().collect();
+    for branches in &mut ledgers {
+        branches.sort_by_key(|branch| branch.chain.len());
+    }
+    ledgers
 }
 
 /// The longest branch ancestry a plan follows; only a corrupt record
@@ -204,10 +296,25 @@ pub(crate) fn plan(checkpoint: &NameServiceCheckpoint) -> Result<Plan> {
         });
     }
 
+    let mut erasures = HashMap::new();
+    for roots in branches.iter().filter_map(|b| b.retention.as_ref()) {
+        for job in erasure_jobs(&roots.stored)? {
+            let purged = job.storage_purged();
+            let known = erasures.entry(job.request_id).or_insert(purged);
+            *known &= purged;
+        }
+    }
+    let activations = data.erasure.iter().flat_map(|e| &e.activations);
+    let mut activations: Vec<String> = activations.map(|(_, a)| a.manifest.clone()).collect();
+    activations.sort();
+    activations.dedup();
+
     Ok(Plan {
         branches,
         graph_sources,
         not_copied,
+        activations,
+        erasures,
     })
 }
 
@@ -253,8 +360,14 @@ fn retention_roots(stored: &serde_json::Value) -> Result<RetentionRoots> {
             .into_iter()
             .collect(),
         schedule: cid("schedule")?,
-        lineage: cid("lineage")?,
+        proving: erasure_jobs(stored)?.iter().any(ErasureJob::pending),
+        stored: Arc::new(stored.clone()),
     })
+}
+
+fn erasure_jobs(stored: &serde_json::Value) -> Result<Vec<ErasureJob>> {
+    fluree_db_api::retention::detached::jobs(stored)
+        .map_err(|e| Error::Unsupported(format!("checkpoint: {e}")))
 }
 
 fn published_heads(indexes: &ReasoningIndexes) -> Vec<(String, HeadPointer)> {

@@ -617,7 +617,7 @@ async fn a_restore_into_a_store_its_cluster_does_not_read_copies_nothing() {
     // The cluster's own store holds the marker of another restore.
     let data = TempDir::new().unwrap();
     let (node, client) = new_cluster(&http, &data).await;
-    let other = br#"{"operation": "another", "checkpoint": "c"}"#;
+    let other = br#"{"operation": "another", "checkpoint": "c", "store": "s"}"#;
     store(&data).put(RESTORE_MARKER_KEY, other).await.unwrap();
     let elsewhere = TempDir::new().unwrap();
     let options = RestoreOptions::default();

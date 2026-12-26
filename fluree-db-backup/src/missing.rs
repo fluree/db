@@ -22,7 +22,7 @@ use crate::repo::{from_json, to_json, LeaseKeeper, Repository, MISSING};
 use crate::{Error, Result};
 
 /// A transaction a commit names that the live store did not hold.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MissingTransaction {
     pub branch: String,

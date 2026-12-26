@@ -2162,3 +2162,131 @@ async fn a_peer_follows_a_rebase_sent_while_it_loads_the_branch() {
         ["alice", "alice-main", "dave"]
     );
 }
+
+/// A peer's load of `ryw:main`, held once it has read the nameservice, and a
+/// refresh the peer starts after `meanwhile`, which meets the load in flight.
+/// The load goes on at `lookup.release`.
+async fn refresh_during_a_load(
+    dir: &tempfile::TempDir,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> (
+    fluree_db_api::Fluree,
+    std::sync::Arc<PausedLookup>,
+    tokio::task::JoinHandle<fluree_db_api::Result<()>>,
+    tokio::task::JoinHandle<fluree_db_api::Result<Option<fluree_db_api::RefreshResult>>>,
+) {
+    let (peer, lookup) = peer_with_paused_lookup(dir, "ryw:main", true);
+    let loading = {
+        let peer = peer.clone();
+        tokio::spawn(async move { peer.ledger_cached("ryw:main").await.map(drop) })
+    };
+    lookup.entered.notified().await;
+    meanwhile.await;
+    let refreshing = {
+        let peer = peer.clone();
+        tokio::spawn(async move { peer.refresh("ryw:main", Default::default()).await })
+    };
+    // Time for the refresh to meet the load. Without the wait it would read
+    // the record and return now; with it, the refresh waits whenever it starts.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    (peer, lookup, loading, refreshing)
+}
+
+fn named(n: &str) -> serde_json::Value {
+    json!({"@context": {"ex": "http://example.org/ns/"},
+           "@graph": [{"@id": format!("ex:{n}"), "ex:name": n}]})
+}
+
+async fn ryw_with_alice(dir: &tempfile::TempDir) -> fluree_db_api::Fluree {
+    let writer = file_fluree(dir);
+    let ledger = writer.create_ledger("ryw").await.unwrap();
+    writer.insert(ledger, &named("alice")).await.unwrap();
+    writer
+}
+
+/// A commit published while a peer loads the ledger, after the load read the
+/// nameservice: a refresh the peer runs meanwhile waits for the load and
+/// applies the record, so a read after the commit returned sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_during_a_load_applies_the_commit_the_load_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = ryw_with_alice(&dir).await;
+    let (peer, lookup, loading, refreshing) = refresh_during_a_load(&dir, async {
+        let ledger = writer.ledger("ryw:main").await.unwrap();
+        writer.insert(ledger, &named("bob")).await.unwrap();
+    })
+    .await;
+    lookup.release.notify_one();
+    loading.await.unwrap().unwrap();
+
+    assert_eq!(refreshing.await.unwrap().unwrap().unwrap().t, 2);
+    assert_eq!(
+        query_cached_names(&peer, "ryw:main").await,
+        ["alice", "bob"]
+    );
+}
+
+/// A refresh that meets a load of a ledger the nameservice doesn't have
+/// answers as it does without one: there is no record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_during_a_load_of_a_ledger_not_there_finds_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_peer, lookup, loading, refreshing) = refresh_during_a_load(&dir, async {}).await;
+    lookup.release.notify_one();
+    assert!(loading.await.unwrap().is_err());
+
+    assert!(refreshing.await.unwrap().unwrap().is_none());
+}
+
+/// A refresh that meets a load that fails reading storage reports none of
+/// the load's error: the ledger is not loaded, so a caller retrying a
+/// refresh, as one awaiting a `t` does, goes on retrying.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_during_a_load_that_fails_leaves_the_ledger_unloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    ryw_with_alice(&dir).await;
+    let (_peer, lookup, loading, refreshing) = refresh_during_a_load(&dir, async {
+        assert!(remove_commits(dir.path()) > 0);
+    })
+    .await;
+    lookup.release.notify_one();
+    assert!(loading.await.unwrap().is_err());
+
+    let refreshed = refreshing.await.unwrap().unwrap().unwrap();
+    assert_eq!(refreshed.action, fluree_db_api::NotifyResult::NotLoaded);
+}
+
+/// Remove every commit under `dir`, the nameservice's records kept; the
+/// number removed.
+fn remove_commits(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .map(|path| {
+            if path.file_name().is_some_and(|name| name == "commit") {
+                std::fs::remove_dir_all(&path).unwrap();
+                1
+            } else {
+                remove_commits(&path)
+            }
+        })
+        .sum()
+}
+
+/// A refresh that meets a load whose caller goes away, as a client that
+/// disconnects does, takes nothing over: the ledger stays unloaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_during_a_cancelled_load_leaves_the_ledger_unloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    ryw_with_alice(&dir).await;
+    let (peer, _lookup, loading, refreshing) = refresh_during_a_load(&dir, async {}).await;
+    loading.abort();
+    assert!(loading.await.unwrap_err().is_cancelled());
+
+    let refreshed = refreshing.await.unwrap().unwrap().unwrap();
+    assert_eq!(refreshed.action, fluree_db_api::NotifyResult::NotLoaded);
+    let ledger_id = fluree_db_api::LedgerId::parse("ryw:main").unwrap();
+    let mgr = peer.ledger_manager().unwrap();
+    assert!(mgr.get_loaded_handle(&ledger_id).await.is_none());
+}
