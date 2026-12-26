@@ -13,16 +13,19 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use fluree_db_core::ledger_config::LiveDefaults;
-use fluree_db_core::{InstanceId, LedgerId, StorageRoot};
+use fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID;
+use fluree_db_core::ledger_config::{LedgerConfig, LiveDefaults};
+use fluree_db_core::{InstanceId, LedgerId, StorageRoot, DEFAULT_GRAPH_ID};
 use fluree_db_http::ApiGsConfig;
+use fluree_db_ledger::LedgerState;
 use fluree_db_nameservice::lifecycle::legacy_instance;
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
-use fluree_db_policy::{HiddenValues, PolicyContext};
-use fluree_db_query::lookup::{Attached, AttachedSource};
+use fluree_db_policy::{HiddenValues, PolicyContext, PolicyWrapper};
+use fluree_db_query::lookup::{Attached, AttachedSource, LiveGraphs};
 use fluree_vocab::rdf;
 
 use super::api::ApiSource;
+use crate::config_resolver::resolve_effective_config;
 use crate::view::GraphDb;
 use crate::{ApiError, Fluree, Result};
 
@@ -88,6 +91,62 @@ impl Fluree {
         };
         Ok(view.with_attached(Arc::new(policy), Arc::new(attached)))
     }
+
+    /// `view`, of what a graph stores, with the sources of `live` attached so that a
+    /// read of a live property is refused.
+    pub(crate) async fn refuse_sources(
+        &self,
+        view: GraphDb,
+        live: &LiveDefaults,
+    ) -> Result<GraphDb> {
+        let sources = self.attached_sources(&view, live).await?;
+        let policy = match view.policy_arc() {
+            Some(policy) => Arc::clone(policy),
+            None => Arc::new(PolicyContext::new(PolicyWrapper::root(), None)),
+        };
+        let attached = stored_only(&view, sources);
+        Ok(view.with_attached(policy, attached))
+    }
+
+    /// What `config` attaches to the graphs of `ledger`, for a write, which reads what
+    /// they store. `None` when it attaches nothing, as nearly every one does.
+    pub(crate) async fn live_graphs(
+        &self,
+        ledger: &LedgerState,
+        config: &LedgerConfig,
+    ) -> Result<Option<LiveGraphs>> {
+        let mut overrides = config.graph_overrides.iter();
+        if config.live.is_none() && overrides.all(|graph| graph.live.is_none()) {
+            return Ok(None);
+        }
+        let view = GraphDb::from_ledger_state(ledger);
+        let named = view.snapshot.graph_registry.iter_entries();
+        let named = named.filter(|(g_id, _)| *g_id >= FIRST_USER_GRAPH_ID);
+        let named = named.map(|(g_id, iri)| (g_id, Some(iri)));
+        let mut graphs = LiveGraphs::new();
+        for (g_id, iri) in [(DEFAULT_GRAPH_ID, None)].into_iter().chain(named) {
+            let resolved = resolve_effective_config(config, iri);
+            let Some(live) = resolved.live.filter(LiveDefaults::is_on) else {
+                continue;
+            };
+            let sources = self.attached_sources(&view, &live).await?;
+            graphs.insert(g_id, stored_only(&view, sources));
+        }
+        Ok((!graphs.is_empty()).then_some(graphs))
+    }
+}
+
+/// `sources` as attached for a reader of `view` that may not ask them.
+fn stored_only(view: &GraphDb, sources: Vec<AttachedSource>) -> Arc<Attached> {
+    Arc::new(Attached {
+        ledger_id: Arc::clone(&view.ledger_id),
+        snapshot: Arc::clone(&view.snapshot),
+        overlay: Arc::clone(&view.overlay),
+        t: view.t,
+        policy: None,
+        sources,
+        reader: None,
+    })
 }
 
 fn refusal(view: &GraphDb, why: &str) -> ApiError {

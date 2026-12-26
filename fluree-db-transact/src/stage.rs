@@ -32,9 +32,11 @@ use fluree_db_core::{
 };
 use fluree_db_ledger::{IndexConfig, LedgerState, StagedLedger};
 use fluree_db_policy::{
-    lookup_subject_classes, PolicyContext, PolicyDecision, PolicyError, WriteFlakeInfo, WriteVerb,
+    lookup_subject_classes, PolicyContext, PolicyDecision, PolicyError, PolicyWrapper,
+    WriteFlakeInfo, WriteVerb,
 };
 use fluree_db_query::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
+use fluree_db_query::lookup::LiveGraphs;
 use fluree_db_query::parse::{lower_unresolved_patterns, UnresolvedPattern};
 use fluree_db_query::{
     Batch, Binding, Pattern, QueryPolicyEnforcer, QueryPolicyExecutor, VarId, VarRegistry,
@@ -305,6 +307,10 @@ pub struct StageOptions<'a> {
     /// ([`policy_in_staged_terms`]). The normal `stage()` path reads its own
     /// registry.
     pub new_namespaces: Option<&'a HashMap<u16, String>>,
+
+    /// What is attached to the ledger's graphs, which the WHERE of an update cannot
+    /// read ([`fluree_db_query::lookup::refuse_live`]).
+    pub live: Option<&'a LiveGraphs>,
 }
 
 impl<'a> StageOptions<'a> {
@@ -328,6 +334,12 @@ impl<'a> StageOptions<'a> {
     /// Set the tracker for fuel accounting
     pub fn with_tracker(mut self, tracker: &'a Tracker) -> Self {
         self.tracker = Some(tracker);
+        self
+    }
+
+    /// Set what is attached to the ledger's graphs
+    pub fn with_live(mut self, live: Option<&'a LiveGraphs>) -> Self {
+        self.live = live;
         self
     }
 
@@ -624,6 +636,7 @@ pub async fn stage_with_graph_delta(
                 &mut reverse_graph,
                 &mut acc,
                 options.policy_ctx,
+                options.live,
                 list_edits.as_mut(),
                 compact_lists,
             )
@@ -2756,6 +2769,7 @@ async fn stream_where_into_accumulator(
     reverse_graph: &mut HashMap<Sid, GraphId>,
     acc: &mut FlakeAccumulator<'_>,
     view_policy: Option<&PolicyContext>,
+    live: Option<&LiveGraphs>,
     mut list_edits: Option<&mut crate::list_edits::ListEdits>,
     compact_lists: bool,
 ) -> Result<WhereStreamStats> {
@@ -2898,7 +2912,15 @@ async fn stream_where_into_accumulator(
         .map(|p| Arc::new(QueryPolicyEnforcer::new(Arc::new(p.clone()))));
 
     let make_graph_ref = |g_id: GraphId| -> fluree_db_query::GraphRef {
-        match &view_enforcer {
+        let attached = live.and_then(|live| live.get(&g_id)).map(|attached| {
+            let policy = match &view_enforcer {
+                Some(enforcer) => Arc::new(enforcer.policy().clone()),
+                None => Arc::new(PolicyContext::new(PolicyWrapper::root(), None)),
+            };
+            let enforcer = QueryPolicyEnforcer::new(policy);
+            Arc::new(enforcer.with_attached(Some(Arc::clone(attached))))
+        });
+        match attached.as_ref().or(view_enforcer.as_ref()) {
             Some(enforcer) => fluree_db_query::GraphRef::with_policy(
                 base_db.snapshot,
                 g_id,
@@ -3171,6 +3193,16 @@ async fn stream_where_into_accumulator(
             written: &written,
         },
     );
+    if live.is_some() {
+        fluree_db_query::lookup::refuse_live(
+            &mut query_patterns,
+            base_db,
+            &runtime_dataset,
+            txn.unmatched_optional,
+        )
+        .await
+        .map_err(TransactError::Query)?;
+    }
     let list_free = ListFree::check(ledger);
     if witnessed.iter().any(|w| *w) {
         stamp_fast_path(

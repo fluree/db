@@ -1083,6 +1083,155 @@ async fn an_attachment_that_cannot_work_is_an_error() {
     assert_eq!(world.asked(), [""; 0]);
 }
 
+/// An update reads what the graph stores. One that reads the live property of a
+/// subject whose values are live is refused, and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_reads_a_live_property_is_refused() {
+    let world = world().await;
+    let update = |body: String| {
+        let fluree = &world.fluree;
+        async move {
+            let update = format!("PREFIX ex: <{PAY}> PREFIX f: <https://ns.flur.ee/db#>\n{body}");
+            let graph = fluree.graph("shop:main");
+            let done = graph.transact().sparql_update(&update).commit().await;
+            done.map(|_| ())
+        }
+    };
+    let one = format!("<{PAYEE}1>");
+    let set = "DELETE { ?p ex:status ?s } INSERT { ?p ex:status \"NEW\" } WHERE";
+    let before = world.fluree.ledger("shop:main").await.unwrap().t();
+    for body in [
+        format!("{set} {{ ?p a ex:Payee ; ex:status ?s }}"),
+        format!("{set} {{ ?p ex:status ?s }}"),
+        format!("{set} {{ VALUES ?p {{ {one} }} OPTIONAL {{ ?p ex:status ?s }} }}"),
+        "INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee ; ex:status \"ACTIVE\" }".to_string(),
+        "INSERT { ?m ex:flag 1 } WHERE { ?p ex:prefers ?m . ?m ex:cap ?c }".to_string(),
+        "INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee FILTER NOT EXISTS { ?p ex:status ?s } }"
+            .to_string(),
+        format!("DELETE WHERE {{ {one} ex:status ?s }}"),
+    ] {
+        let error = update(body.clone()).await.err();
+        let error = error.unwrap_or_else(|| panic!("{body}: not refused"));
+        let text = error.to_string();
+        assert!(
+            text.contains("is live") && text.contains("An update reads only what the graph stores"),
+            "{body}: {text}"
+        );
+        assert_eq!(error.status_code(), 400, "{body}: {text}");
+    }
+    let where_ = json!({
+        "@context": {"ex": PAY},
+        "where": {"@id": "?p", "@type": "ex:Payee", "ex:limit": "?l"},
+        "delete": {"@id": "?p", "ex:limit": "?l"},
+    });
+    let graph = world.fluree.graph("shop:main");
+    let error = graph.transact().update(&where_).commit().await.err();
+    let error = error.expect("not refused").to_string();
+    assert!(error.contains("An update reads only"), "{error}");
+    let after = world.fluree.ledger("shop:main").await.unwrap().t();
+    assert_eq!((after, world.asked()), (before, vec![]));
+
+    // Those that read what is stored, and those that read nothing, are as ever.
+    let count = |body: String| {
+        let world = &world;
+        async move {
+            let query = sparql("FROM <shop:main>", &body);
+            world.run(&query).await.unwrap().len()
+        }
+    };
+    update(format!("{set} {{ ?p a ex:Payment ; ex:status ?s }}"))
+        .await
+        .unwrap();
+    assert_eq!(count("?p a ex:Payment ; ex:status \"NEW\"".into()).await, 6);
+    update("INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee ; ex:floor ?f }".into())
+        .await
+        .unwrap();
+    assert_eq!(count("?p ex:flag 1".into()).await, COUNT);
+    update(format!("INSERT DATA {{ {one} ex:status \"NEW\" }}"))
+        .await
+        .unwrap();
+    // Every triple of a node takes those along that no query shows.
+    update(format!(
+        "DELETE {{ ?p ?q ?o }} WHERE {{ VALUES ?p {{ <{PAYEE}2> }} ?p ?q ?o }}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(world.asked(), [""; 0]);
+    assert_eq!(
+        count("?p a ex:Payee ; ex:status \"NEW\"".into()).await,
+        0,
+        "a live value is shown in place of a new one"
+    );
+    world.asked();
+    world.attach("shop:main", "f:liveEnabled false").await;
+    let left = count(format!("VALUES ?p {{ <{PAYEE}2> }} ?p ?q ?o")).await;
+    let new = count(format!("{one} ex:status \"NEW\"")).await;
+    assert_eq!((left, new), (0, 1));
+
+    // A config that cannot be followed stops the updates that read, but not the one
+    // that mends it.
+    world.attach("shop:main", "f:liveEnabled true").await;
+    let bad = "f:liveSource <urn:cfg:bad> . <urn:cfg:bad> f:apiSource <nothing:main>";
+    world.attach("shop:main", bad).await;
+    let flag = || "INSERT { ?p ex:flag 2 } WHERE { ?p a ex:Payee ; ex:floor ?f }".to_string();
+    let error = update(flag()).await.unwrap_err().to_string();
+    assert!(error.contains("there is no such graph source"), "{error}");
+    let config = "<urn:fluree:shop:main#config>";
+    update(format!(
+        "DELETE {{ GRAPH {config} {{ ?n f:apiSource ?s }} }}
+         INSERT {{ GRAPH {config} {{ ?n f:apiSource <payees-api:main> }} }}
+         WHERE {{ GRAPH {config} {{ ?n f:apiSource ?s }} }}"
+    ))
+    .await
+    .unwrap();
+    update(flag()).await.unwrap();
+}
+
+/// A write in Cypher reads as an update does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cypher_write_that_reads_a_live_property_is_refused() {
+    let world = world().await;
+    let context = json!({"@vocab": PAY});
+    let fluree = &world.fluree;
+    fluree
+        .set_default_context("shop:main", &context)
+        .await
+        .unwrap();
+    for (write, refused) in [
+        (
+            "MATCH (p:Payee) WHERE p.status = 'ACTIVE' SET p.flag = 1",
+            true,
+        ),
+        ("MATCH (p:Payee {status: 'ACTIVE'}) SET p.flag = 1", true),
+        (
+            "MERGE (p:Payee {status: 'ACTIVE'}) ON MATCH SET p.flag = 1 ON CREATE SET p.flag = 2",
+            true,
+        ),
+        (
+            "MATCH (p:Payee {displayName: 'n1'}) WITH p, p.status AS s SET p.flag = s",
+            true,
+        ),
+        ("MATCH (p:Payee {displayName: 'n1'}) WITH p, p.status AS s MERGE (t:Tag {name: s}) SET t.flag = 1", true),
+        ("MATCH (p:Payee {displayName: 'n1'}) SET p.flag = 1", false),
+        ("MATCH (p:Payment {limit: 7}) SET p.limit = 8", false),
+        (
+            "MERGE (p:Payee {displayName: 'n1'}) ON MATCH SET p.flag = 3",
+            false,
+        ),
+    ] {
+        let ledger = world.fluree.ledger("shop:main").await.unwrap();
+        let done = world.fluree.transact_cypher(ledger, write).await;
+        match done {
+            Ok(_) => assert!(!refused, "{write}: not refused"),
+            Err(e) => assert!(
+                refused && e.to_string().contains("An update reads only"),
+                "{write}: {e}"
+            ),
+        }
+    }
+    assert_eq!(world.asked(), [""; 0]);
+}
+
 /// The answer to one query on each route that runs somebody's query.
 async fn by_every_route(world: &World, ledger: &str, body: &str) -> Vec<(String, Vec<String>)> {
     let fluree = &world.fluree;

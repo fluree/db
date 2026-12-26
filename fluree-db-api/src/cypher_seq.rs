@@ -1184,10 +1184,7 @@ impl Fluree {
         default_context: Option<&serde_json::Value>,
     ) -> Result<GraphDb> {
         let view = GraphDb::from_ledger_state(state).with_default_context(default_context.cloned());
-        let view = match governance {
-            Some(g) if g.has_any_policy_inputs() => self.wrap_policy(view, g).await?,
-            _ => view,
-        };
+        let view = self.view_for_write(view, governance).await?;
         // A write statement's reads see the default graph alone, whatever the
         // ledger's union default graph: its writes stage against that graph,
         // as a transaction's WHERE reads it.

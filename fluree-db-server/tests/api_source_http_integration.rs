@@ -227,6 +227,17 @@ async fn an_attached_source_is_read_over_http() {
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{uri}: {body}");
         assert!(body.contains("err:db/GraphSourceCall"), "{uri}: {body}");
     }
+
+    let update = "PREFIX ex: <http://ex/>
+        DELETE { ?p ex:status ?s } INSERT { ?p ex:status \"NEW\" }
+        WHERE { ?p a ex:Payee ; ex:status ?s }";
+    let uri = "update/payments:main";
+    let (status, body) = post(&state, uri, "application/sparql-update", update.into()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("An update reads only what the graph stores"),
+        "{body}"
+    );
 }
 
 #[tokio::test]

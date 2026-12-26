@@ -5260,6 +5260,7 @@ impl Fluree {
             crate::cypher_write::WritePlan::Conditional(cw) => {
                 // Unwrapped probe: this method has no policy. See the method doc.
                 let probe = GraphDb::from_ledger_state(&ledger);
+                let probe = self.view_for_write(probe, None).await?;
                 self.resolve_conditional_cypher(&cw, probe, ledger.ledger_id(), &ledger.snapshot)
                     .await?
             }

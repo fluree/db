@@ -3293,6 +3293,20 @@ impl crate::Fluree {
         let shacl_request = ShaclRequest::take(&mut txn, policy);
 
         let options = options.with_list_storage(write_list_storage(self, &ledger, request).await?);
+        // Read once, here where an update's WHERE needs it or by the checks below.
+        let own_config = ConfigRead::default();
+        let live = match txn.where_patterns.is_empty() && txn.sparql_where.is_none() {
+            true => None,
+            false => {
+                let (config, governing) = match request {
+                    Some(request) => (&request.config, &request.state),
+                    None => (&own_config, &ledger),
+                };
+                self.live_for_write(&txn, &ledger, config.get(governing).await)
+                    .await?
+            }
+        };
+        let options = options.with_live(live.as_ref());
         // The staged delta, not the Txn's: it includes graphs `GRAPH ?g`
         // templates resolved to, and drives per-graph config lookup.
         //
@@ -3322,7 +3336,7 @@ impl crate::Fluree {
                 policy,
                 guard: crate::config_guard::GuardScope::Authoring,
                 request,
-                config: None,
+                config: Some(&own_config),
             },
             &mut resolve_ctx,
         ))
@@ -3971,6 +3985,44 @@ impl crate::Fluree {
             txn_meta,
             staged.graph_delta,
         ))
+    }
+
+    /// What is attached to the graphs of `ledger`, for a write whose WHERE may read
+    /// them. A write to the config graph alone may be what repairs `config`, and takes
+    /// one that cannot be read or followed as attaching nothing.
+    async fn live_for_write(
+        &self,
+        txn: &Txn,
+        ledger: &LedgerState,
+        config: std::result::Result<Option<Arc<LedgerConfig>>, fluree_db_transact::TransactError>,
+    ) -> std::result::Result<
+        Option<fluree_db_query::lookup::LiveGraphs>,
+        fluree_db_transact::TransactError,
+    > {
+        let live = match config {
+            Ok(Some(config)) => {
+                #[cfg(feature = "http")]
+                let live = Box::pin(self.live_graphs(ledger, &config)).await;
+                #[cfg(not(feature = "http"))]
+                let live = crate::view::live_without_http(ledger, &config);
+                live.map_err(|e| {
+                    fluree_db_transact::TransactError::ConfigUnavailable(e.to_string())
+                })
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let mut templates = txn.delete_templates.iter().chain(&txn.insert_templates);
+        let is_repair = |template: &fluree_db_transact::TripleTemplate| match &template.graph {
+            fluree_db_transact::TemplateGraph::Iri(iri) => {
+                fluree_db_core::graph_registry::names_config_graph(iri)
+            }
+            _ => false,
+        };
+        match live {
+            Err(_) if templates.all(is_repair) => Ok(None),
+            live => live,
+        }
     }
 
     /// Stage an ordered pair of transactions against the same base ledger and

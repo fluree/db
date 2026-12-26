@@ -200,11 +200,7 @@ impl Fluree {
                 // restricted writer's MERGE picks its branch from
                 // policy-visible data only.
                 let probe = GraphDb::from_ledger_state(&txn.state);
-                let probe = if txn.governance.has_any_policy_inputs() {
-                    self.wrap_policy(probe, &txn.governance).await?
-                } else {
-                    probe
-                };
+                let probe = self.view_for_write(probe, Some(&txn.governance)).await?;
                 self.resolve_conditional_cypher(&cw, probe, &txn.ledger_id, &txn.state.snapshot)
                     .await?
             }

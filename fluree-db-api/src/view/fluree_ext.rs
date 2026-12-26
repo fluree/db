@@ -1309,6 +1309,33 @@ impl Fluree {
         Err(crate::view::cannot_ask(&view.ledger_id, &live))
     }
 
+    /// `view`, for the reads that decide what a write does: under the policy of
+    /// `governance`, if it gives any, and of what the graph stores. One of a live
+    /// property is refused, as in the WHERE of an update.
+    pub(crate) async fn view_for_write(
+        &self,
+        view: GraphDb,
+        governance: Option<&GovernanceOptions>,
+    ) -> Result<GraphDb> {
+        let view = view.reading_stored();
+        let view = match governance {
+            Some(governance) if governance.has_any_policy_inputs() => {
+                self.wrap_policy(view, governance).await?
+            }
+            _ => self.resolve_and_attach_config(view).await?,
+        };
+        let live = view
+            .resolved_config()
+            .and_then(|config| config.live.as_ref());
+        let Some(live) = live.filter(|live| live.is_on()).cloned() else {
+            return Ok(view);
+        };
+        #[cfg(feature = "http")]
+        return Box::pin(self.refuse_sources(view, &live)).await;
+        #[cfg(not(feature = "http"))]
+        Err(crate::view::cannot_ask(&view.ledger_id, &live))
+    }
+
     /// Apply the request's policy to `view`, another ledger's, as
     /// `governance` says it was applied to the ledger the request queries.
     pub(crate) async fn wrap_policy_as(

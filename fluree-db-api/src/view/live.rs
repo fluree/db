@@ -27,6 +27,21 @@ use crate::query::QueryExecutionOptions;
 use crate::view::{DataSetDb, GraphDb};
 use crate::{Fluree, R2rmlProviders};
 
+/// What `config` attaches to the graphs of `ledger`, in a build that cannot ask any
+/// source: an error, unless it is nothing.
+#[cfg(not(feature = "http"))]
+pub(crate) fn live_without_http(
+    ledger: &fluree_db_ledger::LedgerState,
+    config: &fluree_db_core::ledger_config::LedgerConfig,
+) -> crate::Result<Option<fluree_db_query::lookup::LiveGraphs>> {
+    let graphs = config.graph_overrides.iter().map(|graph| &graph.live);
+    let mut live = graphs.chain([&config.live]).flatten();
+    match live.find(|live| live.is_on()) {
+        Some(live) => Err(cannot_ask(ledger.snapshot.ledger_id.as_str(), live)),
+        None => Ok(None),
+    }
+}
+
 /// Why a build without the feature cannot read a graph with `live` attached.
 #[cfg(not(feature = "http"))]
 pub(crate) fn cannot_ask(
