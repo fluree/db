@@ -107,6 +107,36 @@ struct HydrationCaches {
     subject_flakes: HashMap<Sid, Arc<Vec<Flake>>>,
 }
 
+/// The nodes on the path to the one being rendered. One that comes up again is a
+/// cycle, and is rendered as its `@id` alone.
+///
+/// A `Sid` names a node within its ledger. The path over a dataset crosses from one
+/// ledger to another, which can give the same `Sid` to another node, and a node of
+/// its own `Sid` to one that several of them describe. There a node is known by its
+/// IRI.
+#[derive(Default)]
+struct Visited {
+    sids: HashSet<Sid>,
+    iris: HashSet<Arc<str>>,
+}
+
+impl Visited {
+    /// Add the node `sid`, whose IRI is `iri` in a dataset. `false` if it is there.
+    fn enter(&mut self, sid: &Sid, iri: Option<&Arc<str>>) -> bool {
+        match iri {
+            None => self.sids.insert(sid.clone()),
+            Some(iri) => self.iris.insert(Arc::clone(iri)),
+        }
+    }
+
+    fn leave(&mut self, sid: &Sid, iri: Option<&Arc<str>>) {
+        match iri {
+            None => self.sids.remove(sid),
+            Some(iri) => self.iris.remove(iri),
+        };
+    }
+}
+
 /// Depth bookkeeping for one hydration call.
 ///
 /// Each hydration column carries its own budget; threading the pair as a
@@ -709,7 +739,7 @@ async fn format_hydration_column(
     };
 
     let formatter = set.pick(root.ledger_alias.as_ref());
-    let mut visited = HashSet::new();
+    let mut visited = Visited::default();
 
     // Multi-ledger: resolve the root across the default-graph union (same
     // machinery as nested `expand_ref`), so a subject described in several
@@ -1271,7 +1301,7 @@ impl<'a> HydrationFormatter<'a> {
     /// - `sid`: Subject to expand
     /// - `level`: Selection specification (what properties to include)
     /// - `depth`: Current depth and per-column max — see [`DepthBudget`].
-    /// - `visited`: Cycle detection set (per-path)
+    /// - `visited`: Cycle detection set (per-path), see [`Visited`]
     /// - `cache`: Result cache (shared across all subjects)
     ///
     /// Note: Returns BoxFuture to support recursive async calls
@@ -1281,7 +1311,7 @@ impl<'a> HydrationFormatter<'a> {
         root_iri: Option<Arc<str>>,
         level: &'b NestedSelectSpec,
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> BoxFuture<'b, Result<JsonValue>> {
         async move {
@@ -1319,7 +1349,12 @@ impl<'a> HydrationFormatter<'a> {
             };
 
             // Cycle detection - if already in current path, return just @id
-            if !visited.insert(sid.clone()) {
+            let iri = match (self.dataset, &root_iri) {
+                (None, _) => None,
+                (Some(_), Some(iri)) => Some(Arc::clone(iri)),
+                (Some(_), None) => Some(self.compactor.decode_sid_shared(sid)?),
+            };
+            if !visited.enter(sid, iri.as_ref()) {
                 return Ok(json!({ "@id": id_json(self.compactor)? }));
             }
 
@@ -1361,7 +1396,7 @@ impl<'a> HydrationFormatter<'a> {
                 && sid.namespace_code == BLANK_NODE
                 && self.is_live_annotation_subject(sid).await?
             {
-                visited.remove(sid);
+                visited.leave(sid, iri.as_ref());
                 return Ok(JsonValue::Null);
             }
 
@@ -1602,7 +1637,7 @@ impl<'a> HydrationFormatter<'a> {
             }
 
             // Remove from visited (allow revisiting via different paths)
-            visited.remove(sid);
+            visited.leave(sid, iri.as_ref());
 
             // Convert BTreeMap to JsonValue::Object
             let result = JsonValue::Object(obj.into_iter().collect());
@@ -1631,7 +1666,7 @@ impl<'a> HydrationFormatter<'a> {
         ref_sid: &'b Sid,
         level: &'b NestedSelectSpec,
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> BoxFuture<'b, Result<JsonValue>> {
         async move {
@@ -1669,7 +1704,7 @@ impl<'a> HydrationFormatter<'a> {
         iri: Arc<str>,
         level: &NestedSelectSpec,
         depth: DepthBudget,
-        visited: &mut HashSet<Sid>,
+        visited: &mut Visited,
         cache: &mut HydrationCaches,
     ) -> Result<JsonValue> {
         let ctx = self
@@ -1766,7 +1801,7 @@ impl<'a> HydrationFormatter<'a> {
         ref_sid: &'b Sid,
         level: &'b NestedSelectSpec,
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> Result<JsonValue> {
         if self.dataset.is_some() {
@@ -1813,7 +1848,7 @@ impl<'a> HydrationFormatter<'a> {
         pred_ctx: PredicateContext<'b>,
         parent_level: &'b NestedSelectSpec,
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> Result<Vec<JsonValue>> {
         let expanded = self.compactor.decode_sid(pred_ctx.pred)?;
@@ -1935,7 +1970,7 @@ impl<'a> HydrationFormatter<'a> {
         flake: &'b Flake,
         value: &mut JsonValue,
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> Result<()> {
         let bodies = self
@@ -1975,7 +2010,7 @@ impl<'a> HydrationFormatter<'a> {
         &'b self,
         flake: &'b Flake,
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> Result<Vec<JsonValue>> {
         if !self.may_hold_annotations() {
@@ -2044,7 +2079,7 @@ impl<'a> HydrationFormatter<'a> {
         &'b self,
         ann_sids: &[Sid],
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> Result<Vec<JsonValue>> {
         let ann_level = NestedSelectSpec::Wildcard {
@@ -2142,7 +2177,7 @@ impl<'a> HydrationFormatter<'a> {
         nested_spec: Option<&'b NestedSelectSpec>,
         parent_level: &'b NestedSelectSpec,
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> Result<Vec<JsonValue>> {
         let mut values = Vec::new();
@@ -2648,7 +2683,7 @@ impl<'a> HydrationFormatter<'a> {
         within: &'b [Sid],
         level: &'b NestedSelectSpec,
         depth: DepthBudget,
-        visited: &'b mut HashSet<Sid>,
+        visited: &'b mut Visited,
         cache: &'b mut HydrationCaches,
     ) -> BoxFuture<'b, Result<()>> {
         async move {

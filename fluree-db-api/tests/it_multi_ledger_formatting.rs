@@ -983,3 +983,95 @@ async fn cross_graph_root_unions_split_subject_altlabels() {
         "root subject should union skos:altLabel across the default-graph union: {value:#}"
     );
 }
+
+/// Select nodes over graphs that hold a part of the data each, and over one ledger
+/// that holds all of it: both show the same. `named` puts the second part in a named
+/// graph of the first part's ledger, not in a ledger of its own.
+async fn as_over_one_ledger(parts: [&str; 2], named: bool, select: &serde_json::Value) {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let more = "http://g.example/more";
+    let mut holds = vec![
+        ("one:main", parts.concat()),
+        ("first:main", parts[0].to_string()),
+    ];
+    match named {
+        true => holds.push(("first:main", format!("GRAPH <{more}> {{ {} }}", parts[1]))),
+        false => holds.push(("second:main", parts[1].to_string())),
+    }
+    for (ledger, turtle) in &holds {
+        if !fluree.ledger_exists(ledger).await.unwrap() {
+            fluree.create_ledger(ledger).await.unwrap();
+        }
+        let graph = fluree.graph(ledger);
+        let write = graph.transact().upsert_turtle(turtle);
+        write.commit().await.unwrap();
+    }
+    let second = match named {
+        true => format!("first:main#{more}"),
+        false => "second:main".to_string(),
+    };
+    let nodes = |from: serde_json::Value| {
+        let query = json!({
+            "@context": {"p": "http://p.example/"},
+            "from": from,
+            "select": {"?n": select},
+            "where": {"@id": "?n", "p:start": true},
+            "depth": 4,
+        });
+        let fluree = &fluree;
+        async move {
+            fluree
+                .query_from()
+                .jsonld(&query)
+                .execute_formatted()
+                .await
+                .unwrap()
+        }
+    };
+    let want = nodes(json!("one:main")).await;
+    assert_eq!(want.as_array().map(Vec::len), Some(1), "{want}");
+    for from in [json!(["first:main", second]), json!([second, "first:main"])] {
+        assert_eq!(nodes(from.clone()).await, want, "{select} from {from}");
+    }
+}
+
+/// Ledgers number their prefixes each on their own, so nodes of two of them can have
+/// one number. Neither is taken for the other when a selection goes from one to the
+/// next.
+#[tokio::test]
+async fn nodes_that_two_ledgers_number_alike_are_told_apart() {
+    // `b:1` is to the second ledger what `a:1` is to the first.
+    let named = r#"<http://a.example/1> <http://p.example/name> "A" ."#;
+    let links = "<http://b.example/1> <http://p.example/start> true ;
+        <http://p.example/link> <http://a.example/1> .";
+    for select in [
+        json!(["*"]),
+        json!(["@id", {"p:link": ["@id", "p:name"]}]),
+        json!(["@id", {"p:link": ["*"]}]),
+    ] {
+        as_over_one_ledger([named, links], false, &select).await;
+        as_over_one_ledger([named, links], true, &select).await;
+    }
+}
+
+/// A node that leads back to itself is cut where it comes up again, whichever graph
+/// the way there is in.
+#[tokio::test]
+async fn a_cycle_through_several_graphs_is_cut_as_in_one() {
+    let first = r#"<http://a.example/1> <http://p.example/start> true ;
+        <http://p.example/name> "A" ; <http://p.example/link> <http://b.example/1> ."#;
+    let second = r#"<http://b.example/1> <http://p.example/name> "B" ;
+            <http://p.example/link> <http://a.example/1> .
+        <http://a.example/1> <http://p.example/note> "told by the second" ."#;
+    let own = r#"<http://a.example/1> <http://p.example/note> "own" ;
+        <http://p.example/self> <http://a.example/1> ."#;
+    for select in [
+        json!(["*"]),
+        json!(["@id", "p:name", "p:note", "p:link", "p:self"]),
+    ] {
+        for more in [second, own] {
+            as_over_one_ledger([first, more], false, &select).await;
+            as_over_one_ledger([first, more], true, &select).await;
+        }
+    }
+}
