@@ -4,6 +4,7 @@
 
 use super::QueryPolicyExecutor;
 use crate::error::Result;
+use crate::lookup::Attached;
 use fluree_db_core::{
     Flake, FlakeValue, GraphDbRef, GraphId, LedgerSnapshot, OverlayProvider, Sid, Tracker,
 };
@@ -44,6 +45,9 @@ pub enum PredicateCoverage {
 pub struct QueryPolicyEnforcer {
     /// The policy context containing restrictions and identity
     policy: Arc<PolicyContext>,
+    /// The API sources attached to the graph, whose values the policy hides in the
+    /// graph itself.
+    attached: Option<Arc<Attached>>,
     // TODO: Add PolicyQueryCache for memoization
     // cache: Arc<PolicyQueryCache>,
 }
@@ -51,7 +55,21 @@ pub struct QueryPolicyEnforcer {
 impl QueryPolicyEnforcer {
     /// Create a new policy enforcer
     pub fn new(policy: Arc<PolicyContext>) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            attached: None,
+        }
+    }
+
+    /// This enforcer, for a graph that `attached` supplies values of.
+    pub fn with_attached(mut self, attached: Option<Arc<Attached>>) -> Self {
+        self.attached = attached;
+        self
+    }
+
+    /// What is attached to the graph.
+    pub fn attached(&self) -> Option<&Arc<Attached>> {
+        self.attached.as_ref()
     }
 
     /// Get the underlying policy context
@@ -65,12 +83,20 @@ impl QueryPolicyEnforcer {
     pub fn for_reasoned_view(&self) -> Self {
         Self {
             policy: Arc::new(self.policy.for_reasoned_query()),
+            attached: self.attached.clone(),
         }
     }
 
     /// Check if this is a root policy (bypasses all checks)
     pub fn is_root(&self) -> bool {
         self.policy.wrapper().is_root()
+    }
+
+    /// Whether no rule restricts what is read
+    /// ([`PolicyContext::is_unrestricted`]): true for a view that leaves out only
+    /// what an attached source supplies in its place, which is no root policy.
+    pub fn is_unrestricted(&self) -> bool {
+        self.policy.is_unrestricted()
     }
 
     /// Classify a single statically-known scanned predicate against the *view*

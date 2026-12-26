@@ -56,12 +56,12 @@ impl GraphPolicies {
         self.own.iter().map(|(_, enforcer)| enforcer.as_ref())
     }
 
-    /// Whether a policy that filters governs any of these graphs.
+    /// Whether the rules of a policy govern any of these graphs.
     pub fn restricts(&self) -> bool {
         std::iter::once(self.view.as_ref())
             .chain(self.own())
             .flatten()
-            .any(|enforcer| !enforcer.is_root())
+            .any(|enforcer| !enforcer.is_unrestricted())
     }
 
     /// These policies for a query that reads reasoned facts

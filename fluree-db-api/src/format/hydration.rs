@@ -242,10 +242,7 @@ fn reencode_level_for_view(
             refinements,
             reverse,
         } => NestedSelectSpec::Wildcard {
-            refinements: refinements
-                .iter()
-                .filter_map(|(k, v)| Some((reencode(k)?, v.clone())))
-                .collect(),
+            refinements: reencode_map(refinements),
             reverse: reencode_map(reverse),
         },
     }
@@ -463,14 +460,8 @@ fn hash_level<H: std::hash::Hasher>(level: &NestedSelectSpec, hasher: &mut H) {
             reverse,
         } => {
             0u8.hash(hasher);
-            let mut keys: Vec<_> = refinements.keys().collect();
-            keys.sort();
-            keys.len().hash(hasher);
-            for key in keys {
-                key.hash(hasher);
-                hash_level(refinements.get(key).unwrap(), hasher);
-            }
-            hash_reverse(reverse, hasher);
+            hash_selections(refinements, hasher);
+            hash_selections(reverse, hasher);
         }
         NestedSelectSpec::Explicit { forward, reverse } => {
             1u8.hash(hasher);
@@ -478,7 +469,7 @@ fn hash_level<H: std::hash::Hasher>(level: &NestedSelectSpec, hasher: &mut H) {
             for item in forward {
                 hash_forward_item(item, hasher);
             }
-            hash_reverse(reverse, hasher);
+            hash_selections(reverse, hasher);
         }
     }
 }
@@ -520,17 +511,17 @@ fn hash_forward_item<H: std::hash::Hasher>(item: &ForwardItem, hasher: &mut H) {
     }
 }
 
-fn hash_reverse<H: std::hash::Hasher>(
-    reverse: &HashMap<Sid, Option<Box<NestedSelectSpec>>>,
+fn hash_selections<H: std::hash::Hasher>(
+    selections: &HashMap<Sid, Option<Box<NestedSelectSpec>>>,
     hasher: &mut H,
 ) {
     use std::hash::Hash;
-    let mut keys: Vec<_> = reverse.keys().collect();
+    let mut keys: Vec<_> = selections.keys().collect();
     keys.sort();
     keys.len().hash(hasher);
     for key in keys {
         key.hash(hasher);
-        match reverse.get(key).unwrap() {
+        match selections.get(key).unwrap() {
             None => 0u8.hash(hasher),
             Some(inner) => {
                 1u8.hash(hasher);

@@ -6,13 +6,21 @@
 //! could describe one node, in which case an answer about the first is not all
 //! there is to know of it.
 
+use std::collections::HashMap;
+
 use super::template::{template_parts, TemplatePart};
 use super::term_map::IriEscape;
+use crate::materialize::{expand_template_as, TemplateReverser};
 
 /// One kind of node, and where its properties lead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeKind {
     pub iri: IriForm,
+    /// The classes it is given.
+    pub classes: Vec<String>,
+    /// The place of the kind it is nested in, however deep: the node an answer
+    /// that holds it is about. Its own place, for that node.
+    pub root: usize,
     /// The predicates it can have triples of, `rdf:type` included.
     pub predicates: Vec<String>,
     /// What its properties point at, by predicate. One whose value is a literal
@@ -67,6 +75,31 @@ impl IriForm {
             return true;
         };
         ours.iter().any(|a| theirs.iter().any(|b| a.may_equal(b)))
+    }
+}
+
+impl IriForm {
+    /// The IRI of this form for the node that `inner`, whose form is `form`, is
+    /// nested in. `None` unless that IRI holds every value this form is made of.
+    pub fn around(&self, form: &Self, inner: &str) -> Option<String> {
+        let values = match form {
+            Self::Template(template, escape) => {
+                let read = TemplateReverser::new(template, *escape)?.reverse(inner)?;
+                read.iter()
+                    .map(|(k, v)| (k.clone(), Some(v.clone())))
+                    .collect()
+            }
+            Self::OneOf(iris) => iris.iter().any(|iri| iri == inner).then(HashMap::new)?,
+            Self::Any => return None,
+        };
+        match self {
+            Self::Template(template, escape) => expand_template_as(template, *escape, &values).ok(),
+            Self::OneOf(iris) => match iris.as_slice() {
+                [iri] => Some(iri.clone()),
+                _ => None,
+            },
+            Self::Any => None,
+        }
     }
 }
 

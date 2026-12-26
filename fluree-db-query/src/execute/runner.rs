@@ -221,6 +221,8 @@ pub struct PrepareConfig<'a> {
     pub graph_sources: Option<&'a dyn crate::r2rml::R2rmlProvider>,
     /// What `db` reads, for a query that names no dataset.
     pub target: crate::dataset::MemberKind,
+    /// The policies a query on a view of one ledger reads under.
+    pub view: crate::lookup::ViewReads<'a>,
 }
 
 impl<'a> PrepareConfig<'a> {
@@ -239,6 +241,7 @@ impl<'a> PrepareConfig<'a> {
             dataset: None,
             graph_sources: None,
             target: crate::dataset::MemberKind::Unclassified,
+            view: crate::lookup::ViewReads::default(),
         }
     }
 
@@ -259,6 +262,7 @@ impl<'a> PrepareConfig<'a> {
             dataset: None,
             graph_sources: None,
             target: crate::dataset::MemberKind::Unclassified,
+            view: crate::lookup::ViewReads::default(),
         }
     }
 
@@ -277,6 +281,7 @@ impl<'a> PrepareConfig<'a> {
             dataset: None,
             graph_sources: None,
             target: crate::dataset::MemberKind::Unclassified,
+            view: crate::lookup::ViewReads::default(),
         }
     }
 
@@ -296,6 +301,12 @@ impl<'a> PrepareConfig<'a> {
     /// The query reads `db`, a graph of this kind (see [`Self::target`]).
     pub fn with_target(mut self, target: crate::dataset::MemberKind) -> Self {
         self.target = target;
+        self
+    }
+
+    /// The query reads `db` under these policies (see [`Self::view`]).
+    pub fn with_view(mut self, view: crate::lookup::ViewReads<'a>) -> Self {
+        self.view = view;
         self
     }
 
@@ -761,9 +772,10 @@ pub async fn prepare_execution_with_config(
         let mut rewritten_query = rewritten_query;
         crate::lookup::tag_query(
             &mut rewritten_query,
-            db.snapshot,
+            db,
             config.target,
             config.dataset,
+            config.view,
             config.graph_sources,
         )
         .await?;

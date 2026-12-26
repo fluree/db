@@ -2075,6 +2075,20 @@ fn inner_pattern_is_hash_join_safe(p: &Pattern) -> bool {
         Pattern::DefaultGraphSource { patterns } => {
             patterns.iter().all(inner_pattern_is_hash_join_safe)
         }
+        // A read of an attached source is about the subjects its row binds, and one
+        // request at a time is what the per-row path would make of it. An OPTIONAL
+        // around one is taken along for the same reason.
+        Pattern::Lookup(block) => block.stored.as_ref().is_some_and(|stored| {
+            let mut patterns = stored.patterns.iter();
+            patterns.all(inner_pattern_is_hash_join_safe)
+        }),
+        Pattern::Optional(inner) => {
+            let mut reads_live = false;
+            crate::ir::walk::for_each_pattern_in(inner, &mut |p| {
+                reads_live |= matches!(p, Pattern::Lookup(_));
+            });
+            reads_live && inner.iter().all(inner_pattern_is_hash_join_safe)
+        }
         _ => false,
     }
 }

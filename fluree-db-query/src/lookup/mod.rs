@@ -17,14 +17,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use fluree_db_core::LedgerSnapshot;
+use fluree_db_core::{GraphDbRef, LedgerSnapshot};
 use fluree_db_r2rml::mapping::{CompiledR2rmlMapping, NodeKind};
 
+use self::attach::Attachments;
 use self::reach::{Asking, Reads};
 
+mod attach;
 mod reach;
 
+pub use self::attach::{
+    Attached, AttachedSource, AttachedTo, LiveGraphs, LiveSubject, Stored, ViewReads,
+};
 pub use self::reach::Advice;
+use crate::binding::UnmatchedOptional;
 use crate::dataset::{DataSet, MemberKind};
 use crate::error::{QueryError, Result};
 use crate::ir::pattern::OrderRole;
@@ -36,7 +42,7 @@ use crate::service::ServiceOperator;
 use crate::var_registry::{VarId, VarRegistry};
 
 /// What a source that answers only by lookup is, as its provider describes it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LookupDescription {
     /// The triples its answers can hold.
     pub mapping: Arc<CompiledR2rmlMapping>,
@@ -68,7 +74,8 @@ pub struct LookupRequest {
     pub check: Option<String>,
 }
 
-/// A `GRAPH` block over sources that answer only by lookup.
+/// A `GRAPH` block over sources that answer only by lookup, or patterns of a graph
+/// that such sources are attached to.
 #[derive(Debug, Clone)]
 pub struct LookupBlock {
     pub name: GraphName,
@@ -76,6 +83,8 @@ pub struct LookupBlock {
     /// each member of the dataset that maps something the block asks for.
     pub sources: Vec<LookupSource>,
     pub patterns: Vec<Pattern>,
+    /// What the graph itself is asked, where its sources are attached to it.
+    pub stored: Option<Stored>,
 }
 
 /// One source of a [`LookupBlock`], and what the block asks it.
@@ -92,6 +101,17 @@ pub struct LookupSource {
     pub apart: bool,
     /// The predicates every solution of the block has a triple of.
     pub required: Vec<Arc<str>>,
+    /// For a source attached to a graph, which has patterns of its own.
+    pub attached: Option<Arc<AttachedTo>>,
+}
+
+impl LookupSource {
+    /// The patterns of `block` as this source is asked for them.
+    pub fn patterns<'b>(&'b self, block: &'b LookupBlock) -> &'b [Pattern] {
+        self.attached
+            .as_ref()
+            .map_or(&block.patterns, |attached| &attached.patterns)
+    }
 }
 
 /// What a block reads of one subject that nothing in the block leads to.
@@ -125,7 +145,11 @@ impl LookupBlock {
     }
 
     pub fn referenced_vars(&self) -> Vec<VarId> {
-        self.with_name(self.patterns.iter().flat_map(Pattern::referenced_vars))
+        // The nodes that lead to an attached source's own are read too.
+        let attached = self.sources.iter().filter_map(|s| s.attached.as_ref());
+        let patterns = attached.flat_map(|attached| &attached.patterns);
+        let patterns = self.patterns.iter().chain(patterns);
+        self.with_name(patterns.flat_map(Pattern::referenced_vars))
     }
 
     pub fn produced_vars(&self) -> Vec<VarId> {
@@ -151,8 +175,24 @@ impl LookupBlock {
                 }
             }
         }
-        for pattern in &mut self.patterns {
-            pattern.substitute_var(old, new);
+        self.for_each_list(&mut |patterns| {
+            for pattern in patterns {
+                pattern.substitute_var(old, new);
+            }
+        });
+    }
+
+    /// Call `f` on each list of patterns the block matches: what it is, and what
+    /// each source and the graph itself are asked of it.
+    pub(crate) fn for_each_list(&mut self, f: &mut dyn FnMut(&mut Vec<Pattern>)) {
+        f(&mut self.patterns);
+        for source in &mut self.sources {
+            if let Some(attached) = &mut source.attached {
+                f(&mut Arc::make_mut(attached).patterns);
+            }
+        }
+        if let Some(stored) = &mut self.stored {
+            f(&mut stored.patterns);
         }
     }
 }
@@ -181,6 +221,8 @@ pub enum Missing {
 pub struct LookupRefusal {
     pub var: VarId,
     pub graph_source_id: Arc<str>,
+    /// The live property read, where the source is attached to the graph.
+    pub live: Option<Arc<str>>,
     pub missing: Missing,
 }
 
@@ -202,6 +244,35 @@ impl LookupRefusal {
 
     fn message_with(&self, var: &str) -> String {
         let source = &self.graph_source_id;
+        if let Some(live) = &self.live {
+            let why = match self.missing {
+                Missing::Unbound | Missing::Within(_) => format!(
+                    "nothing else binds {var}. Narrow it down with another pattern, such as its \
+                     class, or with VALUES"
+                ),
+                Missing::OnSomeRows => format!(
+                    "{var} is bound on some rows only, by an OPTIONAL, one branch of a UNION, or \
+                     a VALUES with UNDEF. Read the property in the OPTIONAL or the branch that \
+                     binds it"
+                ),
+                Missing::TooLate => format!(
+                    "{var} is bound only after the OPTIONAL that reads it. Write the pattern that \
+                     binds it before that OPTIONAL"
+                ),
+                Missing::Circular => format!(
+                    "only another live property binds {var}, and it waits for this one. Bind one \
+                     of them with a stored pattern, or with VALUES"
+                ),
+                Missing::Outside(within) => format!(
+                    "SPARQL evaluates {within} on its own, so the {var} bound outside is not the \
+                     one inside. Repeat the pattern that binds {var} inside"
+                ),
+            };
+            return format!(
+                "<{live}> is live: its values come from the graph source '{source}', which \
+                 answers only about subjects the query has already found, and {why}"
+            );
+        }
         let why = match self.missing {
             Missing::Unbound => {
                 format!("nothing binds {var}. Bind it with a pattern over a ledger, or with VALUES")
@@ -251,29 +322,73 @@ struct Sources {
 /// `target` is what the query reads when it names no dataset. A query over
 /// ledgers alone asks the provider nothing, so it does not depend on the
 /// registry of graph sources.
-pub async fn tag_query(
+///
+/// What the query reads of the sources attached to its graphs, which `view` carries
+/// or the members of its dataset do, becomes such blocks too ([`attach`]).
+pub async fn tag_query<'a>(
     query: &mut Query,
-    snapshot: &LedgerSnapshot,
+    db: GraphDbRef<'a>,
     target: MemberKind,
-    dataset: Option<&DataSet<'_>>,
+    dataset: Option<&'a DataSet<'a>>,
+    view: ViewReads<'a>,
     provider: Option<&dyn R2rmlProvider>,
 ) -> Result<()> {
-    let Some(provider) = provider else {
-        return Ok(());
+    let snapshot = db.snapshot;
+    let sources = match provider {
+        Some(provider) => Sources::named_by(query, snapshot, target, dataset, provider).await?,
+        None => Sources {
+            named: BTreeMap::new(),
+        },
     };
-    let sources = Sources::named_by(query, snapshot, target, dataset, provider).await?;
-    if sources.named.is_empty() {
+    let is_named = !sources.named.is_empty();
+    if is_named {
+        refuse_in_modifiers(query.grouping.as_ref(), &query.order_binds, &sources)?;
+        if let Some(post) = &query.post_values {
+            for (_, expr) in &post.then {
+                refuse_in_expression(expr, &sources)?;
+            }
+        }
+        let patterns = std::mem::take(&mut query.patterns);
+        query.patterns = sources.tag(patterns, snapshot)?;
+    }
+    let attachments = Attachments::new(snapshot, db.t, db.g_id, dataset, view);
+    // Boxed: every query would carry its state otherwise.
+    let is_live = attachments.is_any() && Box::pin(attachments.rewrite(query, provider)).await?;
+    if is_live || is_named {
+        check_group(&query.patterns, &Around::query(query.unmatched_optional))?;
+    }
+    Ok(())
+}
+
+/// Refuse the WHERE of an update, over `dataset`, that reads a live property: before
+/// it runs, if it could read any subject's, or once it comes to a live subject. The
+/// graphs with something attached say so on their members.
+pub async fn refuse_live(
+    patterns: &mut Vec<Pattern>,
+    db: GraphDbRef<'_>,
+    dataset: &DataSet<'_>,
+    unmatched_optional: UnmatchedOptional,
+) -> Result<()> {
+    let mut query = Query::new(Default::default());
+    query.patterns = std::mem::take(patterns);
+    let view = ViewReads::default();
+    let attachments = Attachments::new(db.snapshot, db.t, db.g_id, Some(dataset), view);
+    let is_read = attachments.rewrite(&mut query, None).await?;
+    *patterns = query.patterns;
+    if !is_read {
         return Ok(());
     }
-    refuse_in_modifiers(query.grouping.as_ref(), &query.order_binds, &sources)?;
-    if let Some(post) = &query.post_values {
-        for (_, expr) in &post.then {
-            refuse_in_expression(expr, &sources)?;
-        }
-    }
-    let patterns = std::mem::take(&mut query.patterns);
-    query.patterns = sources.tag(patterns, snapshot)?;
-    check_group(&query.patterns, &Around::default())
+    check_group(patterns, &Around::query(unmatched_optional)).map_err(|e| match e {
+        QueryError::LookupInput(LookupRefusal {
+            live: Some(live),
+            graph_source_id: source,
+            ..
+        }) => QueryError::InvalidQuery(format!(
+            "<{live}> is live: its values come from the graph source '{source}'. {}",
+            attach::OF_AN_UPDATE
+        )),
+        e => e,
+    })
 }
 
 impl Sources {
@@ -317,6 +432,7 @@ impl Sources {
                     asks: Vec::new(),
                     apart: false,
                     required: Vec::new(),
+                    attached: None,
                 },
             );
         };
@@ -532,6 +648,7 @@ fn block(
         name,
         sources,
         patterns,
+        stored: None,
     }));
     Ok(())
 }
@@ -606,6 +723,19 @@ struct Around {
     some_rows: HashSet<VarId>,
     /// Bound outside, but hidden by what this names.
     hidden: Option<(&'static str, HashSet<VarId>)>,
+    /// Whether an `OPTIONAL` that matches nothing binds what it reads to a null,
+    /// which no lookup is about.
+    has_nulls: bool,
+}
+
+impl Around {
+    /// Around the outermost group of a query.
+    fn query(unmatched_optional: UnmatchedOptional) -> Self {
+        Self {
+            has_nulls: unmatched_optional == UnmatchedOptional::Poisoned,
+            ..Self::default()
+        }
+    }
 }
 
 /// Check that some order of `patterns` binds each lookup's subjects before it,
@@ -624,6 +754,7 @@ fn check_group(patterns: &[Pattern], around: &Around) -> Result<()> {
         every_row: around.every_row.clone(),
         some_rows,
         hidden: around.hidden.clone(),
+        has_nulls: around.has_nulls,
     };
     // A FILTER or EXISTS tests the whole group's rows.
     let (tests, mut waiting): (Vec<usize>, Vec<usize>) = (0..patterns.len()).partition(|&i| {
@@ -642,9 +773,12 @@ fn check_group(patterns: &[Pattern], around: &Around) -> Result<()> {
             if blocked || check_pattern(&patterns[i], &within).is_err() {
                 still.push(i);
             } else {
-                within
-                    .every_row
-                    .extend(must_bind_vars(&patterns[i], BindTargets::Bound));
+                let pattern = &patterns[i];
+                if around.has_nulls && matches!(pattern, Pattern::Optional(_)) {
+                    within.every_row.extend(pattern.produced_vars());
+                }
+                let bound = must_bind_vars(pattern, BindTargets::Bound);
+                within.every_row.extend(bound);
             }
         }
         waiting = still;
@@ -692,6 +826,7 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
             inner,
             &Around {
                 hidden: Some((name, hidden.collect())),
+                has_nulls: around.has_nulls,
                 ..Around::default()
             },
         )
@@ -711,9 +846,11 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
                         Some((name, vars)) if vars.contains(&var) => Missing::Outside(name),
                         _ => ask.advice.map_or(Missing::Unbound, Missing::Within),
                     };
+                    let attached = source.attached.as_ref();
                     return Err(QueryError::LookupInput(LookupRefusal {
                         var,
                         graph_source_id: Arc::clone(&source.graph_source_id),
+                        live: attached.map(|attached| Arc::clone(&attached.reads)),
                         missing,
                     }));
                 }
@@ -833,7 +970,7 @@ pub(crate) fn any_lookup(patterns: &[Pattern]) -> bool {
 /// `FILTER` can keep the group as written.
 pub(crate) fn single_block(group: &[Pattern], outer: &[VarId]) -> Option<LookupBlock> {
     let mut found: Option<LookupBlock> = None;
-    let mut filters = Vec::new();
+    let mut filters: Vec<Pattern> = Vec::new();
     for pattern in group {
         match pattern {
             Pattern::Lookup(block) if found.is_none() => found = Some(block.clone()),
@@ -867,7 +1004,7 @@ pub(crate) fn single_block(group: &[Pattern], outer: &[VarId]) -> Option<LookupB
             return None;
         }
     }
-    block.patterns.append(&mut filters);
+    block.for_each_list(&mut |patterns| patterns.extend(filters.iter().cloned()));
     Some(block)
 }
 
@@ -900,6 +1037,8 @@ mod tests {
         let iri = |template: &str| IriForm::Template(template.into(), IriEscape::Unicode);
         let kind = |template: &str, askable, predicates: &[&str], edges| NodeKind {
             iri: iri(template),
+            classes: Vec::new(),
+            root: 0,
             predicates: predicates
                 .iter()
                 .map(|p| format!("http://ex/{p}"))
@@ -967,6 +1106,7 @@ mod tests {
             asks: Vec::new(),
             apart: false,
             required: Vec::new(),
+            attached: None,
         };
         let mut out = Vec::new();
         block(

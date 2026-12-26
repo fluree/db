@@ -699,10 +699,10 @@ impl Pattern {
                 name,
                 patterns: f(patterns),
             },
-            Pattern::Lookup(block) => Pattern::Lookup(crate::lookup::LookupBlock {
-                patterns: f(block.patterns),
-                ..block
-            }),
+            Pattern::Lookup(mut block) => {
+                block.for_each_list(&mut |patterns| *patterns = f(std::mem::take(patterns)));
+                Pattern::Lookup(block)
+            }
             Pattern::Service(sp) => Pattern::Service(ServicePattern {
                 patterns: f(sp.patterns),
                 ..sp

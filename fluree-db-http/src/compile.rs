@@ -735,6 +735,8 @@ impl Compiler<'_> {
         let kind = self.kinds.len();
         self.kinds.push(NodeKind {
             iri: id.form(),
+            classes: map.subject_map.classes.clone(),
+            root: 0,
             predicates: Vec::new(),
             edges: Vec::new(),
             askable: false,
