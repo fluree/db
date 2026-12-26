@@ -197,7 +197,9 @@ value is one of:
 | `"$.tags[*]"` | A value for each element |
 | `"Payee {payeeId}"`, `"fixed"` | Text |
 | `{ "@value": …, … }` | A value with a datatype, language, date format or code list |
-| `{ "@id": "ex:bank/{$.bankId}" }` | An edge to a node this mapping says no more about |
+| `{ "@firstOf": […], … }` | The same, from the first of several fields that has one |
+| `{ "@id": "ex:bank/{$.bankId}" }` | An edge to a node, by its IRI alone |
+| `{ "@id": "ex:bank/{$.bankId}", "@sameAnswer": true }` | An edge to a node [described elsewhere in the same answer](#links-within-an-answer) |
 | A node | An edge to that node, and the node's own triples |
 
 A node is built from a JSON object. It may also be built from:
@@ -225,6 +227,31 @@ An input in an `@id` must be readable back from the IRI. Each placeholder must
 end the IRI, or be followed by a character that a value always escapes, such as
 `/`: `payee/{a}/{b}` works, and `payee/{a}-{b}` does not.
 
+#### Links within an answer
+
+An answer may name a node in one place and describe it in another, such as a
+payee's default method among its methods:
+
+```json
+"ex:defaultMethod": { "@id": "https://example.org/payee/{payeeId}/method/{$.defaultId}" },
+"ex:method": {
+  "@from": "$.methods[*]",
+  "@id": "https://example.org/payee/{payeeId}/method/{$.id}",
+  "ex:dailyLimit": { "@value": "$.limit", "@type": "xsd:decimal" }
+}
+```
+
+A query can go on from the link, in one block and for one request:
+`?payee ex:defaultMethod ?m . ?m ex:dailyLimit ?limit`. Nothing more is needed
+here. Both IRIs hold `{payeeId}`, so a method that the link names can only be in
+the answer about this payee.
+
+The IRI of an account or a bank often holds no input, and then any answer might be
+the one that describes it. Add `"@sameAnswer": true` to the link when the API
+always describes the node in the answer that names it. If it does not, the node
+has no values, and nothing says so. Without the key, a query that goes on from
+such a link is refused.
+
 #### How a value is written in an IRI
 
 A value keeps its letters and digits, whatever their script, and the punctuation
@@ -250,6 +277,7 @@ another IRI there. All other keys are written alike.
 | Key | Meaning |
 |---|---|
 | `@value` | A path, or text with placeholders |
+| `@firstOf` | Two or more of those, in place of `@value`: the value is the first that is there |
 | `@type` | The datatype, or `@id` for an IRI: `{ "@value": x, "@type": "@id" }` is `{ "@id": x }` |
 | `@language` | The language tag |
 | `@format` | How a date is written, when it is not ISO 8601 |
@@ -262,11 +290,20 @@ another IRI there. All other keys are written alike.
   placeholders.
 - **Numbers are exact.** They are read from the response's own text, never
   through a float: `3000.10` stays `3000.10`.
+- **`@firstOf`** passes over a field that is missing, `null` or `""`, and a code
+  that `@default` gives no value. One that is there and does not fit its `@type`
+  is an error. The last may be text, for when none is there:
+  `{ "@firstOf": ["$.nickname", "$.name", "Unnamed"] }`. It takes one value, so no
+  path of it may hold `[*]`.
 - **`@format`** is for `xsd:date` and `xsd:dateTime`. It is `epoch-seconds`,
   `epoch-millis`, or a pattern of `yyyy`, `MM`, `M`, `MMM` (Mar), `MMMM`
   (March), `dd`, `d`, `HH`, `H`, `hh` or `h` with `a` (AM or PM), `mm`, `ss`,
   `SSS`, and a final `XXX` for an offset. Other letters go in single quotes.
   Text that is not written exactly that way is an error, not a guess.
+- **The date of a time.** An `xsd:date` may be read from any of those that holds a
+  time, and from an ISO 8601 one with `"@format": "iso-date-time"`. It is the date
+  as written, in the time's own offset, and in UTC for an epoch:
+  `2025-03-14T23:30:00-05:00` is March 14, though it is March 15 in UTC.
 - **`@map`** entries are terms: text, `{ "@id": … }`, or `{ "@value": … }` with
   an `@type` or `@language`. All must be the same kind.
 

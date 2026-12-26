@@ -135,21 +135,38 @@
       "oneOf": [
         { "type": "string" },
         { "$ref": "#/$defs/value" },
-        { "$ref": "#/$defs/node" }
+        { "$ref": "#/$defs/node" },
+        { "$ref": "#/$defs/sameAnswer" }
       ]
+    },
+    "sameAnswer": {
+      "description": "The IRI of a node that this mapping reads elsewhere in the same answer.",
+      "type": "object",
+      "required": ["@id", "@sameAnswer"],
+      "properties": {
+        "@id": { "type": "string", "minLength": 1 },
+        "@sameAnswer": { "const": true }
+      },
+      "additionalProperties": false
     },
     "value": {
       "type": "object",
-      "required": ["@value"],
+      "oneOf": [{ "required": ["@value"] }, { "required": ["@firstOf"] }],
       "properties": {
         "@value": { "type": "string" },
+        "@firstOf": {
+          "description": "In place of @value: paths, or text with placeholders. The value is the first that is there and is not empty.",
+          "type": "array",
+          "minItems": 2,
+          "items": { "type": "string" }
+        },
         "@type": {
           "description": "A datatype, or @id for an IRI. Without one the value must be a string.",
           "type": "string"
         },
         "@language": { "type": "string" },
         "@format": {
-          "description": "How a date is written when it is not ISO 8601: a pattern such as MM/dd/yyyy, epoch-seconds or epoch-millis.",
+          "description": "How a date is written when it is not ISO 8601: a pattern such as MM/dd/yyyy, epoch-seconds or epoch-millis. For an xsd:date also iso-date-time, the date of an ISO 8601 time.",
           "type": "string"
         },
         "@map": {

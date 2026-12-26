@@ -25,6 +25,7 @@ use crate::error::{HttpSourceError, Result};
 use crate::json::Json;
 use crate::path::Path;
 use crate::request::{Method, RenderedRequest, RequestTemplate, Values};
+use crate::response::convert_text;
 use crate::subject::{
     classes, datatype_and_language, is_iri_value, members, only, string, SubjectRule, Term,
 };
@@ -33,6 +34,8 @@ use crate::FORMAT_VERSION;
 
 /// Between the parts of a label. No prefixed name, IRI or term holds a space.
 const THEN: &str = " > ";
+/// Says that a reference is to a node of the same answer.
+const SAME_ANSWER: &str = "@sameAnswer";
 /// Starts the name of an input's column.
 pub(crate) const INPUT: &str = "@input ";
 /// How a value is written into a node's IRI. A ledger's own IRIs hold letters
@@ -99,13 +102,7 @@ impl Node {
         let by_column = self.columns.iter().any(|column| match &column.source {
             Source::Around | Source::Input(_) => false,
             Source::Text(path) => path.is_root(),
-            Source::Field(field) => match &field.from {
-                From::Path(path) => path.is_root(),
-                From::Template(template) => template
-                    .parts
-                    .iter()
-                    .any(|part| matches!(part, Part::Value(path) if path.is_root())),
-            },
+            Source::Field(field) => field.from.reads_itself(),
         });
         let mut children = self.children.iter();
         by_column || children.any(|child| child.from.is_root() && child.reads_itself())
@@ -116,10 +113,7 @@ impl Node {
         let by_column = self.columns.iter().any(|column| match &column.source {
             Source::Around | Source::Input(_) => false,
             Source::Text(_) => true,
-            Source::Field(field) => match &field.from {
-                From::Path(_) => true,
-                From::Template(template) => template.reads_response(),
-            },
+            Source::Field(field) => field.from.reads_response(),
         });
         by_column || !self.lists.is_empty() || self.children.iter().any(Self::reads_response)
     }
@@ -182,6 +176,38 @@ pub(crate) struct Field {
 pub(crate) enum From {
     Path(Path),
     Template(Template),
+    /// The first of them that has a value.
+    First(Vec<From>),
+}
+
+impl From {
+    /// Whether it reads `$` as a value.
+    fn reads_itself(&self) -> bool {
+        match self {
+            Self::Path(path) => path.is_root(),
+            Self::Template(template) => template
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::Value(path) if path.is_root())),
+            Self::First(each) => each.iter().any(Self::reads_itself),
+        }
+    }
+
+    fn reads_response(&self) -> bool {
+        match self {
+            Self::Path(_) => true,
+            Self::Template(template) => template.reads_response(),
+            Self::First(each) => each.iter().any(Self::reads_response),
+        }
+    }
+
+    /// The text it always is, if it is written out.
+    fn as_constant(&self) -> Option<&str> {
+        match self {
+            Self::Template(template) => template.as_constant(),
+            Self::Path(_) | Self::First(_) => None,
+        }
+    }
 }
 
 /// How a JSON value becomes a term's text.
@@ -323,15 +349,18 @@ impl ApiMapping {
             map_iris: 0,
             node_inputs: BTreeSet::new(),
             kinds: Vec::new(),
+            same_answer: Vec::new(),
         };
         let root = compiler.node(node, "node", "", None)?;
         let Compiler {
             triples_maps,
             node_inputs,
             mut kinds,
+            same_answer,
             ..
         } = compiler;
         mark_askable(&root, &mut kinds);
+        mark_within(&mut kinds, &same_answer)?;
         let subject_iri: Vec<&str> = root
             .columns
             .iter()
@@ -429,6 +458,73 @@ fn reference_form(object_map: &ObjectMap, codes: Option<Vec<String>>) -> Option<
         } => Some(codes.map_or(IriForm::Any, IriForm::OneOf)),
         _ => None,
     }
+}
+
+/// An edge to a node that is not known yet to be in the same answer.
+fn reference(iri: IriForm) -> EdgeTo {
+    EdgeTo::Reference {
+        iri,
+        within: Vec::new(),
+    }
+}
+
+/// Mark the references to nodes of the same answer, as when a payee names one of
+/// its methods as the default. The kinds are those of one mapping, the root's
+/// first, already marked by [`mark_askable`].
+///
+/// One made from the same inputs as the node's own IRI needs no word from the
+/// mapping: whoever asks about the node makes this very request. Of another, the
+/// mapping has to say it (`said`). Its node may be in another answer alone, and a
+/// query that looked for it here would miss it without a sign.
+fn mark_within(kinds: &mut [NodeKind], said: &[SameAnswer]) -> Result<()> {
+    let targets: Vec<(IriForm, bool)> = kinds
+        .iter()
+        .map(|kind| (kind.iri.clone(), kind.askable))
+        .collect();
+    for (from, kind) in kinds.iter_mut().enumerate() {
+        for (predicate, to) in &mut kind.edges {
+            let EdgeTo::Reference { iri, within } = to else {
+                continue;
+            };
+            let mut said = said.iter();
+            let said = said.find(|said| said.from == from && said.predicate == *predicate);
+            let places = targets.iter().enumerate();
+            let here = places.filter(|(place, (kind, askable))| {
+                // Of the roots, an answer is read only for those asked about.
+                (said.is_some() && *place != 0 && iri.may_equal(kind))
+                    || (*askable && has_inputs_of(iri, kind, *place == 0))
+            });
+            *within = here.map(|(place, _)| place).collect();
+            if let Some(said) = said.filter(|_| within.is_empty()) {
+                return Err(HttpSourceError::mapping(
+                    &*said.at,
+                    format!(
+                        "{SAME_ANSWER} is for the IRI of a node nested in this mapping, and none \
+                         has such an IRI"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether two templates are alike but for the values they read of the response,
+/// so that one IRI of both was made from the same inputs. A root that also holds
+/// such values is not known by its inputs.
+fn has_inputs_of(reference: &IriForm, kind: &IriForm, is_root: bool) -> bool {
+    let (IriForm::Template(reference, _), IriForm::Template(kind, _)) = (reference, kind) else {
+        return false;
+    };
+    let ours: Vec<_> = template_parts(reference).flatten().collect();
+    let theirs: Vec<_> = template_parts(kind).flatten().collect();
+    let is_input = |part: &TemplatePart<'_>| matches!(part, TemplatePart::Column(name) if name.starts_with(INPUT));
+    ours.len() == theirs.len()
+        && theirs.iter().any(is_input)
+        && ours.iter().zip(&theirs).all(|(a, b)| match (a, b) {
+            (TemplatePart::Column(_), TemplatePart::Column(_)) if !is_input(b) => !is_root,
+            _ => a == b,
+        })
 }
 
 /// Mark the kinds whose nodes a request can be made for: the root, and a nested
@@ -558,6 +654,15 @@ struct Compiler<'a> {
     /// The inputs the node reads, in an `@id` or a value.
     node_inputs: BTreeSet<String>,
     kinds: Vec<NodeKind>,
+    same_answer: Vec<SameAnswer>,
+}
+
+/// A reference that the mapping says is to a node of the same answer.
+struct SameAnswer {
+    at: String,
+    /// The kind of node it is a property of, and the property.
+    from: usize,
+    predicate: String,
 }
 
 /// The node around the one being compiled.
@@ -676,13 +781,20 @@ impl Compiler<'_> {
                         Source::Field(field) => field.convert.iris(),
                         _ => None,
                     });
-                    reference_form(object_map, codes).map(EdgeTo::Reference)
+                    reference_form(object_map, codes).map(reference)
                 }
                 Property::List(object_map, field) => {
-                    reference_form(object_map, field.convert.iris()).map(EdgeTo::Reference)
+                    reference_form(object_map, field.convert.iris()).map(reference)
                 }
                 Property::Node => Some(EdgeTo::Node(self.kinds.len())),
             };
+            if value.get(SAME_ANSWER).is_some() {
+                self.same_answer.push(SameAnswer {
+                    at: at.clone(),
+                    from: kind,
+                    predicate: predicate.clone(),
+                });
+            }
             let edge = to.map(|to| (predicate.clone(), to));
             self.kinds[kind].edges.extend(edge);
             match property {
@@ -901,13 +1013,27 @@ impl Compiler<'_> {
                     )),
                 }
             }
-            Json::Object(members) if json.get("@value").is_some() => {
+            Json::Object(members)
+                if json.get("@value").is_some() || json.get("@firstOf").is_some() =>
+            {
                 self.value(json, members, at, label, columns)
             }
-            Json::Object(members) if members.len() == 1 && members[0].0 == "@id" => {
-                self.reference(&members[0].1, &format!("{at} > @id"), label, columns)
+            Json::Object(members) => {
+                let is_reference = |(key, _): &(String, Json)| key == "@id" || key == SAME_ANSWER;
+                let Some(id) = json.get("@id").filter(|_| members.iter().all(is_reference)) else {
+                    return Ok(Property::Node);
+                };
+                if json
+                    .get(SAME_ANSWER)
+                    .is_some_and(|it| *it != Json::Bool(true))
+                {
+                    return Err(HttpSourceError::mapping(
+                        at,
+                        format!("{SAME_ANSWER} can only be true"),
+                    ));
+                }
+                self.reference(id, &format!("{at} > @id"), label, columns)
             }
-            Json::Object(_) => Ok(Property::Node),
             other => Err(HttpSourceError::mapping(
                 at,
                 format!(
@@ -918,8 +1044,7 @@ impl Compiler<'_> {
         }
     }
 
-    /// The `@id` of `{"@id": …}` alone: an edge to a node this mapping says no
-    /// more about.
+    /// The `@id` of `{"@id": …}` alone: an edge to a node by its IRI.
     fn reference(
         &mut self,
         json: &Json,
@@ -944,7 +1069,7 @@ impl Compiler<'_> {
         Ok(Property::Value(id.object_map(), None))
     }
 
-    /// `{"@value": …}`.
+    /// `{"@value": …}`, or `{"@firstOf": […]}`.
     fn value(
         &mut self,
         json: &Json,
@@ -957,6 +1082,7 @@ impl Compiler<'_> {
             members,
             &[
                 "@value",
+                "@firstOf",
                 "@type",
                 "@language",
                 "@format",
@@ -966,15 +1092,25 @@ impl Compiler<'_> {
             at,
         )?;
         let refuse = |reason: String| HttpSourceError::mapping(at, reason);
-        let Some(read) = json.get("@value") else {
-            return Err(refuse("needs a @value".into()));
-        };
         let has = |key: &str| json.get(key).is_some();
-        if is_iri_value(json, at)? && !has("@map") && !has("@default") {
-            return self.reference(read, at, label, columns);
-        }
-        let from = self.read_from(read, at)?;
-        if matches!(&from, From::Template(t) if t.as_constant().is_some()) {
+        let from = match (json.get("@value"), json.get("@firstOf")) {
+            (Some(read), None) => {
+                if is_iri_value(json, at)? && !has("@map") && !has("@default") {
+                    return self.reference(read, at, label, columns);
+                }
+                self.read_from(read, at)?
+            }
+            (None, Some(each)) => {
+                if is_iri_value(json, at)? && !has("@map") {
+                    return Err(refuse(
+                        "@firstOf is for a value, not for an IRI; its @type cannot be @id".into(),
+                    ));
+                }
+                self.first_of(each, &format!("{at} > @firstOf"))?
+            }
+            _ => return Err(refuse("needs a @value or a @firstOf, and not both".into())),
+        };
+        if from.as_constant().is_some() {
             if has("@map") || has("@format") {
                 return Err(refuse(
                     "a value that is written out needs no conversion".into(),
@@ -997,9 +1133,9 @@ impl Compiler<'_> {
         let (datatype, language) = datatype_and_language(json, self.context, at)?;
         let convert = match (&datatype, json.get("@format")) {
             (_, Some(pattern)) => {
-                let with_time = match datatype.as_deref() {
-                    Some(xsd::DATE) => false,
-                    Some(xsd::DATE_TIME) => true,
+                let date_only = match datatype.as_deref() {
+                    Some(xsd::DATE) => true,
+                    Some(xsd::DATE_TIME) => false,
                     _ => {
                         return Err(refuse(
                             "@format is for an @type of xsd:date or xsd:dateTime".into(),
@@ -1008,7 +1144,7 @@ impl Compiler<'_> {
                 };
                 let written = string(pattern, at)?.to_owned();
                 Convert::Date {
-                    format: DateFormat::parse(&written, with_time).map_err(refuse)?,
+                    format: DateFormat::parse(&written, date_only).map_err(refuse)?,
                     written,
                 }
             }
@@ -1023,7 +1159,37 @@ impl Compiler<'_> {
             (None, None) => Convert::String,
         };
         let field = Field { from, convert };
+        check_written_out(&field, at)?;
         Ok(value(label, field, TermType::Literal, datatype, language))
+    }
+
+    /// `@firstOf`: what to read a value from, in the order to look.
+    fn first_of(&mut self, json: &Json, at: &str) -> Result<From> {
+        let refuse = |reason: String| HttpSourceError::mapping(at, reason);
+        let Json::Array(each) = json else {
+            return Err(refuse(format!("must be a list, not {}", json.kind())));
+        };
+        if each.len() < 2 {
+            return Err(refuse("needs two or more; for one, use @value".into()));
+        }
+        let mut read = Vec::with_capacity(each.len());
+        for (place, one) in each.iter().enumerate() {
+            let from = self.read_from(one, at)?;
+            if matches!(&from, From::Path(path) if path.is_many()) {
+                return Err(refuse(format!(
+                    "`{}` reads many values, and this takes one",
+                    string(one, at)?
+                )));
+            }
+            if from.as_constant().is_some() && place + 1 < each.len() {
+                return Err(refuse(format!(
+                    "what follows `{}` is never read, since that is always there",
+                    string(one, at)?
+                )));
+            }
+            read.push(from);
+        }
+        Ok(From::First(read))
     }
 
     /// `@map`: a term for each code.
@@ -1078,6 +1244,7 @@ impl Compiler<'_> {
                 default,
             },
         };
+        check_written_out(&field, at)?;
         Ok(value(label, field, term_type, datatype, language))
     }
 
@@ -1098,6 +1265,23 @@ impl Compiler<'_> {
             .extend(template.inputs().map(ToOwned::to_owned));
         Ok(From::Template(template))
     }
+}
+
+/// Refuse a `@firstOf` that ends in text no term can be made of. It would be an
+/// error in the first response that has none of the others.
+fn check_written_out(field: &Field, at: &str) -> Result<()> {
+    let From::First(each) = &field.from else {
+        return Ok(());
+    };
+    let Some(text) = each.iter().find_map(From::as_constant) else {
+        return Ok(());
+    };
+    let why = match convert_text(&field.convert, text, at) {
+        Ok(_) => return Ok(()),
+        Err(HttpSourceError::Response { reason, .. }) => reason,
+        Err(_) => "is not one of the codes".to_owned(),
+    };
+    Err(HttpSourceError::mapping(at, format!("`{text}` {why}")))
 }
 
 /// A property read from the response, in a column named `label`.

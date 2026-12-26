@@ -28,8 +28,13 @@ pub struct NodeKind {
 pub enum EdgeTo {
     /// The kind at this place, in the same answer.
     Node(usize),
-    /// A node that the answer says no more about.
-    Reference(IriForm),
+    /// A node by its IRI alone.
+    Reference {
+        iri: IriForm,
+        /// The kinds, by place, that this answer says all there is of if the node
+        /// is one of theirs.
+        within: Vec<usize>,
+    },
 }
 
 /// Which IRIs a map makes.

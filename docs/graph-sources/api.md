@@ -123,6 +123,8 @@ GRAPH <payee-api:main> { ?payee ex:method ?m . ?m ex:dailyLimit ?limit ; ex:bank
   its IRI is an error, and not an empty answer.
 - **Two payees' answers may not agree on their bank.** What a query reads of a bank
   is what the answer about that row's payee says.
+- **A link can lead to a node described elsewhere in the answer**, such as a payee's
+  default method. See [links within an answer](api-mapping.md#links-within-an-answer).
 
 ### Credentials
 

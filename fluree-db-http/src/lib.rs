@@ -44,7 +44,7 @@ pub use config::{ApiGsConfig, Limits, StoredMapping};
 #[cfg(feature = "client")]
 pub use connection_error::ConnectionError;
 pub use error::{HttpSourceError, Result, Withheld};
-pub use fluree_db_r2rml::mapping::{IriForm, NodeKind, TriplesMap};
+pub use fluree_db_r2rml::mapping::{EdgeTo, IriForm, NodeKind, TriplesMap};
 pub use json::Json;
 pub use lookup::RequestIdentity;
 pub use request::{Method, RenderedRequest, Values};

@@ -271,12 +271,12 @@ fn covers(edge: &Edge, predicate: &Predicate, kinds: &[NodeKind]) -> bool {
         edges.filter(|(p, _)| edge.predicate.as_ref().is_none_or(|e| **e == **p))
     });
     targets.into_iter().all(|(_, to)| {
-        let (here, iri): (Option<usize>, &IriForm) = match to {
-            EdgeTo::Node(place) => (Some(*place), &kinds[*place].iri),
-            EdgeTo::Reference(iri) => (None, iri),
+        let (here, iri): (&[usize], &IriForm) = match to {
+            EdgeTo::Node(place) => (std::slice::from_ref(place), &kinds[*place].iri),
+            EdgeTo::Reference { iri, within } => (within, iri),
         };
         supplying(kinds, predicate)
-            .all(|(place, kind)| here == Some(place) || !iri.may_equal(&kind.iri))
+            .all(|(place, kind)| here.contains(&place) || !iri.may_equal(&kind.iri))
     })
 }
 

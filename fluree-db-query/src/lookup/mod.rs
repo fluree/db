@@ -893,7 +893,8 @@ mod tests {
     }
 
     /// A payee with a status, a balance and an `agent` that is a payee too;
-    /// methods in it, whose IRIs hold its key; and in those a bank, whose do not.
+    /// methods in it, whose IRIs hold its key, and one of which it `prefers`; and
+    /// in those a bank, whose do not.
     fn kinds() -> Vec<NodeKind> {
         use fluree_db_r2rml::mapping::{EdgeTo, IriEscape, IriForm};
         let iri = |template: &str| IriForm::Template(template.into(), IriEscape::Unicode);
@@ -907,14 +908,22 @@ mod tests {
             askable,
         };
         let to = |p: &str, to| (format!("http://ex/{p}"), to);
+        let reference = |template: &str, within: &[usize]| EdgeTo::Reference {
+            iri: iri(template),
+            within: within.to_vec(),
+        };
         vec![
             kind(
                 "http://ex/payee/{id}",
                 true,
-                &["status", "balance", "agent", "method"],
+                &["status", "balance", "agent", "method", "prefers"],
                 vec![
-                    to("agent", EdgeTo::Reference(iri("http://ex/payee/{$.agent}"))),
+                    to("agent", reference("http://ex/payee/{$.agent}", &[])),
                     to("method", EdgeTo::Node(1)),
+                    to(
+                        "prefers",
+                        reference("http://ex/payee/{id}/method/{$.p}", &[1]),
+                    ),
                 ],
             ),
             kind(
@@ -1086,6 +1095,18 @@ mod tests {
                 vec![triple(P, "agent", N), triple(N, "status", S)],
                 vec![(P, "agent".into()), (N, "status".into())],
                 false,
+            ),
+            // One that the payee names is in the same answer, and so is not asked
+            // about, whichever way leads to it.
+            (
+                vec![triple(P, "prefers", N), limit()],
+                of_p("prefers > limit"),
+                false,
+            ),
+            (
+                [vec![triple(P, "prefers", N)], bank()].concat(),
+                of_p("prefers > bank name"),
+                true,
             ),
             // The edge may not hold where the method is read.
             (

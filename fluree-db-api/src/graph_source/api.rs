@@ -264,8 +264,11 @@ impl ApiMappings {
             let before = kinds.len();
             kinds.extend(mapping.kinds().iter().cloned().map(|mut kind| {
                 for (_, to) in &mut kind.edges {
-                    if let EdgeTo::Node(place) = to {
-                        *place += before;
+                    match to {
+                        EdgeTo::Node(place) => *place += before,
+                        EdgeTo::Reference { within, .. } => {
+                            within.iter_mut().for_each(|place| *place += before);
+                        }
                     }
                 }
                 kind

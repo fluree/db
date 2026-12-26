@@ -118,10 +118,30 @@ impl Respond for Fake {
     }
 }
 
+/// A [`MockServer`], dropped on a thread of its own. Its drop waits for a lock
+/// that a task can no longer take once it has used up its turn, and so would never
+/// end in a test that has just run a long way without yielding.
+struct Api(Option<MockServer>);
+
+impl std::ops::Deref for Api {
+    type Target = MockServer;
+
+    fn deref(&self) -> &MockServer {
+        self.0.as_ref().expect("held until it is dropped")
+    }
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let server = self.0.take();
+        _ = std::thread::spawn(move || drop(server)).join();
+    }
+}
+
 struct World {
     fluree: Fluree,
     calls: Calls,
-    server: MockServer,
+    server: Api,
 }
 
 impl World {
@@ -227,7 +247,7 @@ async fn world_with(payees: usize, delay: Duration) -> World {
     let world = World {
         fluree,
         calls,
-        server,
+        server: Api(Some(server)),
     };
     let shape = r#"{"@type": "ex:Payee"}"#;
     let texts = mappings.map(|(name, text)| (name, with_subject(text, shape)));
@@ -2045,7 +2065,7 @@ async fn bank() -> World {
     let world = World {
         fluree,
         calls,
-        server,
+        server: Api(Some(server)),
     };
     let mut config = world.source("transfers", &[("transfers", TRANSFERS)]);
     config.ledger = Some("bank:main".into());
@@ -2168,7 +2188,9 @@ async fn a_list_shows_only_the_subjects_the_caller_may_ask_about() {
 }
 
 /// Payees with their payment methods, and each method with its bank. A method's
-/// IRI names its payee, and a bank's does not. The partner is a payee itself.
+/// IRI names its payee, and a bank's does not. The partner is a payee itself. One
+/// method, and one bank, is named again by its IRI alone, and a method names its
+/// payee.
 const PEOPLE: &str = r#"{
   "version": 1,
   "@context": {"ex": "https://example.org/pay#", "xsd": "http://www.w3.org/2001/XMLSchema#"},
@@ -2179,11 +2201,15 @@ const PEOPLE: &str = r#"{
     "@type": "ex:Payee",
     "ex:status": "$.status",
     "ex:agent": {"@id": "https://example.org/payee/{$.agent}"},
+    "ex:main": {"@id": "https://example.org/payee/{payeeId}/method/{$.main}"},
+    "ex:homeBank": {"@id": "https://example.org/bank/{$.homeBank}", "@sameAnswer": true},
+    "ex:oldBank": {"@id": "https://example.org/bank/{$.homeBank}"},
     "ex:method": {
       "@from": "$.methods[*]",
       "@id": "https://example.org/payee/{payeeId}/method/{$.no}",
       "@type": "ex:Method",
       "ex:kind": "$.kind",
+      "ex:holder": {"@id": "https://example.org/payee/{payeeId}"},
       "ex:cap": {"@value": "$.cap", "@type": "xsd:integer"},
       "ex:via": {
         "@from": "$.bank",
@@ -2228,6 +2254,9 @@ fn person(id: usize) -> Option<String> {
     let body = json!({
         "status": (["ACTIVE", "CLOSED"][id % 2]),
         "agent": id % 4 + 1,
+        // Some have no second method for this to name.
+        "main": 1,
+        "homeBank": (methods.len() > 0).then_some(id % 3),
         "methods": methods.collect::<Vec<_>>(),
         "partner": (!id.is_multiple_of(3)).then(|| json!({"id": partner, "nick": format!("nick{partner}")})),
     });
@@ -2286,7 +2315,7 @@ async fn people() -> World {
     let world = World {
         fluree,
         calls,
-        server,
+        server: Api(Some(server)),
     };
     let mapping = with_subject(PEOPLE, r#"{"@type": "ex:Payee"}"#);
     let config = world.source("people", &[("people", &mapping)]);
@@ -2331,6 +2360,15 @@ async fn nested_nodes_answer_as_a_ledger_does() {
         "G{ ?payee ex:partner ?q . ?q ex:nick ?k }",
         "G{ ?payee ex:partner ?q OPTIONAL { ?q ex:nick ?k } }",
         "G{ ?payee ex:method ?m . ?m ex:via <BANK/1> . <BANK/1> ex:bankName ?bn }",
+        // Named by its IRI alone, and described elsewhere in the answer.
+        "G{ ?payee ex:main ?m . ?m ex:cap ?c }",
+        "G{ ?payee ex:main ?m OPTIONAL { ?m ex:cap ?c } }",
+        "G{ ?payee ex:main ?m . ?m ex:via ?b . ?b ex:bankName ?bn }",
+        "G{ ?payee ex:main ?m ; ex:method ?m . ?m ex:kind ?k }",
+        "G{ ?payee ex:homeBank ?b . ?b ex:bankName ?bn }",
+        "G{ ?payee ex:method ?m . ?m ex:holder ?h . ?h ex:status ?s }",
+        "OPTIONAL { G{ ?payee ex:main ?m . ?m ex:kind ?k } }",
+        "FILTER NOT EXISTS { G{ ?payee ex:main ?m . ?m ex:cap ?c } }",
         "FILTER NOT EXISTS { G{ ?payee ex:method ?m . ?m ex:kind \"WIRE\" } }",
         "FILTER EXISTS { G{ ?payee ex:method ?m . ?m ex:via ?b . ?b ex:bankName \"Bank 1\" } }",
         "?payee ex:banksAt ?b . G{ ?payee ex:method ?m . ?m ex:via ?b . ?b ex:bankName ?bn }",
@@ -2339,6 +2377,7 @@ async fn nested_nodes_answer_as_a_ledger_does() {
         // Asked about by its own IRI, which names the payee it is in.
         "?payee ex:prefers ?m . G{ ?m ex:cap ?c }",
         "?payee ex:prefers ?m OPTIONAL { G{ ?m ex:kind ?k ; ex:via ?b . ?b ex:bankName ?bn } }",
+        "?payee ex:prefers ?m . G{ ?m ex:holder ?h . ?h ex:status ?s }",
         // A second block, for what another answer describes.
         "G{ ?payee ex:method ?m } G{ ?m ex:cap ?c }",
         // More than the subject is asked about, and each once.
@@ -2366,6 +2405,31 @@ async fn nested_nodes_answer_as_a_ledger_does() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Which mapping of a source it is that holds the link does not matter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_is_followed_in_a_source_with_other_mappings() {
+    let world = people().await;
+    let any = |mapping| with_subject(mapping, "\"any\"");
+    let mappings = [("balances", any(BALANCES)), ("people", any(PEOPLE))];
+    let mappings: Vec<(&str, &str)> = mappings.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let config = world.source("both", &mappings);
+    world.fluree.create_api_graph_source(config).await.unwrap();
+    for body in [
+        "G{ ?payee ex:main ?m . ?m ex:cap ?c }",
+        "G{ ?payee ex:homeBank ?b . ?b ex:bankName ?bn }",
+        "G{ ?payee ex:method ?m . ?m ex:cap ?c }",
+    ] {
+        let query = format!("SELECT * WHERE {{ {LOCAL} {body} }}");
+        let sources = ["both:main", "people-twin:main"];
+        let rows = same(&world, "FROM <payments:main>", sources, &query, false).await;
+        assert!(
+            rows.as_ref().is_ok_and(|rows| *rows > 0),
+            "{body}: {rows:?}"
+        );
+        assert_eq!(world.asked(), people_asked(1..=PEOPLE_COUNT), "{body}");
+    }
 }
 
 /// Two answers can hold one node and not agree on it. What a query reads of it is
@@ -2487,6 +2551,15 @@ async fn a_nested_node_that_nothing_leads_to_is_refused() {
         (
             "G{ ?payee ex:partner ?q . ?q ex:status ?s }",
             "?q is a value of this block that another request describes",
+        ),
+        // The mapping does not say that this answer describes it.
+        (
+            "G{ ?payee ex:oldBank ?b . ?b ex:bankName ?bn }",
+            "gives <https://example.org/pay#bankName> only of a node inside its answer",
+        ),
+        (
+            "G{ ?payee ex:agent ?a . ?a ex:nick ?n }",
+            "gives <https://example.org/pay#nick> only of a node inside its answer",
         ),
         ("G{ ?m ex:cap ?c }", "nothing binds ?m"),
         (

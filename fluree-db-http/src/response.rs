@@ -394,12 +394,22 @@ fn scalar<'a>(json: &'a Json, at: &str) -> Result<&'a str> {
 
 /// The values of a field for the node at `at`.
 fn read_field(field: &Field, object: &Json, at: &str, values: &Values) -> Result<Vec<String>> {
-    match &field.from {
+    read_from(&field.from, &field.convert, object, at, values)
+}
+
+fn read_from(
+    from: &From,
+    convert: &Convert,
+    object: &Json,
+    at: &str,
+    values: &Values,
+) -> Result<Vec<String>> {
+    match from {
         From::Path(path) => {
             let mut out = Vec::new();
             for hit in path.find(object, at)? {
                 if let Some(json) = hit.present() {
-                    out.extend(convert(&field.convert, json, &hit.at)?);
+                    out.extend(convert_json(convert, json, &hit.at)?);
                 }
             }
             Ok(out)
@@ -408,9 +418,24 @@ fn read_field(field: &Field, object: &Json, at: &str, values: &Values) -> Result
             let Some(text) = fill(template, object, at, values)? else {
                 return Ok(Vec::new());
             };
-            Ok(convert(&field.convert, &Json::String(text), at)?
-                .into_iter()
-                .collect())
+            Ok(convert_text(convert, &text, at)?.into_iter().collect())
+        }
+        From::First(each) => {
+            for from in each {
+                // An API that has nothing to say in a field may say it with "".
+                if let From::Path(path) = from {
+                    let hits = path.find(object, at)?;
+                    let is_blank = |hit: &Hit<'_>| matches!(hit.present(), Some(Json::String(text)) if text.is_empty());
+                    if hits.iter().any(is_blank) {
+                        continue;
+                    }
+                }
+                let read = read_from(from, convert, object, at, values)?;
+                if !read.is_empty() {
+                    return Ok(read);
+                }
+            }
+            Ok(Vec::new())
         }
     }
 }
@@ -434,8 +459,13 @@ fn fill(template: &Template, object: &Json, at: &str, values: &Values) -> Result
     Ok(Some(out))
 }
 
+/// [`convert_json`] of a string.
+pub(crate) fn convert_text(convert: &Convert, text: &str, at: &str) -> Result<Option<String>> {
+    convert_json(convert, &Json::String(text.to_owned()), at)
+}
+
 /// The text of the term `json` stands for; `None` for a code with no value.
-fn convert(convert: &Convert, json: &Json, at: &str) -> Result<Option<String>> {
+fn convert_json(convert: &Convert, json: &Json, at: &str) -> Result<Option<String>> {
     let text = scalar(json, at)?;
     let refuse = |reason: String| Err(HttpSourceError::response(at, reason));
     match convert {

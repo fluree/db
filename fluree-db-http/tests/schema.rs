@@ -66,6 +66,9 @@ fn valid(schema: &Value, value: &Value, root: &Value) -> bool {
                 let names = arg.as_array().unwrap();
                 names.iter().all(|n| o.contains_key(n.as_str().unwrap()))
             }),
+            "minItems" => value
+                .as_array()
+                .is_none_or(|items| items.len() as u64 >= arg.as_u64().unwrap()),
             "minProperties" => object.is_none_or(|o| o.len() as u64 >= arg.as_u64().unwrap()),
             "minLength" => value
                 .as_str()
@@ -134,8 +137,11 @@ fn everything() -> Value {
             "ex:tag": "$.tags[*]",
             "ex:name": { "@value": "$.name", "@language": "en" },
             "ex:on": { "@value": "$.on", "@type": "xsd:date", "@format": "MM/dd/yyyy" },
+            "ex:since": { "@value": "$.at", "@type": "xsd:date", "@format": "iso-date-time" },
+            "ex:alias": { "@firstOf": ["$.alias", "$.name", "none"] },
             "ex:url": { "@value": "$.url", "@type": "@id" },
             "ex:owner": { "@id": "ex:person/{$.owner}" },
+            "ex:main": { "@id": "ex:item/{$.of}/part/{$.main}", "@sameAnswer": true },
             "ex:code": { "@value": "$.code", "@map": { "A": { "@id": "ex:Active" } }, "@default": null },
             "ex:level": { "@value": "$.level", "@map": { "1": { "@value": "1", "@type": "xsd:integer" } },
                           "@default": { "@value": "0", "@type": "xsd:integer" } },
@@ -164,7 +170,7 @@ fn the_schema_accepts_what_compiles() {
 #[test]
 fn the_schema_refuses_the_mistakes_it_can_see() {
     let schema = schema();
-    let breakages: [(&str, Value); 24] = [
+    let breakages: [(&str, Value); 30] = [
         ("/version", json!(2)),
         ("/version", json!("1")),
         ("/$schema", json!(1)),
@@ -195,6 +201,18 @@ fn the_schema_refuses_the_mistakes_it_can_see() {
             json!({ "@value": "$.a", "@typ": "xsd:date" }),
         ),
         ("/node/ex:code", json!({ "@value": "$.a", "@id": "ex:a" })),
+        ("/node/ex:main/@sameAnswer", json!(false)),
+        (
+            "/node/ex:main",
+            json!({ "@id": "ex:item/{id}/part/1", "@sameAnswer": true, "ex:a": "$.a" }),
+        ),
+        ("/node/ex:code", json!({ "@firstOf": "$.a" })),
+        ("/node/ex:code", json!({ "@firstOf": ["$.a"] })),
+        ("/node/ex:code", json!({ "@firstOf": ["$.a", 1] })),
+        (
+            "/node/ex:code",
+            json!({ "@value": "$.a", "@firstOf": ["$.a", "$.b"] }),
+        ),
     ];
     for (at, value) in breakages {
         let mut document = everything();
@@ -246,14 +264,18 @@ fn whatever_compiles_fits_the_schema() {
         json!({ "@value": "x" }),
         json!({ "@value": "$.a" }),
         json!({ "x": "ex:x" }),
+        json!(["$.a", "$.b"]),
+        json!({ "@firstOf": ["$.a", "$.b"] }),
     ];
     let names = [
         "",
         "x",
         "ex:x",
         "@id",
+        "@sameAnswer",
         "@type",
         "@value",
+        "@firstOf",
         "@language",
         "@format",
         "@map",

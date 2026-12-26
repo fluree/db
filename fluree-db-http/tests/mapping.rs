@@ -2,8 +2,8 @@
 //! and a response read into triples.
 
 use fluree_db_http::{
-    check_together, ApiMapping, HttpSourceError, Input, InputSource, Json, Method, SubjectRule,
-    Values, Withheld,
+    check_together, ApiMapping, EdgeTo, HttpSourceError, Input, InputSource, Json, Method,
+    SubjectRule, Values, Withheld,
 };
 
 const PAYEE: &str = include_str!("fixtures/payee.json");
@@ -346,6 +346,50 @@ fn a_property_reads_a_value_text_or_a_reference() {
             r#"{"a": [{"url": "urn:x:1"}, {"url": "urn:x:2"}, {}]}"#,
             vec!["<urn:x:1>".into(), "<urn:x:2>".into()],
         ),
+        // The first that says something.
+        (
+            r#"{"@firstOf": ["$.a", "$.b"]}"#,
+            r#"{"a": "one", "b": "two"}"#,
+            vec!["\"one\"".into()],
+        ),
+        (
+            r#"{"@firstOf": ["$.a.x", "$.b", "$.c"]}"#,
+            r#"{"a": null, "b": "", "c": "three"}"#,
+            vec!["\"three\"".into()],
+        ),
+        (r#"{"@firstOf": ["$.a", "$.b"]}"#, r#"{"b": ""}"#, vec![]),
+        (
+            r#"{"@firstOf": ["$.a", "Thing {$.b}", "Thing {id}"]}"#,
+            r#"{"a": ""}"#,
+            vec!["\"Thing 1\"".into()],
+        ),
+        (
+            r#"{"@firstOf": ["$.a", "$.b", "0"], "@type": "xsd:decimal"}"#,
+            r#"{"b": 0}"#,
+            vec![r#""0"^^<http://www.w3.org/2001/XMLSchema#decimal>"#.into()],
+        ),
+        (
+            r#"{"@firstOf": ["$.a", "none"], "@map": {"none": {"@id": "ex:None"}, "x": {"@id": "ex:X"}}}"#,
+            "{}",
+            vec!["<http://ex.org/None>".into()],
+        ),
+        // A code that stands for no value leaves the next to say.
+        (
+            r#"{"@firstOf": ["$.a", "$.b"], "@map": {"1": "one"}, "@default": null}"#,
+            r#"{"a": "?", "b": "1"}"#,
+            vec!["\"one\"".into()],
+        ),
+        // The date of a time.
+        (
+            r#"{"@value": "$.a", "@type": "xsd:date", "@format": "iso-date-time"}"#,
+            r#"{"a": "2025-03-14T23:30:00-05:00"}"#,
+            vec![r#""2025-03-14"^^<http://www.w3.org/2001/XMLSchema#date>"#.into()],
+        ),
+        (
+            r#"{"@value": "$.a", "@type": "xsd:date", "@format": "epoch-millis"}"#,
+            r#"{"a": 1741917723450}"#,
+            vec![r#""2025-03-14"^^<http://www.w3.org/2001/XMLSchema#date>"#.into()],
+        ),
         // Codes.
         (
             r#"{"@value": "$.a", "@map": {"1": {"@value": "ex:One", "@type": "@id"}}}"#,
@@ -374,6 +418,106 @@ fn a_property_reads_a_value_text_or_a_reference() {
             Ok(expected),
             "{property} over {response}"
         );
+    }
+}
+
+#[test]
+fn a_first_of_that_cannot_work_is_refused() {
+    for (property, message) in [
+        (r#"{"@firstOf": "$.a"}"#, "must be a list, not a string"),
+        (r#"{"@firstOf": ["$.a"]}"#, "for one, use @value"),
+        (r#"{"@firstOf": ["$.a", 1]}"#, "must be a string"),
+        (
+            r#"{"@firstOf": ["$.a", "$.b[*]"]}"#,
+            "`$.b[*]` reads many values",
+        ),
+        (
+            r#"{"@firstOf": ["x", "$.a"]}"#,
+            "what follows `x` is never read",
+        ),
+        (
+            r#"{"@firstOf": ["$.a", "$.b"], "@value": "$.c"}"#,
+            "a @value or a @firstOf, and not both",
+        ),
+        (
+            r#"{"@firstOf": ["$.a", "$.b"], "@type": "@id"}"#,
+            "not for an IRI",
+        ),
+        (
+            r#"{"@firstOf": ["$.a", "none"], "@type": "xsd:decimal"}"#,
+            "`none` is a string, but not a valid xsd:decimal",
+        ),
+        (
+            r#"{"@firstOf": ["$.a", "none"], "@map": {"1": "one"}}"#,
+            "`none` is not one of the codes",
+        ),
+    ] {
+        let err = compile_error(&with_node(&format!(r#""ex:p": {property}"#)));
+        assert!(err.contains(message), "{property}: {err}");
+    }
+}
+
+/// Which of the mapping's nodes a query can go on to from each link, by their
+/// places: the thing, its part and the part's maker.
+#[test]
+fn a_link_leads_to_a_node_that_is_certain_to_be_in_the_answer() {
+    let mapping = |link: &str| {
+        with_node(&format!(
+            r#""ex:link": {link},
+               "ex:part": {{
+                   "@from": "$.parts[*]", "@id": "ex:thing/{{id}}/part/{{$.no}}", "ex:size": "$.size",
+                   "ex:maker": {{"@from": "$.maker", "@id": "ex:maker/{{$.id}}", "ex:name": "$.name"}}
+               }}"#
+        ))
+    };
+    for (link, leads_to) in [
+        (r#"{"@id": "ex:thing/{id}/part/{$.main}"}"#, vec![1]),
+        (r#"{"@id": "ex:thing/{id}"}"#, vec![0]),
+        // Of another thing, or of one that cannot be told from it.
+        (r#"{"@id": "ex:thing/{$.of}/part/{$.main}"}"#, vec![]),
+        (r#"{"@id": "ex:thing/{$.of}"}"#, vec![]),
+        (r#"{"@id": "$.url"}"#, vec![]),
+        // Another answer may describe it.
+        (r#"{"@id": "ex:maker/{$.maker}"}"#, vec![]),
+        (
+            r#"{"@id": "ex:maker/{$.maker}", "@sameAnswer": true}"#,
+            vec![2],
+        ),
+        (
+            r#"{"@id": "ex:thing/{$.of}/part/{$.main}", "@sameAnswer": true}"#,
+            vec![1],
+        ),
+        (r#"{"@id": "$.url", "@sameAnswer": true}"#, vec![1, 2]),
+    ] {
+        let mapping = ApiMapping::compile("test", &mapping(link)).unwrap();
+        let edge = mapping.kinds()[0].edges.iter();
+        let mut edge = edge.filter(|(predicate, _)| predicate == "http://ex.org/link");
+        match edge.next() {
+            Some((_, EdgeTo::Reference { within, .. })) => assert_eq!(*within, leads_to, "{link}"),
+            other => panic!("{link}: {other:?}"),
+        }
+    }
+    for (link, message) in [
+        (
+            r#"{"@id": "ex:shop/{$.shop}", "@sameAnswer": true}"#,
+            "`node > ex:link`: @sameAnswer is for the IRI of a node nested in this mapping",
+        ),
+        // An answer is read for the thing asked about and for no other.
+        (
+            r#"{"@id": "ex:thing/{$.of}", "@sameAnswer": true}"#,
+            "and none has such an IRI",
+        ),
+        (
+            r#"{"@id": "ex:maker/{$.maker}", "@sameAnswer": false}"#,
+            "can only be true",
+        ),
+        (
+            r#"{"@id": "ex:maker/{$.maker}", "@sameAnswer": true, "ex:a": "$.a"}"#,
+            "is not known here",
+        ),
+    ] {
+        let err = compile_error(&mapping(link));
+        assert!(err.contains(message), "{link}: {err}");
     }
 }
 
@@ -437,6 +581,17 @@ fn a_response_that_does_not_fit_says_where() {
             r#"{"@value": "$.a[*]", "@type": "xsd:date", "@format": "MM/dd/yyyy"}"#,
             r#"{"a": ["03/14/2025", "2025-03-14"]}"#,
             "`$.a[1]`: is not written as `MM/dd/yyyy`",
+        ),
+        // One that is there and does not fit is not passed over.
+        (
+            r#"{"@firstOf": ["$.a", "$.b"], "@type": "xsd:decimal"}"#,
+            r#"{"a": "secret", "b": 1}"#,
+            "`$.a`: is a string, but not a valid xsd:decimal",
+        ),
+        (
+            r#"{"@value": "$.a", "@type": "xsd:date", "@format": "iso-date-time"}"#,
+            r#"{"a": "2025-03-14"}"#,
+            "`$.a`: is not written as `iso-date-time`",
         ),
         (
             r#"{"@id": "$.a"}"#,
