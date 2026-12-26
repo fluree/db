@@ -44,6 +44,7 @@ use super::config::{FormatterConfig, OutputFormat};
 use super::datatype::{ill_typed_json_literal, json_document, may_print_bare};
 use super::iri::IriCompactor;
 use super::{FormatError, Result};
+use crate::view::LiveNodes;
 use crate::QueryResult;
 use fluree_db_core::comparator::IndexType;
 use fluree_db_core::list_index::{self, Item, Leaf};
@@ -200,7 +201,8 @@ fn predicate_filter_for_level(level: &NestedSelectSpec) -> Option<Arc<[Sid]>> {
 /// form and are re-encoded at their own crossing, so the decode source is ALWAYS
 /// the lowering view — never `self`, which may be non-primary in a depth-N chain.
 /// A predicate `target` can't encode is dropped (it can hold no such flake),
-/// mirroring the subject-side `encode_iri_strict` in `expand_ref`.
+/// mirroring the subject-side `encode_iri_strict` in `expand_ref`; one of a view
+/// that `is_live` is kept, as its attached source can supply it.
 ///
 /// Mirror of the WHERE-scan's per-graph re-encode (`fluree_db_query::binary_scan`'s
 /// `reencode_sid`); that one preserves an unencodable `Sid`, this one drops it —
@@ -209,10 +211,14 @@ fn reencode_level_for_view(
     level: &NestedSelectSpec,
     lowering: &IriCompactor,
     target: &LedgerSnapshot,
+    is_live: bool,
 ) -> NestedSelectSpec {
     let reencode = |sid: &Sid| -> Option<Sid> {
         let iri = lowering.decode_sid(sid).ok()?;
-        target.encode_iri_strict(&iri)
+        match is_live {
+            true => target.encode_iri(&iri),
+            false => target.encode_iri_strict(&iri),
+        }
     };
     let reencode_map = |m: &std::collections::HashMap<Sid, Option<Box<NestedSelectSpec>>>| {
         m.iter()
@@ -807,7 +813,8 @@ pub async fn format_async(
 
     // Single-view (single-ledger) hydration: one formatter, no cross-ledger
     // routing. `FormatterSet::pick` always falls back to this primary.
-    let formatter = HydrationFormatter::new(db, compactor, config, policy, tracker);
+    let mut formatter = HydrationFormatter::new(db, compactor, config, policy, tracker);
+    formatter.live = live_nodes(result);
     let set = FormatterSet {
         formatters: vec![formatter],
         by_ledger: HashMap::new(),
@@ -850,7 +857,8 @@ pub async fn format_async_dataset(
         ));
     }
 
-    let ctx = DatasetCtx::build(dataset, context, config, tracker);
+    let mut ctx = DatasetCtx::build(dataset, context, config, tracker);
+    ctx.live = live_nodes(result);
     let formatters: Vec<HydrationFormatter> =
         (0..ctx.views.len()).map(|i| ctx.formatter_for(i)).collect();
     let set = FormatterSet {
@@ -868,6 +876,15 @@ struct LedgerView<'a> {
     db: GraphDbRef<'a>,
     compactor: IriCompactor,
     policy: Option<PolicyContext>,
+    /// The name of the graph, or `None` for one of the default graph.
+    scope: Option<Arc<str>>,
+    /// Whether a source is attached to it, so that it has the live values.
+    is_live: bool,
+}
+
+/// The live values read of the nodes that `result` selects, if it names any.
+fn live_nodes(result: &QueryResult) -> Option<&LiveNodes> {
+    result.read_view.as_ref().and_then(|view| view.live())
 }
 
 /// Owns every dataset ledger's [`LedgerView`] and the routing metadata that
@@ -885,6 +902,7 @@ struct DatasetCtx<'a> {
     typed: bool,
     normalize_arrays: bool,
     tracker: Option<&'a Tracker>,
+    live: Option<&'a LiveNodes>,
 }
 
 impl<'a> DatasetCtx<'a> {
@@ -895,10 +913,13 @@ impl<'a> DatasetCtx<'a> {
         tracker: Option<&'a Tracker>,
     ) -> Self {
         // Default graphs first (their indices form the union scope), then named.
-        let graph_views: Vec<&crate::view::GraphDb> = dataset
+        let named = dataset.named_order.iter();
+        let named = named.filter_map(|name| Some((Some(name), dataset.named.get(name)?)));
+        let graph_views: Vec<(Option<&Arc<str>>, &crate::view::GraphDb)> = dataset
             .default
             .iter()
-            .chain(dataset.named.values())
+            .map(|view| (None, view))
+            .chain(named)
             .collect();
         let default_count = dataset.default.len();
 
@@ -906,7 +927,7 @@ impl<'a> DatasetCtx<'a> {
         let mut by_ledger: HashMap<Arc<str>, usize> = HashMap::new();
         let mut default_indices: Vec<usize> = Vec::with_capacity(default_count);
         let mut unrestricted_default_graphs = HashSet::new();
-        for (i, g) in graph_views.iter().enumerate() {
+        for (i, (scope, g)) in graph_views.into_iter().enumerate() {
             let mut view_db = g.as_graph_db_ref();
             if let Some(t) = tracker {
                 view_db = view_db.with_tracker(t);
@@ -915,6 +936,8 @@ impl<'a> DatasetCtx<'a> {
                 db: view_db,
                 compactor: IriCompactor::new(g.snapshot.shared_namespaces(), context),
                 policy: g.policy().cloned(),
+                scope: scope.cloned(),
+                is_live: g.attached().is_some(),
             });
             // First occurrence wins (a ledger may appear as both default and named).
             by_ledger.entry(Arc::clone(&g.ledger_id)).or_insert(i);
@@ -947,6 +970,7 @@ impl<'a> DatasetCtx<'a> {
             typed: config.format == OutputFormat::TypedJson,
             normalize_arrays: config.normalize_arrays,
             tracker,
+            live: None,
         }
     }
 
@@ -971,6 +995,8 @@ impl<'a> DatasetCtx<'a> {
             novelty,
             dataset: Some(self),
             active_idx: idx,
+            live: self.live.filter(|_| view.is_live),
+            scope: view.scope.clone(),
             holds_cells: std::sync::OnceLock::new(),
             hidden_leaves: std::sync::Mutex::default(),
         }
@@ -1214,6 +1240,10 @@ struct HydrationFormatter<'a> {
     /// identifies the view within a hydration's shared cache, so one ledger's
     /// rendering is never served for another's (issue #1259).
     active_idx: usize,
+    /// The live values read of the nodes that are rendered, if any were selected.
+    live: Option<&'a LiveNodes>,
+    /// The graph this formatter reads, as `live` has it.
+    scope: Option<Arc<str>>,
     /// Whether `db` holds an `rdf:first` triple, so a blank-node value may
     /// head a list stored as its triples; read when the crawl first meets a
     /// blank-node value ([`Self::holds_cells`]).
@@ -1251,6 +1281,8 @@ impl<'a> HydrationFormatter<'a> {
             novelty,
             dataset: None,
             active_idx: 0,
+            live: None,
+            scope: None,
             holds_cells: std::sync::OnceLock::new(),
             hidden_leaves: std::sync::Mutex::default(),
         }
@@ -1401,6 +1433,11 @@ impl<'a> HydrationFormatter<'a> {
                 _ => Arc::new(self.fetch_subject_properties(sid, predicate_filter).await?),
             };
 
+            let live = match self.live {
+                Some(live) => live.flakes(&self.scope, self.db.snapshot, sid, level, &flakes),
+                None => Vec::new(),
+            };
+
             // Group flakes by predicate, in predicate order. The order the
             // predicates are formatted in decides which path reaches a shared
             // node first, and so what its cached rendering holds (the cycle
@@ -1408,7 +1445,7 @@ impl<'a> HydrationFormatter<'a> {
             // random per instance, rendered the same subject differently from
             // run to run.
             let mut by_pred: BTreeMap<Sid, Vec<&Flake>> = BTreeMap::new();
-            for flake in flakes.iter() {
+            for flake in flakes.iter().chain(&live) {
                 by_pred.entry(flake.p.clone()).or_default().push(flake);
             }
 
@@ -1680,7 +1717,16 @@ impl<'a> HydrationFormatter<'a> {
             let tview = &ctx.views[tidx];
             // Only a view whose namespace dict can encode the IRI can hold the
             // subject — skip the rest (no scan, no error).
-            let Some(tsid) = tview.db.snapshot.encode_iri_strict(&iri) else {
+            // One that an attached source describes is held by none.
+            let live = ctx.live.filter(|_| tview.is_live);
+            let snapshot = tview.db.snapshot;
+            let tsid = match snapshot.encode_iri_strict(&iri) {
+                None if live.is_some_and(|live| live.has(&tview.scope, &iri)) => {
+                    snapshot.encode_iri(&iri)
+                }
+                tsid => tsid,
+            };
+            let Some(tsid) = tsid else {
                 continue;
             };
             let tfmt = ctx.formatter_for(tidx);
@@ -1703,6 +1749,7 @@ impl<'a> HydrationFormatter<'a> {
                             level,
                             &ctx.views[ctx.primary].compactor,
                             tview.db.snapshot,
+                            live.is_some(),
                         ))
                     })
                     .clone();

@@ -823,9 +823,29 @@ pub struct ReadView {
     binary_store: Option<Arc<BinaryIndexStore>>,
     dict_novelty: Option<Arc<DictNovelty>>,
     runtime_small_dicts: Option<Arc<RuntimeSmallDicts>>,
+    live: Option<Arc<super::LiveNodes>>,
 }
 
 impl ReadView {
+    /// What a query on `db` read, `with` what it read besides.
+    pub(crate) fn read(db: &GraphDb, with: super::ReadWith) -> Self {
+        let view = match with.derived {
+            Some(overlay) => Self::of(&db.reasoned(overlay)),
+            None => Self::of(db),
+        };
+        view.with_live(with.live)
+    }
+
+    /// This state with the live values the query selects of the nodes it returns.
+    pub(crate) fn with_live(mut self, live: Option<Arc<super::LiveNodes>>) -> Self {
+        self.live = live;
+        self
+    }
+
+    pub(crate) fn live(&self) -> Option<&super::LiveNodes> {
+        self.live.as_deref()
+    }
+
     /// What a query that read `db` as it stands read.
     pub(crate) fn of(db: &GraphDb) -> Self {
         Self {
@@ -839,6 +859,7 @@ impl ReadView {
             binary_store: db.binary_store.clone(),
             dict_novelty: db.dict_novelty.clone(),
             runtime_small_dicts: db.runtime_small_dicts.clone(),
+            live: None,
         }
     }
 

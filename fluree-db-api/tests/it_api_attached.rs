@@ -5,7 +5,7 @@
 
 #![cfg(all(feature = "http", feature = "native"))]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fluree_db_api::{ApiError, ApiSourceCreateConfig, Fluree, FlureeBuilder};
@@ -89,6 +89,24 @@ fn payee(id: usize) -> Option<String> {
     Some(body.to_string())
 }
 
+fn payment(id: usize) -> String {
+    json!({"status": format!("PAID {id}"), "fee": id}).to_string()
+}
+
+/// Payments, which share `ex:status` with payees.
+const PAYMENTS: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "https://example.org/pay#", "xsd": "http://www.w3.org/2001/XMLSchema#"},
+  "subject": {"@type": "ex:Payment"},
+  "request": {"get": "/payments/{id}"},
+  "node": {
+    "@id": "https://example.org/payment/{id}",
+    "@type": "ex:Payment",
+    "ex:status": "$.status",
+    "ex:fee": {"@value": "$.fee", "@type": "xsd:integer"}
+  }
+}"#;
+
 /// A [`MockServer`], dropped on a thread of its own: its drop waits for a lock that
 /// a task which has used up its turn never gets.
 struct Api(Option<MockServer>);
@@ -110,6 +128,8 @@ impl Drop for Api {
 
 struct World {
     fluree: Fluree,
+    /// Whether the API answers every request with a 500.
+    fails: Arc<AtomicBool>,
     /// How long it takes to answer, in milliseconds.
     delay: Arc<AtomicUsize>,
     calls: Arc<Mutex<Vec<String>>>,
@@ -215,6 +235,8 @@ async fn world() -> World {
     let calls = Arc::<Mutex<Vec<String>>>::default();
     let server = MockServer::start().await;
     let seen = Arc::clone(&calls);
+    let fails = Arc::<AtomicBool>::default();
+    let failing = Arc::clone(&fails);
     let delay = Arc::<AtomicUsize>::default();
     let delayed = Arc::clone(&delay);
     Mock::given(any())
@@ -222,7 +244,11 @@ async fn world() -> World {
             let path = request.url.path().to_owned();
             let id = |of| path.strip_prefix(of).and_then(|id| id.parse().ok());
             let body = id("/payees/").and_then(payee);
+            let body = body.or_else(|| id("/payments/").map(payment));
             seen.lock().unwrap().push(path);
+            if failing.load(Ordering::Relaxed) {
+                return ResponseTemplate::new(500).set_body_string("secret");
+            }
             let answer = match body {
                 Some(body) => ResponseTemplate::new(200).set_body_string(body),
                 None => ResponseTemplate::new(404),
@@ -234,6 +260,7 @@ async fn world() -> World {
         .await;
     let world = World {
         fluree: FlureeBuilder::memory().build_memory(),
+        fails,
         delay,
         calls,
         server: Api(Some(server)),
@@ -404,6 +431,14 @@ async fn a_live_property_need_not_have_been_stored() {
     let options = fluree_db_api::ReindexOptions::default();
     fluree.reindex("clean:main", options).await.unwrap();
     all_read_of(&world, "clean:main", READS, &all_payees()).await;
+    let select = json!({"?p": ["ex:tag", {"ex:method": ["@id", {"ex:via": ["ex:bankName"]}]}]});
+    let body = json!({"@id": "?p", "@type": "ex:Payee"});
+    let mut nodes = Vec::new();
+    for ledger in ["twin:main", "clean:main"] {
+        let query = selecting(ledger, &select, &body, 0);
+        nodes.push(world.nodes(&query).await.unwrap());
+    }
+    assert_eq!(nodes[0], nodes[1]);
 }
 
 /// The same over an index, whose rows carry its ids in place of terms.
@@ -416,6 +451,288 @@ async fn a_live_property_reads_the_same_over_an_index() {
     }
     all_read(&world, READS, &all_payees()).await;
     all_read(&world, OF_PAYMENTS, &[]).await;
+}
+
+/// Sort the lists and the members of `value`: a set has no order.
+fn in_order(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            items.iter_mut().for_each(in_order);
+            items.sort_by_key(Value::to_string);
+        }
+        Value::Object(members) => {
+            members.values_mut().for_each(in_order);
+            let sorted: std::collections::BTreeMap<_, _> =
+                std::mem::take(members).into_iter().collect();
+            members.extend(sorted);
+        }
+        _ => {}
+    }
+}
+
+/// A JSON-LD query that selects `select` over `from`.
+fn selecting(from: &str, select: &Value, body: &Value, depth: usize) -> Value {
+    json!({
+        "@context": {
+            "ex": PAY, "payee": PAYEE, "pay": PAYMENT,
+            "paidBy": {"@reverse": "ex:to"},
+        },
+        "from": from, "select": select, "where": body, "depth": depth,
+    })
+}
+
+impl World {
+    /// The nodes selected over `from`, in order.
+    async fn nodes(&self, query: &Value) -> Result<Value, ApiError> {
+        let query = self.fluree.query_from().jsonld(query);
+        let mut nodes = query.execute_formatted().await?;
+        in_order(&mut nodes);
+        Ok(nodes)
+    }
+
+    /// Compare what is selected over `shop:main` with what is over its twin, and
+    /// what it asked with `paths`.
+    async fn same_nodes(
+        &self,
+        select: Value,
+        body: Value,
+        depth: usize,
+        paths: &[String],
+    ) -> Result<(), String> {
+        let name = format!("{select} where {body}, depth {depth}");
+        let want = self
+            .nodes(&selecting("twin:main", &select, &body, depth))
+            .await;
+        let want = want.map_err(|e| format!("{name} over the twin: {e}"))?;
+        assert_eq!(self.asked(), [""; 0]);
+        let got = self
+            .nodes(&selecting("shop:main", &select, &body, depth))
+            .await;
+        let got = got.map_err(|e| format!("{name}: {e}"))?;
+        let asked = self.asked();
+        if want.as_array().is_none_or(Vec::is_empty) {
+            return Err(format!("{name}: no nodes, which shows nothing"));
+        }
+        if got != want {
+            let only = |these: &Value, those: &Value| {
+                let (these, those) = (these.as_array().unwrap(), those.as_array().unwrap());
+                let only = these.iter().filter(|node| !those.contains(node));
+                only.take(2)
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n      ")
+            };
+            return Err(format!(
+                "{name}:\n  extra\n      {}\n  missing\n      {}",
+                only(&got, &want),
+                only(&want, &got)
+            ));
+        }
+        match asked == paths {
+            true => Ok(()),
+            false => Err(format!("{name}: asked {asked:?}")),
+        }
+    }
+}
+
+/// A selection of nodes has the live values of the properties it names, wherever it
+/// names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selected_node_has_the_live_properties_that_are_named() {
+    let world = world().await;
+    let all = all_payees();
+    let first_six = &all[..6];
+    let mut failures = Vec::new();
+    for round in ["novelty", "index"] {
+        for (select, body, depth, asked) in [
+            (
+                json!({"?p": ["@id", "ex:status"]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?p": ["@id", "ex:displayName", "ex:status", "ex:limit", "ex:tag"]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?p": ["ex:status"]}),
+                json!({"@id": "?p", "ex:displayName": "?n"}),
+                0,
+                &*all,
+            ),
+            // What the rows needed is not asked for again.
+            (
+                json!({"?p": ["@id", "ex:limit"]}),
+                json!({"@id": "?p", "@type": "ex:Payee", "ex:status": "ACTIVE"}),
+                0,
+                &*all,
+            ),
+            // Nodes that come with the answer, and one that another answer is about.
+            (
+                json!({"?p": ["@id", {"ex:method": ["@id", "ex:cap", "ex:kind"]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?p": ["@id", {"ex:method": ["@id", "@type", {"ex:via": ["@id", "@type", "ex:bankName"]}]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?p": ["@id", {"ex:homeBank": ["ex:bankName"]}, {"ex:partner": ["@id", "ex:nick"]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?p": ["@id", {"ex:agent": ["@id", "ex:displayName", "ex:status"]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?p": ["@id", {"ex:method": {"select": ["@id", "ex:cap"], "orderBy": ["ex:cap"], "limit": 1}}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            // Stored links to nodes with live properties, and back.
+            (
+                json!({"?p": ["@id", {"ex:knows": ["@id", "ex:displayName", "ex:status"]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?p": ["@id", "ex:status", "ex:knows"]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                2,
+                &*all,
+            ),
+            (
+                json!({"?p": ["@id", {"ex:prefers": ["@id", "ex:kind"]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?p": ["@id", "ex:status", {"paidBy": ["@id", "ex:status"]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &*all,
+            ),
+            (
+                json!({"?x": ["@id", "ex:status", "ex:limit", {"ex:to": ["@id", "ex:status"]}]}),
+                json!({"@id": "?x", "@type": "ex:Payment"}),
+                0,
+                first_six,
+            ),
+            (
+                json!({"payee:2": ["@id", "ex:status", {"ex:method": ["ex:kind"]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee"}),
+                0,
+                &all[1..2],
+            ),
+            // A page of rows is all that is asked about.
+            (
+                json!(["?n", {"?p": ["ex:status"]}]),
+                json!([{"@id": "?p", "ex:displayName": "?n"}, ["filter", "(= ?n \"n4\")"]]),
+                0,
+                &all[3..4],
+            ),
+        ] {
+            let same = world.same_nodes(select, body, depth, asked).await;
+            failures.extend(same.err().map(|why| format!("{round}, {why}")));
+        }
+        for ledger in ["shop:main", "twin:main"] {
+            let options = fluree_db_api::ReindexOptions::default();
+            world.fluree.reindex(ledger, options).await.unwrap();
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// A `*` names no property: it leaves the live ones out and asks for none, but for
+/// those named beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wildcard_leaves_out_what_is_live() {
+    let world = world().await;
+    let payees = json!({"@id": "?p", "@type": "ex:Payee"});
+    world.fluree.create_ledger("bare:main").await.unwrap();
+    world.write("bare:main", &stored()).await;
+    let get = |from: &'static str, select: Value, depth: usize| {
+        let query = selecting(from, &select, &payees, depth);
+        let world = &world;
+        async move { world.nodes(&query).await.unwrap() }
+    };
+    for depth in [0, 1] {
+        let bare = get("bare:main", json!({"?p": ["*"]}), depth).await;
+        assert_eq!(get("shop:main", json!({"?p": ["*"]}), depth).await, bare);
+        assert_eq!(world.asked(), [""; 0]);
+    }
+    let named = json!({"?p": ["*", "ex:status", {"ex:method": ["ex:kind"]}]});
+    let listed = json!({"?p": [
+        "@id", "ex:displayName", "ex:floor", "ex:prefers", "ex:banksAt", "ex:knows",
+        "ex:status", {"ex:method": ["ex:kind"]},
+    ]});
+    let want = get("twin:main", listed, 0).await;
+    let mut got = get("shop:main", named, 0).await;
+    for node in got.as_array_mut().unwrap() {
+        let class = node.as_object_mut().unwrap().remove("@type");
+        assert_eq!(class, Some(json!("ex:Payee")));
+    }
+    assert_eq!(got, want);
+    assert_eq!(world.asked(), all_payees());
+    // One that is expanded by itself is read as the first is.
+    let first = json!({"@id": "?p", "ex:displayName": "n1"});
+    let deep = selecting("shop:main", &json!({"?p": ["*", "ex:status"]}), &first, 1);
+    let deep = world.nodes(&deep).await.unwrap();
+    assert_eq!(deep[0]["ex:knows"]["ex:status"], "CLOSED", "{deep}");
+    assert_eq!(world.asked(), ["/payees/1", "/payees/3"]);
+
+    // Several values are in the order an index has them, not in the API's.
+    let tags = selecting("shop:main", &json!({"payee:2": ["ex:tag"]}), &payees, 0);
+    let tags = world.fluree.query_from().jsonld(&tags);
+    let tags = tags.execute_formatted().await.unwrap();
+    assert_eq!(tags, json!([{"ex:tag": ["t0", "t1"]}]));
+}
+
+/// What cannot be read of a node is an error that says so, not a node without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selection_that_cannot_be_live_is_refused_by_name() {
+    let world = world().await;
+    let payees = json!({"@id": "?p", "@type": "ex:Payee"});
+    let banks = json!([payees, {"@id": "?p", "ex:banksAt": "?b"}]);
+    world
+        .write("shop:main", &format!("<{BANK}1> a <{PAY}Bank> ."))
+        .await;
+    for (select, body, why) in [
+        (
+            json!({"?p": [{"@reverse:ex:agent": ["@id"]}]}),
+            &payees,
+            "nothing else binds",
+        ),
+        (
+            json!({"?b": ["ex:bankName"]}),
+            &banks,
+            "only in the answers about the nodes that lead to it",
+        ),
+    ] {
+        let error = world.nodes(&selecting("shop:main", &select, body, 0)).await;
+        let error = error.map(|nodes| panic!("{select}: {nodes}")).unwrap_err();
+        assert_eq!(error.status_code(), 400, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains(why) && error.contains("is selected of the nodes"),
+            "{error}"
+        );
+    }
+    assert_eq!(world.asked(), [""; 0]);
 }
 
 /// The requests that a batch of rows needs are made side by side, also where an
@@ -766,6 +1083,492 @@ async fn an_attachment_that_cannot_work_is_an_error() {
     assert_eq!(world.asked(), [""; 0]);
 }
 
+/// The answer to one query on each route that runs somebody's query.
+async fn by_every_route(world: &World, ledger: &str, body: &str) -> Vec<(String, Vec<String>)> {
+    let fluree = &world.fluree;
+    let of = |route: &str, answer: Value| (route.to_string(), rows_of(&answer));
+    let plain = sparql("", body);
+    let from = sparql(&format!("FROM <{ledger}>"), body);
+    let mut answers = Vec::new();
+    let query = fluree.query_from().sparql(&from);
+    answers.push(of("query_from", query.execute_formatted().await.unwrap()));
+    let query = fluree.query_from().sparql(&from);
+    answers.push(of(
+        "query_from, tracked",
+        query.execute_tracked().await.unwrap().result,
+    ));
+    let graph = fluree.graph(ledger);
+    let query = graph.query().sparql(&plain);
+    answers.push(of("graph", query.execute_formatted().await.unwrap()));
+    let query = graph.query().sparql(&plain);
+    answers.push(of(
+        "graph, tracked",
+        query.execute_tracked().await.unwrap().result,
+    ));
+    let query = graph.query().sparql(&plain);
+    let text = query.execute_formatted_json_bytes().await.unwrap();
+    answers.push(of("graph, bytes", serde_json::from_slice(&text).unwrap()));
+
+    let view = fluree.db(ledger).await.unwrap();
+    let view = fluree.wrap_policy_defaults(view).await.unwrap();
+    let query = view.query(fluree).sparql(&plain);
+    answers.push(of("view", query.execute_formatted().await.unwrap()));
+    for _ in 0..2 {
+        let outcome = fluree_db_api::ResultCacheOutcome::default();
+        let query = view.query(fluree).sparql(&plain).result_cache(&outcome);
+        answers.push(of(
+            "view, result cache",
+            query.execute_formatted().await.unwrap(),
+        ));
+        let status = outcome.status().unwrap().header_value();
+        assert_eq!(
+            status.contains("live values"),
+            ledger == "shop:main",
+            "{status}"
+        );
+    }
+
+    let plan = fluree
+        .plan_stream_query(&view, &fluree_db_api::OwnedStreamQuery::Sparql(plain))
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+    let (tracker, options) = (fluree_db_api::Tracker::disabled(), Default::default());
+    fluree.run_stream_query(plan, tracker, options, tx).await;
+    let mut text = String::new();
+    while let Some(chunk) = rx.recv().await {
+        text.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    let lines = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let rows = lines.filter(|record| record["type"] == "row");
+    let mut rows: Vec<String> = rows.map(|record| record.to_string()).collect();
+    rows.sort();
+    answers.push(("stream".into(), rows));
+    answers
+}
+
+/// Every route that runs somebody's query reads live values.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_route_reads_live() {
+    let world = world().await;
+    for body in [
+        "?payee a ex:Payee ; ex:status ?s ; ex:limit ?l",
+        "?payee ex:displayName ?n OPTIONAL { ?payee ex:method ?m . ?m ex:cap ?c }",
+    ] {
+        let want = by_every_route(&world, "twin:main", body).await;
+        assert_eq!(world.asked(), [""; 0]);
+        let got = by_every_route(&world, "shop:main", body).await;
+        for ((route, got), (_, want)) in got.iter().zip(&want) {
+            assert!(!want.is_empty(), "{route}");
+            assert_eq!(got, want, "{route}, {body}");
+        }
+        // Each is a query of its own, with what it asks itself.
+        assert_eq!(world.asked().len(), want.len() * COUNT);
+    }
+    // Nodes, over one view.
+    let select = json!({"?p": ["@id", "ex:status", {"ex:method": ["ex:cap"]}]});
+    let body = json!({"@id": "?p", "@type": "ex:Payee"});
+    let mut nodes = Vec::new();
+    for ledger in ["twin:main", "shop:main"] {
+        let mut query = selecting(ledger, &select, &body, 0);
+        query.as_object_mut().unwrap().remove("from");
+        let graph = world.fluree.graph(ledger);
+        let plain = graph.query().jsonld(&query).execute_formatted().await;
+        let tracked = graph.query().jsonld(&query).execute_tracked().await;
+        let mut of_ledger = [plain.unwrap(), tracked.unwrap().result];
+        of_ledger.iter_mut().for_each(in_order);
+        assert_eq!(of_ledger[0], of_ledger[1]);
+        nodes.push(of_ledger);
+    }
+    assert_eq!(nodes[0], nodes[1]);
+    assert_eq!(world.asked().len(), 2 * COUNT);
+}
+
+/// Cypher and GraphQL read them too.
+#[tokio::test(flavor = "multi_thread")]
+async fn cypher_and_graphql_read_live() {
+    let world = world().await;
+    let fluree = &world.fluree;
+    let view = |ledger: &'static str| async move {
+        let view = fluree.db(ledger).await.unwrap();
+        let view = fluree.wrap_policy_defaults(view).await.unwrap();
+        view.with_default_context(Some(json!({"@vocab": PAY})))
+    };
+    let (shop, twin) = (view("shop:main").await, view("twin:main").await);
+    let mut failures = Vec::new();
+    for query in [
+        "MATCH (p:Payee) RETURN p.displayName, p.status",
+        "MATCH (p:Payee {status: 'ACTIVE'}) RETURN p.displayName",
+        "MATCH (p:Payee) WHERE p.limit > 30 RETURN p.displayName, p.limit",
+        "MATCH (p:Payee)-[:method]->(m) RETURN p.displayName, m.cap",
+        "MATCH (p:Payee) OPTIONAL MATCH (p)-[:method]->(m) RETURN p.displayName, m.kind",
+        "MATCH (p:Payee) WITH p, p.status AS s RETURN s, count(p)",
+        "MATCH (x:Payment)-[:to]->(p) RETURN x.status, p.displayName, p.status",
+        "MATCH (p:Payee) WHERE p.limit IS NULL RETURN p.displayName",
+    ] {
+        let mut answers = Vec::new();
+        for view in [&twin, &shop] {
+            let answer = match fluree.query_cypher(view, query).await {
+                Ok(result) => result.to_cypher_json_async(view.as_graph_db_ref()).await,
+                Err(e) => {
+                    failures.push(format!("{query}: {e}"));
+                    break;
+                }
+            };
+            let mut answer = answer.unwrap();
+            in_order(&mut answer);
+            answers.push(answer);
+        }
+        let asked = world.asked().len();
+        if let [want, got] = &answers[..] {
+            if want != got {
+                failures.push(format!("{query}\n    {got}\n    not\n    {want}"));
+            }
+            if asked == 0 || asked > COUNT {
+                failures.push(format!("{query}: asked {asked}"));
+            }
+        }
+    }
+    let request = |fields: &str| {
+        let document = format!("{{ payees {{ {fields} }} }}");
+        fluree_db_api::graphql::GraphQlRequest::new(document)
+    };
+    for fields in ["displayName status limit", "displayName method { cap }"] {
+        let mut answers = Vec::new();
+        for view in [&twin, &shop] {
+            let mut answer = fluree.graphql(view, &request(fields)).await.unwrap();
+            in_order(&mut answer);
+            answers.push(answer);
+        }
+        if answers[0] != answers[1] || answers[0].get("errors").is_some() {
+            failures.push(format!(
+                "{fields}\n    {}\n    not\n    {}",
+                answers[1], answers[0]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Live values are shown under the rules of the graph, as stored ones are.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_values_are_under_the_rules_of_the_graph() {
+    let world = world().await;
+    let rules = "https://ns.flur.ee/db#";
+    let of = |iri: &str| json!([{"@id": format!("{PAY}{iri}")}]);
+    let rule = |id: &str, rest: Value| {
+        let mut rule = json!({
+            "@id": format!("{PAY}{id}"), "@type": format!("{rules}AccessPolicy"),
+            "f:action": {"@id": format!("{rules}view")},
+        });
+        let more = rest.as_object().unwrap().clone();
+        rule.as_object_mut().unwrap().extend(more);
+        rule
+    };
+    let only = |pattern: Value| {
+        let mut query = json!({"@context": {"ex": PAY}});
+        query["where"] = pattern;
+        json!({"@type": "@json", "@value": query})
+    };
+    let deny = |on: Value| {
+        let mut on = on;
+        on["f:allow"] = json!(false);
+        json!({"default-allow": true, "policy": [rule("deny", on)]})
+    };
+    let type_iri = json!([{"@id": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"}]);
+    let n2 = || only(json!({"@id": "?$this", "ex:displayName": "n2"}));
+    let all = || {
+        vec![
+            ("no rule", json!({})),
+            (
+                "a property denied",
+                deny(json!({"f:onProperty": of("limit")})),
+            ),
+            ("a class denied", deny(json!({"f:onClass": of("Payee")}))),
+            (
+                "a property of a class denied",
+                deny(json!({"f:onProperty": of("limit"), "f:onClass": of("Payee")})),
+            ),
+            (
+                "the same of the other class",
+                deny(json!({"f:onProperty": of("limit"), "f:onClass": of("Payment")})),
+            ),
+            (
+                "what is allowed",
+                json!({"default-allow": false, "policy": [
+                    rule("name", json!({"f:onProperty": of("displayName"), "f:allow": true})),
+                    rule("status", json!({"f:onProperty": of("status"), "f:allow": true})),
+                    rule("type", json!({"f:onProperty": type_iri, "f:allow": true})),
+                ]}),
+            ),
+            ("nothing allowed", json!({"default-allow": false})),
+            (
+                "a condition on the subject",
+                json!({"default-allow": true, "policy": [
+                    rule("one", json!({"f:required": true, "f:onProperty": of("status"), "f:query": n2()})),
+                ]}),
+            ),
+            (
+                "rules of the ledger",
+                json!({"policy-class": [format!("{PAY}Rule")], "default-allow": true}),
+            ),
+            (
+                "a condition of the ledger",
+                json!({"policy-class": [format!("{PAY}Some")], "default-allow": true}),
+            ),
+        ]
+    };
+    let stored = json!({"@context": {"ex": PAY, "f": rules}, "@graph": [
+        {"@id": "ex:r1", "@type": ["f:AccessPolicy", "ex:Rule"], "f:action": {"@id": "f:view"},
+         "f:onProperty": {"@id": "ex:limit"}, "f:allow": false},
+        {"@id": "ex:r2", "@type": ["f:AccessPolicy", "ex:Some"], "f:action": {"@id": "f:view"},
+         "f:required": true, "f:onProperty": {"@id": "ex:limit"}, "f:query": n2()},
+    ]});
+    for ledger in ["shop:main", "twin:main"] {
+        let state = world.fluree.ledger(ledger).await.unwrap();
+        world.fluree.insert(state, &stored).await.unwrap();
+    }
+    let payee = json!({"@id": "?p", "ex:displayName": "?n"});
+    let mut failures = Vec::new();
+    let mut counts = Vec::new();
+    for (name, opts) in all() {
+        for (select, body) in [
+            (
+                json!(["?n", "?s"]),
+                json!([payee, {"@id": "?p", "ex:status": "?s"}]),
+            ),
+            (
+                json!(["?n", "?s", "?l"]),
+                json!([payee, ["optional", {"@id": "?p", "ex:status": "?s"}], ["optional", {"@id": "?p", "ex:limit": "?l"}]]),
+            ),
+            (
+                json!(["?n", "?c"]),
+                json!([payee, {"@id": "?p", "ex:method": {"ex:cap": "?c"}}]),
+            ),
+            (
+                json!(["?x", "?l"]),
+                json!({"@id": "?x", "@type": "ex:Payment", "ex:limit": "?l"}),
+            ),
+            (
+                json!({"?p": ["@id", "ex:status", "ex:limit", {"ex:method": ["ex:cap"]}]}),
+                payee.clone(),
+            ),
+        ] {
+            let mut answers = Vec::new();
+            for ledger in ["twin:main", "shop:main"] {
+                let mut query = selecting(ledger, &select, &body, 0);
+                query["opts"] = opts.clone();
+                let answer = world.nodes(&query).await;
+                answers.push(answer.map_err(|e| e.to_string()));
+            }
+            let rows = answers[0]
+                .as_ref()
+                .ok()
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            counts.push(rows);
+            if answers[0] != answers[1] || answers[0].is_err() {
+                failures.push(format!(
+                    "{name}, {select}:\n    {:?}\n    not\n    {:?}",
+                    answers[1], answers[0]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    // The rules differ in what they show, or none of this shows anything.
+    counts.sort_unstable();
+    counts.dedup();
+    assert!(counts.len() > 4, "{counts:?}");
+}
+
+/// A query of several graphs reads the live values of those that have a source
+/// attached, beside what the others store.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_graphs_are_read_as_one() {
+    let world = world().await;
+    world.fluree.create_ledger("notes:main").await.unwrap();
+    let mut notes = String::new();
+    for id in 1..=4 {
+        let status = ["ACTIVE", "NOTED"][id % 2];
+        notes += &format!(
+            "<urn:note:n{id}> <{PAY}about> <{PAYEE}{id}> ; <{PAY}status> \"OPEN\" .
+             <{PAYEE}{id}> <{PAY}status> \"{status}\" ; <{PAY}rating> {id} .\n"
+        );
+    }
+    world.write("notes:main", &notes).await;
+    let four = &all_payees()[..4];
+    let mut failures = Vec::new();
+    for (from, body, asked) in [
+        ("FROM <L> FROM <notes:main>", "?n ex:about ?p . ?p ex:status ?s", four),
+        ("FROM <notes:main> FROM <L>", "?n ex:about ?p . ?p ex:status ?s", four),
+        ("FROM <L> FROM <notes:main>", "?p a ex:Payee ; ex:status ?s", &*all_payees()),
+        ("FROM <L> FROM <notes:main>", "?p ex:rating ?r ; ex:status ?s ; ex:limit ?l", four),
+        ("FROM <L> FROM <notes:main>", "?p ex:rating ?r ; ex:method ?m . ?m ex:cap ?c", four),
+        ("FROM <L> FROM <notes:main>", "?n ex:about ?p ; ex:status ?s OPTIONAL { ?p ex:tag ?t }", four),
+        ("FROM <notes:main> FROM NAMED <L>", "?n ex:about ?p GRAPH <L> { ?p ex:status ?s }", four),
+        ("FROM <notes:main> FROM NAMED <L>", "?n ex:about ?p . ?p ex:status ?s", &[]),
+        ("FROM <L> FROM NAMED <notes:main>", "GRAPH <notes:main> { ?n ex:about ?p } ?p ex:status ?s", four),
+        ("FROM NAMED <L> FROM NAMED <notes:main>", "GRAPH <notes:main> { ?p ex:rating ?r } GRAPH <L> { ?p ex:status ?s ; ex:method ?m . ?m ex:kind ?k }", four),
+    ] {
+        let of = |ledger: &str| sparql(&from.replace("<L>", &format!("<{ledger}>")), &body.replace("<L>", &format!("<{ledger}>")));
+        let want = world.run(&of("twin:main")).await.unwrap();
+        let got = world.run(&of("shop:main")).await;
+        let paths = world.asked();
+        match got {
+            Ok(got) if got == want && !want.is_empty() && paths == asked => {}
+            Ok(got) => failures.push(format!("{from}, {body}: {} rows, not {}, asked {paths:?}", got.len(), want.len())),
+            Err(e) => failures.push(format!("{from}, {body}: {e}")),
+        }
+    }
+    let note = json!({"@id": "?n", "ex:about": {"@id": "?p"}});
+    for (select, body, asked) in [
+        (
+            json!({"?p": ["@id", "ex:status", "ex:rating", "ex:limit"]}),
+            note.clone(),
+            four,
+        ),
+        (
+            json!({"?n": ["@id", "ex:status", {"ex:about": ["@id", "ex:status", "ex:displayName", {"ex:method": ["@id", "ex:cap", {"ex:via": ["ex:bankName"]}]}]}]}),
+            note.clone(),
+            four,
+        ),
+        (
+            json!({"?p": ["@id", {"ex:knows": ["@id", "ex:status"]}]}),
+            json!({"@id": "?p", "@type": "ex:Payee"}),
+            &*all_payees(),
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for ledger in ["twin:main", "shop:main"] {
+            for from in [[ledger, "notes:main"], ["notes:main", ledger]] {
+                let mut query = selecting(ledger, &select, &body, 0);
+                query["from"] = json!(from);
+                answers.push(world.nodes(&query).await.map_err(|e| e.to_string()));
+                let paths = world.asked();
+                if ledger == "shop:main" && paths != asked {
+                    failures.push(format!("{select} from {from:?}: asked {paths:?}"));
+                }
+            }
+        }
+        if answers
+            .iter()
+            .any(|answer| *answer != answers[0] || answer.is_err())
+        {
+            let one = answers.iter().map(|answer| match answer {
+                Ok(nodes) => nodes[0].to_string(),
+                Err(e) => e.clone(),
+            });
+            let one: Vec<String> = one.collect();
+            failures.push(format!("{select}:\n    {}", one.join("\n    ")));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    // Nodes found in a graph that is named are read there.
+    let mut nodes = Vec::new();
+    for ledger in ["twin:main", "shop:main"] {
+        let body = json!([["graph", ledger, {"@id": "?p", "ex:displayName": "n2"}]]);
+        let select = json!({"?p": ["@id", "ex:status", {"ex:method": ["ex:cap"]}]});
+        let mut query = selecting(ledger, &select, &body, 0);
+        query["from"] = json!("notes:main");
+        query["fromNamed"] = json!([ledger]);
+        nodes.push(world.nodes(&query).await.unwrap());
+    }
+    assert_eq!(nodes[1], nodes[0]);
+    assert!(nodes[1][0].get("ex:method").is_some(), "{}", nodes[1]);
+    assert_eq!(world.asked(), ["/payees/2"]);
+    // Which of the graphs a variable is, is known too late.
+    let any = sparql(
+        "FROM NAMED <shop:main>",
+        "GRAPH ?g { ?p a ex:Payee ; ex:status ?s }",
+    );
+    let error = world.run(&any).await.unwrap_err().to_string();
+    assert!(
+        error.contains("GRAPH with a variable; name the graph"),
+        "{error}"
+    );
+}
+
+/// Two sources attached to a graph, and one of them named beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn sources_are_read_side_by_side() {
+    let world = world().await;
+    let mut payments = world.source("payments-api", "shop:main", PAYMENTS);
+    payments.ledger_policy = true;
+    world
+        .fluree
+        .create_api_graph_source(payments)
+        .await
+        .unwrap();
+    let both =
+        "f:liveSource [ f:apiSource <payees-api:main> ], [ f:apiSource <payments-api:main> ]";
+    world.attach("shop:main", both).await;
+    let of = |of: &str, ids: std::ops::RangeInclusive<usize>| {
+        ids.map(|id| format!("/{of}/{id}")).collect::<Vec<_>>()
+    };
+    let six = [of("payees", 1..=6), of("payments", 1..=6)].concat();
+    for (from, body, rows, asked) in [
+        (
+            "",
+            "?x a ex:Payment ; ex:status ?s ; ex:fee ?f",
+            6,
+            of("payments", 1..=6),
+        ),
+        // The one property, of either class.
+        (
+            "",
+            "?x ex:to ?p ; ex:status ?s . ?p ex:status ?t",
+            5,
+            six.clone(),
+        ),
+        (
+            "",
+            "{ ?x a ex:Payment } UNION { ?x a ex:Payee } ?x ex:status ?s",
+            14,
+            [all_payees(), of("payments", 1..=6)].concat(),
+        ),
+        (
+            "",
+            "VALUES ?x { <https://example.org/payment/1> <PAYEE/2> <urn:other> } ?x ex:status ?s",
+            3,
+            vec!["/payees/2".into(), "/payments/1".into()],
+        ),
+        // A node selected and a source named ask once between them.
+        (
+            "FROM NAMED <payments-api:main>",
+            "?x a ex:Payment ; ex:fee ?f GRAPH <payments-api:main> { ?x ex:status ?s }",
+            6,
+            of("payments", 1..=6),
+        ),
+    ] {
+        let query = sparql(&format!("FROM <shop:main> {from}"), body);
+        let got = world
+            .run(&query)
+            .await
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+        let paths = world.asked();
+        assert_eq!((got.len(), paths), (rows, asked), "{body}: {got:?}");
+        assert!(
+            got.iter()
+                .all(|row| !row.contains("STALE") && !row.contains("SETTLED")),
+            "{got:?}"
+        );
+    }
+    let select = json!({"?x": ["@id", "ex:status", "ex:fee", {"ex:to": ["ex:status"]}]});
+    let body = json!({"@id": "?x", "@type": "ex:Payment"});
+    let nodes = world
+        .nodes(&selecting("shop:main", &select, &body, 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        nodes[1],
+        json!({"@id": "pay:2", "ex:status": "PAID 2", "ex:fee": 2, "ex:to": {"@id": "payee:2", "ex:status": "ACTIVE"}})
+    );
+    assert_eq!(world.asked(), six);
+}
+
 /// A source can be attached to one graph of a ledger and not to the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_can_be_attached_to_one_graph() {
@@ -875,4 +1678,224 @@ async fn an_explain_names_what_is_live() {
         .explain_sparql(&twin, &sparql("", "?p a ex:Payee"))
         .await;
     assert!(plan.unwrap().get("live").is_none());
+}
+
+/// An API that fails fails the query: a value left out would read as the API saying
+/// there is none, and a stored one as what it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_api_that_fails_fails_the_query() {
+    let world = world().await;
+    world.fails.store(true, Ordering::Relaxed);
+    let mut errors = Vec::new();
+    for body in [
+        "?p a ex:Payee ; ex:status ?s",
+        "?p a ex:Payee OPTIONAL { ?p ex:status ?s }",
+        "?p a ex:Payee FILTER NOT EXISTS { ?p ex:status ?s }",
+        "?p a ex:Payee OPTIONAL { ?p ex:knows ?o . ?o ex:status ?s }",
+    ] {
+        let error = world.run(&sparql("FROM <shop:main>", body)).await;
+        errors.push(error.map(|rows| panic!("{body}: {rows:?}")).unwrap_err());
+    }
+    let select = json!({"?p": ["ex:displayName", "ex:status"]});
+    let body = json!({"@id": "?p", "@type": "ex:Payee"});
+    let error = world
+        .nodes(&selecting("shop:main", &select, &body, 0))
+        .await;
+    errors.push(error.map(|nodes| panic!("{nodes}")).unwrap_err());
+    for error in errors {
+        assert_eq!(error.status_code(), 502, "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains("GET /payees/{payeeId}") && !error.contains("secret"),
+            "{error}"
+        );
+    }
+    // What does not read them does not depend on it.
+    let names = sparql("FROM <shop:main>", "?p a ex:Payee ; ex:displayName ?n");
+    assert_eq!(world.run(&names).await.unwrap().len(), COUNT);
+}
+
+/// A request can carry what the caller's session holds, and no request is made about
+/// a payee that the caller cannot see.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_property_is_read_as_the_caller() {
+    let world = world().await;
+    let of_session = PAYEES.replace(
+        r#""request": {"get": "/payees/{payeeId}"}"#,
+        r#""request": {"get": "/payees/{payeeId}", "headers": {"X-Tenant": "{session.tenant}"}}"#,
+    );
+    let source = world.source("session-api", "shop:main", &of_session);
+    world.fluree.create_api_graph_source(source).await.unwrap();
+    let live = "f:liveSource <urn:cfg:session> . <urn:cfg:session> f:apiSource <session-api:main>";
+    world.attach("shop:main", live).await;
+
+    let query = sparql("FROM <shop:main>", "?p a ex:Payee ; ex:status ?s");
+    let error = world.run(&query).await.unwrap_err();
+    assert!(error.to_string().contains("session.tenant"), "{error}");
+    assert_eq!((error.status_code(), world.asked().len()), (400, 0));
+    let options =
+        fluree_db_api::QueryExecutionOptions::new().with_session_values([("tenant", "north")]);
+    let answer = world
+        .fluree
+        .query_from()
+        .sparql(&query)
+        .execution_options(options);
+    let rows = rows_of(&answer.execute_formatted().await.unwrap());
+    assert_eq!((rows.len(), world.asked().len()), (COUNT - 1, COUNT));
+    let requests = world.server.received_requests().await.unwrap();
+    let last = &requests.last().unwrap().headers;
+    assert_eq!(last["X-Tenant"], "north");
+
+    world.attach("shop:main", ATTACHED).await;
+    let sees_one = json!({"default-allow": true, "policy": [{
+        "@id": format!("{PAY}one"), "@type": "https://ns.flur.ee/db#AccessPolicy",
+        "f:action": {"@id": "https://ns.flur.ee/db#view"}, "f:required": true,
+        "f:onClass": [{"@id": format!("{PAY}Payee")}],
+        "f:query": {"@type": "@json", "@value": {
+            "@context": {"ex": PAY}, "where": {"@id": "?$this", "ex:displayName": "n2"},
+        }},
+    }]});
+    let some = json!([{"@id": "payee:1"}, {"@id": "payee:2"}, {"@id": "payee:3"}]);
+    for (select, body) in [
+        (
+            json!(["?p", "?s"]),
+            json!([["values", ["?p", some]], {"@id": "?p", "ex:status": "?s"}]),
+        ),
+        (
+            json!({"?p": ["ex:status"]}),
+            json!([["values", ["?p", some]], {"@id": "?p", "@type": "ex:Payee"}]),
+        ),
+    ] {
+        let mut query = selecting("shop:main", &select, &body, 0);
+        query["opts"] = sees_one.clone();
+        let rows = world.nodes(&query).await.unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+        assert_eq!(world.asked(), ["/payees/2"]);
+    }
+}
+
+/// The union of a ledger's graphs, read as its default graph.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_union_default_graph_reads_live() {
+    let world = world().await;
+    let more = format!(
+        "GRAPH <urn:g:more> {{ <{PAYEE}1> <{PAY}status> \"NAMED\" ; <{PAY}badge> \"b1\" .
+         <{PAYEE}2> <{PAY}status> \"ACTIVE\" ; <{PAY}badge> \"b2\" . }}"
+    );
+    for ledger in ["shop:main", "twin:main"] {
+        world.write(ledger, &more).await;
+    }
+    let payee = json!({"@id": "?p", "@type": "ex:Payee"});
+    for (select, body, asked) in [
+        (
+            json!(["?p", "?s"]),
+            json!([payee, {"@id": "?p", "ex:status": "?s"}]),
+            &all_payees()[..],
+        ),
+        (
+            json!(["?p", "?s"]),
+            json!({"@id": "?p", "ex:badge": "?b", "ex:status": "?s"}),
+            &all_payees()[..2],
+        ),
+        (
+            json!({"?p": ["@id", "ex:status"]}),
+            payee.clone(),
+            &all_payees()[..],
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for ledger in ["twin:main", "shop:main"] {
+            let mut query = selecting(ledger, &select, &body, 0);
+            query["opts"] = json!({"unionDefaultGraph": true});
+            answers.push(world.nodes(&query).await.unwrap());
+        }
+        assert_eq!(answers[1], answers[0], "{select}");
+        assert_eq!(world.asked(), asked, "{select}");
+    }
+}
+
+/// A ledger that has stored none of the names the API uses is read beside another,
+/// whose names a query is written in.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_unknown_to_the_ledger_are_read_beside_another() {
+    let world = world().await;
+    let fluree = &world.fluree;
+    let mapping = PAYEES.replace(r#""ex:kind""#, r#""det:kind""#).replace(
+        r#""@context": {"#,
+        r#""@context": {"det": "https://example.org/detail#", "#,
+    );
+    for (ledger, turtle) in [
+        ("few:main", format!("<{PAYEE}1> a <{PAY}Payee> .")),
+        (
+            "links:main",
+            format!("<urn:link:one> <{PAY}about> <{PAYEE}1> ."),
+        ),
+    ] {
+        fluree.create_ledger(ledger).await.unwrap();
+        world.write(ledger, &turtle).await;
+    }
+    let source = world.source("few-api", "few:main", &mapping);
+    fluree.create_api_graph_source(source).await.unwrap();
+    let live = "f:liveSource <urn:cfg:few> . <urn:cfg:few> f:apiSource <few-api:main>";
+    world.attach("few:main", live).await;
+    let method = json!(["@id", "https://example.org/detail#kind", {"ex:via": ["ex:bankName"]}]);
+    let select = json!({"?l": [{"ex:about": ["ex:status", {"ex:method": method}]}]});
+    let body = json!({"@id": "?l", "ex:about": {"@id": "?p"}});
+    for from in [["links:main", "few:main"], ["few:main", "links:main"]] {
+        let mut query = selecting("few:main", &select, &body, 0);
+        query["from"] = json!(from);
+        let nodes = world.nodes(&query).await.unwrap();
+        let bank = json!({"@id": "https://example.org/bank/1", "ex:bankName": "Bank 1"});
+        let method = json!({
+            "@id": "payee:1/method/0", "https://example.org/detail#kind": "ACH", "ex:via": bank,
+        });
+        let payee = json!({"@id": "payee:1", "ex:status": "CLOSED", "ex:method": method});
+        assert_eq!(nodes, json!([{"ex:about": payee}]), "{from:?}");
+        assert_eq!(world.asked(), ["/payees/1"]);
+    }
+}
+
+/// Rules that the graph's config takes from another ledger hold for live values, with
+/// and without an index.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_of_another_ledger_hold_for_live_values() {
+    let world = world().await;
+    let fluree = &world.fluree;
+    fluree.create_ledger("rules:main").await.unwrap();
+    world
+        .write(
+            "rules:main",
+            &format!(
+                "@prefix f: <https://ns.flur.ee/db#> . @prefix ex: <{PAY}> .
+                 <urn:r1> a f:AccessPolicy, ex:Rule ; f:action f:view ;
+                     f:onProperty ex:limit ; f:allow false ."
+            ),
+        )
+        .await;
+    for ledger in ["shop:main", "twin:main"] {
+        let config = format!(
+            "@prefix f: <https://ns.flur.ee/db#> . @prefix ex: <{PAY}> .
+             GRAPH <urn:fluree:{ledger}#config> {{
+                 <urn:cfg> a f:LedgerConfig ; f:policyDefaults <urn:cfg:policy> .
+                 <urn:cfg:policy> f:defaultAllow true ; f:policyClass ex:Rule ;
+                     f:policySource <urn:cfg:ref> .
+                 <urn:cfg:ref> a f:GraphRef ; f:graphSource <urn:cfg:source> .
+                 <urn:cfg:source> f:ledger <rules:main> ; f:graphSelector f:defaultGraph .
+             }}"
+        );
+        world.write(ledger, &config).await;
+    }
+    for _ in ["novelty", "index"] {
+        let one = "?p a ex:Payee ; ex:status ?s";
+        let both = "?p a ex:Payee ; ex:status ?s OPTIONAL { ?p ex:limit ?l }";
+        all_read(&world, &[one, both], &all_payees()).await;
+        for ledger in ["shop:main", "twin:main"] {
+            let denied = sparql(&format!("FROM <{ledger}>"), "?p a ex:Payee ; ex:limit ?l");
+            assert_eq!(world.run(&denied).await.unwrap(), [""; 0], "{ledger}");
+            let options = fluree_db_api::ReindexOptions::default();
+            fluree.reindex(ledger, options).await.unwrap();
+        }
+        // The rules alone show that nothing would come of it.
+        assert_eq!(world.asked(), [""; 0]);
+    }
 }

@@ -530,6 +530,7 @@ pub use fluree_db_core::{
 ///
 /// Reduces function-arity on the eight `*_with_r2rml*` helpers that would
 /// otherwise exceed the clippy `too_many_arguments` threshold.
+#[derive(Clone, Copy)]
 pub(crate) struct R2rmlProviders<'a> {
     pub(crate) provider: &'a dyn fluree_db_query::r2rml::R2rmlProvider,
     pub(crate) table_provider: &'a dyn fluree_db_query::r2rml::R2rmlTableProvider,

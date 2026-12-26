@@ -193,7 +193,7 @@ impl Fluree {
         let primary = dataset.primary().unwrap_or(primary);
 
         // 4. Execute against merged dataset
-        let (batches, derived) = self
+        let (batches, derived, live) = self
             .execute_dataset_internal(dataset, &vars, &executable, &tracker, &options)
             .await?;
 
@@ -207,7 +207,7 @@ impl Fluree {
             dataset.composite_overlay(),
             primary.binary_graph(),
         )
-        .with_dataset_read_view(dataset, derived);
+        .with_dataset_read_view(dataset, derived, live);
         result.advisories = advisories;
         Ok(result)
     }
@@ -314,7 +314,7 @@ impl Fluree {
         let primary = dataset.primary().unwrap_or(primary);
 
         // 4. Execute against merged dataset
-        let (batches, derived) = self
+        let (batches, derived, live) = self
             .execute_dataset_internal_with_r2rml(
                 dataset,
                 &vars,
@@ -337,7 +337,7 @@ impl Fluree {
             dataset.composite_overlay(),
             primary.binary_graph(),
         )
-        .with_dataset_read_view(dataset, derived);
+        .with_dataset_read_view(dataset, derived, live);
         result.advisories = advisories;
         Ok(result)
     }
@@ -463,7 +463,7 @@ impl Fluree {
         let primary = dataset.primary().unwrap_or(primary);
 
         // Execute with tracking
-        let (batches, derived) = self
+        let (batches, derived, live) = self
             .execute_dataset_tracked(dataset, &vars, &executable, &tracker, &options)
             .await
             .map_err(|e| {
@@ -480,7 +480,7 @@ impl Fluree {
             None,
             primary.binary_graph(),
         )
-        .with_dataset_read_view(dataset, derived);
+        .with_dataset_read_view(dataset, derived, live);
 
         // Format with tracking
         let result = query_result
@@ -575,7 +575,7 @@ impl Fluree {
         let dataset = served.as_ref().unwrap_or(dataset);
         let primary = dataset.primary().unwrap_or(primary);
 
-        let (batches, derived) = self
+        let (batches, derived, live) = self
             .execute_dataset_tracked_with_r2rml(
                 dataset,
                 &vars,
@@ -598,7 +598,7 @@ impl Fluree {
             None,
             primary.binary_graph(),
         )
-        .with_dataset_read_view(dataset, derived);
+        .with_dataset_read_view(dataset, derived, live);
 
         let result = query_result
             .render_for_view_tracked(
@@ -725,6 +725,7 @@ impl Fluree {
     ) -> Result<(
         Vec<crate::Batch>,
         Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+        Option<std::sync::Arc<super::LiveNodes>>,
     )> {
         let own = super::OwnProvider::of_dataset(self, dataset);
         let r2rml = own.as_providers();
@@ -747,6 +748,7 @@ impl Fluree {
     ) -> Result<(
         Vec<crate::Batch>,
         Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+        Option<std::sync::Arc<super::LiveNodes>>,
     )> {
         let mut sink = crate::view::stream_query::CollectSink::default();
         let derived = self
@@ -754,7 +756,16 @@ impl Fluree {
                 dataset, vars, executable, tracker, r2rml, options, &mut sink,
             )
             .await?;
-        Ok((sink.batches, derived))
+        let reader = super::Reader::Dataset(dataset);
+        let live = match reader.selects_live(executable) {
+            false => None,
+            true => {
+                let live =
+                    self.live_nodes(reader, executable, &sink.batches, tracker, r2rml, options);
+                Box::pin(live).await.map_err(query_error_to_api_error)?
+            }
+        };
+        Ok((sink.batches, derived, live))
     }
 
     /// Sink-generic core shared by the buffered
@@ -966,6 +977,7 @@ impl Fluree {
         (
             Vec<crate::Batch>,
             Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+            Option<std::sync::Arc<super::LiveNodes>>,
         ),
         fluree_db_query::QueryError,
     > {
@@ -975,7 +987,7 @@ impl Fluree {
             .await
     }
 
-    async fn execute_dataset_tracked_with_r2rml(
+    pub(crate) async fn execute_dataset_tracked_with_r2rml(
         &self,
         dataset: &DataSetDb,
         vars: &crate::VarRegistry,
@@ -987,6 +999,7 @@ impl Fluree {
         (
             Vec<crate::Batch>,
             Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+            Option<std::sync::Arc<super::LiveNodes>>,
         ),
         fluree_db_query::QueryError,
     > {
@@ -1156,7 +1169,15 @@ impl Fluree {
         let exec_db = db.with_t(to_t);
         let derived = prepared.derived_overlay.clone();
         let batches = execute_prepared(exec_db, vars, prepared, config).await?;
-        Ok((batches, derived))
+        let reader = super::Reader::Dataset(dataset);
+        let live = match reader.selects_live(executable) {
+            false => None,
+            true => {
+                let live = self.live_nodes(reader, executable, &batches, tracker, r2rml, options);
+                Box::pin(live).await?
+            }
+        };
+        Ok((batches, derived, live))
     }
 }
 

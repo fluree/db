@@ -168,7 +168,8 @@ pub(crate) use fluree_ext::ModelVersion;
 pub(crate) use graph_policy::{policy_enforcement, LedgerGraphs};
 #[cfg(not(feature = "http"))]
 pub(crate) use live::cannot_ask;
-pub(crate) use live::{view_reads, OwnProvider};
+pub use live::LiveNodes;
+pub(crate) use live::{view_reads, OwnProvider, ReadWith, Reader};
 pub use query_input::QueryInput;
 pub use stream_query::{OwnedStreamQuery, StreamDatasetPlan, StreamQueryPlan};
 pub(crate) use types::ViewGovernance;

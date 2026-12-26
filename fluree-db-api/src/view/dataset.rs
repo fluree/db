@@ -504,6 +504,22 @@ impl DataSetDb {
         self.default.iter().chain(self.named.values())
     }
 
+    /// The graph that a node found in `ledger` (in the primary view's, where the
+    /// query does not say) is rendered from: `None` for the default graph, or the
+    /// name of the first graph of that ledger.
+    pub(crate) fn scope_of(&self, ledger: Option<&Arc<str>>) -> Option<Arc<str>> {
+        let ledger = ledger.or_else(|| self.primary().map(|primary| &primary.ledger_id))?;
+        if self.default.iter().any(|view| view.ledger_id == *ledger) {
+            return None;
+        }
+        let mut names = self.named_order.iter();
+        let is_there = |name: &&Arc<str>| {
+            let view = self.named.get(*name);
+            view.is_some_and(|view| view.ledger_id == *ledger)
+        };
+        names.find(is_there).cloned()
+    }
+
     /// Get the maximum `t` across all views in the dataset.
     ///
     /// This is only a safe upper bound for internal operations that need a bound

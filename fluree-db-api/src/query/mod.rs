@@ -746,19 +746,10 @@ impl TrackedErrorResponse {
 }
 
 impl QueryResult {
-    /// This result as one that read `db`, through `overlay` when reasoning
-    /// derived facts.
-    pub(crate) fn with_read_view(
-        mut self,
-        db: &GraphDb,
-        overlay: Option<std::sync::Arc<dyn OverlayProvider>>,
-    ) -> Self {
-        let view = match &overlay {
-            Some(overlay) => ReadView::of(&db.reasoned(Arc::clone(overlay))),
-            None => ReadView::of(db),
-        };
-        self.reasoned_overlay = overlay;
-        self.reading(view)
+    /// This result as one that read `db`, `with` what it read besides.
+    pub(crate) fn with_read_view(mut self, db: &GraphDb, with: crate::view::ReadWith) -> Self {
+        self.reasoned_overlay.clone_from(&with.derived);
+        self.reading(ReadView::read(db, with))
     }
 
     /// This result as one that read `view`.
@@ -772,6 +763,7 @@ impl QueryResult {
         self,
         dataset: &crate::view::DataSetDb,
         derived: Option<std::sync::Arc<fluree_db_query::reasoning::DerivedFactsOverlay>>,
+        live: Option<std::sync::Arc<crate::view::LiveNodes>>,
     ) -> Self {
         if let Some(primary) = dataset.primary() {
             let base = self
@@ -785,7 +777,7 @@ impl QueryResult {
                 ))),
                 None => ReadView::of(primary).reading(base),
             };
-            return self.reading(view);
+            return self.reading(view.with_live(live));
         }
         self
     }
