@@ -407,6 +407,9 @@ impl Fluree {
     ///
     /// For named graph queries (e.g., `#txn-meta`), this also loads the binary
     /// index store if available, enabling graph-scoped queries.
+    ///
+    /// It reads what the graph stored, also at the head: whoever names a time gets the
+    /// same answer once later ones exist, and no API can be asked for an earlier one.
     pub(crate) async fn load_graph_db_at_t(
         &self,
         ledger_id: &str,
@@ -418,12 +421,14 @@ impl Fluree {
         // when the requested t is already the latest ledger version.
         let handle = self.ledger_cached(ledger_id).await?;
         let snap = handle.snapshot().await;
-        if target_t == snap.t {
-            return Ok(graph_db_from_cached_head(snap));
-        }
-
-        self.load_graph_db_historical(ledger_id, target_t, head_drops(&snap))
-            .await
+        let view = match target_t == snap.t {
+            true => graph_db_from_cached_head(snap),
+            false => {
+                self.load_graph_db_historical(ledger_id, target_t, head_drops(&snap))
+                    .await?
+            }
+        };
+        Ok(view.reading_stored())
     }
 
     /// Load a ledger at `t`, where its head commit is `commit_id`.
@@ -793,12 +798,14 @@ impl Fluree {
                     }
                 };
                 let snapshot = handle.snapshot().await;
-                if t == snapshot.t {
+                let view = if t == snapshot.t {
                     graph_db_from_cached_head(snapshot)
                 } else {
                     self.load_graph_db_historical(ledger_id, t, head_drops(&snapshot))
                         .await?
-                }
+                };
+                // As `load_graph_db_at_t`.
+                view.reading_stored()
             }
         };
         let view = self.resolve_and_attach_config(view).await?;

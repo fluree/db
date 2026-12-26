@@ -984,6 +984,18 @@ async fn a_source_can_be_turned_off_and_has_no_past() {
     assert_eq!(statuses("shop:main").await, live);
     assert_eq!(statuses(&format!("shop:main@t:{t}")).await, as_stored);
     assert_eq!(statuses("shop:main@t:1").await, as_stored);
+    // A time that is named is read the same whether or not it is over.
+    assert_eq!(statuses(&format!("shop:main@t:{}", t + 1)).await, as_stored);
+    assert_eq!(statuses("shop:main@t:latest").await, live);
+    let now = fluree_db_api::TimeSpec::AtT(t + 1);
+    let (now, query) = (
+        world.fluree.graph_at("shop:main", now),
+        sparql("", READS[0]),
+    );
+    let rows = now.query().sparql(&query).execute_formatted().await;
+    let rows = rows_of(&rows.unwrap());
+    assert!(rows.len() == COUNT && rows[0].contains("STALE"), "{rows:?}");
+    assert_eq!(world.asked(), [""; 0]);
     let range = json!({
         "@context": {"ex": PAY},
         "from": "shop:main@t:1", "to": "shop:main@t:latest",
