@@ -263,6 +263,7 @@ impl PolicyContext {
                 id,
                 target_mode,
                 targets,
+                for_subjects,
                 action,
                 verbs,
                 value,
@@ -280,6 +281,7 @@ impl PolicyContext {
             id.hash(h);
             std::mem::discriminant(target_mode).hash(h);
             sorted_sids(targets).hash(h);
+            for_subjects.as_ref().map(sorted_sids).hash(h);
             std::mem::discriminant(action).hash(h);
             verbs.map(|v| (v.create, v.update, v.delete)).hash(h);
             required.hash(h);
@@ -1315,6 +1317,7 @@ mod tests {
             value: PolicyValue::Allow,
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: false,
             for_classes: HashSet::new(),
             class_check_needed: false,
@@ -1503,6 +1506,91 @@ mod tests {
             property,
         );
         assert_eq!(key(&conditional), None);
+    }
+
+    /// Rules that differ only in the subjects they are narrowed to decide
+    /// differently, so they never share a cache entry.
+    #[test]
+    fn view_policy_key_covers_the_subjects_a_rule_is_narrowed_to() {
+        use std::hash::Hasher;
+        let property = make_sid(100, "name");
+        let key = |for_subjects: Option<&[&str]>| {
+            let mut rule = make_allow_restriction("r1", property.clone());
+            rule.for_subjects =
+                for_subjects.map(|names| names.iter().map(|n| make_sid(100, n)).collect());
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            assert!(view_ctx(vec![rule], property.clone()).hash_view_policy(&mut h));
+            h.finish()
+        };
+        let keys = [
+            key(None),
+            key(Some(&[])),
+            key(Some(&["alice"])),
+            key(Some(&["bob"])),
+        ];
+        let distinct: HashSet<u64> = keys.into_iter().collect();
+        assert_eq!(distinct.len(), 4);
+        assert_eq!(key(Some(&["alice", "bob"])), key(Some(&["bob", "alice"])));
+    }
+
+    /// `checks_classes_of` says exactly when a rule's decision turns on the
+    /// subject's classes: a caller passes none wherever it answers no.
+    #[test]
+    fn checks_classes_of_says_when_classes_change_a_decision() {
+        let (ssn, alice, vip) = (
+            make_sid(100, "ssn"),
+            make_sid(100, "alice"),
+            make_sid(100, "Vip"),
+        );
+        let hash =
+            |on: bool, sid: &Sid| -> HashSet<Sid> { on.then(|| sid.clone()).into_iter().collect() };
+        let mut checked = 0;
+        for (on_property, on_subject, on_class, by_class) in (0..16)
+            .map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0))
+            .filter(|&(.., on_class, by_class)| on_class || !by_class)
+        {
+            let mut rule = make_deny_restriction("r", ssn.clone());
+            rule.for_classes = hash(on_class, &vip);
+            rule.class_policy = on_class;
+            (rule.target_mode, rule.targets) = match (on_property, on_subject, on_class) {
+                (true, ..) => (TargetMode::OnProperty, hash(true, &ssn)),
+                (_, true, _) => (TargetMode::OnSubject, hash(true, &alice)),
+                (.., true) => (TargetMode::OnClass, HashSet::new()),
+                _ => (TargetMode::Default, HashSet::new()),
+            };
+            if on_property && on_subject {
+                rule.for_subjects = Some(hash(true, &alice));
+            }
+            let mut set = crate::build_policy_set(vec![rule], None, PolicyAction::View, None);
+            if by_class {
+                match set.selecting_classes_by_subject() {
+                    Some(selecting) => set = selecting,
+                    None => continue,
+                }
+            }
+            let wrapper =
+                PolicyWrapper::new(set, PolicySet::new(), false, true, Default::default());
+            let ctx = PolicyContext::new(wrapper, None);
+            for subject in [&alice, &make_sid(100, "bob")] {
+                for property in [&ssn, &make_sid(100, "name")] {
+                    let allowed = |classes: &[Sid]| {
+                        ctx.allow_view_flake(subject, property, &FlakeValue::Long(1), classes)
+                            .unwrap()
+                    };
+                    let turns_on_classes = allowed(&[]) != allowed(std::slice::from_ref(&vip));
+                    assert_eq!(
+                        ctx.view_set().checks_classes_of(subject, property),
+                        turns_on_classes,
+                        "property {on_property}, subject {on_subject}, class {on_class}, \
+                         by class {by_class}: {subject} {property}"
+                    );
+                    checked += usize::from(turns_on_classes);
+                }
+            }
+        }
+        // property+class 2, property+subject+class 1, subject+class 2, and the
+        // class alone selected by class 4.
+        assert_eq!(checked, 9);
     }
 
     /// A context built without a named identity takes the one the policy

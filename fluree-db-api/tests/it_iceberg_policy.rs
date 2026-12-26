@@ -418,6 +418,58 @@ async fn static_policies_match_native_twin() {
     )
     .await;
 
+    // Every pair of targets, and all three, intersect.
+    let targeting = |property: bool, class: Option<&str>| {
+        let mut t = on_subject("http://example.org/person/1");
+        if property {
+            t["f:onProperty"] = json!([{ "@id": "http://example.org/name" }]);
+        }
+        if let Some(class) = class {
+            t["f:onClass"] = json!([{ "@id": format!("http://example.org/{class}") }]);
+        }
+        t
+    };
+    // The twin holds other scores than the fixture, so only their subjects
+    // are compared.
+    let score = (json!(["?s"]), json!({ "@id": "?s", "ex:score": "?score" }));
+    for (label, targeting, names, scores) in [
+        ("person/1.name", targeting(true, None), 1, 0),
+        ("Person person/1", targeting(false, Some("Person")), 1, 1),
+        ("Other person/1", targeting(false, Some("Other")), 0, 0),
+        (
+            "Person person/1.name",
+            targeting(true, Some("Person")),
+            1,
+            0,
+        ),
+        ("Other person/1.name", targeting(true, Some("Other")), 0, 0),
+    ] {
+        for ((select, r#where), covered) in
+            [((sel.clone(), wh.clone()), names), (score.clone(), scores)]
+        {
+            assert_parity(
+                &fluree,
+                &format!("allow {label} only"),
+                vec![allow("ex:t", targeting.clone())],
+                false,
+                select.clone(),
+                r#where.clone(),
+                covered,
+            )
+            .await;
+            assert_parity(
+                &fluree,
+                &format!("deny {label}, default allow"),
+                vec![deny("ex:t", targeting.clone())],
+                true,
+                select,
+                r#where,
+                5 - covered,
+            )
+            .await;
+        }
+    }
+
     // Untargeted / default-only.
     assert_parity(
         &fluree,
@@ -705,6 +757,31 @@ async fn column_derived_classes_are_enforced_per_row() {
             .unwrap();
         assert_eq!(count(only.clone()), 1, "{source}: {only}");
         assert!(only.to_string().contains("bob"));
+
+        // person/1 is alice: a subject and a derived class intersect, with
+        // and without a property.
+        for (class, covered) in [("alice", 1), ("bob", 0)] {
+            for property in [None, Some("http://example.org/name")] {
+                let mut targeting = on_subject("http://example.org/person/1");
+                targeting["f:onClass"] =
+                    json!([{ "@id": format!("http://example.org/kind/{class}") }]);
+                if let Some(property) = property {
+                    targeting["f:onProperty"] = json!([{ "@id": property }]);
+                }
+                for (rule, default_allow, expected) in [
+                    (allow("ex:t", targeting.clone()), false, covered),
+                    (deny("ex:t", targeting.clone()), true, 5 - covered),
+                ] {
+                    let rows = fluree
+                        .query_from()
+                        .jsonld(&q(vec![rule.clone()], default_allow))
+                        .execute_formatted()
+                        .await
+                        .unwrap();
+                    assert_eq!(count(rows.clone()), expected, "{source} {rule}: {rows}");
+                }
+            }
+        }
     }
 }
 

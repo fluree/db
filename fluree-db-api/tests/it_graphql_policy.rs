@@ -134,6 +134,36 @@ async fn a_denied_property_is_absent_from_its_type() {
     assert!(sdl.contains("name"), "{sdl}");
 }
 
+/// A deny naming a property and a class hides the property on that class's
+/// type only: the class itself stays, and so does the property elsewhere.
+#[tokio::test]
+async fn a_property_denied_on_one_class_stays_on_the_others() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed(&fluree, "gql-policy-class-property:main").await;
+    let deny_secret_name = json!([{
+        "@id": "ex:denySecretName",
+        "f:action": {"@id": "f:view"},
+        "f:onProperty": [{"@id": "http://example.org/name"}],
+        "f:onClass": [{"@id": "http://example.org/Secret"}],
+        "f:allow": false
+    }]);
+    let type_block = |sdl: &str, name: &str| {
+        let start = sdl
+            .find(&format!("type {name} "))
+            .unwrap_or_else(|| panic!("no type {name}:\n{sdl}"));
+        let len = sdl[start..].find('}').expect("a closed type");
+        sdl[start..start + len].to_string()
+    };
+
+    let root_sdl = schema_sdl(&root_view(&ledger)).await.expect("root sdl");
+    assert!(type_block(&root_sdl, "Secret").contains("name"));
+
+    let view = restricted_view(&fluree, &ledger, "did:key:zAlice", deny_secret_name).await;
+    let sdl = schema_sdl(&view).await.expect("restricted sdl");
+    assert!(!type_block(&sdl, "Secret").contains("name"), "{sdl}");
+    assert!(type_block(&sdl, "Person").contains("name"), "{sdl}");
+}
+
 /// The cache is keyed on ledger version and context, neither of which changes
 /// with identity — so a policy view declines the key outright. Without that,
 /// the first (root) request would populate an entry every later identity reads.

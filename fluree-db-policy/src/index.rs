@@ -88,7 +88,8 @@ pub fn build_policy_set(
 
         match restriction.target_mode {
             TargetMode::OnSubject => {
-                // Index by each target subject
+                // Index by each target subject. A class the rule names beside
+                // them is checked during evaluation.
                 for subject_sid in &restriction.targets {
                     set.by_subject
                         .entry(subject_sid.clone())
@@ -97,9 +98,8 @@ pub fn build_policy_set(
                 }
             }
             TargetMode::OnProperty => {
-                // Index by each target property
-                // If the policy also has class restrictions (OnProperty + OnClass combined),
-                // we need to check the subject's class during evaluation.
+                // Index by each target property. A class or subject the rule
+                // names beside them is checked during evaluation.
                 let class_check_needed = restriction.class_policy;
                 for property_sid in &restriction.targets {
                     set.by_property
@@ -204,6 +204,7 @@ mod tests {
             value: PolicyValue::Allow,
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: false,
             for_classes: HashSet::new(),
             class_check_needed: false,
@@ -220,6 +221,7 @@ mod tests {
             value: PolicyValue::Allow,
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: true,
             for_classes: [class].into_iter().collect(),
             class_check_needed: true, // Will be computed
@@ -236,6 +238,7 @@ mod tests {
             value: PolicyValue::Deny,
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: false,
             for_classes: HashSet::new(),
             class_check_needed: false,

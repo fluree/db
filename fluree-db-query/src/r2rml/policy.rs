@@ -431,7 +431,19 @@ impl R2rmlPolicyGate {
                 }
             }
         }
-        let per_subject = !view.by_subject.is_empty();
+        // Every subject any restriction names: those it is selected by, and
+        // those a restriction on a property is narrowed to.
+        let rule_subjects: std::collections::HashSet<&Sid> = view
+            .by_subject
+            .keys()
+            .chain(
+                view.restrictions
+                    .iter()
+                    .filter_map(|r| r.for_subjects.as_ref())
+                    .flatten(),
+            )
+            .collect();
+        let per_subject = !rule_subjects.is_empty();
         let has_class_policies = view.restrictions.iter().any(|r| r.class_policy);
         // Every class any restriction is selected by, whatever it targets: a
         // restriction on a property of a class (`f:onProperty` with
@@ -446,9 +458,8 @@ impl R2rmlPolicyGate {
             .collect();
         policy_classes.sort();
         policy_classes.dedup();
-        let mut policy_subjects: Option<Vec<String>> = view
-            .by_subject
-            .keys()
+        let mut policy_subjects: Option<Vec<String>> = rule_subjects
+            .iter()
             .map(|s| snapshot.decode_sid(s))
             .collect();
         if let Some(subjects) = policy_subjects.as_mut() {
@@ -463,7 +474,7 @@ impl R2rmlPolicyGate {
                 .iter()
                 .filter_map(|c| snapshot.decode_sid(c))
                 .collect();
-            if r.target_mode == TargetMode::OnClass {
+            if r.target_mode != TargetMode::OnProperty {
                 targeted_any.extend(classes);
             } else {
                 for target in &r.targets {
@@ -1504,6 +1515,7 @@ mod tests {
             },
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: !classes.is_empty(),
             for_classes: classes.iter().map(|c| encode(&snapshot, c)).collect(),
             class_check_needed: !classes.is_empty(),
@@ -1566,6 +1578,45 @@ mod tests {
         );
         assert!(!decide(&mut gate, &us, "http://ex/name"));
         assert_eq!(gate.evaluations.load(Relaxed), 2, "cached");
+    }
+
+    /// A subject's rule naming a class too is decided on the classes other
+    /// maps declare for that subject, as one on the class alone is.
+    #[test]
+    fn a_subject_rule_with_a_class_reads_the_classes_other_maps_declare() {
+        let us = templated(
+            "http://ex/us",
+            "http://ex/c/{id}",
+            &["http://ex/Customer"],
+            vec![],
+        );
+        let eu = templated(
+            "http://ex/eu",
+            "http://ex/c/{id}",
+            &["http://ex/Restricted"],
+            vec![],
+        );
+        let mapping = CompiledR2rmlMapping::new(vec![us.clone(), eu]);
+        let snapshot = LedgerSnapshot::genesis("gs:main");
+        let vars = crate::var_registry::VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let visible = |class: &str, subject: &str| {
+            let rule = restriction(TargetMode::OnSubject, &["http://ex/c/1"], &[class], false);
+            let mut gate = gate_for(&mapping, rule, true);
+            futures::executor::block_on(gate.allows(
+                &ctx,
+                &us,
+                Some(subject),
+                "http://ex/name",
+                None,
+                &[],
+            ))
+            .expect("decide")
+        };
+        assert!(!visible("http://ex/Customer", "http://ex/c/1"));
+        assert!(!visible("http://ex/Restricted", "http://ex/c/1"));
+        assert!(visible("http://ex/Restricted", "http://ex/c/2"));
+        assert!(visible("http://ex/Elsewhere", "http://ex/c/1"));
     }
 
     /// More extra classes than the enumeration's cap refuse the decision,

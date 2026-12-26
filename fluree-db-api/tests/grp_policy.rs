@@ -39,6 +39,8 @@ mod it_policy_query_connection;
 mod it_policy_sparql;
 #[path = "it_policy_staged_namespace.rs"]
 mod it_policy_staged_namespace;
+#[path = "it_policy_target_combinations.rs"]
+mod it_policy_target_combinations;
 #[path = "it_policy_time_travel.rs"]
 mod it_policy_time_travel;
 #[path = "it_policy_tracking.rs"]

@@ -75,8 +75,10 @@ pub struct WireRestriction {
     /// Targeting mode (`f:onSubject` / `f:onProperty` / `f:onClass` /
     /// default).
     pub target_mode: TargetMode,
-    /// Target IRIs — subjects, properties, or classes per `target_mode`.
+    /// Target IRIs: subjects or properties, per `target_mode`.
     pub targets: Vec<String>,
+    /// The subjects an `OnProperty` rule is narrowed to, if it names any.
+    pub for_subjects: Option<Vec<String>>,
     /// `f:action`.
     pub action: PolicyAction,
     /// Explicit write verbs (`f:create`/`f:update`/`f:delete`), if any.
@@ -88,7 +90,7 @@ pub struct WireRestriction {
     pub required: bool,
     /// Optional `f:exMessage`.
     pub message: Option<String>,
-    /// `f:onClass` was set (the restriction targets class instances).
+    /// `f:onClass` was set, alone or beside other targets.
     pub class_policy: bool,
     /// Target class IRIs for `f:onClass` policies.
     pub for_classes: Vec<String>,
@@ -186,6 +188,23 @@ where
                  the IRIs on D, or remove them from the model ledger restriction."
             );
         }
+        // Stays `Some` when every subject drops: the rule then matches none,
+        // where `None` would match them all.
+        let for_subjects: Option<HashSet<Sid>> = w
+            .for_subjects
+            .as_ref()
+            .map(|iris| iris.iter().filter_map(|iri| resolve_iri(iri)).collect());
+        let requested_subjects = w.for_subjects.as_ref().map_or(0, Vec::len);
+        let resolved_subjects = for_subjects.as_ref().map_or(0, HashSet::len);
+        if resolved_subjects < requested_subjects {
+            tracing::warn!(
+                restriction_id = ?w.id,
+                requested = requested_subjects,
+                resolved = resolved_subjects,
+                "cross-ledger policy restriction has for-subject IRIs not registered \
+                 on the data ledger; subject scope will be narrower than authored."
+            );
+        }
         let total_for_classes = w.for_classes.len();
         let for_classes: HashSet<Sid> = w
             .for_classes
@@ -223,6 +242,7 @@ where
             value,
             required: w.required,
             message: w.message.clone(),
+            for_subjects,
             class_policy: w.class_policy,
             for_classes,
             // Class checks are decided per index entry by
@@ -315,6 +335,7 @@ mod tests {
                 value: WirePolicyValue::Allow,
                 required: false,
                 message: None,
+                for_subjects: None,
                 class_policy: false,
                 for_classes: vec![],
             }],
@@ -362,6 +383,7 @@ mod tests {
                 value: WirePolicyValue::Deny,
                 required: false,
                 message: None,
+                for_subjects: None,
                 class_policy: false,
                 for_classes: vec![],
             }],
@@ -411,6 +433,7 @@ mod tests {
             value: PolicyValue::Allow,
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: false,
             for_classes: HashSet::new(),
             class_check_needed: false,
@@ -430,6 +453,7 @@ mod tests {
                 value: WirePolicyValue::Allow,
                 required: false,
                 message: None,
+                for_subjects: None,
                 class_policy: false,
                 for_classes: vec![],
             }],
@@ -484,6 +508,7 @@ mod tests {
                     value: WirePolicyValue::Allow,
                     required: false,
                     message: None,
+                    for_subjects: None,
                     class_policy: false,
                     for_classes: vec![],
                 },
@@ -497,6 +522,7 @@ mod tests {
                     value: WirePolicyValue::Allow,
                     required: false,
                     message: None,
+                    for_subjects: None,
                     class_policy: false,
                     for_classes: vec![],
                 },
@@ -547,6 +573,7 @@ mod tests {
                 value: WirePolicyValue::Allow,
                 required: false,
                 message: None,
+                for_subjects: None,
                 class_policy: false,
                 for_classes: vec![],
             }],
@@ -558,6 +585,44 @@ mod tests {
         let kept = wire_to_restrictions(&wire, stub_resolver(&[]), Some(&filter))
             .expect("filter with untyped");
         assert!(kept.is_empty(), "untyped restriction must be dropped");
+    }
+
+    /// A property rule narrowed to subjects the data ledger has never seen
+    /// matches no subject, rather than losing the narrowing.
+    #[test]
+    fn unresolvable_for_subjects_match_no_subject() {
+        let (name, alice) = (sid(100, "name"), sid(100, "alice"));
+        let wire = |subject: &str| PolicyArtifactWire {
+            origin: wire_origin(),
+            restrictions: vec![WireRestriction {
+                id: "http://example.org/rules/alice-name".into(),
+                policy_types: vec![],
+                target_mode: TargetMode::OnProperty,
+                targets: vec!["ex:name".into()],
+                for_subjects: Some(vec![subject.into()]),
+                action: PolicyAction::View,
+                verbs: None,
+                value: WirePolicyValue::Allow,
+                required: false,
+                message: None,
+                class_policy: false,
+                for_classes: vec![],
+            }],
+        };
+        let hits = |subject: &str| {
+            let terms = [("ex:name", name.clone()), ("ex:alice", alice.clone())];
+            build_policy_set_from_wire(
+                &wire(subject),
+                stub_resolver(&terms),
+                None,
+                PolicyAction::View,
+            )
+            .expect("translate")
+            .restrictions_for_flake(&alice, &name, &[])
+            .len()
+        };
+        assert_eq!(hits("ex:alice"), 1);
+        assert_eq!(hits("ex:elsewhere"), 0);
     }
 
     #[test]
@@ -582,6 +647,7 @@ mod tests {
                 },
                 required: false,
                 message: None,
+                for_subjects: None,
                 class_policy: false,
                 for_classes: vec![],
             }],

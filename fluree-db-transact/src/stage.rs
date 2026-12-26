@@ -2110,15 +2110,10 @@ async fn hidden_restatements(
     let mut hidden = Vec::new();
     for (g_id, pairs) in by_graph {
         let db = ledger.as_graph_db_ref(g_id);
-        if policy.wrapper().has_class_policies() {
-            let mut subjects: Vec<Sid> = pairs.iter().map(|(r, _)| r.s.clone()).collect();
-            subjects.sort();
-            subjects.dedup();
-            enforcer
-                .populate_class_cache_for_graph(db, &subjects)
-                .await
-                .map_err(TransactError::Query)?;
-        }
+        enforcer
+            .populate_class_cache_for_graph(db, pairs.iter().map(|(retraction, _)| retraction))
+            .await
+            .map_err(TransactError::Query)?;
         for (retraction, assertion) in pairs {
             let visible = enforcer
                 .allow_flake_for_graph(db.snapshot, g_id, db.overlay, db.t, tracker, &retraction)

@@ -327,6 +327,11 @@ fn restriction_to_wire(
 
     let targets = decode_set(&r.targets, "targets")?;
     let for_classes = decode_set(&r.for_classes, "for_classes")?;
+    let for_subjects = r
+        .for_subjects
+        .as_ref()
+        .map(|subjects| decode_set(subjects, "for_subjects"))
+        .transpose()?;
 
     let value = match &r.value {
         PolicyValue::Allow => WirePolicyValue::Allow,
@@ -348,6 +353,7 @@ fn restriction_to_wire(
         value,
         required: r.required,
         message: r.message.clone(),
+        for_subjects,
         class_policy: r.class_policy,
         for_classes,
     })

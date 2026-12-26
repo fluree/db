@@ -113,7 +113,7 @@ A single-graph crawl (`select {"?s": ["*"]}`) retains the query's execution snap
 
 ### Performance under a policy
 
-Enforcement runs per flake, so the engine's raw-row lanes — the binary index cursor, the batched leaflet probes, and the range semi-join's leaflet walk — cannot be used for a predicate the policy might touch. They stay on for predicates the policy provably cannot touch: a scan or probe of one fixed predicate keeps its lane when no `f:onProperty` rule names it and the default allows, and returns empty without reading anything when the default denies. Any `f:onClass`, `f:onSubject`, or default-target rule can apply to every predicate, so a policy containing one puts every scan on the filtered path. A policy made entirely of property rules therefore costs only on the properties it names.
+Enforcement runs per flake, so the engine's raw-row lanes — the binary index cursor, the batched leaflet probes, and the range semi-join's leaflet walk — cannot be used for a predicate the policy might touch. They stay on for predicates the policy provably cannot touch: a scan or probe of one fixed predicate keeps its lane when no `f:onProperty` rule names it and the default allows, and returns empty without reading anything when the default denies. Any `f:onClass` or `f:onSubject` rule with no `f:onProperty` beside it, or default-target rule, can apply to every predicate, so a policy containing one puts every scan on the filtered path. A policy made entirely of property rules, narrowed to a class or subject or not, therefore costs only on the properties it names.
 
 ## Targeting patterns
 

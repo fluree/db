@@ -1019,17 +1019,7 @@ pub(crate) async fn load_policy_restriction(
         state
     };
 
-    // Determine target mode and targets
-    let (target_mode, targets, for_classes) = if !on_property.is_empty() {
-        (TargetMode::OnProperty, on_property, HashSet::new())
-    } else if !on_subject.is_empty() {
-        (TargetMode::OnSubject, on_subject, HashSet::new())
-    } else if !on_class.is_empty() {
-        (TargetMode::OnClass, HashSet::new(), on_class)
-    } else {
-        // Default policy
-        (TargetMode::Default, HashSet::new(), HashSet::new())
-    };
+    let targets = RuleTargets::new(on_property, on_subject, on_class);
 
     // Decode policy SID to IRI for better tracking/debugging
     let policy_id = snapshot
@@ -1071,19 +1061,52 @@ pub(crate) async fn load_policy_restriction(
     // Create restriction
     let restriction = PolicyRestriction {
         id: policy_id,
-        target_mode,
-        targets,
+        target_mode: targets.mode,
+        targets: targets.selected,
+        for_subjects: targets.for_subjects,
         action: action.unwrap_or(PolicyAction::Both),
         verbs,
         value,
         required,
         message,
-        class_policy: !for_classes.is_empty(),
-        for_classes,
+        class_policy: !targets.for_classes.is_empty(),
+        for_classes: targets.for_classes,
         class_check_needed: false, // Will be set by build_policy_set
     };
 
     Ok(Some(restriction))
+}
+
+/// What a rule applies to: the facts matching every target it names.
+///
+/// It is selected by property if it names any, else by subject, else by
+/// class; the targets it is not selected by narrow it.
+struct RuleTargets {
+    mode: TargetMode,
+    selected: HashSet<Sid>,
+    for_subjects: Option<HashSet<Sid>>,
+    for_classes: HashSet<Sid>,
+}
+
+impl RuleTargets {
+    fn new(on_property: HashSet<Sid>, on_subject: HashSet<Sid>, on_class: HashSet<Sid>) -> Self {
+        let (mode, selected, for_subjects) = if !on_property.is_empty() {
+            let for_subjects = (!on_subject.is_empty()).then_some(on_subject);
+            (TargetMode::OnProperty, on_property, for_subjects)
+        } else if !on_subject.is_empty() {
+            (TargetMode::OnSubject, on_subject, None)
+        } else if !on_class.is_empty() {
+            (TargetMode::OnClass, HashSet::new(), None)
+        } else {
+            (TargetMode::Default, HashSet::new(), None)
+        };
+        Self {
+            mode,
+            selected,
+            for_subjects,
+            for_classes: on_class,
+        }
+    }
 }
 
 /// Query for a specific predicate on a subject and return all object bindings.
@@ -1365,21 +1388,7 @@ fn parse_inline_policy(
             .and_then(|v| v.as_str())
             .map(std::string::ToString::to_string);
 
-        // Determine target mode
-        //
-        // When f:onProperty is combined with f:onClass, the policy targets those
-        // Properties should apply only to instances of those classes.
-        // The `for_classes` field carries the class restriction.
-        let (target_mode, targets, for_classes) = if !on_property.is_empty() {
-            // OnProperty may also have a class restriction
-            (TargetMode::OnProperty, on_property, on_class)
-        } else if !on_subject.is_empty() {
-            (TargetMode::OnSubject, on_subject, HashSet::new())
-        } else if !on_class.is_empty() {
-            (TargetMode::OnClass, HashSet::new(), on_class)
-        } else {
-            (TargetMode::Default, HashSet::new(), HashSet::new())
-        };
+        let targets = RuleTargets::new(on_property, on_subject, on_class);
 
         // Policy value (allow/deny/query)
         // Priority: `f:allow` takes precedence over `f:query`.
@@ -1397,15 +1406,16 @@ fn parse_inline_policy(
 
         restrictions.push(PolicyRestriction {
             id,
-            target_mode,
-            targets,
+            target_mode: targets.mode,
+            targets: targets.selected,
+            for_subjects: targets.for_subjects,
             action,
             verbs,
             value,
             required,
             message,
-            class_policy: !for_classes.is_empty(),
-            for_classes,
+            class_policy: !targets.for_classes.is_empty(),
+            for_classes: targets.for_classes,
             class_check_needed: false,
         });
     }
