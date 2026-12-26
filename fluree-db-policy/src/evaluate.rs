@@ -10,8 +10,8 @@
 use crate::query_eval::PolicyQueryExecutor;
 use crate::schema::is_schema_flake;
 use crate::types::{
-    FlakePolicyEntry, PolicyDecision, PolicyRestriction, PolicySet, PolicyValue, PolicyWrapper,
-    TargetMode, WriteFlakeInfo,
+    FlakePolicyEntry, HiddenValues, PolicyDecision, PolicyRestriction, PolicySet, PolicyValue,
+    PolicyWrapper, TargetMode, WriteFlakeInfo,
 };
 use crate::Result;
 use fluree_db_core::{
@@ -189,6 +189,11 @@ pub struct PolicyContext {
     /// The graph this policy is decided in, when what it governs is not that
     /// graph's data. The rules' terms are in its ledger's namespace codes.
     rules_graph: Option<Arc<RulesGraph>>,
+    /// Whether the view leaves out nothing but [`HiddenValues`], which no rule
+    /// asks for.
+    only_hides: bool,
+    /// How many of the view's restrictions are those.
+    hides: usize,
 }
 
 impl PolicyContext {
@@ -209,7 +214,37 @@ impl PolicyContext {
             model_heads: Arc::default(),
             terms_table: None,
             rules_graph: None,
+            only_hides: false,
+            hides: 0,
         }
+    }
+
+    /// The context of a view that no policy governs, and that hides `hidden`.
+    pub fn only_hiding(hidden: Vec<HiddenValues>) -> Self {
+        Self::new(PolicyWrapper::root(), None).hiding(hidden)
+    }
+
+    /// This context, with a view that also hides `hidden`.
+    pub fn hiding(&self, hidden: Vec<HiddenValues>) -> Self {
+        Self {
+            hides: self.hides + hidden.len(),
+            wrapper: self.wrapper.hiding(hidden),
+            only_hides: self.is_unrestricted(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether the view has any rule, other than to hide [`HiddenValues`].
+    pub fn has_view_rules(&self) -> bool {
+        self.wrapper.view().restrictions.len() > self.hides
+    }
+
+    /// Whether no rule governs the view: whoever reads it may be told what it
+    /// holds, though it can leave out values that are supplied from elsewhere. A
+    /// reader of the graph asks [`PolicyWrapper::is_root`], which is false for
+    /// such a view.
+    pub fn is_unrestricted(&self) -> bool {
+        self.wrapper.is_root() || self.only_hides
     }
 
     /// This context, for data outside `graph`, whose policy it is.
