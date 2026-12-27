@@ -26,9 +26,7 @@ use self::reach::{Asking, Reads};
 mod attach;
 mod reach;
 
-pub use self::attach::{
-    Attached, AttachedSource, AttachedTo, LiveGraphs, LiveSubject, Stored, ViewReads,
-};
+pub use self::attach::{Attached, AttachedSource, AttachedTo, LiveGraphs, Stored, ViewReads};
 pub use self::reach::Advice;
 use crate::binding::UnmatchedOptional;
 use crate::dataset::{DataSet, MemberKind};
@@ -112,6 +110,20 @@ impl LookupSource {
             .as_ref()
             .map_or(&block.patterns, |attached| &attached.patterns)
     }
+
+    /// The variables it is asked about.
+    fn asked(&self) -> impl Iterator<Item = VarId> + '_ {
+        self.asks.iter().filter_map(|ask| match ask.subject {
+            Asked::Var(var) => Some(var),
+            Asked::Iri(_) => None,
+        })
+    }
+
+    /// Whether it is asked on every row, and not only on those that some link holds on.
+    fn is_certain(&self) -> bool {
+        let attached = self.attached.as_ref();
+        attached.is_none_or(|attached| attached.is_certain)
+    }
 }
 
 /// What a block reads of one subject that nothing in the block leads to.
@@ -133,15 +145,18 @@ pub enum Asked {
 }
 
 impl LookupBlock {
-    /// The variables that must be bound, on every row, before it runs.
+    /// The variables it runs after whatever may bind.
     pub fn inputs(&self) -> impl Iterator<Item = VarId> + '_ {
-        self.sources
-            .iter()
-            .flat_map(|source| &source.asks)
-            .filter_map(|ask| match ask.subject {
-                Asked::Var(var) => Some(var),
-                Asked::Iri(_) => None,
-            })
+        let links = self.sources.iter().filter_map(|s| s.attached.as_ref());
+        let links = links.flat_map(|attached| attached.uncertain_links());
+        let asked = self.sources.iter().flat_map(LookupSource::asked);
+        asked.chain(links.flat_map(Pattern::referenced_vars))
+    }
+
+    /// Those of them that must be bound, on every row.
+    pub fn needs(&self) -> impl Iterator<Item = VarId> + '_ {
+        let sources = self.sources.iter().filter(|source| source.is_certain());
+        sources.flat_map(LookupSource::asked)
     }
 
     pub fn referenced_vars(&self) -> Vec<VarId> {
@@ -839,7 +854,7 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
     };
     match pattern {
         Pattern::Lookup(block) => {
-            for source in &block.sources {
+            for source in block.sources.iter().filter(|source| source.is_certain()) {
                 for ask in &source.asks {
                     let Asked::Var(var) = ask.subject else {
                         continue;
@@ -986,7 +1001,7 @@ pub(crate) fn single_block(group: &[Pattern], outer: &[VarId]) -> Option<LookupB
     }
     let mut block = found?;
     if !filters.is_empty() {
-        let given: HashSet<VarId> = block.inputs().collect();
+        let given: HashSet<VarId> = block.needs().collect();
         let certain: HashSet<VarId> = block
             .patterns
             .iter()
@@ -1044,7 +1059,6 @@ mod tests {
         let kind = |template: &str, askable, predicates: &[&str], edges| NodeKind {
             iri: iri(template),
             classes: Vec::new(),
-            root: 0,
             predicates: predicates
                 .iter()
                 .map(|p| format!("http://ex/{p}"))

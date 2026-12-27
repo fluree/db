@@ -1,7 +1,7 @@
 //! API sources attached to a graph by its config (`f:liveDefaults`).
 //!
-//! What an attached source supplies is *live*: a query of the graph gets it from the
-//! API, and the value the graph stores is hidden. Both are settled when a view is
+//! What an attached source supplies of a record is *live*: a query of the graph gets it
+//! from the API, and the value the graph stores is hidden. Both are settled when a view is
 //! put under policy ([`Fluree::wrap_policy`] and the like), as that is what every
 //! route that runs somebody's query does. The view then hides the stored values
 //! from every reader of it, and carries what the engine needs to ask the sources
@@ -57,9 +57,12 @@ impl Fluree {
             let opened = ApiSource::open(self, record)
                 .await
                 .map_err(ApiError::Query)?;
+            let records = opened.mappings.records();
             let mut attached = AttachedSource {
                 graph_source_id: Arc::from(id.to_string()),
                 kinds: opened.mappings.kinds(),
+                records: records
+                    .map_err(|why| refusal(view, &format!("it attaches '{id}', whose {why}")))?,
             };
             keep_stored(view, &mut attached, &source.keep_stored)?;
             sources.push(attached);
@@ -217,7 +220,10 @@ fn check_source(view: &GraphDb, record: &GraphSourceRecord) -> Result<()> {
 
 /// Leave to the graph the properties that its config keeps stored.
 fn keep_stored(view: &GraphDb, source: &mut AttachedSource, kept: &[String]) -> Result<()> {
-    if let Some(unknown) = kept.iter().find(|kept| !source.live().any(|p| p == **kept)) {
+    if let Some(unknown) = kept
+        .iter()
+        .find(|kept| !source.supplies().any(|p| p == **kept))
+    {
         return Err(refusal(
             view,
             &format!(
@@ -231,18 +237,18 @@ fn keep_stored(view: &GraphDb, source: &mut AttachedSource, kept: &[String]) -> 
         kind.edges.retain(|(p, _)| !kept.contains(p));
     }
     // What makes a stored value one that the source supplies in its place.
-    let unclassed = source.kinds.iter().find_map(|kind| {
-        let live = kind.predicates.iter().find(|p| *p != rdf::TYPE);
-        live.filter(|_| kind.classes.is_empty())
+    let unclassed = source.records.iter().find_map(|(place, classes)| {
+        let mut live = source.kinds[*place].predicates.iter();
+        live.find(|p| *p != rdf::TYPE && classes.is_empty())
     });
     match unclassed {
         None => Ok(()),
         Some(predicate) => Err(refusal(
             view,
             &format!(
-                "it attaches '{}', whose mapping gives <{predicate}> to a node without an @type. \
-                 A property is live for a class: give the node one, or list the property in \
-                 f:keepStored",
+                "it attaches '{}', whose mapping gives <{predicate}> to a node of no class. A \
+                 property is live for a class: name one in the mapping's `subject`, or give the \
+                 node an @type, or list the property in f:keepStored",
                 source.graph_source_id
             ),
         )),

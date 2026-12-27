@@ -284,7 +284,6 @@ impl ApiMappings {
         for mapping in &self.each {
             let before = kinds.len();
             kinds.extend(mapping.kinds().iter().cloned().map(|mut kind| {
-                kind.root += before;
                 for (_, to) in &mut kind.edges {
                     match to {
                         EdgeTo::Node(place) => *place += before,
@@ -297,6 +296,46 @@ impl ApiMappings {
             }));
         }
         kinds
+    }
+}
+
+impl ApiMappings {
+    /// The records that the source is asked about, by their place in [`Self::kinds`],
+    /// each with the classes that tell them in a graph: that of the mapping's
+    /// `subject`, which says whom it can be asked about, or where that names none,
+    /// those of its node. An error for a mapping whose records no class tells.
+    pub(crate) fn records(&self) -> std::result::Result<Vec<(usize, Vec<String>)>, String> {
+        let mut records = Vec::with_capacity(self.each.len());
+        let mut place = 0;
+        for mapping in &self.each {
+            let node = &mapping.kinds()[0];
+            let refuse = |why: String| Err(format!("mapping `{}` {why}", mapping.name()));
+            let classes =
+                match mapping.subject() {
+                    SubjectRule::Shape(shape) => {
+                        if let Some(predicate) = shape.takes_one_value() {
+                            return refuse(format!(
+                            "asks in its `subject` for one value of <{predicate}>. A property is \
+                             live for all of a class, and the others would lose their stored \
+                             values. Give those it can be asked about a class of their own"
+                        ));
+                        }
+                        match &*shape.types {
+                            [] => node.classes.clone(),
+                            [class] => vec![class.clone()],
+                            _ => return refuse(
+                                "names several classes in its `subject`. Name the one that only \
+                                 those it can be asked about have"
+                                    .into(),
+                            ),
+                        }
+                    }
+                    SubjectRule::Any => node.classes.clone(),
+                };
+            records.push((place, classes));
+            place += mapping.kinds().len();
+        }
+        Ok(records)
     }
 }
 

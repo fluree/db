@@ -68,7 +68,7 @@ impl<E> ViewRun<E, std::convert::Infallible> {
 fn explain_notices(mut result: JsonValue, view: &GraphDb) -> JsonValue {
     if let (Some(attached), Some(result)) = (view.attached(), result.as_object_mut()) {
         let sources = attached.sources.iter().map(|source| {
-            let live: std::collections::BTreeSet<&str> = source.live().collect();
+            let live: std::collections::BTreeSet<&str> = source.supplies().collect();
             serde_json::json!({"source": &*source.graph_source_id, "properties": live})
         });
         result.insert("live".into(), sources.collect());
@@ -2835,8 +2835,9 @@ impl Fluree {
                 live: None,
             },
             true => {
-                let read =
-                    self.read_with(db, executable, &batches, derived, tracker, r2rml, options);
+                let read = self.read_with(
+                    db, vars, executable, &batches, derived, tracker, r2rml, options,
+                );
                 Box::pin(read).await.map_err(query_error_to_api_error)?
             }
         };
@@ -2933,8 +2934,9 @@ impl Fluree {
                 live: None,
             },
             true => {
-                let read =
-                    self.read_with(db, executable, &batches, derived, tracker, r2rml, options);
+                let read = self.read_with(
+                    db, vars, executable, &batches, derived, tracker, r2rml, options,
+                );
                 Box::pin(read).await?
             }
         };
@@ -2947,6 +2949,7 @@ impl Fluree {
     async fn read_with(
         &self,
         db: &GraphDb,
+        vars: &crate::VarRegistry,
         executable: &ExecutableQuery,
         batches: &[crate::Batch],
         derived: Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
@@ -2959,7 +2962,7 @@ impl Fluree {
         let reasoned = reasoned.map(|derived| db.reasoned(std::sync::Arc::clone(derived)));
         let reader = super::Reader::View(reasoned.as_ref().unwrap_or(db));
         let live = self
-            .live_nodes(reader, executable, batches, tracker, r2rml, options)
+            .live_nodes(reader, vars, executable, batches, tracker, r2rml, options)
             .await?;
         Ok(super::ReadWith { derived, live })
     }

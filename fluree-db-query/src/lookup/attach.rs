@@ -2,10 +2,15 @@
 //!
 //! What an attached source supplies is *live*: a pattern that reads it is written
 //! as for any property of the graph, with no `GRAPH` block, and is answered by the
-//! API. It is live for the classes the source's mapping gives its nodes, so two
-//! classes can share a property that is live for one of them. The values the
-//! graph itself stores for a live property are hidden by the view's policy
+//! API. A property of a *record*, a node that the source is asked about, is live for
+//! the records of one class, so two classes can share a property that is live for one
+//! of them. The values the graph itself stores for it are hidden by the view's policy
 //! ([`HiddenValues`](fluree_db_policy::HiddenValues)), wherever they are read.
+//!
+//! A node nested in the answer about a record is live where a query comes to it from
+//! that record, over a live link. Where the link may not hold on every row, each row is
+//! looked at for whether it does. On its own such a node is like any other, which other
+//! data can hold too: it shows what the graph stores.
 //!
 //! [`Attachments::rewrite`] turns each pattern that may read a live property into a
 //! [`Pattern::Lookup`]. Its operator looks up the classes of each row's subject. It
@@ -22,15 +27,15 @@ use std::sync::Arc;
 
 use fluree_db_core::{GraphId, LedgerSnapshot, OverlayProvider, Sid};
 use fluree_db_policy::{PolicyContext, PolicyWrapper, RulesGraph};
-use fluree_db_r2rml::mapping::{EdgeTo, IriForm, NodeKind};
+use fluree_db_r2rml::mapping::{EdgeTo, NodeKind};
 use fluree_vocab::rdf;
 
 use super::reach::{Asking, Reads};
-use super::{iri_of, Ask, Asked, LookupBlock, LookupDescription, LookupSource};
+use super::{iri_of, Asked, LookupBlock, LookupDescription, LookupSource};
 use crate::context::{single_ledger_graph, SingleLedgerGraph};
 use crate::dataset::{DataSet, GraphRef, MemberPolicy};
 use crate::error::{QueryError, Result};
-use crate::ir::triple::{Term, TriplePattern};
+use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::{Expression, GraphName, Grouping, Pattern, Query, ServiceEndpoint};
 use crate::policy::{GraphPolicies, QueryPolicyEnforcer};
 use crate::r2rml::R2rmlProvider;
@@ -71,6 +76,9 @@ pub struct AttachedSource {
     /// The kinds of node its answers hold, without the properties whose stored
     /// values are kept.
     pub kinds: Vec<NodeKind>,
+    /// Those of them that are records, which it is asked about, by place, each with
+    /// the classes that the graph stores for its members.
+    pub records: Vec<(usize, Vec<String>)>,
 }
 
 impl std::fmt::Debug for Attached {
@@ -84,20 +92,44 @@ impl std::fmt::Debug for Attached {
 }
 
 impl AttachedSource {
-    /// The properties it supplies.
-    pub fn live(&self) -> impl Iterator<Item = &str> {
+    /// The properties it supplies, of records and of the nodes in them.
+    pub fn supplies(&self) -> impl Iterator<Item = &str> {
         let predicates = self.kinds.iter().flat_map(|kind| &kind.predicates);
         predicates.map(String::as_str).filter(|p| *p != rdf::TYPE)
     }
 
-    /// The classes whose nodes have `predicate` from it.
+    /// The properties of records it supplies: those that are live wherever they are
+    /// read.
+    pub fn live(&self) -> impl Iterator<Item = &str> {
+        let records = self.records.iter();
+        let predicates = records.flat_map(|(place, _)| &self.kinds[*place].predicates);
+        predicates.map(String::as_str).filter(|p| *p != rdf::TYPE)
+    }
+
+    /// The classes whose members have `predicate` from it.
     pub fn classes_with<'s>(&'s self, predicate: &'s str) -> BTreeSet<&'s str> {
-        let kinds = self.kinds.iter();
-        let kinds = kinds.filter(|kind| kind.predicates.iter().any(|p| p == predicate));
-        kinds
-            .flat_map(|kind| &kind.classes)
-            .map(String::as_str)
-            .collect()
+        let records = self.records.iter().filter(|(place, _)| {
+            let predicates = &self.kinds[*place].predicates;
+            predicates.iter().any(|p| p == predicate)
+        });
+        let classes = records.flat_map(|(_, classes)| classes);
+        classes.map(String::as_str).collect()
+    }
+
+    /// Whether `predicate` leads from a node to one that comes with the same answer.
+    pub fn leads(&self, predicate: &str) -> bool {
+        let mut edges = self.kinds.iter().flat_map(|kind| &kind.edges);
+        edges.any(|(p, to)| {
+            p == predicate
+                && match to {
+                    EdgeTo::Node(_) => true,
+                    EdgeTo::Reference { within, .. } => !within.is_empty(),
+                }
+        })
+    }
+
+    fn is_record(&self, place: usize) -> bool {
+        self.records.iter().any(|(record, _)| *record == place)
     }
 }
 
@@ -111,24 +143,30 @@ pub struct AttachedTo {
     pub policy: Arc<QueryPolicyEnforcer>,
     /// What to match against its answers.
     pub patterns: Vec<Pattern>,
-    /// The subjects to ask it about: those that are one of these.
-    pub live: Vec<LiveSubject>,
+    /// The classes of the records to ask it about, any of which makes a subject one.
+    pub live: Vec<Sid>,
+    /// How many of `patterns` are the links that lead from the record to the node read.
+    pub links: usize,
+    /// Whether they hold on every row. One in an `OPTIONAL` or in one branch of a
+    /// `UNION` may not, and of several graphs another may be the one to hold it.
+    pub is_certain: bool,
+    /// Whether what is read is of a node nested in a record: what the graph stores of
+    /// such a node is not hidden by its policy.
+    pub nested: bool,
     /// The live property read, for messages.
     pub reads: Arc<str>,
-    /// Why it cannot be asked about any of them: what is read is only in the
-    /// answers about the nodes around them, and nothing leads there.
+    /// Why it is not to be asked, for the WHERE of an update.
     pub refuses: Option<String>,
 }
 
-/// A kind of subject that a source supplies what is read of.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveSubject {
-    /// The classes, any of which makes a subject of the kind live.
-    pub classes: Vec<Sid>,
-    /// For a node nested in another, its own IRI's form and the outer one's: the
-    /// outer node is the one whose classes count, and whom the source is asked
-    /// about.
-    pub inside: Option<(IriForm, IriForm)>,
+impl AttachedTo {
+    /// The links, where a row has to be looked at for whether they hold.
+    pub fn uncertain_links(&self) -> &[Pattern] {
+        match self.is_certain {
+            true => &[],
+            false => &self.patterns[..self.links],
+        }
+    }
 }
 
 /// What a [`LookupBlock`] over attached sources matches in the graph itself.
@@ -169,12 +207,53 @@ impl Host {
     }
 }
 
+/// A triple around a pattern that can lead to its subject.
+#[derive(Clone)]
+struct Link {
+    triple: TriplePattern,
+    /// Whether it holds on every row.
+    is_certain: bool,
+}
+
+impl Link {
+    fn certain(triple: TriplePattern) -> Self {
+        Self {
+            triple,
+            is_certain: true,
+        }
+    }
+
+    fn uncertain(self) -> Self {
+        Self {
+            is_certain: false,
+            ..self
+        }
+    }
+}
+
 /// What the patterns of one scope read.
 #[derive(Clone, Default)]
 struct Scope {
     hosts: Vec<Host>,
     /// Whether it reads one graph and no more.
     is_one_graph: bool,
+}
+
+/// How links lead from a record to a node.
+#[derive(Clone)]
+struct Way {
+    /// In order. None, for the record itself.
+    links: Vec<TriplePattern>,
+    is_certain: bool,
+}
+
+impl Default for Way {
+    fn default() -> Self {
+        Self {
+            links: Vec::new(),
+            is_certain: true,
+        }
+    }
 }
 
 /// What is attached to the graphs a query reads.
@@ -306,7 +385,7 @@ impl<'a> Attachments<'a> {
             }
             let named = self.predicates_of(query);
             for (source, is_asked) in sources {
-                if source.live().any(|p| named.contains(p)) {
+                if source.supplies().any(|p| named.contains(p)) {
                     read.insert(Arc::clone(&source.graph_source_id), is_asked);
                 }
             }
@@ -339,7 +418,7 @@ impl<'a> Attachments<'a> {
             }
         }
         let patterns = std::mem::take(&mut query.patterns);
-        query.patterns = self.group(patterns, &default, &[])?;
+        query.patterns = self.group(patterns, &default, &[])?.0;
         Ok(true)
     }
 
@@ -355,7 +434,7 @@ impl<'a> Attachments<'a> {
     /// The predicates that `pattern` names itself, not those nested in it. A
     /// `SERVICE` names those of its body, which no walk enters.
     fn named_in(&self, pattern: &Pattern) -> Vec<String> {
-        let iri = |p: &crate::ir::triple::Ref| iri_of(p, self.snapshot).map(|p| p.to_string());
+        let iri = |p: &Ref| iri_of(p, self.snapshot).map(|p| p.to_string());
         match pattern {
             Pattern::Triple(tp) if self.is_replaced(tp) => Vec::new(),
             Pattern::Triple(tp) | Pattern::EdgeAnnotation { edge: tp, .. } => {
@@ -466,10 +545,14 @@ impl<'a> Attachments<'a> {
         self.hosts_of(enforcer, g_id)
     }
 
-    /// Refuse `pattern`, which reads as `how` says, if it names a live property.
-    fn refuse(&self, pattern: &Pattern, scope: &Scope, how: &str) -> Result<()> {
+    /// Refuse `pattern`, which reads as `how` says, if it names a live property: one of
+    /// a record, or if `nested`, also one of a node in a record.
+    fn refuse(&self, pattern: &Pattern, scope: &Scope, how: &str, nested: bool) -> Result<()> {
         for predicate in self.named_in(pattern) {
-            let live = |host: &&Host| host.source().live().any(|p| p == predicate);
+            let live = |host: &&Host| match nested {
+                true => host.source().supplies().any(|p| p == predicate),
+                false => host.source().live().any(|p| p == predicate),
+            };
             if let Some(host) = scope.hosts.iter().find(live) {
                 return Err(QueryError::InvalidQuery(format!(
                     "{} It cannot be read by {how}.",
@@ -480,11 +563,17 @@ impl<'a> Attachments<'a> {
         Ok(())
     }
 
-    fn refuse_in(&self, patterns: &[Pattern], scope: &Scope, how: &str) -> Result<()> {
+    fn refuse_in(
+        &self,
+        patterns: &[Pattern],
+        scope: &Scope,
+        how: &str,
+        nested: bool,
+    ) -> Result<()> {
         let mut result = Ok(());
         crate::ir::walk::for_each_pattern_in(patterns, &mut |pattern| {
             if result.is_ok() {
-                result = self.refuse(pattern, scope, how);
+                result = self.refuse(pattern, scope, how, nested);
             }
         });
         result
@@ -517,30 +606,32 @@ impl<'a> Attachments<'a> {
             if result.is_ok() {
                 let how = "an EXISTS in HAVING, ORDER BY or a SELECT expression; use it in the \
                            WHERE clause";
-                result = self.refuse_in(patterns, scope, how);
+                // Whether a link of the WHERE leads there is not looked at.
+                result = self.refuse_in(patterns, scope, how, true);
             }
         });
         result
     }
 
-    /// Rewrite a group. `around` are the triples that hold on every row it runs on.
+    /// Rewrite the patterns of one group. `around` are the triples that hold on the
+    /// rows it runs on. Beside the patterns, the links in them that lead on from here.
     fn group(
         &self,
         patterns: Vec<Pattern>,
         scope: &Scope,
-        around: &[TriplePattern],
-    ) -> Result<Vec<Pattern>> {
+        around: &[Link],
+    ) -> Result<(Vec<Pattern>, Vec<Link>)> {
         let mut out: Vec<(usize, Pattern)> = Vec::with_capacity(patterns.len());
-        // The triples up to here, and all of the group's.
-        let mut before = around.to_vec();
-        let mut within = around.to_vec();
-        within.extend(patterns.iter().filter_map(triple_of).cloned());
+        // The triples up to here.
+        let mut links = around.to_vec();
         // Triples are taken together only between left joins, which a pattern may
         // not move across.
         let mut run: Vec<Placed> = Vec::new();
+        // What is read once the group has all its rows, wherever it is written.
+        let mut last: Vec<(usize, Pattern)> = Vec::new();
         for (at, pattern) in patterns.into_iter().enumerate() {
             if let Some(triple) = triple_of(&pattern).cloned() {
-                before.push(triple.clone());
+                links.push(Link::certain(triple.clone()));
                 run.push(Placed {
                     at,
                     pattern,
@@ -549,37 +640,65 @@ impl<'a> Attachments<'a> {
                 continue;
             }
             if pattern.order_role().is_positional() {
-                self.triples(std::mem::take(&mut run), scope, &before, &mut out)?;
+                self.triples(std::mem::take(&mut run), scope, &links, &mut out)?;
             }
-            out.push((at, self.pattern(pattern, scope, &before, &within)?));
+            if matches!(
+                pattern,
+                Pattern::Filter(_)
+                    | Pattern::Exists(_)
+                    | Pattern::NotExists(_)
+                    | Pattern::PropertyPath(_)
+                    | Pattern::ShortestPath(_)
+                    | Pattern::EdgeAnnotation { .. }
+            ) {
+                last.push((at, pattern));
+                continue;
+            }
+            let (pattern, inside) = self.pattern(pattern, scope, &links)?;
+            out.push((at, pattern));
+            links.extend(inside);
         }
-        self.triples(run, scope, &before, &mut out)?;
+        self.triples(run, scope, &links, &mut out)?;
+        for (at, pattern) in last {
+            out.push((at, self.pattern(pattern, scope, &links)?.0));
+        }
         out.sort_by_key(|(at, _)| *at);
-        Ok(out.into_iter().map(|(_, pattern)| pattern).collect())
+        let patterns = out.into_iter().map(|(_, pattern)| pattern).collect();
+        Ok((patterns, links.split_off(around.len())))
     }
 
-    /// Rewrite a pattern that is no triple. `before` are the triples ahead of it,
-    /// and `within` all that hold on the rows its group ends with.
+    /// Rewrite a pattern that is no triple. `links` are those that hold where it is
+    /// read. Beside it, those in it that what follows can be led by.
     fn pattern(
         &self,
         pattern: Pattern,
         scope: &Scope,
-        before: &[TriplePattern],
-        within: &[TriplePattern],
-    ) -> Result<Pattern> {
+        links: &[Link],
+    ) -> Result<(Pattern, Vec<Link>)> {
         let mut failed = None;
-        let mut nested = |inner: Vec<Pattern>, scope: &Scope, around: &[TriplePattern]| {
-            self.group(inner, scope, around).unwrap_or_else(|e| {
+        let mut inside = Vec::new();
+        let mut nested = |inner: Vec<Pattern>, scope: &Scope, around: &[Link]| {
+            let (patterns, links) = self.group(inner, scope, around).unwrap_or_else(|e| {
                 failed.get_or_insert(e);
-                Vec::new()
-            })
+                Default::default()
+            });
+            inside.extend(links);
+            patterns
         };
+        // Which of `inside` lead on, by whether they hold on the rows this makes.
+        enum Leads {
+            Certain,
+            Uncertain,
+            Never,
+        }
+        let mut leads = Leads::Never;
+        let mut selected: Option<Vec<VarId>> = None;
         let rewritten = match pattern {
             Pattern::Graph { name, patterns } => {
                 let inner = self.named_scope(&name);
                 if matches!(name, GraphName::Var(_)) {
                     let how = "GRAPH with a variable; name the graph";
-                    self.refuse_in(&patterns, &inner, how)?;
+                    self.refuse_in(&patterns, &inner, how, false)?;
                     Pattern::Graph { name, patterns }
                 } else {
                     let patterns = nested(patterns, &inner, &[]);
@@ -587,57 +706,92 @@ impl<'a> Attachments<'a> {
                 }
             }
             Pattern::Service(ref service) => {
-                self.refuse(&pattern, &self.service_scope(&service.endpoint), "SERVICE")?;
+                let inner = self.service_scope(&service.endpoint);
+                self.refuse(&pattern, &inner, "SERVICE", false)?;
                 pattern
             }
             // Written by the reader of `GRAPH` blocks over sources.
             Pattern::Lookup(_) => pattern,
             Pattern::Filter(mut expr) => {
                 expr.for_each_embedded_patterns_mut(&mut |inner| {
-                    *inner = nested(std::mem::take(inner), scope, within);
+                    *inner = nested(std::mem::take(inner), scope, links);
                 });
                 Pattern::Filter(expr)
             }
             Pattern::Bind { var, mut expr } => {
                 expr.for_each_embedded_patterns_mut(&mut |inner| {
-                    *inner = nested(std::mem::take(inner), scope, before);
+                    *inner = nested(std::mem::take(inner), scope, links);
                 });
                 Pattern::Bind { var, expr }
             }
             Pattern::Unwind { var, mut list } => {
                 list.for_each_embedded_patterns_mut(&mut |inner| {
-                    *inner = nested(std::mem::take(inner), scope, before);
+                    *inner = nested(std::mem::take(inner), scope, links);
                 });
                 Pattern::Unwind { var, list }
             }
-            Pattern::PropertyPath(_) => {
-                self.refuse(&pattern, scope, "a property path that repeats")?;
+            Pattern::PropertyPath(ref path) => {
+                let is_reached = self.is_reached(&path.subject, scope, links);
+                self.refuse(&pattern, scope, "a property path that repeats", is_reached)?;
                 pattern
             }
-            Pattern::ShortestPath(_) => {
-                self.refuse(&pattern, scope, "a shortest path")?;
+            Pattern::ShortestPath(ref path) => {
+                let is_reached = self.is_reached(&path.start, scope, links);
+                self.refuse(&pattern, scope, "a shortest path", is_reached)?;
                 pattern
             }
-            Pattern::EdgeAnnotation { .. } => {
+            Pattern::EdgeAnnotation { ref edge, .. } => {
+                let is_reached = self.is_reached(&edge.s, scope, links);
                 let how = "a pattern on the annotations of its triples, which are on the stored \
                            ones";
-                self.refuse(&pattern, scope, how)?;
-                pattern.map_subpatterns(&mut |inner| nested(inner, scope, before))
+                self.refuse(&pattern, scope, how, is_reached)?;
+                pattern.map_subpatterns(&mut |inner| nested(inner, scope, links))
             }
             // Evaluated on their own, whatever is around them.
             Pattern::Minus(inner) => Pattern::Minus(nested(inner, scope, &[])),
             Pattern::Subquery(sub) => {
                 self.refuse_in_modifiers(sub.grouping.as_ref(), &sub.order_binds, scope)?;
+                leads = Leads::Certain;
+                selected = Some(sub.select.clone());
                 Pattern::Subquery(sub).map_subpatterns(&mut |inner| nested(inner, scope, &[]))
             }
-            Pattern::Exists(inner) => Pattern::Exists(nested(inner, scope, within)),
-            Pattern::NotExists(inner) => Pattern::NotExists(nested(inner, scope, within)),
-            other => other.map_subpatterns(&mut |inner| nested(inner, scope, before)),
+            Pattern::Exists(inner) => Pattern::Exists(nested(inner, scope, links)),
+            Pattern::NotExists(inner) => Pattern::NotExists(nested(inner, scope, links)),
+            other => {
+                if matches!(other, Pattern::Optional(_) | Pattern::Union(_)) {
+                    leads = Leads::Uncertain;
+                }
+                other.map_subpatterns(&mut |inner| nested(inner, scope, links))
+            }
         };
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(rewritten),
+        if let Some(e) = failed {
+            return Err(e);
         }
+        // A variable that a sub-select keeps to itself is another one outside.
+        let is_seen = |var: &VarId| selected.as_ref().is_none_or(|vars| vars.contains(var));
+        inside.retain(|link| link.triple.referenced_vars().iter().all(is_seen));
+        let inside = match leads {
+            Leads::Certain => inside,
+            Leads::Uncertain => inside.into_iter().map(Link::uncertain).collect(),
+            Leads::Never => Vec::new(),
+        };
+        Ok((rewritten, inside))
+    }
+
+    /// Whether one of `links` leads to `node` over a link that holds in an answer.
+    fn is_reached(&self, node: &Ref, scope: &Scope, links: &[Link]) -> bool {
+        let node = match node.as_var() {
+            Some(var) => Some(Asked::Var(var)),
+            None => iri_of(node, self.snapshot).map(Asked::Iri),
+        };
+        let Some(node) = node else {
+            return false;
+        };
+        links.iter().any(|link| {
+            let predicate = iri_of(&link.triple.p, self.snapshot);
+            self.leads_to(&link.triple, &node)
+                && predicate.is_some_and(|p| scope.hosts.iter().any(|h| h.source().leads(&p)))
+        })
     }
 
     fn service_scope(&self, endpoint: &ServiceEndpoint) -> Scope {
@@ -659,13 +813,13 @@ impl<'a> Attachments<'a> {
         }
     }
 
-    /// Rewrite triples that join each other freely. `edges` are those that can lead
+    /// Rewrite triples that join each other freely. `links` are those that can lead
     /// to their subjects.
     fn triples(
         &self,
         run: Vec<Placed>,
         scope: &Scope,
-        edges: &[TriplePattern],
+        links: &[Link],
         out: &mut Vec<(usize, Pattern)>,
     ) -> Result<()> {
         if scope.hosts.is_empty() {
@@ -710,11 +864,10 @@ impl<'a> Attachments<'a> {
             components = self.joined(components, scope)?;
         }
         for placed in types {
-            self.type_triple(placed, scope, edges, &mut components, out)?;
+            self.type_triple(placed, scope, links, &mut components, out)?;
         }
         for component in components {
-            let at = component.at();
-            out.push((at, self.block(component, scope, edges)?));
+            self.block(component, scope, links, out)?;
         }
         Ok(())
     }
@@ -760,7 +913,7 @@ impl<'a> Attachments<'a> {
         &self,
         placed: Placed,
         scope: &Scope,
-        edges: &[TriplePattern],
+        links: &[Link],
         components: &mut Vec<Component>,
         out: &mut Vec<(usize, Pattern)>,
     ) -> Result<()> {
@@ -802,13 +955,9 @@ impl<'a> Attachments<'a> {
         let mut hosts = Vec::new();
         for (at, host) in scope.hosts.iter().enumerate() {
             let places: Vec<usize> = places(host.kinds(), gives);
-            if !places.is_empty() && self.way_to(host, &placed.triple, edges)?.is_some() {
+            if !places.is_empty() {
                 hosts.push((at, places));
             }
-        }
-        if hosts.is_empty() {
-            out.push((placed.at, placed.pattern));
-            return Ok(());
         }
         let component = Component {
             hosts,
@@ -816,155 +965,134 @@ impl<'a> Attachments<'a> {
             star: vec![placed],
             rest: Vec::new(),
         };
-        out.push((component.at(), self.apart(component, scope, edges)?));
-        Ok(())
+        self.apart(component, scope, links, out)
     }
 
-    /// The block that answers `component`.
+    /// Add the block that answers `component` to `out`, or its patterns as they are if
+    /// nothing in it is live here.
     fn block(
         &self,
         component: Component,
         scope: &Scope,
-        edges: &[TriplePattern],
-    ) -> Result<Pattern> {
+        links: &[Link],
+        out: &mut Vec<(usize, Pattern)>,
+    ) -> Result<()> {
         if !scope.is_one_graph {
-            return self.apart(component, scope, edges);
+            return self.apart(component, scope, links, out);
         }
+        let at = component.at();
         let patterns: Vec<TriplePattern> = component.triples().cloned().collect();
-        let mut sources = Vec::with_capacity(component.hosts.len());
-        for (host, places) in &component.hosts {
-            sources.push(self.source(&scope.hosts[*host], places, &patterns, edges)?);
-        }
-        // For a subject that is not live, what follows it in the graph is read as
-        // if written alone.
-        let mut stored: Vec<(usize, Pattern)> = component
-            .star
-            .into_iter()
-            .map(|placed| (placed.at, placed.pattern))
-            .collect();
+        let sources = self.sources(&component.hosts, scope, &patterns, links)?;
+        let star = component.star.into_iter();
+        let mut stored: Vec<(usize, Pattern)> =
+            star.map(|placed| (placed.at, placed.pattern)).collect();
+        // For a subject that is not live, what follows it in the graph is read as if
+        // written alone.
         self.triples(component.rest, scope, &[], &mut stored)?;
-        Ok(lookup(
-            sources,
-            patterns,
-            Stored {
-                patterns: stored.into_iter().map(|(_, pattern)| pattern).collect(),
-                always: false,
-            },
-        ))
+        if sources.is_empty() {
+            out.append(&mut stored);
+            return Ok(());
+        }
+        stored.sort_by_key(|(at, _)| *at);
+        let stored = Stored {
+            patterns: stored.into_iter().map(|(_, pattern)| pattern).collect(),
+            always: false,
+        };
+        out.push((at, lookup(sources, patterns, stored)));
+        Ok(())
     }
 
-    /// The block for one triple that both a source and a graph may hold.
+    /// As [`Self::block`], for one triple that both a source and a graph may hold.
     fn apart(
         &self,
         component: Component,
         scope: &Scope,
-        edges: &[TriplePattern],
-    ) -> Result<Pattern> {
+        links: &[Link],
+        out: &mut Vec<(usize, Pattern)>,
+    ) -> Result<()> {
+        let at = component.at();
         let patterns: Vec<TriplePattern> = component.triples().cloned().collect();
-        let mut sources = Vec::with_capacity(component.hosts.len());
-        for (host, places) in &component.hosts {
-            sources.push(self.source(&scope.hosts[*host], places, &patterns, edges)?);
+        let sources = self.sources(&component.hosts, scope, &patterns, links)?;
+        let stored = component.star.into_iter();
+        if sources.is_empty() {
+            out.extend(stored.map(|placed| (placed.at, placed.pattern)));
+            return Ok(());
         }
-        let stored = component.star.into_iter().map(|placed| placed.pattern);
-        Ok(lookup(
-            sources,
-            patterns,
-            Stored {
-                patterns: stored.collect(),
-                always: true,
-            },
-        ))
+        let stored = Stored {
+            patterns: stored.map(|placed| placed.pattern).collect(),
+            always: true,
+        };
+        out.push((at, lookup(sources, patterns, stored)));
+        Ok(())
     }
 
-    /// How `host` is asked for `patterns`, which are on one subject that it can be
-    /// asked about, or on one that `edges` lead to from such a one.
+    /// The sources that `patterns`, which are on one subject, are read from: each of
+    /// `hosts`, asked about the subject if it is a record, and about the record that
+    /// `links` lead from if it is a node in one.
+    fn sources(
+        &self,
+        hosts: &[(usize, Vec<usize>)],
+        scope: &Scope,
+        patterns: &[TriplePattern],
+        links: &[Link],
+    ) -> Result<Vec<LookupSource>> {
+        let mut sources = Vec::new();
+        for (host, places) in hosts {
+            let host = &scope.hosts[*host];
+            let is_record = |place: &usize| host.source().is_record(*place);
+            // The class of a node is asked only of an answer that leads to it.
+            let is_type = iri_of(&patterns[0].p, self.snapshot).as_deref() == Some(rdf::TYPE);
+            if !is_type && places.iter().any(is_record) {
+                if let Some(asking) = self.asked_once(host, patterns)? {
+                    let records = places.iter().copied().filter(is_record).collect();
+                    let way = Way::default();
+                    sources.push(self.source(host, records, patterns, way, asking)?);
+                }
+            }
+            if places.iter().any(|place| is_type || !is_record(place)) {
+                for (mut way, asking) in self.ways_to(host, patterns, links)? {
+                    way.is_certain &= scope.is_one_graph;
+                    let first = iri_of(&way.links[0].p, self.snapshot).unwrap_or_default();
+                    let records = self.records_with(host, &first);
+                    sources.push(self.source(host, records, patterns, way, asking)?);
+                }
+            }
+        }
+        Ok(sources)
+    }
+
+    /// The places of the records of `host` that have `predicate`.
+    fn records_with(&self, host: &Host, predicate: &str) -> Vec<usize> {
+        let has = |kind: &NodeKind| kind.predicates.iter().any(|p| p == predicate);
+        let mut places = places(host.kinds(), has);
+        places.retain(|place| host.source().is_record(*place));
+        places
+    }
+
+    /// How `host` is asked for `patterns`, about the records at `records`: their
+    /// subject, or where `way` starts.
     fn source(
         &self,
         host: &Host,
-        places: &[usize],
+        records: Vec<usize>,
         patterns: &[TriplePattern],
-        edges: &[TriplePattern],
+        way: Way,
+        asking: Asking,
     ) -> Result<LookupSource> {
         let source = host.source();
         let id = &source.graph_source_id;
-        let kinds = host.kinds();
         let description = &self.described[id];
-        let first = &patterns[0];
-        let is_type = iri_of(&first.p, self.snapshot).as_deref() == Some(rdf::TYPE);
-        // The class of a node is asked only of an answer that leads to it.
-        let alone = match is_type {
-            true => None,
-            false => self.asked_once(host, patterns)?,
-        };
-        let way = match alone {
-            Some(asking) => Some((Vec::new(), asking)),
-            None => self.way_to_all(host, patterns, edges)?,
-        };
-        let (leading, asking, refuses) = match way {
-            Some((leading, asking)) => (leading, asking, None),
-            // It has to be known all the same whether the subject is live.
-            None => {
-                let subject = self.subject_of(first).ok_or_else(|| {
-                    QueryError::Internal("a live property of a subject with no name".into())
-                })?;
-                let read = patterns
-                    .iter()
-                    .filter_map(|tp| iri_of(&tp.p, self.snapshot));
-                let ask = Ask {
-                    subject,
-                    predicates: read.collect(),
-                    nested: Vec::new(),
-                    advice: None,
-                };
-                let predicate = iri_of(&first.p, self.snapshot).unwrap_or_default();
-                let refuses = format!(
-                    "{} It is only in the answers about the nodes that lead to it, so a query \
-                     has to come to it from one, in the same group. To read the stored value, \
-                     list it in f:keepStored.",
-                    is_live(&predicate, source)
-                );
-                let asking = Asking {
-                    asks: vec![ask],
-                    apart: false,
-                };
-                (Vec::new(), asking, Some(refuses))
-            }
-        };
         let graph = RulesGraph {
             snapshot: Arc::clone(&host.attached.snapshot),
             overlay: Arc::clone(&host.attached.overlay),
             t: host.attached.t,
             g_id: host.g_id,
         };
-        let asked = match (&*leading, &refuses) {
-            ([], _) => places.to_vec(),
-            ([first, ..], _) => {
-                let predicate = iri_of(&first.p, self.snapshot).unwrap_or_default();
-                let supplies = |kind: &NodeKind| kind.predicates.iter().any(|p| **p == *predicate);
-                self::places(kinds, supplies)
-            }
-        };
-        let live = asked
-            .into_iter()
-            .filter(|&place| refuses.is_some() || kinds[place].askable)
-            .map(|place| {
-                let kind = &kinds[place];
-                let root = &kinds[kind.root];
-                // One that cannot be asked about is known by its own class.
-                let is_own = place == kind.root || refuses.is_some();
-                let of = if is_own { kind } else { root };
-                let encode = |class: &String| graph.snapshot.encode_iri(class);
-                LiveSubject {
-                    classes: of.classes.iter().filter_map(encode).collect(),
-                    inside: (!is_own).then(|| (kind.iri.clone(), root.iri.clone())),
-                }
-            })
-            .fold(Vec::new(), |mut live, subject| {
-                if !live.contains(&subject) {
-                    live.push(subject);
-                }
-                live
-            });
+        let of_records = source.records.iter();
+        let of_records = of_records.filter(|(place, _)| records.contains(place));
+        let classes: BTreeSet<&String> = of_records.flat_map(|(_, classes)| classes).collect();
+        let encode = |class: &String| graph.snapshot.encode_iri(class);
+        let live = classes.into_iter().filter_map(encode).collect();
         let read: BTreeSet<&Arc<str>> = asking
             .asks
             .iter()
@@ -978,7 +1106,7 @@ impl<'a> Attachments<'a> {
                 refused.why
             )));
         }
-        let matched: Vec<&TriplePattern> = leading.iter().chain(patterns).collect();
+        let matched: Vec<&TriplePattern> = way.links.iter().chain(patterns).collect();
         let required = matched.iter().filter_map(|tp| iri_of(&tp.p, self.snapshot));
         // Said outright where there is no rule: a source read under no policy, in a
         // query that has one, is refused.
@@ -987,9 +1115,9 @@ impl<'a> Attachments<'a> {
             None => PolicyContext::new(PolicyWrapper::root(), None),
         };
         let policy = Arc::new(policy.decided_in(graph.clone()));
-        let reads = iri_of(&first.p, self.snapshot).unwrap_or_default();
+        let reads = iri_of(&patterns[0].p, self.snapshot).unwrap_or_default();
         let refuses = match host.attached.reader {
-            Some(_) => refuses,
+            Some(_) => None,
             None => Some(format!("{} {OF_AN_UPDATE}", is_live(&reads, source))),
         };
         Ok(LookupSource {
@@ -1004,6 +1132,9 @@ impl<'a> Attachments<'a> {
                 graph: Arc::new(graph),
                 ledger_id: Arc::clone(&host.attached.ledger_id),
                 policy: Arc::new(QueryPolicyEnforcer::new(policy)),
+                links: way.links.len(),
+                is_certain: way.is_certain,
+                nested: !way.links.is_empty() && *reads != *rdf::TYPE,
                 patterns: matched.into_iter().cloned().map(Pattern::Triple).collect(),
                 live,
                 reads,
@@ -1044,48 +1175,51 @@ impl<'a> Attachments<'a> {
         Ok(reads.asking(&host.source().graph_source_id, &kinds).ok())
     }
 
-    /// The triples of `edges` that lead to the subject of `patterns` from one the
-    /// source can be asked about, and what it is then asked.
-    fn way_to_all(
+    /// The ways that `links` lead to the subject of `patterns` from a record that the
+    /// source can be asked about, each with what it is then asked.
+    fn ways_to(
         &self,
         host: &Host,
         patterns: &[TriplePattern],
-        edges: &[TriplePattern],
-    ) -> Result<Option<(Vec<TriplePattern>, Asking)>> {
-        let mut ways: Vec<Vec<TriplePattern>> = vec![Vec::new()];
+        links: &[Link],
+    ) -> Result<Vec<(Way, Asking)>> {
+        let source = host.source();
+        let mut found = Vec::new();
+        let mut ways = vec![Way::default()];
         while let Some(way) = ways.pop() {
-            let first = way.first().unwrap_or(&patterns[0]);
+            let first = way.links.first().unwrap_or(&patterns[0]);
             let Some(subject) = self.subject_of(first) else {
                 continue;
             };
-            for edge in edges {
-                if way.contains(edge)
+            for link in links {
+                let edge = &link.triple;
+                let predicate = iri_of(&edge.p, self.snapshot);
+                let Some(predicate) = predicate.filter(|p| source.leads(p)) else {
+                    continue;
+                };
+                if way.links.contains(edge)
                     || patterns.contains(edge)
                     || !self.leads_to(edge, &subject)
-                    || !leads(host.kinds(), &iri_of(&edge.p, self.snapshot))
                 {
                     continue;
                 }
-                let longer: Vec<TriplePattern> = [edge].into_iter().chain(&way).cloned().collect();
-                let together: Vec<_> = longer.iter().chain(patterns).cloned().collect();
-                let asked = self.asked_once(host, &together)?;
-                let from = self.subject_of(edge);
-                match asked.filter(|asking| Some(&asking.asks[0].subject) == from.as_ref()) {
-                    Some(asking) => return Ok(Some((longer, asking))),
-                    None => ways.insert(0, longer),
+                let longer = Way {
+                    links: [edge].into_iter().chain(&way.links).cloned().collect(),
+                    is_certain: way.is_certain && link.is_certain,
+                };
+                let together: Vec<_> = longer.links.iter().chain(patterns).cloned().collect();
+                if !self.records_with(host, &predicate).is_empty() {
+                    let asked = self.asked_once(host, &together)?;
+                    let from = self.subject_of(edge);
+                    let is_whole = |asking: &Asking| Some(&asking.asks[0].subject) == from.as_ref();
+                    if let Some(asking) = asked.filter(is_whole) {
+                        found.push((longer.clone(), asking));
+                    }
                 }
+                ways.insert(0, longer);
             }
         }
-        Ok(None)
-    }
-
-    fn way_to(
-        &self,
-        host: &Host,
-        triple: &TriplePattern,
-        edges: &[TriplePattern],
-    ) -> Result<Option<(Vec<TriplePattern>, Asking)>> {
-        self.way_to_all(host, std::slice::from_ref(triple), edges)
+        Ok(found)
     }
 
     /// The class that `?s a <class>` names.
@@ -1122,9 +1256,12 @@ impl<'a> Attachments<'a> {
 fn is_live(predicate: &str, source: &AttachedSource) -> String {
     let classes = source.classes_with(predicate);
     let classes: Vec<String> = classes.iter().map(|class| format!("<{class}>")).collect();
+    let of = match classes.is_empty() {
+        true => "nodes that come with a record".to_string(),
+        false => classes.join(" and "),
+    };
     format!(
-        "<{predicate}> is live for {}: its values come from the graph source '{}'.",
-        classes.join(" and "),
+        "<{predicate}> is live for {of}: its values come from the graph source '{}'.",
         source.graph_source_id
     )
 }
@@ -1149,21 +1286,6 @@ fn supplying(hosts: &[Host], predicate: &str) -> Vec<(usize, Vec<usize>)> {
     let hosts = hosts.iter().enumerate();
     let hosts = hosts.map(|(at, host)| (at, places(host.kinds(), has)));
     hosts.filter(|(_, places)| !places.is_empty()).collect()
-}
-
-/// Whether `predicate` leads to a node that comes with the answer.
-fn leads(kinds: &[NodeKind], predicate: &Option<Arc<str>>) -> bool {
-    let Some(predicate) = predicate else {
-        return false;
-    };
-    let mut edges = kinds.iter().flat_map(|kind| &kind.edges);
-    edges.any(|(p, to)| {
-        **p == **predicate
-            && match to {
-                EdgeTo::Node(_) => true,
-                EdgeTo::Reference { within, .. } => !within.is_empty(),
-            }
-    })
 }
 
 fn asks_about(asking: &Option<Asking>, subject: &Asked) -> bool {

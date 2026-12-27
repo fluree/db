@@ -44,7 +44,7 @@ use super::config::{FormatterConfig, OutputFormat};
 use super::datatype::{ill_typed_json_literal, json_document, may_print_bare};
 use super::iri::IriCompactor;
 use super::{FormatError, Result};
-use crate::view::LiveNodes;
+use crate::view::{LiveNodes, Shown};
 use crate::QueryResult;
 use fluree_db_core::comparator::IndexType;
 use fluree_db_core::list_index::{self, Item, Leaf};
@@ -548,11 +548,15 @@ fn hash_selections<H: std::hash::Hasher>(
 /// (issue #1259). Single-ledger bindings (`Binding::Sid`) carry no canonical
 /// IRI and are decoded normally.
 ///
+/// A `Binding::Iri` is a node too: one that a graph source or an expression gave, where
+/// no one ledger encodes it. It has no home ledger, so `primary` stands in for it.
+///
 /// Returns `Ok(None)` when the binding is unbound, poisoned, missing, or not
-/// subject-shaped (literals, IRIs that didn't match a known subject, etc.).
+/// subject-shaped (a literal, say).
 /// Such columns render as `null` rather than skipping the row entirely.
 fn resolve_root_sid_from_binding(
     result: &QueryResult,
+    primary: &LedgerSnapshot,
     binding: Option<&Binding>,
 ) -> Result<Option<RootRef>> {
     match binding {
@@ -578,6 +582,11 @@ fn resolve_root_sid_from_binding(
             iri.clone(),
             ledger_alias.clone(),
         ))),
+        Some(Binding::Iri(iri)) => Ok(primary.encode_iri(iri).map(|sid| RootRef {
+            sid,
+            iri: Some(Arc::clone(iri)),
+            ledger_alias: None,
+        })),
         Some(Binding::Unbound | Binding::Poisoned) | None => Ok(None),
         Some(
             Binding::Lit { .. }
@@ -586,7 +595,6 @@ fn resolve_root_sid_from_binding(
             | Binding::Rel(_)
             | Binding::List(_)
             | Binding::Map(_)
-            | Binding::Iri(_)
             | Binding::EncodedLit { .. }
             | Binding::EncodedSid { .. }
             | Binding::EncodedPid { .. },
@@ -696,8 +704,9 @@ async fn format_hydration_column(
     let root = match &spec.root {
         Root::Sid(sid) => RootRef::local(sid.clone()),
         Root::Var(var_id) => {
+            let primary = set.pick(None).db.snapshot;
             let Some(resolved) =
-                resolve_root_sid_from_binding(result, batch.get(row_idx, *var_id))?
+                resolve_root_sid_from_binding(result, primary, batch.get(row_idx, *var_id))?
             else {
                 return Ok(JsonValue::Null);
             };
@@ -1071,8 +1080,9 @@ async fn prefetch_wildcard_roots(
             Root::Var(var_id) => {
                 for batch in &result.batches {
                     for row_idx in 0..batch.len() {
-                        let Some(root) =
-                            resolve_root_sid_from_binding(result, batch.get(row_idx, *var_id))?
+                        let bound = batch.get(row_idx, *var_id);
+                        let snapshot = primary.db.snapshot;
+                        let Some(root) = resolve_root_sid_from_binding(result, snapshot, bound)?
                         else {
                             continue;
                         };
@@ -1434,8 +1444,8 @@ impl<'a> HydrationFormatter<'a> {
             };
 
             let live = match self.live {
-                Some(live) => live.flakes(&self.scope, self.db.snapshot, sid, level, &flakes),
-                None => Vec::new(),
+                Some(live) => live.shown(&self.scope, self.db.snapshot, sid, level, &flakes),
+                None => Shown::default(),
             };
 
             // Group flakes by predicate, in predicate order. The order the
@@ -1445,7 +1455,9 @@ impl<'a> HydrationFormatter<'a> {
             // random per instance, rendered the same subject differently from
             // run to run.
             let mut by_pred: BTreeMap<Sid, Vec<&Flake>> = BTreeMap::new();
-            for flake in flakes.iter().chain(&live) {
+            let shown = flakes.iter().enumerate();
+            let shown = shown.filter(|(at, _)| !live.left_out.contains(at));
+            for flake in shown.map(|(_, flake)| flake).chain(&live.added) {
                 by_pred.entry(flake.p.clone()).or_default().push(flake);
             }
 

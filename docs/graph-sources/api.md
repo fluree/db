@@ -286,14 +286,23 @@ from the next query on, and `f:liveEnabled false` turns it off again.
 
 ### Which values are live
 
-The mapping says which: the properties it gives a node are live for the classes in
-that node's `@type`. With `"@type": "ex:Payee"` and `"ex:status": "$.status"`, the
-status of every `ex:Payee` in the graph comes from the API. The status of an
-`ex:Payment` is still what the graph stores, though both use `ex:status`. A subject
-that is both is live.
+The mapping says which: the properties it gives the node that a request is about, for
+the class in its [`subject`](api-mapping.md#subject). With
+`"subject": { "@type": "ex:Payee" }` and `"ex:status": "$.status"`, the status of every
+`ex:Payee` in the graph comes from the API. The status of an `ex:Payment` is still what
+the graph stores, though both use `ex:status`. A subject that is both is live.
 
 The graph has to store the class of a subject. It is how a query knows whom to ask
-about.
+about. When the `subject` is `"any"`, the class is the one in the node's `@type`.
+
+**When only some subjects of a class are behind an API, name a narrower class.** Say
+that one API knows the domestic payees, another the foreign ones, and none the internal
+ones. Store `ex:DomesticPayee` and `ex:ForeignPayee` as well, and use one of them as the
+`subject` of each mapping. A query of `ex:Payee` then asks each API about its own, and
+the internal payees show what is stored.
+
+A `subject` that names several classes, or that asks for one fixed value of a property,
+cannot be attached: no class says which subjects it means.
 
 A value the graph stores for a live property is hidden, not deleted: the API's
 answer takes its place, also when the API has none. Writes to the property still
@@ -307,7 +316,16 @@ showing the stored values of one property, list it:
 ```
 
 Several sources can be attached to a graph, as long as no two of them supply the
-same property of the same class.
+same property of the same class of subjects.
+
+**Nested nodes are live only where a query comes to them from their subject.** A payment
+method or an address that is nested in the answer about a payee has no request of its
+own. `?payee ex:address ?a . ?a ex:city ?city` reads the city from the API, when
+`ex:address` is live for that payee. Reached any other way, as in
+`?a a ex:Address ; ex:city ?city`, an address shows what the graph stores, and nothing
+is asked. So the addresses of other subjects are left alone, whatever their class. If
+the graph stores copies of nested nodes, a query that goes to them directly shows the
+copies.
 
 ### Reading live values
 
@@ -335,8 +353,11 @@ These are refused, with an error that names the live property:
 - An `EXISTS` in `HAVING`, `ORDER BY` or a `SELECT` expression
 - The reverse of a live property in a node selection
 
-A node that comes inside the answer about another, such as a payment method, is found
-through that one: write `?payee ex:method ?m . ?m ex:limit ?limit` in one group.
+To read a [nested node](#which-values-are-live) live, have the query come to it over the
+link: `?payee ex:method ?m . ?m ex:limit ?limit`. The link can also be in an `OPTIONAL`
+or a `UNION` before it, or in a sub-select that selects both `?payee` and `?m`. A link in
+a `GRAPH` block counts only inside that block. In a node selection, nest it:
+`{ "?payee": ["@id", { "ex:method": ["ex:limit"] }] }`.
 
 GraphQL offers the fields it finds in the data, and a property that has never been
 stored is not among them. Declare it with [a shape or a

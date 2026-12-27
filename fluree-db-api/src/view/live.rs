@@ -7,6 +7,9 @@
 //! read here before, once the rows are known ([`Fluree::live_nodes`]): as patterns on
 //! the selected nodes, so what they may ask of a source, what they may see, and what is
 //! refused is as for a pattern in a WHERE clause. A `*` names none.
+//!
+//! What is live of a node nested in a record is live where a live link leads to it: one
+//! of the selection, or one of the WHERE clause that bound the node.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -16,7 +19,8 @@ use fluree_db_core::{
 };
 use fluree_db_query::ir::triple::{Ref, Term, TriplePattern};
 use fluree_db_query::ir::{
-    Column, GraphName, NestedSelectSpec, Pattern, Query, QueryOutput, ReasoningConfig, Root,
+    Column, Expression, GraphName, NestedSelectSpec, Pattern, Query, QueryOutput, ReasoningConfig,
+    Root,
 };
 use fluree_db_query::lookup::{AttachedSource, ViewReads};
 use fluree_db_query::{Batch, Binding, DataSet, ExecutableQuery, QueryError, VarId, VarRegistry};
@@ -133,8 +137,25 @@ pub(crate) struct ReadWith {
 #[derive(Debug, Default)]
 pub struct LiveNodes(HashMap<Scope, HashMap<Arc<str>, Properties>>);
 
-/// The values of one node, each with its property.
-type Properties = Vec<(Arc<str>, LiveValue)>;
+/// What was read of one node, by property.
+type Properties = HashMap<Arc<str>, LiveValues>;
+
+#[derive(Debug, Default)]
+struct LiveValues {
+    values: Vec<LiveValue>,
+    /// Whether they are all there is, and what the graph stores besides is not shown.
+    /// So for a node nested in a record, whose stored values no policy hides.
+    instead: bool,
+}
+
+/// What a level of a selection shows of a node beside, or in place of, its stored
+/// values.
+#[derive(Default)]
+pub(crate) struct Shown {
+    pub(crate) added: Vec<Flake>,
+    /// The places of the stored values that are left out.
+    pub(crate) left_out: Vec<usize>,
+}
 
 /// The name of the graph a node is read in, or `None` for the default graph.
 type Scope = Option<Arc<str>>;
@@ -158,64 +179,75 @@ impl LiveNodes {
             .is_some_and(|nodes| nodes.contains_key(subject))
     }
 
-    /// What was read of `subject`, for the properties that `level` names and that
-    /// `stored` does not hold already. In the order an index has them.
-    pub(crate) fn flakes(
+    /// What was read of `subject`, for the properties that `level` names, against the
+    /// values of it that are `stored`. In the order an index has them.
+    pub(crate) fn shown(
         &self,
         scope: &Scope,
         snapshot: &LedgerSnapshot,
         subject: &Sid,
         level: &NestedSelectSpec,
         stored: &[Flake],
-    ) -> Vec<Flake> {
+    ) -> Shown {
         let nodes = self.0.get(scope);
         let iri = nodes.and_then(|_| snapshot.decode_sid(subject));
-        let Some(values) = iri.and_then(|iri| nodes?.get(&*iri)) else {
-            return Vec::new();
+        let Some(properties) = iri.and_then(|iri| nodes?.get(&*iri)) else {
+            return Shown::default();
         };
-        let encode = |iri: &str| snapshot.namespaces().encode_iri(iri);
-        let mut flakes = Vec::new();
+        let mut shown = Shown::default();
         for (predicate, _) in level.named() {
-            let Some(named) = snapshot.decode_sid(predicate) else {
+            let named = snapshot.decode_sid(predicate);
+            let Some(read) = named.and_then(|named| properties.get(&*named)) else {
                 continue;
             };
-            for (_, value) in values.iter().filter(|(p, _)| **p == *named) {
-                let (value, datatype, meta) = match value {
-                    LiveValue::Node(iri) => (
-                        FlakeValue::Ref(encode(iri)),
-                        fluree_db_core::edge::id_datatype_sid(),
-                        None,
-                    ),
-                    LiveValue::Literal {
-                        value,
-                        datatype,
-                        lang,
-                    } => (
-                        value.clone(),
-                        encode(datatype),
-                        lang.as_deref().map(FlakeMeta::with_lang),
-                    ),
-                };
-                let is_held = |held: &Flake| {
-                    held.p == *predicate
-                        && held.o == value
-                        && (matches!(value, FlakeValue::Ref(_))
-                            || (held.dt == datatype
-                                && held.m.as_ref().and_then(|m| m.lang.as_ref())
-                                    == meta.as_ref().and_then(|m| m.lang.as_ref())))
-                };
-                if stored.iter().any(is_held) {
-                    continue;
-                }
-                let (subject, predicate) = (subject.clone(), predicate.clone());
-                flakes.push(Flake::new(
-                    subject, predicate, value, datatype, 0, true, meta,
-                ));
+            let flakes = read.values.iter();
+            let flakes = flakes.map(|value| value.flake(snapshot, subject, predicate));
+            let flakes: Vec<Flake> = flakes.collect();
+            let held = |flake: &Flake| flakes.iter().any(|read| is_same(read, flake));
+            if read.instead {
+                let of_it = stored.iter().enumerate().filter(|(_, f)| f.p == *predicate);
+                let left_out = of_it.filter(|(_, flake)| !held(flake));
+                shown.left_out.extend(left_out.map(|(at, _)| at));
             }
+            let is_stored = |flake: &Flake| stored.iter().any(|stored| is_same(flake, stored));
+            let added = flakes.iter().filter(|flake| !is_stored(flake)).cloned();
+            shown.added.extend(added);
         }
-        flakes.sort_by(fluree_db_core::comparator::cmp_spot);
-        flakes
+        shown.added.sort_by(fluree_db_core::comparator::cmp_spot);
+        shown
     }
+}
+
+impl LiveValue {
+    fn flake(&self, snapshot: &LedgerSnapshot, subject: &Sid, predicate: &Sid) -> Flake {
+        let encode = |iri: &str| snapshot.namespaces().encode_iri(iri);
+        let (value, datatype, meta) = match self {
+            Self::Node(iri) => (
+                FlakeValue::Ref(encode(iri)),
+                fluree_db_core::edge::id_datatype_sid(),
+                None,
+            ),
+            Self::Literal {
+                value,
+                datatype,
+                lang,
+            } => (
+                value.clone(),
+                encode(datatype),
+                lang.as_deref().map(FlakeMeta::with_lang),
+            ),
+        };
+        let (subject, predicate) = (subject.clone(), predicate.clone());
+        Flake::new(subject, predicate, value, datatype, 0, true, meta)
+    }
+}
+
+/// Whether two values of a property are one term.
+fn is_same(a: &Flake, b: &Flake) -> bool {
+    let lang = |flake: &Flake| flake.m.as_ref().and_then(|m| m.lang.clone());
+    a.p == b.p
+        && a.o == b.o
+        && (matches!(a.o, FlakeValue::Ref(_)) || (a.dt == b.dt && lang(a) == lang(b)))
 }
 
 /// What a query was run on.
@@ -244,15 +276,14 @@ impl<'a> Reader<'a> {
             }
     }
 
-    /// The live properties of the graphs that a selection reads.
-    fn live(self) -> HashSet<&'a str> {
+    /// The sources attached to the graphs that a selection reads.
+    fn sources(self) -> Vec<&'a AttachedSource> {
         let views: Vec<&GraphDb> = match self {
             Self::View(view) => vec![view],
             Self::Dataset(dataset) => dataset.views().collect(),
         };
         let attached = views.into_iter().filter_map(GraphDb::attached);
-        let sources = attached.flat_map(|attached| &attached.sources);
-        sources.flat_map(AttachedSource::live).collect()
+        attached.flat_map(|attached| &attached.sources).collect()
     }
 
     /// The graph that a node found in `ledger` is formatted from.
@@ -273,6 +304,15 @@ enum Step {
     Any,
 }
 
+impl Step {
+    fn predicate(&self) -> Option<&Sid> {
+        match self {
+            Self::Forward(p) | Self::Reverse(p) => Some(p),
+            Self::Any => None,
+        }
+    }
+}
+
 /// Nodes to be read as one level of a selection says.
 struct Front<'s> {
     level: &'s NestedSelectSpec,
@@ -280,34 +320,89 @@ struct Front<'s> {
     depth: usize,
     scope: Scope,
     /// Where `path` starts. It is empty but where its steps are live: a node that
-    /// comes with an answer is found from the one the source is asked about.
+    /// comes with an answer is found from the record the source is asked about.
     nodes: Vec<Sid>,
     path: Vec<Step>,
+    /// The variable that the WHERE clause binds to the nodes over a live link, if it
+    /// does: what is nested in a record is found from there.
+    linked: Option<VarId>,
 }
 
 /// What tells which selections name a live property.
 struct Selections<'a> {
-    live: HashSet<&'a str>,
+    sources: Vec<&'a AttachedSource>,
     primary: &'a GraphDb,
 }
 
 impl Selections<'_> {
-    fn is_live(&self, predicate: &Sid) -> bool {
+    fn any(&self, predicate: &Sid, is: impl Fn(&AttachedSource, &str) -> bool) -> bool {
         let iri = self.primary.snapshot.decode_sid(predicate);
-        iri.is_some_and(|iri| self.live.contains(&*iri))
+        iri.is_some_and(|iri| self.sources.iter().any(|source| is(source, &iri)))
     }
 
-    fn is_type(&self, predicate: &Sid) -> bool {
-        fluree_db_core::is_rdf_type(predicate)
+    /// Whether `predicate` is live of a record.
+    fn is_of_record(&self, predicate: &Sid) -> bool {
+        self.any(predicate, |source, iri| source.live().any(|p| p == iri))
     }
 
-    /// Whether `level` names one, or a selection inside it does.
+    /// Whether it is live of a record or of a node in one.
+    fn is_supplied(&self, predicate: &Sid) -> bool {
+        self.any(predicate, |source, iri| source.supplies().any(|p| p == iri))
+    }
+
+    /// Whether `level` names a live property, or a selection inside it does.
     fn read_live(&self, level: &NestedSelectSpec) -> bool {
         let reverse = level.reverse().iter();
         let reverse = reverse.map(|(predicate, spec)| (predicate, spec.as_deref()));
         level.named().chain(reverse).any(|(predicate, inner)| {
-            self.is_live(predicate) || inner.is_some_and(|inner| self.read_live(inner))
+            self.is_supplied(predicate) || inner.is_some_and(|inner| self.read_live(inner))
         })
+    }
+
+    /// Whether `pattern` leads to the nodes of `var` over a live link, on every row.
+    fn links(&self, pattern: &Pattern, var: VarId) -> bool {
+        let triple = match pattern {
+            Pattern::Triple(triple) => triple,
+            Pattern::Subquery(sub) => {
+                let mut patterns = sub.patterns.iter();
+                return sub.select.contains(&var) && patterns.any(|p| self.links(p, var));
+            }
+            _ => return false,
+        };
+        let predicate = match &triple.p {
+            Ref::Sid(sid) => sid.clone(),
+            Ref::Iri(iri) => self.primary.snapshot.namespaces().encode_iri(iri),
+            Ref::Var(_) => return false,
+        };
+        matches!(triple.o, Term::Var(to) if to == var)
+            && self.any(&predicate, AttachedSource::leads)
+    }
+
+    /// `patterns`, with `then` at the end of each group that links to `var`. `None` if
+    /// none does whose bindings reach the rows.
+    fn linked(&self, patterns: &[Pattern], var: VarId, then: &[Pattern]) -> Option<Vec<Pattern>> {
+        if patterns.iter().any(|p| self.links(p, var)) {
+            return Some(patterns.iter().chain(then).cloned().collect());
+        }
+        let mut found = false;
+        let mut inner = |group: &Vec<Pattern>| match self.linked(group, var, then) {
+            Some(group) => {
+                found = true;
+                group
+            }
+            None => group.clone(),
+        };
+        let patterns = patterns.iter().map(|pattern| match pattern {
+            Pattern::Optional(group) => Pattern::Optional(inner(group)),
+            Pattern::Union(branches) => Pattern::Union(branches.iter().map(&mut inner).collect()),
+            Pattern::Graph { name, patterns } => Pattern::Graph {
+                name: name.clone(),
+                patterns: inner(patterns),
+            },
+            other => other.clone(),
+        });
+        let patterns = patterns.collect();
+        found.then_some(patterns)
     }
 }
 
@@ -319,6 +414,7 @@ impl Fluree {
     pub(crate) async fn live_nodes(
         &self,
         reader: Reader<'_>,
+        vars: &VarRegistry,
         executable: &ExecutableQuery,
         batches: &[Batch],
         tracker: &Tracker,
@@ -329,7 +425,7 @@ impl Fluree {
             return Ok(None);
         };
         let selections = Selections {
-            live: reader.live(),
+            sources: reader.sources(),
             primary,
         };
         let columns = executable.query.output.columns().unwrap_or_default();
@@ -339,6 +435,11 @@ impl Fluree {
         let has_rows = batches.iter().any(|batch| !batch.is_empty());
         for spec in specs.filter(|_| has_rows) {
             let mut roots: HashMap<Scope, Vec<Sid>> = HashMap::new();
+            let var = spec.root_var();
+            let linked = var.filter(|var| {
+                let patterns = &executable.query.patterns;
+                selections.linked(patterns, *var, &[]).is_some()
+            });
             match &spec.root {
                 Root::Sid(sid) => _ = roots.insert(reader.scope_of(None), vec![sid.clone()]),
                 Root::Var(var) => {
@@ -364,6 +465,7 @@ impl Fluree {
                 scope,
                 nodes,
                 path: Vec::new(),
+                linked,
             }));
         }
         let mut found = LiveNodes::default();
@@ -375,82 +477,75 @@ impl Fluree {
             // What a `*` finds is expanded by the level itself, as far as it goes.
             let any = (front.depth > 0 && front.level.is_wildcard()).then_some((Step::Any, None));
             for (step, inner) in steps.chain(reverse).chain(any) {
-                let (is_live, is_type) = match &step {
-                    Step::Forward(p) | Step::Reverse(p) => (selections.is_live(p), {
-                        // The class of a node that came with an answer is in it.
-                        !front.path.is_empty() && selections.is_type(p)
-                    }),
-                    Step::Any => (false, false),
-                };
                 let inner = inner.or_else(|| (front.depth > 0).then_some(front.level));
                 let inner = inner.filter(|inner| selections.read_live(inner));
-                if !is_live && !is_type && inner.is_none() {
-                    continue;
-                }
-                let read = ReadStep {
-                    reader,
-                    front: &front,
-                    step: &step,
-                };
-                let batches = self
-                    .read_step(read, executable, tracker, r2rml, options)
-                    .await?;
-                let mut next = Vec::new();
-                for batch in &batches.rows {
-                    for row in 0..batch.len() {
-                        let of = |var| batch.get(row, var);
-                        let (Some(from), Some(to)) = (of(batches.from), of(batches.to)) else {
-                            continue;
-                        };
-                        if is_live || is_type {
-                            let predicate = match &step {
-                                Step::Forward(p) | Step::Reverse(p) => p,
-                                Step::Any => continue,
-                            };
-                            found.add(primary, &front.scope, from, predicate, to)?;
-                        } else if let Some((node, _)) = node_of(primary, to)? {
-                            next.push(node);
+                for way in ways(&front, &step, &selections) {
+                    if !way.is_live && inner.is_none() {
+                        continue;
+                    }
+                    let read = ReadStep {
+                        reader,
+                        selections: &selections,
+                        front: &front,
+                        step: &step,
+                        way,
+                    };
+                    let read = self.read_step(read, vars, executable, tracker, r2rml, options);
+                    let read = read.await?;
+                    let mut next = Vec::new();
+                    for (from, to) in read.rows() {
+                        match (way.is_live, step.predicate(), to) {
+                            (true, Some(predicate), to) => {
+                                found.add(primary, &front.scope, from, predicate, to, way)?;
+                            }
+                            (_, _, Some(to)) => {
+                                next.extend(node_of(primary, to)?.map(|(node, _)| node));
+                            }
+                            _ => {}
                         }
                     }
-                }
-                let Some(level) = inner else {
-                    continue;
-                };
-                let depth = front.depth.saturating_sub(1);
-                let scope = front.scope.clone();
-                if is_live {
-                    let mut path = front.path.clone();
-                    path.push(step);
-                    fronts.push_back(Front {
-                        level,
-                        depth,
-                        scope,
-                        nodes: front.nodes.clone(),
-                        path,
-                    });
-                    continue;
-                }
-                let same = fronts.iter_mut().find(|other| {
-                    std::ptr::eq(other.level, level)
-                        && other.depth == depth
-                        && other.scope == scope
-                        && other.path.is_empty()
-                });
-                let nodes = match same {
-                    Some(front) => &mut front.nodes,
-                    None => {
+                    let Some(level) = inner else {
+                        continue;
+                    };
+                    let depth = front.depth.saturating_sub(1);
+                    let scope = front.scope.clone();
+                    if way.is_live {
+                        let mut path = front.path.clone();
+                        path.push(step.clone());
                         fronts.push_back(Front {
                             level,
                             depth,
                             scope,
-                            nodes: Vec::new(),
-                            path: Vec::new(),
+                            nodes: front.nodes.clone(),
+                            path,
+                            linked: way.linked,
                         });
-                        &mut fronts.back_mut().expect("just added").nodes
+                        continue;
                     }
-                };
-                let mut seen: HashSet<Sid> = nodes.iter().cloned().collect();
-                nodes.extend(next.into_iter().filter(|node| seen.insert(node.clone())));
+                    let same = fronts.iter_mut().find(|other| {
+                        std::ptr::eq(other.level, level)
+                            && other.depth == depth
+                            && other.scope == scope
+                            && other.path.is_empty()
+                            && other.linked.is_none()
+                    });
+                    let nodes = match same {
+                        Some(front) => &mut front.nodes,
+                        None => {
+                            fronts.push_back(Front {
+                                level,
+                                depth,
+                                scope,
+                                nodes: Vec::new(),
+                                path: Vec::new(),
+                                linked: None,
+                            });
+                            &mut fronts.back_mut().expect("just added").nodes
+                        }
+                    };
+                    let mut seen: HashSet<Sid> = nodes.iter().cloned().collect();
+                    nodes.extend(next.into_iter().filter(|node| seen.insert(node.clone())));
+                }
             }
         }
         Ok(Some(Arc::new(found)))
@@ -460,6 +555,7 @@ impl Fluree {
     fn read_step<'a>(
         &'a self,
         read: ReadStep<'a>,
+        vars: &VarRegistry,
         executable: &'a ExecutableQuery,
         tracker: &'a Tracker,
         r2rml: R2rmlProviders<'a>,
@@ -467,35 +563,64 @@ impl Fluree {
     ) -> BoxFuture<'a, Result<StepRows, QueryError>> {
         let ReadStep {
             reader,
+            selections,
             front,
             step,
+            way,
         } = read;
-        let mut vars = VarRegistry::new();
-        let root = vars.get_or_insert("?node");
-        let rows = front.nodes.iter().cloned();
-        let mut patterns = vec![Pattern::Values {
-            vars: vec![root],
-            rows: rows.map(|node| vec![Binding::sid(node)]).collect(),
-        }];
+        // Over a link of the WHERE clause, its variables are the query's own.
+        let mut vars = match way.linked {
+            Some(_) => vars.clone(),
+            None => VarRegistry::new(),
+        };
+        let root = way.linked.unwrap_or_else(|| vars.fresh("?node"));
+        let mut then = Vec::new();
         let (mut from, mut to) = (root, root);
-        for (at, step) in front.path.iter().chain([step]).enumerate() {
-            (from, to) = (to, vars.get_or_insert(&format!("?value{at}")));
+        for step in front.path.iter().chain([step]) {
+            (from, to) = (to, vars.fresh("?value"));
             let (subject, predicate, object) = match step {
                 Step::Forward(p) => (from, Ref::Sid(p.clone()), to),
                 Step::Reverse(p) => (to, Ref::Sid(p.clone()), from),
-                Step::Any => (from, Ref::Var(vars.get_or_insert("?property")), to),
+                Step::Any => (from, Ref::Var(vars.fresh("?property")), to),
             };
             let triple = TriplePattern::new(Ref::Var(subject), predicate, Term::Var(object));
-            patterns.push(Pattern::Triple(triple));
+            then.push(Pattern::Triple(triple));
         }
-        if let Some(graph) = &front.scope {
-            patterns = vec![Pattern::Graph {
-                name: GraphName::Iri(Arc::clone(graph)),
-                patterns,
-            }];
+        // A nested node that has no value is a row too: its stored ones are not shown.
+        if way.instead {
+            let last = then.pop();
+            then.push(Pattern::Optional(last.into_iter().collect()));
+        }
+        let rows = front.nodes.iter().cloned();
+        let nodes = Pattern::Values {
+            vars: vec![root],
+            rows: rows.map(|node| vec![Binding::sid(node)]).collect(),
+        };
+        let mut reached = None;
+        let mut patterns = vec![nodes];
+        match way.linked {
+            Some(var) => {
+                // Another branch of the clause can bind the variable to a node that no
+                // live link leads to.
+                let mark = *reached.insert(vars.fresh("?reached"));
+                let expr = Expression::Const(FlakeValue::Boolean(true));
+                then.insert(0, Pattern::Bind { var: mark, expr });
+                let clause = &executable.query.patterns;
+                patterns.extend(selections.linked(clause, var, &then).unwrap_or_default());
+            }
+            None => {
+                patterns.append(&mut then);
+                if let Some(graph) = &front.scope {
+                    patterns = vec![Pattern::Graph {
+                        name: GraphName::Iri(Arc::clone(graph)),
+                        patterns,
+                    }];
+                }
+            }
         }
         let mut query = Query::new(crate::ParsedContext::default());
-        query.output = QueryOutput::select_all(vec![from, to]);
+        let shown = [from, to].into_iter().chain(reached);
+        query.output = QueryOutput::select_all(shown.collect());
         query.patterns = patterns;
         // A selection is read from the default graph itself.
         query.union_default_graph = Some(false);
@@ -522,7 +647,12 @@ impl Fluree {
                 )),
                 e => e,
             })?;
-            Ok(StepRows { rows, from, to })
+            Ok(StepRows {
+                batches: rows,
+                from,
+                to,
+                reached,
+            })
         }
         .boxed()
     }
@@ -530,14 +660,81 @@ impl Fluree {
 
 struct ReadStep<'a> {
     reader: Reader<'a>,
+    selections: &'a Selections<'a>,
     front: &'a Front<'a>,
     step: &'a Step,
+    way: Way,
+}
+
+/// One way that a step is read.
+#[derive(Clone, Copy)]
+struct Way {
+    /// Whether what it finds is for the formatter, and not only where the next step
+    /// starts.
+    is_live: bool,
+    /// The variable of the WHERE clause that it starts from.
+    linked: Option<VarId>,
+    /// Whether what it finds takes the place of what the graph stores of a node.
+    instead: bool,
+}
+
+/// The ways to read `step` from the nodes of `front`.
+fn ways(front: &Front<'_>, step: &Step, selections: &Selections<'_>) -> Vec<Way> {
+    let Some(predicate) = step.predicate() else {
+        return vec![Way {
+            is_live: false,
+            linked: front.linked.filter(|_| !front.path.is_empty()),
+            instead: false,
+        }];
+    };
+    // The class of a node that comes with an answer is in it, beside those the graph
+    // stores.
+    let is_type = fluree_db_core::is_rdf_type(predicate);
+    let nested = Way {
+        is_live: is_type || selections.is_supplied(predicate),
+        linked: front.linked,
+        instead: !is_type,
+    };
+    if !front.path.is_empty() {
+        let instead = nested.is_live && nested.instead;
+        return vec![Way { instead, ..nested }];
+    }
+    let of_record = Way {
+        is_live: selections.is_of_record(predicate),
+        linked: None,
+        instead: false,
+    };
+    match front.linked {
+        Some(_) if nested.is_live && of_record.is_live => vec![nested, of_record],
+        Some(_) if nested.is_live => vec![nested],
+        _ => vec![of_record],
+    }
 }
 
 struct StepRows {
-    rows: Vec<Batch>,
+    batches: Vec<Batch>,
     from: VarId,
     to: VarId,
+    /// Bound on the rows that count, where some do not.
+    reached: Option<VarId>,
+}
+
+impl StepRows {
+    /// Each node, with a value of it, or `None` if it has none.
+    fn rows(&self) -> impl Iterator<Item = (&Binding, Option<&Binding>)> {
+        let rows = self.batches.iter();
+        let rows = rows.flat_map(|batch| (0..batch.len()).map(move |row| (batch, row)));
+        rows.filter_map(|(batch, row)| {
+            let bound = |var| {
+                let bound = batch.get(row, var);
+                bound.filter(|b| !matches!(b, Binding::Unbound | Binding::Poisoned))
+            };
+            if self.reached.is_some_and(|reached| bound(reached).is_none()) {
+                return None;
+            }
+            Some((bound(self.from)?, bound(self.to)))
+        })
+    }
 }
 
 impl LiveNodes {
@@ -547,22 +744,25 @@ impl LiveNodes {
         scope: &Scope,
         subject: &Binding,
         predicate: &Sid,
-        value: &Binding,
+        value: Option<&Binding>,
+        way: Way,
     ) -> Result<(), QueryError> {
-        let snapshot = &primary.snapshot;
-        let (Some(LiveValue::Node(subject)), Some(value)) =
-            (value_of(primary, subject)?, value_of(primary, value)?)
-        else {
-            return Ok(());
-        };
-        let Some(predicate) = snapshot.decode_sid(predicate) else {
+        let subject = value_of(primary, subject)?;
+        let predicate = primary.snapshot.decode_sid(predicate);
+        let (Some(LiveValue::Node(subject)), Some(predicate)) = (subject, predicate) else {
             return Ok(());
         };
         let nodes = self.0.entry(scope.clone()).or_default();
-        let values = nodes.entry(subject).or_default();
+        let properties = nodes.entry(subject).or_default();
+        let read = properties.entry(predicate.into()).or_default();
+        read.instead |= way.instead;
+        let value = match value {
+            Some(value) => value_of(primary, value)?,
+            None => None,
+        };
         // A node can be reached in several ways.
-        if !values.iter().any(|(p, v)| **p == *predicate && *v == value) {
-            values.push((predicate.into(), value));
+        if let Some(value) = value.filter(|value| !read.values.contains(value)) {
+            read.values.push(value);
         }
         Ok(())
     }

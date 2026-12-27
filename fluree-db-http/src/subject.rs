@@ -24,6 +24,21 @@ pub struct Shape {
     pub properties: Vec<(String, ShapeValue)>,
 }
 
+impl Shape {
+    /// A property for which it takes one value and no other, itself or in a node it
+    /// leads to: what tells some members of a class from the rest.
+    pub fn takes_one_value(&self) -> Option<&str> {
+        self.properties.iter().find_map(|(predicate, value)| {
+            let is = match value {
+                ShapeValue::Input(_) => false,
+                ShapeValue::Term(_) => true,
+                ShapeValue::Shape(shape) => shape.takes_one_value().is_some(),
+            };
+            is.then_some(predicate.as_str())
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShapeValue {
     /// `"{name}"`: any value, which becomes the input `name`.

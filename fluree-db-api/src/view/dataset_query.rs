@@ -760,8 +760,15 @@ impl Fluree {
         let live = match reader.selects_live(executable) {
             false => None,
             true => {
-                let live =
-                    self.live_nodes(reader, executable, &sink.batches, tracker, r2rml, options);
+                let live = self.live_nodes(
+                    reader,
+                    vars,
+                    executable,
+                    &sink.batches,
+                    tracker,
+                    r2rml,
+                    options,
+                );
                 Box::pin(live).await.map_err(query_error_to_api_error)?
             }
         };
@@ -1173,7 +1180,8 @@ impl Fluree {
         let live = match reader.selects_live(executable) {
             false => None,
             true => {
-                let live = self.live_nodes(reader, executable, &batches, tracker, r2rml, options);
+                let live =
+                    self.live_nodes(reader, vars, executable, &batches, tracker, r2rml, options);
                 Box::pin(live).await?
             }
         };

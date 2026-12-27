@@ -169,7 +169,7 @@ pub(crate) use graph_policy::{policy_enforcement, LedgerGraphs};
 pub use live::LiveNodes;
 #[cfg(not(feature = "http"))]
 pub(crate) use live::{cannot_ask, live_without_http};
-pub(crate) use live::{view_reads, OwnProvider, ReadWith, Reader};
+pub(crate) use live::{view_reads, OwnProvider, ReadWith, Reader, Shown};
 pub use query_input::QueryInput;
 pub use stream_query::{OwnedStreamQuery, StreamDatasetPlan, StreamQueryPlan};
 pub(crate) use types::ViewGovernance;

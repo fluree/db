@@ -109,6 +109,42 @@ const PAYMENTS: &str = r#"{
   }
 }"#;
 
+/// Payees of two kinds, each with an API of its own. All are payees, and both APIs give
+/// an address of the class that any address has: one by the payee's key, and one by a
+/// key of its own, that no request can be about.
+const DOMESTIC: &str = r#"{
+  "version": 1,
+  "@context": {"ex": "https://example.org/pay#"},
+  "subject": {"@type": "ex:Domestic"},
+  "request": {"get": "/domestic/{id}"},
+  "node": {
+    "@id": "https://example.org/payee/{id}",
+    "@type": ["ex:Payee", "ex:Domestic"],
+    "ex:since": "$.since",
+    "ex:address": {
+      "@from": "$.address",
+      "@id": "https://example.org/payee/{id}/address",
+      "@type": "ex:Address",
+      "ex:city": "$.city",
+      "ex:zip": "$.zip"
+    }
+  }
+}"#;
+
+fn foreign() -> String {
+    let own = r#""@id": "https://example.org/address/{$.no}""#;
+    let id = r#""@id": "https://example.org/payee/{id}/address""#;
+    let mapping = DOMESTIC.replace("ex:Domestic", "ex:Foreign");
+    mapping.replace("/domestic/", "/foreign/").replace(id, own)
+}
+
+/// What either API says. One address has no zip.
+fn of_kind(kind: &str, id: usize) -> String {
+    let zip = (!id.is_multiple_of(3)).then(|| format!("z{id}"));
+    let address = json!({"no": id * 10, "city": format!("{kind} city {id}"), "zip": zip});
+    json!({"since": format!("{kind} {id}"), "address": address}).to_string()
+}
+
 /// A [`MockServer`], dropped on a thread of its own: its drop waits for a lock that
 /// a task which has used up its turn never gets.
 struct Api(Option<MockServer>);
@@ -218,17 +254,24 @@ fn stored() -> String {
     turtle + &format!("<urn:other> <{PAY}status> \"ACTIVE\" ; <{PAY}displayName> \"other\" .\n")
 }
 
+/// What it stores of the methods themselves.
+fn stale_methods() -> String {
+    let of = |id| [0, 7].map(|no| format!("<{PAYEE}{id}/method/{no}>"));
+    let methods = (1..=COUNT).flat_map(of);
+    let methods = methods
+        .map(|method| format!("{method} a <{PAY}Method> ; <{PAY}cap> 1 ; <{PAY}kind> \"OLD\" .\n"));
+    methods.collect()
+}
+
 /// What `shop:main` stores besides, from before the source was attached.
 fn stale() -> String {
     let payees = (1..=COUNT).map(|id| {
         format!(
             "<{PAYEE}{id}> <{PAY}status> \"STALE\" ; <{PAY}limit> 1 ; <{PAY}tag> \"t0\", \"old\" ;
-                 <{PAY}method> <{PAYEE}{id}/method/0>, <{PAYEE}{id}/method/7> .
-             <{PAYEE}{id}/method/0> a <{PAY}Method> ; <{PAY}cap> 1 ; <{PAY}kind> \"OLD\" .
-             <{PAYEE}{id}/method/7> a <{PAY}Method> ; <{PAY}cap> 1 ; <{PAY}kind> \"OLD\" .\n"
+                 <{PAY}method> <{PAYEE}{id}/method/0>, <{PAYEE}{id}/method/7> .\n"
         )
     });
-    payees.collect()
+    payees.collect::<String>() + &stale_methods()
 }
 
 /// `shop:main` with the source `payees-api` attached, and `twin:main`, which holds
@@ -247,6 +290,8 @@ async fn world() -> World {
             let id = |of| path.strip_prefix(of).and_then(|id| id.parse().ok());
             let body = id("/payees/").and_then(payee);
             let body = body.or_else(|| id("/payments/").map(payment));
+            let body = body.or_else(|| Some(of_kind("domestic", id("/domestic/")?)));
+            let body = body.or_else(|| Some(of_kind("foreign", id("/foreign/")?)));
             seen.lock().unwrap().push(path);
             if failing.load(Ordering::Relaxed) {
                 return ResponseTemplate::new(500).set_body_string("secret");
@@ -301,7 +346,12 @@ fn sparql(from: &str, body: &str) -> String {
 
 /// Compare the answer over `ledger` with the one over the twin.
 async fn compare(world: &World, ledger: &str, body: &str) -> Result<usize, String> {
-    let want = world.run(&sparql("FROM <twin:main>", body)).await;
+    let twin = if ledger == "mixed:main" {
+        "mixed-twin:main"
+    } else {
+        "twin:main"
+    };
+    let want = world.run(&sparql(&format!("FROM <{twin}>"), body)).await;
     let want = want.map_err(|e| format!("over the twin: {e}"))?;
     assert_eq!(world.asked(), [""; 0]);
     let got = world.run(&sparql(&format!("FROM <{ledger}>"), body)).await;
@@ -380,8 +430,6 @@ const READS: &[&str] = &[
     // Joined to what is stored.
     "?payee ex:prefers ?m ; ex:method ?m . ?m ex:cap ?c",
     "?payee ex:banksAt ?b ; ex:homeBank ?b",
-    "?payee ex:prefers ?m . ?m ex:cap ?c",
-    "?payee ex:prefers ?m OPTIONAL { ?m ex:kind ?k }",
     // Another answer describes these.
     "?payee a ex:Payee ; ex:agent ?a . ?a ex:status ?s",
     "?payee a ex:Payee ; ex:agent ?a . ?a ex:method ?m . ?m ex:cap ?c",
@@ -433,14 +481,25 @@ async fn a_live_property_need_not_have_been_stored() {
     let options = fluree_db_api::ReindexOptions::default();
     fluree.reindex("clean:main", options).await.unwrap();
     all_read_of(&world, "clean:main", READS, &all_payees()).await;
-    let select = json!({"?p": ["ex:tag", {"ex:method": ["@id", {"ex:via": ["ex:bankName"]}]}]});
-    let body = json!({"@id": "?p", "@type": "ex:Payee"});
-    let mut nodes = Vec::new();
-    for ledger in ["twin:main", "clean:main"] {
-        let query = selecting(ledger, &select, &body, 0);
-        nodes.push(world.nodes(&query).await.unwrap());
+    let method = json!({"@id": "?m", "ex:via": "?b"});
+    for (select, body) in [
+        (
+            json!({"?p": ["ex:tag", {"ex:method": ["@id", {"ex:via": ["ex:bankName"]}]}]}),
+            json!({"@id": "?p", "@type": "ex:Payee"}),
+        ),
+        (
+            json!(["?p", {"?b": ["@id", "ex:bankName"]}, {"?m": ["@id", "ex:cap"]}]),
+            json!({"@id": "?p", "@type": "ex:Payee", "ex:method": method}),
+        ),
+    ] {
+        let mut nodes = Vec::new();
+        for ledger in ["twin:main", "clean:main"] {
+            let query = selecting(ledger, &select, &body, 0);
+            nodes.push(world.nodes(&query).await.unwrap());
+        }
+        assert_ne!(nodes[0], json!([]));
+        assert_eq!(nodes[0], nodes[1]);
     }
-    assert_eq!(nodes[0], nodes[1]);
 }
 
 /// The same over an index, whose rows carry its ids in place of terms.
@@ -501,15 +560,29 @@ impl World {
         depth: usize,
         paths: &[String],
     ) -> Result<(), String> {
+        self.same_nodes_of("shop:main", select, body, depth, paths)
+            .await
+    }
+
+    /// The same of `ledger` and its twin.
+    async fn same_nodes_of(
+        &self,
+        ledger: &str,
+        select: Value,
+        body: Value,
+        depth: usize,
+        paths: &[String],
+    ) -> Result<(), String> {
+        let twin = if ledger == "mixed:main" {
+            "mixed-twin:main"
+        } else {
+            "twin:main"
+        };
         let name = format!("{select} where {body}, depth {depth}");
-        let want = self
-            .nodes(&selecting("twin:main", &select, &body, depth))
-            .await;
+        let want = self.nodes(&selecting(twin, &select, &body, depth)).await;
         let want = want.map_err(|e| format!("{name} over the twin: {e}"))?;
         assert_eq!(self.asked(), [""; 0]);
-        let got = self
-            .nodes(&selecting("shop:main", &select, &body, depth))
-            .await;
+        let got = self.nodes(&selecting(ledger, &select, &body, depth)).await;
         let got = got.map_err(|e| format!("{name}: {e}"))?;
         let asked = self.asked();
         if want.as_array().is_none_or(Vec::is_empty) {
@@ -617,8 +690,8 @@ async fn a_selected_node_has_the_live_properties_that_are_named() {
                 &*all,
             ),
             (
-                json!({"?p": ["@id", {"ex:prefers": ["@id", "ex:kind"]}]}),
-                json!({"@id": "?p", "@type": "ex:Payee"}),
+                json!({"?m": ["@id", "ex:cap", "ex:kind", {"ex:via": ["ex:bankName"]}]}),
+                json!({"@id": "?p", "@type": "ex:Payee", "ex:method": "?m"}),
                 0,
                 &*all,
             ),
@@ -709,31 +782,16 @@ async fn a_wildcard_leaves_out_what_is_live() {
 async fn a_selection_that_cannot_be_live_is_refused_by_name() {
     let world = world().await;
     let payees = json!({"@id": "?p", "@type": "ex:Payee"});
-    let banks = json!([payees, {"@id": "?p", "ex:banksAt": "?b"}]);
-    world
-        .write("shop:main", &format!("<{BANK}1> a <{PAY}Bank> ."))
-        .await;
-    for (select, body, why) in [
-        (
-            json!({"?p": [{"@reverse:ex:agent": ["@id"]}]}),
-            &payees,
-            "nothing else binds",
-        ),
-        (
-            json!({"?b": ["ex:bankName"]}),
-            &banks,
-            "only in the answers about the nodes that lead to it",
-        ),
-    ] {
-        let error = world.nodes(&selecting("shop:main", &select, body, 0)).await;
-        let error = error.map(|nodes| panic!("{select}: {nodes}")).unwrap_err();
-        assert_eq!(error.status_code(), 400, "{error}");
-        let error = error.to_string();
-        assert!(
-            error.contains(why) && error.contains("is selected of the nodes"),
-            "{error}"
-        );
-    }
+    let select = json!({"?p": [{"@reverse:ex:agent": ["@id"]}]});
+    let query = selecting("shop:main", &select, &payees, 0);
+    let error = world.nodes(&query).await.unwrap_err();
+    assert_eq!(error.status_code(), 400, "{error}");
+    let error = error.to_string();
+    let why = "nothing else binds";
+    assert!(
+        error.contains(why) && error.contains("is selected of the nodes"),
+        "{error}"
+    );
     assert_eq!(world.asked(), [""; 0]);
 }
 
@@ -846,16 +904,11 @@ async fn a_class_that_shares_the_property_keeps_what_is_stored() {
 async fn a_hidden_value_is_shown_nowhere() {
     let world = world().await;
     // What is left of the stored data.
-    let methods: String = (1..=COUNT)
-        .map(|id| format!("<{PAYEE}{id}/method/0>, <{PAYEE}{id}/method/7> "))
-        .collect::<Vec<_>>()
-        .join(",");
+    // Those of a nested node are its own.
     world.fluree.create_ledger("bare:main").await.unwrap();
-    world.write("bare:main", &stored()).await;
-    let typed = methods
-        .split(',')
-        .map(|iri| format!("{} a <{PAY}Method> .\n", iri.trim()));
-    world.write("bare:main", &typed.collect::<String>()).await;
+    world
+        .write("bare:main", &(stored() + &stale_methods()))
+        .await;
     let mut failures = Vec::new();
     for round in ["novelty", "index"] {
         for body in [
@@ -915,7 +968,6 @@ async fn a_read_that_cannot_be_live_is_refused_by_name() {
         ("?payee a ex:Payee { SELECT ?payee ?s WHERE { ?payee ex:status ?s } }", "a sub-SELECT on its own"),
         ("?payee a ex:Payee ; ex:agent+ ?a", "a property path that repeats"),
         ("?payee a ex:Payee ; (ex:knows|ex:agent)* ?a", "a property path that repeats"),
-        ("?b ex:bankName ?n", "nothing else binds ?b"),
         ("GRAPH ?g { ?payee a ex:Payee ; ex:status ?s }", ""),
     ] {
         let error = world.run(&sparql("FROM <shop:main>", body)).await;
@@ -927,33 +979,6 @@ async fn a_read_that_cannot_be_live_is_refused_by_name() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-    assert_eq!(world.asked(), [""; 0]);
-
-    // A bank is only in the answers about payees. Other nodes may have the name too.
-    world
-        .write(
-            "shop:main",
-            &format!("<{BANK}1> a <{PAY}Bank> . <urn:branch> <{PAY}bankName> \"B\" ."),
-        )
-        .await;
-    let error = world
-        .run(&sparql(
-            "FROM <shop:main>",
-            "?p ex:banksAt ?b . ?b ex:bankName ?n",
-        ))
-        .await;
-    let error = error.unwrap_err().to_string();
-    assert!(
-        error.contains("only in the answers about the nodes that lead to it"),
-        "{error}"
-    );
-    let rows = world
-        .run(&sparql(
-            "FROM <shop:main>",
-            "VALUES ?b { <urn:branch> } ?b ex:bankName ?n",
-        ))
-        .await;
-    assert_eq!(rows.unwrap().len(), 1);
     assert_eq!(world.asked(), [""; 0]);
 }
 
@@ -1060,13 +1085,34 @@ async fn an_attachment_that_cannot_work_is_an_error() {
     )
     .await;
     register("again", "shop:main", &keep, PAYEES.into()).await;
-    register(
-        "untyped",
-        "shop:main",
-        &keep,
-        PAYEES.replace(r#""@type": "ex:Partner","#, ""),
-    )
-    .await;
+    let of_node = r#""@type": "ex:Payee",
+    "ex:status""#;
+    let subject = r#""subject": {"@type": "ex:Payee"}"#;
+    for (name, mapping) in [
+        (
+            "untyped",
+            PAYEES
+                .replace(subject, r#""subject": "any""#)
+                .replace(of_node, r#""ex:status""#),
+        ),
+        (
+            "several",
+            PAYEES.replace(
+                subject,
+                r#""subject": {"@type": ["ex:Payee", "ex:Domestic"]}"#,
+            ),
+        ),
+        (
+            "some",
+            PAYEES.replace(
+                subject,
+                r#""subject": {"@type": "ex:Payee", "ex:knows": {"ex:displayName": "n1"}}"#,
+            ),
+        ),
+    ] {
+        assert_ne!(mapping, PAYEES, "{name}");
+        register(name, "shop:main", &keep, mapping).await;
+    }
     // Each a node of its own: a write replaces the values it names and no others.
     let nodes = AtomicUsize::new(0);
     let one = |rest: &str| {
@@ -1081,7 +1127,9 @@ async fn an_attachment_that_cannot_work_is_an_error() {
         (one("f:apiSource <of-none:main>"), "names no ledger"),
         (one("f:apiSource <governed:main>"), "has access rules of its own"),
         (one("f:apiSource <closed:main>"), "has access rules of its own"),
-        (one("f:apiSource <untyped:main>"), "gives <https://example.org/pay#nick> to a node without an @type"),
+        (one("f:apiSource <untyped:main>"), "to a node of no class"),
+        (one("f:apiSource <several:main>"), "names several classes in its `subject`"),
+        (one("f:apiSource <some:main>"), "asks in its `subject` for one value of <https://example.org/pay#knows>"),
         (one("f:apiSource <payees-api:main> ; f:keepStored ex:colour"), "which 'payees-api:main' does not supply"),
         (
             "f:liveSource <urn:cfg:one>, <urn:cfg:two> . <urn:cfg:one> f:apiSource <payees-api:main> .
@@ -1131,7 +1179,7 @@ async fn an_update_that_reads_a_live_property_is_refused() {
         "INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee ; ex:status ?s }".to_string(),
         "INSERT { ?p ex:flag 1 } WHERE { ?p ex:status ?s }".to_string(),
         "INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee ; ex:status \"ACTIVE\" }".to_string(),
-        "INSERT { ?m ex:flag 1 } WHERE { ?p ex:prefers ?m . ?m ex:cap ?c }".to_string(),
+        "INSERT { ?m ex:flag 1 } WHERE { ?p a ex:Payee ; ex:method ?m . ?m ex:cap ?c }".to_string(),
         "INSERT { ?p ex:flag 1 } WHERE { ?p a ex:Payee FILTER NOT EXISTS { ?p ex:status ?s } }"
             .to_string(),
     ] {
@@ -2275,4 +2323,328 @@ async fn an_export_holds_what_is_stored_and_syncs_back_unchanged() {
     sync.execute().await.unwrap();
     assert_eq!(fluree.ledger("shop:main").await.unwrap().t(), t);
     assert_eq!(world.asked(), [""; 0]);
+}
+
+/// A node nested in an answer is live where a query comes to it from the record. On its
+/// own it is as stored, whether or not the graph has it, and nothing is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_node_on_its_own_is_as_stored() {
+    let world = world().await;
+    world.fluree.create_ledger("bare:main").await.unwrap();
+    world
+        .write("bare:main", &(stored() + &stale_methods()))
+        .await;
+    let branch = format!(
+        "<urn:branch> a <{PAY}Bank> ; <{PAY}bankName> \"B\" .
+         <{PAYEE}1/method/0> <{PAY}via> <urn:branch> ."
+    );
+    for ledger in ["shop:main", "bare:main"] {
+        world.write(ledger, &branch).await;
+    }
+    let mut failures = Vec::new();
+    for (body, some) in [
+        ("?m a ex:Method ; ex:cap ?c", true),
+        ("?m ex:cap ?c", true),
+        ("?m ex:kind \"OLD\"", true),
+        ("<PAYEE/1/method/0> ex:kind ?k ; ex:cap ?c", true),
+        ("?payee ex:prefers ?m . ?m ex:cap ?c", false),
+        (
+            "?payee a ex:Payee ; ex:banksAt ?b . ?b ex:bankName ?n",
+            false,
+        ),
+        ("?b ex:bankName ?n", true),
+        ("?m a ex:Method FILTER NOT EXISTS { ?m ex:via ?b }", true),
+        ("?m (ex:via|ex:kind)+ ?x", true),
+    ] {
+        let want = world.run(&sparql("FROM <bare:main>", body)).await.unwrap();
+        assert_eq!(!want.is_empty(), some, "{body}");
+        match world.run(&sparql("FROM <shop:main>", body)).await {
+            Ok(got) if got == want => {}
+            Ok(got) => failures.push(format!("{body}: {got:?}, not {want:?}")),
+            Err(e) => failures.push(format!("{body}: {e}")),
+        }
+    }
+    let select = json!({"?m": ["@id", "ex:cap", "ex:kind"]});
+    let body = json!({"@id": "?m", "@type": "ex:Method"});
+    let mut nodes = Vec::new();
+    for ledger in ["bare:main", "shop:main"] {
+        nodes.push(
+            world
+                .nodes(&selecting(ledger, &select, &body, 0))
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(nodes[1], nodes[0]);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    assert_eq!(world.asked(), [""; 0]);
+
+    // The payee is live, and its link is on no row.
+    let body = "?p a ex:Payee ; ex:displayName ?n FILTER(?n = \"n1\")
+         OPTIONAL { ?p ex:method ?m FILTER(?n = \"none\") } ?m ex:kind ?k";
+    let want = world.run(&sparql("FROM <bare:main>", body)).await.unwrap();
+    assert!(!want.is_empty());
+    let got = world.run(&sparql("FROM <shop:main>", body)).await.unwrap();
+    assert_eq!(got, want);
+}
+
+/// `mixed:main`, where payees of two kinds have an API each and a third kind has none,
+/// and customers have addresses of the class that both APIs return; and its twin.
+async fn mixed() -> World {
+    let world = world().await;
+    let mut both = String::new();
+    for id in 1..=9 {
+        let kind = ["Domestic", "Foreign", "Internal"][(id - 1) / 3];
+        both += &format!(
+            "<{PAYEE}{id}> a <{PAY}Payee>, <{PAY}{kind}> ; <{PAY}displayName> \"n{id}\" .\n"
+        );
+    }
+    for id in 7..=9 {
+        both += &format!(
+            "<{PAYEE}{id}> <{PAY}since> \"internal {id}\" ; <{PAY}address> <urn:address:{id}> .
+             <urn:address:{id}> a <{PAY}Address> ; <{PAY}city> \"internal city {id}\" ; <{PAY}zip> \"i\" .\n"
+        );
+    }
+    for id in 1..=3 {
+        both += &format!(
+            "<urn:customer:{id}> a <{PAY}Customer> ; <{PAY}address> <urn:address:c{id}> ;
+                 <{PAY}visits> <urn:address:c{id}> .
+             <urn:address:c{id}> a <{PAY}Address> ; <{PAY}city> \"home {id}\" ; <{PAY}zip> \"c\" .\n"
+        );
+    }
+    let (mut stale, mut said) = (String::new(), String::new());
+    for (kind, mapping, ids) in [
+        ("domestic", DOMESTIC.to_string(), 1..=3),
+        ("foreign", foreign(), 4..=6),
+    ] {
+        let source = world.source(&format!("{kind}-api"), "mixed:main", &mapping);
+        world.fluree.create_ledger("mixed:main").await.ok();
+        world.fluree.create_api_graph_source(source).await.unwrap();
+        let mapping = ApiMapping::compile(kind, &mapping).unwrap();
+        for id in ids {
+            let payee = format!("{PAYEE}{id}");
+            let values = mapping.values_for(&payee).unwrap();
+            let response = Json::parse(&of_kind(kind, id)).unwrap();
+            let tables = mapping.read_response(&response, &values).unwrap();
+            for triple in mapping.triples(&tables).unwrap() {
+                said += &format!("{triple}\n");
+            }
+            let address = match kind {
+                "domestic" => format!("{payee}/address"),
+                _ => format!("https://example.org/address/{}", id * 10),
+            };
+            stale += &format!(
+                "<{payee}> <{PAY}since> \"STALE\" ; <{PAY}address> <{address}> .
+                 <{address}> a <{PAY}Address> ; <{PAY}city> \"STALE\" ; <{PAY}zip> \"STALE\" .\n"
+            );
+        }
+    }
+    world.write("mixed:main", &(both.clone() + &stale)).await;
+    world.fluree.create_ledger("mixed-twin:main").await.unwrap();
+    world.write("mixed-twin:main", &(both + &said)).await;
+    let live =
+        "f:liveSource [ f:apiSource <domestic-api:main> ], [ f:apiSource <foreign-api:main> ]";
+    world.attach("mixed:main", live).await;
+    world
+}
+
+/// Sources whose records share a class, and whose nested nodes are of one that other
+/// data has too, are live for their own records and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn sources_that_share_a_class_are_each_live_for_their_own() {
+    let world = mixed().await;
+    let of = |kind: &str, ids: std::ops::RangeInclusive<usize>| {
+        ids.map(|id| format!("/{kind}/{id}")).collect::<Vec<_>>()
+    };
+    let six = [of("domestic", 1..=3), of("foreign", 4..=6)].concat();
+    let one = json!(["@id", "ex:city", "ex:zip"]);
+    let payees = json!({"@id": "?p", "@type": "ex:Payee"});
+    let customers = json!({"@id": "?p", "@type": "ex:Customer"});
+    let addressed = |of: &Value| json!([of, {"@id": "?p", "ex:address": "?a"}]);
+    let mut failures = Vec::new();
+    for round in ["novelty", "index"] {
+        for (bodies, paths) in [
+            (
+                &[
+                    "?p a ex:Payee ; ex:since ?s",
+                    "?p ex:displayName ?n ; ex:since ?s",
+                    "?p a ex:Payee ; ex:address ?a",
+                    "?p a ex:Payee ; ex:address ?a . ?a ex:city ?c",
+                    "?p a ex:Payee ; ex:since ?s ; ex:address ?a . ?a ex:city ?c ; ex:zip ?z",
+                    "?p a ex:Payee ; ex:address ?a OPTIONAL { ?a ex:zip ?z }",
+                    "?p a ex:Payee OPTIONAL { ?p ex:address ?a . ?a ex:zip ?z }",
+                    "?p a ex:Payee ; ex:address/ex:city ?c",
+                    "?p a ex:Payee ; ex:address ?a FILTER NOT EXISTS { ?a ex:zip ?z }",
+                    "{ ?p a ex:Customer } UNION { ?p a ex:Payee } ?p ex:address ?a . ?a ex:city ?c",
+                    "?p ex:address ?a . ?a ex:city ?c . ?p a ?t FILTER(?t IN (ex:Payee, ex:Customer))",
+                    // The link is in a group of its own, and holds on some rows.
+                    "?p a ex:Payee OPTIONAL { ?p ex:address ?a } OPTIONAL { ?a ex:zip ?z }",
+                    "?p a ex:Payee OPTIONAL { ?p ex:address ?a } ?a ex:city ?c",
+                    "?p a ex:Payee OPTIONAL { ?p ex:address ?a } FILTER EXISTS { ?a ex:zip ?z }",
+                    "?p a ex:Payee FILTER NOT EXISTS { ?a ex:zip ?z } ?p ex:address ?a",
+                    "{ ?x a ex:Customer ; ex:address ?a } UNION { ?p a ex:Payee ; ex:address ?a }
+                     ?a ex:city ?c",
+                    "?a ex:city ?c { ?x a ex:Customer ; ex:address ?a }
+                     UNION { ?p a ex:Payee ; ex:address ?a }",
+                    "{ SELECT ?p ?a WHERE { ?p a ex:Payee ; ex:address ?a } } ?a ex:city ?c",
+                ][..],
+                &six[..],
+            ),
+            (
+                &[
+                    "?p a ex:Internal ; ex:since ?s",
+                    "?p a ex:Internal ; ex:address ?a . ?a ex:city ?c",
+                    "?p a ex:Customer ; ex:address ?a . ?a ex:city ?c",
+                    "?p a ex:Customer ; ex:address ?a . ?a ?q ?o",
+                    "?p a ex:Customer ; ex:address ?a OPTIONAL { ?a ex:zip ?z }",
+                ][..],
+                &[][..],
+            ),
+            (
+                &[
+                    "?p a ex:Domestic ; ex:address ?a . ?a ex:city ?c",
+                    // On some rows the payee is live and the address is not one of its own.
+                    "?p a ex:Domestic { ?p ex:address ?a } UNION { ?x a ex:Customer ; ex:address ?a }
+                     ?a ex:city ?c",
+                    // Two links lead to one address.
+                    "?p a ex:Domestic ; ex:address ?a . ?q a ex:Domestic ; ex:address ?a
+                     OPTIONAL { ?a ex:city ?c }",
+                ][..],
+                &six[..3],
+            ),
+        ] {
+            for body in bodies {
+                match compare(&world, "mixed:main", body).await {
+                    Err(why) => failures.push(format!("{round}, {body}: {why}")),
+                    Ok(0) => failures.push(format!("{round}, {body}: no rows")),
+                    Ok(_) => {}
+                }
+                let asked = world.asked();
+                if asked != paths {
+                    failures.push(format!("{round}, {body}: asked {asked:?}"));
+                }
+            }
+        }
+        let either = json!([
+            ["union", customers, payees], {"@id": "?p", "ex:address": "?a"},
+        ]);
+        for (select, body, paths) in [
+            (
+                json!({"?p": ["@id", "ex:since", {"ex:address": one}]}),
+                payees.clone(),
+                &six[..],
+            ),
+            (
+                json!({"?p": ["@id", {"ex:address": one}]}),
+                customers.clone(),
+                &[][..],
+            ),
+            (
+                json!({"?p": ["@id", {"ex:address": ["*"]}]}),
+                customers.clone(),
+                &[][..],
+            ),
+            (json!({"?a": one}), addressed(&payees), &six[..]),
+            (json!({"?a": one}), addressed(&customers), &[][..]),
+            (
+                json!({"?a": one}),
+                json!([["query", {
+                    "@context": {"ex": PAY},
+                    "select": ["?p", "?a"],
+                    "where": addressed(&payees),
+                }]]),
+                &six[..],
+            ),
+            (json!({"?a": one}), either, &six[..]),
+            // No live link leads to the nodes of one branch.
+            (
+                json!({"?a": one}),
+                json!([[
+                    "union",
+                    {"@id": "?p", "@type": "ex:Payee", "ex:address": "?a"},
+                    {"@id": "?p", "ex:visits": "?a"},
+                ]]),
+                &six[..],
+            ),
+            (
+                json!(["?p", {"?a": one}]),
+                json!([payees, ["optional", {"@id": "?p", "ex:address": "?a"}]]),
+                &six[..],
+            ),
+        ] {
+            let same = world
+                .same_nodes_of("mixed:main", select, body, 0, paths)
+                .await;
+            failures.extend(same.err().map(|why| format!("{round}, {why}")));
+        }
+        for ledger in ["mixed:main", "mixed-twin:main"] {
+            let options = fluree_db_api::ReindexOptions::default();
+            world.fluree.reindex(ledger, options).await.unwrap();
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Beside another ledger that tells more of a nested node, what that one holds is
+/// shown, and what the graph with the source stores of it is not. A node that only the
+/// other ledger links to a record is as stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_node_is_read_over_several_graphs() {
+    let world = mixed().await;
+    let more = format!(
+        "<{PAYEE}1> <{PAY}rating> 1 ; <{PAY}address> <urn:address:c1> .
+         <{PAYEE}1/address> <{PAY}city> \"noted\" .
+         <{PAYEE}4> <{PAY}rating> 4 . <https://example.org/address/40> <{PAY}city> \"noted\" .
+         <{PAYEE}7> <{PAY}rating> 7 . <urn:address:7> <{PAY}city> \"noted\" ."
+    );
+    world.fluree.create_ledger("more:main").await.unwrap();
+    world.write("more:main", &more).await;
+    let asked = ["/domestic/1", "/foreign/4"];
+    let mut failures = Vec::new();
+    for body in [
+        "?p ex:rating ?r ; ex:address ?a . ?a ex:city ?c",
+        "?p ex:rating ?r ; ex:address ?a OPTIONAL { ?a ex:zip ?z }",
+        "?p ex:rating ?r ; ex:address ?a . ?a ex:city ?c ; ex:zip ?z",
+        "?a ex:city ?c . ?p ex:address ?a ; ex:rating ?r",
+    ] {
+        for order in ["FROM <L> FROM <more:main>", "FROM <more:main> FROM <L>"] {
+            let of = |ledger: &str| sparql(&order.replace('L', ledger), body);
+            let want = world.run(&of("mixed-twin:main")).await.unwrap();
+            let got = world
+                .run(&of("mixed:main"))
+                .await
+                .map_err(|e| e.to_string());
+            let paths = world.asked();
+            if got.as_ref() != Ok(&want) || want.is_empty() || paths != asked {
+                failures.push(format!(
+                    "{order}, {body}: {got:?}\n  not {want:?}\n  asked {paths:?}"
+                ));
+            }
+        }
+    }
+    let rated = json!({"@id": "?p", "ex:rating": "?r"});
+    let one = json!(["@id", "ex:city", "ex:zip"]);
+    for (select, body) in [
+        (json!({"?p": ["@id", {"ex:address": one}]}), rated.clone()),
+        (
+            json!({"?a": one}),
+            json!([rated, {"@id": "?p", "ex:address": "?a"}]),
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for ledger in ["mixed-twin:main", "mixed:main"] {
+            for from in [[ledger, "more:main"], ["more:main", ledger]] {
+                let mut query = selecting(ledger, &select, &body, 0);
+                query["from"] = json!(from);
+                answers.push(world.nodes(&query).await.map_err(|e| e.to_string()));
+            }
+        }
+        if answers
+            .iter()
+            .any(|answer| *answer != answers[0] || answer.is_err())
+        {
+            failures.push(format!("{select}:\n  {answers:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }

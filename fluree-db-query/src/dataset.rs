@@ -108,6 +108,7 @@ impl fmt::Debug for MemberPolicy {
 /// Each graph in a dataset can have its own policy enforcer, supporting
 /// the "wrap-first, then compose" model where individual views are
 /// policy-wrapped before being assembled into a dataset.
+#[derive(Clone)]
 pub struct GraphRef<'a> {
     /// The database snapshot for this graph
     pub snapshot: &'a LedgerSnapshot,
@@ -415,6 +416,20 @@ impl<'a> DataSet<'a> {
     /// Check if a named graph exists
     pub fn has_named_graph(&self, iri: &str) -> bool {
         self.named_graph(iri).is_some()
+    }
+
+    /// Copy of this dataset whose default graph is only those of its graphs that
+    /// `keep` keeps.
+    pub fn with_default_graphs_where(&self, keep: impl Fn(&GraphRef<'a>) -> bool) -> Self {
+        let default_graphs = self.default_graphs.iter().filter(|graph| keep(graph));
+        Self {
+            default_graphs: default_graphs.cloned().collect(),
+            named_graphs: self.named_graphs.clone(),
+            named_graph_aliases: self.named_graph_aliases.clone(),
+            explicit: self.explicit,
+            name_resolver: self.name_resolver.clone(),
+            spans_ledgers: self.spans_ledgers,
+        }
     }
 
     /// Copy of this dataset where every graph matching the primary
