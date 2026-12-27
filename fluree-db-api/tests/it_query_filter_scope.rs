@@ -14,6 +14,8 @@
 //!   C — a FILTER applies to its whole group wherever it is written (§18.2.2.6),
 //!       so it sees a variable an OPTIONAL left unbound after a later triple
 //!       fills it in. Checked on both surfaces.
+//!   D — an OPTIONAL never drops a row: not one it matches without binding what a
+//!       `!BOUND` after it tests, nor the one row there is when it runs first.
 
 use crate::support::{genesis_ledger, graphdb_from_ledger};
 use fluree_db_api::FlureeBuilder;
@@ -367,6 +369,156 @@ async fn filter_sees_a_value_a_later_triple_fills_after_an_optional() {
                 .to_jsonld(&ledger.snapshot)
                 .expect("format");
             assert_eq!(rows, expected, "{q}");
+        }
+    }
+}
+
+/// Family D. Bob works for acme and dave for no one; erin knows no one; only zed
+/// admires himself.
+#[tokio::test]
+async fn an_optional_drops_no_row() {
+    use crate::support::normalize_rows;
+    use fluree_db_api::{QueryInput, ReindexOptions};
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "filter-scope:optional-rows";
+    let ledger0 = genesis_ledger(&fluree, ledger_id).await;
+    let txn = json!({
+        "@context": ctx(),
+        "@graph": [
+            {"@id": "ex:alice", "@type": "ex:Person", "ex:knows": {"@id": "ex:bob"}},
+            {"@id": "ex:carol", "@type": "ex:Person", "ex:knows": {"@id": "ex:dave"}},
+            {"@id": "ex:erin", "@type": "ex:Person"},
+            {"@id": "ex:bob", "ex:worksFor": {"@id": "ex:acme"}},
+            {"@id": "ex:zed", "ex:admires": {"@id": "ex:zed"}}
+        ]
+    });
+    fluree.insert(ledger0, &txn).await.expect("seed");
+
+    let person = || json!({"@id": "?p", "@type": "ex:Person"});
+    let knows = || json!({"@id": "?p", "ex:knows": "?f"});
+    let works = |of: &str| json!({"@id": of, "ex:worksFor": "?org"});
+    let no_org = || json!(["filter", "(not (bound ?org))"]);
+    let everyone = |f: JsonValue| json!([["ex:alice", f], ["ex:carol", f], ["ex:erin", f]]);
+    let known = json!([
+        ["ex:alice", "ex:bob"],
+        ["ex:carol", "ex:dave"],
+        ["ex:erin", null]
+    ]);
+    let cases = [
+        // A match can leave `?org` unbound, and then it is the match that is kept.
+        (
+            "?p a ex:Person OPTIONAL { ?p ex:knows ?f OPTIONAL { ?f ex:worksFor ?org } }
+             FILTER(!BOUND(?org))",
+            json!([
+                person(),
+                ["optional", knows(), ["optional", works("?f")]],
+                no_org()
+            ]),
+            json!([["ex:carol", "ex:dave"], ["ex:erin", null]]),
+        ),
+        (
+            "?p a ex:Person OPTIONAL { { ?p ex:knows ?f } UNION { ?p ex:worksFor ?org } }
+             FILTER(!BOUND(?org))",
+            json!([
+                person(),
+                ["optional", ["union", knows(), works("?p")]],
+                no_org()
+            ]),
+            known.clone(),
+        ),
+        (
+            "?p a ex:Person OPTIONAL { ?p ex:knows ?f BIND(1 / 0 AS ?org) } FILTER(!BOUND(?org))",
+            json!([
+                person(),
+                ["optional", knows(), ["bind", "?org", "(/ 1 0)"]],
+                no_org()
+            ]),
+            known.clone(),
+        ),
+        // Every match binds `?f`, but not `?q`, which is bound outside.
+        (
+            "?p a ex:Person . ?q ex:admires ?q
+             OPTIONAL { ?p ex:knows ?f OPTIONAL { ?q ex:worksFor ?org } } FILTER(!BOUND(?f))",
+            json!([
+                person(),
+                {"@id": "?q", "ex:admires": "?q"},
+                ["optional", knows(), ["optional", works("?q")]],
+                ["filter", "(not (bound ?f))"]
+            ]),
+            json!([["ex:erin", null]]),
+        ),
+        // Every match binds it, so only a row without one is left.
+        (
+            "?p a ex:Person OPTIONAL { ?p ex:knows ?f } FILTER(!BOUND(?f))",
+            json!([
+                person(),
+                ["optional", knows()],
+                ["filter", "(not (bound ?f))"]
+            ]),
+            json!([["ex:erin", null]]),
+        ),
+        // First, and with nothing to bind. JSON-LD has no optional of only a filter.
+        (
+            "OPTIONAL { FILTER(BOUND(?p)) } ?p a ex:Person",
+            JsonValue::Null,
+            everyone(JsonValue::Null),
+        ),
+        (
+            "OPTIONAL { ex:bob ex:worksFor ex:acme } ?p a ex:Person",
+            json!([["optional", {"@id": "ex:bob", "ex:worksFor": {"@id": "ex:acme"}}], person()]),
+            everyone(JsonValue::Null),
+        ),
+        (
+            "OPTIONAL { FILTER EXISTS { ?p ex:knows ?f } } ?p a ex:Person",
+            json!([["optional", ["exists", knows()]], person()]),
+            everyone(JsonValue::Null),
+        ),
+        (
+            "OPTIONAL { FILTER(BOUND(?p)) } VALUES ?p { ex:erin }",
+            JsonValue::Null,
+            json!([["ex:erin", null]]),
+        ),
+        (
+            "?p a ex:Person OPTIONAL { FILTER(BOUND(?f)) }
+             { SELECT ?p ?f WHERE { ?p ex:knows ?f } }",
+            JsonValue::Null,
+            json!([["ex:alice", "ex:bob"], ["ex:carol", "ex:dave"]]),
+        ),
+        // One new variable in two places of its only triple.
+        (
+            "?p a ex:Person OPTIONAL { ?f ex:admires ?f }",
+            json!([person(), ["optional", {"@id": "?f", "ex:admires": "?f"}]]),
+            everyone(json!("ex:zed")),
+        ),
+        (
+            "?p a ex:Person OPTIONAL { ?f ex:knows ?f }",
+            json!([person(), ["optional", {"@id": "?f", "ex:knows": "?f"}]]),
+            everyone(JsonValue::Null),
+        ),
+    ];
+    for indexed in [false, true] {
+        if indexed {
+            fluree
+                .reindex(ledger_id, ReindexOptions::default())
+                .await
+                .expect("reindex");
+        }
+        let view = fluree.db(ledger_id).await.expect("view");
+        for (sparql, jsonld, expected) in &cases {
+            let sparql =
+                format!("PREFIX ex: <http://example.org/ns/> SELECT ?p ?f WHERE {{ {sparql} }}");
+            let jsonld = json!({"@context": ctx(), "select": ["?p", "?f"], "where": jsonld});
+            let mut queries = vec![QueryInput::Sparql(&sparql)];
+            if !jsonld["where"].is_null() {
+                queries.push(QueryInput::JsonLd(&jsonld));
+            }
+            for query in queries {
+                let of = format!("{query:?}, indexed: {indexed}");
+                let result = fluree.query(&view, query).await;
+                let result = result.unwrap_or_else(|e| panic!("{of}: {e}"));
+                let rows = result.to_jsonld(&view.snapshot).expect("format");
+                assert_eq!(normalize_rows(&rows), normalize_rows(expected), "{of}");
+            }
         }
     }
 }

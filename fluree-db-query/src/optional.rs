@@ -3089,7 +3089,12 @@ impl Operator for OptionalOperator {
                 column.shrink_to_fit();
             }
         }
-        let batch = Batch::new(self.combined_schema.clone(), output_columns)?;
+        // An OPTIONAL that runs first and binds nothing has rows without columns.
+        let batch = if self.combined_schema.is_empty() {
+            Batch::empty_schema_with_len(rows_added)
+        } else {
+            Batch::new(self.combined_schema.clone(), output_columns)?
+        };
         if should_debug {
             tracing::debug!(
                 rows_added,
