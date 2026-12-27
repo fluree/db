@@ -2331,8 +2331,8 @@ fn values_optional_barrier_indices(
     blockers
 }
 
-/// Which earlier patterns must each pattern stay behind, because a left join
-/// between them does not commute?
+/// Which earlier patterns must each pattern stay behind, because a left join or a
+/// MINUS between them does not commute?
 ///
 /// Inner joins commute; a left join does not. For an OPTIONAL `O` and another
 /// pattern `P` in the same group, with `A` the patterns written before the
@@ -2364,18 +2364,20 @@ fn values_optional_barrier_indices(
 /// whole group wherever it is written, so an OPTIONAL after it must not be held
 /// behind it. It waits for the OPTIONAL instead (see [`VarBinders`]).
 ///
-/// Only an OPTIONAL anchors an edge. MINUS is order-sensitive too, but
-/// `reorder_patterns` already gives it positional dependencies on the
-/// preceding binding-producing patterns.
+/// A MINUS is the earlier side for a pattern that binds one of its variables. It
+/// removes the rows that agree with one of its solutions on the variables that both
+/// bind, so `Minus(A, M) ⋈ P` and `Minus(A ⋈ P, M)` differ when `P` binds one that `A`
+/// leaves unbound: that value can disagree, and the row is kept, or be the only one
+/// they share, and the row is removed. What `M` only reads, as in a FILTER, is not
+/// compared. A MINUS as the later side needs no edge: `reorder_patterns` keeps it
+/// behind every pattern before it that binds something. One with nothing of the kind
+/// before it is placed once its own variables are bound, and holds nothing back.
 pub(crate) fn left_join_order_barriers(
     patterns: &[Pattern],
     seed_bound_in_every_row: &HashSet<VarId>,
 ) -> Vec<Vec<usize>> {
     let mut barriers: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
-    if !patterns
-        .iter()
-        .any(|p| p.order_role() == OrderRole::LeftJoin)
-    {
+    if !patterns.iter().any(|p| p.order_role().is_positional()) {
         return barriers;
     }
     let vars: Vec<HashSet<VarId>> = patterns
@@ -2383,8 +2385,18 @@ pub(crate) fn left_join_order_barriers(
         .map(|p| p.referenced_vars().into_iter().collect())
         .collect();
     let mut certain_before: HashSet<VarId> = seed_bound_in_every_row.clone();
+    let mut binds_before = false;
     for (i, earlier) in patterns.iter().enumerate() {
-        if !matches!(
+        if let Pattern::Minus(inner) = earlier {
+            let mut compared: HashSet<VarId> =
+                inner.iter().flat_map(Pattern::produced_vars).collect();
+            compared.retain(|v| !certain_before.contains(v));
+            for (j, later) in patterns.iter().enumerate().skip(i + 1) {
+                if binds_before && later.produced_vars().iter().any(|v| compared.contains(v)) {
+                    barriers[j].push(i);
+                }
+            }
+        } else if !matches!(
             earlier.order_role(),
             OrderRole::GroupFilter | OrderRole::GroupTest
         ) {
@@ -2402,6 +2414,7 @@ pub(crate) fn left_join_order_barriers(
             }
         }
         certain_before.extend(must_bind_vars(earlier, BindTargets::Bound));
+        binds_before |= !earlier.produced_vars().is_empty();
     }
     barriers
 }
@@ -2848,21 +2861,22 @@ fn reorder_greedy(
     // seed via the demotion's non-empty-pool fallback.
     //
     // A VALUES held behind an OPTIONAL barrier (see
-    // [`values_optional_barrier_indices`]) is deliberately excluded: it is not
-    // seeding anything, so letting it demote a class anchor would cost that
-    // anchor its seed with nothing taking its place.
+    // [`values_optional_barrier_indices`]) or a MINUS is deliberately excluded:
+    // it is not seeding anything, so letting it demote a class anchor would cost
+    // that anchor its seed with nothing taking its place.
+    let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
     let mut seed_anchor_vars: HashSet<VarId> = subquery_output_vars.clone();
     for (i, p) in patterns.iter().enumerate() {
         if let Pattern::Values { vars, .. } = p {
-            if values_optional_barrier_indices(vars, &patterns[..i], &seed.bound_in_every_row)
-                .is_empty()
+            if barriers[i].is_empty()
+                && values_optional_barrier_indices(vars, &patterns[..i], &seed.bound_in_every_row)
+                    .is_empty()
             {
                 seed_anchor_vars.extend(vars.iter().copied());
             }
         }
     }
 
-    let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
     let mut lookups: Lookups = HashMap::new();
     // By index, what each pattern follows only because requests are fewer or
     // rows are, and may go ahead of ([`relax_lookup_place`]).
@@ -4317,7 +4331,57 @@ mod tests {
         );
     }
 
-    /// Groups with no OPTIONAL pay nothing.
+    /// What a MINUS removes depends on whether `?a` is bound yet, so a pattern that binds
+    /// it stays behind. One that does not, or that binds what every row has, is free.
+    #[test]
+    fn a_minus_holds_back_what_binds_one_of_its_variables() {
+        let (s, a, q, n) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let minus = || Pattern::Minus(vec![triple(s, "status", a)]);
+        let bind = |var| Pattern::Bind {
+            var,
+            expr: Expression::Const(fluree_db_core::FlakeValue::Long(1)),
+        };
+        let values = |var| Pattern::Values {
+            vars: vec![var],
+            rows: vec![vec![crate::binding::Binding::iri("ex:open")]],
+        };
+        let after = |later: Pattern| {
+            let patterns = [triple(s, "name", n), minus(), later];
+            let barriers = left_join_order_barriers(&patterns, &HashSet::new());
+            let place = |of: &Pattern, order: &[Pattern]| {
+                let of = format!("{of:?}");
+                order.iter().position(|p| format!("{p:?}") == of).unwrap()
+            };
+            let order = reorder_patterns(&patterns, None, &HashSet::new());
+            let is_behind = place(&patterns[2], &order) > place(&patterns[1], &order);
+            assert!(is_behind || barriers[2].is_empty(), "{order:?}");
+            !barriers[2].is_empty()
+        };
+        for later in [
+            triple(q, "status", a),
+            values(a),
+            bind(a),
+            optional(q, "status", a),
+            Pattern::Union(vec![vec![triple(q, "status", a)], vec![bind(n)]]),
+            subquery_selecting(a, "of", q),
+        ] {
+            assert!(after(later.clone()), "{later:?}");
+        }
+        for later in [
+            triple(s, "knows", q),
+            values(s),
+            Pattern::Filter(Expression::Var(a)),
+            Pattern::Minus(vec![triple(q, "status", a)]),
+        ] {
+            assert!(!after(later.clone()), "{later:?}");
+        }
+        // With nothing before it to remove from, it waits for its own variables.
+        let first = [minus(), triple(q, "status", a), triple(s, "name", n)];
+        let barriers = left_join_order_barriers(&first, &HashSet::new());
+        assert_eq!(barriers, vec![Vec::<usize>::new(); 3]);
+    }
+
+    /// Groups with no OPTIONAL or MINUS pay nothing.
     #[test]
     fn left_join_barrier_is_empty_without_optionals() {
         let (s, o, y) = (VarId(0), VarId(1), VarId(2));
