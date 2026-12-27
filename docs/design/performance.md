@@ -458,9 +458,15 @@ contribute to the query's memory estimate and budget checks.
 
 **`SemijoinOperator`** evaluates `EXISTS` / `NOT EXISTS` with a single
 uncorrelated build followed by hash probes, instead of evaluating a correlated
-subquery per row. For inner bodies consisting only of triple patterns, outer
-rows whose key variables are partly unbound, typically after an `OPTIONAL`, can
-probe a lazily built projection of the inner keys onto the bound variables.
+subquery per row. An `OPTIONAL` in the body that binds only what nothing else in
+the body reads is left out first, as it takes no solution away. A solution that
+leaves a key variable unbound, such as one of a `UNION` branch that does not name
+it, matches any value of it. A body runs once per row where it needs a value that
+only the row has: an `OPTIONAL`, `MINUS` or expression reads a variable of the row
+that the body has not bound by then. For inner bodies consisting only of triple
+patterns, outer rows whose key variables are partly unbound, typically after an
+`OPTIONAL`, can probe a lazily built projection of the inner keys onto the bound
+variables.
 Compound inner patterns and poisoned bindings retain per-row evaluation.
 Surviving outer rows retain their multiplicities; the keys are used only to
 answer the existence test. Each execution caches at most four projection shapes,

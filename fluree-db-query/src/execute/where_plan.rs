@@ -607,14 +607,44 @@ fn estimate_outer_rows(patterns: &[Pattern], stats: &StatsView) -> f64 {
     crate::planner::estimate_branch_cardinality(&rows, Some(stats))
 }
 
+/// Build the operator for an EXISTS / NOT EXISTS, whose body has a solution or not
+/// with the values of each outer row in place.
+///
+/// Mostly the body has the same solutions when run once by itself, and
+/// [`build_exists_strategy`] tells how. Where it has not, it is run from every row.
+fn build_exists(
+    child: BoxedOperator,
+    outer_patterns: &[Pattern],
+    inner_patterns: &[Pattern],
+    negated: bool,
+    stats: Option<Arc<StatsView>>,
+    planning: PlanningContext,
+) -> BoxedOperator {
+    let body = crate::exists::deciding_patterns(inner_patterns);
+    let outer: HashSet<VarId> = child.schema().iter().copied().collect();
+    // A lookup is seeded with the rows' values, whatever is around it.
+    if !crate::lookup::any_lookup(&body) && !crate::exists::runs_alone(&body, &outer) {
+        tracing::debug!(
+            strategy = "exists",
+            negated,
+            reason = "an outer variable is read before the body binds it",
+            inner_pattern_count = body.len(),
+            "exists dispatch",
+        );
+        return Box::new(ExistsOperator::new(child, body, negated, stats, planning));
+    }
+    build_exists_strategy(child, outer_patterns, &body, negated, stats, planning)
+}
+
 /// Build the operator for an EXISTS / NOT EXISTS using [`choose_exists_strategy`].
 ///
 /// Picks `SemijoinOperator` (build-once + hash probe) when the inner pattern is
 /// correlated to the outer solely via produced vars, otherwise `ExistsOperator`
-/// (per-row correlated rebuild). Shared by the pattern-level `Pattern::Exists`
-/// / `Pattern::NotExists` dispatch and the `OPTIONAL { ... } FILTER(!bound(?v))`
-/// rewrite — the latter relied on `ExistsOperator` unconditionally before this
-/// helper existed, which timed out on large outer streams.
+/// (per-row correlated rebuild). Shared by [`build_exists`] and the
+/// `OPTIONAL { ... } FILTER(!bound(?v))` rewrite, whose body is evaluated by
+/// itself and joined to the outer rows. The latter relied on `ExistsOperator`
+/// unconditionally before this helper existed, which timed out on large outer
+/// streams.
 ///
 /// `outer_patterns` are the patterns the child evaluates, whose estimate
 /// against the inner body's lets the semijoin choose a seeded build.
@@ -3370,7 +3400,7 @@ pub fn build_where_operators_seeded_with_needed(
             Pattern::Exists(inner_patterns) | Pattern::NotExists(inner_patterns) => {
                 let child = require_child(operator, "EXISTS pattern")?;
                 let negated = matches!(&patterns[i], Pattern::NotExists(_));
-                operator = Some(build_exists_strategy(
+                operator = Some(build_exists(
                     child,
                     &patterns[..i],
                     inner_patterns,
