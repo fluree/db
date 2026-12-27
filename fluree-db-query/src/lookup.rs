@@ -117,7 +117,7 @@ impl LookupBlock {
         vars.chain(name).collect()
     }
 
-    pub fn substitute_var(&mut self, old: VarId, new: VarId) {
+    pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
         if self.name == GraphName::Var(old) {
             self.name = GraphName::Var(new);
         }
@@ -128,9 +128,11 @@ impl LookupBlock {
                 }
             }
         }
+        let mut ok = true;
         for pattern in &mut self.patterns {
-            pattern.substitute_var(old, new);
+            ok &= pattern.substitute_var(old, new);
         }
+        ok
     }
 }
 

@@ -144,21 +144,26 @@ impl SubqueryPattern {
     /// Rename every occurrence of variable `old` to `new` across the whole
     /// subquery scope: SELECT list, WHERE patterns, grouping, ORDER BY, and
     /// expression-ORDER-BY binds. Used by the equijoin-filter fold.
-    pub fn substitute_var(&mut self, old: VarId, new: VarId) {
+    ///
+    /// Returns `false` when a pattern or expression inside could not rewrite
+    /// `old` (see [`Pattern::substitute_var`]). Callers that need the whole
+    /// scope renamed must keep their original.
+    pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
+        let mut ok = true;
         for v in &mut self.select {
             if *v == old {
                 *v = new;
             }
         }
         for p in &mut self.patterns {
-            p.substitute_var(old, new);
+            ok &= p.substitute_var(old, new);
         }
-        let rename_order_bind: fn(&mut Expression, VarId, VarId) = self
+        let rename_order_bind: fn(&mut Expression, VarId, VarId) -> bool = self
             .grouping
             .as_ref()
             .map_or(Expression::substitute_var, |g| g.group_row_renamer(old));
         if let Some(g) = &mut self.grouping {
-            g.substitute_var(old, new);
+            ok &= g.substitute_var(old, new);
         }
         for spec in &mut self.ordering {
             if spec.var == old {
@@ -169,8 +174,9 @@ impl SubqueryPattern {
             if *v == old {
                 *v = new;
             }
-            rename_order_bind(expr, old, new);
+            ok &= rename_order_bind(expr, old, new);
         }
+        ok
     }
 
     /// Variables mentioned anywhere in the subquery, including inside its
@@ -744,66 +750,83 @@ impl Pattern {
 
     /// Rename every occurrence of variable `old` to `new` within this pattern,
     /// recursively. Used by the equijoin-filter fold ([`crate::filter_fold`])
-    /// after it proves `old` and `new` are equal. The fold's eligibility check
-    /// guarantees the renamed variable never appears in a property-path or
-    /// search-adapter pattern, so those arms are debug-asserted no-ops.
-    pub fn substitute_var(&mut self, old: VarId, new: VarId) {
-        const UNHANDLED: &str =
-            "filter_fold: substitute_var reached an unhandled pattern containing the renamed var";
+    /// after it proves `old` and `new` are equal.
+    ///
+    /// Returns `false` when an occurrence of `old` was not renamed, so a caller
+    /// that needs the whole scope renamed can decline the rewrite instead of
+    /// leaving the variable unbound. That is the case for:
+    /// - a member with no rename path of its own (`PropertyPath`,
+    ///   `ShortestPath`, the search adapters, `R2rml`) that reads `old`;
+    /// - a subquery that reads `old`: its unprojected variables are its own but
+    ///   share `VarId`s with the enclosing scope, so renaming into it could
+    ///   merge two variables. The subquery is left as written.
+    ///
+    /// Everything that can be renamed is still renamed when this returns
+    /// `false`; only the answer is withheld.
+    pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
         let rename = |v: &mut VarId| {
             if *v == old {
                 *v = new;
             }
         };
+        let rename_all = |patterns: &mut [Pattern]| {
+            let mut ok = true;
+            for p in patterns {
+                ok &= p.substitute_var(old, new);
+            }
+            ok
+        };
         match self {
-            Pattern::Triple(tp) => tp.substitute_var(old, new),
-            Pattern::ListView(lv) => lv.triple.substitute_var(old, new),
+            Pattern::Triple(tp) => {
+                tp.substitute_var(old, new);
+                true
+            }
+            Pattern::ListView(lv) => {
+                lv.triple.substitute_var(old, new);
+                true
+            }
             Pattern::Filter(expr) => expr.substitute_var(old, new),
             Pattern::Bind { var, expr } => {
                 rename(var);
-                expr.substitute_var(old, new);
+                expr.substitute_var(old, new)
             }
             Pattern::Unwind { var, list } => {
                 rename(var);
-                list.substitute_var(old, new);
+                list.substitute_var(old, new)
             }
-            Pattern::Values { vars, .. } => vars.iter_mut().for_each(rename),
+            Pattern::Values { vars, .. } => {
+                vars.iter_mut().for_each(rename);
+                true
+            }
             Pattern::Optional(inner)
             | Pattern::Minus(inner)
             | Pattern::Exists(inner)
-            | Pattern::NotExists(inner) => {
-                for p in inner {
-                    p.substitute_var(old, new);
-                }
-            }
+            | Pattern::NotExists(inner) => rename_all(inner),
             Pattern::Union(branches) => {
+                let mut ok = true;
                 for branch in branches {
-                    for p in branch {
-                        p.substitute_var(old, new);
-                    }
+                    ok &= rename_all(branch);
                 }
+                ok
             }
-            Pattern::Subquery(sq) => sq.substitute_var(old, new),
+            // A rename does not cross a subquery boundary: its unprojected
+            // variables are local although they share `VarId`s with this scope,
+            // so renaming into it could merge two variables.
+            Pattern::Subquery(sq) => !sq.referenced_vars().contains(&old),
             Pattern::Graph { name, patterns } => {
                 if let GraphName::Var(v) = name {
                     rename(v);
                 }
-                for p in patterns {
-                    p.substitute_var(old, new);
-                }
+                rename_all(patterns)
             }
             Pattern::Lookup(block) => block.substitute_var(old, new),
             Pattern::Service(sp) => {
                 if let ServiceEndpoint::Var(v) = &mut sp.endpoint {
                     rename(v);
                 }
-                for p in &mut sp.patterns {
-                    p.substitute_var(old, new);
-                }
+                rename_all(&mut sp.patterns)
             }
-            Pattern::PropertyPath(pp) => {
-                debug_assert!(!pp.referenced_vars().contains(&old), "{UNHANDLED}");
-            }
+            Pattern::PropertyPath(pp) => !pp.referenced_vars().contains(&old),
             Pattern::TermComponents(tc) => {
                 for v in std::iter::once(&mut tc.term).chain(
                     [&mut tc.subject, &mut tc.predicate, &mut tc.object]
@@ -815,25 +838,14 @@ impl Pattern {
                 ) {
                     rename(v);
                 }
+                true
             }
-            Pattern::ShortestPath(sp) => {
-                debug_assert!(!sp.referenced_vars().contains(&old), "{UNHANDLED}");
-            }
-            Pattern::IndexSearch(p) => {
-                debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
-            }
-            Pattern::VectorSearch(p) => {
-                debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
-            }
-            Pattern::R2rml(p) => {
-                debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
-            }
-            Pattern::GeoSearch(p) => {
-                debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
-            }
-            Pattern::S2Search(p) => {
-                debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
-            }
+            Pattern::ShortestPath(sp) => !sp.referenced_vars().contains(&old),
+            Pattern::IndexSearch(p) => !p.referenced_vars().contains(&old),
+            Pattern::VectorSearch(p) => !p.referenced_vars().contains(&old),
+            Pattern::R2rml(p) => !p.referenced_vars().contains(&old),
+            Pattern::GeoSearch(p) => !p.referenced_vars().contains(&old),
+            Pattern::S2Search(p) => !p.referenced_vars().contains(&old),
             Pattern::EdgeAnnotation {
                 edge,
                 annotation,
@@ -845,15 +857,9 @@ impl Pattern {
                     rename(v);
                 }
                 rename(term);
-                for p in body {
-                    p.substitute_var(old, new);
-                }
+                rename_all(body)
             }
-            Pattern::DefaultGraphSource { patterns } => {
-                for p in patterns {
-                    p.substitute_var(old, new);
-                }
-            }
+            Pattern::DefaultGraphSource { patterns } => rename_all(patterns),
         }
     }
 
@@ -1067,5 +1073,70 @@ mod tests {
         assert_eq!(vars.len(), 2);
         assert!(vars.contains(&VarId(0)));
         assert!(vars.contains(&VarId(1)));
+    }
+
+    fn path_pattern(var: VarId) -> Pattern {
+        Pattern::PropertyPath(PropertyPathPattern::new(
+            Ref::Var(var),
+            Sid::new(100, "feature"),
+            crate::ir::PathModifier::OneOrMore,
+            Ref::Sid(Sid::new(100, "p1")),
+        ))
+    }
+
+    #[test]
+    fn substitute_var_renames_a_triple_and_reports_completion() {
+        let mut pattern = Pattern::Triple(test_pattern());
+        assert!(pattern.substitute_var(VarId(1), VarId(2)));
+        assert_eq!(pattern.referenced_vars(), vec![VarId(0), VarId(2)]);
+    }
+
+    #[test]
+    fn substitute_var_reports_an_unrenamable_pattern() {
+        // A property path has no rename path. It reports the miss instead of
+        // hitting a debug-only assertion or staying a silent no-op in release,
+        // and is left as written.
+        let mut path = path_pattern(VarId(1));
+        assert!(!path.substitute_var(VarId(1), VarId(0)));
+        assert_eq!(path.referenced_vars(), vec![VarId(1)]);
+        // It only reports a miss when it mentions the renamed variable.
+        assert!(path.substitute_var(VarId(2), VarId(0)));
+
+        // A search adapter that reads the variable is a miss too.
+        let mut search = Pattern::IndexSearch(IndexSearchPattern::new(
+            "search:main",
+            crate::ir::IndexSearchTarget::Var(VarId(3)),
+            VarId(4),
+        ));
+        assert!(!search.substitute_var(VarId(3), VarId(0)));
+        assert!(!search.substitute_var(VarId(4), VarId(0)));
+        assert!(search.substitute_var(VarId(5), VarId(0)));
+    }
+
+    #[test]
+    fn substitute_var_does_not_cross_a_subquery_boundary() {
+        // An enclosing scope's rename leaves the subquery as written and
+        // reports the miss: its unprojected variables are local although they
+        // share `VarId`s with the enclosing scope.
+        let mut outer = Pattern::Subquery(SubqueryPattern::new(
+            vec![VarId(1)],
+            vec![Pattern::Triple(test_pattern())],
+        ));
+        assert!(!outer.substitute_var(VarId(1), VarId(2)));
+        let Pattern::Subquery(sq) = &outer else {
+            unreachable!()
+        };
+        assert_eq!(sq.select, vec![VarId(1)]);
+        assert_eq!(sq.patterns[0].referenced_vars(), vec![VarId(0), VarId(1)]);
+
+        // The subquery's own scope renames cleanly.
+        let mut sq = SubqueryPattern::new(vec![VarId(1)], vec![Pattern::Triple(test_pattern())]);
+        assert!(sq.substitute_var(VarId(1), VarId(2)));
+        assert_eq!(sq.select, vec![VarId(2)]);
+        assert_eq!(sq.patterns[0].referenced_vars(), vec![VarId(0), VarId(2)]);
+
+        // A miss inside the subquery scope is reported as well.
+        let mut sq = SubqueryPattern::new(vec![VarId(1)], vec![path_pattern(VarId(1))]);
+        assert!(!sq.substitute_var(VarId(1), VarId(2)));
     }
 }

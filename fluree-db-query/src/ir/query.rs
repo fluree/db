@@ -587,7 +587,11 @@ impl PostValues {
     }
 
     /// Rename `old` to `new` in the VALUES columns and the binds.
-    pub fn substitute_var(&mut self, old: VarId, new: VarId) {
+    ///
+    /// Returns `false` when a bind expression could not rewrite `old` (see
+    /// [`Expression::substitute_var`]).
+    pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
+        let mut ok = true;
         for var in &mut self.vars {
             if *var == old {
                 *var = new;
@@ -597,8 +601,9 @@ impl PostValues {
             if *var == old {
                 *var = new;
             }
-            expr.substitute_var(old, new);
+            ok &= expr.substitute_var(old, new);
         }
+        ok
     }
 
     /// The clause as WHERE patterns, in evaluation order: the VALUES block,

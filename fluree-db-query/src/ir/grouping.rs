@@ -580,13 +580,17 @@ impl Grouping {
     /// Rename every occurrence of variable `old` to `new` across GROUP BY keys,
     /// aggregate input/output vars, post-aggregation binds, and HAVING. Used by
     /// the equijoin-filter fold to unify two provably-equal variables.
-    pub fn substitute_var(&mut self, old: VarId, new: VarId) {
+    ///
+    /// Returns `false` when an expression evaluated over the group row could
+    /// not rewrite `old` (see [`Expression::substitute_var`]).
+    pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
         let over_group_row = self.group_row_renamer(old);
         let rename = |v: &mut VarId| {
             if *v == old {
                 *v = new;
             }
         };
+        let mut ok = true;
         let (aggregation, having, binds) = match self {
             Self::Implicit {
                 aggregation,
@@ -613,11 +617,12 @@ impl Grouping {
         }
         for (var, expr) in binds {
             rename(var);
-            over_group_row(expr, old, new);
+            ok &= over_group_row(expr, old, new);
         }
         if let Some(expr) = having {
-            over_group_row(expr, old, new);
+            ok &= over_group_row(expr, old, new);
         }
+        ok
     }
 
     /// How [`Self::substitute_var`] renames `old` in an expression evaluated
@@ -625,7 +630,7 @@ impl Grouping {
     /// there is correlated with `old` only if the group row binds it (a key,
     /// an aggregate output or a bind); otherwise `old` is free in the body and
     /// keeps its name. Take it before renaming the grouping itself.
-    pub fn group_row_renamer(&self, old: VarId) -> fn(&mut Expression, VarId, VarId) {
+    pub fn group_row_renamer(&self, old: VarId) -> fn(&mut Expression, VarId, VarId) -> bool {
         if self.group_row_binds(old) {
             Expression::substitute_var
         } else {

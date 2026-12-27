@@ -607,7 +607,9 @@ mod tests {
                     q.post_values = Some(crate::ir::PostValues::new(vec![VarId(0)], vec![]));
                 }
                 21 => q.grouping = sq(&mut q, 0).grouping.clone(),
-                22 => sq(&mut q, 1).substitute_var(VarId(1), VarId(12)),
+                22 => {
+                    sq(&mut q, 1).substitute_var(VarId(1), VarId(12));
+                }
                 23 => q.output = QueryOutput::select_all(vec![VarId(u16::MAX)]),
                 24 => {
                     let Pattern::Bind { expr, .. } = q.patterns.last_mut().unwrap() else {
