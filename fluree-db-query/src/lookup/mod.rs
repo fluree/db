@@ -275,8 +275,8 @@ impl LookupRefusal {
                      binds it"
                 ),
                 Missing::TooLate => format!(
-                    "{var} is bound only after the OPTIONAL that reads it. Write the pattern that \
-                     binds it before that OPTIONAL"
+                    "{var} is bound only after the OPTIONAL that reads it, or after a MINUS in \
+                     between. Write the pattern that binds it first"
                 ),
                 Missing::Circular => format!(
                     "only another live property binds {var}, and it waits for this one. Bind one \
@@ -302,8 +302,8 @@ impl LookupRefusal {
                  binds it"
             ),
             Missing::TooLate => format!(
-                "{var} is bound only after the OPTIONAL that reads it. Write the pattern that \
-                 binds it before that OPTIONAL"
+                "{var} is bound only after the OPTIONAL that reads it, or after a MINUS in \
+                 between. Write the pattern that binds it first"
             ),
             Missing::Circular => format!(
                 "only another GRAPH block binds {var}, and it waits for this one. Bind one of \
@@ -795,6 +795,9 @@ fn check_group(patterns: &[Pattern], around: &Around) -> Result<()> {
             let blocked = barriers[i]
                 .iter()
                 .any(|b| still.contains(b) || waiting[at..].contains(b));
+            // A MINUS takes away from all that is written before it.
+            let is_minus = matches!(patterns[i], Pattern::Minus(_));
+            let blocked = blocked || (is_minus && still.iter().any(|&j| j < i));
             if blocked || check_pattern(&patterns[i], &within).is_err() {
                 still.push(i);
             } else {
@@ -1586,6 +1589,19 @@ mod tests {
             ),
             (
                 vec![Pattern::Optional(vec![status()]), name()],
+                Some(Missing::TooLate),
+            ),
+            // A MINUS stays behind the block, and what binds its `N` behind the MINUS.
+            (
+                vec![
+                    status(),
+                    Pattern::Minus(vec![triple(P, "other", B)]),
+                    name(),
+                ],
+                None,
+            ),
+            (
+                vec![status(), Pattern::Minus(vec![triple(B, "name", N)]), name()],
                 Some(Missing::TooLate),
             ),
             (

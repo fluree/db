@@ -1015,6 +1015,7 @@ async fn a_read_that_cannot_be_live_is_refused_by_name() {
         ("SELECT (COUNT(*) AS ?n) WHERE ?x ex:status ?s", "nothing else binds ?x"),
         ("?x ex:method ?m . ?m ex:cap ?c", "nothing else binds ?x"),
         ("OPTIONAL { ?x ex:displayName ?n } ?x ex:status ?s", "bound on some rows only"),
+        ("?x ex:status ?s MINUS { ?o a ex:Payee } ?x ex:knows ?o", "or after a MINUS in between"),
         ("?payee a ex:Payee MINUS { ?payee ex:status \"ACTIVE\" }", "SPARQL evaluates a MINUS on its own"),
         ("?payee a ex:Payee { SELECT ?payee ?s WHERE { ?payee ex:status ?s } }", "a sub-SELECT on its own"),
         ("?payee a ex:Payee ; ex:agent+ ?a", "a property path that repeats"),
@@ -3127,6 +3128,41 @@ async fn live_reads_that_need_each_other_are_put_in_order() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// A MINUS takes from what is written before it, also where a live read is there that
+/// waits for a pattern after it. And a row matches an OPTIONAL whatever a FILTER in an
+/// OPTIONAL inside it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_minus_or_a_filter_beside_a_live_read_is_applied_where_it_is_written() {
+    let world = world().await;
+    world.pool("pool", &["Domestic", "Foreign"]).await;
+    world.pool("part", &["Domestic"]).await;
+    let first = "?p a ex:Payee OPTIONAL { ?p ex:rank ?b FILTER(?b = 1) }";
+    let mut failures = Vec::new();
+    for body in [
+        "?p ex:status ?x MINUS { ?q a ex:Payee } ?p a ex:Payee . ?q a ex:Payee".to_string(),
+        "?p ex:status ?x . ?q a ex:Domestic MINUS { ?p ex:rank 1 } ?p a ex:Payee".into(),
+        "?p a ex:Payee ; ex:status ?x MINUS { ?p ex:rank 1 . ?p ex:rank ?r } VALUES ?r { 1 2 }".into(),
+        "?p a ex:Payee ; ex:status ?x MINUS { ?p ex:rank 1 . ?p ex:rank ?r }
+         { SELECT ?q ?r WHERE { ?q ex:rank ?r } }"
+            .into(),
+        "?p a ex:Payee MINUS { ?z ex:owns ?p . ?z ex:label ?x } ?p ex:status ?x".into(),
+        format!("{first} OPTIONAL {{ ?p ex:displayName ?r OPTIONAL {{ ?p ex:status ?z FILTER(!BOUND(?b)) }} }}"),
+        format!("{first} OPTIONAL {{ OPTIONAL {{ ?p ex:status ?z FILTER(COALESCE(?b, 1) = 1) }} }}"),
+        format!("{first} OPTIONAL {{ ?p ex:displayName ?r OPTIONAL {{ ?p ex:status ?z FILTER(?b = 1) }} }}"),
+        format!("{first} OPTIONAL {{ ?p ex:displayName ?r OPTIONAL {{ ?p ex:rank ?b ; ex:status ?z }} }}"),
+    ] {
+        for ledger in ["pool:main", "part:main"] {
+            match compare(&world, ledger, &body).await {
+                Err(why) => failures.push(format!("{ledger}, {body}: {why}")),
+                Ok(0) => failures.push(format!("{ledger}, {body}: no rows")),
+                Ok(_) => {}
+            }
+            world.asked();
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
 /// Makes queries of the pool. What it reads of a nested node it reads where a link of
 /// the query leads there, as only that is live.
 struct Queries(u64);
@@ -3238,10 +3274,11 @@ impl Queries {
                     let not = self.one_of(&["", "NOT "]);
                     format!("FILTER {not}EXISTS {{ {} }}", self.piece(have))
                 }
-                86..90 => format!(
-                    "FILTER(BOUND({}))",
-                    self.one_of(&["?s", "?m", "?b", "?bn", "?c"])
-                ),
+                86..91 => {
+                    let var = self.one_of(&["?s", "?m", "?b", "?bn", "?c", "?r", "?s"]);
+                    let test = self.one_of(&["BOUND(?v)", "?v = \"OPEN\"", "COALESCE(?v, 1) = 1"]);
+                    format!("FILTER({})", test.replace("?v", var))
+                }
                 _ => {
                     // Evaluated on its own: no link outside leads into it.
                     let piece = self.piece(&Vars::new());
@@ -3258,13 +3295,24 @@ impl Queries {
             };
             group.push(part);
         }
-        // What is taken away does not depend on what follows.
-        if self.below(8) == 0 {
+        if depth > 0 && group.iter().all(|part| part.starts_with("FILTER")) {
+            let piece = self.piece(have);
+            have.extend(Self::vars(piece));
+            group.push(format!("{piece} ."));
+        }
+        // It needs something before it to take from.
+        if self.below(6) == 0 {
             let piece = self.piece(&Vars::new());
             let of_payee = format!("?p a ex:Payee . {piece}");
             let of = ["?q ex:rank 2", "?b ex:branch \"branch 1\"", "?m ex:note ?x"];
             let taken = self.one_of(&[&of_payee, &of_payee, of[0], of[1], of[2]]);
-            group.push(format!("MINUS {{ {taken} }}"));
+            match group.iter().position(|part| !part.starts_with("FILTER")) {
+                Some(first) => {
+                    let at = first + 1 + self.below(group.len() - first);
+                    group.insert(at, format!("MINUS {{ {taken} }}"));
+                }
+                None => group.push(format!("MINUS {{ {taken} }}")),
+            }
         }
         // Where a FILTER is written makes no difference.
         if self.below(3) == 0 {

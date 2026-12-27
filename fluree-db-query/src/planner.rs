@@ -2925,10 +2925,22 @@ fn reorder_greedy(
         ) {
             // Require all variables produced by preceding patterns (order
             // preservation), but for a lookup it does not depend on: the rows it
-            // drops first are not asked about.
-            let preceding: Vec<usize> = (0..i)
-                .filter(|&j| !tests_without_lookup(i, j, patterns, &lookups))
-                .collect();
+            // drops first are not asked about. A MINUS applies to the rows as they
+            // are where it is written, so what the lookup asks about has to be
+            // bound by then. EXISTS waits for that as a test of the whole group.
+            let is_minus = pattern.order_role() == OrderRole::AntiJoin;
+            let mut certain: HashSet<VarId> = HashSet::new();
+            if is_minus && !lookups.is_empty() {
+                certain.extend(&seed.bound_in_every_row);
+                let local = (0..i).filter(|j| !lookups.contains_key(j));
+                certain
+                    .extend(local.flat_map(|j| must_bind_vars(&patterns[j], BindTargets::Bound)));
+            }
+            let runs_ahead_of = |j: usize| {
+                tests_without_lookup(i, j, patterns, &lookups)
+                    && (!is_minus || lookups[&j].0.is_subset(&certain))
+            };
+            let preceding: Vec<usize> = (0..i).filter(|&j| !runs_ahead_of(j)).collect();
             let mut required: HashSet<VarId> = preceding
                 .iter()
                 .flat_map(|&j| patterns[j].produced_vars())

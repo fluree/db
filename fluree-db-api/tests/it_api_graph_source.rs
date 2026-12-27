@@ -818,7 +818,7 @@ async fn a_block_that_may_miss_its_subjects_is_refused_first() {
         (
             "bound after the optional that reads it",
             format!("OPTIONAL {{ G{{ ?payee ex:status ?s }} }} {LOCAL}"),
-            "before that OPTIONAL",
+            "Write the pattern that binds it first",
         ),
         (
             "minus",

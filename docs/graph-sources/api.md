@@ -193,6 +193,7 @@ found, and nothing binds ?payee. Bind it with a pattern over a ledger, or with V
 | Bound by a pattern, a `VALUES` or a `BIND`, before or after the block | Runs |
 | Bound on some rows only: by an `OPTIONAL`, one branch of a `UNION`, or a `VALUES` with `UNDEF` | Refused. Move the block into the `OPTIONAL` or the branch. |
 | Bound only outside a `MINUS` or a sub-`SELECT` that holds the block | Refused. SPARQL evaluates these on their own, so repeat the pattern that binds it inside. |
+| Bound only after a `MINUS` that is written after the block, by a pattern that binds another variable of that `MINUS` too | Refused. The three would wait for each other. Write that pattern before the `MINUS`. |
 | Reached from another subject in the block, and [nested in its answer](#nested-nodes) | Runs, with no request of its own |
 | Reached the same way, but in an `OPTIONAL` or a branch beside the one that reads it | Refused. Read both in one group. |
 | Reached the same way, but described by another request, such as a payee's `ex:agent` that is a payee | Refused. Read it in one `GRAPH` block, and use it in a second. |
