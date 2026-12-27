@@ -30,33 +30,55 @@ pub enum Root {
 /// optionally refined per-property; the Explicit variant lists only the
 /// chosen forward items (with `@id` membership tracked by the presence of
 /// `ForwardItem::Id`).
-type ReverseMap = std::collections::HashMap<Sid, Option<Box<NestedSelectSpec>>>;
+type SelectionMap = std::collections::HashMap<Sid, Option<Box<NestedSelectSpec>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NestedSelectSpec {
     /// `*` at this level — include all forward properties (and `@id`).
-    /// `refinements` overrides the wildcard default of "include but don't
-    /// recurse" for specific properties.
+    /// `refinements` are the properties named beside the `*`, with a selection
+    /// for those whose values are expanded. One named without is rendered as the
+    /// wildcard renders it: naming it says it is wanted where a wildcard leaves
+    /// it out (a value read from an attached API source).
     Wildcard {
-        refinements: std::collections::HashMap<Sid, Box<NestedSelectSpec>>,
-        reverse: ReverseMap,
+        refinements: SelectionMap,
+        reverse: SelectionMap,
     },
     /// Explicit list of forward items. `@id` is included iff `forward`
     /// contains `ForwardItem::Id`.
     Explicit {
         forward: Vec<ForwardItem>,
-        reverse: ReverseMap,
+        reverse: SelectionMap,
     },
 }
 
 impl NestedSelectSpec {
+    /// The forward properties this level names, each with the selection of its
+    /// values, if it has one.
+    pub fn named(&self) -> impl Iterator<Item = (&Sid, Option<&NestedSelectSpec>)> {
+        let (refinements, forward) = match self {
+            NestedSelectSpec::Wildcard { refinements, .. } => (Some(refinements), None),
+            NestedSelectSpec::Explicit { forward, .. } => (None, Some(forward)),
+        };
+        let refinements = refinements.into_iter().flatten();
+        let refinements = refinements.map(|(predicate, spec)| (predicate, spec.as_deref()));
+        let forward = forward.into_iter().flatten().filter_map(|item| match item {
+            ForwardItem::Id => None,
+            ForwardItem::Property {
+                predicate,
+                sub_spec,
+                ..
+            } => Some((predicate, sub_spec.as_deref())),
+        });
+        refinements.chain(forward)
+    }
+
     /// Returns `true` if this level is a wildcard.
     pub fn is_wildcard(&self) -> bool {
         matches!(self, NestedSelectSpec::Wildcard { .. })
     }
 
     /// Reverse property selections at this level.
-    pub fn reverse(&self) -> &ReverseMap {
+    pub fn reverse(&self) -> &SelectionMap {
         match self {
             NestedSelectSpec::Wildcard { reverse, .. }
             | NestedSelectSpec::Explicit { reverse, .. } => reverse,
@@ -94,7 +116,7 @@ impl NestedSelectSpec {
     pub fn select_predicate(&self, pred: &Sid) -> Option<Option<&NestedSelectSpec>> {
         match self {
             NestedSelectSpec::Wildcard { refinements, .. } => {
-                Some(refinements.get(pred).map(|b| &**b))
+                Some(refinements.get(pred).and_then(|spec| spec.as_deref()))
             }
             NestedSelectSpec::Explicit { forward, .. } => {
                 forward.iter().find_map(|item| match item {
@@ -120,7 +142,8 @@ impl NestedSelectSpec {
     ) -> Option<(Option<&NestedSelectSpec>, Option<&NestedModifiers>)> {
         match self {
             NestedSelectSpec::Wildcard { refinements, .. } => {
-                Some((refinements.get(pred).map(|b| &**b), None))
+                let spec = refinements.get(pred).and_then(|spec| spec.as_deref());
+                Some((spec, None))
             }
             NestedSelectSpec::Explicit { forward, .. } => {
                 forward.iter().find_map(|item| match item {

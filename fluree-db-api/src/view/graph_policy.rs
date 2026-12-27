@@ -45,7 +45,7 @@ fn governs_a_graph_apart(config: &LedgerConfig) -> bool {
     config
         .graph_overrides
         .iter()
-        .any(|graph| graph.policy.is_some() || graph.reasoning.is_some())
+        .any(|graph| graph.policy.is_some() || graph.reasoning.is_some() || graph.live.is_some())
 }
 
 /// Whether `view` already shows that one policy, its own, governs every

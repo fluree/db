@@ -70,7 +70,14 @@ macro_rules! walk {
                             $patterns(branch, visit);
                         }
                     }
-                    Pattern::Lookup(block) => $patterns(&$($mut_)? block.patterns, visit),
+                    Pattern::Lookup(block) => {
+                        $patterns(&$($mut_)? block.patterns, visit);
+                        // What the graph is asked can hold more than what the block
+                        // is: another such block, for what follows a subject there.
+                        if let Some(stored) = &$($mut_)? block.stored {
+                            $patterns(&$($mut_)? stored.patterns, visit);
+                        }
+                    }
                     Pattern::Subquery(sub) => {
                         $patterns(&$($mut_)? sub.patterns, visit);
                         $solution_modifiers(

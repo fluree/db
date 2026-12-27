@@ -13,6 +13,7 @@ use fluree_db_ledger::{HistoricalLedgerView, LedgerState};
 use fluree_db_novelty::Novelty;
 use fluree_db_policy::PolicyContext;
 use fluree_db_query::ir::ReasoningModes;
+use fluree_db_query::lookup::Attached;
 use fluree_db_query::policy::QueryPolicyEnforcer;
 
 /// OWL2-RL materialization budget resolved from ledger config
@@ -376,6 +377,8 @@ pub struct GraphDb {
     /// historical snapshot, or moved back with [`Self::as_of`]. Retention
     /// checks such reads; a head view is current state.
     pub(crate) historical: bool,
+    /// Read what the graph stores of a live property, whatever is attached to it.
+    pub(crate) stored_only: bool,
 }
 
 impl std::fmt::Debug for GraphDb {
@@ -469,6 +472,7 @@ impl GraphDb {
             graph_source_time: None,
             over_graph_source: false,
             historical: false,
+            stored_only: false,
         }
     }
 
@@ -706,10 +710,13 @@ impl GraphDb {
         if self.t != t {
             self.clear_config_resolution();
         }
-        if t < self.t {
-            self.historical = true;
-        }
+        let is_earlier = t < self.t;
         self.t = t;
+        if is_earlier {
+            self.historical = true;
+            // An API answers for now.
+            self = self.reading_stored();
+        }
         self
     }
 }
@@ -816,9 +823,29 @@ pub struct ReadView {
     binary_store: Option<Arc<BinaryIndexStore>>,
     dict_novelty: Option<Arc<DictNovelty>>,
     runtime_small_dicts: Option<Arc<RuntimeSmallDicts>>,
+    live: Option<Arc<super::LiveNodes>>,
 }
 
 impl ReadView {
+    /// What a query on `db` read, `with` what it read besides.
+    pub(crate) fn read(db: &GraphDb, with: super::ReadWith) -> Self {
+        let view = match with.derived {
+            Some(overlay) => Self::of(&db.reasoned(overlay)),
+            None => Self::of(db),
+        };
+        view.with_live(with.live)
+    }
+
+    /// This state with the live values the query selects of the nodes it returns.
+    pub(crate) fn with_live(mut self, live: Option<Arc<super::LiveNodes>>) -> Self {
+        self.live = live;
+        self
+    }
+
+    pub(crate) fn live(&self) -> Option<&super::LiveNodes> {
+        self.live.as_deref()
+    }
+
     /// What a query that read `db` as it stands read.
     pub(crate) fn of(db: &GraphDb) -> Self {
         Self {
@@ -832,6 +859,7 @@ impl ReadView {
             binary_store: db.binary_store.clone(),
             dict_novelty: db.dict_novelty.clone(),
             runtime_small_dicts: db.runtime_small_dicts.clone(),
+            live: None,
         }
     }
 
@@ -1131,6 +1159,41 @@ impl GraphDb {
         self
     }
 
+    /// This view under `policy`, which hides what `attached` supplies in place of
+    /// the stored values.
+    pub(crate) fn with_attached(
+        mut self,
+        policy: Arc<PolicyContext>,
+        attached: Arc<Attached>,
+    ) -> Self {
+        let enforcer = QueryPolicyEnforcer::new(Arc::clone(&policy)).with_attached(Some(attached));
+        self.policy = Some(policy);
+        self.policy_enforcer = Some(Arc::new(enforcer));
+        self
+    }
+
+    /// The sources attached to the view's graph, where they are in use.
+    pub(crate) fn attached(&self) -> Option<&Arc<Attached>> {
+        self.policy_enforcer.as_ref()?.attached()
+    }
+
+    /// This view for a reader that wants what the graph stores, also of a property
+    /// that is live: one that works on the graph itself, or reads it at an earlier
+    /// time, which no API can answer for.
+    pub(crate) fn reading_stored(mut self) -> Self {
+        self.stored_only = true;
+        match self.attached().map(|attached| attached.policy.clone()) {
+            None => self,
+            Some(Some(policy)) => self.with_policy(policy),
+            Some(None) => self.without_policy(),
+        }
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn policy_arc(&self) -> Option<&Arc<PolicyContext>> {
+        self.policy.as_ref()
+    }
+
     /// This view reading through `overlay`, which merges facts reasoning
     /// derived over the view's own, under [`Self::with_reasoned_policy`].
     pub(crate) fn reasoned(&self, overlay: Arc<dyn OverlayProvider>) -> Self {
@@ -1143,9 +1206,13 @@ impl GraphDb {
     /// class policies select by the subject's reasoned classes. The policy
     /// and its enforcer change together; a view without one is unchanged.
     pub(crate) fn with_reasoned_policy(self) -> Self {
-        match self.policy.clone() {
-            Some(policy) => self.with_policy(Arc::new(policy.for_reasoned_query())),
-            None => self,
+        let Some(policy) = self.policy.clone() else {
+            return self;
+        };
+        let policy = Arc::new(policy.for_reasoned_query());
+        match self.attached().cloned() {
+            Some(attached) => self.with_attached(policy, attached),
+            None => self.with_policy(policy),
         }
     }
 
@@ -1204,12 +1271,20 @@ impl GraphDb {
 
     /// Check if this is a root/unrestricted policy view.
     ///
-    /// Returns `true` if no policy is attached, or if the policy is root.
+    /// Returns `true` if no policy is attached, or if the policy is root. Also for
+    /// a view that leaves out nothing but the stored values of live properties:
+    /// [`Self::is_unfiltered`] tells it apart.
     pub fn is_root(&self) -> bool {
-        match &self.policy_enforcer {
-            Some(enforcer) => enforcer.is_root(),
-            None => true,
-        }
+        self.policy_enforcer
+            .as_ref()
+            .is_none_or(|enforcer| enforcer.is_unrestricted())
+    }
+
+    /// Whether the view shows everything its graph stores.
+    pub fn is_unfiltered(&self) -> bool {
+        self.policy_enforcer
+            .as_ref()
+            .is_none_or(|enforcer| enforcer.is_root())
     }
 
     /// The policy-enforcement state a request against this view executes under,
@@ -1231,7 +1306,7 @@ pub(crate) fn policy_enforcement_of(
     policy: &PolicyContext,
 ) -> Option<fluree_db_core::PolicyEnforcement> {
     let wrapper = policy.wrapper();
-    if wrapper.is_root() {
+    if policy.is_unrestricted() {
         return None;
     }
     Some(fluree_db_core::PolicyEnforcement {
@@ -1239,7 +1314,7 @@ pub(crate) fn policy_enforcement_of(
         // Mirrors the deny path in `policy_builder`: an empty view set with
         // no permissive default denies every non-schema flake up front, in
         // `evaluate::allow_view_flake`, before any policy runs.
-        denies_all_data: wrapper.view().restrictions.is_empty() && !wrapper.default_allow(),
+        denies_all_data: !policy.has_view_rules() && !wrapper.default_allow(),
         unevaluable_policies: Vec::new(),
         undecidable_class_maps: Vec::new(),
     })
@@ -1484,6 +1559,8 @@ impl GraphDb {
             fence,
             erasure_generation,
             historical,
+            // Settled in the policy hashed below.
+            stored_only: _,
             // Derived from the ledger state hashed below.
             novelty: _,
             binary_store: _,
@@ -1506,7 +1583,8 @@ impl GraphDb {
             // restrictions name the classes and properties it expanded them
             // to. Otherwise only reasoning reads a model at them.
             policy_schema_heads: _,
-            // Serves `f:query` restrictions, which the policy hash refuses.
+            // Serves `f:query` restrictions, which the policy hash refuses, and
+            // the sources attached to the graph, refused below.
             policy_enforcer: _,
             // Read when a `rulesFrom` runs, which reasons, and to build the
             // policy of each graph the ledger governs apart, which the caller
@@ -1515,6 +1593,9 @@ impl GraphDb {
         } = self;
         if graph_source_id.is_some() || graph_source_time.is_some() || *over_graph_source {
             return Err("graph source");
+        }
+        if self.attached().is_some() {
+            return Err("live values");
         }
         if !cross_ledger_resolved_heads.is_empty() {
             return Err("cross-ledger governance");

@@ -17,14 +17,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use fluree_db_core::LedgerSnapshot;
+use fluree_db_core::{GraphDbRef, LedgerSnapshot};
 use fluree_db_r2rml::mapping::{CompiledR2rmlMapping, NodeKind};
 
+use self::attach::Attachments;
 use self::reach::{Asking, Reads};
 
+mod attach;
 mod reach;
 
+pub use self::attach::{
+    Attached, AttachedSource, AttachedTo, LiveGraphs, Stored, ViewReads, OF_AN_UPDATE,
+};
 pub use self::reach::Advice;
+use crate::binding::UnmatchedOptional;
 use crate::dataset::{DataSet, MemberKind};
 use crate::error::{QueryError, Result};
 use crate::ir::pattern::OrderRole;
@@ -36,7 +42,7 @@ use crate::service::ServiceOperator;
 use crate::var_registry::{VarId, VarRegistry};
 
 /// What a source that answers only by lookup is, as its provider describes it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LookupDescription {
     /// The triples its answers can hold.
     pub mapping: Arc<CompiledR2rmlMapping>,
@@ -68,7 +74,8 @@ pub struct LookupRequest {
     pub check: Option<String>,
 }
 
-/// A `GRAPH` block over sources that answer only by lookup.
+/// A `GRAPH` block over sources that answer only by lookup, or patterns of a graph
+/// that such sources are attached to.
 #[derive(Debug, Clone)]
 pub struct LookupBlock {
     pub name: GraphName,
@@ -76,6 +83,8 @@ pub struct LookupBlock {
     /// each member of the dataset that maps something the block asks for.
     pub sources: Vec<LookupSource>,
     pub patterns: Vec<Pattern>,
+    /// What the graph itself is asked, where its sources are attached to it.
+    pub stored: Option<Stored>,
 }
 
 /// One source of a [`LookupBlock`], and what the block asks it.
@@ -92,6 +101,31 @@ pub struct LookupSource {
     pub apart: bool,
     /// The predicates every solution of the block has a triple of.
     pub required: Vec<Arc<str>>,
+    /// For a source attached to a graph, which has patterns of its own.
+    pub attached: Option<Arc<AttachedTo>>,
+}
+
+impl LookupSource {
+    /// The patterns of `block` as this source is asked for them.
+    pub fn patterns<'b>(&'b self, block: &'b LookupBlock) -> &'b [Pattern] {
+        self.attached
+            .as_ref()
+            .map_or(&block.patterns, |attached| &attached.patterns)
+    }
+
+    /// The variables it is asked about.
+    fn asked(&self) -> impl Iterator<Item = VarId> + '_ {
+        self.asks.iter().filter_map(|ask| match ask.subject {
+            Asked::Var(var) => Some(var),
+            Asked::Iri(_) => None,
+        })
+    }
+
+    /// Whether it is asked on every row, and not only on those that some link holds on.
+    fn is_certain(&self) -> bool {
+        let attached = self.attached.as_ref();
+        attached.is_none_or(|attached| attached.is_certain)
+    }
 }
 
 /// What a block reads of one subject that nothing in the block leads to.
@@ -113,19 +147,30 @@ pub enum Asked {
 }
 
 impl LookupBlock {
-    /// The variables that must be bound, on every row, before it runs.
+    /// The variables it runs after whatever may bind.
     pub fn inputs(&self) -> impl Iterator<Item = VarId> + '_ {
-        self.sources
-            .iter()
-            .flat_map(|source| &source.asks)
-            .filter_map(|ask| match ask.subject {
-                Asked::Var(var) => Some(var),
-                Asked::Iri(_) => None,
-            })
+        let asked = self.sources.iter().flat_map(LookupSource::asked);
+        asked.chain(self.uncertain_links().flat_map(Pattern::referenced_vars))
+    }
+
+    /// The links to what it reads that may not hold on every row.
+    pub fn uncertain_links(&self) -> impl Iterator<Item = &Pattern> {
+        let attached = self.sources.iter().filter_map(|s| s.attached.as_ref());
+        attached.flat_map(|attached| attached.uncertain_links())
+    }
+
+    /// Those of them that must be bound, on every row.
+    pub fn needs(&self) -> impl Iterator<Item = VarId> + '_ {
+        let sources = self.sources.iter().filter(|source| source.is_certain());
+        sources.flat_map(LookupSource::asked)
     }
 
     pub fn referenced_vars(&self) -> Vec<VarId> {
-        self.with_name(self.patterns.iter().flat_map(Pattern::referenced_vars))
+        // The nodes that lead to an attached source's own are read too.
+        let attached = self.sources.iter().filter_map(|s| s.attached.as_ref());
+        let patterns = attached.flat_map(|attached| &attached.patterns);
+        let patterns = self.patterns.iter().chain(patterns);
+        self.with_name(patterns.flat_map(Pattern::referenced_vars))
     }
 
     pub fn produced_vars(&self) -> Vec<VarId> {
@@ -151,8 +196,24 @@ impl LookupBlock {
                 }
             }
         }
-        for pattern in &mut self.patterns {
-            pattern.substitute_var(old, new);
+        self.for_each_list(&mut |patterns| {
+            for pattern in patterns {
+                pattern.substitute_var(old, new);
+            }
+        });
+    }
+
+    /// Call `f` on each list of patterns the block matches: what it is, and what
+    /// each source and the graph itself are asked of it.
+    pub(crate) fn for_each_list(&mut self, f: &mut dyn FnMut(&mut Vec<Pattern>)) {
+        f(&mut self.patterns);
+        for source in &mut self.sources {
+            if let Some(attached) = &mut source.attached {
+                f(&mut Arc::make_mut(attached).patterns);
+            }
+        }
+        if let Some(stored) = &mut self.stored {
+            f(&mut stored.patterns);
         }
     }
 }
@@ -181,6 +242,8 @@ pub enum Missing {
 pub struct LookupRefusal {
     pub var: VarId,
     pub graph_source_id: Arc<str>,
+    /// The live property read, where the source is attached to the graph.
+    pub live: Option<Arc<str>>,
     pub missing: Missing,
 }
 
@@ -202,6 +265,35 @@ impl LookupRefusal {
 
     fn message_with(&self, var: &str) -> String {
         let source = &self.graph_source_id;
+        if let Some(live) = &self.live {
+            let why = match self.missing {
+                Missing::Unbound | Missing::Within(_) => format!(
+                    "nothing else binds {var}. Narrow it down with another pattern, such as its \
+                     class, or with VALUES"
+                ),
+                Missing::OnSomeRows => format!(
+                    "{var} is bound on some rows only, by an OPTIONAL, one branch of a UNION, or \
+                     a VALUES with UNDEF. Read the property in the OPTIONAL or the branch that \
+                     binds it"
+                ),
+                Missing::TooLate => format!(
+                    "{var} is bound only after the OPTIONAL that reads it, or after a MINUS in \
+                     between. Write the pattern that binds it first"
+                ),
+                Missing::Circular => format!(
+                    "only another live property binds {var}, and it waits for this one. Bind one \
+                     of them with a stored pattern, or with VALUES"
+                ),
+                Missing::Outside(within) => format!(
+                    "SPARQL evaluates {within} on its own, so the {var} bound outside is not the \
+                     one inside. Repeat the pattern that binds {var} inside"
+                ),
+            };
+            return format!(
+                "<{live}> is live: its values come from the graph source '{source}', which \
+                 answers only about subjects the query has already found, and {why}"
+            );
+        }
         let why = match self.missing {
             Missing::Unbound => {
                 format!("nothing binds {var}. Bind it with a pattern over a ledger, or with VALUES")
@@ -212,8 +304,8 @@ impl LookupRefusal {
                  binds it"
             ),
             Missing::TooLate => format!(
-                "{var} is bound only after the OPTIONAL that reads it. Write the pattern that \
-                 binds it before that OPTIONAL"
+                "{var} is bound only after the OPTIONAL that reads it, or after a MINUS in \
+                 between. Write the pattern that binds it first"
             ),
             Missing::Circular => format!(
                 "only another GRAPH block binds {var}, and it waits for this one. Bind one of \
@@ -251,29 +343,69 @@ struct Sources {
 /// `target` is what the query reads when it names no dataset. A query over
 /// ledgers alone asks the provider nothing, so it does not depend on the
 /// registry of graph sources.
-pub async fn tag_query(
+///
+/// What the query reads of the sources attached to its graphs, which `view` carries
+/// or the members of its dataset do, becomes such blocks too ([`attach`]).
+pub async fn tag_query<'a>(
     query: &mut Query,
-    snapshot: &LedgerSnapshot,
+    db: GraphDbRef<'a>,
     target: MemberKind,
-    dataset: Option<&DataSet<'_>>,
+    dataset: Option<&'a DataSet<'a>>,
+    view: ViewReads<'a>,
     provider: Option<&dyn R2rmlProvider>,
 ) -> Result<()> {
-    let Some(provider) = provider else {
-        return Ok(());
+    let snapshot = db.snapshot;
+    let sources = match provider {
+        Some(provider) => Sources::named_by(query, snapshot, target, dataset, provider).await?,
+        None => Sources {
+            named: BTreeMap::new(),
+        },
     };
-    let sources = Sources::named_by(query, snapshot, target, dataset, provider).await?;
-    if sources.named.is_empty() {
+    let is_named = !sources.named.is_empty();
+    if is_named {
+        refuse_in_modifiers(query.grouping.as_ref(), &query.order_binds, &sources)?;
+        if let Some(post) = &query.post_values {
+            for (_, expr) in &post.then {
+                refuse_in_expression(expr, &sources)?;
+            }
+        }
+        let patterns = std::mem::take(&mut query.patterns);
+        query.patterns = sources.tag(patterns, snapshot)?;
+    }
+    let attachments = Attachments::new(snapshot, db.t, db.g_id, dataset, view);
+    // Boxed: every query would carry its state otherwise.
+    let is_live = attachments.is_any() && Box::pin(attachments.rewrite(query, provider)).await?;
+    if is_live || is_named {
+        check_group(&query.patterns, &Around::query(query.unmatched_optional))?;
+    }
+    Ok(())
+}
+
+/// Refuse the WHERE of an update, over `dataset`, that reads a live property: before
+/// it runs, if it could read any subject's, or once it comes to a live subject. The
+/// graphs with something attached say so on their members.
+///
+/// `replaced` are the variables that hold a value only to delete it. What the graph
+/// stores is what there is to delete, so the patterns that bind them are left as they
+/// are.
+pub async fn refuse_live(
+    patterns: &mut Vec<Pattern>,
+    replaced: HashSet<VarId>,
+    db: GraphDbRef<'_>,
+    dataset: &DataSet<'_>,
+    unmatched_optional: UnmatchedOptional,
+) -> Result<()> {
+    let mut query = Query::new(Default::default());
+    query.patterns = std::mem::take(patterns);
+    let view = ViewReads::default();
+    let attachments = Attachments::new(db.snapshot, db.t, db.g_id, Some(dataset), view);
+    let attachments = attachments.replacing(replaced);
+    let is_read = attachments.rewrite(&mut query, None).await?;
+    *patterns = query.patterns;
+    if !is_read {
         return Ok(());
     }
-    refuse_in_modifiers(query.grouping.as_ref(), &query.order_binds, &sources)?;
-    if let Some(post) = &query.post_values {
-        for (_, expr) in &post.then {
-            refuse_in_expression(expr, &sources)?;
-        }
-    }
-    let patterns = std::mem::take(&mut query.patterns);
-    query.patterns = sources.tag(patterns, snapshot)?;
-    check_group(&query.patterns, &Around::default())
+    check_group(patterns, &Around::query(unmatched_optional))
 }
 
 impl Sources {
@@ -317,6 +449,7 @@ impl Sources {
                     asks: Vec::new(),
                     apart: false,
                     required: Vec::new(),
+                    attached: None,
                 },
             );
         };
@@ -532,6 +665,7 @@ fn block(
         name,
         sources,
         patterns,
+        stored: None,
     }));
     Ok(())
 }
@@ -606,6 +740,19 @@ struct Around {
     some_rows: HashSet<VarId>,
     /// Bound outside, but hidden by what this names.
     hidden: Option<(&'static str, HashSet<VarId>)>,
+    /// Whether an `OPTIONAL` that matches nothing binds what it reads to a null,
+    /// which no lookup is about.
+    has_nulls: bool,
+}
+
+impl Around {
+    /// Around the outermost group of a query.
+    fn query(unmatched_optional: UnmatchedOptional) -> Self {
+        Self {
+            has_nulls: unmatched_optional == UnmatchedOptional::Poisoned,
+            ..Self::default()
+        }
+    }
 }
 
 /// Check that some order of `patterns` binds each lookup's subjects before it,
@@ -624,6 +771,7 @@ fn check_group(patterns: &[Pattern], around: &Around) -> Result<()> {
         every_row: around.every_row.clone(),
         some_rows,
         hidden: around.hidden.clone(),
+        has_nulls: around.has_nulls,
     };
     // A FILTER or EXISTS tests the whole group's rows.
     let (tests, mut waiting): (Vec<usize>, Vec<usize>) = (0..patterns.len()).partition(|&i| {
@@ -639,12 +787,18 @@ fn check_group(patterns: &[Pattern], around: &Around) -> Result<()> {
             let blocked = barriers[i]
                 .iter()
                 .any(|b| still.contains(b) || waiting[at..].contains(b));
+            // A MINUS takes away from all that is written before it.
+            let is_minus = matches!(patterns[i], Pattern::Minus(_));
+            let blocked = blocked || (is_minus && still.iter().any(|&j| j < i));
             if blocked || check_pattern(&patterns[i], &within).is_err() {
                 still.push(i);
             } else {
-                within
-                    .every_row
-                    .extend(must_bind_vars(&patterns[i], BindTargets::Bound));
+                let pattern = &patterns[i];
+                if around.has_nulls && matches!(pattern, Pattern::Optional(_)) {
+                    within.every_row.extend(pattern.produced_vars());
+                }
+                let bound = must_bind_vars(pattern, BindTargets::Bound);
+                within.every_row.extend(bound);
             }
         }
         waiting = still;
@@ -692,13 +846,14 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
             inner,
             &Around {
                 hidden: Some((name, hidden.collect())),
+                has_nulls: around.has_nulls,
                 ..Around::default()
             },
         )
     };
     match pattern {
         Pattern::Lookup(block) => {
-            for source in &block.sources {
+            for source in block.sources.iter().filter(|source| source.is_certain()) {
                 for ask in &source.asks {
                     let Asked::Var(var) = ask.subject else {
                         continue;
@@ -711,9 +866,15 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
                         Some((name, vars)) if vars.contains(&var) => Missing::Outside(name),
                         _ => ask.advice.map_or(Missing::Unbound, Missing::Within),
                     };
+                    let attached = source.attached.as_ref();
+                    // No subject it can be given would do.
+                    if let Some(why) = attached.and_then(|attached| attached.refuses.as_ref()) {
+                        return Err(QueryError::InvalidQuery(why.clone()));
+                    }
                     return Err(QueryError::LookupInput(LookupRefusal {
                         var,
                         graph_source_id: Arc::clone(&source.graph_source_id),
+                        live: attached.map(|attached| Arc::clone(&attached.reads)),
                         missing,
                     }));
                 }
@@ -761,21 +922,18 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
 /// or `None` when it holds no lookup that those rows reach. A `MINUS` or a
 /// sub-`SELECT` binds its own.
 pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
-    fn of_group(patterns: &[Pattern]) -> Option<HashSet<VarId>> {
-        let mut wanted: Option<HashSet<VarId>> = None;
-        for vars in patterns.iter().filter_map(subjects_wanted) {
-            wanted.get_or_insert_default().extend(vars);
-        }
-        let wanted = wanted.as_mut()?;
-        for pattern in patterns {
-            if !matches!(pattern, Pattern::Lookup(_)) {
-                for var in must_bind_vars(pattern, BindTargets::Bound) {
-                    wanted.remove(&var);
-                }
-            }
-        }
-        Some(std::mem::take(wanted))
-    }
+    wanted_by(pattern, None)
+}
+
+/// The same, where nothing but `bindable` can be bound on those rows.
+pub(crate) fn subjects_wanted_of(
+    pattern: &Pattern,
+    bindable: &HashSet<VarId>,
+) -> Option<HashSet<VarId>> {
+    wanted_by(pattern, Some(bindable))
+}
+
+fn wanted_by(pattern: &Pattern, bindable: Option<&HashSet<VarId>>) -> Option<HashSet<VarId>> {
     match pattern {
         Pattern::Lookup(block) => Some(block.inputs().collect()),
         Pattern::Optional(inner)
@@ -785,10 +943,10 @@ pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
         | Pattern::Graph {
             patterns: inner, ..
         }
-        | Pattern::EdgeAnnotation { body: inner, .. } => of_group(inner),
+        | Pattern::EdgeAnnotation { body: inner, .. } => wanted_by_group(inner, bindable),
         Pattern::Union(branches) => branches
             .iter()
-            .filter_map(|branch| of_group(branch))
+            .filter_map(|branch| wanted_by_group(branch, bindable))
             .reduce(|mut all, branch| {
                 all.extend(branch);
                 all
@@ -796,7 +954,7 @@ pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
         Pattern::Filter(expr) | Pattern::Bind { expr, .. } | Pattern::Unwind { list: expr, .. } => {
             let mut wanted: Option<HashSet<VarId>> = None;
             expr.for_each_embedded_patterns(&mut |inner| {
-                if let Some(vars) = of_group(inner) {
+                if let Some(vars) = wanted_by_group(inner, bindable) {
                     wanted.get_or_insert_default().extend(vars);
                 }
             });
@@ -804,6 +962,70 @@ pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
         }
         _ => None,
     }
+}
+
+/// What those in a group need from outside it. One can be given what it needs by
+/// another, which may need something itself.
+fn wanted_by_group(
+    patterns: &[Pattern],
+    bindable: Option<&HashSet<VarId>>,
+) -> Option<HashSet<VarId>> {
+    if !any_lookup(patterns) {
+        return None;
+    }
+    // What one of them binds, on every row or on some.
+    let mut given: HashSet<VarId> = HashSet::new();
+    let mut some_rows: HashSet<VarId> = HashSet::new();
+    // Of each that holds a lookup, what it wants and what it gives the others.
+    let mut waiting: Vec<(HashSet<VarId>, HashSet<VarId>)> = Vec::new();
+    for (at, pattern) in patterns.iter().enumerate() {
+        let within = bindable.map(|outside| {
+            let others = patterns
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != at);
+            let others = others.flat_map(|(_, other)| other.produced_vars());
+            others.chain(outside.iter().copied()).collect()
+        });
+        let mut gives = must_bind_vars(pattern, BindTargets::Bound);
+        let wants = wanted_by(pattern, within.as_ref());
+        let is_wanted = |var: &VarId| wants.as_ref().is_some_and(|wants| wants.contains(var));
+        some_rows.extend(pattern.produced_vars().iter().filter(|var| !is_wanted(var)));
+        gives.retain(|var| !is_wanted(var));
+        match wants {
+            None => given.extend(gives),
+            Some(wants) => waiting.push((wants, gives)),
+        }
+    }
+    // What only the group can bind does not come from outside, also where it does so on
+    // some rows only.
+    let can_come = |var: &VarId| {
+        !some_rows.contains(var) || bindable.is_none_or(|outside| outside.contains(var))
+    };
+    let gives = waiting.iter().flat_map(|(_, gives)| gives);
+    let every_row: HashSet<VarId> = given.iter().chain(gives).copied().collect();
+    let mut outside: HashSet<VarId> = HashSet::new();
+    for (wants, _) in &mut waiting {
+        wants.retain(|var| every_row.contains(var) || can_come(var));
+        outside.extend(wants.iter().filter(|var| !every_row.contains(var)));
+    }
+    while !waiting.is_empty() {
+        let has = |var: &VarId| given.contains(var) || outside.contains(var);
+        let ready = waiting.iter().position(|(wants, _)| wants.iter().all(has));
+        let next = ready.unwrap_or_else(|| {
+            // What is left waits for each other. One is given what it wants from
+            // outside: the first that can be.
+            let can_be = |var: &VarId| has(var) || bindable.is_none_or(|b| b.contains(var));
+            let mut left = waiting.iter();
+            left.position(|(wants, _)| wants.iter().all(can_be))
+                .unwrap_or(0)
+        });
+        let (wants, gives) = waiting.remove(next);
+        outside.extend(wants.into_iter().filter(|var| !given.contains(var)));
+        given.extend(gives);
+    }
+    outside.retain(can_come);
+    Some(outside)
 }
 
 /// The variables that say what the lookups in `pattern` ask: their subjects,
@@ -824,7 +1046,24 @@ pub(crate) fn asked_vars(pattern: &Pattern) -> HashSet<VarId> {
 
 /// Whether any of `patterns` holds a lookup its rows reach.
 pub(crate) fn any_lookup(patterns: &[Pattern]) -> bool {
-    patterns.iter().any(|p| subjects_wanted(p).is_some())
+    patterns.iter().any(|pattern| match pattern {
+        Pattern::Lookup(_) => true,
+        Pattern::Optional(inner)
+        | Pattern::Exists(inner)
+        | Pattern::NotExists(inner)
+        | Pattern::DefaultGraphSource { patterns: inner }
+        | Pattern::Graph {
+            patterns: inner, ..
+        }
+        | Pattern::EdgeAnnotation { body: inner, .. } => any_lookup(inner),
+        Pattern::Union(branches) => branches.iter().any(|branch| any_lookup(branch)),
+        Pattern::Filter(expr) | Pattern::Bind { expr, .. } | Pattern::Unwind { list: expr, .. } => {
+            let mut found = false;
+            expr.for_each_embedded_patterns(&mut |inner| found |= any_lookup(inner));
+            found
+        }
+        _ => false,
+    })
 }
 
 /// The block of a group that is one lookup, beside nothing but `FILTER`s that
@@ -833,7 +1072,7 @@ pub(crate) fn any_lookup(patterns: &[Pattern]) -> bool {
 /// `FILTER` can keep the group as written.
 pub(crate) fn single_block(group: &[Pattern], outer: &[VarId]) -> Option<LookupBlock> {
     let mut found: Option<LookupBlock> = None;
-    let mut filters = Vec::new();
+    let mut filters: Vec<Pattern> = Vec::new();
     for pattern in group {
         match pattern {
             Pattern::Lookup(block) if found.is_none() => found = Some(block.clone()),
@@ -843,7 +1082,7 @@ pub(crate) fn single_block(group: &[Pattern], outer: &[VarId]) -> Option<LookupB
     }
     let mut block = found?;
     if !filters.is_empty() {
-        let given: HashSet<VarId> = block.inputs().collect();
+        let given: HashSet<VarId> = block.needs().collect();
         let certain: HashSet<VarId> = block
             .patterns
             .iter()
@@ -867,7 +1106,7 @@ pub(crate) fn single_block(group: &[Pattern], outer: &[VarId]) -> Option<LookupB
             return None;
         }
     }
-    block.patterns.append(&mut filters);
+    block.for_each_list(&mut |patterns| patterns.extend(filters.iter().cloned()));
     Some(block)
 }
 
@@ -900,6 +1139,7 @@ mod tests {
         let iri = |template: &str| IriForm::Template(template.into(), IriEscape::Unicode);
         let kind = |template: &str, askable, predicates: &[&str], edges| NodeKind {
             iri: iri(template),
+            classes: Vec::new(),
             predicates: predicates
                 .iter()
                 .map(|p| format!("http://ex/{p}"))
@@ -908,6 +1148,10 @@ mod tests {
             askable,
         };
         let to = |p: &str, to| (format!("http://ex/{p}"), to);
+        let nested = |place| EdgeTo::Node {
+            place,
+            within: vec![place],
+        };
         let reference = |template: &str, within: &[usize]| EdgeTo::Reference {
             iri: iri(template),
             within: within.to_vec(),
@@ -919,7 +1163,7 @@ mod tests {
                 &["status", "balance", "agent", "method", "prefers"],
                 vec![
                     to("agent", reference("http://ex/payee/{$.agent}", &[])),
-                    to("method", EdgeTo::Node(1)),
+                    to("method", nested(1)),
                     to(
                         "prefers",
                         reference("http://ex/payee/{id}/method/{$.p}", &[1]),
@@ -930,7 +1174,7 @@ mod tests {
                 "http://ex/payee/{id}/method/{$.no}",
                 true,
                 &["limit", "bank", "label"],
-                vec![to("bank", EdgeTo::Node(2))],
+                vec![to("bank", nested(2))],
             ),
             kind("http://ex/bank/{$.id}", false, &["name", "label"], vec![]),
         ]
@@ -967,6 +1211,7 @@ mod tests {
             asks: Vec::new(),
             apart: false,
             required: Vec::new(),
+            attached: None,
         };
         let mut out = Vec::new();
         block(
@@ -1129,6 +1374,35 @@ mod tests {
             let text = format!("{patterns:?}");
             assert_eq!(asked(patterns), (asks, apart), "{text}");
         }
+    }
+
+    /// Of what the lookups of a group ask about, what another of them binds does not
+    /// come from outside. Where each binds what the other asks about, one does: the one
+    /// that can.
+    #[test]
+    fn a_group_wants_only_what_it_cannot_bind() {
+        let wants = |patterns: &[Pattern], bindable: &[VarId]| {
+            let bindable = bindable.iter().copied().collect();
+            let group = Pattern::Optional(patterns.to_vec());
+            subjects_wanted_of(&group, &bindable).expect("a lookup")
+        };
+        let method = lookup(vec![triple(P, "method", N)]);
+        let limit = lookup(vec![triple(N, "limit", S)]);
+        let agent = lookup(vec![triple(N, "agent", P)]);
+        let of = |var| HashSet::from([var]);
+        assert_eq!(wants(&[limit.clone(), method.clone()], &[P, N]), of(P));
+        assert_eq!(wants(&[method.clone(), agent.clone()], &[P]), of(P));
+        assert_eq!(wants(&[method.clone(), agent], &[N]), of(N));
+        // One of its branches reads the method, and both bind the payee.
+        let of_payee = triple(P, "other", B);
+        let branches = vec![vec![of_payee.clone(), limit], vec![of_payee]];
+        assert_eq!(wants(&[Pattern::Union(branches), method], &[P]), of(P));
+        // Bound on some rows only, but by nothing outside.
+        let limit = lookup(vec![triple(N, "limit", S)]);
+        let some_rows = [Pattern::Optional(vec![triple(P, "other", N)]), limit];
+        assert_eq!(wants(&some_rows, &[P]), HashSet::new());
+        assert_eq!(wants(&some_rows, &[P, N]), of(N));
+        assert_eq!(subjects_wanted(&triple(P, "status", S)), None);
     }
 
     #[test]
@@ -1311,6 +1585,19 @@ mod tests {
             ),
             (
                 vec![Pattern::Optional(vec![status()]), name()],
+                Some(Missing::TooLate),
+            ),
+            // A MINUS stays behind the block, and what binds its `N` behind the MINUS.
+            (
+                vec![
+                    status(),
+                    Pattern::Minus(vec![triple(P, "other", B)]),
+                    name(),
+                ],
+                None,
+            ),
+            (
+                vec![status(), Pattern::Minus(vec![triple(B, "name", N)]), name()],
                 Some(Missing::TooLate),
             ),
             (

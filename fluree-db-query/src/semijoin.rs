@@ -15,6 +15,10 @@
 //! the outer row's bound variables and probe that smaller set. Cache a bounded
 //! number of these projections per execution. Expressions, compound patterns,
 //! and Poisoned keys retain seeded evaluation via [`any_solution`].
+//!
+//! **An inner solution that leaves a key unbound**, such as one from a UNION branch
+//! that does not name it, agrees with any value of it. Its key is kept as its bound
+//! variables alone, in a set per choice of those, and a row probes each set with them.
 
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
@@ -25,6 +29,7 @@ use crate::group_aggregate::{CompositeGroupKey, GroupKeyOwned};
 use crate::ir::Pattern;
 use crate::object_binding::{equality_norm, EqualityNorm};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
+use crate::planner::{must_bind_vars, BindTargets};
 use crate::seed::{BatchSeedOperator, EmptyOperator, SeedOperator};
 use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
@@ -78,6 +83,11 @@ pub struct SemijoinOperator {
     partial_keys_safe: bool,
     /// Key positions (not batch columns) -> projected, normalized inner keys.
     partial_key_sets: FxHashMap<Vec<usize>, FxHashSet<CompositeGroupKey>>,
+    /// Whether the inner body run alone can leave a key variable unbound.
+    has_open_keys: bool,
+    /// The keys of the inner solutions that do, as the key positions they bind -> the
+    /// normalized keys of just those.
+    open_key_sets: FxHashMap<Vec<usize>, FxHashSet<CompositeGroupKey>>,
     /// The current chunk's outer rows, which `key_set` was seeded for.
     buffered: VecDeque<Batch>,
     /// Query-budget bytes charged for `buffered`, released as it drains.
@@ -121,6 +131,11 @@ impl SemijoinOperator {
             && inner_patterns
                 .iter()
                 .all(|p| matches!(p, Pattern::Triple(_)));
+        let bound: FxHashSet<VarId> = inner_patterns
+            .iter()
+            .flat_map(|p| must_bind_vars(p, BindTargets::MayBeUnbound))
+            .collect();
+        let has_open_keys = key_vars.iter().any(|v| !bound.contains(v));
         Self {
             child,
             inner_patterns,
@@ -131,6 +146,8 @@ impl SemijoinOperator {
             key_set: FxHashSet::default(),
             partial_keys_safe,
             partial_key_sets: FxHashMap::default(),
+            has_open_keys,
+            open_key_sets: FxHashMap::default(),
             buffered: VecDeque::new(),
             buffered_bytes: 0,
             key_set_bytes: 0,
@@ -221,6 +238,18 @@ impl SemijoinOperator {
         ))
     }
 
+    /// Whether the row, which binds every key, agrees with an inner solution that
+    /// leaves some unbound.
+    fn agrees_with_open_key(&self, batch: &Batch, row_idx: usize) -> Result<bool> {
+        for (positions, keys) in &self.open_key_sets {
+            let cols: Vec<usize> = positions.iter().map(|&p| self.key_col_indices[p]).collect();
+            if keys.contains(&row_key(batch, row_idx, &cols, &self.norm)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Per-row keep flags: full or projected hash probes when sound, otherwise
     /// the existing correlated evaluation.
     async fn keep_mask(&mut self, ctx: &ExecutionContext<'_>, batch: &Batch) -> Result<Vec<bool>> {
@@ -231,7 +260,7 @@ impl SemijoinOperator {
         for row_idx in 0..batch.len() {
             let has_match = if self.all_keys_bound(batch, row_idx) {
                 let key = row_key(batch, row_idx, &self.key_col_indices, &self.norm)?;
-                self.key_set.contains(&key)
+                self.key_set.contains(&key) || self.agrees_with_open_key(batch, row_idx)?
             } else if let Some(found) =
                 self.partial_has_match(ctx, batch, row_idx, &mut positions)?
             {
@@ -393,6 +422,8 @@ impl SemijoinOperator {
             seed_keys = seed.as_ref().map_or(0, Batch::len),
             "semijoin build"
         );
+        // A seeded solution has the row's own value for each key.
+        let has_open_keys = self.has_open_keys && seed.is_none();
         #[allow(clippy::box_default)]
         let seed: BoxedOperator = match seed {
             Some(batch) => Box::new(BatchSeedOperator::from_batch(batch)),
@@ -430,6 +461,20 @@ impl SemijoinOperator {
                 ctx.checkpoint()?;
                 let previous_keys = self.key_set.len();
                 for row_idx in 0..batch.len() {
+                    if has_open_keys {
+                        let positions = bound_positions(&batch, row_idx, &inner_key_col_indices);
+                        if positions.len() < self.key_vars.len() {
+                            let cols: Vec<usize> = positions
+                                .iter()
+                                .map(|&p| inner_key_col_indices[p])
+                                .collect();
+                            let key = row_key(&batch, row_idx, &cols, &self.norm)?;
+                            if self.open_key_sets.entry(positions).or_default().insert(key) {
+                                ctx.record_alloc(key_entry_bytes(cols.len()));
+                            }
+                            continue;
+                        }
+                    }
                     let key = row_key(&batch, row_idx, &inner_key_col_indices, &self.norm)?;
                     self.key_set.insert(key);
                 }
@@ -452,6 +497,17 @@ impl SemijoinOperator {
 /// Query-budget estimate for a buffered outer batch.
 fn batch_bytes(batch: &Batch) -> usize {
     batch.len() * batch.schema().len() * crate::context::BINDING_EST_BYTES
+}
+
+/// The places in `cols` of the columns that one row has a value in.
+fn bound_positions(batch: &Batch, row_idx: usize, cols: &[usize]) -> Vec<usize> {
+    let has_value = |&at: &usize| {
+        !matches!(
+            batch.get_by_col(row_idx, cols[at]),
+            Binding::Unbound | Binding::Poisoned
+        )
+    };
+    (0..cols.len()).filter(has_value).collect()
 }
 
 /// Composite key over the columns `cols` of one row.
@@ -543,6 +599,7 @@ impl Operator for SemijoinOperator {
         self.child.close();
         self.key_set.clear();
         self.partial_key_sets.clear();
+        self.open_key_sets.clear();
         self.buffered.clear();
         self.buffered_bytes = 0;
         self.key_set_bytes = 0;

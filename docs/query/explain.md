@@ -373,6 +373,12 @@ fallback, and the exact index permutation (SPOT/POST/OPST/PSOT) a scan chooses.
 executed (a `fallback` that did not run means its fast path answered) and what
 each operator reported once it opened.
 
+**Attached API sources.** Over a graph with [an API source
+attached](../graph-sources/api.md#attaching-a-source-to-a-graph), the plan is the one
+for stored values, and `live` lists the properties that are read from each source
+instead. Explain Analyze shows the reads as `LookupOperator`, with the requests they
+make.
+
 ### Whole-graph distinct object counts
 
 For `SELECT (COUNT(DISTINCT ?o) AS ?n) WHERE { ?s ?p ?o }`, the indexed fast

@@ -1496,6 +1496,11 @@ pub struct PlanTreeOptionalBuilder {
     /// True when some inner FILTER could still evaluate `true` with an UNBOUND
     /// operand, which makes [`Self::inner_bindable_vars`] too narrow a gate.
     filters_tolerate_unbound: bool,
+    /// Variables that a row can leave without a value and match all the same, though
+    /// the inner patterns read them and bind none: those of a nested OPTIONAL, which
+    /// may match nothing, and of the links that a lookup tries
+    /// ([`AttachedTo::uncertain_links`](crate::lookup::AttachedTo)).
+    open_vars: HashSet<VarId>,
     /// Stats for nested query optimization
     stats: Option<Arc<StatsView>>,
     /// Planning context captured at planner-time for the per-row inner subplan.
@@ -1569,6 +1574,15 @@ impl PlanTreeOptionalBuilder {
             .flat_map(Pattern::produced_vars)
             .collect();
         let filters_tolerate_unbound = inner_patterns.iter().any(pattern_filters_tolerate_unbound);
+        let mut open_vars: HashSet<VarId> = HashSet::new();
+        crate::ir::walk::for_each_pattern_in(&inner_patterns, &mut |p| match p {
+            Pattern::Lookup(block) => {
+                open_vars.extend(block.uncertain_links().flat_map(Pattern::referenced_vars));
+            }
+            Pattern::Optional(_) => open_vars.extend(p.referenced_vars()),
+            _ => {}
+        });
+        open_vars.retain(|v| !inner_bindable_vars.contains(v));
 
         Self {
             inner_patterns,
@@ -1578,6 +1592,7 @@ impl PlanTreeOptionalBuilder {
             shared_var_indices,
             inner_bindable_vars,
             filters_tolerate_unbound,
+            open_vars,
             stats,
             planning,
         }
@@ -1787,6 +1802,7 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
             let mut unmatchable = false;
             for &c in &corr_cols {
                 let b = required_batch.get_by_col(row, c);
+                let is_open = || self.open_vars.contains(&req_schema[c]);
                 if matches!(b, Binding::Unbound) {
                     if self.filters_tolerate_unbound
                         || self.inner_bindable_vars.contains(&req_schema[c])
@@ -1797,10 +1813,10 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
                     // Read-only and unbound: no inner solution can supply it and
                     // the filter that reads it errors either way — the no-match
                     // row is the answer, exactly as before this fix.
-                    unmatchable = true;
+                    unmatchable |= !is_open();
                     continue;
                 }
-                unmatchable |= b.is_poisoned();
+                unmatchable |= b.is_poisoned() && !is_open();
             }
             if unbound_bindable {
                 row_keys.push(RowKey::PerRow);
@@ -2074,6 +2090,20 @@ fn inner_pattern_is_hash_join_safe(p: &Pattern) -> bool {
         // excluded at the `build_batch` gate (dataset presence check).
         Pattern::DefaultGraphSource { patterns } => {
             patterns.iter().all(inner_pattern_is_hash_join_safe)
+        }
+        // A read of an attached source is about the subjects its row binds, and one
+        // request at a time is what the per-row path would make of it. An OPTIONAL
+        // around one is taken along for the same reason.
+        Pattern::Lookup(block) => block.stored.as_ref().is_some_and(|stored| {
+            let mut patterns = stored.patterns.iter();
+            patterns.all(inner_pattern_is_hash_join_safe)
+        }),
+        Pattern::Optional(inner) => {
+            let mut reads_live = false;
+            crate::ir::walk::for_each_pattern_in(inner, &mut |p| {
+                reads_live |= matches!(p, Pattern::Lookup(_));
+            });
+            reads_live && inner.iter().all(inner_pattern_is_hash_join_safe)
         }
         _ => false,
     }
@@ -3059,7 +3089,12 @@ impl Operator for OptionalOperator {
                 column.shrink_to_fit();
             }
         }
-        let batch = Batch::new(self.combined_schema.clone(), output_columns)?;
+        // An OPTIONAL that runs first and binds nothing has rows without columns.
+        let batch = if self.combined_schema.is_empty() {
+            Batch::empty_schema_with_len(rows_added)
+        } else {
+            Batch::new(self.combined_schema.clone(), output_columns)?
+        };
         if should_debug {
             tracing::debug!(
                 rows_added,

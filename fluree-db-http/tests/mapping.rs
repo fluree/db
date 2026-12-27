@@ -521,6 +521,32 @@ fn a_link_leads_to_a_node_that_is_certain_to_be_in_the_answer() {
     }
 }
 
+/// The same from a node that is nested there: itself, and wherever else the answer
+/// describes such nodes. The thing is the first kind here, the nested node the second,
+/// then the part and its maker.
+#[test]
+fn a_nested_node_is_described_wherever_its_answer_describes_such_nodes() {
+    for (id, leads_to) in [
+        ("ex:maker/{$.id}", vec![1, 3]),
+        ("ex:thing/{id}/part/{$.id}", vec![1, 2]),
+        ("ex:shop/{$.id}", vec![1]),
+        // A request of its own describes another thing.
+        ("ex:thing/{$.id}", vec![1]),
+    ] {
+        let mapping = with_node(&format!(
+            r#""ex:link": {{"@from": "$.link", "@id": "{id}", "ex:a": "$.a"}},
+               "ex:part": {{
+                   "@from": "$.parts[*]", "@id": "ex:thing/{{id}}/part/{{$.no}}", "ex:size": "$.size",
+                   "ex:maker": {{"@from": "$.maker", "@id": "ex:maker/{{$.id}}", "ex:name": "$.name"}}
+               }}"#
+        ));
+        let mapping = ApiMapping::compile("test", &mapping).unwrap();
+        let mut edges = mapping.kinds()[0].edges.iter();
+        let edge = edges.find(|(predicate, _)| predicate == "http://ex.org/link");
+        assert_eq!(edge.map(|(_, to)| to.within()), Some(&*leads_to), "{id}");
+    }
+}
+
 /// The place and the kind of value are named, and the value is not.
 #[test]
 fn a_response_that_does_not_fit_says_where() {

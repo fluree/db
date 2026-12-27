@@ -362,6 +362,11 @@ path = "tests/it_api_graph_source.rs"
 required-features = ["http", "native"]
 
 [[test]]
+name = "it_api_attached"
+path = "tests/it_api_attached.rs"
+required-features = ["http", "native"]
+
+[[test]]
 name = "it_sql_graph_source"
 path = "tests/it_sql_graph_source.rs"
 required-features = ["sql", "native"]

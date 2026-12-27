@@ -48,6 +48,9 @@ pub struct LedgerConfig {
     pub query: Option<QueryDefaults>,
     /// Indexing defaults (`f:indexingDefaults`).
     pub indexing: Option<IndexingDefaults>,
+    /// Attached API sources (`f:liveDefaults`). No override control: a request
+    /// never chooses whether a value is live.
+    pub live: Option<LiveDefaults>,
     /// Per-graph config overrides (`f:graphOverrides`).
     pub graph_overrides: Vec<GraphConfig>,
 }
@@ -74,6 +77,8 @@ pub struct ResolvedConfig {
     pub full_text: Option<FullTextDefaults>,
     /// Effective retention policy.
     pub retention: Option<RetentionDefaults>,
+    /// The API sources attached to the graph.
+    pub live: Option<LiveDefaults>,
 }
 
 // ============================================================================
@@ -267,6 +272,52 @@ pub struct IndexingDefaults {
     /// `f:graphPlacement`. On `f:LedgerConfig`, the default for user named
     /// graphs; on `f:GraphConfig`, its target graph's own placement.
     pub graph_placement: Option<GraphPlacement>,
+}
+
+/// The API sources attached to a graph (`f:liveDefaults`).
+///
+/// What an attached source supplies is *live*: a query of the graph reads it from
+/// the API, and the value the graph stores for it is hidden.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveDefaults {
+    /// `f:liveEnabled`. `None` is on.
+    pub enabled: Option<bool>,
+    /// `f:liveSource`.
+    pub sources: Vec<LiveSource>,
+    /// What is wrong with the group. A graph whose group has a problem refuses
+    /// queries: one that read the stored values in place of live ones would not
+    /// say so.
+    pub problems: Vec<String>,
+}
+
+/// One attached source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSource {
+    /// `f:apiSource`: the graph source's id, as the config writes it.
+    pub source: String,
+    /// `f:keepStored`: properties it supplies that stay stored.
+    pub keep_stored: Vec<String>,
+}
+
+impl LiveDefaults {
+    /// Whether any source is attached and in use.
+    pub fn is_on(&self) -> bool {
+        self.enabled != Some(false) && !(self.sources.is_empty() && self.problems.is_empty())
+    }
+
+    /// These settings of one graph over the ledger-wide ones, field by field. A
+    /// list of sources replaces the ledger-wide list.
+    pub fn merge_over(&self, base: &Self) -> Self {
+        let (sources, problems) = match self.sources.is_empty() && self.problems.is_empty() {
+            true => (&base.sources, &base.problems),
+            false => (&self.sources, &self.problems),
+        };
+        Self {
+            enabled: self.enabled.or(base.enabled),
+            sources: sources.clone(),
+            problems: problems.clone(),
+        }
+    }
 }
 
 /// Where the indexer keeps a user named graph's rows (`f:graphPlacement`).
@@ -519,6 +570,13 @@ impl RetentionDefaults {
     }
 }
 
+impl LiveDefaults {
+    /// No field is set.
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && self.sources.is_empty() && self.problems.is_empty()
+    }
+}
+
 impl TransactDefaults {
     /// No field is set.
     pub fn is_empty(&self) -> bool {
@@ -558,6 +616,8 @@ pub struct GraphConfig {
     pub retention: Option<RetentionDefaults>,
     /// Indexing overrides for this graph.
     pub indexing: Option<IndexingDefaults>,
+    /// The API sources attached to this graph.
+    pub live: Option<LiveDefaults>,
 }
 
 // ============================================================================

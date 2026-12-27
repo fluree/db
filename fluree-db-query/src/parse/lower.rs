@@ -1761,7 +1761,7 @@ fn lower_nested_modifiers<E: IriEncoder>(
 }
 
 /// Lower a reverse map (`predicate IRI -> Option<nested level>`).
-fn lower_reverse_map<E: IriEncoder>(
+fn lower_selection_map<E: IriEncoder>(
     reverse: &std::collections::HashMap<String, Option<Box<UnresolvedNestedSelectSpec>>>,
     encoder: &E,
 ) -> Result<std::collections::HashMap<Sid, Option<Box<NestedSelectSpec>>>> {
@@ -1788,19 +1788,10 @@ fn lower_level<E: IriEncoder>(
         UnresolvedNestedSelectSpec::Wildcard {
             refinements,
             reverse,
-        } => {
-            let mut lowered_refinements = std::collections::HashMap::new();
-            for (iri, nested) in refinements {
-                let sid = encoder
-                    .encode_iri(iri)
-                    .ok_or_else(|| ParseError::UnknownNamespace(iri.clone()))?;
-                lowered_refinements.insert(sid, lower_level_boxed(nested, encoder)?);
-            }
-            Ok(NestedSelectSpec::Wildcard {
-                refinements: lowered_refinements,
-                reverse: lower_reverse_map(reverse, encoder)?,
-            })
-        }
+        } => Ok(NestedSelectSpec::Wildcard {
+            refinements: lower_selection_map(refinements, encoder)?,
+            reverse: lower_selection_map(reverse, encoder)?,
+        }),
         UnresolvedNestedSelectSpec::Explicit { forward, reverse } => {
             let lowered_forward = forward
                 .iter()
@@ -1808,14 +1799,14 @@ fn lower_level<E: IriEncoder>(
                 .collect::<Result<Vec<_>>>()?;
             Ok(NestedSelectSpec::Explicit {
                 forward: lowered_forward,
-                reverse: lower_reverse_map(reverse, encoder)?,
+                reverse: lower_selection_map(reverse, encoder)?,
             })
         }
     }
 }
 
-/// Lower a level into a `Box<NestedSelectSpec>` (the form used by sub-specs
-/// inside reverse maps and wildcard refinements).
+/// Lower a level into a `Box<NestedSelectSpec>` (the form used by
+/// sub-specs).
 fn lower_level_boxed<E: IriEncoder>(
     spec: &UnresolvedNestedSelectSpec,
     encoder: &E,

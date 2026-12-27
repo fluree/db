@@ -1445,8 +1445,7 @@ fn parse_selection_level(
 ) -> Result<UnresolvedNestedSelectSpec> {
     let mut wildcard = false;
     let mut forward: Vec<UnresolvedForwardItem> = Vec::new();
-    let mut refinements: std::collections::HashMap<String, Box<UnresolvedNestedSelectSpec>> =
-        std::collections::HashMap::new();
+    let mut refinements = std::collections::HashMap::new();
     let mut reverse: std::collections::HashMap<String, Option<Box<UnresolvedNestedSelectSpec>>> =
         std::collections::HashMap::new();
 
@@ -1582,11 +1581,15 @@ fn parse_selection_level(
         for item in forward {
             if let UnresolvedForwardItem::Property {
                 predicate,
-                sub_spec: Some(boxed),
+                sub_spec,
                 ..
             } = item
             {
-                refinements.insert(predicate, boxed);
+                // Named twice, the one with a selection stands.
+                let named = refinements.entry(predicate).or_default();
+                if sub_spec.is_some() {
+                    *named = sub_spec;
+                }
             }
         }
         Ok(UnresolvedNestedSelectSpec::Wildcard {

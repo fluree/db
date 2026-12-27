@@ -656,11 +656,8 @@ async fn stage_cypher(
                     // The branch-choosing probe sees what the caller's policy
                     // lets it see, as the autocommit path's does.
                     let probe = GraphDb::from_ledger_state(&state);
-                    let probe = if context.governance.has_any_policy_inputs() {
-                        fluree.wrap_policy(probe, &context.governance).await?
-                    } else {
-                        probe
-                    };
+                    let governance = Some(&context.governance);
+                    let probe = fluree.view_for_write(probe, governance).await?;
                     fluree
                         .resolve_conditional_cypher(&cw, probe, &context.ledger_id, &state.snapshot)
                         .await?

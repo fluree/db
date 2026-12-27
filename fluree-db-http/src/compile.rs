@@ -468,14 +468,16 @@ fn reference(iri: IriForm) -> EdgeTo {
     }
 }
 
-/// Mark the references to nodes of the same answer, as when a payee names one of
-/// its methods as the default. The kinds are those of one mapping, the root's
-/// first, already marked by [`mark_askable`].
+/// Mark the edges to nodes that the same answer describes, wherever it does. The kinds
+/// are those of one mapping, the root's first, already marked by [`mark_askable`].
 ///
-/// One made from the same inputs as the node's own IRI needs no word from the
-/// mapping: whoever asks about the node makes this very request. Of another, the
-/// mapping has to say it (`said`). Its node may be in another answer alone, and a
-/// query that looked for it here would miss it without a sign.
+/// A node that is nested in several places, as the banks of a payee and of its methods
+/// are, can be one node in all of them. So can one that is named by its IRI, as when a
+/// payee names one of its methods as the default. Such a reference needs no word from the
+/// mapping if it is made from the same inputs as the node's own IRI: whoever asks about
+/// the node makes this very request. Of another, the mapping has to say it (`said`). Its
+/// node may be in another answer alone, and a query that looked for it here would miss it
+/// without a sign.
 fn mark_within(kinds: &mut [NodeKind], said: &[SameAnswer]) -> Result<()> {
     let targets: Vec<(IriForm, bool)> = kinds
         .iter()
@@ -483,15 +485,18 @@ fn mark_within(kinds: &mut [NodeKind], said: &[SameAnswer]) -> Result<()> {
         .collect();
     for (from, kind) in kinds.iter_mut().enumerate() {
         for (predicate, to) in &mut kind.edges {
-            let EdgeTo::Reference { iri, within } = to else {
-                continue;
+            let (iri, nested, within) = match to {
+                EdgeTo::Node { place, within } => (&targets[*place].0, Some(*place), within),
+                EdgeTo::Reference { iri, within } => (&*iri, None, within),
             };
             let mut said = said.iter();
             let said = said.find(|said| said.from == from && said.predicate == *predicate);
             let places = targets.iter().enumerate();
             let here = places.filter(|(place, (kind, askable))| {
                 // Of the roots, an answer is read only for those asked about.
-                (said.is_some() && *place != 0 && iri.may_equal(kind))
+                let is_here = said.is_some() || (nested.is_some() && !askable);
+                nested == Some(*place)
+                    || (is_here && *place != 0 && iri.may_equal(kind))
                     || (*askable && has_inputs_of(iri, kind, *place == 0))
             });
             *within = here.map(|(place, _)| place).collect();
@@ -735,6 +740,7 @@ impl Compiler<'_> {
         let kind = self.kinds.len();
         self.kinds.push(NodeKind {
             iri: id.form(),
+            classes: map.subject_map.classes.clone(),
             predicates: Vec::new(),
             edges: Vec::new(),
             askable: false,
@@ -786,7 +792,10 @@ impl Compiler<'_> {
                 Property::List(object_map, field) => {
                     reference_form(object_map, field.convert.iris()).map(reference)
                 }
-                Property::Node => Some(EdgeTo::Node(self.kinds.len())),
+                Property::Node => Some(EdgeTo::Node {
+                    place: self.kinds.len(),
+                    within: Vec::new(),
+                }),
             };
             if value.get(SAME_ANSWER).is_some() {
                 self.same_answer.push(SameAnswer {

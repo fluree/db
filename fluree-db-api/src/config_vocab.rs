@@ -24,6 +24,7 @@ pub(crate) const GROUP_POINTERS: &[&str] = &[
     config_iris::SERVING_DEFAULTS,
     config_iris::QUERY_DEFAULTS,
     config_iris::INDEXING_DEFAULTS,
+    config_iris::LIVE_DEFAULTS,
     config_iris::DATA_MODEL,
 ];
 
@@ -41,6 +42,7 @@ pub(crate) const CONFIG_EDGES: &[&str] = &[
     config_iris::SERVING_DEFAULTS,
     config_iris::QUERY_DEFAULTS,
     config_iris::INDEXING_DEFAULTS,
+    config_iris::LIVE_DEFAULTS,
     config_iris::DATA_MODEL,
     config_iris::GRAPH_OVERRIDES,
     config_iris::OVERRIDE_CONTROL,
@@ -56,6 +58,7 @@ pub(crate) const CONFIG_EDGES: &[&str] = &[
     config_iris::ONTOLOGY_IMPORT_MAP,
     config_iris::GRAPH_REF_PROP,
     config_iris::FULL_TEXT_PROPERTY,
+    config_iris::LIVE_SOURCE,
 ];
 
 /// Config predicates the reader takes a single value of.
@@ -70,6 +73,7 @@ pub(crate) const SINGLE_VALUED: &[&str] = &[
     config_iris::SERVING_DEFAULTS,
     config_iris::QUERY_DEFAULTS,
     config_iris::INDEXING_DEFAULTS,
+    config_iris::LIVE_DEFAULTS,
     config_iris::DATA_MODEL,
     config_iris::DEFAULT_ALLOW,
     config_iris::POLICY_SOURCE,
@@ -108,6 +112,8 @@ pub(crate) const SINGLE_VALUED: &[&str] = &[
     config_iris::FULL_TEXT_TARGET,
     config_iris::NO_HISTORY,
     config_iris::TTL,
+    config_iris::LIVE_ENABLED,
+    config_iris::API_SOURCE,
 ];
 
 /// Config predicates the reader takes several values of.
@@ -115,6 +121,7 @@ pub(crate) const MULTI_VALUED: &[&str] = &[
     fluree_vocab::policy_iris::POLICY_CLASS,
     config_iris::REASONING_MODES,
     config_iris::ALLOWED_IDENTITIES,
+    config_iris::KEEP_STORED,
 ];
 
 /// The classes that make a subject a config node by being typed in the
@@ -279,6 +286,7 @@ mod tests {
             serving,
             query,
             indexing,
+            live,
             graph_overrides: _,
         } = config;
         vec![
@@ -292,6 +300,7 @@ mod tests {
             (config_iris::SERVING_DEFAULTS, serving.is_some()),
             (config_iris::QUERY_DEFAULTS, query.is_some()),
             (config_iris::INDEXING_DEFAULTS, indexing.is_some()),
+            (config_iris::LIVE_DEFAULTS, live.is_some()),
             (config_iris::DATA_MODEL, false),
         ]
     }
@@ -400,7 +409,10 @@ mod tests {
                 f:transactDefaults <urn:c:transact> ; f:fullTextDefaults <urn:c:ft> ;
                 f:servingDefaults <urn:c:serving> ; f:queryDefaults <urn:c:query> ;
                 f:retentionDefaults <urn:c:ret> ; f:indexingDefaults <urn:c:indexing> ;
+                f:liveDefaults <urn:c:live> ;
                 f:dataModel <urn:c:dm> ; f:graphOverrides <urn:c:g1> .
+              <urn:c:live> f:liveEnabled true ; f:liveSource <urn:c:api> .
+              <urn:c:api> f:apiSource <payee-api:main> ; f:keepStored ex:since .
               <urn:c:policy> f:defaultAllow false ; f:policySource <urn:c:ref> ;
                 f:policyClass ex:Reader ; f:overrideControl <urn:c:oc> .
               <urn:c:oc> f:controlMode f:IdentityRestricted ; f:allowedIdentities <did:key:z6Mk> .

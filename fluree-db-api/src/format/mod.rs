@@ -52,7 +52,7 @@ mod hydration;
 pub mod iri;
 mod json_write;
 mod jsonld;
-mod materialize;
+pub(crate) mod materialize;
 pub mod ndjson_stream;
 mod service_description;
 pub(crate) mod sparql;

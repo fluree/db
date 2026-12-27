@@ -220,6 +220,75 @@ async fn negation_written_before_its_binder_sees_the_whole_group() {
     }
 }
 
+/// A MINUS takes away from what is written before it. A pattern written after it can
+/// bind one of its variables, and must not do so first, however cheap it is to start
+/// with: `?org` would then keep a row that is taken away, or `?z` take away a row that
+/// is kept.
+#[tokio::test]
+async fn minus_is_not_applied_after_a_later_binder_of_its_variables() {
+    use fluree_db_api::{QueryInput, ReindexOptions};
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "minus-before-binder:main";
+    seed_minus_regression_people(&fluree, ledger_id).await;
+    let unemployed = [1, 2, 4, 5, 7, 8, 10, 11];
+    let times = |n: usize| -> Vec<usize> { [&unemployed[..]].repeat(n).concat() };
+    let everyone: Vec<usize> = (0..12).flat_map(|i| [i; 3]).collect();
+    for indexed in [false, true] {
+        if indexed {
+            fluree
+                .reindex(ledger_id, ReindexOptions::default())
+                .await
+                .unwrap();
+        }
+        let view = fluree.db(ledger_id).await.unwrap();
+        for before in [
+            "?p a ex:Person",
+            "?p a ex:Person OPTIONAL { ?p ex:tag ?t }",
+            "?p a ex:Person OPTIONAL { ?p ex:nothing ?org }",
+        ] {
+            let minus = format!("{before} MINUS {{ ?p ex:worksFor ?org }}");
+            for (later, each) in [
+                ("ex:p0 ex:worksFor ?org", 2),
+                ("?q ex:tag 0 ; ex:worksFor ?org", 2),
+                ("?q ex:worksFor ?org", 8),
+                ("VALUES ?org { ex:org1 ex:org3 ex:org4 }", 3),
+                ("BIND(ex:org3 AS ?org)", 1),
+                ("OPTIONAL { ex:p0 ex:worksFor ?org }", 2),
+                ("{ ex:p0 ex:worksFor ?org } UNION { ex:p3 ex:tag ?org }", 3),
+                ("{ SELECT ?org WHERE { ex:p0 ex:worksFor ?org } }", 2),
+                ("OPTIONAL { ex:p0 ex:none ?x } ex:p0 ex:worksFor ?org", 2),
+            ] {
+                let body = format!("{minus} {later}");
+                // What SPARQL 1.1 has no BIND for: a target that is in scope.
+                if later.starts_with("BIND") && before.contains("?org") {
+                    continue;
+                }
+                assert_negation_subjects(&fluree, &view, &body, &times(each)).await;
+            }
+            // Nothing is shared with a row that `?z` is not in yet.
+            let body = format!("{before} MINUS {{ ?z ex:worksFor ex:org1 }} ?z ex:tag 3");
+            assert_negation_subjects(&fluree, &view, &body, &everyone).await;
+        }
+
+        let q = json!({
+            "@context": ctx_ex(),
+            "select": "?p",
+            "where": [
+                {"@id": "?p", "@type": "ex:Person"},
+                ["minus", {"@id": "?p", "ex:worksFor": "?org"}],
+                {"@id": "ex:p0", "ex:worksFor": "?org"}
+            ]
+        });
+        let rows = fluree.query(&view, QueryInput::JsonLd(&q)).await.unwrap();
+        let expected: Vec<_> = times(2).iter().map(|i| format!("ex:p{i}")).collect();
+        assert_eq!(
+            normalize_rows(&rows.to_jsonld(&view.snapshot).unwrap()),
+            normalize_rows(&json!(expected)),
+            "indexed: {indexed}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn minus_at_historical_time_after_reindex() {
     use fluree_db_api::ReindexOptions;
@@ -980,6 +1049,156 @@ SELECT ?p ?org WHERE {
         sparql_rows(&fluree, &ledger, q_exists).await,
         normalize_rows(&json!([["ex:alice", null]]))
     );
+}
+
+/// An EXISTS tests its body with the values of the row in place. The body is run once
+/// for all rows where that gives the same, which an OPTIONAL, a UNION branch or a VALUES
+/// that leaves one of the row's variables unbound used to break: it was taken as a value
+/// that no row has. Each body is asked of every row in each way there is to evaluate it.
+#[tokio::test]
+async fn exists_has_the_values_of_the_row_wherever_its_body_reads_them() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "negation:exists-row-values";
+    let mut ledger = seed_knows_works_for(&fluree, ledger_id).await;
+    let all = ["ex:alice", "ex:carol", "ex:dave"];
+    let cases: [(&str, &[&str]); 8] = [
+        // An OPTIONAL takes no row away, ...
+        ("OPTIONAL { ?f ex:worksFor ?o }", &all),
+        ("?p ex:knows ?x OPTIONAL { ?f ex:worksFor ex:acme }", &all),
+        ("OPTIONAL { ?f ex:worksFor ?o } ?p ex:knows ?f", &all),
+        // ... and what reads its variables does.
+        (
+            "?p ex:knows ?x OPTIONAL { ?f ex:worksFor ?o } FILTER(!BOUND(?o))",
+            &["ex:dave"],
+        ),
+        // Each branch says something of another variable of the row, or of none.
+        (
+            "{ ?p ex:worksFor ?o } UNION { ?f ex:worksFor ex:acme }",
+            &["ex:alice", "ex:carol"],
+        ),
+        (
+            "{ ?p ex:worksFor ?o } UNION { ?x ex:worksFor ex:globex }",
+            &all,
+        ),
+        ("?p ex:knows ?x VALUES ?f { UNDEF ex:nobody }", &all),
+        // The filter reads a variable that the first branch does not bind.
+        (
+            "{ ?x ex:worksFor ex:acme } UNION { ex:dave ex:knows ?f } FILTER(?f != ex:erin)",
+            &["ex:alice", "ex:carol"],
+        ),
+    ];
+    for state in ["novelty", "indexed"] {
+        if state == "indexed" {
+            let options = fluree_db_api::ReindexOptions::default();
+            fluree.reindex(ledger_id, options).await.expect("reindex");
+            ledger = fluree.ledger(ledger_id).await.expect("load ledger");
+        }
+        for (body, found) in cases {
+            let rows = |subjects: Vec<&str>| {
+                let rows = subjects.into_iter().map(|p| json!([p])).collect();
+                normalize_rows(&serde_json::Value::Array(rows))
+            };
+            let others = all.into_iter().filter(|p| !found.contains(p)).collect();
+            for (filter, expected) in [
+                (format!("FILTER EXISTS {{ {body} }}"), rows(found.to_vec())),
+                (format!("FILTER NOT EXISTS {{ {body} }}"), rows(others)),
+                (
+                    format!("FILTER(EXISTS {{ {body} }} || ?p = ex:nobody)"),
+                    rows(found.to_vec()),
+                ),
+            ] {
+                let query = |select: &str| {
+                    format!(
+                        "PREFIX ex: <http://example.com/>\n\
+                         SELECT {select} WHERE {{ ?p ex:knows ?f {filter} }}"
+                    )
+                };
+                let q = query("?p");
+                let rows = sparql_rows(&fluree, &ledger, &q).await;
+                assert_eq!(rows, expected, "{state}: {q}");
+                let q = query("(COUNT(*) AS ?n)");
+                let count = sparql_rows(&fluree, &ledger, &q).await;
+                let expected = normalize_rows(&json!([[expected.len()]]));
+                assert_eq!(count, expected, "{state}: {q}");
+            }
+        }
+    }
+}
+
+/// Of those bodies, only one that needs a value of the row runs once for every row.
+#[tokio::test]
+async fn an_exists_body_is_run_once_where_that_answers_for_every_row() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "negation:exists-run-once";
+    seed_knows_works_for(&fluree, ledger_id).await;
+    let db = fluree.db(ledger_id).await.expect("view");
+    for (body, operator) in [
+        (
+            "?p ex:knows ?x OPTIONAL { ?f ex:worksFor ex:acme }",
+            "SemijoinOperator",
+        ),
+        (
+            "{ ?p ex:worksFor ?o } UNION { ?f ex:worksFor ex:acme }",
+            "SemijoinOperator",
+        ),
+        (
+            "?p ex:knows ?x OPTIONAL { ?x ex:worksFor ?o } FILTER(BOUND(?o))",
+            "SemijoinOperator",
+        ),
+        (
+            "?p ex:knows ?x OPTIONAL { ?f ex:worksFor ?o } FILTER(BOUND(?o))",
+            "ExistsOperator",
+        ),
+    ] {
+        let query = format!(
+            "PREFIX ex: <http://example.com/> \
+             SELECT ?p WHERE {{ ?p ex:knows ?f FILTER EXISTS {{ {body} }} }}"
+        );
+        let plan = fluree.explain_analyze(&db, query.as_str(), Default::default());
+        let plan = plan
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+            .to_string();
+        for other in ["SemijoinOperator", "ExistsOperator"] {
+            assert_eq!(plan.contains(other), other == operator, "{query}: {plan}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn jsonld_exists_has_the_values_of_the_row_wherever_its_body_reads_them() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_knows_works_for(&fluree, "negation:exists-row-values-jsonld").await;
+    let knows = json!({"@id": "?p", "ex:knows": "?x"});
+    let works = json!({"@id": "?f", "ex:worksFor": "?o"});
+    let at_acme = json!({"@id": "?f", "ex:worksFor": {"@id": "ex:acme"}});
+    let employed = json!({"@id": "?p", "ex:worksFor": "?o"});
+    for (body, found) in [
+        (
+            json!([knows, ["optional", at_acme]]),
+            json!([["ex:alice"], ["ex:carol"], ["ex:dave"]]),
+        ),
+        (
+            json!([knows, ["optional", works], ["filter", "(not (bound ?o))"]]),
+            json!([["ex:dave"]]),
+        ),
+        (
+            json!([["union", employed, at_acme]]),
+            json!([["ex:alice"], ["ex:carol"]]),
+        ),
+    ] {
+        let mut exists = vec![json!("exists")];
+        exists.extend(body.as_array().unwrap().iter().cloned());
+        let q = json!({
+            "@context": ctx_ex(),
+            "select": ["?p"],
+            "where": [{"@id": "?p", "ex:knows": "?f"}, exists]
+        });
+        let rows = support::query_jsonld(&fluree, &ledger, &q).await;
+        let rows = rows.unwrap_or_else(|e| panic!("{q}: {e}"));
+        let rows = rows.to_jsonld(&ledger.snapshot).unwrap();
+        assert_eq!(normalize_rows(&rows), normalize_rows(&found), "{q}");
+    }
 }
 
 #[tokio::test]

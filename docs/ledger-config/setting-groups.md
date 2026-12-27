@@ -18,6 +18,7 @@ When no config graph is present (or a setting group is absent), the system defau
 | Retention | No property lifetimes — values expire only by their own or their transaction's TTL |
 | Query defaults | The default graph holds only its own triples (no union default graph) |
 | Indexing defaults | Named graphs placed automatically |
+| Live defaults | No API source attached: every value is a stored one |
 | Override control | None named: requests may override reasoning and datalog settings; configured policy holds and SHACL `reject` cannot be softened ([details](override-control.md#when-a-group-names-no-override-control)) |
 
 An unconfigured ledger applies no validation and no reasoning. Policy is the one group where "unconfigured" is not the same as "open", because policy enforcement is switched on by the ledger's configuration *or* by the request:
@@ -534,6 +535,49 @@ GRAPH <urn:fluree:mydb:main#config> {
 
 Every other named graph is placed automatically; `urn:example:catalog`, a
 graph mostly queried on its own, keeps its own trees.
+
+---
+
+## Live defaults
+
+**Group predicate**: `f:liveDefaults`
+
+Attaches [API sources](../graph-sources/api.md) to a graph. Queries of the graph then
+read what they supply as properties of the graph itself, with no `GRAPH` block. See
+[Attaching a source to a graph](../graph-sources/api.md#attaching-a-source-to-a-graph)
+for what is live and how it is read.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `f:liveSource` | node or list | (none) | A source to attach |
+| `f:liveEnabled` | boolean | `true` | `false` attaches none of them, and shows the stored values |
+
+Each `f:liveSource` has:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `f:apiSource` | IRI | The graph source, by the name it was registered under: `<payee-api:main>` |
+| `f:keepStored` | IRI or list | Properties the source supplies, whose stored values are shown all the same |
+
+On `f:LedgerConfig`, they are attached to the default graph and to every named graph.
+A `f:GraphConfig` that has `f:liveSource` replaces the list for its graph, and one
+with `f:liveEnabled` turns that graph's on or off. Override control does not apply: a
+request cannot choose where a value comes from.
+
+### Example: one graph of a ledger
+
+```trig
+@prefix f: <https://ns.flur.ee/db#> .
+
+GRAPH <urn:fluree:mydb:main#config> {
+  <urn:fluree:mydb:main:config:ledger> a f:LedgerConfig ;
+    f:graphOverrides [
+      a f:GraphConfig ;
+      f:targetGraph <urn:example:payees> ;
+      f:liveDefaults [ f:liveSource [ f:apiSource <payee-api:main> ] ]
+    ] .
+}
+```
 
 ---
 

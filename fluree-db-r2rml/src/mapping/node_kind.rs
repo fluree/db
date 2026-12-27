@@ -13,6 +13,8 @@ use super::term_map::IriEscape;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeKind {
     pub iri: IriForm,
+    /// The classes it is given.
+    pub classes: Vec<String>,
     /// The predicates it can have triples of, `rdf:type` included.
     pub predicates: Vec<String>,
     /// What its properties point at, by predicate. One whose value is a literal
@@ -23,18 +25,23 @@ pub struct NodeKind {
     pub askable: bool,
 }
 
-/// What a property points at.
+/// What a property points at. `within` are the kinds, by place, that this answer says
+/// all there is of if the node is one of theirs. What answers about other subjects say
+/// of the node does not count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EdgeTo {
-    /// The kind at this place, in the same answer.
-    Node(usize),
+    /// The kind at this place, in the same answer. It is one of `within`.
+    Node { place: usize, within: Vec<usize> },
     /// A node by its IRI alone.
-    Reference {
-        iri: IriForm,
-        /// The kinds, by place, that this answer says all there is of if the node
-        /// is one of theirs.
-        within: Vec<usize>,
-    },
+    Reference { iri: IriForm, within: Vec<usize> },
+}
+
+impl EdgeTo {
+    pub fn within(&self) -> &[usize] {
+        match self {
+            Self::Node { within, .. } | Self::Reference { within, .. } => within,
+        }
+    }
 }
 
 /// Which IRIs a map makes.

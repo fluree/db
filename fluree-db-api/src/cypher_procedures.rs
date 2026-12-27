@@ -640,7 +640,8 @@ fn schema_names(
 pub(crate) fn class_denied(enforcer: &QueryPolicyEnforcer, class_sid: &Sid) -> bool {
     let view = enforcer.policy().wrapper().view();
     view.restrictions.iter().any(|r| {
-        r.class_policy
+        // One on a property of the class says nothing of the class.
+        r.target_mode == fluree_db_policy::TargetMode::OnClass
             && r.for_classes.contains(class_sid)
             && matches!(r.value, fluree_db_policy::PolicyValue::Deny)
             && matches!(

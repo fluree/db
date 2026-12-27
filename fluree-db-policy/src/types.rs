@@ -362,10 +362,49 @@ pub struct FlakePolicyEntry {
     pub class_check_needed: bool,
 }
 
+/// Values a view leaves out whatever its policy says: those of `property` on the
+/// members of `classes`, which something else supplies in their place.
+#[derive(Debug, Clone)]
+pub struct HiddenValues {
+    /// Names what supplies them, in a tracked query's tally.
+    pub id: String,
+    pub property: Sid,
+    pub classes: HashSet<Sid>,
+}
+
 impl PolicySet {
     /// Create an empty policy set
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// This set, also hiding `hidden`.
+    fn hiding(mut self, hidden: Vec<HiddenValues>) -> Self {
+        for values in hidden {
+            let entry = PropertyPolicyEntry {
+                idx: self.restrictions.len(),
+                class_check_needed: true,
+            };
+            self.by_property
+                .entry(values.property.clone())
+                .or_default()
+                .push(entry);
+            self.restrictions.push(PolicyRestriction {
+                id: values.id,
+                target_mode: TargetMode::OnProperty,
+                targets: HashSet::from([values.property]),
+                action: PolicyAction::View,
+                verbs: None,
+                value: PolicyValue::Deny,
+                // A required rule puts the others out of force: not this one.
+                required: true,
+                message: None,
+                class_policy: true,
+                for_classes: values.classes,
+                class_check_needed: false,
+            });
+        }
+        self
     }
 
     /// This set with every term `term` gives a replacement for: in each
@@ -664,6 +703,19 @@ impl PolicyWrapper {
                 policy_values: self.inner.policy_values.clone(),
             }),
         })
+    }
+
+    /// This wrapper, with a view that also hides `hidden`. One that bypasses
+    /// policies then bypasses all but that.
+    pub fn hiding(&self, hidden: Vec<HiddenValues>) -> Self {
+        let inner = &self.inner;
+        Self::new(
+            inner.view.clone().hiding(hidden),
+            inner.modify.clone(),
+            false,
+            inner.root || inner.default_allow,
+            inner.policy_values.clone(),
+        )
     }
 
     /// Create a root policy wrapper (bypasses all policies)

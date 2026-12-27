@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use fluree_db_core::{ContentKind, LedgerId, MemoryCharge, QueryCancellation};
+use fluree_db_core::{ContentKind, GraphId, LedgerId, MemoryCharge, QueryCancellation};
 use fluree_db_http::{
     check_together, Answer, ApiClient, ApiGsConfig, ApiMapping, ConnectionError, Guard,
     HttpSourceError, InputSource, Json, Limits, RequestIdentity, Shape, ShapeValue, StoredMapping,
@@ -27,8 +27,8 @@ use fluree_db_iceberg::ConfigValue;
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 use fluree_db_query::context::checkpoint_handle;
 use fluree_db_query::error::{QueryError, Result as QueryResult};
-use fluree_db_query::lookup::{LookupDescription, LookupRefused, LookupRequest};
-use fluree_db_query::r2rml::{LookupAnswer, LookupRead};
+use fluree_db_query::lookup::{Attached, LookupDescription, LookupRefused, LookupRequest};
+use fluree_db_query::r2rml::{LookupAnswer, LookupRead, R2rmlTableProvider};
 use fluree_db_r2rml::mapping::{CompiledR2rmlMapping, EdgeTo, IriForm, NodeKind};
 use futures::StreamExt;
 use tracing::info;
@@ -279,23 +279,65 @@ impl ApiMappings {
     }
 
     /// The kinds of node that the answers of all of them hold.
-    fn kinds(&self) -> Vec<NodeKind> {
+    pub(crate) fn kinds(&self) -> Vec<NodeKind> {
         let mut kinds: Vec<NodeKind> = Vec::new();
         for mapping in &self.each {
             let before = kinds.len();
             kinds.extend(mapping.kinds().iter().cloned().map(|mut kind| {
                 for (_, to) in &mut kind.edges {
-                    match to {
-                        EdgeTo::Node(place) => *place += before,
-                        EdgeTo::Reference { within, .. } => {
-                            within.iter_mut().for_each(|place| *place += before);
+                    let within = match to {
+                        EdgeTo::Node { place, within } => {
+                            *place += before;
+                            within
                         }
-                    }
+                        EdgeTo::Reference { within, .. } => within,
+                    };
+                    within.iter_mut().for_each(|place| *place += before);
                 }
                 kind
             }));
         }
         kinds
+    }
+}
+
+impl ApiMappings {
+    /// The records that the source is asked about, by their place in [`Self::kinds`],
+    /// each with the classes that tell them in a graph: that of the mapping's
+    /// `subject`, which says whom it can be asked about, or where that names none,
+    /// those of its node. An error for a mapping whose records no class tells.
+    pub(crate) fn records(&self) -> std::result::Result<Vec<(usize, Vec<String>)>, String> {
+        let mut records = Vec::with_capacity(self.each.len());
+        let mut place = 0;
+        for mapping in &self.each {
+            let node = &mapping.kinds()[0];
+            let refuse = |why: String| Err(format!("mapping `{}` {why}", mapping.name()));
+            let classes =
+                match mapping.subject() {
+                    SubjectRule::Shape(shape) => {
+                        if let Some(predicate) = shape.takes_one_value() {
+                            return refuse(format!(
+                            "asks in its `subject` for one value of <{predicate}>. A property is \
+                             live for all of a class, and the others would lose their stored \
+                             values. Give those it can be asked about a class of their own"
+                        ));
+                        }
+                        match &*shape.types {
+                            [] => node.classes.clone(),
+                            [class] => vec![class.clone()],
+                            _ => return refuse(
+                                "names several classes in its `subject`. Name the one that only \
+                                 those it can be asked about have"
+                                    .into(),
+                            ),
+                        }
+                    }
+                    SubjectRule::Any => node.classes.clone(),
+                };
+            records.push((place, classes));
+            place += mapping.kinds().len();
+        }
+        Ok(records)
     }
 }
 
@@ -447,22 +489,92 @@ pub(crate) struct SourceCaller {
     /// The source's ledger under the caller's policy, where the source is read
     /// under the same.
     ledger: Option<Arc<GraphDb>>,
+    /// The ledger that the source is attached to a graph of, the same way.
+    attached: Option<Arc<GraphDb>>,
     /// By the name that a placeholder writes, `session.` included.
     session: Values,
 }
 
-impl SourceCaller {
-    pub(crate) fn new(view: &GraphDb, given: Option<&Arc<crate::query::SessionValues>>) -> Self {
+/// Who each source of a query is read for, as its views say.
+#[derive(Default)]
+pub(crate) struct Callers<'v> {
+    named: HashMap<&'v str, &'v GraphDb>,
+    attached: HashMap<&'v str, Arc<GraphDb>>,
+}
+
+impl<'v> Callers<'v> {
+    /// The query names the source `id`, and reads it as `view`.
+    pub(crate) fn named(&mut self, id: &'v str, view: &'v GraphDb) -> QueryResult<()> {
+        match self.named.insert(id, view) {
+            Some(prior) => alike(id, prior, view),
+            None => Ok(()),
+        }
+    }
+
+    /// The query reads a graph with these sources attached.
+    pub(crate) fn attached(&mut self, attached: Option<&'v Arc<Attached>>) -> QueryResult<()> {
+        let Some(attached) = attached else {
+            return Ok(());
+        };
+        let Some(reader) = attached.reader.clone() else {
+            return Ok(());
+        };
+        let reader = reader.downcast::<GraphDb>().map_err(|_| {
+            QueryError::Internal("the reader of a graph with sources attached is no view".into())
+        })?;
+        let asked = attached.sources.iter();
+        for source in asked.filter(|source| source.refuses.is_none()) {
+            let prior = self
+                .attached
+                .insert(&source.graph_source_id, Arc::clone(&reader));
+            if let Some(prior) = prior {
+                alike(&source.graph_source_id, &prior, &reader)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tell(
+        self,
+        provider: &dyn R2rmlTableProvider,
+        given: Option<&Arc<crate::query::SessionValues>>,
+    ) {
+        if self.named.is_empty() && self.attached.is_empty() {
+            return;
+        }
         let mut session = Values::default();
         for (name, value) in given.iter().flat_map(|given| &given.0) {
             session.insert(format!("session.{name}"), value);
         }
-        Self {
-            governance: view.governance().cloned(),
-            ledger: view.rules_view.clone(),
-            session,
+        let ids: HashSet<&str> = self
+            .named
+            .keys()
+            .chain(self.attached.keys())
+            .copied()
+            .collect();
+        for id in ids {
+            let view = self.named.get(id);
+            let caller = SourceCaller {
+                governance: view.and_then(|view| view.governance().cloned()),
+                ledger: view.and_then(|view| view.rules_view.clone()),
+                attached: self.attached.get(id).cloned(),
+                session: session.clone(),
+            };
+            provider.set_caller(id, Arc::new(caller));
         }
     }
+}
+
+/// Refuse a source read as two views that do not agree on who may see what: which
+/// of them would decide the subjects that may be looked up?
+fn alike(id: &str, one: &GraphDb, other: &GraphDb) -> QueryResult<()> {
+    let digest = |view: &GraphDb| view.governance().map(ViewGovernance::digest);
+    if digest(one) != digest(other) {
+        return Err(QueryError::InvalidQuery(format!(
+            "graph source '{id}' is read under two different policies in one query"
+        )));
+    }
+    Ok(())
 }
 
 /// What one query asked API sources, and was told.
@@ -471,8 +583,8 @@ pub(crate) struct ApiSession {
     callers: Mutex<HashMap<String, Arc<SourceCaller>>>,
     /// The ledger each source checks subjects in, as this query's caller sees
     /// it. One view for the query, so a subject is not allowed in one block
-    /// and refused in another.
-    views: tokio::sync::Mutex<HashMap<String, GraphDb>>,
+    /// and refused in another. By source, and the graph it is attached to.
+    views: tokio::sync::Mutex<HashMap<(String, Option<GraphId>), GraphDb>>,
     /// By source and request.
     answers: Mutex<HashMap<(String, RequestIdentity), OneAnswer>>,
     /// By source.
@@ -680,6 +792,7 @@ impl ApiSource {
         &self,
         fluree: &Fluree,
         session: &ApiSession,
+        graph: Option<GraphId>,
         reads: Vec<LookupRead>,
         memory: &QueryCancellation,
     ) -> QueryResult<Vec<LookupAnswer>> {
@@ -698,7 +811,7 @@ impl ApiSource {
             subjects.collect::<HashSet<_>>().len()
         };
         let made = subjects_of(&candidates);
-        let allowed = self.allowed(fluree, session, candidates).await?;
+        let allowed = self.allowed(fluree, session, graph, candidates).await?;
         // A lookup that comes back empty looks the same as an API with no answer.
         // An IRI no mapping makes is `not_made`; one that does not match a
         // mapping's `subject` is `not_allowed`.
@@ -727,7 +840,7 @@ impl ApiSource {
             heard.push(one);
         }
         let met: HashSet<&String> = heard.iter().flat_map(|one| &one.met).collect();
-        let hidden = self.hidden(fluree, session, met).await?;
+        let hidden = self.hidden(fluree, session, graph, met).await?;
         for one in &mut heard {
             if !one.met.is_disjoint(&hidden) {
                 self.read(one, &hidden)?;
@@ -775,6 +888,7 @@ impl ApiSource {
         &self,
         fluree: &Fluree,
         session: &ApiSession,
+        graph: Option<GraphId>,
         nodes: HashSet<&String>,
     ) -> QueryResult<HashSet<String>> {
         let mut hidden = HashSet::new();
@@ -792,7 +906,9 @@ impl ApiSource {
             if nodes.is_empty() {
                 continue;
             }
-            let matching = self.matching(fluree, session, shape, &[], &nodes).await?;
+            let matching = self
+                .matching(fluree, session, graph, shape, &[], &nodes)
+                .await?;
             let matching: HashSet<usize> = matching.into_iter().map(|(place, _)| place).collect();
             let missing = nodes
                 .iter()
@@ -856,6 +972,7 @@ impl ApiSource {
         &self,
         fluree: &Fluree,
         session: &ApiSession,
+        graph: Option<GraphId>,
         candidates: Vec<Candidate<'a>>,
     ) -> QueryResult<Vec<Candidate<'a>>> {
         let mut allowed = Vec::with_capacity(candidates.len());
@@ -877,7 +994,7 @@ impl ApiSource {
             let subjects: Vec<&str> = candidates.iter().map(|c| &*c.subject).collect();
             let inputs = rule.inputs();
             for (place, found) in self
-                .matching(fluree, session, shape, &inputs, &subjects)
+                .matching(fluree, session, graph, shape, &inputs, &subjects)
                 .await?
             {
                 let Some(candidate) = candidates.get(place) else {
@@ -906,11 +1023,12 @@ impl ApiSource {
         &self,
         fluree: &Fluree,
         session: &ApiSession,
+        graph: Option<GraphId>,
         shape: &Shape,
         inputs: &[&str],
         subjects: &[&str],
     ) -> QueryResult<Vec<(usize, Vec<String>)>> {
-        let view = self.subject_view(fluree, session).await?;
+        let view = self.subject_view(fluree, session, graph).await?;
         let rows: Vec<serde_json::Value> = subjects
             .iter()
             .enumerate()
@@ -959,12 +1077,22 @@ impl ApiSource {
             .collect()
     }
 
-    /// The head of the source's ledger under the caller's own policy. Refused
-    /// when the query's caller was never given: the check would otherwise see
-    /// what the caller cannot.
-    async fn subject_view(&self, fluree: &Fluree, session: &ApiSession) -> QueryResult<GraphDb> {
+    /// The graph that the source's subjects are checked in, under the caller's own
+    /// policy: the head of its ledger, or the `graph` it is attached to, as the
+    /// query reads it. Refused when the query's caller was never given: the check
+    /// would otherwise see what the caller cannot.
+    ///
+    /// It holds what is stored, also of a property that is live: a subject has to be
+    /// known before anything is asked about it.
+    async fn subject_view(
+        &self,
+        fluree: &Fluree,
+        session: &ApiSession,
+        graph: Option<GraphId>,
+    ) -> QueryResult<GraphDb> {
+        let key = (self.id.clone(), graph);
         let mut views = session.views.lock().await;
-        if let Some(view) = views.get(&self.id) {
+        if let Some(view) = views.get(&key) {
             return Ok(view.clone());
         }
         let refuse = |why: String| {
@@ -975,10 +1103,19 @@ impl ApiSource {
         };
         let caller = lock(&session.callers).get(&self.id).cloned();
         let caller = caller.ok_or_else(|| refuse("the query names no caller".into()))?;
-        // Checked and read already, for its policy.
-        if let Some(view) = &caller.ledger {
-            views.insert(self.id.clone(), GraphDb::clone(view));
-            return Ok(GraphDb::clone(view));
+        let read = match graph {
+            Some(graph) => {
+                let ledger = caller.attached.as_ref();
+                let ledger = ledger.ok_or_else(|| refuse("no graph has it attached".into()))?;
+                let view = Box::pin(fluree.ledger_graph_view(ledger, graph)).await;
+                Some(view.map_err(|e| refuse(e.to_string()))?)
+            }
+            // Checked and read already, for its policy.
+            None => caller.ledger.as_deref().cloned(),
+        };
+        if let Some(view) = read {
+            views.insert(key, view.clone());
+            return Ok(view);
         }
         let ledger = self
             .config
@@ -1007,7 +1144,7 @@ impl ApiSource {
             })?;
         }
         let governed = async {
-            let view = fluree.db(&id).await?;
+            let view = fluree.db(&id).await?.reading_stored();
             match &caller.governance {
                 Some(governance) => fluree.wrap_policy_as(view, governance).await,
                 None => fluree.wrap_policy_defaults(view).await,
@@ -1017,7 +1154,7 @@ impl ApiSource {
             ApiError::Query(e) => e,
             e => refuse(e.to_string()),
         })?;
-        views.insert(self.id.clone(), view.clone());
+        views.insert(key, view.clone());
         Ok(view)
     }
 

@@ -407,6 +407,9 @@ impl Fluree {
     ///
     /// For named graph queries (e.g., `#txn-meta`), this also loads the binary
     /// index store if available, enabling graph-scoped queries.
+    ///
+    /// It reads what the graph stored, also at the head: whoever names a time gets the
+    /// same answer once later ones exist, and no API can be asked for an earlier one.
     pub(crate) async fn load_graph_db_at_t(
         &self,
         ledger_id: &str,
@@ -418,12 +421,14 @@ impl Fluree {
         // when the requested t is already the latest ledger version.
         let handle = self.ledger_cached(ledger_id).await?;
         let snap = handle.snapshot().await;
-        if target_t == snap.t {
-            return Ok(graph_db_from_cached_head(snap));
-        }
-
-        self.load_graph_db_historical(ledger_id, target_t, head_drops(&snap))
-            .await
+        let view = match target_t == snap.t {
+            true => graph_db_from_cached_head(snap),
+            false => {
+                self.load_graph_db_historical(ledger_id, target_t, head_drops(&snap))
+                    .await?
+            }
+        };
+        Ok(view.reading_stored())
     }
 
     /// Load a ledger at `t`, where its head commit is `commit_id`.
@@ -793,12 +798,14 @@ impl Fluree {
                     }
                 };
                 let snapshot = handle.snapshot().await;
-                if t == snapshot.t {
+                let view = if t == snapshot.t {
                     graph_db_from_cached_head(snapshot)
                 } else {
                     self.load_graph_db_historical(ledger_id, t, head_drops(&snapshot))
                         .await?
-                }
+                };
+                // As `load_graph_db_at_t`.
+                view.reading_stored()
             }
         };
         let view = self.resolve_and_attach_config(view).await?;
@@ -1280,7 +1287,60 @@ impl Fluree {
             view
         };
         view.governance = Some(crate::view::ViewGovernance::Defaults);
-        Ok(view)
+        match Self::live_sources(&view) {
+            None => Ok(view),
+            // Boxed: every request would carry its state otherwise.
+            Some(live) => Box::pin(self.with_live_sources(view, live)).await,
+        }
+    }
+
+    /// The sources whose values a query of `view` reads. Nearly every graph has none.
+    fn live_sources(view: &GraphDb) -> Option<fluree_db_core::ledger_config::LiveDefaults> {
+        let live = view.resolved_config()?.live.as_ref();
+        let live = live.filter(|live| live.is_on())?;
+        let is_system = view.graph_id != DEFAULT_GRAPH_ID
+            && view.graph_id < fluree_db_core::graph_registry::FIRST_USER_GRAPH_ID;
+        let is_read = !(view.stored_only || view.historical || view.over_graph_source || is_system);
+        is_read.then(|| live.clone())
+    }
+
+    /// `view`, just put under policy, with what `live` supplies.
+    async fn with_live_sources(
+        &self,
+        view: GraphDb,
+        live: fluree_db_core::ledger_config::LiveDefaults,
+    ) -> Result<GraphDb> {
+        #[cfg(feature = "http")]
+        return self.attach_sources(view, &live).await;
+        #[cfg(not(feature = "http"))]
+        Err(crate::view::cannot_ask(&view.ledger_id, &live))
+    }
+
+    /// `view`, for the reads that decide what a write does: under the policy of
+    /// `governance`, if it gives any, and of what the graph stores. One of a live
+    /// property is refused, as in the WHERE of an update.
+    pub(crate) async fn view_for_write(
+        &self,
+        view: GraphDb,
+        governance: Option<&GovernanceOptions>,
+    ) -> Result<GraphDb> {
+        let view = view.reading_stored();
+        let view = match governance {
+            Some(governance) if governance.has_any_policy_inputs() => {
+                self.wrap_policy(view, governance).await?
+            }
+            _ => self.resolve_and_attach_config(view).await?,
+        };
+        let live = view
+            .resolved_config()
+            .and_then(|config| config.live.as_ref());
+        let Some(live) = live.filter(|live| live.is_on()).cloned() else {
+            return Ok(view);
+        };
+        #[cfg(feature = "http")]
+        return Box::pin(self.refuse_sources(view, &live)).await;
+        #[cfg(not(feature = "http"))]
+        Err(crate::view::cannot_ask(&view.ledger_id, &live))
     }
 
     /// Apply the request's policy to `view`, another ledger's, as
@@ -1327,7 +1387,11 @@ impl Fluree {
         // A ledger the request reads on the caller's behalf (a `rulesFrom`)
         // is governed by the same inputs.
         view.governance = Some(crate::view::ViewGovernance::Request(Arc::new(opts.clone())));
-        Ok(view)
+        match Self::live_sources(&view) {
+            None => Ok(view),
+            // Boxed: every request would carry its state otherwise.
+            Some(live) => Box::pin(self.with_live_sources(view, live)).await,
+        }
     }
 
     /// Read `view`, a graph source that follows the policy of a ledger, under what
@@ -1347,6 +1411,8 @@ impl Fluree {
         let mut ledger = self
             .load_graph_db_at_commit(&id, head.t, head.commit_id.as_ref())
             .await?;
+        // Its rules, and its subjects, are what it stores.
+        ledger.stored_only = true;
         // A model of the ledger's is read at the head the request reads it at.
         ledger.cross_ledger_resolved_heads = Arc::clone(&view.cross_ledger_resolved_heads);
         let ledger = Box::pin(self.wrap_policy_as(ledger, &governance)).await?;

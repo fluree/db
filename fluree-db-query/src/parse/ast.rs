@@ -797,22 +797,22 @@ pub enum UnresolvedRoot {
 ///
 /// Selection at one level of a hydration (unresolved). Mirrors
 /// [`crate::ir::NestedSelectSpec`].
-type UnresolvedReverseMap =
+type UnresolvedSelectionMap =
     std::collections::HashMap<String, Option<Box<UnresolvedNestedSelectSpec>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UnresolvedNestedSelectSpec {
     /// `*` at this level — include all forward properties (and `@id`).
-    /// `refinements` overrides the wildcard default of "include but don't
-    /// recurse" for specific properties.
+    /// `refinements` are the properties named beside the `*`, with a selection
+    /// for those whose values are expanded.
     Wildcard {
-        refinements: std::collections::HashMap<String, Box<UnresolvedNestedSelectSpec>>,
-        reverse: UnresolvedReverseMap,
+        refinements: UnresolvedSelectionMap,
+        reverse: UnresolvedSelectionMap,
     },
     /// Explicit list of forward items.
     Explicit {
         forward: Vec<UnresolvedForwardItem>,
-        reverse: UnresolvedReverseMap,
+        reverse: UnresolvedSelectionMap,
     },
 }
 
@@ -823,7 +823,7 @@ impl UnresolvedNestedSelectSpec {
     }
 
     /// Reverse property selections at this level.
-    pub fn reverse(&self) -> &UnresolvedReverseMap {
+    pub fn reverse(&self) -> &UnresolvedSelectionMap {
         match self {
             UnresolvedNestedSelectSpec::Wildcard { reverse, .. }
             | UnresolvedNestedSelectSpec::Explicit { reverse, .. } => reverse,

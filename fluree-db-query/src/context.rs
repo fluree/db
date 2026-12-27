@@ -1742,6 +1742,16 @@ impl<'a> ExecutionContext<'a> {
         self
     }
 
+    /// This context over `dataset`, its own less some graphs of the default graph.
+    /// Terms are as they were: those of a dataset that spans ledgers say which each
+    /// is from, though the graphs that are left be of one.
+    pub(crate) fn over_part(&self, dataset: &'a DataSet<'a>) -> Self {
+        let mut part = self.clone().with_dataset(dataset);
+        part.multi_ledger = self.multi_ledger;
+        part.query_policy.clone_from(&self.query_policy);
+        part
+    }
+
     /// Get active graphs for scanning
     ///
     /// Returns `Single` when no dataset is present (callers should use `ctx.active_snapshot`),

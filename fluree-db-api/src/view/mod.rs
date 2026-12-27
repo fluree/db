@@ -155,6 +155,7 @@ mod dataset_query;
 mod explain;
 mod fluree_ext;
 mod graph_policy;
+mod live;
 pub(crate) mod query;
 mod query_builder;
 mod query_input;
@@ -165,6 +166,10 @@ mod union_graph;
 pub use dataset::DataSetDb;
 pub(crate) use fluree_ext::ModelVersion;
 pub(crate) use graph_policy::{policy_enforcement, LedgerGraphs};
+pub use live::LiveNodes;
+#[cfg(not(feature = "http"))]
+pub(crate) use live::{cannot_ask, live_without_http};
+pub(crate) use live::{view_reads, OwnProvider, ReadWith, Reader, Shown};
 pub use query_input::QueryInput;
 pub use stream_query::{OwnedStreamQuery, StreamDatasetPlan, StreamQueryPlan};
 pub(crate) use types::ViewGovernance;

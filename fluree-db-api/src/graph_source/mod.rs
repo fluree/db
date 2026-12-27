@@ -144,42 +144,34 @@ pub(crate) fn source_time_for(
 /// A pin is per source for the whole query, so one source read at two states
 /// — including pinned in one view and unpinned in another — is refused rather
 /// than letting the pin decide for the unpinned view.
+///
+/// `graphs` are the policies of the graphs a view's ledger governs apart, which
+/// have sources attached as the views' own do.
 pub(crate) fn prepare_graph_sources<'v>(
     views: impl IntoIterator<Item = &'v crate::view::GraphDb>,
+    graphs: Option<&fluree_db_query::GraphPolicies>,
     table_provider: &dyn fluree_db_query::r2rml::R2rmlTableProvider,
     options: &crate::QueryExecutionOptions,
 ) -> fluree_db_query::error::Result<()> {
     use fluree_db_query::r2rml::SourceTime;
     #[cfg(not(feature = "http"))]
-    let _ = options;
+    let _ = (options, graphs);
     let mut times: std::collections::HashMap<&str, Option<SourceTime>> =
         std::collections::HashMap::new();
     #[cfg(feature = "http")]
-    let mut callers: std::collections::HashMap<&str, Option<[u8; 32]>> =
-        std::collections::HashMap::new();
+    let mut callers = api::Callers::default();
+    #[cfg(feature = "http")]
+    for enforcer in graphs.into_iter().flat_map(|graphs| graphs.own().flatten()) {
+        callers.attached(enforcer.attached())?;
+    }
     for view in views {
+        #[cfg(feature = "http")]
+        callers.attached(view.attached())?;
         let Some(gs_id) = view.graph_source_id.as_deref() else {
             continue;
         };
         #[cfg(feature = "http")]
-        {
-            let governance = view.governance();
-            let digest = governance.map(crate::view::ViewGovernance::digest);
-            match callers.insert(gs_id, digest) {
-                // Which of the two would decide the subjects that may be
-                // looked up?
-                Some(prior) if prior != digest => {
-                    return Err(fluree_db_query::QueryError::InvalidQuery(format!(
-                        "graph source '{gs_id}' is read under two different policies in one query"
-                    )));
-                }
-                Some(_) => {}
-                None => table_provider.set_caller(
-                    gs_id,
-                    std::sync::Arc::new(api::SourceCaller::new(view, options.session_values())),
-                ),
-            }
-        }
+        callers.named(gs_id, view)?;
         match times.insert(gs_id, view.graph_source_time) {
             Some(prior) if prior != view.graph_source_time => {
                 return Err(fluree_db_query::QueryError::InvalidQuery(format!(
@@ -192,6 +184,8 @@ pub(crate) fn prepare_graph_sources<'v>(
             _ => {}
         }
     }
+    #[cfg(feature = "http")]
+    callers.tell(table_provider, options.session_values());
     for (gs_id, time) in times {
         if let Some(time) = time {
             table_provider.pin_source_time(gs_id, time)?;
@@ -397,6 +391,8 @@ pub use sql::{SqlCheckResult, SqlCreateConfig, SqlCreateResult};
 
 #[cfg(feature = "http")]
 pub(crate) mod api;
+#[cfg(feature = "http")]
+mod attached;
 
 #[cfg(feature = "http")]
 pub use api::{ApiMapRequest, ApiSourceCreateConfig, ApiSourceCreateResult};

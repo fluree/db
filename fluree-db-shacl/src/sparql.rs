@@ -1016,6 +1016,7 @@ mod tests {
                 QueryError::LookupInput(fluree_db_query::lookup::LookupRefusal {
                     var: fluree_db_query::VarId(0),
                     graph_source_id: s().into(),
+                    live: None,
                     missing: fluree_db_query::lookup::Missing::Unbound,
                 }),
             ];

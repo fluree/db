@@ -64,7 +64,7 @@ pub use index::build_policy_set;
 pub use query_eval::{NoOpQueryExecutor, PolicyQueryExecutor, PolicyQueryFut};
 pub use schema::{is_schema_flake, is_schema_predicate};
 pub use types::{
-    ConditionState, FlakePolicyEntry, PolicyAction, PolicyDecision, PolicyQuery,
+    ConditionState, FlakePolicyEntry, HiddenValues, PolicyAction, PolicyDecision, PolicyQuery,
     PolicyQueryLanguage, PolicyRestriction, PolicySet, PolicyValue, PolicyWrapper,
     PropertyPolicyEntry, TargetMode, WriteFlakeInfo, WriteVerb, WriteVerbs,
 };

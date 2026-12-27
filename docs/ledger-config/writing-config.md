@@ -262,7 +262,7 @@ WHERE {
     GRAPH <urn:fluree:mydb:main#config> { ?parent ?edge ?root }
     VALUES ?edge { f:policyDefaults f:shaclDefaults f:reasoningDefaults f:datalogDefaults
                    f:transactDefaults f:fullTextDefaults f:retentionDefaults
-                   f:servingDefaults f:queryDefaults f:indexingDefaults f:dataModel
+                   f:servingDefaults f:queryDefaults f:indexingDefaults f:liveDefaults f:liveSource f:dataModel
                    f:graphOverrides
                    f:overrideControl f:shapesSource f:additionalDataSource f:policySource
                    f:schemaSource f:rulesSource f:constraintsSource f:graphSource
@@ -270,7 +270,7 @@ WHERE {
   }
   ?root (f:policyDefaults|f:shaclDefaults|f:reasoningDefaults|f:datalogDefaults|
          f:transactDefaults|f:fullTextDefaults|f:retentionDefaults|f:servingDefaults|
-         f:queryDefaults|f:indexingDefaults|f:dataModel|f:graphOverrides|f:overrideControl|
+         f:queryDefaults|f:indexingDefaults|f:liveDefaults|f:liveSource|f:dataModel|f:graphOverrides|f:overrideControl|
          f:shapesSource|f:additionalDataSource|f:policySource|f:schemaSource|
          f:rulesSource|f:constraintsSource|f:graphSource|f:trustPolicy|f:rollbackGuard|
          f:ontologyImportMap|f:graphRef|f:property|f:reasoningModes|rdf:rest)* ?n .
@@ -292,7 +292,7 @@ WHERE {
   VALUES ?root { <urn:fluree:mydb:main:config:ledger> }
   ?root (f:policyDefaults|f:shaclDefaults|f:reasoningDefaults|f:datalogDefaults|
          f:transactDefaults|f:fullTextDefaults|f:retentionDefaults|f:servingDefaults|
-         f:queryDefaults|f:indexingDefaults|f:dataModel|f:graphOverrides|f:overrideControl|
+         f:queryDefaults|f:indexingDefaults|f:liveDefaults|f:liveSource|f:dataModel|f:graphOverrides|f:overrideControl|
          f:shapesSource|f:additionalDataSource|f:policySource|f:schemaSource|
          f:rulesSource|f:constraintsSource|f:graphSource|f:trustPolicy|f:rollbackGuard|
          f:ontologyImportMap|f:graphRef|f:property|f:reasoningModes|rdf:rest)* ?n .

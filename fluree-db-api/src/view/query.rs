@@ -62,7 +62,17 @@ impl<E> ViewRun<E, std::convert::Infallible> {
     }
 }
 
-fn explain_policy_notice(mut result: JsonValue, view: &GraphDb) -> JsonValue {
+/// What an explain says besides the plan: which properties of the graph an attached
+/// source supplies, as the plan is of the stored ones, and that a policy hides the
+/// statistics.
+fn explain_notices(mut result: JsonValue, view: &GraphDb) -> JsonValue {
+    if let (Some(attached), Some(result)) = (view.attached(), result.as_object_mut()) {
+        let sources = attached.sources.iter().map(|source| {
+            let live: std::collections::BTreeSet<&str> = source.supplies().collect();
+            serde_json::json!({"source": &*source.graph_source_id, "properties": live})
+        });
+        result.insert("live".into(), sources.collect());
+    }
     if view.is_root() {
         return result;
     }
@@ -860,13 +870,9 @@ impl Fluree {
         let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
 
         let exec_start = fluree_db_core::clock::Instant::now();
-        let noop = crate::NoOpR2rmlProvider::new();
-        let r2rml = crate::R2rmlProviders {
-            provider: &noop,
-            table_provider: &noop,
-        };
-        let (batches, reasoned_overlay) = self
-            .execute_view_read(db, &vars, &executable, tracker, r2rml, options)
+        let own = super::OwnProvider::of(self, db, &executable);
+        let (batches, read) = self
+            .execute_view_read(db, &vars, &executable, tracker, own.as_providers(), options)
             .await?;
         let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -885,7 +891,7 @@ impl Fluree {
             Some(db.overlay.clone()),
             db.binary_graph(),
         );
-        result = result.with_read_view(db, reasoned_overlay);
+        result = result.with_read_view(db, read);
         Ok(result)
     }
 
@@ -1074,7 +1080,7 @@ impl Fluree {
             db.default_context.as_ref(),
             &self.explain_scope(&db).await?,
         )
-        .map(|result| explain_policy_notice(result, &db))
+        .map(|result| explain_notices(result, &db))
     }
 
     /// Explain a SPARQL query plan against a GraphDb.
@@ -1098,7 +1104,7 @@ impl Fluree {
             params,
             &self.explain_scope(&db).await?,
         )
-        .map(|result| explain_policy_notice(result, &db))
+        .map(|result| explain_notices(result, &db))
     }
 
     /// `EXPLAIN ANALYZE`: run the query as [`Self::query_with_options`] does
@@ -1163,7 +1169,7 @@ impl Fluree {
             params,
             &self.explain_scope(&db).await?,
         )
-        .map(|result| explain_policy_notice(result, &db))
+        .map(|result| explain_notices(result, &db))
     }
 
     /// Execute a query with tracking.
@@ -1773,24 +1779,11 @@ impl Fluree {
 
         let exec_start = fluree_db_core::clock::Instant::now();
         let db = served.as_ref().unwrap_or(db);
-        let noop = crate::NoOpR2rmlProvider::new();
+        let own = super::OwnProvider::of(self, db, &executable);
         let (batches, read) = self
-            .execute_view_read(
-                db,
-                vars,
-                &executable,
-                tracker,
-                crate::R2rmlProviders {
-                    provider: &noop,
-                    table_provider: &noop,
-                },
-                options,
-            )
+            .execute_view_read(db, vars, &executable, tracker, own.as_providers(), options)
             .await?;
-        let read_view = match read {
-            Some(overlay) => super::ReadView::of(&db.reasoned(overlay)),
-            None => super::ReadView::of(db),
-        };
+        let read_view = super::ReadView::read(db, read);
         Ok(ViewRun::Executed((
             batches,
             plan_ms,
@@ -2748,19 +2741,10 @@ impl Fluree {
         tracker: &Tracker,
         options: &QueryExecutionOptions,
     ) -> Result<Vec<crate::Batch>> {
-        let noop = crate::NoOpR2rmlProvider::new();
-        self.execute_view_internal_with_r2rml(
-            db,
-            vars,
-            executable,
-            tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
-            options,
-        )
-        .await
+        let own = super::OwnProvider::of(self, db, executable);
+        let r2rml = own.as_providers();
+        self.execute_view_internal_with_r2rml(db, vars, executable, tracker, r2rml, options)
+            .await
     }
 
     /// Execute against a GraphDb with explicit R2RML provider.
@@ -2792,10 +2776,7 @@ impl Fluree {
         tracker: &Tracker,
         r2rml: crate::R2rmlProviders<'_>,
         options: &QueryExecutionOptions,
-    ) -> Result<(
-        Vec<crate::Batch>,
-        Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
-    )> {
+    ) -> Result<(Vec<crate::Batch>, super::ReadWith)> {
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);
         // Single-graph view: no dataset-level history detection — current state.
@@ -2807,8 +2788,13 @@ impl Fluree {
             && executable.graph_policies.is_none()
             && db.policy_enforcer().is_none_or(|p| p.is_root());
         // A time-pinned graph-source view reads that table state, never current.
-        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider, options)
-            .map_err(query_error_to_api_error)?;
+        crate::graph_source::prepare_graph_sources(
+            [db],
+            executable.graph_policies.as_deref(),
+            r2rml.table_provider,
+            options,
+        )
+        .map_err(query_error_to_api_error)?;
         let mut prepare_config = PrepareConfig::current_with_semantic_elision(
             db.binary_store.as_ref(),
             allow_semantic_elision,
@@ -2817,6 +2803,7 @@ impl Fluree {
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
             .with_target(db.member_kind())
+            .with_view(super::view_reads(db, executable, union.as_ref()))
             .for_request(Some(tracker), options.cancellation.as_ref());
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
@@ -2833,7 +2820,7 @@ impl Fluree {
         );
         config.dataset = union.as_ref();
 
-        let read = prepared.derived_overlay.clone().map(|derived| {
+        let derived = prepared.derived_overlay.clone().map(|derived| {
             std::sync::Arc::new(fluree_db_query::ReasoningOverlay::shared(
                 std::sync::Arc::clone(&db.overlay),
                 derived,
@@ -2842,6 +2829,18 @@ impl Fluree {
         let batches = execute_prepared(db_ref, vars, prepared, config)
             .await
             .map_err(query_error_to_api_error)?;
+        let read = match super::Reader::View(db).selects_live(executable) {
+            false => super::ReadWith {
+                derived,
+                live: None,
+            },
+            true => {
+                let read = self.read_with(
+                    db, vars, executable, &batches, derived, tracker, r2rml, options,
+                );
+                Box::pin(read).await.map_err(query_error_to_api_error)?
+            }
+        };
         Ok((batches, read))
     }
 
@@ -2855,26 +2854,12 @@ impl Fluree {
         executable: &ExecutableQuery,
         tracker: &Tracker,
         options: &QueryExecutionOptions,
-    ) -> std::result::Result<
-        (
-            Vec<crate::Batch>,
-            Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
-        ),
-        fluree_db_query::QueryError,
-    > {
-        let noop = crate::NoOpR2rmlProvider::new();
-        self.execute_view_tracked_with_r2rml(
-            db,
-            vars,
-            executable,
-            tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
-            options,
-        )
-        .await
+    ) -> std::result::Result<(Vec<crate::Batch>, super::ReadWith), fluree_db_query::QueryError>
+    {
+        let own = super::OwnProvider::of(self, db, executable);
+        let r2rml = own.as_providers();
+        self.execute_view_tracked_with_r2rml(db, vars, executable, tracker, r2rml, options)
+            .await
     }
 
     pub(crate) async fn execute_view_tracked_with_r2rml(
@@ -2885,13 +2870,8 @@ impl Fluree {
         tracker: &Tracker,
         r2rml: crate::R2rmlProviders<'_>,
         options: &QueryExecutionOptions,
-    ) -> std::result::Result<
-        (
-            Vec<crate::Batch>,
-            Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
-        ),
-        fluree_db_query::QueryError,
-    > {
+    ) -> std::result::Result<(Vec<crate::Batch>, super::ReadWith), fluree_db_query::QueryError>
+    {
         // Record whether policy governs this request, before executing: the
         // state comes from the prepared view, so it is reported even when
         // execution returns no rows or fails part-way.
@@ -2908,7 +2888,12 @@ impl Fluree {
         let allow_semantic_elision = union.is_none()
             && executable.graph_policies.is_none()
             && db.policy_enforcer().is_none_or(|p| p.is_root());
-        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider, options)?;
+        crate::graph_source::prepare_graph_sources(
+            [db],
+            executable.graph_policies.as_deref(),
+            r2rml.table_provider,
+            options,
+        )?;
         let mut prepare_config = PrepareConfig::current_with_semantic_elision(
             db.binary_store.as_ref(),
             allow_semantic_elision,
@@ -2917,6 +2902,7 @@ impl Fluree {
         let prepare_config = prepare_config
             .with_graph_sources(r2rml.provider)
             .with_target(db.member_kind())
+            .with_view(super::view_reads(db, executable, union.as_ref()))
             .for_request(Some(tracker), options.cancellation.as_ref());
         let mut prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
@@ -2935,14 +2921,50 @@ impl Fluree {
         );
         config.dataset = union.as_ref();
 
-        let read = prepared.derived_overlay.clone().map(|derived| {
+        let derived = prepared.derived_overlay.clone().map(|derived| {
             std::sync::Arc::new(fluree_db_query::ReasoningOverlay::shared(
                 std::sync::Arc::clone(&db.overlay),
                 derived,
             )) as std::sync::Arc<dyn fluree_db_core::OverlayProvider>
         });
         let batches = execute_prepared(db_ref, vars, prepared, config).await?;
+        let read = match super::Reader::View(db).selects_live(executable) {
+            false => super::ReadWith {
+                derived,
+                live: None,
+            },
+            true => {
+                let read = self.read_with(
+                    db, vars, executable, &batches, derived, tracker, r2rml, options,
+                );
+                Box::pin(read).await?
+            }
+        };
         Ok((batches, read))
+    }
+
+    /// What the result of a query on `db` that selects nodes with live values keeps
+    /// besides its rows.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_with(
+        &self,
+        db: &GraphDb,
+        vars: &crate::VarRegistry,
+        executable: &ExecutableQuery,
+        batches: &[crate::Batch],
+        derived: Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
+        tracker: &Tracker,
+        r2rml: crate::R2rmlProviders<'_>,
+        options: &QueryExecutionOptions,
+    ) -> std::result::Result<super::ReadWith, fluree_db_query::QueryError> {
+        // The nodes are rendered from what the query read.
+        let reasoned = derived.as_ref();
+        let reasoned = reasoned.map(|derived| db.reasoned(std::sync::Arc::clone(derived)));
+        let reader = super::Reader::View(reasoned.as_ref().unwrap_or(db));
+        let live = self
+            .live_nodes(reader, vars, executable, batches, tracker, r2rml, options)
+            .await?;
+        Ok(super::ReadWith { derived, live })
     }
 }
 

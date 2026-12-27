@@ -26,10 +26,10 @@ use std::sync::Arc;
 
 use fluree_db_core::ledger_config::{
     DataModel, DatalogDefaults, FullTextDefaults, FullTextProperty, GraphConfig, GraphPlacement,
-    GraphSourceRef, IndexingDefaults, LedgerConfig, ListStorage, OntologyImportBinding,
-    OverrideControl, PolicyDefaults, QueryDefaults, ReasoningDefaults, ResolvedConfig,
-    RetentionDefaults, RetentionProperty, RollbackGuard, ServingDefaults, ShaclDefaults,
-    TransactDefaults, TrustMode, TrustPolicy, ValidationMode,
+    GraphSourceRef, IndexingDefaults, LedgerConfig, ListStorage, LiveDefaults, LiveSource,
+    OntologyImportBinding, OverrideControl, PolicyDefaults, QueryDefaults, ReasoningDefaults,
+    ResolvedConfig, RetentionDefaults, RetentionProperty, RollbackGuard, ServingDefaults,
+    ShaclDefaults, TransactDefaults, TrustMode, TrustPolicy, ValidationMode,
 };
 use fluree_db_core::{GraphDbRef, LedgerSnapshot, OverlayProvider, Sid, CONFIG_GRAPH_ID};
 use fluree_db_novelty::Novelty;
@@ -142,6 +142,7 @@ async fn read_ledger_config(
     let serving = read_serving_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let query = read_query_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let indexing = read_indexing_defaults(snapshot, overlay, to_t, &config_sid).await?;
+    let live = read_live_defaults(snapshot, overlay, to_t, &config_sid).await?;
     let graph_overrides = read_graph_overrides(snapshot, overlay, to_t, &config_sid).await?;
 
     Ok(Some(LedgerConfig {
@@ -156,6 +157,7 @@ async fn read_ledger_config(
         serving,
         query,
         indexing,
+        live,
         graph_overrides,
     }))
 }
@@ -354,6 +356,9 @@ async fn group_is_empty(
             .await?
             .is_empty(),
         config_iris::QUERY_DEFAULTS => read_query_fields(snapshot, overlay, to_t, group_sid)
+            .await?
+            .is_empty(),
+        config_iris::LIVE_DEFAULTS => read_live_fields(snapshot, overlay, to_t, group_sid)
             .await?
             .is_empty(),
         config_iris::DATA_MODEL => read_data_model_fields(snapshot, overlay, to_t, group_sid)
@@ -897,6 +902,10 @@ pub fn resolve_effective_config(config: &LedgerConfig, graph_iri: Option<&str>) 
             &config.retention,
             graph_override.and_then(|gc| gc.retention.as_ref()),
         ),
+        live: match (&config.live, graph_override.and_then(|gc| gc.live.as_ref())) {
+            (Some(ledger_wide), Some(graph)) => Some(graph.merge_over(ledger_wide)),
+            (ledger_wide, graph) => graph.or(ledger_wide.as_ref()).cloned(),
+        },
     }
 }
 
@@ -934,8 +943,8 @@ fn matches_graph_target(target: &str, graph_iri: Option<&str>) -> bool {
 /// names (`None` for the default graph) apart from the ledger-wide ones, by
 /// its place in `config.graph_overrides`. A policy is built from a graph's
 /// `f:policyDefaults` and, for its class hierarchy, its
-/// `f:reasoningDefaults`, so two graphs with one answer here are governed by
-/// one policy.
+/// `f:reasoningDefaults`, and hides what its `f:liveDefaults` make live, so two
+/// graphs with one answer here are governed by one policy.
 pub(crate) fn policy_override_of(config: &LedgerConfig, graph_iri: Option<&str>) -> Option<usize> {
     config
         .graph_overrides
@@ -943,7 +952,7 @@ pub(crate) fn policy_override_of(config: &LedgerConfig, graph_iri: Option<&str>)
         .position(|graph| matches_graph_target(&graph.target_graph, graph_iri))
         .filter(|&at| {
             let graph = &config.graph_overrides[at];
-            graph.policy.is_some() || graph.reasoning.is_some()
+            graph.policy.is_some() || graph.reasoning.is_some() || graph.live.is_some()
         })
 }
 
@@ -2944,6 +2953,76 @@ async fn read_indexing_defaults(
     Ok(Some(IndexingDefaults { graph_placement }))
 }
 
+/// Read the attached API sources (`f:liveDefaults`) from a parent subject
+/// (LedgerConfig or GraphConfig).
+async fn read_live_defaults(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    parent_sid: &Sid,
+) -> Result<Option<LiveDefaults>> {
+    let pointer = config_iris::LIVE_DEFAULTS;
+    for group_sid in read_group_candidates(snapshot, overlay, to_t, parent_sid, pointer).await? {
+        let group = read_live_fields(snapshot, overlay, to_t, &group_sid).await?;
+        if !group.is_empty() {
+            return Ok(Some(group));
+        }
+    }
+    Ok(None)
+}
+
+/// The fields of one `LiveDefaults` group node.
+async fn read_live_fields(
+    snapshot: &LedgerSnapshot,
+    overlay: &dyn OverlayProvider,
+    to_t: i64,
+    group_sid: &Sid,
+) -> Result<LiveDefaults> {
+    let enabled = read_bool_field(
+        snapshot,
+        overlay,
+        to_t,
+        group_sid,
+        config_iris::LIVE_ENABLED,
+    )
+    .await?;
+    let mut group = LiveDefaults {
+        enabled,
+        ..LiveDefaults::default()
+    };
+    let Some(pred_sid) = try_encode(snapshot, config_iris::LIVE_SOURCE) else {
+        return Ok(group);
+    };
+    for binding in query_config_predicate(snapshot, overlay, to_t, group_sid, &pred_sid).await? {
+        let entry_sid = binding.as_sid();
+        let source = match entry_sid {
+            Some(sid) => {
+                read_iri_field(snapshot, overlay, to_t, sid, config_iris::API_SOURCE).await?
+            }
+            None => None,
+        };
+        let (Some(entry_sid), Some(source)) = (entry_sid, source) else {
+            group.problems.push(
+                "an f:liveSource must be a node whose f:apiSource is the IRI of an API graph \
+                 source, such as <payee-api:main>"
+                    .to_string(),
+            );
+            continue;
+        };
+        let keep_stored =
+            read_iri_list_field(snapshot, overlay, to_t, entry_sid, config_iris::KEEP_STORED)
+                .await?
+                .unwrap_or_default();
+        group.sources.push(LiveSource {
+            source,
+            keep_stored,
+        });
+    }
+    // Read in no order of their own.
+    group.sources.sort_by(|a, b| a.source.cmp(&b.source));
+    Ok(group)
+}
+
 /// Read per-graph config overrides (`f:graphOverrides`).
 async fn read_graph_overrides(
     snapshot: &LedgerSnapshot,
@@ -2995,6 +3074,7 @@ async fn read_single_graph_config(
     let full_text = read_fulltext_defaults(snapshot, overlay, to_t, gc_sid).await?;
     let retention = read_retention_defaults(snapshot, overlay, to_t, gc_sid).await?;
     let indexing = read_indexing_defaults(snapshot, overlay, to_t, gc_sid).await?;
+    let live = read_live_defaults(snapshot, overlay, to_t, gc_sid).await?;
 
     Ok(Some(GraphConfig {
         target_graph,
@@ -3006,6 +3086,7 @@ async fn read_single_graph_config(
         full_text,
         retention,
         indexing,
+        live,
     }))
 }
 
@@ -3392,6 +3473,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };
@@ -3423,6 +3505,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };
@@ -3453,6 +3536,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };
@@ -3484,6 +3568,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };
@@ -3516,6 +3601,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };
@@ -3635,6 +3721,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };
@@ -3674,6 +3761,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };
@@ -3703,6 +3791,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };
@@ -3731,6 +3820,7 @@ mod tests {
                 full_text: None,
                 retention: None,
                 indexing: None,
+                live: None,
             }],
             ..Default::default()
         };

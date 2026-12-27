@@ -43,6 +43,7 @@ Configuration is organized into independent **setting groups**, each governing a
 | [`f:fullTextDefaults`](setting-groups.md#full-text-defaults) | Full-text indexing | `f:property`, `f:defaultLanguage` |
 | [`f:retentionDefaults`](setting-groups.md#retention-defaults) | Value lifetimes (TTL) and history retention | `f:property` entries with `f:target`, `f:ttl`, `f:noHistory` |
 | [`f:indexingDefaults`](setting-groups.md#indexing-defaults) | Named-graph index layout | `f:graphPlacement` |
+| [`f:liveDefaults`](setting-groups.md#live-defaults) | Properties read from an API | `f:liveSource`, `f:liveEnabled` |
 | [`f:queryDefaults`](setting-groups.md#fquerydefaults--query-defaults) | Query defaults (ledger-scoped) | `f:unionDefaultGraph` |
 | [`f:servingDefaults`](setting-groups.md#fservingdefaults--serving-posture) | Serving posture (ledger-scoped) | `f:serveQuery`, `f:serveBlocks`, `f:publicVisibility` |
 | [`f:dataModel`](setting-groups.md#fdatamodel--data-model) | How the ledger stores data (ledger-scoped, fixed when created) | `f:listStorage` |

@@ -2667,6 +2667,27 @@ pub mod config_iris {
     /// `f:PlacementDedicated` — the graph keeps its own index trees whatever
     /// its size.
     pub const PLACEMENT_DEDICATED: &str = "https://ns.flur.ee/db#PlacementDedicated";
+
+    // ---- Live defaults fields ----
+
+    /// `f:liveDefaults` — the API sources attached to a graph, on
+    /// LedgerConfig/GraphConfig. Not subject to override control: a request
+    /// never chooses whether a value is live.
+    pub const LIVE_DEFAULTS: &str = "https://ns.flur.ee/db#liveDefaults";
+
+    /// `f:liveEnabled` — boolean, whether the attached sources are in use.
+    /// Absent means true.
+    pub const LIVE_ENABLED: &str = "https://ns.flur.ee/db#liveEnabled";
+
+    /// `f:liveSource` — a node for each attached source.
+    pub const LIVE_SOURCE: &str = "https://ns.flur.ee/db#liveSource";
+
+    /// `f:apiSource` — IRI: the API graph source (`name:branch`) attached.
+    pub const API_SOURCE: &str = "https://ns.flur.ee/db#apiSource";
+
+    /// `f:keepStored` — a property the source supplies whose stored value is
+    /// read all the same.
+    pub const KEEP_STORED: &str = "https://ns.flur.ee/db#keepStored";
 }
 
 // ============================================================================

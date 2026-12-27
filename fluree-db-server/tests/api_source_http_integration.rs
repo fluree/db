@@ -156,6 +156,111 @@ async fn a_source_is_mapped_and_queried_over_http() {
 
 /// The request chooses where a secret is sent, so it cannot name just any
 /// variable of the server's.
+/// A source attached to a graph by its config is read by every route that queries the
+/// graph, and the errors have the statuses of any other.
+#[tokio::test]
+async fn an_attached_source_is_read_over_http() {
+    let api = MockServer::start().await;
+    Mock::given(path("/payees/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status": "ACTIVE"}"#))
+        .mount(&api)
+        .await;
+    Mock::given(path("/payees/3"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&api)
+        .await;
+    let (_tmp, state) = server().await;
+    let (json, sparql) = ("application/json", "application/sparql-query");
+    let ledger = json!({"ledger": "payments:main"});
+    let (status, body) = post(&state, "create", json, ledger.to_string()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut source = map_body(&api.uri());
+    // What is live is live for a class.
+    source["mappings"]["payees"]["node"]["@type"] = json!("ex:Payee");
+    let (status, body) = post(&state, "api/map", json, source.to_string()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let data = "@prefix ex: <http://ex/> . @prefix f: <https://ns.flur.ee/db#> .
+        <http://ex/payee/1> a ex:Payee ; ex:name \"Ada\" ; ex:status \"OLD\" .
+        <http://ex/payee/3> a ex:Payee ; ex:name \"Cy\" ; ex:status \"OLD\" .
+        GRAPH <urn:fluree:payments:main#config> {
+            <urn:cfg> a f:LedgerConfig ; f:liveDefaults [ f:liveSource [ f:apiSource <payee-api:main> ] ] .
+        }";
+    let uri = "insert/payments:main";
+    let (status, body) = post(&state, uri, "application/trig", data.into()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let of = |from: &str, name: &str| {
+        format!(
+            "PREFIX ex: <http://ex/> SELECT ?status {from}
+             WHERE {{ ?payee a ex:Payee ; ex:name \"{name}\" ; ex:status ?status }}"
+        )
+    };
+    let node = |name: &str| {
+        let query = json!({
+            "@context": {"ex": "http://ex/"}, "from": "payments:main",
+            "select": {"?p": ["ex:name", "ex:status"]},
+            "where": {"@id": "?p", "@type": "ex:Payee", "ex:name": name},
+        });
+        query.to_string()
+    };
+    let (from, scoped) = ("FROM <payments:main>", "query/payments:main");
+    for (uri, kind, headers, live, failing) in [
+        ("query", sparql, &[][..], of(from, "Ada"), of(from, "Cy")),
+        (scoped, sparql, &[][..], of("", "Ada"), of("", "Cy")),
+        (
+            scoped,
+            sparql,
+            &[("fluree-cache", "true")][..],
+            of("", "Ada"),
+            of("", "Cy"),
+        ),
+        ("query", json, &[][..], node("Ada"), node("Cy")),
+        (scoped, json, &[][..], node("Ada"), node("Cy")),
+    ] {
+        let (status, body) = post_with(&state, uri, kind, headers, live).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert!(
+            body.contains("ACTIVE") && !body.contains("OLD"),
+            "{uri}: {body}"
+        );
+        let (status, body) = post_with(&state, uri, kind, headers, failing).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{uri}: {body}");
+        assert!(body.contains("err:db/GraphSourceCall"), "{uri}: {body}");
+    }
+
+    // An update can replace what is stored, but not write by it.
+    let update = |change: &str| {
+        format!(
+            "PREFIX ex: <http://ex/> DELETE {{ ?p ex:status ?s }} INSERT {{ {change} }}
+             WHERE {{ ?p a ex:Payee ; ex:status ?s }}"
+        )
+    };
+    let (uri, kind) = ("update/payments:main", "application/sparql-update");
+    let (status, body) = post(&state, uri, kind, update("?p ex:was ?s")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let why = "An update reads only what the graph stores";
+    assert!(body.contains(why), "{body}");
+    let (status, body) = post(&state, uri, kind, update("?p ex:status \"NEW\"")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A time that is named reads what was stored then.
+    for (at, stored) in [("@t:1", "OLD"), ("@t:2", "NEW")] {
+        let from = format!("FROM <payments:main{at}>");
+        let requests = [
+            ("query".to_string(), of(&from, "Ada")),
+            (format!("query/payments:main{at}"), of("", "Ada")),
+        ];
+        for (uri, query) in requests {
+            let (status, body) = post(&state, &uri, sparql, query).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert!(
+                body.contains(stored) && !body.contains("ACTIVE"),
+                "{uri}: {body}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_request_cannot_name_an_unlisted_variable_or_an_unknown_field() {
     let (_tmp, state) = server().await;

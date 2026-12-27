@@ -530,6 +530,7 @@ pub use fluree_db_core::{
 ///
 /// Reduces function-arity on the eight `*_with_r2rml*` helpers that would
 /// otherwise exceed the clippy `too_many_arguments` threshold.
+#[derive(Clone, Copy)]
 pub(crate) struct R2rmlProviders<'a> {
     pub(crate) provider: &'a dyn fluree_db_query::r2rml::R2rmlProvider,
     pub(crate) table_provider: &'a dyn fluree_db_query::r2rml::R2rmlTableProvider,
@@ -5259,6 +5260,7 @@ impl Fluree {
             crate::cypher_write::WritePlan::Conditional(cw) => {
                 // Unwrapped probe: this method has no policy. See the method doc.
                 let probe = GraphDb::from_ledger_state(&ledger);
+                let probe = self.view_for_write(probe, None).await?;
                 self.resolve_conditional_cypher(&cw, probe, ledger.ledger_id(), &ledger.snapshot)
                     .await?
             }

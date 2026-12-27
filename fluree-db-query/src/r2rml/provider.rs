@@ -643,15 +643,19 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
     /// Any other failure is an error: an answer that is missing would read as
     /// the source saying there is none.
     ///
+    /// `graph` is the graph of the caller's ledger that the source is attached to,
+    /// whose subjects these are. `None` for a source read by its own name.
+    ///
     /// One provider serves one query, so asking twice about a subject gives
     /// the same answer. What it keeps for that is charged to `memory`.
     async fn lookup(
         &self,
         graph_source_id: &str,
+        graph: Option<fluree_db_core::GraphId>,
         reads: Vec<LookupRead>,
         memory: &fluree_db_core::QueryCancellation,
     ) -> Result<Vec<LookupAnswer>> {
-        let _ = (reads, memory);
+        let _ = (graph, reads, memory);
         Err(crate::error::QueryError::Internal(format!(
             "graph source '{graph_source_id}' cannot be asked about single subjects"
         )))

@@ -397,6 +397,11 @@ fn filter_not_bound_var(expr: &Expression) -> Option<VarId> {
     }
 }
 
+fn names_a_var_twice(triple: &TriplePattern) -> bool {
+    let vars = triple.produced_vars();
+    (1..vars.len()).any(|i| vars[..i].contains(&vars[i]))
+}
+
 #[inline]
 fn pattern_list_contains_var(patterns: &[Pattern], v: VarId) -> bool {
     patterns.iter().any(|p| p.referenced_vars().contains(&v))
@@ -602,14 +607,44 @@ fn estimate_outer_rows(patterns: &[Pattern], stats: &StatsView) -> f64 {
     crate::planner::estimate_branch_cardinality(&rows, Some(stats))
 }
 
+/// Build the operator for an EXISTS / NOT EXISTS, whose body has a solution or not
+/// with the values of each outer row in place.
+///
+/// Mostly the body has the same solutions when run once by itself, and
+/// [`build_exists_strategy`] tells how. Where it has not, it is run from every row.
+fn build_exists(
+    child: BoxedOperator,
+    outer_patterns: &[Pattern],
+    inner_patterns: &[Pattern],
+    negated: bool,
+    stats: Option<Arc<StatsView>>,
+    planning: PlanningContext,
+) -> BoxedOperator {
+    let body = crate::exists::deciding_patterns(inner_patterns);
+    let outer: HashSet<VarId> = child.schema().iter().copied().collect();
+    // A lookup is seeded with the rows' values, whatever is around it.
+    if !crate::lookup::any_lookup(&body) && !crate::exists::runs_alone(&body, &outer) {
+        tracing::debug!(
+            strategy = "exists",
+            negated,
+            reason = "an outer variable is read before the body binds it",
+            inner_pattern_count = body.len(),
+            "exists dispatch",
+        );
+        return Box::new(ExistsOperator::new(child, body, negated, stats, planning));
+    }
+    build_exists_strategy(child, outer_patterns, &body, negated, stats, planning)
+}
+
 /// Build the operator for an EXISTS / NOT EXISTS using [`choose_exists_strategy`].
 ///
 /// Picks `SemijoinOperator` (build-once + hash probe) when the inner pattern is
 /// correlated to the outer solely via produced vars, otherwise `ExistsOperator`
-/// (per-row correlated rebuild). Shared by the pattern-level `Pattern::Exists`
-/// / `Pattern::NotExists` dispatch and the `OPTIONAL { ... } FILTER(!bound(?v))`
-/// rewrite — the latter relied on `ExistsOperator` unconditionally before this
-/// helper existed, which timed out on large outer streams.
+/// (per-row correlated rebuild). Shared by [`build_exists`] and the
+/// `OPTIONAL { ... } FILTER(!bound(?v))` rewrite, whose body is evaluated by
+/// itself and joined to the outer rows. The latter relied on `ExistsOperator`
+/// unconditionally before this helper existed, which timed out on large outer
+/// streams.
 ///
 /// `outer_patterns` are the patterns the child evaluates, whose estimate
 /// against the inner body's lets the semijoin choose a seeded build.
@@ -3199,7 +3234,11 @@ pub fn build_where_operators_seeded_with_needed(
                     // still produce every match for the rows it is given.
                     let inner_planning = planning.with_row_goal(None);
                     // Optimization: OPTIONAL { ... binds ?v ... } FILTER(!bound(?v))
-                    // behaves like NOT EXISTS { ... } for the inner conjunctive block.
+                    // behaves like NOT EXISTS { ... } when every solution of the inner
+                    // block binds ?v. One that a nested OPTIONAL or a single UNION
+                    // branch binds can be unbound on a match, which the filter keeps.
+                    // The variables shared with the outer rows have to be bound in
+                    // every solution too, as the semijoin compares all of them.
                     // Dispatch through the shared strategy helper so it picks
                     // SemijoinOperator (build-once + hash probe) when the inner shares
                     // produced key vars with the outer schema — the per-row
@@ -3209,8 +3248,19 @@ pub fn build_where_operators_seeded_with_needed(
                         if let Some(v) = filter_not_bound_var(next_filter) {
                             let v_bound_in_outer = child.schema().contains(&v);
                             let v_appears_later = pattern_list_contains_var(&patterns[i + 2..], v);
-                            let v_bound_by_inner = pattern_list_contains_var(inner_patterns, v);
-                            if !v_bound_in_outer && !v_appears_later && v_bound_by_inner {
+                            let certain: HashSet<VarId> = inner_patterns
+                                .iter()
+                                .flat_map(|p| must_bind_vars(p, BindTargets::MayBeUnbound))
+                                .collect();
+                            let shared_are_certain = inner_patterns
+                                .iter()
+                                .flat_map(Pattern::produced_vars)
+                                .all(|v| certain.contains(&v) || !child.schema().contains(&v));
+                            if !v_bound_in_outer
+                                && !v_appears_later
+                                && certain.contains(&v)
+                                && shared_are_certain
+                            {
                                 operator = Some(build_exists_strategy(
                                     child,
                                     &patterns[..i],
@@ -3278,14 +3328,16 @@ pub fn build_where_operators_seeded_with_needed(
                         continue;
                     }
 
-                    // Fast path: single triple pattern
-                    if inner_patterns.len() == 1 {
-                        if let Some(inner_triple) = inner_patterns[0].as_triple().cloned() {
+                    // Fast path: single triple pattern. Its scan has a column per
+                    // position, so one that names a variable twice (`?x ex:p ?x`)
+                    // takes the general path, which checks that the two agree.
+                    if let [Pattern::Triple(inner_triple)] = inner_patterns.as_slice() {
+                        if !names_a_var_twice(inner_triple) {
                             operator = Some(Box::new(
                                 OptionalOperator::new(
                                     child,
                                     required_schema,
-                                    inner_triple,
+                                    inner_triple.clone(),
                                     inner_planning,
                                 )
                                 .with_out_schema(augmented_ref),
@@ -3348,7 +3400,7 @@ pub fn build_where_operators_seeded_with_needed(
             Pattern::Exists(inner_patterns) | Pattern::NotExists(inner_patterns) => {
                 let child = require_child(operator, "EXISTS pattern")?;
                 let negated = matches!(&patterns[i], Pattern::NotExists(_));
-                operator = Some(build_exists_strategy(
+                operator = Some(build_exists(
                     child,
                     &patterns[..i],
                     inner_patterns,

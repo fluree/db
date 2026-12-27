@@ -2023,7 +2023,7 @@ fn attach_filter_binders(
                 | Pattern::NotExists(_)
                 | Pattern::Bind { .. }
                 | Pattern::Unwind { .. }
-        ) || crate::lookup::subjects_wanted(p).is_some()
+        ) || crate::lookup::any_lookup(std::slice::from_ref(p))
     };
     if !deferred.iter().any(|dp| waits_for_binders(&dp.pattern)) {
         return;
@@ -2036,7 +2036,7 @@ fn attach_filter_binders(
     {
         let mut reads = match dp.pattern.order_role() {
             OrderRole::Join | OrderRole::LeftJoin
-                if crate::lookup::subjects_wanted(&dp.pattern).is_some() =>
+                if crate::lookup::any_lookup(std::slice::from_ref(&dp.pattern)) =>
             {
                 dp.required_vars.iter().copied().collect()
             }
@@ -2331,8 +2331,8 @@ fn values_optional_barrier_indices(
     blockers
 }
 
-/// Which earlier patterns must each pattern stay behind, because a left join
-/// between them does not commute?
+/// Which earlier patterns must each pattern stay behind, because a left join or a
+/// MINUS between them does not commute?
 ///
 /// Inner joins commute; a left join does not. For an OPTIONAL `O` and another
 /// pattern `P` in the same group, with `A` the patterns written before the
@@ -2364,18 +2364,20 @@ fn values_optional_barrier_indices(
 /// whole group wherever it is written, so an OPTIONAL after it must not be held
 /// behind it. It waits for the OPTIONAL instead (see [`VarBinders`]).
 ///
-/// Only an OPTIONAL anchors an edge. MINUS is order-sensitive too, but
-/// `reorder_patterns` already gives it positional dependencies on the
-/// preceding binding-producing patterns.
+/// A MINUS is the earlier side for a pattern that binds one of its variables. It
+/// removes the rows that agree with one of its solutions on the variables that both
+/// bind, so `Minus(A, M) ⋈ P` and `Minus(A ⋈ P, M)` differ when `P` binds one that `A`
+/// leaves unbound: that value can disagree, and the row is kept, or be the only one
+/// they share, and the row is removed. What `M` only reads, as in a FILTER, is not
+/// compared. A MINUS as the later side needs no edge: `reorder_patterns` keeps it
+/// behind every pattern before it that binds something. One with nothing of the kind
+/// before it is placed once its own variables are bound, and holds nothing back.
 pub(crate) fn left_join_order_barriers(
     patterns: &[Pattern],
     seed_bound_in_every_row: &HashSet<VarId>,
 ) -> Vec<Vec<usize>> {
     let mut barriers: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
-    if !patterns
-        .iter()
-        .any(|p| p.order_role() == OrderRole::LeftJoin)
-    {
+    if !patterns.iter().any(|p| p.order_role().is_positional()) {
         return barriers;
     }
     let vars: Vec<HashSet<VarId>> = patterns
@@ -2383,8 +2385,18 @@ pub(crate) fn left_join_order_barriers(
         .map(|p| p.referenced_vars().into_iter().collect())
         .collect();
     let mut certain_before: HashSet<VarId> = seed_bound_in_every_row.clone();
+    let mut binds_before = false;
     for (i, earlier) in patterns.iter().enumerate() {
-        if !matches!(
+        if let Pattern::Minus(inner) = earlier {
+            let mut compared: HashSet<VarId> =
+                inner.iter().flat_map(Pattern::produced_vars).collect();
+            compared.retain(|v| !certain_before.contains(v));
+            for (j, later) in patterns.iter().enumerate().skip(i + 1) {
+                if binds_before && later.produced_vars().iter().any(|v| compared.contains(v)) {
+                    barriers[j].push(i);
+                }
+            }
+        } else if !matches!(
             earlier.order_role(),
             OrderRole::GroupFilter | OrderRole::GroupTest
         ) {
@@ -2402,6 +2414,7 @@ pub(crate) fn left_join_order_barriers(
             }
         }
         certain_before.extend(must_bind_vars(earlier, BindTargets::Bound));
+        binds_before |= !earlier.produced_vars().is_empty();
     }
     barriers
 }
@@ -2848,22 +2861,23 @@ fn reorder_greedy(
     // seed via the demotion's non-empty-pool fallback.
     //
     // A VALUES held behind an OPTIONAL barrier (see
-    // [`values_optional_barrier_indices`]) is deliberately excluded: it is not
-    // seeding anything, so letting it demote a class anchor would cost that
-    // anchor its seed with nothing taking its place.
+    // [`values_optional_barrier_indices`]) or a MINUS is deliberately excluded:
+    // it is not seeding anything, so letting it demote a class anchor would cost
+    // that anchor its seed with nothing taking its place.
+    let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
     let mut seed_anchor_vars: HashSet<VarId> = subquery_output_vars.clone();
     for (i, p) in patterns.iter().enumerate() {
         if let Pattern::Values { vars, .. } = p {
-            if values_optional_barrier_indices(vars, &patterns[..i], &seed.bound_in_every_row)
-                .is_empty()
+            if barriers[i].is_empty()
+                && values_optional_barrier_indices(vars, &patterns[..i], &seed.bound_in_every_row)
+                    .is_empty()
             {
                 seed_anchor_vars.extend(vars.iter().copied());
             }
         }
     }
 
-    let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
-    let mut lookups: HashMap<usize, (HashSet<VarId>, Vec<usize>)> = HashMap::new();
+    let mut lookups: Lookups = HashMap::new();
     // By index, what each pattern follows only because requests are fewer or
     // rows are, and may go ahead of ([`relax_lookup_place`]).
     let mut preferred: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
@@ -2874,7 +2888,11 @@ fn reorder_greedy(
         ) {
             continue;
         }
-        if let Some(wanted) = crate::lookup::subjects_wanted(pattern) {
+        if crate::lookup::any_lookup(std::slice::from_ref(pattern)) {
+            let others = patterns.iter().enumerate().filter(|(j, _)| *j != i);
+            let others = others.flat_map(|(_, other)| other.produced_vars());
+            let bindable = others.chain(seed.schema.iter().copied()).collect();
+            let wanted = crate::lookup::subjects_wanted_of(pattern, &bindable).unwrap_or_default();
             let place = place_lookup(i, &wanted, patterns, &barriers, &seed.schema);
             for j in place.behind {
                 barriers[j].push(i);
@@ -2907,10 +2925,22 @@ fn reorder_greedy(
         ) {
             // Require all variables produced by preceding patterns (order
             // preservation), but for a lookup it does not depend on: the rows it
-            // drops first are not asked about.
-            let preceding: Vec<usize> = (0..i)
-                .filter(|&j| !tests_without_lookup(i, j, patterns))
-                .collect();
+            // drops first are not asked about. A MINUS applies to the rows as they
+            // are where it is written, so what the lookup asks about has to be
+            // bound by then. EXISTS waits for that as a test of the whole group.
+            let is_minus = pattern.order_role() == OrderRole::AntiJoin;
+            let mut certain: HashSet<VarId> = HashSet::new();
+            if is_minus && !lookups.is_empty() {
+                certain.extend(&seed.bound_in_every_row);
+                let local = (0..i).filter(|j| !lookups.contains_key(j));
+                certain
+                    .extend(local.flat_map(|j| must_bind_vars(&patterns[j], BindTargets::Bound)));
+            }
+            let runs_ahead_of = |j: usize| {
+                tests_without_lookup(i, j, patterns, &lookups)
+                    && (!is_minus || lookups[&j].0.is_subset(&certain))
+            };
+            let preceding: Vec<usize> = (0..i).filter(|&j| !runs_ahead_of(j)).collect();
             let mut required: HashSet<VarId> = preceding
                 .iter()
                 .flat_map(|&j| patterns[j].produced_vars())
@@ -2925,7 +2955,7 @@ fn reorder_greedy(
                     required.retain(|v| {
                         (0..patterns.len()).any(|j| {
                             j != i
-                                && !tests_without_lookup(i, j, patterns)
+                                && !tests_without_lookup(i, j, patterns, &lookups)
                                 && patterns[j].produced_vars().contains(v)
                         })
                     });
@@ -2947,13 +2977,13 @@ fn reorder_greedy(
 
         // A lookup runs once its subjects are bound on every row, and after
         // the joins that may drop some of those rows ([`place_lookup`]).
-        if let Some((wanted, ahead)) = lookups.remove(&i) {
+        if let Some((wanted, ahead)) = lookups.get(&i) {
             deferred.push(DeferredPattern {
                 orig_index: i,
-                required_vars: wanted,
+                required_vars: wanted.clone(),
                 pattern: pattern.clone(),
                 nestable: false,
-                after_indices: ahead,
+                after_indices: ahead.clone(),
                 binders: Vec::new(),
             });
             continue;
@@ -3371,7 +3401,7 @@ fn release_barrier_blocker(
             blockers.contains(&dp.orig_index) && dp.after_indices.iter().all(|i| placed.contains(i))
         })
         .min_by_key(|(_, dp)| {
-            let is_lookup = crate::lookup::subjects_wanted(&dp.pattern).is_some();
+            let is_lookup = crate::lookup::any_lookup(std::slice::from_ref(&dp.pattern));
             (is_lookup, dp.orig_index)
         })
         .map(|(idx, _)| idx)?;
@@ -3867,7 +3897,7 @@ fn drain_ready_deferred(
         // A lookup goes after anything else that is ready: a filter saves it
         // requests, and a BIND may make another filter ready.
         let is_lookup =
-            |idx: &usize| crate::lookup::subjects_wanted(&deferred[*idx].pattern).is_some();
+            |idx: &usize| crate::lookup::any_lookup(std::slice::from_ref(&deferred[*idx].pattern));
         if ready_indices.iter().any(is_lookup) && !ready_indices.iter().all(is_lookup) {
             ready_indices.retain(|idx| !is_lookup(idx));
         }
@@ -3910,6 +3940,10 @@ fn drain_ready_deferred(
         }
     }
 }
+
+/// The lookups of a group, by index: the variables each wants from the rows it runs on,
+/// and the patterns it follows.
+type Lookups = HashMap<usize, (HashSet<VarId>, Vec<usize>)>;
 
 /// Where a lookup runs among the joins of its group.
 #[derive(Default)]
@@ -3960,6 +3994,18 @@ fn place_lookup(
         }
         waits.extend(more);
     }
+    // What it cannot run before, for a left join or a MINUS between them. A MINUS
+    // follows all that is bound before it.
+    let mut first: HashSet<usize> = HashSet::new();
+    let mut open = barriers[i].clone();
+    while let Some(j) = open.pop() {
+        if first.insert(j) {
+            open.extend(&barriers[j]);
+            if patterns[j].order_role() == OrderRole::AntiJoin {
+                open.extend((0..j).filter(|&k| !produced[k].is_empty()));
+            }
+        }
+    }
     let mut joins: Vec<usize> = (0..patterns.len())
         .filter(|j| !waits.contains(j))
         .filter(|&j| {
@@ -3967,7 +4013,7 @@ fn place_lookup(
                 patterns[j].order_role(),
                 OrderRole::Join | OrderRole::LeftJoin
             ) && !matches!(patterns[j], Pattern::Bind { .. } | Pattern::Unwind { .. })
-                && crate::lookup::subjects_wanted(&patterns[j]).is_none()
+                && !crate::lookup::any_lookup(std::slice::from_ref(&patterns[j]))
         })
         .collect();
     let mut place = LookupPlace::default();
@@ -3984,7 +4030,7 @@ fn place_lookup(
     let output: HashSet<VarId> = produced[i].iter().copied().collect();
     let (behind, mut apart): (Vec<usize>, Vec<usize>) = joins
         .into_iter()
-        .partition(|&j| read[j].iter().any(|v| output.contains(v)));
+        .partition(|&j| !first.contains(&j) && read[j].iter().any(|v| output.contains(v)));
     // What is left shares nothing with the lookup. It can still match nothing,
     // such as a triple about a subject the query writes out, and then there is
     // no row to ask for. Joined to one that runs behind, it follows that one.
@@ -4002,8 +4048,8 @@ fn place_lookup(
 
 /// Whether the test at `i`, a `MINUS`, `EXISTS` or `NOT EXISTS`, keeps the same
 /// rows with the lookup at `j` still to run: it reads nothing the lookup adds.
-fn tests_without_lookup(i: usize, j: usize, patterns: &[Pattern]) -> bool {
-    let Some(wanted) = crate::lookup::subjects_wanted(&patterns[j]) else {
+fn tests_without_lookup(i: usize, j: usize, patterns: &[Pattern], lookups: &Lookups) -> bool {
+    let Some((wanted, _)) = lookups.get(&j) else {
         return false;
     };
     let read = patterns[i].referenced_vars();
@@ -4301,7 +4347,57 @@ mod tests {
         );
     }
 
-    /// Groups with no OPTIONAL pay nothing.
+    /// What a MINUS removes depends on whether `?a` is bound yet, so a pattern that binds
+    /// it stays behind. One that does not, or that binds what every row has, is free.
+    #[test]
+    fn a_minus_holds_back_what_binds_one_of_its_variables() {
+        let (s, a, q, n) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let minus = || Pattern::Minus(vec![triple(s, "status", a)]);
+        let bind = |var| Pattern::Bind {
+            var,
+            expr: Expression::Const(fluree_db_core::FlakeValue::Long(1)),
+        };
+        let values = |var| Pattern::Values {
+            vars: vec![var],
+            rows: vec![vec![crate::binding::Binding::iri("ex:open")]],
+        };
+        let after = |later: Pattern| {
+            let patterns = [triple(s, "name", n), minus(), later];
+            let barriers = left_join_order_barriers(&patterns, &HashSet::new());
+            let place = |of: &Pattern, order: &[Pattern]| {
+                let of = format!("{of:?}");
+                order.iter().position(|p| format!("{p:?}") == of).unwrap()
+            };
+            let order = reorder_patterns(&patterns, None, &HashSet::new());
+            let is_behind = place(&patterns[2], &order) > place(&patterns[1], &order);
+            assert!(is_behind || barriers[2].is_empty(), "{order:?}");
+            !barriers[2].is_empty()
+        };
+        for later in [
+            triple(q, "status", a),
+            values(a),
+            bind(a),
+            optional(q, "status", a),
+            Pattern::Union(vec![vec![triple(q, "status", a)], vec![bind(n)]]),
+            subquery_selecting(a, "of", q),
+        ] {
+            assert!(after(later.clone()), "{later:?}");
+        }
+        for later in [
+            triple(s, "knows", q),
+            values(s),
+            Pattern::Filter(Expression::Var(a)),
+            Pattern::Minus(vec![triple(q, "status", a)]),
+        ] {
+            assert!(!after(later.clone()), "{later:?}");
+        }
+        // With nothing before it to remove from, it waits for its own variables.
+        let first = [minus(), triple(q, "status", a), triple(s, "name", n)];
+        let barriers = left_join_order_barriers(&first, &HashSet::new());
+        assert_eq!(barriers, vec![Vec::<usize>::new(); 3]);
+    }
+
+    /// Groups with no OPTIONAL or MINUS pay nothing.
     #[test]
     fn left_join_barrier_is_empty_without_optionals() {
         let (s, o, y) = (VarId(0), VarId(1), VarId(2));
