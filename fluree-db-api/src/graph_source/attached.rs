@@ -21,7 +21,7 @@ use fluree_db_ledger::LedgerState;
 use fluree_db_nameservice::lifecycle::legacy_instance;
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 use fluree_db_policy::{HiddenValues, PolicyContext, PolicyWrapper};
-use fluree_db_query::lookup::{Attached, AttachedSource, LiveGraphs};
+use fluree_db_query::lookup::{Attached, AttachedSource, LiveGraphs, OF_AN_UPDATE};
 use fluree_vocab::rdf;
 
 use super::api::ApiSource;
@@ -53,7 +53,7 @@ impl Fluree {
                     ),
                 ));
             };
-            check_source(view, &record)?;
+            let refuses = check_source(view, &record)?;
             let opened = ApiSource::open(self, record)
                 .await
                 .map_err(ApiError::Query)?;
@@ -63,6 +63,7 @@ impl Fluree {
                 kinds: opened.mappings.kinds(),
                 records: records
                     .map_err(|why| refusal(view, &format!("it attaches '{id}', whose {why}")))?,
+                refuses,
             };
             keep_stored(view, &mut attached, &source.keep_stored)?;
             sources.push(attached);
@@ -139,8 +140,11 @@ impl Fluree {
     }
 }
 
-/// `sources` as attached for a reader of `view` that may not ask them.
-fn stored_only(view: &GraphDb, sources: Vec<AttachedSource>) -> Arc<Attached> {
+/// `sources` as attached for a write, which reads what `view` stores and asks none.
+fn stored_only(view: &GraphDb, mut sources: Vec<AttachedSource>) -> Arc<Attached> {
+    for source in &mut sources {
+        source.refuses = Some(Arc::from(OF_AN_UPDATE));
+    }
     Arc::new(Attached {
         ledger_id: Arc::clone(&view.ledger_id),
         snapshot: Arc::clone(&view.snapshot),
@@ -162,7 +166,12 @@ fn refusal(view: &GraphDb, why: &str) -> ApiError {
 /// Refuse to attach a source that is not one of the view's own ledger. Whoever can
 /// write a ledger's config would otherwise read with the credential of any source
 /// there is, under rules of their own.
-fn check_source(view: &GraphDb, record: &GraphSourceRecord) -> Result<()> {
+///
+/// One of another branch of the ledger is attached, as a branch starts with the config
+/// of the one it is made from. It is not asked, as whoever can write to one branch may
+/// not be able to write to the other: returned is what says so to a query that comes to
+/// a live subject.
+fn check_source(view: &GraphDb, record: &GraphSourceRecord) -> Result<Option<Arc<str>>> {
     let id = &record.graph_source_id;
     let refuse = |why: String| Err(refusal(view, &format!("it attaches '{id}', {why}")));
     if record.source_type != GraphSourceType::Api {
@@ -184,7 +193,8 @@ fn check_source(view: &GraphDb, record: &GraphSourceRecord) -> Result<()> {
             )
         }
     };
-    if *ledger != *view.snapshot.ledger_id {
+    let own = &view.snapshot.ledger_id;
+    if ledger.name() != own.name() {
         return refuse(format!(
             "which belongs to ledger '{ledger}'. A source can be attached to graphs of the \
              ledger it was registered with"
@@ -215,7 +225,12 @@ fn check_source(view: &GraphDb, record: &GraphSourceRecord) -> Result<()> {
              graph source to use the new ledger"
         )));
     }
-    Ok(())
+    Ok((ledger.branch() != own.branch()).then(|| {
+        Arc::from(format!(
+            "It is registered with ledger '{ledger}', and a query of another branch does not \
+             ask it. Read the property from '{ledger}'."
+        ))
+    }))
 }
 
 /// Leave to the graph the properties that its config keeps stored.

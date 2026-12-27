@@ -26,7 +26,9 @@ use self::reach::{Asking, Reads};
 mod attach;
 mod reach;
 
-pub use self::attach::{Attached, AttachedSource, AttachedTo, LiveGraphs, Stored, ViewReads};
+pub use self::attach::{
+    Attached, AttachedSource, AttachedTo, LiveGraphs, Stored, ViewReads, OF_AN_UPDATE,
+};
 pub use self::reach::Advice;
 use crate::binding::UnmatchedOptional;
 use crate::dataset::{DataSet, MemberKind};
@@ -403,17 +405,7 @@ pub async fn refuse_live(
     if !is_read {
         return Ok(());
     }
-    check_group(patterns, &Around::query(unmatched_optional)).map_err(|e| match e {
-        QueryError::LookupInput(LookupRefusal {
-            live: Some(live),
-            graph_source_id: source,
-            ..
-        }) => QueryError::InvalidQuery(format!(
-            "<{live}> is live: its values come from the graph source '{source}'. {}",
-            attach::OF_AN_UPDATE
-        )),
-        e => e,
-    })
+    check_group(patterns, &Around::query(unmatched_optional))
 }
 
 impl Sources {
@@ -875,6 +867,10 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
                         _ => ask.advice.map_or(Missing::Unbound, Missing::Within),
                     };
                     let attached = source.attached.as_ref();
+                    // No subject it can be given would do.
+                    if let Some(why) = attached.and_then(|attached| attached.refuses.as_ref()) {
+                        return Err(QueryError::InvalidQuery(why.clone()));
+                    }
                     return Err(QueryError::LookupInput(LookupRefusal {
                         var,
                         graph_source_id: Arc::clone(&source.graph_source_id),

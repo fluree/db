@@ -522,7 +522,8 @@ impl<'v> Callers<'v> {
         let reader = reader.downcast::<GraphDb>().map_err(|_| {
             QueryError::Internal("the reader of a graph with sources attached is no view".into())
         })?;
-        for source in &attached.sources {
+        let asked = attached.sources.iter();
+        for source in asked.filter(|source| source.refuses.is_none()) {
             let prior = self
                 .attached
                 .insert(&source.graph_source_id, Arc::clone(&reader));

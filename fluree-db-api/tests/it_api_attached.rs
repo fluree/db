@@ -2104,6 +2104,277 @@ async fn a_source_can_be_attached_to_one_graph() {
     }
 }
 
+/// `GRAPH ?g` goes over the named graphs, and what is attached to the default graph alone
+/// is not live in them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graph_variable_is_refused_only_where_it_can_be_a_live_graph() {
+    let world = world().await;
+    world.attach("shop:main", "f:liveEnabled false").await;
+    let named =
+        format!("GRAPH <urn:g:payees> {{ <{PAYEE}1> a <{PAY}Payee> ; <{PAY}status> \"NAMED\" }}");
+    world.write("shop:main", &named).await;
+    let attach = |target: &str| {
+        let live = format!(
+            "@prefix f: <https://ns.flur.ee/db#> .
+             GRAPH <urn:fluree:shop:main#config> {{
+                 <urn:cfg> f:graphOverrides <urn:cfg:g> .
+                 <urn:cfg:g> a f:GraphConfig ; f:targetGraph {target} ; f:liveDefaults <urn:cfg:g:live> .
+                 <urn:cfg:g:live> f:liveEnabled true ; f:liveSource <urn:cfg:payees> .
+                 <urn:cfg:payees> f:apiSource <payees-api:main> .
+             }}"
+        );
+        let world = &world;
+        async move { world.write("shop:main", &live).await }
+    };
+    let graph = world.fluree.graph("shop:main");
+    let select = |body: &str| {
+        let query = sparql("", body);
+        let graph = &graph;
+        async move {
+            let answer = graph.query().sparql(&query).execute_formatted().await;
+            answer.map(|answer| rows_of(&answer))
+        }
+    };
+    let insert = |body: &str| {
+        let update = format!("PREFIX ex: <{PAY}>\nINSERT {{ ?p ex:was ?s }} WHERE {{ {body} }}");
+        let graph = &graph;
+        async move {
+            graph
+                .transact()
+                .sparql_update(&update)
+                .commit()
+                .await
+                .map(|_| ())
+        }
+    };
+    const REFUSED: &str = "GRAPH with a variable; name the graph";
+    let free = [
+        "GRAPH ?g { ?p ex:status ?s }",
+        "{ SELECT ?g WHERE { GRAPH ?g { ?x a ex:Payee } } } GRAPH ?g { ?p ex:status ?s }",
+    ];
+    let bound = [
+        "VALUES ?g { <shop:main> } GRAPH ?g { ?p ex:status ?s }",
+        "BIND(<shop:main> AS ?g) GRAPH ?g { ?p ex:status ?s }",
+        "{ SELECT (MIN(?x) AS ?g) WHERE { ?x a ex:Payee } } GRAPH ?g { ?p ex:status ?s }",
+    ];
+
+    attach("f:defaultGraph").await;
+    for body in free {
+        let rows = select(body).await.unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert!(
+            rows.len() == 1 && rows[0].contains("NAMED"),
+            "{body}: {rows:?}"
+        );
+        insert(body).await.unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+    for body in bound {
+        for error in [select(body).await.err(), insert(body).await.err()] {
+            let error = error.unwrap_or_else(|| panic!("{body}: not refused"));
+            assert!(error.to_string().contains(REFUSED), "{body}: {error}");
+        }
+    }
+    attach("<urn:g:payees>").await;
+    // Read as the graph itself, the ledger's name is that graph. This one is a payee there
+    // alone.
+    let only = format!("GRAPH <urn:g:payees> {{ <{PAYEE}77> a <{PAY}Payee> }}");
+    world.write("shop:main", &only).await;
+    let own = sparql("", "GRAPH <shop:main> { <PAYEE/77> ex:status ?s }");
+    let of_graph = world.fluree.graph("shop:main#urn:g:payees");
+    let rows = of_graph.query().sparql(&own).execute_formatted().await;
+    assert_eq!(rows_of(&rows.unwrap()), [""; 0]);
+    assert_eq!(world.asked(), ["/payees/77"]);
+    for body in free {
+        for error in [select(body).await.err(), insert(body).await.err()] {
+            let error = error.unwrap_or_else(|| panic!("{body}: not refused"));
+            assert!(error.to_string().contains(REFUSED), "{body}: {error}");
+        }
+    }
+    assert_eq!(world.asked(), [""; 0]);
+}
+
+/// A branch has the config of the one it is made from. Its queries do not ask a source
+/// of that one, and are refused where they read what it supplies. All others are as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_is_asked_only_by_the_branch_it_is_registered_with() {
+    let world = world().await;
+    let fluree = &world.fluree;
+    fluree
+        .create_branch("shop", "fixes", None, None)
+        .await
+        .unwrap();
+    let on = |ledger: &str, body: &str| {
+        let query = sparql(&format!("FROM <{ledger}>"), body);
+        let world = &world;
+        async move { world.run(&query).await }
+    };
+    // What it holds of its own is no reason to ask about it.
+    let added = format!("<{PAYEE}8> <{PAY}floor> 1 . <urn:added> a <{PAY}Payee> .");
+    world.write("shop:fixes", &added).await;
+
+    for (body, rows) in [
+        ("SELECT (COUNT(*) AS ?n) WHERE ?payee a ex:Payee", 1),
+        ("?payee a ex:Payee", COUNT + 1),
+        ("?payee a ex:Payee ; ex:displayName ?n ; ex:knows ?k", COUNT),
+        // It is not live for a payment.
+        ("?payment a ex:Payment ; ex:status ?s", 6),
+        ("?m a ex:Method ; ex:cap ?c", 2 * COUNT),
+    ] {
+        let got = on("shop:fixes", body).await;
+        let got = got.unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert_eq!(got.len(), rows, "{body}: {got:?}");
+    }
+    let all = on("shop:fixes", "?payee a ex:Payee ; ?p ?o").await.unwrap();
+    assert!(!all.is_empty() && !all.iter().any(|row| row.contains("STALE")));
+    let body = json!({"@id": "?p", "@type": "ex:Payee"});
+    let nodes = selecting("shop:fixes", &json!({"?p": ["*"]}), &body, 0);
+    let nodes = world.nodes(&nodes).await.unwrap().to_string();
+    assert!(nodes.contains("n1") && !nodes.contains("STALE"), "{nodes}");
+
+    let refused = |error: ApiError, what: &str| {
+        let text = error.to_string();
+        let why = "It is registered with ledger 'shop:main', and a query of another branch does \
+                   not ask it. Read the property from 'shop:main'.";
+        assert!(
+            text.contains("is live for") && text.contains(why),
+            "{what}: {text}"
+        );
+        assert_eq!(error.status_code(), 400, "{what}: {text}");
+    };
+    for body in [
+        "?payee a ex:Payee ; ex:status ?s",
+        "?x ex:status ?s",
+        "?payee a ex:Payee OPTIONAL { ?payee ex:status ?s }",
+        "?payee a ex:Payee FILTER NOT EXISTS { ?payee ex:limit ?l }",
+        "?payee a ex:Payee ; ex:method ?m . ?m ex:cap ?c",
+        "<PAYEE/1> ex:status ?s",
+        "<urn:added> ex:status ?s",
+    ] {
+        let error = on("shop:fixes", body).await.err();
+        refused(error.unwrap_or_else(|| panic!("{body}: not refused")), body);
+    }
+    let read = json!({"@id": "?p", "@type": "ex:Payee", "ex:status": "?s"});
+    for query in [
+        selecting("shop:fixes", &json!(["?p", "?s"]), &read, 0),
+        selecting("shop:fixes", &json!({"?p": ["@id", "ex:status"]}), &body, 0),
+    ] {
+        let error = fluree.query_from().jsonld(&query).execute_formatted().await;
+        let error = error
+            .err()
+            .unwrap_or_else(|| panic!("{query}: not refused"));
+        refused(error, &query.to_string());
+    }
+    assert_eq!(world.asked(), [""; 0]);
+
+    // Beside it, the other branch asks as it does alone.
+    let joined = sparql(
+        "FROM <shop:fixes> FROM NAMED <shop:main>",
+        "?p ex:floor 1 GRAPH <shop:main> { ?p ex:status ?s }",
+    );
+    let rows = world.run(&joined).await.unwrap();
+    assert!(rows.len() == 1 && rows[0].contains("ACTIVE"), "{rows:?}");
+    assert_eq!(world.asked(), ["/payees/8"]);
+    for from in [
+        "FROM <shop:main> FROM <shop:fixes>",
+        "FROM <shop:fixes> FROM <shop:main>",
+    ] {
+        let both = sparql(from, "?p a ex:Payee ; ex:status ?s");
+        refused(world.run(&both).await.expect_err(from), from);
+    }
+    world.asked();
+
+    // A write reads what the branch stores.
+    let update = |ledger: &'static str, body: &str| {
+        let update = format!("PREFIX ex: <{PAY}>\n{body}");
+        async move {
+            let graph = fluree.graph(ledger);
+            graph
+                .transact()
+                .sparql_update(&update)
+                .commit()
+                .await
+                .map(|_| ())
+        }
+    };
+    for body in [
+        "DELETE { ?p ex:displayName ?n } INSERT { ?p ex:displayName \"renamed\" }
+         WHERE { ?p a ex:Payee ; ex:displayName ?n FILTER(?n = \"n2\") }",
+        "DELETE { ?p ex:status ?s } INSERT { ?p ex:status \"NEW\" }
+         WHERE { ?p ex:displayName \"renamed\" OPTIONAL { ?p ex:status ?s } }",
+    ] {
+        update("shop:fixes", body)
+            .await
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+    let copies = "INSERT { ?p ex:was ?s } WHERE { ?p a ex:Payee ; ex:status ?s }";
+    let error = update("shop:fixes", copies).await.unwrap_err().to_string();
+    assert!(
+        error.contains("An update reads only what the graph stores"),
+        "{error}"
+    );
+    // Who may be asked about is up to the ledger the source is registered with.
+    let gone = format!("DELETE DATA {{ <{PAYEE}7> a ex:Payee }}");
+    update("shop:fixes", &gone).await.unwrap();
+    let beside = sparql(
+        "FROM <shop:main> FROM NAMED <shop:fixes>",
+        "?p a ex:Payee ; ex:status ?s GRAPH <shop:fixes> { ?p ex:floor ?f }",
+    );
+    assert_eq!(world.run(&beside).await.unwrap().len(), COUNT - 1);
+    assert_eq!(world.asked(), all_payees());
+    let t = fluree.ledger("shop:fixes").await.unwrap().t();
+    let stored = "?p ex:displayName \"renamed\" ; ex:status ?s";
+    let stored = on(&format!("shop:fixes@t:{t}"), stored).await.unwrap();
+    assert!(stored.len() == 1 && stored[0].contains("NEW"), "{stored:?}");
+
+    // What it changed is live again where it is merged to.
+    let strategy = fluree_db_api::ConflictStrategy::default();
+    let merged = fluree.merge_branch("shop", "fixes", None, strategy).await;
+    merged.unwrap();
+    let renamed = "?p ex:displayName \"renamed\" ; ex:status ?s";
+    let renamed = on("shop:main", renamed).await.unwrap();
+    assert!(
+        renamed.len() == 1 && renamed[0].contains("ACTIVE"),
+        "{renamed:?}"
+    );
+    assert_eq!(world.asked(), ["/payees/2"]);
+
+    // A source of the branch's own is asked there, beside one that is not, and not by a
+    // branch of the branch.
+    let own = world.source("payments-api", "shop:fixes", PAYMENTS);
+    fluree.create_api_graph_source(own).await.unwrap();
+    world
+        .write(
+            "shop:fixes",
+            "@prefix f: <https://ns.flur.ee/db#> .
+             GRAPH <urn:fluree:shop:fixes#config> {
+                 <urn:cfg:live> f:liveSource <urn:cfg:payees>, <urn:cfg:payments> .
+                 <urn:cfg:payments> f:apiSource <payments-api:main> .
+             }",
+        )
+        .await;
+    let paid = "?payment a ex:Payment ; ex:status ?s ; ex:fee ?fee";
+    let rows = on("shop:fixes", paid).await.unwrap();
+    assert!(
+        rows.len() == 6 && rows.iter().all(|row| row.contains("PAID")),
+        "{rows:?}"
+    );
+    assert_eq!(world.asked().len(), 6);
+    let error = on("shop:fixes", "?payee a ex:Payee ; ex:status ?s").await;
+    refused(error.unwrap_err(), "beside a source of its own");
+    fluree
+        .create_branch("shop", "more", Some("fixes"), None)
+        .await
+        .unwrap();
+    let error = on("shop:more", "?payee a ex:Payee ; ex:status ?s").await;
+    refused(error.unwrap_err(), "on a branch of the branch");
+    let error = on("shop:more", paid).await.unwrap_err().to_string();
+    assert!(
+        error.contains("registered with ledger 'shop:fixes'"),
+        "{error}"
+    );
+    assert_eq!(on("shop:more", "?p a ex:Payment").await.unwrap().len(), 6);
+    assert_eq!(world.asked(), [""; 0]);
+}
+
 /// An explain names what is read from a source.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_explain_names_what_is_live() {

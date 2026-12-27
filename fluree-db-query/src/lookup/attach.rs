@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use fluree_db_core::{GraphId, LedgerSnapshot, OverlayProvider, Sid};
+use fluree_db_core::{GraphId, LedgerSnapshot, OverlayProvider, Sid, FIRST_USER_GRAPH_ID};
 use fluree_db_policy::{PolicyContext, PolicyWrapper, RulesGraph};
 use fluree_db_r2rml::mapping::NodeKind;
 use fluree_vocab::rdf;
@@ -54,9 +54,8 @@ pub struct Attached {
     /// they supply is shown under it. `None` when the graph has none.
     pub policy: Option<Arc<PolicyContext>>,
     pub sources: Vec<AttachedSource>,
-    /// Who reads the graph, for the provider that asks the sources. `None` for the
-    /// WHERE of an update, which reads what the graph stores: one that reads a live
-    /// property of a live subject is refused.
+    /// Who reads the graph, for the provider that asks the sources. `None` where none
+    /// of them is to be asked.
     pub reader: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -64,7 +63,7 @@ pub struct Attached {
 pub type LiveGraphs = HashMap<GraphId, Arc<Attached>>;
 
 /// What an update is told that reads a live property.
-pub(super) const OF_AN_UPDATE: &str =
+pub const OF_AN_UPDATE: &str =
     "An update reads only what the graph stores. It can match a stored value with a variable \
      that it uses only to delete that value, and so replace it, but not compare or copy it. To \
      use the stored value, list the property in f:keepStored.";
@@ -79,6 +78,9 @@ pub struct AttachedSource {
     /// Those of them that are records, which it is asked about, by place, each with
     /// the classes that the graph stores for its members.
     pub records: Vec<(usize, Vec<String>)>,
+    /// Why it is not to be asked, which refuses a read of a live property of a live
+    /// subject. The WHERE of an update, which reads what the graph stores, asks none.
+    pub refuses: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Attached {
@@ -149,7 +151,7 @@ pub struct AttachedTo {
     pub nested: bool,
     /// The live property read, for messages.
     pub reads: Arc<str>,
-    /// Why it is not to be asked, for the WHERE of an update.
+    /// Why it is not to be asked, if it is not.
     pub refuses: Option<String>,
 }
 
@@ -262,6 +264,8 @@ pub(super) struct Attachments<'a> {
     described: HashMap<Arc<str>, Arc<LookupDescription>>,
     /// The variables that an update binds to a stored value only to delete it.
     replaced: HashSet<VarId>,
+    /// Those bound by more than the graphs that `GRAPH` with a variable goes over.
+    bound: HashSet<VarId>,
 }
 
 /// A pattern of a group, by its place there.
@@ -311,6 +315,7 @@ impl<'a> Attachments<'a> {
             view,
             described: HashMap::new(),
             replaced: HashSet::new(),
+            bound: HashSet::new(),
         }
     }
 
@@ -367,20 +372,17 @@ impl<'a> Attachments<'a> {
         {
             let attached = self.enforcers().into_iter();
             let attached = attached.filter_map(|enforcer| enforcer.attached());
-            let sources: Vec<(&AttachedSource, bool)> = attached
-                .flat_map(|attached| {
-                    let is_asked = attached.reader.is_some();
-                    let sources = attached.sources.iter();
-                    sources.map(move |source| (source, is_asked))
-                })
-                .collect();
+            let sources: Vec<&AttachedSource> =
+                attached.flat_map(|attached| &attached.sources).collect();
             if sources.is_empty() {
                 return Ok(false);
             }
             let named = self.predicates_of(query);
-            for (source, is_asked) in sources {
+            for source in sources {
                 if source.supplies().any(|p| named.contains(p)) {
-                    read.insert(Arc::clone(&source.graph_source_id), is_asked);
+                    let id = Arc::clone(&source.graph_source_id);
+                    // One graph of several can be the one it is asked for.
+                    *read.entry(id).or_default() |= source.refuses.is_none();
                 }
             }
         }
@@ -404,6 +406,7 @@ impl<'a> Attachments<'a> {
             })?;
             self.described.insert(source, described);
         }
+        self.bound = bound_beside_graphs(query);
         let default = self.default_scope();
         self.refuse_in_modifiers(query.grouping.as_ref(), &query.order_binds, &default)?;
         if let Some(post) = &query.post_values {
@@ -510,17 +513,29 @@ impl<'a> Attachments<'a> {
             }
             (GraphName::Iri(iri), None) => match single_ledger_graph(self.snapshot, self.t, iri) {
                 SingleLedgerGraph::User(g_id) => self.hosts_of_graph(g_id),
-                SingleLedgerGraph::Default => self.hosts_of_graph(fluree_db_core::DEFAULT_GRAPH_ID),
+                // The graph that the view is of.
+                SingleLedgerGraph::Default => self.hosts_of(self.view.policy, self.g_id),
                 _ => Vec::new(),
             },
-            (GraphName::Var(_), Some(dataset)) => dataset
-                .named_graphs_iter()
-                .flat_map(|(_, graph)| self.hosts_of_member(graph))
-                .collect(),
-            (GraphName::Var(_), None) => {
-                let mut hosts = self.hosts_of(self.view.policy, self.g_id);
-                for enforcer in self.view.graphs.into_iter().flat_map(GraphPolicies::own) {
-                    hosts.extend(self.hosts_of(enforcer, self.g_id));
+            // It goes over the named graphs. One that is bound to the ledger's own name
+            // reads the default graph, or in a view of one graph, that graph.
+            (GraphName::Var(var), Some(dataset)) => {
+                let aliases = dataset.named_graph_aliases_iter();
+                let aliases = aliases.filter(|_| self.bound.contains(var));
+                let graphs = dataset.named_graphs_iter().chain(aliases);
+                graphs
+                    .flat_map(|(_, graph)| self.hosts_of_member(graph))
+                    .collect()
+            }
+            (GraphName::Var(var), None) => {
+                let graphs = self.snapshot.graph_registry.iter_visible_entries(self.t);
+                let graphs = graphs.map(|(g_id, _)| g_id);
+                let mut hosts: Vec<Host> = graphs
+                    .filter(|g_id| *g_id >= FIRST_USER_GRAPH_ID)
+                    .flat_map(|g_id| self.hosts_of_graph(g_id))
+                    .collect();
+                if self.bound.contains(var) {
+                    hosts.extend(self.hosts_of(self.view.policy, self.g_id));
                 }
                 hosts
             }
@@ -1115,10 +1130,8 @@ impl<'a> Attachments<'a> {
         };
         let policy = Arc::new(policy.decided_in(graph.clone()));
         let reads = iri_of(&patterns[0].p, self.snapshot).unwrap_or_default();
-        let refuses = match host.attached.reader {
-            Some(_) => None,
-            None => Some(format!("{} {OF_AN_UPDATE}", is_live(&reads, source))),
-        };
+        let refuses = source.refuses.as_ref();
+        let refuses = refuses.map(|why| format!("{} {why}", is_live(&reads, source)));
         Ok(LookupSource {
             // No dataset has a member of this name.
             graph: Arc::from(format!("live:{id}")),
@@ -1255,6 +1268,24 @@ impl<'a> Attachments<'a> {
         };
         object.as_ref() == Some(to)
     }
+}
+
+/// The variables of `query` that a pattern can bind other than by going over graphs.
+fn bound_beside_graphs(query: &Query) -> HashSet<VarId> {
+    let mut bound = HashSet::new();
+    crate::ir::walk::for_each_pattern(query, &mut |pattern| match pattern {
+        // What is in it is visited itself.
+        Pattern::Graph { .. }
+        | Pattern::Optional(_)
+        | Pattern::Union(_)
+        | Pattern::DefaultGraphSource { .. } => {}
+        Pattern::Subquery(sub) => {
+            let inside = crate::ir::pattern::produced_vars_of(&sub.patterns);
+            bound.extend(sub.select.iter().filter(|var| !inside.contains(var)));
+        }
+        other => bound.extend(other.produced_vars()),
+    });
+    bound
 }
 
 /// What a message says of a live property.

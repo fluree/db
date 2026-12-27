@@ -351,7 +351,8 @@ These are refused, with an error that names the live property:
 
 - A query that does not narrow down to subjects first
 - A property path that repeats (`ex:partner+`), and a shortest path
-- `GRAPH ?g { … }`, where one of the graphs has a source attached
+- `GRAPH ?g { … }`, where one of the named graphs has a source attached. The default
+  graph counts too when something else binds `?g`, as `VALUES` can name it
 - An `EXISTS` in `HAVING`, `ORDER BY` or a `SELECT` expression
 - The reverse of a live property in a node selection
 
@@ -421,7 +422,36 @@ named in a `GRAPH` block, which then reads it as registered.
 
 A config that cannot be followed, such as one that names a source that was dropped,
 is an error for every query of the graph. It is not read as attaching nothing, which
-would show the hidden values.
+would show the hidden values. A clone of the ledger on a server that does not have the
+source is in the same position: register the source there under the same name, or write
+`f:liveEnabled false` to the clone's config.
+
+### On a branch
+
+A branch starts with the config of the branch it is made from, so the same sources are
+attached to it. It does not ask them: a source is asked only by queries of the branch
+in its `--ledger`. Someone who can write to `payments:fixes` alone could otherwise add
+a payee there and look it up.
+
+On the branch, the stored values are hidden as they are on `payments:main`, and a query
+that reads a live property is refused with an error that says where to read it. All
+other queries work as on any branch, and so do [writes](#writing-to-a-live-property),
+under the same rules as on `payments:main`. To join live values to what the branch
+holds, name both:
+
+```sparql
+PREFIX ex: <https://example.org/pay#>
+SELECT ?payee ?name ?status
+FROM <payments:fixes>
+FROM NAMED <payments:main>
+WHERE {
+  ?payee a ex:Payee ; ex:displayName ?name .
+  GRAPH <payments:main> { ?payee ex:status ?status }
+}
+```
+
+A source registered with `--ledger payments:fixes` can be attached to that branch, and
+is asked there.
 
 ## Who can look up what
 
