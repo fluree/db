@@ -147,10 +147,14 @@ pub enum Asked {
 impl LookupBlock {
     /// The variables it runs after whatever may bind.
     pub fn inputs(&self) -> impl Iterator<Item = VarId> + '_ {
-        let links = self.sources.iter().filter_map(|s| s.attached.as_ref());
-        let links = links.flat_map(|attached| attached.uncertain_links());
         let asked = self.sources.iter().flat_map(LookupSource::asked);
-        asked.chain(links.flat_map(Pattern::referenced_vars))
+        asked.chain(self.uncertain_links().flat_map(Pattern::referenced_vars))
+    }
+
+    /// The links to what it reads that may not hold on every row.
+    pub fn uncertain_links(&self) -> impl Iterator<Item = &Pattern> {
+        let attached = self.sources.iter().filter_map(|s| s.attached.as_ref());
+        attached.flat_map(|attached| attached.uncertain_links())
     }
 
     /// Those of them that must be bound, on every row.
@@ -919,21 +923,18 @@ fn check_pattern(pattern: &Pattern, around: &Around) -> Result<()> {
 /// or `None` when it holds no lookup that those rows reach. A `MINUS` or a
 /// sub-`SELECT` binds its own.
 pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
-    fn of_group(patterns: &[Pattern]) -> Option<HashSet<VarId>> {
-        let mut wanted: Option<HashSet<VarId>> = None;
-        for vars in patterns.iter().filter_map(subjects_wanted) {
-            wanted.get_or_insert_default().extend(vars);
-        }
-        let wanted = wanted.as_mut()?;
-        for pattern in patterns {
-            if !matches!(pattern, Pattern::Lookup(_)) {
-                for var in must_bind_vars(pattern, BindTargets::Bound) {
-                    wanted.remove(&var);
-                }
-            }
-        }
-        Some(std::mem::take(wanted))
-    }
+    wanted_by(pattern, None)
+}
+
+/// The same, where nothing but `bindable` can be bound on those rows.
+pub(crate) fn subjects_wanted_of(
+    pattern: &Pattern,
+    bindable: &HashSet<VarId>,
+) -> Option<HashSet<VarId>> {
+    wanted_by(pattern, Some(bindable))
+}
+
+fn wanted_by(pattern: &Pattern, bindable: Option<&HashSet<VarId>>) -> Option<HashSet<VarId>> {
     match pattern {
         Pattern::Lookup(block) => Some(block.inputs().collect()),
         Pattern::Optional(inner)
@@ -943,10 +944,10 @@ pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
         | Pattern::Graph {
             patterns: inner, ..
         }
-        | Pattern::EdgeAnnotation { body: inner, .. } => of_group(inner),
+        | Pattern::EdgeAnnotation { body: inner, .. } => wanted_by_group(inner, bindable),
         Pattern::Union(branches) => branches
             .iter()
-            .filter_map(|branch| of_group(branch))
+            .filter_map(|branch| wanted_by_group(branch, bindable))
             .reduce(|mut all, branch| {
                 all.extend(branch);
                 all
@@ -954,7 +955,7 @@ pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
         Pattern::Filter(expr) | Pattern::Bind { expr, .. } | Pattern::Unwind { list: expr, .. } => {
             let mut wanted: Option<HashSet<VarId>> = None;
             expr.for_each_embedded_patterns(&mut |inner| {
-                if let Some(vars) = of_group(inner) {
+                if let Some(vars) = wanted_by_group(inner, bindable) {
                     wanted.get_or_insert_default().extend(vars);
                 }
             });
@@ -962,6 +963,70 @@ pub(crate) fn subjects_wanted(pattern: &Pattern) -> Option<HashSet<VarId>> {
         }
         _ => None,
     }
+}
+
+/// What those in a group need from outside it. One can be given what it needs by
+/// another, which may need something itself.
+fn wanted_by_group(
+    patterns: &[Pattern],
+    bindable: Option<&HashSet<VarId>>,
+) -> Option<HashSet<VarId>> {
+    if !any_lookup(patterns) {
+        return None;
+    }
+    // What one of them binds, on every row or on some.
+    let mut given: HashSet<VarId> = HashSet::new();
+    let mut some_rows: HashSet<VarId> = HashSet::new();
+    // Of each that holds a lookup, what it wants and what it gives the others.
+    let mut waiting: Vec<(HashSet<VarId>, HashSet<VarId>)> = Vec::new();
+    for (at, pattern) in patterns.iter().enumerate() {
+        let within = bindable.map(|outside| {
+            let others = patterns
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != at);
+            let others = others.flat_map(|(_, other)| other.produced_vars());
+            others.chain(outside.iter().copied()).collect()
+        });
+        let mut gives = must_bind_vars(pattern, BindTargets::Bound);
+        let wants = wanted_by(pattern, within.as_ref());
+        let is_wanted = |var: &VarId| wants.as_ref().is_some_and(|wants| wants.contains(var));
+        some_rows.extend(pattern.produced_vars().iter().filter(|var| !is_wanted(var)));
+        gives.retain(|var| !is_wanted(var));
+        match wants {
+            None => given.extend(gives),
+            Some(wants) => waiting.push((wants, gives)),
+        }
+    }
+    // What only the group can bind does not come from outside, also where it does so on
+    // some rows only.
+    let can_come = |var: &VarId| {
+        !some_rows.contains(var) || bindable.is_none_or(|outside| outside.contains(var))
+    };
+    let gives = waiting.iter().flat_map(|(_, gives)| gives);
+    let every_row: HashSet<VarId> = given.iter().chain(gives).copied().collect();
+    let mut outside: HashSet<VarId> = HashSet::new();
+    for (wants, _) in &mut waiting {
+        wants.retain(|var| every_row.contains(var) || can_come(var));
+        outside.extend(wants.iter().filter(|var| !every_row.contains(var)));
+    }
+    while !waiting.is_empty() {
+        let has = |var: &VarId| given.contains(var) || outside.contains(var);
+        let ready = waiting.iter().position(|(wants, _)| wants.iter().all(has));
+        let next = ready.unwrap_or_else(|| {
+            // What is left waits for each other. One is given what it wants from
+            // outside: the first that can be.
+            let can_be = |var: &VarId| has(var) || bindable.is_none_or(|b| b.contains(var));
+            let mut left = waiting.iter();
+            left.position(|(wants, _)| wants.iter().all(can_be))
+                .unwrap_or(0)
+        });
+        let (wants, gives) = waiting.remove(next);
+        outside.extend(wants.into_iter().filter(|var| !given.contains(var)));
+        given.extend(gives);
+    }
+    outside.retain(can_come);
+    Some(outside)
 }
 
 /// The variables that say what the lookups in `pattern` ask: their subjects,
@@ -982,7 +1047,24 @@ pub(crate) fn asked_vars(pattern: &Pattern) -> HashSet<VarId> {
 
 /// Whether any of `patterns` holds a lookup its rows reach.
 pub(crate) fn any_lookup(patterns: &[Pattern]) -> bool {
-    patterns.iter().any(|p| subjects_wanted(p).is_some())
+    patterns.iter().any(|pattern| match pattern {
+        Pattern::Lookup(_) => true,
+        Pattern::Optional(inner)
+        | Pattern::Exists(inner)
+        | Pattern::NotExists(inner)
+        | Pattern::DefaultGraphSource { patterns: inner }
+        | Pattern::Graph {
+            patterns: inner, ..
+        }
+        | Pattern::EdgeAnnotation { body: inner, .. } => any_lookup(inner),
+        Pattern::Union(branches) => branches.iter().any(|branch| any_lookup(branch)),
+        Pattern::Filter(expr) | Pattern::Bind { expr, .. } | Pattern::Unwind { list: expr, .. } => {
+            let mut found = false;
+            expr.for_each_embedded_patterns(&mut |inner| found |= any_lookup(inner));
+            found
+        }
+        _ => false,
+    })
 }
 
 /// The block of a group that is one lookup, beside nothing but `FILTER`s that
@@ -1293,6 +1375,35 @@ mod tests {
             let text = format!("{patterns:?}");
             assert_eq!(asked(patterns), (asks, apart), "{text}");
         }
+    }
+
+    /// Of what the lookups of a group ask about, what another of them binds does not
+    /// come from outside. Where each binds what the other asks about, one does: the one
+    /// that can.
+    #[test]
+    fn a_group_wants_only_what_it_cannot_bind() {
+        let wants = |patterns: &[Pattern], bindable: &[VarId]| {
+            let bindable = bindable.iter().copied().collect();
+            let group = Pattern::Optional(patterns.to_vec());
+            subjects_wanted_of(&group, &bindable).expect("a lookup")
+        };
+        let method = lookup(vec![triple(P, "method", N)]);
+        let limit = lookup(vec![triple(N, "limit", S)]);
+        let agent = lookup(vec![triple(N, "agent", P)]);
+        let of = |var| HashSet::from([var]);
+        assert_eq!(wants(&[limit.clone(), method.clone()], &[P, N]), of(P));
+        assert_eq!(wants(&[method.clone(), agent.clone()], &[P]), of(P));
+        assert_eq!(wants(&[method.clone(), agent], &[N]), of(N));
+        // One of its branches reads the method, and both bind the payee.
+        let of_payee = triple(P, "other", B);
+        let branches = vec![vec![of_payee.clone(), limit], vec![of_payee]];
+        assert_eq!(wants(&[Pattern::Union(branches), method], &[P]), of(P));
+        // Bound on some rows only, but by nothing outside.
+        let limit = lookup(vec![triple(N, "limit", S)]);
+        let some_rows = [Pattern::Optional(vec![triple(P, "other", N)]), limit];
+        assert_eq!(wants(&some_rows, &[P]), HashSet::new());
+        assert_eq!(wants(&some_rows, &[P, N]), of(N));
+        assert_eq!(subjects_wanted(&triple(P, "status", S)), None);
     }
 
     #[test]

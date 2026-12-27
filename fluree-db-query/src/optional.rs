@@ -1496,6 +1496,10 @@ pub struct PlanTreeOptionalBuilder {
     /// True when some inner FILTER could still evaluate `true` with an UNBOUND
     /// operand, which makes [`Self::inner_bindable_vars`] too narrow a gate.
     filters_tolerate_unbound: bool,
+    /// Variables that the inner patterns read only as links that may not hold on a
+    /// row ([`AttachedTo::uncertain_links`](crate::lookup::AttachedTo)). One without
+    /// a value says that its link does not, and the row can match all the same.
+    link_vars: HashSet<VarId>,
     /// Stats for nested query optimization
     stats: Option<Arc<StatsView>>,
     /// Planning context captured at planner-time for the per-row inner subplan.
@@ -1569,6 +1573,13 @@ impl PlanTreeOptionalBuilder {
             .flat_map(Pattern::produced_vars)
             .collect();
         let filters_tolerate_unbound = inner_patterns.iter().any(pattern_filters_tolerate_unbound);
+        let mut link_vars: HashSet<VarId> = HashSet::new();
+        crate::ir::walk::for_each_pattern_in(&inner_patterns, &mut |p| {
+            if let Pattern::Lookup(block) = p {
+                link_vars.extend(block.uncertain_links().flat_map(Pattern::referenced_vars));
+            }
+        });
+        link_vars.retain(|v| !inner_bindable_vars.contains(v));
 
         Self {
             inner_patterns,
@@ -1578,6 +1589,7 @@ impl PlanTreeOptionalBuilder {
             shared_var_indices,
             inner_bindable_vars,
             filters_tolerate_unbound,
+            link_vars,
             stats,
             planning,
         }
@@ -1787,6 +1799,7 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
             let mut unmatchable = false;
             for &c in &corr_cols {
                 let b = required_batch.get_by_col(row, c);
+                let is_link = || self.link_vars.contains(&req_schema[c]);
                 if matches!(b, Binding::Unbound) {
                     if self.filters_tolerate_unbound
                         || self.inner_bindable_vars.contains(&req_schema[c])
@@ -1797,10 +1810,10 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
                     // Read-only and unbound: no inner solution can supply it and
                     // the filter that reads it errors either way — the no-match
                     // row is the answer, exactly as before this fix.
-                    unmatchable = true;
+                    unmatchable |= !is_link();
                     continue;
                 }
-                unmatchable |= b.is_poisoned();
+                unmatchable |= b.is_poisoned() && !is_link();
             }
             if unbound_bindable {
                 row_keys.push(RowKey::PerRow);

@@ -329,6 +329,7 @@ async fn world() -> World {
             let body = body.or_else(|| Some(of_kind("foreign", id("/foreign/")?)));
             let banked_id = id("/banked/").or_else(|| id("/traders/"));
             let body = body.or_else(|| banked_id.map(banked));
+            let body = body.or_else(|| id("/pool/").map(pooled));
             seen.lock().unwrap().push(path);
             if failing.load(Ordering::Relaxed) {
                 return ResponseTemplate::new(500).set_body_string("secret");
@@ -386,17 +387,29 @@ fn twin_of(ledger: &str) -> &'static str {
     match ledger {
         "mixed:main" => "mixed-twin:main",
         "banks:main" => "banks-twin:main",
+        "pool:main" => "pool-twin:main",
+        "part:main" => "part-twin:main",
         _ => "twin:main",
     }
 }
 
 /// Compare the answer over `ledger` with the one over the twin.
 async fn compare(world: &World, ledger: &str, body: &str) -> Result<usize, String> {
-    let twin = twin_of(ledger);
-    let want = world.run(&sparql(&format!("FROM <{twin}>"), body)).await;
+    compare_from(world, "FROM <L>", ledger, body).await
+}
+
+/// The same, where `from` names `ledger` as `L`.
+async fn compare_from(
+    world: &World,
+    from: &str,
+    ledger: &str,
+    body: &str,
+) -> Result<usize, String> {
+    let of = |ledger: &str| sparql(&from.replace("<L>", &format!("<{ledger}>")), body);
+    let want = world.run(&of(twin_of(ledger))).await;
     let want = want.map_err(|e| format!("over the twin: {e}"))?;
     assert_eq!(world.asked(), [""; 0]);
-    let got = world.run(&sparql(&format!("FROM <{ledger}>"), body)).await;
+    let got = world.run(&of(ledger)).await;
     let got = got.map_err(|e| e.to_string())?;
     if got == want {
         return Ok(got.len());
@@ -1648,6 +1661,10 @@ async fn cypher_and_graphql_read_live() {
         "MATCH (p:Payee) WITH p, p.status AS s RETURN s, count(p)",
         "MATCH (x:Payment)-[:to]->(p) RETURN x.status, p.displayName, p.status",
         "MATCH (p:Payee) WHERE p.limit IS NULL RETURN p.displayName",
+        // No one else has the method, so `q` is null.
+        "MATCH (p:Payee)-[:method]->(m) OPTIONAL MATCH (q:Payment)-[:method]->(m)
+         OPTIONAL MATCH (p)-[:knows]->(o) WHERE m.cap > 0 AND o.limit > 0
+         RETURN p.displayName, m.cap, o.displayName, q",
     ] {
         let mut answers = Vec::new();
         for view in [&twin, &shop] {
@@ -2933,4 +2950,410 @@ async fn a_variable_bound_on_some_rows_is_given_every_value_on_the_others() {
         failures.push(format!("JSON-LD: {}\n  not {}", answers[1], answers[0]));
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Payees of `class`. They have a bank as their methods do, by the same property.
+fn pool_mapping(class: &str) -> String {
+    let bank = r#"{"@from": "$.bank", "@id": "https://example.org/bank/{$.code}",
+        "@type": "ex:Bank", "ex:bankName": "$.name", "ex:note": "$.name"}"#;
+    let mapping = r#"{
+      "version": 1,
+      "@context": {"ex": "https://example.org/pay#", "xsd": "http://www.w3.org/2001/XMLSchema#"},
+      "subject": {"@type": "ex:CLASS"},
+      "request": {"get": "/pool/{id}"},
+      "node": {
+        "@id": "https://example.org/pool/{id}",
+        "@type": ["ex:Payee", "ex:CLASS"],
+        "ex:status": "$.status",
+        "ex:limit": {"@value": "$.limit", "@type": "xsd:integer"},
+        "ex:address": {
+          "@from": "$.address", "@id": "https://example.org/pool/{id}/address",
+          "@type": "ex:Address", "ex:city": "$.city", "ex:zip": "$.zip"
+        },
+        "ex:bank": BANK,
+        "ex:method": {
+          "@from": "$.methods[*]", "@id": "https://example.org/pool/{id}/method/{$.no}",
+          "@type": "ex:Method", "ex:cap": {"@value": "$.cap", "@type": "xsd:integer"},
+          "ex:bank": BANK
+        }
+      }
+    }"#;
+    mapping.replace("CLASS", class).replace("BANK", bank)
+}
+
+/// What the API says of a payee of the pool. Those from 20 on have a bank of their own.
+fn pooled(id: usize) -> String {
+    let bank = |n: usize| {
+        let code = if id < 20 { n % 3 } else { 9 };
+        json!({"code": code, "name": format!("Bank {code}")})
+    };
+    let methods = (0..id % 3).map(|no| json!({"no": no, "cap": id * 10 + no, "bank": bank(no)}));
+    json!({
+        "status": (["OPEN", "CLOSED", "HELD"][id % 3]),
+        "limit": id * 20,
+        "address": {"city": format!("City {}", id % 3), "zip": format!("z{id}")},
+        "bank": (id % 5 != 3).then(|| bank(id)),
+        "methods": methods.collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+impl World {
+    /// Make `<name>:main` and its twin, which hold the payees of the pool. Each of
+    /// `live` is a class of them with an API; the others are only stored.
+    async fn pool(&self, name: &str, live: &[&str]) {
+        let node = "https://example.org/pool";
+        let (mut both, mut stale, mut said) = (String::new(), String::new(), String::new());
+        for (class, ids) in [
+            ("Domestic", 1..=5),
+            ("Foreign", 11..=14),
+            ("Internal", 21..=23),
+        ] {
+            let is_live = live.contains(&class);
+            if class == "Foreign" && !is_live {
+                continue;
+            }
+            let mapping = ApiMapping::compile("pool", &pool_mapping(class)).unwrap();
+            for id in ids {
+                both += &format!(
+                    "<{node}/{id}> a <{PAY}Payee>, <{PAY}{class}> ; <{PAY}rank> {} ;
+                         <{PAY}displayName> \"n{id}\" .
+                     <{node}/{id}/address> <{PAY}note> \"address of {id}\" .
+                     <{node}/{id}/method/0> <{PAY}note> \"method of {id}\" .\n",
+                    id % 10
+                );
+                let values = mapping.values_for(&format!("{node}/{id}")).unwrap();
+                let response = Json::parse(&pooled(id)).unwrap();
+                let tables = mapping.read_response(&response, &values).unwrap();
+                for triple in mapping.triples(&tables).unwrap() {
+                    *(if is_live { &mut said } else { &mut both }) += &format!("{triple}\n");
+                }
+                if is_live {
+                    stale += &format!(
+                        "<{node}/{id}> <{PAY}status> \"STALE\" ; <{PAY}limit> 999 ;
+                             <{PAY}address> <{node}/{id}/address> ; <{PAY}bank> <{BANK}1> ;
+                             <{PAY}method> <{node}/{id}/method/0> .
+                         <{node}/{id}/address> a <{PAY}Address> ; <{PAY}city> \"STALE\" .
+                         <{node}/{id}/method/0> a <{PAY}Method> ; <{PAY}cap> 888 ;
+                             <{PAY}bank> <{BANK}7> .\n"
+                    );
+                }
+            }
+        }
+        for code in [0, 1, 2, 9] {
+            both += &format!("<{BANK}{code}> <{PAY}branch> \"branch {code}\" .\n");
+        }
+        for code in [1, 7] {
+            stale += &format!("<{BANK}{code}> a <{PAY}Bank> ; <{PAY}bankName> \"STALE\" .\n");
+        }
+        for id in 1..=3 {
+            both += &format!(
+                "<urn:customer:{id}> a <{PAY}Customer> ; <{PAY}address> <urn:address:{id}> ;
+                     <{PAY}owns> <{node}/{id}>, <{node}/{}>, <{node}/2{id}> .
+                 <urn:address:{id}> a <{PAY}Address> ; <{PAY}city> \"City {id}\" .\n",
+                id + 1
+            );
+        }
+        for (ledger, turtle) in [
+            (format!("{name}:main"), stale),
+            (format!("{name}-twin:main"), said),
+        ] {
+            self.fluree.create_ledger(&ledger).await.unwrap();
+            self.write(&ledger, &(both.clone() + &turtle)).await;
+        }
+        let ledger = format!("{name}:main");
+        let mut attached = Vec::new();
+        for class in live {
+            let source = format!("{name}-{}", class.to_lowercase());
+            let config = self.source(&source, &ledger, &pool_mapping(class));
+            self.fluree.create_api_graph_source(config).await.unwrap();
+            attached.push(format!("[ f:apiSource <{source}:main> ]"));
+        }
+        let live = format!("f:liveSource {}", attached.join(", "));
+        self.attach(&ledger, &live).await;
+    }
+}
+
+/// Reads that need each other, or that a record and its method could both answer, are
+/// put in an order that works, and one inside another keeps its rows apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_reads_that_need_each_other_are_put_in_order() {
+    let world = world().await;
+    world.pool("pool", &["Domestic", "Foreign"]).await;
+    world.pool("part", &["Domestic"]).await;
+    let banks = "?q a ex:Payee . ?q ex:method ?m . ?m ex:bank ?b";
+    let mut failures = Vec::new();
+    for body in [
+        banks.to_string(),
+        format!("OPTIONAL {{ {banks} }} FILTER(BOUND(?m))"),
+        format!("FILTER(BOUND(?m)) OPTIONAL {{ {banks} }}"),
+        format!("FILTER(BOUND(?m)) {{ {banks} }} UNION {{ ?q a ex:Nothing }}"),
+        format!("FILTER EXISTS {{ ?q ex:rank ?r }} OPTIONAL {{ {banks} }}"),
+        format!("FILTER NOT EXISTS {{ ?q ex:rank 1 }} OPTIONAL {{ {banks} }}"),
+        // Each of two reads binds what the other needs, and the rows only one of them.
+        "?p a ex:Payee FILTER(BOUND(?m)) OPTIONAL { ?p ex:method ?m . ?m ex:cap ?cap
+         { ?p a ex:Payee . ?m ex:bank ?mb } UNION { ?p a ex:Payee . ?p ex:bank ?b } }"
+            .into(),
+        // One branch only binds another node that leads to the bank.
+        "FILTER(BOUND(?p)) OPTIONAL { ?p a ex:Payee . ?p ex:bank ?b . ?b ex:note ?bo
+         { ?c ex:owns ?p } UNION { ?q a ex:Payee . ?p ex:bank ?b . ?q ex:bank ?b } }"
+            .into(),
+        // What is taken away is of a node that a branch binds on some rows.
+        "?p a ex:Payee ; ex:bank ?b
+         { ?c ex:owns ?p } UNION { OPTIONAL { ?q a ex:Payee ; ex:bank ?b } ?b ex:note ?bo }
+         MINUS { ?q ex:rank 2 }"
+            .into(),
+        // A row where the other node is unbound still has its own bank.
+        "?p a ex:Payee ; ex:bank ?b OPTIONAL { ?q a ex:Payee ; ex:method ?m . ?m ex:bank ?b }
+         OPTIONAL { ?b ex:note ?bo . ?p ex:limit ?l }"
+            .into(),
+        "?p a ex:Payee ; ex:bank ?b OPTIONAL { ?q a ex:Payee ; ex:method ?m . ?m ex:bank ?b }
+         FILTER EXISTS { ?b ex:note ?bo . ?p ex:limit ?l FILTER(?l > 40) }"
+            .into(),
+        "?p a ex:Payee OPTIONAL { { } UNION { } ?p ex:bank/ex:branch ?br }
+         { SELECT ?b ?br ?p WHERE { ?p a ex:Payee . ?b ex:branch ?br } }
+         OPTIONAL { ?c ex:owns ?p . ?c ex:address ?ca }"
+            .into(),
+    ] {
+        for ledger in ["pool:main", "part:main"] {
+            match compare(&world, ledger, &body).await {
+                Err(why) => failures.push(format!("{ledger}, {body}: {why}")),
+                Ok(0) => failures.push(format!("{ledger}, {body}: no rows")),
+                Ok(_) => {}
+            }
+            world.asked();
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Makes queries of the pool. What it reads of a nested node it reads where a link of
+/// the query leads there, as only that is live.
+struct Queries(u64);
+
+type Vars = std::collections::BTreeSet<String>;
+
+impl Queries {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+
+    fn one_of<'t>(&mut self, of: &[&'t str]) -> &'t str {
+        of[self.below(of.len())]
+    }
+
+    fn vars(text: &str) -> Vars {
+        let words = text.split(|c: char| !(c.is_alphanumeric() || c == '?'));
+        let vars = words.filter(|word| word.starts_with('?') && word.len() > 1);
+        vars.map(str::to_owned).collect()
+    }
+
+    fn piece(&mut self, have: &Vars) -> &'static str {
+        let mut pieces = vec![
+            "?p ex:status ?s",
+            "?p ex:limit ?l",
+            "?p ex:status \"OPEN\"",
+            "?p ex:address ?a . ?a ex:city ?city",
+            "?p ex:address/ex:city ?pc",
+            "?p ex:address ?a",
+            "?p ex:address ?a . ?a ex:city ?city ; ex:zip ?z",
+            "?p ex:address ?a . ?a ex:note ?an ; ex:city ?city",
+            "?p a ex:Payee ; ex:address ?a . ?a a ?at",
+            "?p ex:bank ?b . ?b ex:bankName ?bn",
+            "?p ex:bank/ex:bankName ?bn",
+            "?p ex:bank ?b . ?b ex:note ?bo ; ex:branch ?br",
+            "?p ex:bank/ex:branch ?br",
+            "?p ex:bank ?b . ?q ex:bank ?b . ?q a ex:Payee",
+            "?p ex:method ?m . ?m ex:cap ?cap",
+            "?p ex:method ?m . ?m ex:cap ?cap ; ex:note ?mn",
+            "?p ex:method ?m . ?m ex:bank ?mb . ?mb ex:bankName ?mbn",
+            "?p ex:method/ex:bank/ex:bankName ?mbn",
+            "?p ex:bank ?b . ?q ex:method ?m . ?q a ex:Payee . ?m ex:bank ?b . ?b ex:bankName ?bn",
+            "?p ex:rank ?r",
+            "?p ex:displayName ?n",
+            "?c ex:owns ?p . ?c ex:address ?ca . ?ca ex:city ?cc",
+            "?q ex:rank ?r . ?q a ex:Payee . ?q ex:status ?s",
+        ];
+        for (var, reads) in [
+            (
+                "?a",
+                [
+                    "?a ex:city ?city",
+                    "?a ex:zip ?z",
+                    "?a ex:city ?city ; ex:zip ?z",
+                ],
+            ),
+            (
+                "?m",
+                [
+                    "?m ex:cap ?cap",
+                    "?m ex:bank ?mb . ?mb ex:bankName ?mbn",
+                    "?m ex:bank ?mb",
+                ],
+            ),
+            (
+                "?b",
+                [
+                    "?b ex:bankName ?bn",
+                    "?b ex:note ?bo",
+                    "?b ex:bankName ?bn ; ex:branch ?br",
+                ],
+            ),
+        ] {
+            if have.contains(var) {
+                pieces.extend([reads, reads].concat());
+            }
+        }
+        self.one_of(&pieces)
+    }
+
+    /// A group for rows that have `have` for certain, which it adds to.
+    fn group(&mut self, have: &mut Vars, depth: usize) -> String {
+        let mut group = Vec::new();
+        for _ in 0..=self.below(3) {
+            let part = match self.below(100) {
+                n if n < 45 || depth > 1 => {
+                    let piece = self.piece(have);
+                    have.extend(Self::vars(piece));
+                    format!("{piece} .")
+                }
+                0..65 => format!(
+                    "OPTIONAL {{ {} }}",
+                    self.group(&mut have.clone(), depth + 1)
+                ),
+                65..78 => {
+                    let (one, other) = (self.piece(have), self.piece(have));
+                    let other_has = Self::vars(other);
+                    have.extend(
+                        Self::vars(one)
+                            .into_iter()
+                            .filter(|v| other_has.contains(v)),
+                    );
+                    format!("{{ ?p a ex:Payee . {one} }} UNION {{ ?p a ex:Payee . {other} }}")
+                }
+                78..86 => {
+                    let not = self.one_of(&["", "NOT "]);
+                    format!("FILTER {not}EXISTS {{ {} }}", self.piece(have))
+                }
+                86..90 => format!(
+                    "FILTER(BOUND({}))",
+                    self.one_of(&["?s", "?m", "?b", "?bn", "?c"])
+                ),
+                _ => {
+                    // Evaluated on its own: no link outside leads into it.
+                    let piece = self.piece(&Vars::new());
+                    let mut vars = Self::vars(piece);
+                    vars.insert("?p".into());
+                    let select = vars
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    have.extend(vars);
+                    format!("{{ SELECT {select} WHERE {{ ?p a ex:Payee . {piece} }} }}")
+                }
+            };
+            group.push(part);
+        }
+        // What is taken away does not depend on what follows.
+        if self.below(8) == 0 {
+            let piece = self.piece(&Vars::new());
+            let of_payee = format!("?p a ex:Payee . {piece}");
+            let of = ["?q ex:rank 2", "?b ex:branch \"branch 1\"", "?m ex:note ?x"];
+            let taken = self.one_of(&[&of_payee, &of_payee, of[0], of[1], of[2]]);
+            group.push(format!("MINUS {{ {taken} }}"));
+        }
+        // Where a FILTER is written makes no difference.
+        if self.below(3) == 0 {
+            group.sort_by_key(|part| !part.starts_with("FILTER"));
+        }
+        group.join(" ")
+    }
+
+    fn query(&mut self) -> String {
+        let start = self.one_of(&[
+            "?p a ex:Payee .",
+            "?p a ex:Payee .",
+            "?p a ex:Domestic .",
+            "?c ex:owns ?p .",
+            "?p ex:displayName ?n . ?p a ex:Payee .",
+            "VALUES (?p ?s) { (<POOL/1> UNDEF) (<POOL/3> \"OPEN\") (<POOL/21> UNDEF) } ?p a ex:Payee .",
+            "?p a ex:Payee OPTIONAL { ?p ex:status ?s ; ex:rank 1 }",
+            "?p a ex:Payee OPTIONAL { ?p ex:address ?a ; ex:rank ?r FILTER(?r > 2) }",
+            "?p a ex:Payee OPTIONAL { ?p ex:bank ?b ; ex:rank 2 }",
+        ]);
+        // What an OPTIONAL binds is not certain.
+        let certain = start.split("OPTIONAL").next().unwrap_or_default();
+        let mut have = Self::vars(certain);
+        let group = self.group(&mut have, 0);
+        let body = format!("{start} {group}").replace("<POOL/", "<https://example.org/pool/");
+        let body = match self.below(10) {
+            0 => format!("FILTER(BOUND(?p)) OPTIONAL {{ {body} }}"),
+            _ => body,
+        };
+        let vars: Vec<String> = Self::vars(&body).into_iter().collect();
+        match self.below(8) {
+            0 => format!("SELECT DISTINCT {} WHERE {body}", vars.join(" ")),
+            1 => format!(
+                "SELECT ?p ?k WHERE {{ SELECT ?p (COUNT(*) AS ?k) WHERE {{ {body} }} GROUP BY ?p }}"
+            ),
+            _ => format!("SELECT {} WHERE {body}", vars.join(" ")),
+        }
+    }
+}
+
+/// Queries of every shape that the ones above are not. Each run makes the same ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_put_together_at_random_read_the_same() {
+    let number = |name: &str, or: usize| {
+        let value = std::env::var(name).ok();
+        value.and_then(|value| value.parse().ok()).unwrap_or(or)
+    };
+    let world = world().await;
+    world.pool("pool", &["Domestic", "Foreign"]).await;
+    world.pool("part", &["Domestic"]).await;
+    // It tells more of some payees, and has a customer of its own.
+    let node = "https://example.org/pool";
+    let more = [1, 3, 5, 12, 21].map(|id| {
+        format!(
+            "<{node}/{id}> <{PAY}rating> {id} ; <{PAY}status> \"B{}\" .\n",
+            id % 2
+        )
+    });
+    let more = more.concat()
+        + &format!(
+            "<{node}/1> a <{PAY}Payee>, <{PAY}Domestic> .
+             <urn:customer:9> <{PAY}owns> <{node}/2> ; <{PAY}address> <urn:address:9> .
+             <urn:address:9> a <{PAY}Address> ; <{PAY}city> \"City 1\" ."
+        );
+    world.fluree.create_ledger("more:main").await.unwrap();
+    world.write("more:main", &more).await;
+    let mut queries = Queries(0x9E37_79B9_7F4A_7C15 ^ number("SEED", 1) as u64);
+    let (mut failures, mut some, mut refused) = (Vec::new(), 0, Vec::new());
+    for _ in 0..number("QUERIES", 60) {
+        let query = queries.query();
+        let from = queries.one_of(&["FROM <L>", "FROM <L>", "FROM <L> FROM <more:main>"]);
+        for ledger in ["pool:main", "part:main"] {
+            match compare_from(&world, from, ledger, &query).await {
+                Err(why) if why.contains("is live: its values come from") => refused.push(why),
+                Err(why) => failures.push(format!("{ledger}, {from}, {query}: {why}")),
+                Ok(rows) => some += usize::from(rows > 0),
+            }
+            world.asked();
+        }
+    }
+    println!(
+        "{some} with rows, {} refused, {} differ",
+        refused.len(),
+        failures.len()
+    );
+    for why in refused.iter().take(3) {
+        println!("refused: {why}");
+    }
+    failures.sort_by_key(String::len);
+    let shown = failures.iter().take(12).cloned().collect::<Vec<_>>();
+    assert!(failures.is_empty(), "\n{}", shown.join("\n\n"));
 }

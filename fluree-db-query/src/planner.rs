@@ -2023,7 +2023,7 @@ fn attach_filter_binders(
                 | Pattern::NotExists(_)
                 | Pattern::Bind { .. }
                 | Pattern::Unwind { .. }
-        ) || crate::lookup::subjects_wanted(p).is_some()
+        ) || crate::lookup::any_lookup(std::slice::from_ref(p))
     };
     if !deferred.iter().any(|dp| waits_for_binders(&dp.pattern)) {
         return;
@@ -2036,7 +2036,7 @@ fn attach_filter_binders(
     {
         let mut reads = match dp.pattern.order_role() {
             OrderRole::Join | OrderRole::LeftJoin
-                if crate::lookup::subjects_wanted(&dp.pattern).is_some() =>
+                if crate::lookup::any_lookup(std::slice::from_ref(&dp.pattern)) =>
             {
                 dp.required_vars.iter().copied().collect()
             }
@@ -2863,7 +2863,7 @@ fn reorder_greedy(
     }
 
     let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
-    let mut lookups: HashMap<usize, (HashSet<VarId>, Vec<usize>)> = HashMap::new();
+    let mut lookups: Lookups = HashMap::new();
     // By index, what each pattern follows only because requests are fewer or
     // rows are, and may go ahead of ([`relax_lookup_place`]).
     let mut preferred: Vec<Vec<usize>> = vec![Vec::new(); patterns.len()];
@@ -2874,7 +2874,11 @@ fn reorder_greedy(
         ) {
             continue;
         }
-        if let Some(wanted) = crate::lookup::subjects_wanted(pattern) {
+        if crate::lookup::any_lookup(std::slice::from_ref(pattern)) {
+            let others = patterns.iter().enumerate().filter(|(j, _)| *j != i);
+            let others = others.flat_map(|(_, other)| other.produced_vars());
+            let bindable = others.chain(seed.schema.iter().copied()).collect();
+            let wanted = crate::lookup::subjects_wanted_of(pattern, &bindable).unwrap_or_default();
             let place = place_lookup(i, &wanted, patterns, &barriers, &seed.schema);
             for j in place.behind {
                 barriers[j].push(i);
@@ -2909,7 +2913,7 @@ fn reorder_greedy(
             // preservation), but for a lookup it does not depend on: the rows it
             // drops first are not asked about.
             let preceding: Vec<usize> = (0..i)
-                .filter(|&j| !tests_without_lookup(i, j, patterns))
+                .filter(|&j| !tests_without_lookup(i, j, patterns, &lookups))
                 .collect();
             let mut required: HashSet<VarId> = preceding
                 .iter()
@@ -2925,7 +2929,7 @@ fn reorder_greedy(
                     required.retain(|v| {
                         (0..patterns.len()).any(|j| {
                             j != i
-                                && !tests_without_lookup(i, j, patterns)
+                                && !tests_without_lookup(i, j, patterns, &lookups)
                                 && patterns[j].produced_vars().contains(v)
                         })
                     });
@@ -2947,13 +2951,13 @@ fn reorder_greedy(
 
         // A lookup runs once its subjects are bound on every row, and after
         // the joins that may drop some of those rows ([`place_lookup`]).
-        if let Some((wanted, ahead)) = lookups.remove(&i) {
+        if let Some((wanted, ahead)) = lookups.get(&i) {
             deferred.push(DeferredPattern {
                 orig_index: i,
-                required_vars: wanted,
+                required_vars: wanted.clone(),
                 pattern: pattern.clone(),
                 nestable: false,
-                after_indices: ahead,
+                after_indices: ahead.clone(),
                 binders: Vec::new(),
             });
             continue;
@@ -3371,7 +3375,7 @@ fn release_barrier_blocker(
             blockers.contains(&dp.orig_index) && dp.after_indices.iter().all(|i| placed.contains(i))
         })
         .min_by_key(|(_, dp)| {
-            let is_lookup = crate::lookup::subjects_wanted(&dp.pattern).is_some();
+            let is_lookup = crate::lookup::any_lookup(std::slice::from_ref(&dp.pattern));
             (is_lookup, dp.orig_index)
         })
         .map(|(idx, _)| idx)?;
@@ -3867,7 +3871,7 @@ fn drain_ready_deferred(
         // A lookup goes after anything else that is ready: a filter saves it
         // requests, and a BIND may make another filter ready.
         let is_lookup =
-            |idx: &usize| crate::lookup::subjects_wanted(&deferred[*idx].pattern).is_some();
+            |idx: &usize| crate::lookup::any_lookup(std::slice::from_ref(&deferred[*idx].pattern));
         if ready_indices.iter().any(is_lookup) && !ready_indices.iter().all(is_lookup) {
             ready_indices.retain(|idx| !is_lookup(idx));
         }
@@ -3910,6 +3914,10 @@ fn drain_ready_deferred(
         }
     }
 }
+
+/// The lookups of a group, by index: the variables each wants from the rows it runs on,
+/// and the patterns it follows.
+type Lookups = HashMap<usize, (HashSet<VarId>, Vec<usize>)>;
 
 /// Where a lookup runs among the joins of its group.
 #[derive(Default)]
@@ -3960,6 +3968,14 @@ fn place_lookup(
         }
         waits.extend(more);
     }
+    // What it cannot run before, for a left join between them.
+    let mut first: HashSet<usize> = HashSet::new();
+    let mut open = barriers[i].clone();
+    while let Some(j) = open.pop() {
+        if first.insert(j) {
+            open.extend(&barriers[j]);
+        }
+    }
     let mut joins: Vec<usize> = (0..patterns.len())
         .filter(|j| !waits.contains(j))
         .filter(|&j| {
@@ -3967,7 +3983,7 @@ fn place_lookup(
                 patterns[j].order_role(),
                 OrderRole::Join | OrderRole::LeftJoin
             ) && !matches!(patterns[j], Pattern::Bind { .. } | Pattern::Unwind { .. })
-                && crate::lookup::subjects_wanted(&patterns[j]).is_none()
+                && !crate::lookup::any_lookup(std::slice::from_ref(&patterns[j]))
         })
         .collect();
     let mut place = LookupPlace::default();
@@ -3984,7 +4000,7 @@ fn place_lookup(
     let output: HashSet<VarId> = produced[i].iter().copied().collect();
     let (behind, mut apart): (Vec<usize>, Vec<usize>) = joins
         .into_iter()
-        .partition(|&j| read[j].iter().any(|v| output.contains(v)));
+        .partition(|&j| !first.contains(&j) && read[j].iter().any(|v| output.contains(v)));
     // What is left shares nothing with the lookup. It can still match nothing,
     // such as a triple about a subject the query writes out, and then there is
     // no row to ask for. Joined to one that runs behind, it follows that one.
@@ -4002,8 +4018,8 @@ fn place_lookup(
 
 /// Whether the test at `i`, a `MINUS`, `EXISTS` or `NOT EXISTS`, keeps the same
 /// rows with the lookup at `j` still to run: it reads nothing the lookup adds.
-fn tests_without_lookup(i: usize, j: usize, patterns: &[Pattern]) -> bool {
-    let Some(wanted) = crate::lookup::subjects_wanted(&patterns[j]) else {
+fn tests_without_lookup(i: usize, j: usize, patterns: &[Pattern], lookups: &Lookups) -> bool {
+    let Some((wanted, _)) = lookups.get(&j) else {
         return false;
     };
     let read = patterns[i].referenced_vars();

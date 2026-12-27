@@ -186,6 +186,9 @@ pub struct LookupOperator {
     /// The columns a solution differs from another of its row in: those of the block's
     /// variables. An outer one can be unbound on some rows and is bound here then.
     solved: Vec<usize>,
+    /// The column of the rows' numbers. A block can run on the rows of another, whose
+    /// own numbers are then in a column too.
+    row: VarId,
     /// Which of the window's rows no attached source answers.
     rest: Vec<bool>,
     /// By row, the graphs whose own values a source of the block replaces. A record's
@@ -212,6 +215,10 @@ impl LookupOperator {
         let solved = (0..joined.len())
             .filter(|&column| produced.contains(&joined[column]))
             .collect();
+        let mut row = ROW;
+        while joined.contains(&row) {
+            row = VarId(row.0 - 1);
+        }
         let joined_schema: Arc<[VarId]> = joined.into();
         let schema = crate::operator::compute_trimmed_vars(&joined_schema, downstream)
             .unwrap_or_else(|| Arc::clone(&joined_schema));
@@ -239,6 +246,7 @@ impl LookupOperator {
             running: None,
             given: FxHashSet::default(),
             solved,
+            row,
             rest: Vec::new(),
             replaced: Vec::new(),
             state: OperatorState::Created,
@@ -355,7 +363,12 @@ impl LookupOperator {
             Step::Source(place, rows) => (place, rows, None),
             Step::Answered(place, rows, tables) => (place, rows, Some(tables)),
             Step::Others => {
-                let seed = numbered(window, &(0..window.len()).collect::<Vec<_>>(), |c| c)?;
+                let seed = numbered(
+                    window,
+                    &(0..window.len()).collect::<Vec<_>>(),
+                    self.row,
+                    |c| c,
+                )?;
                 let mut inner = GraphOperator::new(
                     Box::new(BatchSeedOperator::from_batch(seed)),
                     self.block.name.clone(),
@@ -380,7 +393,7 @@ impl LookupOperator {
                 return Err(QueryError::Internal("no plan is of the rows left".into()));
             }
             Step::Stored(rows, without) => {
-                let seed = numbered(window, &rows, |column| column)?;
+                let seed = numbered(window, &rows, self.row, |column| column)?;
                 let stored = self.block.stored.as_ref();
                 let mut inner = build_where_operators_seeded(
                     Some(Box::new(BatchSeedOperator::from_batch(seed))),
@@ -475,7 +488,7 @@ impl LookupOperator {
             let mut linked = self.over(ctx, &scoped, links, window, &rows).await?;
             let mut held = FxHashSet::default();
             while let Some(batch) = linked.next_batch(&scoped.context(ctx)).await? {
-                held.extend(numbers_of(&batch)?);
+                held.extend(numbers_of(&batch, self.row)?);
             }
             linked.close();
             rows.retain(|row| held.contains(row));
@@ -522,7 +535,7 @@ impl LookupOperator {
         }
         let entered = scoped.crossing.enter_batch(window)?;
         let seed = if scoped.home.is_some() {
-            numbered(&entered, rows, |column| {
+            numbered(&entered, rows, self.row, |column| {
                 crate::dataset_operator::stamp_seed_row(column, ctx)
             })?
         } else if scoped.attached.is_some() {
@@ -530,7 +543,7 @@ impl LookupOperator {
             // answers holds IRIs whole.
             let view = ctx.term_view();
             let mut failed = None;
-            let seed = numbered(&entered, rows, |column| {
+            let seed = numbered(&entered, rows, self.row, |column| {
                 let whole = column.into_iter().map(|bound| {
                     whole_iri(ctx, bound, view.as_ref()).unwrap_or_else(|e| {
                         failed.get_or_insert(e);
@@ -544,7 +557,7 @@ impl LookupOperator {
                 None => seed,
             }
         } else {
-            numbered(&entered, rows, |column| column)?
+            numbered(&entered, rows, self.row, |column| column)?
         };
         let mut inner = build_where_operators_seeded(
             Some(Box::new(BatchSeedOperator::from_batch(seed))),
@@ -585,7 +598,7 @@ impl LookupOperator {
         if batch.is_empty() {
             return Ok(true);
         }
-        let rows = numbers_of(&batch)?;
+        let rows = numbers_of(&batch, self.row)?;
         // `None` keeps every row.
         let (graph, kept) = match (&self.block.name, &running.source) {
             (GraphName::Var(var), Some(scoped)) => {
@@ -717,8 +730,8 @@ fn take(rest: &mut [bool], replaced: &mut [Vec<GraphKey>], attached: &AttachedTo
 }
 
 /// The numbers of the window's rows that the rows of a plan are of.
-fn numbers_of(batch: &Batch) -> Result<Vec<usize>> {
-    let numbers = batch.column(ROW).into_iter().flatten();
+fn numbers_of(batch: &Batch, row: VarId) -> Result<Vec<usize>> {
+    let numbers = batch.column(row).into_iter().flatten();
     let numbers = numbers.map(|number| match number {
         Binding::Lit {
             val: FlakeValue::Long(row),
@@ -732,10 +745,11 @@ fn numbers_of(batch: &Batch) -> Result<Vec<usize>> {
         .ok_or_else(|| QueryError::Internal("a lookup lost its rows' numbers".into()))
 }
 
-/// These rows of `window`, each column through `form`, and their numbers.
+/// These rows of `window`, each column through `form`, and their numbers as `row`.
 fn numbered(
     window: &Batch,
     rows: &[usize],
+    row: VarId,
     mut form: impl FnMut(Vec<Binding>) -> Vec<Binding>,
 ) -> Result<Batch> {
     let mut schema = window.schema().to_vec();
@@ -745,7 +759,7 @@ fn numbered(
             form(column.collect())
         })
         .collect();
-    schema.push(ROW);
+    schema.push(row);
     let numbers = rows.iter().map(|&row| {
         Binding::lit(
             FlakeValue::Long(row as i64),
