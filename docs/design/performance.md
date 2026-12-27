@@ -300,7 +300,10 @@ at a time:
 - **FILTER and BIND** are inserted as soon as the variables they read are bound,
   so a filter shrinks the stream at the earliest point it can run.
 - **MINUS, EXISTS and NOT EXISTS** keep their position after every pattern
-  written before them, since their result depends on what those bind.
+  written before them, since their result depends on what those bind. A pattern
+  written after a MINUS that binds one of its variables stays behind it, unless
+  every row already has that variable: what a MINUS removes depends on which
+  variables are bound when it runs.
 
 When two sources have the same estimate, the planner prefers one that lets a
 pending selective FILTER run, then one that unlocks a larger hash-joinable scan,
