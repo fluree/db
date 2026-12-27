@@ -3417,6 +3417,10 @@ async fn a_minus_or_a_filter_beside_a_live_read_is_applied_where_it_is_written()
          { SELECT ?q ?r WHERE { ?q ex:rank ?r } }"
             .into(),
         "?p a ex:Payee MINUS { ?z ex:owns ?p . ?z ex:label ?x } ?p ex:status ?x".into(),
+        // The live read, the MINUS and the first pattern do not wait for each other.
+        "?p a ex:Payee MINUS { ?c ex:owns ?q . ?q ex:rank ?r } { SELECT ?r ?p WHERE { ?p a ex:Payee } }
+         { ?p a ex:Payee } UNION { ?p a ex:Payee . ?c ex:owns ?z ; ex:status ?s }"
+            .into(),
         format!("{first} OPTIONAL {{ ?p ex:displayName ?r OPTIONAL {{ ?p ex:status ?z FILTER(!BOUND(?b)) }} }}"),
         format!("{first} OPTIONAL {{ OPTIONAL {{ ?p ex:status ?z FILTER(COALESCE(?b, 1) = 1) }} }}"),
         format!("{first} OPTIONAL {{ ?p ex:displayName ?r OPTIONAL {{ ?p ex:status ?z FILTER(?b = 1) }} }}"),
@@ -3566,11 +3570,13 @@ impl Queries {
                     let piece = self.piece(&Vars::new());
                     let mut vars = Self::vars(piece);
                     vars.insert("?p".into());
-                    let select = vars
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let mut select: Vec<&str> = vars.iter().map(String::as_str).collect();
+                    // One can be selected that is never bound.
+                    let unbound = self.one_of(&["", "", "?r", "?s", "?c", "?city"]);
+                    if !unbound.is_empty() && !vars.contains(unbound) {
+                        select.push(unbound);
+                    }
+                    let select = select.join(" ");
                     have.extend(vars);
                     format!("{{ SELECT {select} WHERE {{ ?p a ex:Payee . {piece} }} }}")
                 }
@@ -3581,8 +3587,13 @@ impl Queries {
         if self.below(6) == 0 {
             let piece = self.piece(&Vars::new());
             let of_payee = format!("?p a ex:Payee . {piece}");
-            let of = ["?q ex:rank 2", "?b ex:branch \"branch 1\"", "?m ex:note ?x"];
-            let taken = self.one_of(&[&of_payee, &of_payee, of[0], of[1], of[2]]);
+            let of = [
+                "?q ex:rank 2",
+                "?b ex:branch \"branch 1\"",
+                "?m ex:note ?x",
+                "?c ex:owns ?q . ?q ex:rank ?r",
+            ];
+            let taken = self.one_of(&[&of_payee, &of_payee, of[0], of[1], of[2], of[3]]);
             match group.iter().position(|part| !part.starts_with("FILTER")) {
                 Some(first) => {
                     let at = first + 1 + self.below(group.len() - first);

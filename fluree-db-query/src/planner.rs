@@ -3994,12 +3994,16 @@ fn place_lookup(
         }
         waits.extend(more);
     }
-    // What it cannot run before, for a left join between them.
+    // What it cannot run before, for a left join or a MINUS between them. A MINUS
+    // follows all that is bound before it.
     let mut first: HashSet<usize> = HashSet::new();
     let mut open = barriers[i].clone();
     while let Some(j) = open.pop() {
         if first.insert(j) {
             open.extend(&barriers[j]);
+            if patterns[j].order_role() == OrderRole::AntiJoin {
+                open.extend((0..j).filter(|&k| !produced[k].is_empty()));
+            }
         }
     }
     let mut joins: Vec<usize> = (0..patterns.len())
