@@ -3150,6 +3150,12 @@ async fn a_minus_or_a_filter_beside_a_live_read_is_applied_where_it_is_written()
         format!("{first} OPTIONAL {{ OPTIONAL {{ ?p ex:status ?z FILTER(COALESCE(?b, 1) = 1) }} }}"),
         format!("{first} OPTIONAL {{ ?p ex:displayName ?r OPTIONAL {{ ?p ex:status ?z FILTER(?b = 1) }} }}"),
         format!("{first} OPTIONAL {{ ?p ex:displayName ?r OPTIONAL {{ ?p ex:rank ?b ; ex:status ?z }} }}"),
+        // A match that leaves `?l` unbound is kept, and so is every row after an OPTIONAL
+        // that runs first.
+        "?p a ex:Payee OPTIONAL { ?p ex:bank ?b OPTIONAL { ?p ex:limit ?l FILTER(?l > 40) } }
+         FILTER(!BOUND(?l))"
+            .into(),
+        "OPTIONAL { FILTER(BOUND(?p)) } ?p a ex:Payee . ?p ex:status ?s".into(),
     ] {
         for ledger in ["pool:main", "part:main"] {
             match compare(&world, ledger, &body).await {
@@ -3276,7 +3282,12 @@ impl Queries {
                 }
                 86..91 => {
                     let var = self.one_of(&["?s", "?m", "?b", "?bn", "?c", "?r", "?s"]);
-                    let test = self.one_of(&["BOUND(?v)", "?v = \"OPEN\"", "COALESCE(?v, 1) = 1"]);
+                    let test = self.one_of(&[
+                        "BOUND(?v)",
+                        "!BOUND(?v)",
+                        "?v = \"OPEN\"",
+                        "COALESCE(?v, 1) = 1",
+                    ]);
                     format!("FILTER({})", test.replace("?v", var))
                 }
                 _ => {
@@ -3295,11 +3306,6 @@ impl Queries {
             };
             group.push(part);
         }
-        if depth > 0 && group.iter().all(|part| part.starts_with("FILTER")) {
-            let piece = self.piece(have);
-            have.extend(Self::vars(piece));
-            group.push(format!("{piece} ."));
-        }
         // It needs something before it to take from.
         if self.below(6) == 0 {
             let piece = self.piece(&Vars::new());
@@ -3311,7 +3317,8 @@ impl Queries {
                     let at = first + 1 + self.below(group.len() - first);
                     group.insert(at, format!("MINUS {{ {taken} }}"));
                 }
-                None => group.push(format!("MINUS {{ {taken} }}")),
+                None if depth == 0 => group.push(format!("MINUS {{ {taken} }}")),
+                None => {}
             }
         }
         // Where a FILTER is written makes no difference.
