@@ -1067,6 +1067,10 @@ mod tests {
             askable,
         };
         let to = |p: &str, to| (format!("http://ex/{p}"), to);
+        let nested = |place| EdgeTo::Node {
+            place,
+            within: vec![place],
+        };
         let reference = |template: &str, within: &[usize]| EdgeTo::Reference {
             iri: iri(template),
             within: within.to_vec(),
@@ -1078,7 +1082,7 @@ mod tests {
                 &["status", "balance", "agent", "method", "prefers"],
                 vec![
                     to("agent", reference("http://ex/payee/{$.agent}", &[])),
-                    to("method", EdgeTo::Node(1)),
+                    to("method", nested(1)),
                     to(
                         "prefers",
                         reference("http://ex/payee/{id}/method/{$.p}", &[1]),
@@ -1089,7 +1093,7 @@ mod tests {
                 "http://ex/payee/{id}/method/{$.no}",
                 true,
                 &["limit", "bank", "label"],
-                vec![to("bank", EdgeTo::Node(2))],
+                vec![to("bank", nested(2))],
             ),
             kind("http://ex/bank/{$.id}", false, &["name", "label"], vec![]),
         ]

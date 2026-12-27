@@ -183,6 +183,9 @@ pub struct LookupOperator {
     /// The window's solutions so far, by row, where a source and the graph can
     /// give the same one.
     given: FxHashSet<(usize, Vec<GroupKeyOwned>)>,
+    /// The columns a solution differs from another of its row in: those of the block's
+    /// variables. An outer one can be unbound on some rows and is bound here then.
+    solved: Vec<usize>,
     /// Which of the window's rows no attached source answers.
     rest: Vec<bool>,
     /// By row, the graphs whose own values a source of the block replaces. A record's
@@ -205,6 +208,10 @@ impl LookupOperator {
                 joined.push(var);
             }
         }
+        let produced = block.produced_vars();
+        let solved = (0..joined.len())
+            .filter(|&column| produced.contains(&joined[column]))
+            .collect();
         let joined_schema: Arc<[VarId]> = joined.into();
         let schema = crate::operator::compute_trimmed_vars(&joined_schema, downstream)
             .unwrap_or_else(|| Arc::clone(&joined_schema));
@@ -231,6 +238,7 @@ impl LookupOperator {
             steps: VecDeque::new(),
             running: None,
             given: FxHashSet::default(),
+            solved,
             rest: Vec::new(),
             replaced: Vec::new(),
             state: OperatorState::Created,
@@ -643,10 +651,9 @@ impl LookupOperator {
         rows: Vec<usize>,
     ) -> Result<(Batch, Vec<usize>)> {
         let view = ctx.term_view();
-        let given = self.child.schema().len()..self.joined_schema.len();
         let mut kept = Vec::with_capacity(rows.len());
         for (at, &row) in rows.iter().enumerate() {
-            let solution = given.clone().map(|column| {
+            let solution = self.solved.iter().map(|&column| {
                 let term = joined.get_by_col(at, column);
                 let term = crate::group_aggregate::materialize_encoded(term, view.as_ref())?;
                 Ok(crate::group_aggregate::binding_to_group_key_owned(&term))

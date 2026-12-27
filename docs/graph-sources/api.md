@@ -325,7 +325,8 @@ own. `?payee ex:address ?a . ?a ex:city ?city` reads the city from the API, when
 `?a a ex:Address ; ex:city ?city`, an address shows what the graph stores, and nothing
 is asked. So the addresses of other subjects are left alone, whatever their class. If
 the graph stores copies of nested nodes, a query that goes to them directly shows the
-copies.
+copies. A property that the mapping does not give a nested node is always read from the
+graph.
 
 ### Reading live values
 
@@ -358,6 +359,10 @@ link: `?payee ex:method ?m . ?m ex:limit ?limit`. The link can also be in an `OP
 or a `UNION` before it, or in a sub-select that selects both `?payee` and `?m`. A link in
 a `GRAPH` block counts only inside that block. In a node selection, nest it:
 `{ "?payee": ["@id", { "ex:method": ["ex:limit"] }] }`.
+
+The answers about two payees can name the same bank differently. In a query, each row has
+the name from its own payee's answer. A node selection shows a node with the same values
+wherever it appears, so the bank has both names under each payee.
 
 GraphQL offers the fields it finds in the data, and a property that has never been
 stored is not among them. Declare it with [a shape or a

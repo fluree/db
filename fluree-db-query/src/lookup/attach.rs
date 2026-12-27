@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use fluree_db_core::{GraphId, LedgerSnapshot, OverlayProvider, Sid};
 use fluree_db_policy::{PolicyContext, PolicyWrapper, RulesGraph};
-use fluree_db_r2rml::mapping::{EdgeTo, NodeKind};
+use fluree_db_r2rml::mapping::NodeKind;
 use fluree_vocab::rdf;
 
 use super::reach::{Asking, Reads};
@@ -119,13 +119,7 @@ impl AttachedSource {
     /// Whether `predicate` leads from a node to one that comes with the same answer.
     pub fn leads(&self, predicate: &str) -> bool {
         let mut edges = self.kinds.iter().flat_map(|kind| &kind.edges);
-        edges.any(|(p, to)| {
-            p == predicate
-                && match to {
-                    EdgeTo::Node(_) => true,
-                    EdgeTo::Reference { within, .. } => !within.is_empty(),
-                }
-        })
+        edges.any(|(p, to)| p == predicate && !to.within().is_empty())
     }
 
     fn is_record(&self, place: usize) -> bool {
@@ -902,8 +896,23 @@ impl<'a> Attachments<'a> {
         }
         let together: Vec<TriplePattern> =
             outer.triples().chain(inner.triples()).cloned().collect();
-        let asking = self.asking(&scope.hosts[*a], &together)?;
-        Ok(asks_about(&asking, &outer.subject))
+        self.answers_all(&scope.hosts[*a], outer, &together)
+    }
+
+    /// Whether asking `host` about the subject of `outer`, whatever kind it is of, answers
+    /// all of `together`.
+    fn answers_all(
+        &self,
+        host: &Host,
+        outer: &Component,
+        together: &[TriplePattern],
+    ) -> Result<bool> {
+        let (reads, kinds) = self.reads(host, together)?;
+        let asking = reads.asking(&host.source().graph_source_id, &kinds).ok();
+        let asks = asking.as_ref().map(|asking| &*asking.asks);
+        let is_asked = matches!(asks, Some([ask]) if ask.subject == outer.subject);
+        let mut places = outer.hosts.iter().flat_map(|(_, places)| places);
+        Ok(is_asked && places.all(|at| reads.held_by(&outer.subject, *at, &kinds).is_some()))
     }
 
     /// Place `?m a ex:Method`. A node that comes with an answer has the class the
@@ -946,7 +955,7 @@ impl<'a> Attachments<'a> {
                     .chain([&placed.triple])
                     .cloned()
                     .collect();
-                if asks_about(&self.asking(host, &together)?, &component.subject) {
+                if self.answers_all(host, component, &together)? {
                     component.rest.push(placed);
                     return Ok(());
                 }
@@ -1050,23 +1059,13 @@ impl<'a> Attachments<'a> {
                 }
             }
             if places.iter().any(|place| is_type || !is_record(place)) {
-                for (mut way, asking) in self.ways_to(host, patterns, links)? {
+                for (mut way, records, asking) in self.ways_to(host, patterns, links)? {
                     way.is_certain &= scope.is_one_graph;
-                    let first = iri_of(&way.links[0].p, self.snapshot).unwrap_or_default();
-                    let records = self.records_with(host, &first);
                     sources.push(self.source(host, records, patterns, way, asking)?);
                 }
             }
         }
         Ok(sources)
-    }
-
-    /// The places of the records of `host` that have `predicate`.
-    fn records_with(&self, host: &Host, predicate: &str) -> Vec<usize> {
-        let has = |kind: &NodeKind| kind.predicates.iter().any(|p| p == predicate);
-        let mut places = places(host.kinds(), has);
-        places.retain(|place| host.source().is_record(*place));
-        places
     }
 
     /// How `host` is asked for `patterns`, about the records at `records`: their
@@ -1145,13 +1144,13 @@ impl<'a> Attachments<'a> {
 
     /// What `host` is asked for `patterns`, if it is about one subject.
     fn asked_once(&self, host: &Host, patterns: &[TriplePattern]) -> Result<Option<Asking>> {
-        let asking = self.asking(host, patterns)?;
+        let (reads, kinds) = self.reads(host, patterns)?;
+        let asking = reads.asking(&host.source().graph_source_id, &kinds).ok();
         Ok(asking.filter(|asking| asking.asks.len() == 1))
     }
 
-    /// What `host` is asked for `patterns`; `None` when some are on a node that no
-    /// request can be about and none of the others leads to.
-    fn asking(&self, host: &Host, patterns: &[TriplePattern]) -> Result<Option<Asking>> {
+    /// What `patterns` read of `host`, and the kinds that can hold it.
+    fn reads(&self, host: &Host, patterns: &[TriplePattern]) -> Result<(Reads, Vec<NodeKind>)> {
         // Of a class that is named, only the kinds that have it are asked.
         let mut classes = Some(HashSet::new());
         for triple in patterns {
@@ -1171,18 +1170,18 @@ impl<'a> Attachments<'a> {
             }
         }
         let patterns: Vec<Pattern> = patterns.iter().cloned().map(Pattern::Triple).collect();
-        let reads = Reads::of(&patterns, self.snapshot)?;
-        Ok(reads.asking(&host.source().graph_source_id, &kinds).ok())
+        Ok((Reads::of(&patterns, self.snapshot)?, kinds))
     }
 
-    /// The ways that `links` lead to the subject of `patterns` from a record that the
-    /// source can be asked about, each with what it is then asked.
+    /// The ways that `links` lead to the subject of `patterns` from a record whose answer
+    /// gives it what they read, each with the places of such records, and with what is
+    /// asked. Of a node that the answer says no such thing of, what is stored is read.
     fn ways_to(
         &self,
         host: &Host,
         patterns: &[TriplePattern],
         links: &[Link],
-    ) -> Result<Vec<(Way, Asking)>> {
+    ) -> Result<Vec<(Way, Vec<usize>, Asking)>> {
         let source = host.source();
         let mut found = Vec::new();
         let mut ways = vec![Way::default()];
@@ -1194,10 +1193,8 @@ impl<'a> Attachments<'a> {
             for link in links {
                 let edge = &link.triple;
                 let predicate = iri_of(&edge.p, self.snapshot);
-                let Some(predicate) = predicate.filter(|p| source.leads(p)) else {
-                    continue;
-                };
-                if way.links.contains(edge)
+                if !predicate.is_some_and(|p| source.leads(&p))
+                    || way.links.contains(edge)
                     || patterns.contains(edge)
                     || !self.leads_to(edge, &subject)
                 {
@@ -1208,12 +1205,20 @@ impl<'a> Attachments<'a> {
                     is_certain: way.is_certain && link.is_certain,
                 };
                 let together: Vec<_> = longer.links.iter().chain(patterns).cloned().collect();
-                if !self.records_with(host, &predicate).is_empty() {
-                    let asked = self.asked_once(host, &together)?;
-                    let from = self.subject_of(edge);
-                    let is_whole = |asking: &Asking| Some(&asking.asks[0].subject) == from.as_ref();
-                    if let Some(asking) = asked.filter(is_whole) {
-                        found.push((longer.clone(), asking));
+                if let Some(from) = self.subject_of(edge) {
+                    let (reads, kinds) = self.reads(host, &together)?;
+                    // One of them is asked the same as another.
+                    let mut asked = None;
+                    let mut records: Vec<usize> =
+                        source.records.iter().map(|(at, _)| *at).collect();
+                    records.retain(|at| {
+                        let asking = reads.held_by(&from, *at, &kinds);
+                        let is_held = asking.is_some();
+                        asked = asked.take().or(asking);
+                        is_held
+                    });
+                    if let Some(asking) = asked {
+                        found.push((longer.clone(), records, asking));
                     }
                 }
                 ways.insert(0, longer);
@@ -1286,11 +1291,6 @@ fn supplying(hosts: &[Host], predicate: &str) -> Vec<(usize, Vec<usize>)> {
     let hosts = hosts.iter().enumerate();
     let hosts = hosts.map(|(at, host)| (at, places(host.kinds(), has)));
     hosts.filter(|(_, places)| !places.is_empty()).collect()
-}
-
-fn asks_about(asking: &Option<Asking>, subject: &Asked) -> bool {
-    let asks = asking.as_ref().map(|asking| &*asking.asks);
-    matches!(asks, Some([ask]) if ask.subject == *subject)
 }
 
 fn lookup(sources: Vec<LookupSource>, patterns: Vec<TriplePattern>, stored: Stored) -> Pattern {

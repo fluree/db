@@ -195,10 +195,7 @@ impl Reads {
             |_| true,
         );
         let mut asking = Asking {
-            apart: reached
-                .iter()
-                .flat_map(|s| &subjects[*s])
-                .any(|read| supplying(kinds, &read.predicate).any(|(_, kind)| !kind.askable)),
+            apart: is_shared(reached.iter().flat_map(|s| &subjects[*s]).copied(), kinds),
             asks: Vec::new(),
         };
         for (subject, reads) in &subjects {
@@ -220,6 +217,43 @@ impl Reads {
             });
         }
         Ok(asking)
+    }
+
+    /// What to ask about `subject` alone, a node of the kind at `at`, if the answer
+    /// holds every other node that is read, and gives it what is read of it. What other
+    /// requests say of those nodes is not looked at. All that is read is one group.
+    pub(super) fn held_by(&self, subject: &Asked, at: usize, kinds: &[NodeKind]) -> Option<Asking> {
+        // The kinds that each node can be of, in the answer.
+        let mut places: BTreeMap<&Asked, BTreeSet<usize>> = BTreeMap::new();
+        let mut open = vec![(subject, at)];
+        while let Some((node, place)) = open.pop() {
+            if !places.entry(node).or_default().insert(place) {
+                continue;
+            }
+            for edge in self.edges.iter().filter(|edge| edge.from == *node) {
+                let to = kinds[place].edges.iter().filter(|(p, _)| edge.is_by(p));
+                open.extend(to.flat_map(|(_, to)| to.within().iter().map(|to| (&edge.to, *to))));
+            }
+        }
+        let is_given = |read: &Read| {
+            let mut given = supplying(kinds, &read.predicate).map(|(place, _)| place);
+            let places = places.get(&read.subject);
+            places.is_some_and(|places| given.any(|place| places.contains(&place)))
+        };
+        if !self.reads.iter().all(is_given) {
+            return None;
+        }
+        let (own, inside): (Vec<&Read>, Vec<&Read>) =
+            self.reads.iter().partition(|read| read.subject == *subject);
+        Some(Asking {
+            apart: is_shared(inside.iter().copied(), kinds),
+            asks: vec![Ask {
+                subject: subject.clone(),
+                predicates: predicates_of(&own, kinds, |_| true),
+                nested: predicates_of(&inside, kinds, |_| true),
+                advice: None,
+            }],
+        })
     }
 
     /// Whether an edge that holds where `read` is matched leads to its subject,
@@ -251,6 +285,18 @@ impl Reads {
     }
 }
 
+impl Edge {
+    fn is_by(&self, predicate: &str) -> bool {
+        self.predicate.as_ref().is_none_or(|p| **p == *predicate)
+    }
+}
+
+/// Whether a node that one of `reads` is of can be in the answers about several
+/// subjects.
+fn is_shared<'r>(mut reads: impl Iterator<Item = &'r Read>, kinds: &[NodeKind]) -> bool {
+    reads.any(|read| supplying(kinds, &read.predicate).any(|(_, kind)| !kind.askable))
+}
+
 /// The kinds that can have a triple of `predicate`, with their places.
 fn supplying<'k>(
     kinds: &'k [NodeKind],
@@ -266,17 +312,16 @@ fn supplying<'k>(
 /// Whether each node that `edge` leads to has all its triples of `predicate` in
 /// the answer that holds the edge.
 fn covers(edge: &Edge, predicate: &Predicate, kinds: &[NodeKind]) -> bool {
-    let targets = kinds.iter().flat_map(|kind| {
-        let edges = kind.edges.iter();
-        edges.filter(|(p, _)| edge.predicate.as_ref().is_none_or(|e| **e == **p))
-    });
+    let targets = kinds
+        .iter()
+        .flat_map(|kind| kind.edges.iter().filter(|(p, _)| edge.is_by(p)));
     targets.into_iter().all(|(_, to)| {
-        let (here, iri): (&[usize], &IriForm) = match to {
-            EdgeTo::Node(place) => (std::slice::from_ref(place), &kinds[*place].iri),
-            EdgeTo::Reference { iri, within } => (within, iri),
+        let iri: &IriForm = match to {
+            EdgeTo::Node { place, .. } => &kinds[*place].iri,
+            EdgeTo::Reference { iri, .. } => iri,
         };
         supplying(kinds, predicate)
-            .all(|(place, kind)| here.contains(&place) || !iri.may_equal(&kind.iri))
+            .all(|(place, kind)| to.within().contains(&place) || !iri.may_equal(&kind.iri))
     })
 }
 
