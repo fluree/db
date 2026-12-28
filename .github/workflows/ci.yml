@@ -654,7 +654,9 @@ jobs:
           fi
           changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
           echo "changed files:"; echo "$changed"
-          if echo "$changed" | grep -qE '^fluree-react/|^crates/fluree-db-wasm/js/|^\.github/workflows/ci\.yml$'; then
+          # Not `echo | grep -q`: grep exits at the first match, and with a long
+          # list the broken pipe fails the pipeline, which reads as no match.
+          if grep -qE '^fluree-react/|^crates/fluree-db-wasm/js/|^\.github/workflows/ci\.yml$' <<<"$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
