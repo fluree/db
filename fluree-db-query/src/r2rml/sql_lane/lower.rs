@@ -29,8 +29,8 @@ use std::sync::Arc;
 use fluree_db_core::{DatatypeConstraint, FlakeValue, LedgerSnapshot};
 use fluree_db_r2rml::mapping::{
     constant_prefix, extract_template_columns, push_template_escaped, template_parts,
-    CompiledR2rmlMapping, ConstantValue, ObjectMap, PredicateMap, TemplatePart, TermType,
-    TriplesMap,
+    CompiledR2rmlMapping, ConstantValue, IriEscape, ObjectMap, PredicateMap, TemplatePart,
+    TermType, TriplesMap,
 };
 use fluree_db_r2rml::materialize::{reverse_subject_template, template_is_injective};
 use fluree_db_r2rml::{RdfTerm, TableKeys};
@@ -1878,9 +1878,10 @@ impl<'a> Lowerer<'a> {
                     let t = sm.template.as_deref()?;
                     let at = slots(alias, &sm.template_columns)?;
                     format!(
-                        "subject template {} {:?} {at:?}",
+                        "subject template {} {:?} {:?} {at:?}",
                         template_skeleton(t)?,
-                        sm.term_type
+                        sm.term_type,
+                        sm.iri_escape
                     )
                 }
             }
@@ -1907,10 +1908,12 @@ impl<'a> Lowerer<'a> {
                         term_type,
                         datatype,
                         language,
+                        iri_escape,
                     } => {
                         let at = slots(alias, columns)?;
                         format!(
-                            "template {} {datatype:?} {language:?} {term_type:?} {at:?}",
+                            "template {} {datatype:?} {language:?} {term_type:?} \
+                             {iri_escape:?} {at:?}",
                             template_skeleton(template)?
                         )
                     }
@@ -4022,7 +4025,7 @@ fn joins_on_subject<'c>(parent: &TriplesMap, cols: impl IntoIterator<Item = &'c 
 /// blank-node template does not escape, so only one over a single column is.
 fn template_renders_apart(template: &str, term_type: TermType, columns: usize) -> bool {
     match term_type {
-        TermType::Iri => template_is_injective(template),
+        TermType::Iri => template_is_injective(template, IriEscape::Ascii),
         _ => columns <= 1,
     }
 }
@@ -4417,11 +4420,13 @@ pub(crate) fn candidate_sources(
 }
 
 /// Whether a reversed template key can be a value of a column of type `ty`
-/// (unknown types are trusted; the renderer types the literal).
+/// (unknown types are trusted; the renderer types the literal). An integer
+/// fits as it is written into an IRI: `01` names no row, though the column's
+/// `1` would equal it.
 pub(crate) fn key_fits(ty: Option<FieldType>, raw: &str) -> bool {
     match ty {
-        Some(FieldType::Int64) => raw.parse::<i64>().is_ok(),
-        Some(FieldType::Int32) => raw.parse::<i32>().is_ok(),
+        Some(FieldType::Int64) => raw.parse::<i64>().is_ok_and(|n| n.to_string() == raw),
+        Some(FieldType::Int32) => raw.parse::<i32>().is_ok_and(|n| n.to_string() == raw),
         _ => true,
     }
 }
@@ -4592,6 +4597,21 @@ mod tests {
         // An unclosed `{` mints nothing: no subject space to share.
         let (a, b) = (tm("http://ex/{id}/{abc"), tm("http://ex/{id}/{xyz"));
         assert!(!same_subject(&a, &b));
+    }
+
+    #[test]
+    fn an_integer_key_fits_only_as_a_row_writes_it() {
+        for ty in [FieldType::Int32, FieldType::Int64] {
+            for raw in ["0", "7", "-7"] {
+                assert!(key_fits(Some(ty), raw), "{ty:?} {raw}");
+            }
+            for raw in ["01", "+1", "-0", " 1", "1.0", "abc", ""] {
+                assert!(!key_fits(Some(ty), raw), "{ty:?} {raw}");
+            }
+        }
+        assert!(!key_fits(Some(FieldType::Int32), "3000000000"));
+        assert!(key_fits(Some(FieldType::String), "01"));
+        assert!(key_fits(None, "01"));
     }
 
     /// The database orders a column as the engine orders its terms only when

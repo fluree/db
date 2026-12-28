@@ -43,8 +43,8 @@ N-Quads files. As in RDF 1.2, only the annotation syntax asserts the triple;
 `<< s p o >>` and `rdf:reifies <<( s p o )>>` reify it without asserting it.
 The `VERSION "1.2"` / `@version`
 directive and `--ltr` / `--rtl` base-direction language tags are accepted.
-The vendored W3C RDF 1.1 and RDF 1.2 Turtle, N-Triples, N-Quads and TriG
-suites run in CI (`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the
+The vendored W3C RDF 1.1 and RDF 1.2 Turtle, N-Triples, N-Quads, TriG and
+RDF/XML suites run in CI (`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the
 skip register.
 
 Not yet supported:
@@ -396,6 +396,10 @@ Current API version: v1. Every HTTP endpoint is under `/v1/fluree/`.
 
 Changes within v1 that a client may need to account for.
 
+#### `ENCODE_FOR_URI` keeps the unreserved characters (breaking)
+
+`ENCODE_FOR_URI`, and `encodeForUri` in a JSON-LD query, percent-encoded `-`, `_`, `.` and `~`, so `"2026-12-21"` came back as `"2026%2D12%2D21"`. Both now leave those four characters as they are, as SPARQL 1.1 §17.4.3.11 requires. An IRI or key already stored in the old spelling keeps it, and the same expression no longer produces it, so a pipeline that mints IRIs this way writes a second node unless the stored ones are rewritten first.
+
 #### The CLI applies its policy and tracking flags on every route (breaking)
 
 `fluree query` ran a query whose dataset names another ledger (SPARQL `FROM` / `FROM NAMED`, a JSON-LD `from` list, a history range), a query given `--connection`, and a query of a graph source with none of its policy flags: `--as`, `--policy-class`, `--policy` / `--policy-file`, `--policy-values` / `--policy-values-file`, `--default-allow` / `--no-default-allow`. There was no warning. In local mode such a query ran with no policy at all; through a server it ran with the token's own access. These queries now apply the flags as a single-ledger query does, so **a query that used to over-return now returns what the policy allows**: a preview with `--as` shows what that identity sees, and `--no-default-allow` reads nothing that no policy grants. The same routes now honor `--track`, `--track-fuel`, `--track-time`, `--track-policy` and `--max-fuel`, which they also dropped.
@@ -408,6 +412,17 @@ Related changes, all toward applying what a request asks for:
 - **`fluree query --cypher --explain` through a server** now sends the policy flags with the explain request.
 
 See [fluree query](../cli/query.md#policy-flags) and [Testing policies from the CLI](../security/policy-in-queries.md#testing-policies-from-the-cli).
+
+#### `REPLACE` reads its replacement by XPath's rules (breaking)
+
+`REPLACE`, and `replace` in a JSON-LD query, read the replacement string in the syntax of the regex library beneath them, where `$1x` and `$2_` name groups. There is no such group, so the reference was dropped with the text joined to it, without an error. Both now follow XPath's `fn:replace`, as SPARQL 1.1 §17.4.3.15 requires, so with the pattern `([0-9]+)-([0-9]+)`, `$2_$1` turns `2026-12` into `12_2026` rather than `2026`:
+
+- `$N` is group N, whatever follows it. With fewer groups than N, the last digits are text: with one group, `$10` is group 1 and a `0`.
+- `\$` is a dollar sign and `\\` a backslash. Both used to keep the backslash.
+- A `$` before anything but a digit or `{` is text, so `$cost` stays `$cost`, and `$$` still writes one `$`. XPath makes both an error.
+- Under the `q` flag, the replacement is taken literally.
+
+`${1}` and `${name}` still name a group, as an extension.
 
 #### A list of lists is stored as one list (breaking)
 
@@ -1049,6 +1064,29 @@ A multi-query response larger than its 64 MiB limit was answered `500`. It is no
 
 The string terminal (and the server's ledger-scoped SPARQL Results XML responses, which use it) wrote two things the value path does not: in SPARQL Results JSON it wrote the query's compact IRIs (`ex:a`) where the format calls for absolute ones, and in SPARQL Results XML it omitted the datatype of integers, decimals, doubles, booleans and other inferable values, so `42` came back as `<literal>42</literal>`, which reads as a plain string. Both now match the value path and the synchronous formatter: absolute IRIs, and `datatype` on every literal but `xsd:string` (`with_compact_iris` still opts the JSON format back into compaction). Every string form is also written from the state the query read, as the value path is, whichever view the caller passes. Clients of `Accept: application/sparql-results+xml` see the added `datatype` attributes.
 
+#### A tracked request for a text format answers 200, with the tally in headers
+
+A tracked query (`fluree-track-*` or `fluree-max-fuel` headers, a `# PRAGMA meta` or `max-fuel`, or a JSON-LD query's `opts.meta` or `opts.max-fuel`) that asked for CSV, TSV, SPARQL Results XML, Turtle, N-Triples, RDF/XML, TriG or N-Quads was refused with `406` ("… is not supported for tracked queries"), so a reasoning answer its budget capped could not be told from a complete one in those formats. It is now answered `200` with the body the untracked request gets, byte for byte, and the tally in the `x-fdb-time`, `x-fdb-fuel`, `x-fdb-policy`, `x-fdb-policy-enforcement` and `x-fdb-reasoning` headers. This holds on the ledger-scoped query route (SPARQL, its `FROM` and identity-scoped lanes, and JSON-LD), for JSON-LD on the connection route, for the SPARQL protocol `GET` and for the Graph Store `GET`. Formats a route does not serve untracked are refused as before, with the same `406` tracked or not. A client that relied on the `406` to retry untracked now gets the answer on the first request. See [Tracking and Fuel Limits](../query/tracking-and-fuel.md#text-formats).
+
+Four tracked requests that answered wrongly are fixed with it:
+
+- The ledger route's graph-source lane (a ledger-route alias that names a mapped Iceberg, Delta or SQL source) answered a tracked SPARQL request untracked: the bare result, and no `x-fdb-*` headers. It now gets the tracked response and the headers, as the JSON-LD request already did.
+- The identity-scoped SPARQL lane of the ledger route (a policy selected by `fluree-identity`, `fluree-policy`, `fluree-policy-class` or `fluree-default-allow: false`, with no `FROM` clause and no time pin) ignored tracking: a tracked request got the untracked answer and no `x-fdb-*` headers. It now gets the tracked response, as every other lane does: a JSON answer comes in the tracked response body (`status`, `result`, `fuel`, …) and a graph text format with the tally in the headers. A client that sent tracking headers on this lane and read the bare result must read `result`.
+- A Graph Store `GET` of a named graph with tracking headers answered `500`: its existence probe carries the caller's headers, and its tracked answer was read as a missing boolean. It now answers.
+- A tracked SPARQL `SELECT` or `ASK` sent with `Accept: application/ld+json` got SPARQL-results JSON in the tracked response's `result`, where the untracked request gets JSON-LD: tracking dropped the negotiated JSON form, on the connection route and on the ledger route's lanes. The `result` is now the body the untracked request gets, in the form `Accept` chose. A client that sent that `Accept` with tracking and read SPARQL-results JSON from `result` reads JSON-LD now.
+
+Rust: `ViewQueryBuilder`, `DatasetQueryBuilder` and `FromQueryBuilder` have `execute_tracked_string()`, which returns `TrackedText`: the text `execute_formatted_string()` writes, with the `TrackingTally` beside it. `GraphQueryBuilder` (`fluree.graph(id).query()`) has `execute_tracked_json()`. `execute_tracked()` and `execute_tracked_json()` are unchanged, a `CONSTRUCT` / `DESCRIBE` included (still written as JSON-LD).
+
+#### The streaming `end` record carries the reasoning outcome
+
+A streamed answer whose reasoning budget capped the run carried no sign of it. The `end` record of `/stream/query` now has a `reasoning` block whenever a reasoning mode ran, the block a tracked `/query` response carries: `"capped": true` means the rows streamed may be missing entailments, and a caller under a non-root view policy gets the trimmed block. The field is new; clients that ignore unknown fields are unaffected. When a persisted reasoning index answered the streamed query, the block names it (`reasoning.index`: `indexId`, `generation`, `basisT`, `basisCommit`) as the tracked `/query` response does. Rust: `fluree_db_api::format::ndjson_stream::end_record` takes the reasoning tally as a new last argument. See [Streaming query](../api/streaming-query.md).
+
+#### The CLI tracks CSV and TSV output
+
+`fluree query --track` (and `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`) with `--format csv` or `tsv` was refused as incompatible. It now writes the CSV or TSV the untracked query writes and prints the tally on the stderr footer, locally and against a server (which it asks with the tracking headers and the text `Accept`, and whose `x-fdb-*` headers it reads). Every tracked footer, and the NDJSON stream footer, ends with `reasoning capped (<reason>): results may be incomplete` when a reasoning budget cut the run short. Against a server that answers a tracked text request `406`, the command fails with that error. See [CLI query](../cli/query.md).
+
+Against a server, `--format csv` and `tsv` were refused for a JSON-LD query as SPARQL-only. The CLI now asks the ledger route for the text, tracked or not, as it does for SPARQL. A query with `--at` is refused before a request is sent, in either language, since the server answers no query pinned to a time in CSV or TSV (a SPARQL one used to be sent, and failed with the server's `406`).
+
 ## Supported Data Formats
 
 ### JSON-LD
@@ -1072,14 +1110,14 @@ Supported SPARQL versions:
 | N-Triples | Yes | Yes (export, CONSTRUCT/DESCRIBE results, Graph Store `GET`) |
 | N-Quads | Yes | Yes (export, CONSTRUCT/DESCRIBE results) |
 | TriG | Yes | Yes (export, CONSTRUCT/DESCRIBE results) |
-| RDF/XML | No | CONSTRUCT/DESCRIBE results and Graph Store `GET` only |
+| RDF/XML | `fluree_db_api::rdf` and Python `fluree.parse` only | Yes (CONSTRUCT/DESCRIBE results, Graph Store `GET`) |
 
 Import accepts `.ttl`, `.nt`, `.nq`, `.trig`, and `.jsonld`/`.jsonl` files, each
 with transparent `.gz` / `.zst` decompression.
 
 Without a ledger, `fluree.parse` / `fluree.serialize` (Python) and
-`fluree_db_api::rdf` (Rust) read and write Turtle, TriG, N-Triples, N-Quads and
-JSON-LD; see [RDF documents](rdf-documents.md).
+`fluree_db_api::rdf` (Rust) read and write Turtle, TriG, N-Triples, N-Quads,
+JSON-LD and RDF/XML; see [RDF documents](rdf-documents.md).
 
 ## Protocol Support
 

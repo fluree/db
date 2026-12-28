@@ -207,10 +207,11 @@ impl ValuesOperator {
         Ok(true)
     }
 
-    /// Inside a cross-ledger SERVICE body every reference binding is
-    /// namespace-neutral. VALUES cells were lowered against the requesting
-    /// query's snapshot, so they are stamped in THAT ledger — a raw `Sid` here
-    /// would be decoded through the target's table at the boundary.
+    /// Where every scanned reference carries its ledger
+    /// ([`ExecutionContext::stamps_written_iris`]) a VALUES cell does too. Cells
+    /// were lowered against the requesting query's snapshot, so they are stamped
+    /// in THAT ledger: in a SERVICE body a raw `Sid` would be decoded through
+    /// the target's table at the boundary.
     fn stamp_value_rows(&mut self, ctx: &ExecutionContext<'_>) {
         let requester: Arc<str> = Arc::from(ctx.original_snapshot.ledger_id.as_str());
         for row in &mut self.value_rows {
@@ -441,7 +442,7 @@ impl Operator for ValuesOperator {
         self.fallback_value_rows.clear();
         self.iri_lane = std::sync::OnceLock::new();
         self.sid_lane = std::sync::OnceLock::new();
-        if ctx.scan_provenance_ledger.is_some() {
+        if ctx.stamps_written_iris() {
             self.stamp_value_rows(ctx);
         }
         self.build_value_index(ctx)?;

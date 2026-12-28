@@ -73,7 +73,7 @@ impl Direction {
 
     pub fn language_tag(language: &str, direction: Option<Self>) -> std::borrow::Cow<'_, str> {
         match direction.and_then(Self::as_str) {
-            Some(d) => format!("{language}--{d}").into(),
+            Some(d) => fluree_vocab::rdf::with_base_direction(language, d).into(),
             None => language.into(),
         }
     }

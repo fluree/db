@@ -31,10 +31,19 @@ use thiserror::Error;
 
 mod collect;
 mod erasure;
+mod restore;
 pub use collect::{CollectCommand, CollectState, Intent};
 pub use erasure::{
     generation, holder_state, view_generation, ActivateErasure, Activation, ActivationRefusal,
     Cleaned, CleanupState, ErasureCommand, ErasureState, HolderState, Incarnation, Installed,
+};
+/// A state holding one of everything a checkpoint keeps and leaves behind.
+#[cfg(test)]
+pub(crate) use restore::tests::source_state as checkpoint_fixture;
+pub use restore::{
+    checkpoint_digest, CaptureRefusal, CheckpointData, CheckpointSource, NameServiceCheckpoint,
+    RestoreCommand, RestoreRecord, RestoreRefusal, RestoreState, Staging, UnreadableCheckpoint,
+    CHECKPOINT_FORMAT,
 };
 
 /// Postcard-friendly mirror of [`TrackingTally`].
@@ -55,7 +64,9 @@ pub use erasure::{
 pub struct RecordedTally {
     pub time: Option<String>,
     pub fuel: Option<f64>,
-    pub policy: Option<HashMap<String, PolicyStats>>,
+    /// In key order, so equal checkpoints write equal bytes. Postcard
+    /// encodes any map alike, so records written as a hash map decode.
+    pub policy: Option<BTreeMap<String, PolicyStats>>,
     pub reasoning: Option<RecordedReasoningTally>,
 }
 
@@ -117,7 +128,10 @@ impl From<&TrackingTally> for RecordedTally {
         Self {
             time: t.time.clone(),
             fuel: t.fuel,
-            policy: t.policy.clone(),
+            policy: t
+                .policy
+                .as_ref()
+                .map(|p| p.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
             reasoning: t.reasoning.as_deref().map(RecordedReasoningTally::from),
         }
     }
@@ -128,7 +142,7 @@ impl From<RecordedTally> for TrackingTally {
         TrackingTally {
             time: r.time,
             fuel: r.fuel,
-            policy: r.policy,
+            policy: r.policy.map(|p| p.into_iter().collect()),
             // `policy_enforcement` is a read-path signal and is never set on a
             // transaction tally, so it is deliberately absent from the recorded
             // mirror — adding a field would shift every postcard byte offset.
@@ -322,10 +336,10 @@ impl ApplyOutcome {
         }
     }
 
-    /// Raft log index that recorded the entry. Unique across
-    /// idempotency cache entries (each apply produces at most one),
-    /// so it doubles as a deterministic tiebreaker for eviction
-    /// ordering.
+    /// Raft log index that recorded the entry: a tiebreaker for
+    /// eviction ordering. Unique among entries this group recorded
+    /// (each apply produces at most one); a restored entry keeps the
+    /// index its own group recorded.
     pub fn recorded_index(&self) -> u64 {
         match self {
             ApplyOutcome::Applied(r) => r.recorded_index,
@@ -580,6 +594,10 @@ pub struct NameServiceState {
     /// restored from; a head no member saw change since a snapshot without
     /// revisions has none (`0`).
     pub index_seqs: HashMap<RefKey, u64>,
+    /// A checkpoint restore staged or committed; see [`RestoreCommand`].
+    /// Appended after every field above, so a snapshot taken before it
+    /// still decodes through [`NameServiceStateV2`].
+    pub restore: RestoreState,
 }
 
 /// A branch's reasoning-indexes document: its compare-and-swap version and the
@@ -689,6 +707,68 @@ impl From<NameServiceStateV1> for NameServiceState {
             membership_index: 0,
             reasoning_indexes: HashMap::new(),
             index_seqs: HashMap::new(),
+            restore: RestoreState::default(),
+        }
+    }
+}
+
+/// [`NameServiceState`] as snapshotted before restores: every field up to
+/// [`NameServiceState::index_seqs`].
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct NameServiceStateV2 {
+    refs: HashMap<RefKey, RefEntry>,
+    ledgers: HashMap<String, LedgerRecord>,
+    retracted: HashSet<RefKey>,
+    idempotency: HashMap<IdempotencyCacheKey, ApplyOutcome>,
+    queues: HashMap<RefKey, VecDeque<QueueEntry>>,
+    next_queue_id: u64,
+    recently_cleared: HashMap<RefKey, ClearMarker>,
+    evicted_idempotency_count: u64,
+    queue_config: QueueConfig,
+    status: HashMap<String, StoredStatus>,
+    config: HashMap<String, StoredConfig>,
+    graph_sources: HashMap<String, GraphSourceRecord>,
+    worker_eligible_voters: BTreeSet<NodeId>,
+    configured_voters: BTreeSet<NodeId>,
+    bindings: HashMap<String, VersionedJson>,
+    dropped: HashMap<String, VersionedJson>,
+    fences: HashMap<RefKey, FenceState>,
+    erasure: ErasureState,
+    collect: CollectState,
+    erasure_cleanup: CleanupState,
+    membership_index: u64,
+    reasoning_indexes: HashMap<String, StoredReasoningIndexes>,
+    index_seqs: HashMap<RefKey, u64>,
+}
+
+impl From<NameServiceStateV2> for NameServiceState {
+    fn from(v2: NameServiceStateV2) -> Self {
+        Self {
+            refs: v2.refs,
+            ledgers: v2.ledgers,
+            retracted: v2.retracted,
+            idempotency: v2.idempotency,
+            queues: v2.queues,
+            next_queue_id: v2.next_queue_id,
+            recently_cleared: v2.recently_cleared,
+            evicted_idempotency_count: v2.evicted_idempotency_count,
+            queue_config: v2.queue_config,
+            status: v2.status,
+            config: v2.config,
+            graph_sources: v2.graph_sources,
+            worker_eligible_voters: v2.worker_eligible_voters,
+            configured_voters: v2.configured_voters,
+            bindings: v2.bindings,
+            dropped: v2.dropped,
+            fences: v2.fences,
+            erasure: v2.erasure,
+            collect: v2.collect,
+            erasure_cleanup: v2.erasure_cleanup,
+            membership_index: v2.membership_index,
+            reasoning_indexes: v2.reasoning_indexes,
+            index_seqs: v2.index_seqs,
+            restore: RestoreState::default(),
         }
     }
 }
@@ -957,6 +1037,9 @@ pub enum Command {
     /// changed nothing; see [`NoOpCompletion`]. (Appended: variants are
     /// positional in the log.)
     CompleteNoOp(NoOpCompletion),
+    /// Checkpoint restore into a new group; see [`RestoreCommand`].
+    /// (Appended: variants are positional in the log.)
+    Restore(RestoreCommand),
 }
 
 impl Command {
@@ -1666,6 +1749,17 @@ pub enum Response {
     ReasoningIndexesConflict {
         actual: Option<StoredReasoningIndexes>,
     },
+    /// [`RestoreCommand::Begin`] staged the restore, or found it staged
+    /// holding the parts listed.
+    RestoreStaging { received: Vec<u32> },
+    /// [`RestoreCommand::Part`] staged the part, or found it staged.
+    RestorePartStaged { number: u32 },
+    /// The restore committed at `log_index`, now or before.
+    Restored { log_index: u64 },
+    /// A [`RestoreCommand`] was refused.
+    RestoreRefused { reason: RestoreRefusal },
+    /// [`RestoreCommand::Abort`] left nothing staged.
+    RestoreAborted,
 }
 
 /// Which cap [`Response::QueueFull`] tripped — useful so clients
@@ -1756,13 +1850,45 @@ impl NameServiceState {
         .expect("a state encodes")
     }
 
-    /// `snapshot`, of a state with no reasoning indexes or index counts, cut
-    /// short within its erasure state: without the empty reasoning-indexes
-    /// and index-count maps appended after it (one byte each), and one byte
-    /// more.
+    /// `snapshot`, of a state with no reasoning indexes, index counts or
+    /// restore, cut short within its erasure state: without the empty
+    /// reasoning-indexes and index-count maps appended after it (one byte
+    /// each), the empty restore state (two), and one byte more.
     #[cfg(test)]
     pub(crate) fn cut_within_erasure_state(snapshot: &[u8]) -> &[u8] {
-        &snapshot[..snapshot.len() - 3]
+        &snapshot[..snapshot.len() - 5]
+    }
+
+    /// This state as a release before restores snapshots it
+    /// ([`NameServiceStateV2`]), without the restore state.
+    #[cfg(test)]
+    pub(crate) fn to_v2_snapshot(&self) -> Vec<u8> {
+        postcard::to_allocvec(&NameServiceStateV2 {
+            refs: self.refs.clone(),
+            ledgers: self.ledgers.clone(),
+            retracted: self.retracted.clone(),
+            idempotency: self.idempotency.clone(),
+            queues: self.queues.clone(),
+            next_queue_id: self.next_queue_id,
+            recently_cleared: self.recently_cleared.clone(),
+            evicted_idempotency_count: self.evicted_idempotency_count,
+            queue_config: self.queue_config,
+            status: self.status.clone(),
+            config: self.config.clone(),
+            graph_sources: self.graph_sources.clone(),
+            worker_eligible_voters: self.worker_eligible_voters.clone(),
+            configured_voters: self.configured_voters.clone(),
+            bindings: self.bindings.clone(),
+            dropped: self.dropped.clone(),
+            fences: self.fences.clone(),
+            erasure: self.erasure.clone(),
+            collect: self.collect.clone(),
+            erasure_cleanup: self.erasure_cleanup.clone(),
+            membership_index: self.membership_index,
+            reasoning_indexes: self.reasoning_indexes.clone(),
+            index_seqs: self.index_seqs.clone(),
+        })
+        .expect("a state encodes")
     }
 
     /// Restore state machine state from snapshot bytes produced by
@@ -1781,8 +1907,9 @@ impl NameServiceState {
         }
         match postcard::from_bytes(bytes) {
             Ok(state) => Ok(state),
-            Err(e) => whole::<NameServiceStateV1>(bytes)
+            Err(e) => whole::<NameServiceStateV2>(bytes)
                 .map(Self::from)
+                .or_else(|| whole::<NameServiceStateV1>(bytes).map(Self::from))
                 .ok_or(e.into()),
         }
     }
@@ -2077,6 +2204,7 @@ fn apply_admitted(state: &mut NameServiceState, command: Command, log_index: u64
         }
         Command::Erasure(command) => erasure::apply(state, command, log_index),
         Command::Collect(command) => collect::apply(state, command, log_index),
+        Command::Restore(command) => restore::apply(state, command, log_index),
         // A wrapper nested in a wrapper covers no single branch write.
         Command::Fenced { .. } | Command::AtGeneration { .. } | Command::Seen { .. } => {
             Response::FenceMismatch
@@ -3592,9 +3720,11 @@ fn apply_evict_idempotency(
 ) -> Response {
     // HashMap iteration order is non-deterministic across replicas,
     // so we materialize the expired candidates and sort by
-    // (recorded_at_millis, recorded_index) before truncating to the
-    // batch cap. recorded_index is unique across cache entries —
-    // each apply records at most one — so the sort is total.
+    // (recorded_at_millis, recorded_index, key) before truncating to
+    // the batch cap. Each apply records at most one entry, so the
+    // recorded index alone breaks ties among entries this group
+    // recorded; a restore keeps the indexes another group recorded,
+    // which can repeat one recorded here, and the key breaks those.
     let mut expired: Vec<(u64, u64, IdempotencyCacheKey)> = state
         .idempotency
         .iter()
@@ -3604,7 +3734,14 @@ fn apply_evict_idempotency(
                 .then(|| (recorded_at, outcome.recorded_index(), key.clone()))
         })
         .collect();
-    expired.sort_by_key(|(at, idx, _)| (*at, *idx));
+    expired.sort_by(|(a_at, a_idx, a_key), (b_at, b_idx, b_key)| {
+        (a_at, a_idx, &a_key.ledger_id, a_key.key.as_str()).cmp(&(
+            b_at,
+            b_idx,
+            &b_key.ledger_id,
+            b_key.key.as_str(),
+        ))
+    });
     expired.truncate(EVICT_BATCH_SIZE);
 
     let mut released_envelopes = Vec::with_capacity(expired.len());
@@ -4682,6 +4819,86 @@ mod tests {
         );
         let restored = NameServiceState::from_snapshot(&state.to_snapshot().unwrap()).unwrap();
         assert_eq!(restored.bindings.len(), 1);
+    }
+
+    /// A snapshot taken before restores still restores, and a release
+    /// from before restores reads a snapshot taken after: it ignores the
+    /// restore state at the tail, which no group it runs in ever holds.
+    #[test]
+    fn snapshots_decode_across_the_restore_state() {
+        let mut state = NameServiceState::new();
+        create_ledger_with_genesis(&mut state, "test/db");
+        seed_head(&mut state, "test/db", "main", cid(1), 1);
+        state.index_seqs.insert(RefKey::new("test/db", "main"), 3);
+        state.membership_index = 2;
+
+        let before = state.to_v2_snapshot();
+        assert!(
+            postcard::from_bytes::<NameServiceState>(&before).is_err(),
+            "the current layout cannot read it alone"
+        );
+        assert_eq!(NameServiceState::from_snapshot(&before).unwrap(), state);
+
+        let after = state.to_snapshot().unwrap();
+        let read_by_earlier: NameServiceState = postcard::from_bytes::<NameServiceStateV2>(&after)
+            .expect("an earlier release decodes it")
+            .into();
+        assert_eq!(read_by_earlier, state);
+    }
+
+    /// Eviction removes the same answers on every replica even when a
+    /// restore leaves answers tied on time and recorded index: replicas hold
+    /// the same answers in different map orders, and the batch cap cuts
+    /// through the tie.
+    #[test]
+    fn eviction_agrees_across_replicas_on_tied_answers() {
+        let answer = |seed: u8| {
+            ApplyOutcome::Applied(ApplyRecord {
+                request_cid: cid(seed),
+                body_cid: cid(seed),
+                body_kind: BodyKind::JsonLdInsert,
+                recorded_at_millis: 1_000,
+                head: cid(seed),
+                t: 1,
+                recorded_index: 5,
+                tally: None,
+                flake_count: 0,
+            })
+        };
+        let answers: Vec<(IdempotencyCacheKey, ApplyOutcome)> = (0..EVICT_BATCH_SIZE * 2)
+            .map(|n| {
+                (
+                    IdempotencyCacheKey::new(
+                        "test/db:main",
+                        IdempotencyKey::new(format!("k{n}")).unwrap(),
+                    ),
+                    answer((n % 251) as u8),
+                )
+            })
+            .collect();
+        let replica = |order: &mut dyn Iterator<Item = (IdempotencyCacheKey, ApplyOutcome)>| {
+            let mut state = NameServiceState::new();
+            state.idempotency = order.collect();
+            apply(
+                &mut state,
+                Command::EvictIdempotency {
+                    cutoff_millis: 2_000,
+                    marker_cutoff_millis: 0,
+                },
+                9,
+            );
+            let mut kept: Vec<String> = state
+                .idempotency
+                .keys()
+                .map(|k| k.key.as_str().to_string())
+                .collect();
+            kept.sort();
+            kept
+        };
+        let first = replica(&mut answers.clone().into_iter());
+        let second = replica(&mut answers.into_iter().rev());
+        assert_eq!(first.len(), EVICT_BATCH_SIZE);
+        assert_eq!(first, second);
     }
 
     /// Reasoning-indexes documents survive a snapshot.

@@ -89,6 +89,8 @@ pub struct SemijoinOperator {
     /// Builds are seeded per chunk of outer rows; otherwise one unseeded build
     /// precedes opening the child, so the two never hold memory together.
     seeded: bool,
+    /// Seed every build, whatever the inner body and the estimates.
+    always_seeded: bool,
     /// Outer keys seeded so far, across chunks.
     seeded_keys: usize,
     /// Planner estimates of the outer and inner row counts, when stats exist.
@@ -134,6 +136,7 @@ impl SemijoinOperator {
             key_set_bytes: 0,
             child_exhausted: false,
             seeded: false,
+            always_seeded: false,
             seeded_keys: 0,
             estimates: None,
             norm: None,
@@ -269,20 +272,32 @@ impl SemijoinOperator {
         self
     }
 
+    /// Run the inner body on the outer keys only, never alone: one that cannot
+    /// run without them, or that would ask a source about far more than they
+    /// need. An outer row that leaves a key unbound is evaluated by itself.
+    pub fn always_seeded(mut self) -> Self {
+        self.always_seeded = true;
+        self
+    }
+
     /// Seed only a conjunction of triples (a seeded solution of it is a
     /// solution of the unseeded body), and only an outer side estimated small
     /// against the body. Without estimates, try: the first chunk decides.
     fn seeds(&self) -> bool {
-        self.partial_keys_safe
-            && self
-                .estimates
-                .is_none_or(|(outer, inner)| outer * SEEDED_KEY_COST < inner)
+        self.always_seeded
+            || self.partial_keys_safe
+                && self
+                    .estimates
+                    .is_none_or(|(outer, inner)| outer * SEEDED_KEY_COST < inner)
     }
 
     /// Seeded keys have passed the point where an unseeded build is cheaper:
     /// the outer estimate was low. Without estimates, seed only an outer side
     /// one chunk holds.
     fn seeding_outgrown(&self) -> bool {
+        if self.always_seeded {
+            return false;
+        }
         match self.estimates {
             Some((_, inner)) => self.seeded_keys as f64 * SEEDED_KEY_COST >= inner,
             None => !self.child_exhausted,

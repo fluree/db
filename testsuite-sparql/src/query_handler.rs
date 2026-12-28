@@ -13,7 +13,6 @@ use fluree_db_api::{
 
 use crate::files::read_file_to_string;
 use crate::manifest::Test;
-use crate::rdfxml;
 use crate::result_comparison::{are_results_isomorphic, format_results_diff};
 use crate::result_format::{
     fluree_construct_to_sparql_results, fluree_json_to_sparql_results, parse_expected_dataset,
@@ -897,12 +896,16 @@ fn is_empty_transaction(e: &fluree_db_api::ApiError) -> bool {
 
 /// Prepare file content for insertion into Fluree.
 ///
-/// - `.rdf` files: convert RDF/XML to N-Triples (absolute IRIs, valid Turtle)
+/// - `.rdf` files: read as RDF/XML with the production reader and written as
+///   N-Triples (absolute IRIs, valid Turtle)
 /// - All others: prepend `@base` so relative IRIs resolve correctly
 fn prepare_for_insert(content: &str, url: &str) -> Result<String> {
+    use fluree_db_api::rdf::{self, PrefixMap, RdfFormat};
     if url.ends_with(".rdf") {
-        rdfxml::rdfxml_to_ntriples(content, url)
-            .with_context(|| format!("Converting RDF/XML to N-Triples: {url}"))
+        let dataset = rdf::parse(content, RdfFormat::RdfXml, Some(url))
+            .with_context(|| format!("Reading RDF/XML: {url}"))?;
+        rdf::serialize(&dataset, RdfFormat::NTriples, &PrefixMap::default())
+            .with_context(|| format!("Writing {url} as N-Triples"))
     } else {
         Ok(format!("@base <{url}> .\n{content}"))
     }

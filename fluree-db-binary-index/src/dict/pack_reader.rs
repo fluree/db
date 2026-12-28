@@ -286,9 +286,25 @@ impl PackHandle {
         match &self.inner {
             PackInner::Loaded { meta, backing } => Ok((meta, backing)),
             PackInner::Lazy { pack_cid, loaded } => {
+                // Loaded already: no blocking region, which every lookup
+                // would otherwise pay.
+                if let Some(lazy) = loaded.get() {
+                    return Ok((&lazy.meta, &lazy.backing));
+                }
                 let ctx = ctx.ok_or_else(|| io::Error::other("lazy pack without load context"))?;
-                let lazy = loaded.get_or_try_init(|| {
-                    fetch_and_load(self.first_id, self.last_id, pack_cid, ctx)
+                // A concurrent caller waits for the leader's load by parking
+                // its thread. It must park outside the worker, as the leaflet
+                // cache's single-flight does: a parked worker keeps the task
+                // in its LIFO slot, which no other worker can steal. When that
+                // task is one the leader's fetch needs (an HTTP connection's,
+                // say), the fetch never completes and both callers wait for
+                // good, however many workers are idle. `block_in_place` moves
+                // the slot's task to the stealable queue and hands the
+                // worker's queues to another thread.
+                let lazy = crate::read::binary_index_store::in_blocking_region(|| {
+                    loaded.get_or_try_init(|| {
+                        fetch_and_load(self.first_id, self.last_id, pack_cid, ctx)
+                    })
                 })?;
                 Ok((&lazy.meta, &lazy.backing))
             }
@@ -674,10 +690,10 @@ fn validate_pack_routing(packs: &[Arc<PackHandle>]) -> io::Result<()> {
 
 /// Fetch a pack from CAS, write to cache, mmap, parse, and validate.
 ///
-/// Uses `thread::spawn` + `Handle::block_on` to bridge the sync lookup API
-/// with the async `ContentStore::get`. This pattern works on both single-thread
-/// and multi-thread Tokio runtimes (unlike `block_in_place` which requires
-/// multi-thread).
+/// A remote fetch bridges the sync lookup to the async `ContentStore::get`
+/// through `run_sync_on_runtime`, on any runtime flavor. It runs as the pack
+/// cell's single-flight initializer (`PackHandle::ensure_loaded`), whose
+/// waiters wait in `in_blocking_region`.
 fn fetch_and_load(
     expected_first_id: u64,
     expected_last_id: u64,
@@ -1128,6 +1144,46 @@ mod tests {
         assert_eq!(reader.forward_lookup_str(50).unwrap(), None);
 
         // Cleanup.
+    }
+
+    /// A caller waiting on another's lazy pack load leaves the task in its
+    /// worker's LIFO slot free to run, when the leader's fetch needs it (see
+    /// `binary_index_store::tests::lead_and_wait_beside_a_lifo_task`).
+    #[test]
+    fn a_waiter_on_a_lazy_pack_load_does_not_strand_its_workers_lifo_task() {
+        use crate::read::binary_index_store::tests::{
+            lead_and_wait_beside_a_lifo_task, GatedStore,
+        };
+        let cs = Arc::new(GatedStore::default());
+        let reader = futures::executor::block_on(async {
+            let cid = cs
+                .put(
+                    ContentKind::DictBlob {
+                        dict: DictKind::StringForward,
+                    },
+                    &make_pack_bytes(0, 50),
+                )
+                .await
+                .unwrap();
+            let refs = [PackBranchEntry {
+                first_id: 0,
+                last_id: 49,
+                pack_cid: cid,
+            }];
+            let cs = Arc::clone(&cs) as Arc<dyn ContentStore>;
+            ForwardPackReader::from_pack_refs(cs, &refs, KIND_STRING_FWD, 0).await
+        })
+        .map(Arc::new)
+        .unwrap();
+        let lookup = |id: u64| {
+            let reader = Arc::clone(&reader);
+            move || reader.forward_lookup_str(id).unwrap()
+        };
+        let found = lead_and_wait_beside_a_lifo_task(Arc::clone(&cs.gate), lookup(7), lookup(9));
+        assert_eq!(
+            found,
+            (Some("val_7".to_string()), Some("val_9".to_string()))
+        );
     }
 
     /// A reload of a routing table that still names a pack must share the

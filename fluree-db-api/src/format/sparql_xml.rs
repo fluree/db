@@ -13,8 +13,8 @@ use crate::QueryResult;
 use super::config::FormatterConfig;
 use super::datatype::may_omit_datatype;
 use super::iri::IriCompactor;
-use super::xml_escape::{escape_attr_into, escape_text_into};
 use super::{materialize, ByteLimit, FormatError, Result};
+use fluree_graph_format::xml_escape::{escape_attr_into, escape_text_into};
 
 use fluree_db_binary_index::BinaryGraphView;
 use fluree_db_core::{DatatypeConstraint, FlakeValue, Sid};

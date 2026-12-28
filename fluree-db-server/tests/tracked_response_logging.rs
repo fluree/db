@@ -18,6 +18,10 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 const LEDGER: &str = "tracked-response-logging:main";
 
+/// A view policy that shows the names the queries read: with it, a SPARQL
+/// request takes the ledger route's identity-scoped lane.
+const READ_NAMES: &str = r#"[{"@id": "ex:readNames", "f:onProperty": [{"@id": "http://example.org/name"}], "f:action": "f:view", "f:allow": true}]"#;
+
 /// What a request reported: success lines, `ERROR` lines, and the
 /// `error_code`s recorded on spans.
 #[derive(Clone, Default)]
@@ -216,6 +220,18 @@ fn tracked_requests() -> Vec<Tracked> {
             span_has_code: false,
         },
         Tracked {
+            what: "ledger sparql identity-scoped",
+            uri: ledger.clone(),
+            content_type: "application/sparql-query",
+            headers: vec![
+                ("fluree-track-fuel", "true"),
+                ("fluree-policy", READ_NAMES),
+                ("fluree-default-allow", "false"),
+            ],
+            body: sparql.to_string(),
+            span_has_code: false,
+        },
+        Tracked {
             what: "ledger jsonld history",
             uri: ledger,
             content_type: "application/json",
@@ -274,6 +290,137 @@ async fn an_over_limit_tracked_response_is_reported_as_a_failure() {
         }
         if span_has_code && !reported.iter().any(|r| r == "span: error:ResponseTooLarge") {
             wrong.push(format!("{what}: no error code on the span: {reported:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A tracked request for a text format gets the text the untracked request
+/// gets, with the tally in its headers, so the text is the whole response:
+/// one byte past the limit is refused, and reported as a failure, with no
+/// success line. At the limit the request succeeds and says so, only once
+/// its response is built.
+#[tokio::test]
+async fn an_over_limit_tracked_text_answer_is_reported_as_a_failure() {
+    let reports = Reports::default();
+    let _guard =
+        fluree_test_support::scoped_default(tracing_subscriber::registry().with(reports.clone()));
+
+    let select =
+        "PREFIX ex: <http://example.org/> SELECT ?s ?n WHERE { ?s ex:name ?n } ORDER BY ?n";
+    let from = select.replacen(" WHERE", &format!(" FROM <{LEDGER}> WHERE"), 1);
+    let construct =
+        "PREFIX ex: <http://example.org/> CONSTRUCT { ?s ex:name ?n } WHERE { ?s ex:name ?n }";
+    let jsonld = |extra: JsonValue| {
+        let mut q = json!({
+            "@context": {"ex": "http://example.org/"},
+            "select": ["?s", "?n"],
+            "where": {"@id": "?s", "ex:name": "?n"},
+            "orderBy": "?n",
+            "opts": {"meta": true}
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            q[k] = v.clone();
+        }
+        q.to_string()
+    };
+    let ledger = format!("/v1/fluree/query/{LEDGER}");
+    let track = ("fluree-track-fuel", "true");
+    // None of these routes reports on a span with an `error_code` field.
+    let requests = vec![
+        Tracked {
+            what: "ledger sparql, CSV",
+            uri: ledger.clone(),
+            content_type: "application/sparql-query",
+            headers: vec![track, ("accept", "text/csv")],
+            body: select.to_string(),
+            span_has_code: false,
+        },
+        Tracked {
+            what: "ledger sparql dataset, SPARQL XML",
+            uri: ledger.clone(),
+            content_type: "application/sparql-query",
+            headers: vec![track, ("accept", "application/sparql-results+xml")],
+            body: from,
+            span_has_code: false,
+        },
+        Tracked {
+            what: "ledger sparql identity-scoped, Turtle",
+            uri: ledger.clone(),
+            content_type: "application/sparql-query",
+            headers: vec![
+                track,
+                ("accept", "text/turtle"),
+                ("fluree-policy", READ_NAMES),
+                ("fluree-default-allow", "false"),
+            ],
+            body: construct.to_string(),
+            span_has_code: false,
+        },
+        Tracked {
+            what: "ledger jsonld, TSV",
+            uri: ledger,
+            content_type: "application/json",
+            headers: vec![("accept", "text/tab-separated-values")],
+            body: jsonld(json!({})),
+            span_has_code: false,
+        },
+        Tracked {
+            what: "connection jsonld, CSV",
+            uri: "/v1/fluree/query".to_string(),
+            content_type: "application/json",
+            headers: vec![("accept", "text/csv")],
+            body: jsonld(json!({"from": LEDGER})),
+            span_has_code: false,
+        },
+    ];
+
+    let (_tmp, unlimited) = app(None).await;
+    let mut wrong = Vec::new();
+    for Tracked {
+        what,
+        uri,
+        content_type: ct,
+        headers,
+        body,
+        span_has_code,
+    } in requests
+    {
+        let (status, text) = send(&unlimited, &uri, ct, &headers, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {text}");
+        assert!(!text.starts_with('{'), "{what}: a text answer: {text}");
+
+        let (_tmp, exact) = app(Some(text.len())).await;
+        reports.take();
+        let (status, at_limit) = send(&exact, &uri, ct, &headers, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {at_limit}");
+        assert_eq!(at_limit, text, "{what}");
+        let reported = reports.take();
+        if !reported.iter().any(|r| r == "success") {
+            wrong.push(format!(
+                "{what}: an answer at the limit logged no success: {reported:?}"
+            ));
+        }
+
+        let (_tmp, tight) = app(Some(text.len() - 1)).await;
+        reports.take();
+        let (status, refused) = send(&tight, &uri, ct, &headers, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {refused}");
+        let err: JsonValue = serde_json::from_str(&refused).unwrap();
+        assert_eq!(err["@type"], "err:db/ResponseTooLarge", "{what}: {err}");
+        let reported = reports.take();
+        if reported.iter().any(|r| r == "success") {
+            wrong.push(format!(
+                "{what}: a refused answer logged success: {reported:?}"
+            ));
+        }
+        if !reported.iter().any(|r| r == "error") {
+            wrong.push(format!("{what}: the refusal is not logged: {reported:?}"));
+        }
+        if span_has_code && !reported.iter().any(|r| r == "span: error:ResponseTooLarge") {
+            wrong.push(format!(
+                "{what}: the span is not marked ResponseTooLarge: {reported:?}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

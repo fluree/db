@@ -4715,7 +4715,6 @@ where
     // spool output concurrently. For streaming, register prelude prefixes first
     // so the shared allocator knows about the data's namespace IRIs.
     use fluree_db_transact::SharedNamespaceAllocator;
-    use fluree_vocab::namespaces::OVERFLOW;
     use rustc_hash::FxHashSet;
 
     let streaming_prelude = if is_streaming {
@@ -4726,6 +4725,12 @@ where
     } else {
         None
     };
+
+    // Codes the ledger already has, which earlier commits published. The
+    // prelude's below are new to this import even though the registry holds
+    // them: they stay in its pending delta, so the shared allocator counts
+    // them as still to publish, and the first commit to use each publishes it.
+    let mut published_codes: FxHashSet<u16> = state.ns_registry.all_codes();
 
     // For streaming: pre-register prelude prefixes so the shared allocator
     // includes them (they won't appear as @prefix directives in chunk data).
@@ -4739,7 +4744,6 @@ where
     }
 
     let shared_alloc = Arc::new(SharedNamespaceAllocator::from_registry(&state.ns_registry));
-    let mut published_codes: FxHashSet<u16> = state.ns_registry.all_codes();
 
     // Create shared allocators for the spool pipeline (Tier 2).
     // These are the same seed values as GlobalDicts::new(), but wrapped in
@@ -4827,18 +4831,7 @@ where
     let compute_ns_delta = |new_codes: &FxHashSet<u16>,
                             published: &mut FxHashSet<u16>|
      -> std::collections::HashMap<u16, String> {
-        let unpublished: FxHashSet<u16> = new_codes
-            .iter()
-            .copied()
-            .filter(|c| *c < OVERFLOW && !published.contains(c))
-            .collect();
-        let delta = if unpublished.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            shared_alloc.lookup_codes(&unpublished)
-        };
-        published.extend(&unpublished);
-        delta
+        shared_alloc.unpublished_delta(new_codes, |code| published.insert(code))
     };
 
     /// Shared context for parsing TTL chunks.

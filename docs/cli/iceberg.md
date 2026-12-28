@@ -140,7 +140,7 @@ Four catalog modes are supported:
 - **AWS Glue mode** (`--mode glue`): Looks the table up in the AWS Glue Data Catalog (Glue `GetTable`) and reads the metadata file its `metadata_location` parameter names. The Glue database is the namespace; `--catalog-id` reads another account's catalog.
 - **AWS S3 Tables mode** (`--mode s3tables`): Resolves the table's metadata file in an S3 Tables table bucket (`--table-bucket-arn`) with `GetTableMetadataLocation`.
 
-Glue and S3 Tables use the ambient AWS credential chain (environment, shared config / `AWS_PROFILE` / SSO, container or instance role) for the catalog call and the S3 reads; vended credentials are not supported, and the CLI turns them off for these modes. `map` loads each table the mapping names the way a query will: through the catalog (REST, Glue, S3 Tables), or by resolving its current metadata at the location (Direct). It reads table metadata only, never data files, and stops after 10 s. A table that cannot be loaded in that time does not fail `map`: it registers the source and reports `Connection: not verified: ` followed by why: the table that did not load and the catalog's or storage's reason, a catalog that did not answer, a catalog client that could not be built, or a check that ran past 10 s (in which case the tables may only be slow). Re-registering a source with the same config can be answered from the catalog caches rather than a new call: a `loadTable` response for up to 60 s in memory (`FLUREE_ICEBERG_LOADTABLE_TTL_SECS`) and its metadata pointer for up to 300 s on disk (`FLUREE_ICEBERG_LOADTABLE_PTR_TTL_SECS`). A mapping that defines no `rr:TriplesMap` (most often an `rr:` prefix without its trailing `#`) is refused. See [Catalog Modes](../graph-sources/iceberg.md#catalog-modes) and [AWS Credentials](../graph-sources/iceberg.md#aws-credentials).
+Glue and S3 Tables use the ambient AWS credential chain (environment, shared config / `AWS_PROFILE` / SSO, container or instance role) for the catalog call and the S3 reads; vended credentials are not supported, and the CLI turns them off for these modes. `map` loads each table the mapping names the way a query will: through the catalog (REST, Glue, S3 Tables), or by resolving its current metadata at the location (Direct). It reads table metadata only, never data files, and stops after 10 s. A table that cannot be loaded in that time does not fail `map`: it registers the source and reports `Connection: not verified: ` followed by why: the table that did not load and the catalog's or storage's reason, a catalog that did not answer, a catalog client that could not be built, or a check that ran past 10 s (in which case the tables may only be slow). Re-registering a source with the same config can be answered from the catalog caches rather than a new call: a `loadTable` response for up to 60 s in memory (`FLUREE_ICEBERG_LOADTABLE_TTL_SECS`) and its metadata pointer for up to 300 s on disk (`FLUREE_ICEBERG_LOADTABLE_PTR_TTL_SECS`). A mapping that defines no `rr:TriplesMap` (most often an `rr:` prefix without its trailing `#`) is refused. So is a mapping that reads a column a loaded table does not have (an `rr:column`, a template's column, or a join's column): such a column maps to no triples, so `map` names each one and the columns the table has, and registers nothing. See [Catalog Modes](../graph-sources/iceberg.md#catalog-modes), [AWS Credentials](../graph-sources/iceberg.md#aws-credentials) and [Schema Mismatch](../graph-sources/iceberg.md#schema-mismatch).
 
 ### Stored connections and mappings
 
@@ -262,6 +262,28 @@ An `advisory:` line on standard error names each triples map that neither an
 `f:key` that would. The source is registered and answers correctly, but
 `COUNT`s, same-subject stars and `ORDER BY … LIMIT` over such a map cost more;
 see [R2RML → A map with no key](../graph-sources/r2rml.md#a-map-with-no-key-most-likely-after-an-upgrade). Advisories are reported only when every table loaded.
+
+A mapping that reads a column the table does not have is refused instead:
+
+```
+error: Refusing the mapping: the mapping reads columns its table does not have: 'city' (table 'db.people', whose columns are: id, name, score, active). A column a table lacks maps to no triples. Fix the mapping (or the table) and map the source again
+```
+
+### Files under `$TMPDIR`
+
+`map`, and every later query or `materialize` of the source, caches what it
+reads under the process's temporary directory (`$TMPDIR`), whichever project
+directory the command runs in:
+
+| Path | What it holds | Size | Move or turn off |
+| --- | --- | --- | --- |
+| `$TMPDIR/fluree_binary_cache` | Parquet data files | 90% of that filesystem's free space | `FLUREE_DISK_CACHE_BUDGET_BYTES` (bytes; `0` turns it off) |
+| `$TMPDIR/fluree_binary_cache-catalog` | Table metadata, snapshot file lists, `COUNT(*)` totals, catalog locations | 512 MiB | `FLUREE_ICEBERG_CATALOG_DISK_CACHE=0` |
+
+Set `TMPDIR` for the command to put both elsewhere. Entries are keyed by what
+each file holds, so a path-based table deleted and written again at the same
+location is read as it is now. See [Local caches and scratch
+space](../graph-sources/iceberg.md#local-caches-and-scratch-space).
 
 ### After Mapping
 

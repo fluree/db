@@ -125,7 +125,20 @@ Alice
 Bob
 ```
 
-Note: `--format csv` (and `--format tsv`) are only supported for **local** ledgers. Tracked/remote ledgers support `json` and `table` output.
+Note: on a tracked or remote ledger, and through a local server, `--format csv` (and `--format tsv`) are supported for SPARQL and JSON-LD queries: the CLI asks the server's ledger route for the text. With `--at` they are refused before a request is sent, since the server answers no query pinned to a time in CSV or TSV. The server also answers `406`, which the command reports as its error, on the lanes of that route that serve neither:
+
+- a SPARQL query with its own `FROM` / `FROM NAMED`;
+- a JSON-LD query with a history range (`to`), `fromNamed`, a `from` list, or a `from` object that names a graph, an alias or a time;
+- a query run under an identity or a policy (`--as`, `--policy*` or `--no-default-allow`, or the same in a JSON-LD query's `opts` or a SPARQL query's `# PRAGMA` lines); locally, CSV and TSV are answered under the policy;
+- a query on a mapped graph source.
+
+With `--track` (or `--track-fuel`, `--track-time`, `--track-policy`, `--max-fuel`), CSV and TSV are written to stdout exactly as without it, and the tally goes to the stderr footer, locally and against a server:
+
+```
+(csv, 12.3ms, time 9.81ms, fuel 1.016)
+```
+
+Whatever the output format, a footer for a tracked query whose reasoning budget cut the run short ends with `reasoning capped (facts): results may be incomplete`; so does the footer of an NDJSON stream whose `end` record says so.
 
 ### NDJSON (streaming)
 
@@ -243,7 +256,9 @@ fluree query hr --no-default-allow -e '{"from": ["hr:main", "people:main"], "sel
 
 Locally, the CLI applies the policy in-process. Through a server, it sends the flags as `fluree-*` headers and, for a JSON-LD body, in `opts` as well; see the [Policy Enforcement Contract](server-integration.md#policy-enforcement-contract).
 
-A query can select policy for itself too, in a JSON-LD `opts` block or SPARQL [`# PRAGMA` lines](../query/sparql.md#request-options--pragma). Those apply on every route as well. When a flag and the query name the same option, they must agree: a flag and the query naming different values is refused with an error naming both, and the query does not run. A `null` for an option a flag sets counts as a different value, and so does `"opts": null`. Where they agree, or only one of them names an option, that value applies. The same holds for `fluree insert`, `upsert` and `update` and their body `opts` or `# PRAGMA` lines, and for every level of a [`fluree multi-query`](multi-query.md) envelope.
+A compact IRI in `--as` or `--policy-class` expands with the prefixes [`fluree prefix`](prefix.md) stores; the example above needs `fluree prefix add ex http://example.org/`. A class whose namespace the ledger has no record of is refused.
+
+A query can select policy for itself too, in a JSON-LD `opts` block or SPARQL [`# PRAGMA` lines](../query/sparql.md#request-options--pragma). Those apply on every route as well. When a flag and the query name the same option, they must agree: a flag and the query naming different values is refused with an error naming both, and the query does not run. A `null` for an option a flag sets counts as a different value, and so does `"opts": null`. Where they agree, or only one of them names an option, that value applies. The comparison is between full IRIs, so `--policy-class ex:CorpPolicy` agrees with a query that names the same class in full. The same holds for `fluree insert`, `upsert` and `update` and their body `opts` or `# PRAGMA` lines, and for every level of a [`fluree multi-query`](multi-query.md) envelope.
 
 A malformed `--policy` or `--policy-values`, or a `--policy-file` or `--policy-values-file` that cannot be read, fails the command before it runs, on every route.
 

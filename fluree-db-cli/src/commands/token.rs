@@ -531,7 +531,7 @@ fn load_token(input: &str) -> CliResult<String> {
 }
 
 /// Parse duration string (e.g., "1h", "30m", "7d")
-fn parse_duration(s: &str) -> CliResult<u64> {
+pub(crate) fn parse_duration(s: &str) -> CliResult<u64> {
     let s = s.trim().to_lowercase();
 
     // Try to parse as just seconds

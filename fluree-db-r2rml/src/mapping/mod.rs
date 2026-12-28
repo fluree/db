@@ -19,7 +19,9 @@ pub use template::{
     push_template_escaped, template_parts, validate_template, TemplateError, TemplatePart,
     TemplateParts,
 };
-pub use term_map::{ConstantValue, ObjectMap, PredicateMap, PredicateObjectMap, TermType};
+pub use term_map::{
+    ConstantValue, IriEscape, ObjectMap, PredicateMap, PredicateObjectMap, TermType,
+};
 pub use triples_map::{
     extract_template_columns, GraphMap, LogicalTable, SubjectMap, TriplesMap,
     SQL_QUERY_ALIAS_PREFIX,

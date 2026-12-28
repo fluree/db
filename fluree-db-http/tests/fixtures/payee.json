@@ -1,0 +1,30 @@
+{
+  "$schema": "../../schema/api-mapping.v1.schema.json",
+  "version": 1,
+  "@context": {
+    "ex": "https://example.org/pay#",
+    "xsd": "http://www.w3.org/2001/XMLSchema#"
+  },
+  "subject": { "@type": "ex:Payee" },
+  "request": {
+    "get": "/v1/payees/{payeeId}",
+    "headers": { "X-Customer": "{session.customerId}", "X-Request-Id": "{new.uuid}" }
+  },
+  "node": {
+    "@from": "$.data",
+    "@id": "https://example.org/payee/{payeeId}",
+    "@type": "ex:Payee",
+    "ex:status": "$.status.code",
+    "ex:enrolledOn": { "@value": "$.enrolled", "@type": "xsd:date", "@format": "MM/dd/yyyy" },
+    "ex:method": {
+      "@from": "$.methods[*]",
+      "@id": "https://example.org/payee/{payeeId}/method/{$.id}",
+      "@type": "ex:PaymentMethod",
+      "ex:dailyLimit": { "@value": "$.dailyLimit", "@type": "xsd:decimal" },
+      "ex:delivery": {
+        "@value": "$.type",
+        "@map": { "BANK": { "@id": "ex:BankDeposit" }, "CASH": { "@id": "ex:CashPickup" } }
+      }
+    }
+  }
+}

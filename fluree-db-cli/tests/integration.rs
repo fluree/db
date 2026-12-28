@@ -1818,6 +1818,88 @@ fn query_csv_output() {
         .stdout(predicate::str::contains("beta"));
 }
 
+/// Three of four people earn enough for the stored rule to derive
+/// `ex:HighEarner`, so a reasoning budget of one fact caps the run.
+const HIGH_EARNERS: &str = "@prefix ex: <http://example.org/> .\n\
+    @prefix f: <https://ns.flur.ee/db#> .\n\
+    ex:p0 ex:name \"P0\" ; ex:salary 150000 .\n\
+    ex:p1 ex:name \"P1\" ; ex:salary 250000 .\n\
+    ex:p2 ex:name \"P2\" ; ex:salary 300000 .\n\
+    ex:p3 ex:name \"P3\" ; ex:salary 400000 .\n\
+    ex:highEarnerRule f:rule \"PREFIX ex: <http://example.org/> CONSTRUCT { ?p a ex:HighEarner } WHERE { ?p ex:salary ?s FILTER(?s > 200000) }\"^^f:sparql .";
+
+const HIGH_EARNER_NAMES: &str = "PREFIX ex: <http://example.org/>\n\
+    SELECT ?n WHERE { ?p a ex:HighEarner ; ex:name ?n } ORDER BY ?n";
+
+/// `--track` with `--format csv` / `tsv` was refused as incompatible. It
+/// writes the CSV or TSV the untracked query writes, and the tally (and a
+/// capped reasoning run) on the stderr footer. SPARQL and JSON-LD.
+#[test]
+fn query_track_with_delimited_output_prints_the_tally() {
+    let tmp = TempDir::new().unwrap();
+    fluree_cmd(&tmp).arg("init").assert().success();
+    fluree_cmd(&tmp)
+        .args(["create", "trackcsv"])
+        .assert()
+        .success();
+    fluree_cmd(&tmp)
+        .args(["insert", "-e", HIGH_EARNERS])
+        .assert()
+        .success();
+
+    let run = |args: &[&str]| {
+        let out = fluree_cmd(&tmp).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let select = "SELECT ?n ?s WHERE { ?p <http://example.org/name> ?n ; \
+                  <http://example.org/salary> ?s } ORDER BY ?n";
+    let jsonld = r#"{"@context": {"ex": "http://example.org/"}, "select": ["?n", "?s"],
+                     "where": {"@id": "?p", "ex:name": "?n", "ex:salary": "?s"}, "orderBy": "?n"}"#;
+    for format in ["csv", "tsv"] {
+        for (lang, query) in [("--sparql", select), ("--jsonld", jsonld)] {
+            let (untracked, _) = run(&["query", lang, "--format", format, "-e", query]);
+            let (tracked, footer) =
+                run(&["query", lang, "--format", format, "--track", "-e", query]);
+            assert_eq!(
+                tracked, untracked,
+                "{format} {lang}: stdout is the untracked output"
+            );
+            assert!(untracked.contains("P3"), "{format} {lang}: {untracked}");
+            assert!(
+                footer.contains("fuel ") && footer.contains("time "),
+                "{format} {lang}: {footer}"
+            );
+            assert!(!footer.contains("reasoning capped"), "{footer}");
+        }
+    }
+
+    // A capped run says so on the footer; the complete run does not.
+    let capped = format!(
+        "# PRAGMA reasoning: datalog\n# PRAGMA reasoning-max-facts: 1\n{HIGH_EARNER_NAMES}"
+    );
+    let (_, footer) = run(&[
+        "query", "--sparql", "--format", "csv", "--track", "-e", &capped,
+    ]);
+    assert!(
+        footer.contains("reasoning capped (facts): results may be incomplete"),
+        "{footer}"
+    );
+    let complete = format!("# PRAGMA reasoning: datalog\n{HIGH_EARNER_NAMES}");
+    let (rows, footer) = run(&[
+        "query", "--sparql", "--format", "csv", "--track", "-e", &complete,
+    ]);
+    assert!(!footer.contains("reasoning capped"), "{footer}");
+    assert!(rows.contains("P1") && rows.contains("P3"), "{rows}");
+}
+
 // ============================================================================
 // v1.1 — --at time travel tests
 // ============================================================================
@@ -9366,6 +9448,158 @@ fn a_flag_disagreeing_with_the_query_is_refused() {
         .stderr(predicate::str::contains("the transaction's opts.identity"));
 }
 
+/// A compact IRI in `--as` or `--policy-class` is expanded with the stored
+/// prefixes before the flags are compared with the request's own options, so a
+/// class the two spell differently is one class, and two classes are still a
+/// disagreement.
+#[test]
+fn a_compact_policy_flag_is_expanded_before_it_is_compared() {
+    let tmp = TempDir::new().unwrap();
+    seed_people_and_projects(&tmp);
+    fluree_cmd(&tmp)
+        .args(["create", "bug-repro"])
+        .assert()
+        .success();
+    fluree_cmd(&tmp)
+        .args(["insert", "-l", "bug-repro", "-e", BUG_REPRO])
+        .assert()
+        .success();
+
+    const COMPACT: [&str; 4] = ["--as", "ex:userIdentity", "--policy-class", "ex:TestPolicy"];
+    let jsonld = |from: &str, opts: &str| {
+        format!(
+            r#"{{"@context":{{"ex":"http://example.org/"}},{from}"select":["?name","?secret"],"where":[{{"@id":"?s","ex:name":"?name"}},["optional",{{"@id":"?s","ex:secret":"?secret"}}]]{opts}}}"#
+        )
+    };
+    let sparql = |pragmas: &str, from: &str| {
+        format!(
+            "{pragmas}PREFIX ex: <http://example.org/>\nSELECT ?name ?secret {from} \
+             WHERE {{ ?s ex:name ?name . OPTIONAL {{ ?s ex:secret ?secret }} }}"
+        )
+    };
+    let query = |format: &str, text: &str, flags: &[&str]| {
+        fluree_cmd(&tmp)
+            .args(["query", "bug-repro", format, "--format", "json", "-e", text])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let multi = |opts: &str, flags: &[&str]| {
+        let envelope = format!(
+            r#"{{{opts}"queries":{{"q":{{"language":"jsonld","query":{}}}}}}}"#,
+            jsonld(r#""from":"bug-repro:main","#, "")
+        );
+        fluree_cmd(&tmp)
+            .args(["--direct", "multi-query", "--output", "json", "-e"])
+            .arg(&envelope)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+
+    // No stored prefix: the class cannot be resolved, so the query is refused.
+    let out = query("--sparql", &sparql("", ""), &COMPACT);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("ex:TestPolicy"),
+        "no stored prefix: {stderr}"
+    );
+
+    fluree_cmd(&tmp)
+        .args(["prefix", "add", "ex", "http://example.org/"])
+        .assert()
+        .success();
+
+    let own_class = |class: &str| format!(r#""opts":{{"policy-class":["{class}"]}}"#);
+    let full = own_class("http://example.org/TestPolicy");
+    let other = own_class("http://example.org/OtherPolicy");
+    let both = "FROM <bug-repro:main> FROM <people:main>";
+    let both_list = r#""from":["bug-repro:main","people:main"],"#;
+
+    let same = [
+        (
+            "no options of its own",
+            query("--sparql", &sparql("", ""), &COMPACT),
+        ),
+        (
+            "JSON-LD opts, full IRIs",
+            query(
+                "--jsonld",
+                &jsonld(
+                    "",
+                    r#","opts":{"identity":"http://example.org/userIdentity","policy-class":"http://example.org/TestPolicy"}"#,
+                ),
+                &COMPACT,
+            ),
+        ),
+        (
+            "JSON-LD opts, from list",
+            query(
+                "--jsonld",
+                &jsonld(both_list, &format!(",{full}")),
+                &COMPACT,
+            ),
+        ),
+        (
+            "pragma, prefixed name",
+            query(
+                "--sparql",
+                &sparql("# PRAGMA policy-class: ex:TestPolicy\n", ""),
+                &COMPACT,
+            ),
+        ),
+        (
+            "pragma, full IRI, FROM both ledgers",
+            query(
+                "--sparql",
+                &sparql(
+                    "# PRAGMA policy-class: <http://example.org/TestPolicy>\n",
+                    both,
+                ),
+                &COMPACT,
+            ),
+        ),
+        ("multi-query envelope", multi(&format!("{full},"), &COMPACT)),
+    ];
+    for (case, out) in same {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("Alice") && !stdout.contains("ssn-"),
+            "{case}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let different = [
+        (
+            "JSON-LD opts",
+            query("--jsonld", &jsonld("", &format!(",{other}")), &COMPACT),
+        ),
+        (
+            "pragma",
+            query(
+                "--sparql",
+                &sparql("# PRAGMA policy-class: ex:OtherPolicy\n", ""),
+                &COMPACT,
+            ),
+        ),
+        (
+            "multi-query envelope",
+            multi(&format!("{other},"), &COMPACT),
+        ),
+    ];
+    for (case, out) in different {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && stderr.contains("disagrees with")
+                && stderr.contains("http://example.org/TestPolicy")
+                && stderr.contains("http://example.org/OtherPolicy"),
+            "{case}: {stderr}"
+        );
+    }
+}
+
 /// A `null` in a multi-query cannot clear a policy flag. The dispatcher lays a
 /// sub-query's `opts`, and then its body's, over the envelope's, where the flags
 /// go, so a null there replaced the flag: with `--no-default-allow`, a sub-query
@@ -9576,4 +9810,69 @@ fn a_writes_own_policy_options_apply_locally() {
         3,
         "only the control write committed"
     );
+}
+
+/// A key given for a repository a config describes is never ignored: the
+/// repository would be left unencrypted.
+#[test]
+#[cfg(feature = "server")]
+fn backup_repository_key_is_not_ignored_beside_a_config() {
+    const VAR: &str = "FLUREE_BACKUP_KEY";
+    const KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let tmp = TempDir::new().unwrap();
+    let config = |name: &str, encrypted: bool| {
+        let mut storage = serde_json::json!({
+            "@id": "repository",
+            "@type": "Storage",
+            "filePath": tmp.path().join(name).to_str().unwrap()
+        });
+        if encrypted {
+            storage["AES256Key"] = serde_json::json!({"envVar": VAR});
+        }
+        let config = serde_json::json!({
+            "@context": {"@base": "https://example.org/", "@vocab": "https://ns.flur.ee/system#"},
+            "@graph": [
+                storage,
+                {"@id": "c", "@type": "Connection", "indexStorage": {"@id": "repository"}}
+            ]
+        });
+        let path = tmp.path().join(format!("{name}.jsonld"));
+        std::fs::write(&path, config.to_string()).unwrap();
+        path
+    };
+    let init = |config: &std::path::Path| {
+        let mut cmd = fluree_cmd(&tmp);
+        cmd.env_remove(VAR);
+        cmd.args(["backup", "init", "--repo-config"]).arg(config);
+        cmd
+    };
+    let plain = config("plain", false);
+    init(&plain)
+        .args(["--repo-key", KEY])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+    init(&plain)
+        .env(VAR, KEY)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(VAR))
+        .stderr(predicate::str::contains(KEY).not());
+    assert!(!tmp.path().join("plain/state.json").exists());
+    init(&plain).assert().success();
+
+    // The config names the variable: it is the key.
+    init(&config("encrypted", true))
+        .env(VAR, KEY)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("it is encrypted"));
+    let folder = tmp.path().join("from-the-variable");
+    fluree_cmd(&tmp)
+        .env(VAR, KEY)
+        .args(["backup", "init", "--repo"])
+        .arg(&folder)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("it is encrypted"));
 }

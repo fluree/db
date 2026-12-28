@@ -25,6 +25,15 @@ pub use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
 pub use fluree_db_tabular::plan::{PushdownCapabilities, RelPlan, RelSource};
 pub use fluree_db_tabular::BatchSchema;
 
+/// What a query asks of one subject of a source that answers only by lookup
+/// ([`R2rmlTableProvider::lookup`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupRead {
+    pub subject: Arc<str>,
+    /// The predicates read. An answer may hold others.
+    pub predicates: Vec<Arc<str>>,
+}
+
 /// Comparison operator for a pushed-down scan filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanCmpOp {
@@ -72,11 +81,12 @@ pub enum ScanValue {
         unscaled: i128,
         scale: i8,
     },
-    /// A raw column value recovered by reversing a subject template (bound-subject
-    /// pushdown). The physical type is unknown here — it is resolved against the
-    /// Iceberg field type when the pushdown predicate is built, and the pushdown is
-    /// skipped for field types not yet supported. The R2RML operator still enforces
-    /// the subject equality, so a skipped or imperfect push is never wrong.
+    /// A raw column value recovered by reversing an IRI template: a bound
+    /// subject's, or a constant object's. The physical type is unknown here — it is
+    /// resolved against the Iceberg field type when the pushdown predicate is built,
+    /// and the pushdown is skipped for field types not yet supported. The R2RML
+    /// operator still enforces the IRI's equality, so a skipped or imperfect push
+    /// is never wrong.
     TemplateKey(String),
     /// A bounded set of values for a [`ScanCmpOp::In`] membership filter: from
     /// a `FILTER … IN` or single-var `VALUES` (scalar members), or from subject
@@ -108,9 +118,10 @@ pub enum ObjectConstant {
     /// a scan filter for row-group + row pruning in addition to operator enforcement.
     Scalar(ScanValue),
     /// A bound IRI object — exact IRI match, e.g. a reference to a parent entity
-    /// (`?s edw:geography <geo/1>`). Compared against the materialized IRI; the
-    /// column-level scan filter is not applied to these yet (a FK-key pushdown
-    /// needs subject-template reversal), so only the operator enforces them.
+    /// (`?s edw:geography <geo/1>`). Compared against the materialized IRI. An
+    /// object map that mints IRIs from a reversible template also pushes the
+    /// template's columns into the scan; for a `RefObjectMap` only the operator
+    /// enforces it.
     Iri(String),
     /// A decimal / arbitrary-precision integer object — numeric (scale-insensitive)
     /// match, so `9.99` matches a column materialized as `9.990`. Operator-enforced
@@ -312,6 +323,21 @@ pub trait R2rmlProvider: Debug + Send + Sync {
         graph_source_id: &str,
         as_of_t: Option<i64>,
     ) -> Result<Arc<CompiledR2rmlMapping>>;
+
+    /// What `graph_source_id` is, if it answers only about subjects a query has
+    /// already found ([`crate::lookup`]): an API, with no table to scan. `None`
+    /// for any other source and for a name that is no source (the default).
+    ///
+    /// Asked while a query is prepared, of the graph sources it names. Such a
+    /// source is read through [`R2rmlTableProvider::lookup`], and refuses every
+    /// other read.
+    async fn lookup_source(
+        &self,
+        graph_source_id: &str,
+    ) -> Result<Option<Arc<crate::lookup::LookupDescription>>> {
+        let _ = graph_source_id;
+        Ok(None)
+    }
 
     /// Per-table build watermark for a materialize (twin) build: the pinned
     /// snapshot of every table this provider has loaded for `graph_source_id`
@@ -530,6 +556,20 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// The column names of the schema a scan of `table_name` reads (the
+    /// snapshot this provider has pinned for it), from its metadata alone: no
+    /// data file is read. A materialization checks its mapping against them
+    /// before it builds anything, since a column the table lacks maps to no
+    /// triples. `Ok(None)` when the provider cannot tell (the default).
+    async fn read_columns(
+        &self,
+        graph_source_id: &str,
+        table_name: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let _ = (graph_source_id, table_name);
+        Ok(None)
+    }
+
     /// How many data files a scan of `table_name` with `filters` would read and
     /// skip, from its scan plan alone: no data file is read. A caller pushing
     /// keys asks before paying for a keyed read whether it skips anything.
@@ -582,6 +622,35 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
         Err(crate::error::QueryError::Internal(format!(
             "graph source '{graph_source_id}' cannot execute a pushed-down plan"
         )))
+    }
+
+    /// Ask a source that answers only by lookup
+    /// ([`R2rmlProvider::lookup_source`]) about these subjects, and return
+    /// what it holds as rows of its mapping's tables, by table name. A subject
+    /// it knows nothing about, or that the caller may not ask about, has no
+    /// rows. Any other failure is an error: an answer that is missing would
+    /// read as the source saying there is none.
+    ///
+    /// One provider serves one query, so asking twice about a subject gives
+    /// the same answer. What it keeps for that is charged to `memory`.
+    async fn lookup(
+        &self,
+        graph_source_id: &str,
+        reads: Vec<LookupRead>,
+        memory: &fluree_db_core::QueryCancellation,
+    ) -> Result<std::collections::HashMap<String, Vec<ColumnBatch>>> {
+        let _ = (reads, memory);
+        Err(crate::error::QueryError::Internal(format!(
+            "graph source '{graph_source_id}' cannot be asked about single subjects"
+        )))
+    }
+
+    /// Tell the provider who the query runs for, as far as `graph_source_id`
+    /// is concerned: `caller` is the host's own type, opaque to the engine. A
+    /// source that decides by the caller which subjects may be asked about
+    /// refuses to answer without one. The default ignores it.
+    fn set_caller(&self, graph_source_id: &str, caller: Arc<dyn std::any::Any + Send + Sync>) {
+        let _ = (graph_source_id, caller);
     }
 
     /// Warm the per-query catalog session + caches for a known set of tables

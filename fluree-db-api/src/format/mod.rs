@@ -54,7 +54,6 @@ mod json_write;
 mod jsonld;
 mod materialize;
 pub mod ndjson_stream;
-mod rdf_xml;
 mod service_description;
 pub(crate) mod sparql;
 mod sparql_xml;
@@ -144,7 +143,6 @@ pub(crate) fn triple_term_node(
 // agent-JSON, delimited) routes through this predicate so the rule stays
 // consistent across output shapes.
 pub(crate) use fluree_db_query::var_registry::is_internal_var_name;
-mod xml_escape;
 
 pub use answer::JsonParts;
 pub(crate) use answer::{tree_text, ByteLimit, PartsWriter, Render, Rendered};
@@ -393,7 +391,8 @@ pub fn format_results(
     {
         return Err(FormatError::InvalidBinding(format!(
             "{:?} format produces bytes/String, not JsonValue. \
-             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead.",
+             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()).",
             config.format
         )));
     }
@@ -665,7 +664,8 @@ async fn format_results_async_inner(
     if matches!(config.format, OutputFormat::Tsv | OutputFormat::Csv) {
         return Err(FormatError::InvalidBinding(format!(
             "{:?} format produces bytes/String, not JsonValue. \
-             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead.",
+             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()).",
             config.format
         )));
     }
@@ -732,7 +732,9 @@ async fn format_results_async_inner(
         OutputFormat::AgentJson => agent_json::format(result, &compactor, config),
         OutputFormat::CypherJson => cypher::format(result, &compactor, config),
         OutputFormat::SparqlXml => Err(FormatError::InvalidBinding(
-            "SPARQL XML produces String, not JsonValue. Use format_results_string_async() instead."
+            "SPARQL XML produces String, not JsonValue. Use format_results_string_async() \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()) \
+             instead."
                 .to_string(),
         )),
         OutputFormat::RdfXml
@@ -740,7 +742,9 @@ async fn format_results_async_inner(
         | OutputFormat::NTriples
         | OutputFormat::TriG
         | OutputFormat::NQuads => Err(FormatError::InvalidBinding(format!(
-            "{:?} produces String, not JsonValue. Use format_results_string_async() instead.",
+            "{:?} produces String, not JsonValue. Use format_results_string_async() \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()) \
+             instead.",
             config.format
         ))),
         OutputFormat::Tsv | OutputFormat::Csv => {
@@ -769,7 +773,8 @@ pub async fn format_results_async_dataset(
     if matches!(config.format, OutputFormat::Tsv | OutputFormat::Csv) {
         return Err(FormatError::InvalidBinding(format!(
             "{:?} format produces bytes/String, not JsonValue. \
-             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead.",
+             Use format_results_string() or QueryResult::to_tsv()/to_csv() instead \
+             (or, on a query builder, execute_formatted_string() / execute_tracked_string()).",
             config.format
         )));
     }

@@ -121,7 +121,7 @@ impl ServiceOperator {
     /// - `fluree:ledger:orders:main` → `"orders:main"`
     /// - `fluree:ledger:orders:dev` → `"orders:dev"`
     /// - `fluree:ledger:urn:fluree:orders:dev` → `"orders:dev"`
-    fn parse_fluree_ledger_ref(endpoint: &str) -> Option<String> {
+    pub(crate) fn parse_fluree_ledger_ref(endpoint: &str) -> Option<String> {
         let rest = endpoint.strip_prefix(FLUREE_LEDGER_PREFIX)?;
         let address = LedgerRef::parse(rest).ok()?;
         address.is_bare().then(|| address.into_id().to_string())

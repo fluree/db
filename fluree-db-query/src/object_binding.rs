@@ -922,12 +922,16 @@ pub(crate) fn is_arena_encoded(binding: &Binding) -> bool {
 /// What crosses between a context and a scope derived from it (a `GRAPH`
 /// scope, a `SERVICE` body) that the receiving side could not decode.
 ///
-/// An encoded binding names a term of its store, and an arena literal carries
-/// the graph it was read from, so scopes over one store pass bindings on
-/// encoded, both ways. Only a side with no [`term_view`] gets them decoded,
-/// through the other side's view: a cross-ledger body, which runs with no
-/// store, on the way in; an outer default graph whose members are not
-/// certified to one store (they decode as they scan) on the way out.
+/// An encoded binding names a term of its store and dictionary novelty, and an
+/// arena literal carries the graph it was read from, so scopes over one store
+/// and novelty pass bindings on encoded, both ways. A side that could not
+/// decode them gets them decoded, through the other side's view:
+///
+/// - a side with no [`term_view`]: a cross-ledger body, which runs with no
+///   store, on the way in; an outer default graph whose members are not
+///   certified to one store (they decode as they scan) on the way out;
+/// - both sides, when each reads a store or novelty of its own (the ledger at
+///   another time): an id of one names another term in the other.
 ///
 /// [`term_view`]: crate::context::ExecutionContext::term_view
 pub(crate) struct ScopeCrossing {
@@ -944,6 +948,15 @@ impl ScopeCrossing {
         scope: &crate::context::ExecutionContext<'_>,
     ) -> Self {
         let (outer_view, scope_view) = (outer.term_view(), scope.term_view());
+        if outer_view.is_some()
+            && scope_view.is_some()
+            && !outer.terms().shares_ids_with(scope.terms())
+        {
+            return Self {
+                enter: outer_view,
+                leave: scope_view,
+            };
+        }
         let (enter, leave) = match (outer_view, scope_view) {
             (Some(outer_view), None) => (Some(outer_view), None),
             (None, Some(scope_view)) => (None, Some(scope_view)),

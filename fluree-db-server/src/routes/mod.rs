@@ -11,6 +11,8 @@ mod delta;
 mod encryption;
 mod events;
 pub(crate) use encryption::rotation_holder;
+#[cfg(feature = "http")]
+mod api_source;
 mod export;
 mod graph_store;
 #[cfg(feature = "graphql")]
@@ -225,6 +227,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     #[cfg(feature = "delta")]
     let v1_admin_protected_writes =
         v1_admin_protected_writes.route("/delta/map", post(delta::delta_map));
+    #[cfg(feature = "http")]
+    let v1_admin_protected_writes =
+        v1_admin_protected_writes.route("/api/map", post(api_source::api_map));
 
     // Admin auth runs BEFORE leader-forward. Axum runs the
     // last-applied layer outermost, so `require_admin_token`

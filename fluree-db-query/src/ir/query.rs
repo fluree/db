@@ -304,7 +304,7 @@ fn reads_triple(patterns: &[Pattern], t: &TriplePattern) -> bool {
         }
         // Read from a named graph or another endpoint, where the list a
         // CONSTRUCT writes is the default graph's.
-        Pattern::Graph { .. } | Pattern::Service(_) => false,
+        Pattern::Graph { .. } | Pattern::Lookup(_) | Pattern::Service(_) => false,
         // These test a row; their triples add nothing to it.
         Pattern::Filter(_) | Pattern::Minus(_) | Pattern::Exists(_) | Pattern::NotExists(_) => {
             false

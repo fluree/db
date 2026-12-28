@@ -1061,6 +1061,7 @@ impl ApiError {
                 QE::R2rmlUnsupportedPattern { .. } => errors::R2RML_UNSUPPORTED_PATTERN,
                 QE::GraphSourceUnmapped { .. } => errors::GRAPH_SOURCE_UNMAPPED,
                 QE::GraphSourceUnsupported { .. } => errors::GRAPH_SOURCE_UNSUPPORTED,
+                QE::GraphSourceCall(_) => errors::GRAPH_SOURCE_CALL,
                 QE::GraphSourceNotAGraph { .. } => errors::GRAPH_SOURCE_NOT_A_GRAPH,
                 // Typed as `ApiError::NameService` is: the backend's fault.
                 QE::Nameservice(_) => errors::NAMESERVICE,
@@ -1231,6 +1232,7 @@ pub(crate) fn query_error_status(err: &fluree_db_query::QueryError) -> u16 {
         // The deployment lacks the reader, and no request can supply it: the
         // server does not support what the request needs.
         QE::GraphSourceUnsupported { .. } => 501,
+        QE::GraphSourceCall(_) => 502,
         // Engine and storage faults no change to the query can clear.
         QE::Core(_)
         | QE::OperatorNotOpened
@@ -1249,6 +1251,7 @@ pub(crate) fn query_error_status(err: &fluree_db_query::QueryError) -> u16 {
         | QE::VariableNotFound(_)
         | QE::InvalidQuery(_)
         | QE::UngroupedRead(_)
+        | QE::LookupInput(_)
         | QE::InvalidFilter(_)
         | QE::InvalidExpression(_)
         | QE::SnapshotNotFound { .. }

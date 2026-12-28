@@ -1252,6 +1252,7 @@ async fn main() -> Result<()> {
 
 **Key behaviors:**
 
+- **Waits for a load in flight**: If the ledger is being loaded, waits for that load, then applies the latest record
 - **Does NOT cold-load**: If the ledger isn't already cached, returns `NotLoaded` (no-op)
 - **Returns `None`**: If the ledger doesn't exist in the nameservice
 - **Alias resolution**: Supports short aliases (`mydb` resolves to `mydb:main`)
@@ -1278,10 +1279,12 @@ async fn main() -> Result<()> {
 A writer always reads its own writes: a commit through the embedded API
 (`insert`/`update`/`transact`, or the `transact(...).execute()` builder) updates the
 in-process ledger cache, so a subsequent `fluree.db(...)` / `query(...)` in the same
-process sees it. Across processes, the engine is **eventually consistent**: when one
-process writes data and another queries it, that other process may not yet see the
-latest commit until its cache catches up. The `t` value returned from a transaction
-is the key to bridging this cross-process gap.
+process sees it. A commit that returns while the ledger is being loaded waits for
+that load, so the state it caches includes the commit. Across processes, the engine
+is **eventually consistent**: when one process writes data and another queries it,
+that other process may not yet see the latest commit until its cache catches up.
+The `t` value returned from a transaction is the key to bridging this cross-process
+gap.
 
 Pass `RefreshOpts { min_t: Some(t) }` to `refresh()` to assert that the cached
 ledger has reached at least that transaction time. If it hasn't after pulling the

@@ -37,5 +37,7 @@ mod sparql_protocol_query_params;
 mod sparql_service_description;
 #[path = "stream_query_integration.rs"]
 mod stream_query_integration;
+#[path = "tracked_text_formats_http.rs"]
+mod tracked_text_formats_http;
 #[path = "union_default_graph.rs"]
 mod union_default_graph;

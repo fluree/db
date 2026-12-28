@@ -27,6 +27,8 @@ use fluree_db_iceberg::credential::VendedCredentials;
 use fluree_db_iceberg::io::IcebergStorageBackend;
 use fluree_db_query::r2rml::TableWatermark;
 
+use super::content_key::MetadataKey;
+
 /// Master switch for all Iceberg catalog caching. Read once from
 /// `FLUREE_ICEBERG_LOADTABLE_CACHE` (only `0`/`false`/`off` disable it). When
 /// off, every scan builds a fresh REST client and reloads the table (per-scan
@@ -105,8 +107,10 @@ pub(crate) struct IcebergCatalogSession {
     /// build ambient-cred storage). `pinned_metadata_location` consults it, so a
     /// later touch of the same table this query stays on ONE snapshot even if the
     /// disk pointer's TTL expires between touches — the eager path then reloads
-    /// only the credentials and re-pins to this location.
-    location_pins: Mutex<HashMap<String, String>>,
+    /// only the credentials and re-pins to this location. Each pin is the
+    /// metadata's [`MetadataKey`], so a pinned name that is not unique still
+    /// names the content the first touch read there.
+    location_pins: Mutex<HashMap<String, MetadataKey>>,
     /// Per-build snapshot watermarks (DEC-003 twin builder). Keyed by
     /// `snapshot_key(graph_source_id, table_name)` — the SAME logical table name
     /// the materialize driver passes to `scan_table`, so `pinned_tables` can
@@ -286,7 +290,32 @@ impl IcebergCatalogSession {
         {
             return Some(loc);
         }
-        self.location_pins.lock().unwrap().get(key).cloned()
+        self.location_pins
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|pin| pin.location().to_string())
+    }
+
+    /// The metadata pinned for `key` this query, as its [`MetadataKey`]: the
+    /// one a touch pinned with [`Self::pin_metadata_location`], else the
+    /// location a `loadTable` pinned when its name alone identifies the
+    /// content. `None` when nothing is pinned, or when the pinned location's
+    /// name is not unique and no touch recorded what it read there.
+    pub(crate) fn pinned_metadata_key(&self, key: &str) -> Option<MetadataKey> {
+        if !cache_enabled() {
+            return None;
+        }
+        if let Some(pin) = self.location_pins.lock().unwrap().get(key) {
+            return Some(pin.clone());
+        }
+        let loaded = self
+            .load_tables
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|e| e.metadata_location.clone())?;
+        MetadataKey::by_name(&loaded)
     }
 
     /// Pin ONLY the `metadata_location` for `key` (no credentials) — for the
@@ -297,16 +326,19 @@ impl IcebergCatalogSession {
     /// NOT touch `load_tables`, so `cached_load_table` keeps forcing a fresh-creds
     /// GET rather than serving a credential-less entry (ambient-cred storage). The
     /// snapshot pin machinery's whole reason for existing (`cache_enabled` /
-    /// snapshot consistency, this module's doc). No-op when the cache is disabled.
-    pub(crate) fn pin_metadata_location(&self, key: String, metadata_location: String) {
+    /// snapshot consistency, this module's doc). Returns the pinned key: the
+    /// first writer's, which the caller reads in place of its own when they
+    /// differ. No-op returning `metadata` when the cache is disabled.
+    pub(crate) fn pin_metadata_location(&self, key: String, metadata: MetadataKey) -> MetadataKey {
         if !cache_enabled() {
-            return;
+            return metadata;
         }
         self.location_pins
             .lock()
             .unwrap()
             .entry(key)
-            .or_insert(metadata_location);
+            .or_insert(metadata)
+            .clone()
     }
 
     /// Cache a `loadTable` response for reuse by later scans of the same
@@ -379,18 +411,24 @@ impl IcebergCatalogSession {
                 // MAJOR-2: first-writer-wins keeps the first snapshot, but if a later
                 // touch read a DIFFERENT metadata_location the source moved mid-build
                 // — record it so the build fails loud rather than baking a twin whose
-                // stamp lies. First conflict per table wins (stable).
-                if e.get().metadata_location != watermark.metadata_location {
+                // stamp lies. First conflict per table wins (stable). A different
+                // snapshot at the SAME location is a move too: a path-based table
+                // written again at its location reuses its metadata names.
+                let first = e.get();
+                let moved_location = first.metadata_location != watermark.metadata_location;
+                if moved_location || first.snapshot_id != watermark.snapshot_id {
+                    // At one location, the snapshots tell the two reads apart.
+                    let describe = |w: &TableWatermark| match w.snapshot_id {
+                        Some(id) if !moved_location => {
+                            format!("{} (snapshot {id})", w.metadata_location)
+                        }
+                        _ => w.metadata_location.clone(),
+                    };
                     self.snapshot_conflicts
                         .lock()
                         .unwrap()
                         .entry(key)
-                        .or_insert_with(|| {
-                            (
-                                e.get().metadata_location.clone(),
-                                watermark.metadata_location.clone(),
-                            )
-                        });
+                        .or_insert_with(|| (describe(first), describe(&watermark)));
                 }
             }
         }
@@ -527,6 +565,32 @@ mod tests {
         assert!(s.observed_snapshot_conflicts("other:main").is_empty());
     }
 
+    /// A path-based table written again at its location reuses its metadata
+    /// names: a second read of the SAME location that found another snapshot
+    /// moved too, and is flagged naming both snapshots.
+    #[test]
+    fn record_snapshot_flags_another_snapshot_at_the_same_location() {
+        let wm = |snapshot_id: i64| TableWatermark {
+            metadata_location: "file:///w/db/people/metadata/v1.metadata.json".to_string(),
+            snapshot_id: Some(snapshot_id),
+            sequence_number: Some(1),
+        };
+        let s = IcebergCatalogSession::default();
+        let key = IcebergCatalogSession::snapshot_key("gs:main", "db.people");
+        s.record_snapshot(key.clone(), wm(11));
+        s.record_snapshot(key.clone(), wm(11));
+        assert!(s.observed_snapshot_conflicts("gs:main").is_empty());
+        s.record_snapshot(key, wm(22));
+        let conflicts = s.observed_snapshot_conflicts("gs:main");
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "the table written again must be flagged"
+        );
+        assert!(conflicts[0].1.ends_with("(snapshot 11)"), "{conflicts:?}");
+        assert!(conflicts[0].2.ends_with("(snapshot 22)"), "{conflicts:?}");
+    }
+
     #[test]
     fn expired_creds_entry_is_a_miss() {
         let s = IcebergCatalogSession::default();
@@ -600,7 +664,9 @@ mod tests {
 
         // Touch 1: the rung serves + pins snap-A (credential-less — metadata came
         // from the disk caches, no vended creds).
-        s.pin_metadata_location(key.clone(), "s3://snap-A.json".to_string());
+        let pinned =
+            s.pin_metadata_location(key.clone(), MetadataKey::for_test("s3://snap-A.json"));
+        assert_eq!(pinned.location(), "s3://snap-A.json");
         assert_eq!(
             s.pinned_metadata_location(&key).as_deref(),
             Some("s3://snap-A.json")
@@ -615,7 +681,13 @@ mod tests {
 
         // Touch 2's disk pointer has expired and advanced to snap-B; first-writer-
         // wins keeps the query on snap-A.
-        s.pin_metadata_location(key.clone(), "s3://snap-B.json".to_string());
+        let pinned =
+            s.pin_metadata_location(key.clone(), MetadataKey::for_test("s3://snap-B.json"));
+        assert_eq!(
+            pinned.location(),
+            "s3://snap-A.json",
+            "a later pin is told the first one, to read in its place"
+        );
         assert_eq!(
             s.pinned_metadata_location(&key).as_deref(),
             Some("s3://snap-A.json"),

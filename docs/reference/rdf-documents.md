@@ -1,7 +1,7 @@
 # RDF documents
 
 Fluree reads and writes RDF documents without a ledger. You can parse a document
-into quads, work with them, and write them out in any of five syntaxes. RDF 1.2
+into quads, work with them, and write them out in any of six syntaxes. RDF 1.2
 triple terms and reifications are carried through. Writing the quads to a ledger
 is an ordinary [insert](../transactions/insert.md).
 
@@ -20,9 +20,10 @@ is an ordinary [insert](../transactions/insert.md).
 | N-Triples | `ntriples` | `.nt` | No | `application/n-triples` |
 | N-Quads | `nquads` | `.nq` | Yes | `application/n-quads` |
 | JSON-LD | `jsonld` | `.jsonld`, `.json` | Yes | `application/ld+json` |
+| RDF/XML | `rdfxml` | `.rdf`, `.owl` | No | `application/rdf+xml` |
 
-The Rust `RdfFormat` also accepts common aliases such as `ttl`, `n-quads` and
-`json-ld`.
+The Rust `RdfFormat` also accepts common aliases such as `ttl`, `n-quads`,
+`json-ld` and `rdf-xml`.
 
 ## Reading
 
@@ -33,6 +34,19 @@ The Rust `RdfFormat` also accepts common aliases such as `ttl`, `n-quads` and
   - every IRI is absolute;
   - each statement fills exactly one line;
   - a triple term appears only as an object.
+- **RDF/XML** follows the W3C RDF 1.2 RDF/XML grammar. Relative IRIs resolve
+  against `xml:base`, then the `base` argument; a relative IRI with neither is
+  an error. Entities a document declares in its DOCTYPE, as OWL editors such
+  as Protégé write them (`<!ENTITY owl "http://www.w3.org/2002/07/owl#">`,
+  used as `&owl;Thing`), are expanded; external entities are never read, and
+  a document whose entities expand past sixteen times its own size (plus
+  16 MiB) is refused. `rdf:parseType="Collection"` reads as an RDF collection.
+  An `rdf:parseType="Literal"` value is an `rdf:XMLLiteral` whose top
+  elements declare the namespaces in scope where they appear. The RDF 1.2
+  additions that change what a document means, base direction (`its:dir`)
+  and triple terms (`rdf:parseType="Triple"`), apply only under an
+  `rdf:version` attribute; without one, a document reads as RDF 1.1, with
+  no direction and with a `parseType="Triple"` element ignored.
 - **JSON-LD** is expanded with its own `@context`. The `base` argument resolves
   relative `@id`s. See [JSON-LD limits](#json-ld-limits).
 - **Literals** keep the document's lexical form. Python converts them to
@@ -79,8 +93,8 @@ The Rust `RdfFormat` also accepts common aliases such as `ttl`, `n-quads` and
   [bulk import](../cli/create.md) rather than parsing it and inserting the
   quads.
 
-The readers run the W3C RDF 1.1 and RDF 1.2 Turtle, TriG, N-Triples and N-Quads
-test suites in CI. For the few known gaps, see
+The readers run the W3C RDF 1.1 and RDF 1.2 Turtle, TriG, N-Triples, N-Quads
+and RDF/XML test suites in CI. For the few known gaps, see
 [Standards and feature flags](compatibility.md#rdf-12).
 
 ## RDF 1.2 in each syntax
@@ -94,6 +108,12 @@ test suites in CI. For the few known gaps, see
 
 The annotation's reifier describes the triple through its own properties. It
 can be an IRI or a blank node.
+
+RDF/XML has no named graphs. It writes an annotation as an `rdf:annotation`
+(an IRI reifier) or `rdf:annotationNodeID` (a blank one) attribute on the
+property element, and a triple term as a value as a property element with
+`rdf:parseType="Triple"` holding the triple's one node element. A document
+that uses triple terms or base direction carries `rdf:version="1.2"`.
 
 Here is the same dataset as TriG, then as JSON-LD:
 
@@ -167,8 +187,21 @@ object is a triple term into a reification.
 - **Collections:** Turtle and TriG write a collection as `( … )` when its
   nodes are blank nodes used nowhere else and its `rdf:rest` chain ends in
   `rdf:nil`. Otherwise its `rdf:first` and `rdf:rest` triples are written as
-  they are. Writing parsed quads to a ledger therefore stores a collection as
+  they are. RDF/XML writes such a collection as `rdf:parseType="Collection"`
+  when every item is a node (an IRI or a blank node), as an OWL `unionOf` or
+  `intersectionOf` is; a collection holding a literal keeps its cells. Writing parsed quads to a ledger therefore stores a collection as
   a list, as inserting the document's text does.
+
+- **RDF/XML element names:** RDF/XML writes each predicate as an XML
+  element name: a namespace prefix and a local name, which must be an XML
+  `NCName` (it starts with a letter or `_`, and holds no `/`, `:` or `#`). A
+  predicate is split at the longest prefix you pass that leaves such a name,
+  and otherwise after its longest such suffix, under a generated prefix
+  (`ns0`, `ns1`, …): `urn:x:hasName` is `ns0:hasName` with `ns0` bound to
+  `urn:x:`. A predicate with no such suffix, such as
+  `http://example.org/p/2024`, cannot be written in RDF/XML; the error names
+  it. A base direction is written as `xml:lang` plus the ITS `its:dir`
+  attribute.
 
 ## JSON-LD limits
 

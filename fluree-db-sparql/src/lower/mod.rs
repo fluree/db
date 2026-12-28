@@ -396,6 +396,7 @@ fn reject_direct_reifies_in_patterns(patterns: &[Pattern]) -> Result<()> {
                 | Pattern::Minus(inner)
                 | Pattern::Exists(inner)
                 | Pattern::NotExists(inner) => walk(inner)?,
+                Pattern::Lookup(block) => walk(&block.patterns)?,
                 Pattern::Union(branches) => {
                     for branch in branches {
                         walk(branch)?;

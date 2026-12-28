@@ -296,6 +296,7 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                 | Pattern::TermComponents(_)
                 | Pattern::ShortestPath(_)
                 | Pattern::Subquery(_)
+                | Pattern::Lookup(_)
                 | Pattern::IndexSearch(_)
                 | Pattern::VectorSearch(_)
                 | Pattern::Graph { .. }

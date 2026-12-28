@@ -1430,8 +1430,7 @@ fn start_stream(
     // else the view alone.
     let (input, params, dataset) = match query {
         QueryText::Sparql(sparql, params) => {
-            let dataset = fluree
-                .sparql_dataset_within_ledger(&db, &sparql)
+            let dataset = block_on(py, fluree.sparql_dataset_within_ledger(&db, &sparql))?
                 .map_err(api_error)?;
             let dataset = dataset.unwrap_or_else(|| DataSetDb::single(db));
             (OwnedStreamQuery::Sparql(sparql), params, dataset)

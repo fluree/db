@@ -1,10 +1,10 @@
 //! `fluree cluster` subcommand — bootstrap and manage a Raft cluster.
 //!
 //! Each action issues exactly one HTTP request against the Fluree
-//! server's private `/cluster/*` admin endpoints. The endpoints
-//! themselves carry no authentication; the operator is expected to
-//! reach them over a VPC-internal network, SSH tunnel, or similar
-//! private channel.
+//! server's private `/cluster/*` admin endpoints, which the operator
+//! reaches over a VPC-internal network, SSH tunnel, or similar private
+//! channel. No admin token is sent: nodes running with
+//! `--admin-auth-mode` need a proxy that injects one.
 //!
 //! See `docs/operations/raft-clusters.md` for the full bootstrap
 //! recipe and operational notes.

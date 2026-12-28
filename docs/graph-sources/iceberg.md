@@ -1185,9 +1185,52 @@ the type (`?s a ?t`), both are kept unless their class sets are equal.
    }
    ```
 
+### Local caches and scratch space
+
+Reading an Iceberg source keeps two caches on local disk, under the process's
+temporary directory (`$TMPDIR`, or `/tmp` when it is unset). The CLI and an
+embedded instance always use it; `--tmp-dir` on `fluree materialize` does not
+move them.
+
+| Path | What it holds | Size | Move or turn off |
+| --- | --- | --- | --- |
+| `$TMPDIR/fluree_binary_cache` | Parquet data files read whole, shared with the binary index cache of ledgers on object storage | 90% of that filesystem's free space | `FLUREE_DISK_CACHE_BUDGET_BYTES` (bytes; `0` turns it off) or the server's `--disk-cache-max-mb` / `FLUREE_DISK_CACHE_MAX_MB` |
+| `$TMPDIR/fluree_binary_cache-catalog` | Parsed table metadata, each snapshot's data-file list, `COUNT(*)` manifest totals, and the location a catalog last returned for each table | 512 MiB, oldest entries pruned when a process starts | `FLUREE_ICEBERG_CATALOG_DISK_CACHE=0` turns it off; `FLUREE_ICEBERG_LOADTABLE_PTR_CACHE=0` or `FLUREE_ICEBERG_LOADTABLE_PTR_TTL_SECS=0` turns off only the catalog locations |
+
+To move both, point `TMPDIR` at another directory for the process. In a
+container whose `/tmp` is a small volume, set a budget or move `TMPDIR`: the
+Parquet cache otherwise grows to most of that volume's free space.
+[`fluree materialize`](../cli/materialize.md#disk-space) also writes its import
+session under `$TMPDIR`.
+
+**What a cache entry is keyed by.** A cached entry is reused only when its key
+identifies the content it holds:
+
+- A catalog (REST, AWS Glue, S3 Tables) writes each metadata version under a
+  unique name, `<version>-<uuid>.metadata.json`. The name identifies the
+  content, so the caches are keyed by it, and a warm read of such a table reads
+  no metadata file.
+- A path-based table read in Direct mode (the Hadoop layout) names its
+  versions `v1.metadata.json`, `v2.metadata.json`, …, and a table deleted and
+  written again at the same location starts again at `v1.metadata.json`. Its
+  metadata file is read on every resolution (one small read), and the caches
+  are keyed by a digest of its bytes, so the new table is never read through
+  the old one's schema or file list. The parse is skipped while the content is
+  unchanged. A resolution is reused for up to two seconds within a process.
+- A data file or manifest list whose name carries a UUID (as every common
+  writer names them) is keyed by its path. One whose name does not is keyed by
+  its path within its table (the table's `table-uuid`), so a table written
+  again under the same file names is never served the old table's bytes.
+- A mapping registered by address (`R2rmlMappingInput::Address`) is read once
+  per query that resolves the source, and its compiled form is keyed by a
+  digest of those bytes, so a mapping rewritten there takes effect at the next
+  query. A mapping stored by CID is not read again.
+
 ## Schema Evolution
 
-Iceberg supports schema evolution via metadata updates. If a schema change renames/removes columns used by your R2RML mapping, update the mapping accordingly.
+Iceberg supports schema evolution via metadata updates. If a schema change renames/removes columns used by your R2RML mapping, update the mapping accordingly: a query reads a mapped column the table no longer has as absent (see [Schema Mismatch](#schema-mismatch)), and `fluree materialize` refuses the mapping until it is fixed.
+
+A column added by a schema-only change (`ALTER TABLE … ADD COLUMN` with no write since) is the table's: a mapping may read it, and rows written before it was added read it as absent.
 
 A time-pinned read always uses the current mapping. Columns are matched by Iceberg field id, so a column renamed since the pinned snapshot still resolves under its new name, and a column added since reads as absent, as it was at that snapshot.
 
@@ -1288,7 +1331,7 @@ Before a twin is announced, a memory-bounded parity gate re-checks it against th
 - **`quick`** (default) — per-class counts + a seeded 3-subjects-per-class sample against the build's *own* enumerator. A **shared oracle**: catches ingest/index corruption, but not enumerator-logic bugs (they appear identically on both sides).
 - **`full`** — a whole-twin triple diff (the twin streamed in a single linear pass over the binary index), external-sorted and diffed under a bounded working set.
 
-A failed gate drops the twin so nothing unverified stays announced. See the [`fluree materialize`](../cli/materialize.md) reference for the full flow, the machine-safety posture, and `--tmp-dir`.
+A failed gate drops the twin so nothing unverified stays announced. Both the build and the gate read the tables at the snapshots the build pinned, through caches keyed by what each file holds (see [Local caches and scratch space](#local-caches-and-scratch-space)), so a table deleted and written again at its location is read as it is now. See the [`fluree materialize`](../cli/materialize.md) reference for the full flow, the machine-safety posture, `--tmp-dir`, and the disk space a build uses.
 
 ## Access policy
 
@@ -1379,7 +1422,10 @@ only when the deriving template could mint it.
 
 A declared key (or an Iceberg table's identifier fields) is trusted here, as
 it is for [set semantics](r2rml.md#declaring-a-tables-keys-fkey): a table that
-breaks it is decided as if each subject were one row's.
+breaks it is decided as if each subject were one row's, so a row can be shown
+whose subject holds, through another row, a class the policy denies. Verify a
+key before declaring it on a governed source (see
+[R2RML → What a false key does](r2rml.md#what-a-false-key-does)).
 
 ### Where policies live: the model ledger
 
@@ -1552,7 +1598,13 @@ To try the Glue mode without an AWS account, `scripts/glue-local/` in the reposi
 
 ### Schema Mismatch
 
-Mapping a source compiles the R2RML mapping (a mapping that does not parse or compile is refused with HTTP `400`: `Failed to parse R2RML Turtle: …` or `Failed to compile R2RML mapping: …`), but does not check its table and column names against the tables, except an [`rr:sqlQuery` row filter](#row-filters-rrsqlquery)'s, which it refuses when a table it loads does not accept it. To check them before saving or querying, send the mapping to `POST {api_base_url}/iceberg/r2rml/validate` with the connection fields of [`/iceberg/map`](../api/endpoints.md#post-api_base_urlicebergmap) and the mapping as inline Turtle in `r2rml`. It is read-only and admin-protected, and answers `200` whether or not the mapping is sound: `compiled_ok` is `false` for a mapping that does not compile, and each entry of `diagnostics` has a `severity`, a `code`, and the `table`, `column` and `message` it concerns:
+Mapping a source compiles the R2RML mapping (a mapping that does not parse or compile is refused with HTTP `400`: `Failed to parse R2RML Turtle: …` or `Failed to compile R2RML mapping: …`) and loads each mapped table as a query will. It refuses, with HTTP `400`, a mapping that reads a column a loaded table does not have: an `rr:column`, a column of a subject or object template, or a join's child or parent column. The message names each one and the columns the table has:
+
+```
+Refusing the mapping: the mapping reads columns its table does not have: 'city' (table 'db.people', whose columns are: id, name, score, active). A column a table lacks maps to no triples. Fix the mapping (or the table) and map the source again
+```
+
+A table that could not be loaded within the registration budget is not checked, and neither is a name that matches a column only ignoring case (validate warns of it, below). An `f:key` naming a column the table lacks is refused by every query of the source instead (see the `f:key` rows below). An [`rr:sqlQuery` row filter](#row-filters-rrsqlquery) is refused when a table it loads does not accept it. To check a mapping before saving or querying, send the mapping to `POST {api_base_url}/iceberg/r2rml/validate` with the connection fields of [`/iceberg/map`](../api/endpoints.md#post-api_base_urlicebergmap) and the mapping as inline Turtle in `r2rml`. It is read-only and admin-protected, and answers `200` whether or not the mapping is sound: `compiled_ok` is `false` for a mapping that does not compile, and each entry of `diagnostics` has a `severity`, a `code`, and the `table`, `column` and `message` it concerns:
 
 | `code` | `severity` | `message` |
 |---|---|---|
@@ -1569,7 +1621,9 @@ Mapping a source compiles the R2RML mapping (a mapping that does not parse or co
 
 Fix the names in the mapping to match the table (Iceberg column names are case-sensitive), or the table identifier and catalog when the table itself is not found.
 
-At query time a column the table does not have is read like a NULL: the triples it would supply are not produced, and a row whose subject template names it produces no subject, so the query returns fewer results instead of failing. Only when none of the columns a scan needs exist does the query fail, with HTTP `400` `err:db/InvalidQuery`: `None of the projected columns [...] exist in table schema. Available: [...]`.
+At query time a column the table does not have (one dropped after the source was mapped) is read like a NULL: the triples it would supply are not produced, and a row whose subject template names it produces no subject, so the query returns fewer results instead of failing. The server logs a warning naming the column, once per process. Only when none of the columns a scan needs exist does the query fail, with HTTP `400` `err:db/InvalidQuery`: `None of the projected columns [...] exist in table schema. Available: [...]`.
+
+`fluree materialize` (and the tracking materializer) refuses such a mapping before it reads or commits anything, so a twin never silently lacks a mapped predicate: `materialize refused: the mapping reads columns its table does not have: … Map the source again without them, or restore the columns, then run materialize again`.
 
 ### Unmapped Sources
 

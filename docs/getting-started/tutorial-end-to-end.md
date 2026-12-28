@@ -331,7 +331,7 @@ fluree query '{
   "where": [
     {"@id": "?doc", "@type": "ex:Article", "schema:name": "?title", "ex:visibility": "?visibility"}
   ],
-  "opts": {"identity": "ex:alice"}
+  "opts": {"identity": "http://example.org/alice"}
 }'
 ```
 
@@ -346,7 +346,7 @@ fluree query '{
   "where": [
     {"@id": "?doc", "@type": "ex:Article", "schema:name": "?title", "ex:visibility": "?visibility"}
   ],
-  "opts": {"identity": "ex:carol"}
+  "opts": {"identity": "http://example.org/carol"}
 }'
 ```
 
@@ -374,7 +374,7 @@ fluree query '{
     ["filter", "(> ?score 0)"]
   ],
   "orderBy": [["desc", "?score"]],
-  "opts": {"identity": "ex:carol"}
+  "opts": {"identity": "http://example.org/carol"}
 }'
 ```
 

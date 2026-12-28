@@ -88,21 +88,19 @@ the live one over thousands of key pairs.
 
 ## Catch-up batch sizing
 
-openraft batches up to `max_payload_entries` (300 by default) into one
-append-entries RPC, and 0.9 does **not** shrink a batch the peer refuses. So if
-`max_payload_entries × max_command_bytes` exceeds the append-entries body cap
-(64 MiB by default), a follower that has fallen far enough behind receives a 413,
-the transport reports it as a network error, and openraft retries the same
-oversized batch forever. That follower never rejoins.
+openraft sends up to `max_payload_entries` (300 by default) log entries as one
+append-entries request, gives it `heartbeat_interval` (50 ms by default) to be
+answered, and on a timeout or a refusal sends the same batch again — 0.9 never
+shrinks it. A batch too large to cross in that time, or over the peer's body
+limit (a 413), would leave a follower that has fallen far enough behind unable to
+rejoin: silent, total, and only reachable from a node that is already degraded.
 
-The failure is silent, total, and only reachable from a node that is already
-degraded — so `RaftGroupConfig::max_command_bytes` is a declaration, and
-`bootstrap` **caps** `max_payload_entries` to fit rather than warning about it.
-
-Set it from the largest command the application can propose. An application whose
-commands are uniformly small (the nameservice) is safe leaving it `None`; one
-embedding `kv` should set it from its policies' `max_key_bytes + max_value_bytes`
-plus the command envelope.
+So batches are bounded by bytes, not only by count. The log adapter answers
+openraft's `limited_get_log_entries` with as many entries as fit 512 KiB of
+payload (less when the append-entries body limit is smaller), and always at least
+one. Small commands still travel 300 to a request; large ones — `kv` values,
+restore parts — travel a few at a time. A single entry larger than the body limit
+cannot be sent at all; the body limits are sized so that cannot happen.
 
 ## Removing compacted entries from disk
 
