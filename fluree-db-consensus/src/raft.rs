@@ -106,6 +106,8 @@ pub mod collect;
 #[cfg(feature = "raft")]
 pub mod commit_worker;
 #[cfg(feature = "raft")]
+pub mod contact;
+#[cfg(feature = "raft")]
 pub mod embedded;
 #[cfg(feature = "raft")]
 pub mod erasure;
@@ -130,6 +132,8 @@ pub mod staged_receipt;
 pub mod state_machine;
 #[cfg(feature = "raft")]
 pub mod state_machine_adapter;
+#[cfg(feature = "raft")]
+mod threads;
 #[cfg(feature = "raft")]
 pub mod waiter;
 

@@ -15,9 +15,8 @@
 //!
 //! - opens the on-disk Raft storage,
 //! - wires the log + state-machine adapters,
-//! - builds a shared `reqwest::Client` (used by both the inter-node
-//!   RPC factory and the follower-forward middleware so they share a
-//!   single connection pool),
+//! - starts the threads Raft runs on, apart from the caller's, so that no
+//!   transaction delays a heartbeat,
 //! - validates the raft config and calls `Raft::new`,
 //! - returns a clone-cheap [`RaftIntegration`].
 //!
@@ -44,6 +43,7 @@ use crate::raft::{
     staged_receipt::StagedReceiptMap,
     state_machine_adapter::{NameServiceObserver, SharedState, StateMachineAdapter},
     storage::{fs::FsRaftStorage, StorageError},
+    threads::RaftThreads,
     waiter::WaiterMap,
 };
 use crate::{NodeId, Raft, RaftConfig, RaftConfigError, RaftFatal, RaftStorageError, TypeConfig};
@@ -142,6 +142,9 @@ pub struct RaftIntegration {
     /// where the predecessor registry lives, and the marker file
     /// under the raft storage root that records a completed replay.
     adoption: Option<AdoptionPaths>,
+    /// The threads [`Self::bootstrap`] started Raft on. `None` for one the
+    /// caller built.
+    threads: Option<Arc<RaftThreads>>,
 }
 
 /// Where a configured file-registry adoption reads from and how it
@@ -180,10 +183,10 @@ pub struct AdapterChannels {
 }
 
 impl RaftIntegration {
-    /// Build the integration from a fully-constructed Raft handle.
-    /// The HTTP client is shared with the leader-forward middleware
-    /// so a single connection pool serves both inter-node RPC and
-    /// follower→leader request relays.
+    /// Build the integration from a fully-constructed Raft handle, which
+    /// runs on the runtime it was built on. Its RPCs need an HTTP client
+    /// apart from `transport`'s: a pooled connection is driven by the
+    /// runtime that opened it.
     pub fn new(
         raft: Arc<Raft<TypeConfig>>,
         id: NodeId,
@@ -237,7 +240,41 @@ impl RaftIntegration {
             ledger_manager,
             store: Arc::default(),
             adoption: None,
+            threads: None,
         }
+    }
+
+    /// The runtime Raft runs on, for tasks that must keep running while
+    /// transactions hold every thread of the caller's. Nothing that
+    /// computes for long belongs on it.
+    pub fn runtime(&self) -> tokio::runtime::Handle {
+        match self.threads.as_ref() {
+            Some(threads) => threads.handle().clone(),
+            None => tokio::runtime::Handle::current(),
+        }
+    }
+
+    /// Serve `router`, the private listener's, on [`Self::runtime`]. Served
+    /// from the caller's, a member answers no heartbeat while transactions
+    /// hold every thread there, and the others take it for dead.
+    pub fn serve_private(
+        &self,
+        listener: tokio::net::TcpListener,
+        router: Router,
+    ) -> JoinHandle<()> {
+        self.runtime().spawn(async move {
+            // A socket wakes the runtime it was registered with.
+            let served = match listener
+                .into_std()
+                .and_then(tokio::net::TcpListener::from_std)
+            {
+                Ok(listener) => axum::serve(listener, router).await,
+                Err(e) => Err(e),
+            };
+            if let Err(error) = served {
+                tracing::error!(%error, "raft private listener exited");
+            }
+        })
     }
 
     /// Fill the state-machine adapter's late-binding ledger-cache
@@ -266,9 +303,9 @@ impl RaftIntegration {
         self.release_rx.lock().await.take()
     }
 
-    /// One-call cluster bootstrap: open storage, wire adapters, build
-    /// the shared HTTP client, validate the raft config, and call
-    /// `Raft::new`. Returns a ready integration.
+    /// One-call cluster bootstrap: open storage, wire adapters, validate
+    /// the raft config, and call `Raft::new` on threads of its own. Returns
+    /// a ready integration; Raft stops when the last clone of it is dropped.
     ///
     /// The returned node is *not* part of any cluster yet. The
     /// operator then calls either:
@@ -307,7 +344,8 @@ impl RaftIntegration {
             .with_waiter_map(Arc::clone(&waiter_map))
             .with_staged_receipts(Arc::clone(&staged_receipts))
             .with_release_sender(release_tx)
-            .with_erasure_node(Arc::clone(&erasure));
+            .with_erasure_node(Arc::clone(&erasure))
+            .with_engine_runtime(tokio::runtime::Handle::current());
         // Taken before the observer is handed off; server assembly
         // fills it once `Fluree` exists.
         let ledger_manager = observer.ledger_manager_cell();
@@ -323,14 +361,20 @@ impl RaftIntegration {
         // when `runtime::default_raft_config` wasn't used to build it.
         runtime::check_election_timeout(&raft_cfg, &config.network_config.transport);
 
+        // Two clients: a pooled connection is driven by the runtime that
+        // opened it, and Raft's must not wait on the caller's.
         let http_client = raft_network::build_client(&config.network_config.http_client)?;
+        let raft_client = raft_network::build_client(&config.network_config.http_client)?;
         let network_config = config.network_config.clone();
-        let factory = HttpRaftNetworkFactory::with_client(
-            http_client.clone(),
-            config.network_config.transport,
-        );
+        let factory =
+            HttpRaftNetworkFactory::with_client(raft_client, config.network_config.transport);
 
-        let raft = Raft::new(config.node_id, raft_cfg, factory, log, sm).await?;
+        let threads = RaftThreads::start(config.node_id).map_err(RaftBootstrapError::Threads)?;
+        let raft = threads
+            .handle()
+            .spawn(Raft::new(config.node_id, raft_cfg, factory, log, sm))
+            .await
+            .expect("raft starts without a panic")?;
 
         let mut integration = Self::new(
             Arc::new(raft),
@@ -350,11 +394,12 @@ impl RaftIntegration {
             erasure,
         );
         integration.adoption = adoption;
+        integration.threads = Some(Arc::new(threads));
         Ok(integration)
     }
 
     /// Inter-node Raft RPC router. Mount under `/raft` on the private
-    /// listener. Carries no auth — peers authenticate to one another
+    /// listener, and serve that with [`Self::serve_private`]. Carries no auth — peers authenticate to one another
     /// via network trust (VPC ACL); a compromised peer is already
     /// inside that boundary. [`Self::cluster_admin_router`] is the
     /// layer that gates membership changes against operator
@@ -379,6 +424,10 @@ impl RaftIntegration {
                 &self.network_config,
             ))
             .merge(crate::raft::nameservice::erasure_report_router(
+                Arc::clone(&self.nameservice),
+                &self.network_config,
+            ))
+            .merge(crate::raft::nameservice::hand_over_work_router(
                 Arc::clone(&self.nameservice),
                 &self.network_config,
             ))
@@ -686,7 +735,8 @@ impl RaftIntegration {
     /// for inter-node RPC and `/cluster/*` for admin. Convenience for
     /// VPC-trusted setups, embedders that supply their own auth, and
     /// integration tests; the in-tree server bypasses this method to
-    /// layer admin auth on the `/cluster` subtree before serving.
+    /// layer admin auth on the `/cluster` subtree before serving. Serve it
+    /// with [`Self::serve_private`].
     pub fn private_router(&self) -> Router {
         Router::new()
             .nest("/raft", self.raft_rpc_router())
@@ -790,6 +840,9 @@ pub enum RaftBootstrapError {
     /// raft storage root failed.
     #[error("erasure storage incarnation: {0}")]
     ErasureIncarnation(#[from] std::io::Error),
+    /// The host refused the threads Raft runs on.
+    #[error("starting raft's threads: {0}")]
+    Threads(#[source] std::io::Error),
 }
 
 /// Failures out of [`RaftIntegration::adopt_file_registry`].

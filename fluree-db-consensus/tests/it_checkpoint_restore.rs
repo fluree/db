@@ -64,9 +64,7 @@ async fn start_in(id: NodeId, capped: bool, dir: tempfile::TempDir) -> Node {
         .await
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let server = integration.serve_private(listener, app);
     let member = ClusterNode::new(
         format!("http://127.0.0.1:{port}/raft"),
         format!("http://127.0.0.1:{port}"),

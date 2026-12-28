@@ -114,7 +114,7 @@ pub struct RaftNameService {
     /// Set once this node checks its writes against collection intents.
     checks_writes: std::sync::atomic::AtomicBool,
     /// The engine that proves the steps this node's leader hands it.
-    prover: std::sync::OnceLock<std::sync::Weak<fluree_db_api::Fluree>>,
+    prover: std::sync::OnceLock<proving::Prover>,
     /// The arbiter a ticketed index publish is checked against while this
     /// member leads: see [`crate::raft::index_fence`].
     fence_arbiter: Option<Arc<FenceArbiter>>,
@@ -1871,6 +1871,48 @@ async fn handle_erasure_report(
     }
 }
 
+/// Path under [`hand_over_work_router`]'s root for a member that is about
+/// to stop; see [`RaftNameService::hand_over_work`].
+pub const HAND_OVER_WORK_PATH: &str = "/hand_over_work";
+
+/// The member whose branches go to the others.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct HandOverWork {
+    member: NodeId,
+}
+
+/// Axum router for [`HAND_OVER_WORK_PATH`], mounted beside
+/// [`apply_queue_poison_router`] with the same trust posture and body cap.
+pub fn hand_over_work_router(
+    ns: Arc<RaftNameService>,
+    network_config: &crate::raft::network::NetworkConfig,
+) -> Router {
+    let cap = DefaultBodyLimit::max(network_config.apply_queue_poison_max_body_bytes);
+    Router::new()
+        .route(HAND_OVER_WORK_PATH, post(handle_hand_over_work).layer(cap))
+        .with_state(ns)
+}
+
+async fn handle_hand_over_work(
+    State(ns): State<Arc<RaftNameService>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let HandOverWork { member } = match postcard::from_bytes(&body) {
+        Ok(args) => args,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("postcard decode error on HandOverWork: {e}"),
+            )
+                .into_response();
+        }
+    };
+    match ns.propose_hand_over(member).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+    }
+}
+
 /// Path under [`collect_spare_router`]'s root for a writer's spare of a
 /// condemned address, which a follower posts to the leader.
 pub const COLLECT_SPARE_PATH: &str = "/collect_spare";
@@ -2610,6 +2652,73 @@ impl RaftNameService {
             .await
             .map_err(map_propose_error)?;
         Ok(())
+    }
+
+    /// Have the other members take over the branches this one owns, before
+    /// it stops. They start on them as the change applies; without it they
+    /// wait until this member has been gone for
+    /// [`LivenessConfig::gone_after`](crate::raft::liveness_monitor::LivenessConfig::gone_after).
+    ///
+    /// It gets its share back from the leader's
+    /// [`LivenessMonitor`](crate::raft::liveness_monitor::LivenessMonitor)
+    /// once it is back and has kept up for a while.
+    pub async fn hand_over_work(&self) -> std::result::Result<(), String> {
+        let Some(forwarding) = &self.forwarding else {
+            return Ok(());
+        };
+        if self.is_local_leader(forwarding.id).await {
+            return self.propose_hand_over(forwarding.id).await;
+        }
+        let leader_url = self
+            .lookup_leader_raft_url()
+            .await
+            .ok_or_else(|| "no leader currently elected".to_string())?;
+        let body = postcard::to_allocvec(&HandOverWork {
+            member: forwarding.id,
+        })
+        .map_err(|e| format!("encode HandOverWork: {e}"))?;
+        let resp = forwarding
+            .http_client
+            .post(format!(
+                "{}{HAND_OVER_WORK_PATH}",
+                leader_url.trim_end_matches('/')
+            ))
+            .header(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)
+            .body(body)
+            .timeout(forwarding.request_timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("the leader answered HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Propose on this node, the leader, that `member` owns no branches.
+    /// Not when no other member could own them: they would have no owner
+    /// at all, where a restart brings `member` back to them.
+    async fn propose_hand_over(&self, member: NodeId) -> std::result::Result<(), String> {
+        {
+            let state = self.state.read().await;
+            let eligible = &state.worker_eligible_voters;
+            if !eligible.contains(&member) || eligible.len() == 1 {
+                return Ok(());
+            }
+        }
+        let command =
+            SmCommand::SetWorkerEligibility(crate::raft::state_machine::WorkerEligibility {
+                voter: member,
+                eligible: false,
+                applied_at_millis: crate::raft::current_millis(),
+            });
+        match self.raft.client_write(command).await {
+            Ok(resp) => match resp.data {
+                SmResponse::WorkerEligibilitySet { .. } => Ok(()),
+                other => Err(format!("unexpected response to a handover: {other:?}")),
+            },
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Propose a [`SpareAddress`] on this node, the leader.

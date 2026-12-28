@@ -188,6 +188,7 @@ pub struct NameServiceObserver {
     release_tx: Option<UnboundedSender<(String, ContentId)>>,
     ledger_manager: Arc<OnceLock<Arc<LedgerManager>>>,
     erasure: Option<Arc<crate::raft::erasure::ErasureNode>>,
+    engine_runtime: Option<tokio::runtime::Handle>,
 }
 
 impl NameServiceObserver {
@@ -198,6 +199,13 @@ impl NameServiceObserver {
     /// Set the [`LedgerEventBus`] to broadcast commit/index events on.
     pub fn with_event_bus(mut self, event_bus: Arc<LedgerEventBus>) -> Self {
         self.event_bus = Some(event_bus);
+        self
+    }
+
+    /// Set the runtime the engine's own work runs on, when entries are
+    /// applied on another.
+    pub fn with_engine_runtime(mut self, runtime: tokio::runtime::Handle) -> Self {
+        self.engine_runtime = Some(runtime);
         self
     }
 
@@ -430,10 +438,11 @@ impl StateMachineObserver<NameServiceApp> for NameServiceObserver {
                     }
                     // The install announces no drop or create, so a ledger
                     // dropped or recreated in it is still cached as it was.
-                    if let (Some(manager), Ok(runtime)) = (
-                        self.ledger_manager.get(),
-                        tokio::runtime::Handle::try_current(),
-                    ) {
+                    let runtime = self
+                        .engine_runtime
+                        .clone()
+                        .or_else(|| tokio::runtime::Handle::try_current().ok());
+                    if let (Some(manager), Some(runtime)) = (self.ledger_manager.get(), runtime) {
                         let manager = Arc::clone(manager);
                         runtime.spawn(async move { manager.reconcile_cached().await });
                     }

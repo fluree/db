@@ -85,9 +85,7 @@ impl Deployment {
             .nest("/cluster/nameservice", integration.cluster_admin_router());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        integration.serve_private(listener, app);
         let admin = format!("http://127.0.0.1:{port}/cluster/nameservice");
         let ns: Arc<dyn NameServicePublisher> = integration.nameservice();
         let mut fluree = FlureeBuilder::file(data.path().to_string_lossy());

@@ -10,7 +10,9 @@
 //! [`Command::SetWorkerEligibility`] propose with `eligible: false`,
 //! demoting the voter from
 //! [`NameServiceState::worker_eligible_voters`](crate::raft::state_machine::NameServiceState::worker_eligible_voters).
-//! Restored advancement past [`LivenessConfig::live_after`] flips
+//! Lag alone cannot tell a dead peer from a slow one, so it is given time.
+//! A peer that cannot be reached at all ([`PeerContact`]) is demoted after
+//! [`LivenessConfig::gone_after`] instead. Restored advancement past [`LivenessConfig::live_after`] flips
 //! the voter back. Idempotent: once a voter's state matches the
 //! monitor's last proposed flag, the monitor stops proposing until
 //! the state flips again.
@@ -23,6 +25,7 @@
 //! gap and the Promote path can still fire when the demoted peer
 //! demonstrates recovery on the new leader.
 
+use crate::raft::contact::PeerContact;
 use crate::raft::state_machine::{Command as SmCommand, Response as SmResponse, WorkerEligibility};
 use crate::raft::state_machine_adapter::SharedState;
 use crate::raft::{NodeId, TypeConfig};
@@ -30,10 +33,10 @@ use openraft::{LogId, Raft};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 /// Default interval between metric samples.
-pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Default time a peer can stay unhealthy before being proposed as
 /// ineligible. Unhealthy means more than [`DEFAULT_MAX_HEALTHY_LAG`]
@@ -46,6 +49,17 @@ pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// promoted again [`DEFAULT_LIVE_AFTER`] after it catches up; that
 /// costs a worker restart, not data.
 pub const DEFAULT_UNREACHABLE_AFTER: Duration = Duration::from_secs(15);
+
+/// Default time a peer can be unreachable, every connection to it failing
+/// and its log not advancing, before being proposed as ineligible. Short,
+/// because this is a peer that is gone and not one that is slow
+/// ([`DEFAULT_UNREACHABLE_AFTER`]), and writes to the branches it owns wait
+/// meanwhile. Not shorter, because demoting a peer that was only cut off
+/// for a moment discards what it was staging.
+pub const DEFAULT_GONE_AFTER: Duration = Duration::from_secs(2);
+
+/// Default interval between a member's attempts to reach its peers.
+pub const DEFAULT_CONTACT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Default maximum number of log entries a peer's match log may trail
 /// the leader's last log and still count as healthy. Distance alone is
@@ -95,6 +109,12 @@ pub struct LivenessConfig {
     /// acknowledged match on this leader. See
     /// [`DEFAULT_UNREACHABLE_AFTER`].
     pub unreachable_after: Duration,
+    /// How long a peer can be unreachable before being proposed
+    /// ineligible. See [`DEFAULT_GONE_AFTER`].
+    pub gone_after: Duration,
+    /// Interval between attempts to reach each peer; see
+    /// [`PeerContact::run`].
+    pub contact_interval: Duration,
     /// Maximum entries a peer may trail the leader's last log and
     /// still count as keeping up. Lag beyond this — sustained past
     /// [`Self::unreachable_after`] — demotes the peer even if its
@@ -119,6 +139,8 @@ impl Default for LivenessConfig {
         Self {
             sample_interval: DEFAULT_SAMPLE_INTERVAL,
             unreachable_after: DEFAULT_UNREACHABLE_AFTER,
+            gone_after: DEFAULT_GONE_AFTER,
+            contact_interval: DEFAULT_CONTACT_INTERVAL,
             live_after: DEFAULT_LIVE_AFTER,
             refusal_backoff: DEFAULT_REFUSAL_BACKOFF,
             max_healthy_lag: DEFAULT_MAX_HEALTHY_LAG,
@@ -142,6 +164,11 @@ struct PeerTracker {
     /// Last `LogId` observed for this peer in the leader's
     /// replication metrics.
     last_observed_log: Option<LogId<NodeId>>,
+    /// When a sample last found that log further along. A peer that
+    /// acknowledges entries is there, whatever a connection to it did.
+    last_advanced: Option<Instant>,
+    /// The latest sample found the peer gone; see [`is_gone`].
+    gone: bool,
     /// Wall-clock when this peer first showed unhealthy lag (too far
     /// behind, stalled behind pending entries, or no match yet).
     /// `None` while the peer is currently advancing on schedule.
@@ -160,7 +187,8 @@ struct PeerTracker {
     /// when the tracker is first created — so a peer the prior
     /// leader's monitor demoted carries `Some(Demote)` into the new
     /// leader's tracker — and updated whenever this monitor's own
-    /// propose lands. Read as hysteresis: re-propose only when the
+    /// propose lands or [`follow_replicated`](Self::follow_replicated)
+    /// finds that another member's did. Read as hysteresis: re-propose only when the
     /// desired proposal differs from this.
     last_proposed: Option<EligibilityProposal>,
     /// Wall-clock when the most recent eligibility propose for this
@@ -184,6 +212,8 @@ impl PeerTracker {
     fn for_eligible_peer() -> Self {
         Self {
             last_observed_log: None,
+            last_advanced: None,
+            gone: false,
             unreachable_since: None,
             recovering_since: None,
             last_proposed: None,
@@ -199,11 +229,44 @@ impl PeerTracker {
     /// fresh trackers wouldn't otherwise carry that history.
     fn for_ineligible_peer() -> Self {
         Self {
-            last_observed_log: None,
-            unreachable_since: None,
-            recovering_since: None,
             last_proposed: Some(EligibilityProposal::Demote),
-            last_refused: None,
+            ..Self::for_eligible_peer()
+        }
+    }
+
+    /// Take up a change of eligibility this monitor did not propose: a
+    /// member that stops hands its work over itself
+    /// ([`RaftNameService::hand_over_work`](crate::raft::nameservice::RaftNameService::hand_over_work)),
+    /// and is only made eligible again here, once it is back.
+    fn follow_replicated(&mut self, eligible: bool) {
+        let recorded_ineligible = self.last_proposed == Some(EligibilityProposal::Demote);
+        if eligible == recorded_ineligible {
+            self.last_proposed = (!eligible).then_some(EligibilityProposal::Demote);
+            self.recovering_since = None;
+        }
+    }
+
+    /// Record whether this sample found the peer healthy.
+    fn record_health(&mut self, healthy: bool, now: Instant) {
+        if healthy {
+            // Caught up, or advancing within the healthy lag window — clear
+            // any pending unreachable timer. The first healthy sample after a
+            // demotion opens the recovery window; later healthy samples
+            // don't push its start forward, so the promote check
+            // measures sustained health from a fixed point.
+            self.unreachable_since = None;
+            if self.last_proposed == Some(EligibilityProposal::Demote)
+                && self.recovering_since.is_none()
+            {
+                self.recovering_since = Some(now);
+            }
+        } else {
+            // Gone, too far behind, stalled behind any pending work, or never
+            // acknowledged this leader. Start the unreachable timer on the
+            // first such sample; subsequent samples don't reset it until the
+            // peer catches back inside the window.
+            self.unreachable_since.get_or_insert(now);
+            self.recovering_since = None;
         }
     }
 }
@@ -216,14 +279,22 @@ impl PeerTracker {
 pub struct LivenessMonitor {
     raft: Arc<Raft<TypeConfig>>,
     shared_state: SharedState,
+    contact: Arc<PeerContact>,
     config: LivenessConfig,
 }
 
 impl LivenessMonitor {
-    pub fn new(raft: Arc<Raft<TypeConfig>>, shared_state: SharedState) -> Self {
+    /// `contact` is this member's own record of which peers it can reach,
+    /// kept by [`PeerContact::run`] whether or not it leads.
+    pub fn new(
+        raft: Arc<Raft<TypeConfig>>,
+        shared_state: SharedState,
+        contact: Arc<PeerContact>,
+    ) -> Self {
         Self {
             raft,
             shared_state,
+            contact,
             config: LivenessConfig::default(),
         }
     }
@@ -240,8 +311,10 @@ impl LivenessMonitor {
     pub async fn run(self) {
         let mut trackers: HashMap<NodeId, PeerTracker> = HashMap::new();
         loop {
-            tokio::time::sleep(self.config.sample_interval).await;
+            // The first sample is due at once: a new leader may already know
+            // that the one before it is gone.
             self.tick(&mut trackers, Instant::now()).await;
+            tokio::time::sleep(self.config.sample_interval).await;
         }
     }
 
@@ -253,7 +326,7 @@ impl LivenessMonitor {
         // need, leaving the watch ref free for openraft's writer.
         // Holding the ref across `propose_*` awaits would also
         // block metrics updates for the entire tick.
-        let (leader_last_log, peers) = {
+        let (leader_id, leader_last_log, peers) = {
             let metrics_rx = self.raft.metrics();
             let metrics = metrics_rx.borrow();
             // No replication metrics = not the leader. The leader
@@ -264,12 +337,9 @@ impl LivenessMonitor {
             };
             let leader_id = metrics.id;
             let leader_last_log = metrics.last_log_index;
-            let peers: Vec<(NodeId, Option<LogId<NodeId>>)> = replication
-                .iter()
-                .filter(|(id, _)| **id != leader_id)
-                .map(|(id, log)| (*id, *log))
-                .collect();
-            (leader_last_log, peers)
+            let peers: Vec<(NodeId, Option<LogId<NodeId>>)> =
+                replication.iter().map(|(id, log)| (*id, *log)).collect();
+            (leader_id, leader_last_log, peers)
         };
 
         // Snapshot the replicated voter + eligibility sets together
@@ -309,13 +379,21 @@ impl LivenessMonitor {
                     PeerTracker::for_ineligible_peer()
                 }
             });
-            record_replication_progress(
-                tracker,
-                peer_log,
-                leader_last_log,
-                self.config.max_healthy_lag,
-                now,
-            );
+            tracker.follow_replicated(eligible_voters.contains(&peer_id));
+            if peer_id == leader_id {
+                // This member, healthy as it leads. Only it can propose
+                // itself eligible again, if it was not when it was elected.
+                tracker.record_health(true, now);
+            } else {
+                record_sample(
+                    tracker,
+                    peer_log,
+                    leader_last_log,
+                    self.contact.unreachable_since(peer_id),
+                    &self.config,
+                    now,
+                );
+            }
             let Some(proposal) = next_eligibility_proposal(tracker, now, &self.config) else {
                 continue;
             };
@@ -387,7 +465,14 @@ impl LivenessMonitor {
         match self.raft.client_write(cmd).await {
             Ok(resp) => match resp.data {
                 SmResponse::WorkerEligibilitySet { changed: true, .. } => {
-                    debug!(voter, eligible, "worker eligibility flipped");
+                    if eligible {
+                        info!(voter, "member owns branches again");
+                    } else {
+                        info!(
+                            voter,
+                            "member stopped keeping up; the others own its branches"
+                        );
+                    }
                     true
                 }
                 SmResponse::WorkerEligibilitySet { changed: false, .. } => {
@@ -419,51 +504,62 @@ impl LivenessMonitor {
     }
 }
 
-/// Record the peer's current match log and the leader's last log
-/// into the tracker. Updates the log-observation pointer and the
-/// in-progress unreachable / recovery timers; doesn't decide
-/// whether anything should be proposed — that's
-/// [`next_eligibility_proposal`]'s job.
-fn record_replication_progress(
+/// Whether a peer unreachable since `no_contact_since` is gone. It is not
+/// while it acknowledges entries, which it can do over connections it had
+/// when new ones fail, as in a name service outage.
+fn is_gone(
+    no_contact_since: Option<Instant>,
+    last_advanced: Option<Instant>,
+    gone_after: Duration,
+    now: Instant,
+) -> bool {
+    no_contact_since.is_some_and(|since| {
+        let silent_since = last_advanced.map_or(since, |advanced| advanced.max(since));
+        now.saturating_duration_since(silent_since) >= gone_after
+    })
+}
+
+/// Record the peer's current match log, the leader's last log and
+/// since when the peer has been unreachable into the tracker. Updates
+/// the log-observation pointer and the in-progress unreachable /
+/// recovery timers; doesn't decide whether anything should be
+/// proposed — that's [`next_eligibility_proposal`]'s job.
+fn record_sample(
     tracker: &mut PeerTracker,
     current_log: Option<LogId<NodeId>>,
     leader_last_log: Option<u64>,
-    max_healthy_lag: u64,
+    no_contact_since: Option<Instant>,
+    config: &LivenessConfig,
     now: Instant,
 ) {
     // Track the peer's furthest observed match position (monotonic).
     let advanced = log_advanced(&tracker.last_observed_log, &current_log);
     if advanced {
         tracker.last_observed_log = current_log;
+        tracker.last_advanced = Some(now);
     }
+    tracker.gone = is_gone(
+        no_contact_since,
+        tracker.last_advanced,
+        config.gone_after,
+        now,
+    );
     let caught_up = peer_is_keeping_up(leader_last_log, &tracker.last_observed_log, 0);
     // Distance detects followers that advance too slowly. Lack of progress
     // detects a dead follower on an otherwise quiet cluster: even one
     // unacknowledged enqueue can strand every branch that voter owns.
     // An absent match is also unhealthy after the ordinary grace period;
     // on a new leader it can mean the former leader died, not just bootstrap.
-    if peer_is_keeping_up(leader_last_log, &tracker.last_observed_log, max_healthy_lag)
-        && (advanced || caught_up)
-    {
-        // Caught up, or advancing within the healthy lag window — clear
-        // any pending unreachable timer. The first healthy sample after a
-        // demotion opens the recovery window; later healthy samples
-        // don't push its start forward, so the promote check
-        // measures sustained health from a fixed point.
-        tracker.unreachable_since = None;
-        if tracker.last_proposed == Some(EligibilityProposal::Demote)
-            && tracker.recovering_since.is_none()
-        {
-            tracker.recovering_since = Some(now);
-        }
-    } else {
-        // Too far behind, stalled behind any pending work, or never
-        // acknowledged this leader. Start the unreachable timer on the first
-        // lagging sample; subsequent samples don't reset it until the
-        // peer catches back inside the window.
-        tracker.unreachable_since.get_or_insert(now);
-        tracker.recovering_since = None;
-    }
+    // A peer that is gone can still be caught up, when nothing was written
+    // since, and is not healthy for that.
+    let healthy = !tracker.gone
+        && peer_is_keeping_up(
+            leader_last_log,
+            &tracker.last_observed_log,
+            config.max_healthy_lag,
+        )
+        && (advanced || caught_up);
+    tracker.record_health(healthy, now);
 }
 
 /// Read the tracker's accumulated timers and the hysteresis flag,
@@ -488,12 +584,11 @@ fn next_eligibility_proposal(
             return None;
         }
     }
-    if let Some(since) = tracker.unreachable_since {
-        if now.saturating_duration_since(since) >= config.unreachable_after
-            && tracker.last_proposed != Some(EligibilityProposal::Demote)
-        {
-            return Some(EligibilityProposal::Demote);
-        }
+    let lagged_out = tracker
+        .unreachable_since
+        .is_some_and(|since| now.saturating_duration_since(since) >= config.unreachable_after);
+    if (tracker.gone || lagged_out) && tracker.last_proposed != Some(EligibilityProposal::Demote) {
+        return Some(EligibilityProposal::Demote);
     }
     if tracker.last_proposed == Some(EligibilityProposal::Demote) {
         if let Some(recovering_since) = tracker.recovering_since {
@@ -550,6 +645,8 @@ mod tests {
         LivenessConfig {
             sample_interval: Duration::from_millis(1),
             unreachable_after: Duration::from_millis(100),
+            gone_after: Duration::from_millis(20),
+            contact_interval: Duration::from_millis(1),
             live_after: Duration::from_millis(30),
             refusal_backoff: Duration::from_millis(200),
             // Small window so tests can express "keeping up" vs
@@ -558,7 +655,7 @@ mod tests {
         }
     }
 
-    /// Mirror of the `record_replication_progress` + `next_eligibility_proposal`
+    /// Mirror of the `record_sample` + `next_eligibility_proposal`
     /// pair the monitor runs each tick — plus the post-propose state
     /// updates the caller does at the dispatch site **when the apply
     /// landed**. Tests use this to advance the tracker one sample at
@@ -586,13 +683,7 @@ mod tests {
         config: &LivenessConfig,
         apply_landed: bool,
     ) -> Option<EligibilityProposal> {
-        record_replication_progress(
-            tracker,
-            current_log,
-            leader_last_log,
-            config.max_healthy_lag,
-            now,
-        );
+        record_sample(tracker, current_log, leader_last_log, None, config, now);
         let proposal = next_eligibility_proposal(tracker, now, config);
         match (proposal, apply_landed) {
             (Some(EligibilityProposal::Promote), true) => {
@@ -943,7 +1034,7 @@ mod tests {
         );
 
         // Within the backoff window: throttled. The peer keeps
-        // advancing — otherwise `record_replication_progress`
+        // advancing — otherwise `record_sample`
         // would interpret the stall as fresh lag and clear the
         // recovery anchor.
         let t3 = t2 + cfg.sample_interval;
@@ -1116,5 +1207,184 @@ mod tests {
             tick(&mut tracker, None, Some(101), t0 + cfg.live_after, &cfg),
             None
         );
+    }
+
+    /// One sample of a peer whose connections have failed since
+    /// `no_contact_since`, with every propose landing.
+    fn tick_unreachable(
+        tracker: &mut PeerTracker,
+        current_log: Option<LogId<NodeId>>,
+        leader_last_log: Option<u64>,
+        no_contact_since: Instant,
+        now: Instant,
+        config: &LivenessConfig,
+    ) -> Option<EligibilityProposal> {
+        record_sample(
+            tracker,
+            current_log,
+            leader_last_log,
+            Some(no_contact_since),
+            config,
+            now,
+        );
+        let proposal = next_eligibility_proposal(tracker, now, config);
+        if proposal.is_some() {
+            tracker.last_proposed = proposal;
+        }
+        proposal
+    }
+
+    #[test]
+    fn a_gone_peer_is_demoted_though_it_missed_no_entry() {
+        let config = fast_config();
+        let start = Instant::now();
+        let mut tracker = PeerTracker::for_eligible_peer();
+        assert_eq!(
+            tick(&mut tracker, Some(log_id(1, 7)), Some(7), start, &config),
+            None
+        );
+        let down = start + Duration::from_millis(1);
+        let early = down + config.gone_after - Duration::from_millis(1);
+        assert_eq!(
+            tick_unreachable(
+                &mut tracker,
+                Some(log_id(1, 7)),
+                Some(7),
+                down,
+                early,
+                &config
+            ),
+            None,
+            "it may only have been cut off for a moment"
+        );
+        let due = down + config.gone_after;
+        assert!(due < start + config.unreachable_after);
+        assert_eq!(
+            tick_unreachable(
+                &mut tracker,
+                Some(log_id(1, 7)),
+                Some(7),
+                down,
+                due,
+                &config
+            ),
+            Some(EligibilityProposal::Demote)
+        );
+
+        // Caught up is not back.
+        let later = due + config.live_after * 3;
+        for now in [later, later + config.live_after * 2] {
+            assert_eq!(
+                tick_unreachable(
+                    &mut tracker,
+                    Some(log_id(1, 7)),
+                    Some(7),
+                    down,
+                    now,
+                    &config
+                ),
+                None
+            );
+        }
+    }
+
+    /// Such as one staging a transaction on every thread it has: it
+    /// acknowledges nothing, and it can be reached.
+    #[test]
+    fn a_busy_peer_is_not_gone() {
+        let config = fast_config();
+        let start = Instant::now();
+        let mut tracker = PeerTracker::for_eligible_peer();
+        tick(&mut tracker, Some(log_id(1, 7)), Some(7), start, &config);
+        let stalled = start + Duration::from_millis(1);
+        tick(&mut tracker, Some(log_id(1, 7)), Some(8), stalled, &config);
+        assert_eq!(
+            tick(
+                &mut tracker,
+                Some(log_id(1, 7)),
+                Some(8),
+                stalled + config.gone_after * 3,
+                &config
+            ),
+            None
+        );
+        assert_eq!(
+            tick(
+                &mut tracker,
+                Some(log_id(1, 7)),
+                Some(8),
+                stalled + config.unreachable_after,
+                &config
+            ),
+            Some(EligibilityProposal::Demote),
+            "it has its own, longer limit"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_acknowledges_entries_is_not_gone() {
+        let config = fast_config();
+        let start = Instant::now();
+        let mut tracker = PeerTracker::for_eligible_peer();
+        let step = config.gone_after / 2;
+        for i in 1..=10u32 {
+            let index = u64::from(i);
+            assert_eq!(
+                tick_unreachable(
+                    &mut tracker,
+                    Some(log_id(1, index)),
+                    Some(index),
+                    start,
+                    start + step * i,
+                    &config
+                ),
+                None
+            );
+        }
+    }
+
+    /// The new leader saw its predecessor go while it was a follower.
+    #[test]
+    fn a_new_leaders_first_sample_demotes_the_one_before_it() {
+        let config = fast_config();
+        let down = Instant::now();
+        let elected = down + config.gone_after * 2;
+        let mut tracker = PeerTracker::for_eligible_peer();
+        assert_eq!(
+            tick_unreachable(&mut tracker, None, Some(9), down, elected, &config),
+            Some(EligibilityProposal::Demote)
+        );
+    }
+
+    /// A member that stops makes itself ineligible. The monitor did not
+    /// propose that, and still is what brings the member back.
+    #[test]
+    fn a_member_that_handed_its_work_over_gets_it_back() {
+        let config = fast_config();
+        let start = Instant::now();
+        let mut tracker = PeerTracker::for_eligible_peer();
+        tick(&mut tracker, Some(log_id(1, 7)), Some(7), start, &config);
+
+        tracker.follow_replicated(false);
+        let back = start + Duration::from_millis(5);
+        assert_eq!(
+            tick(&mut tracker, Some(log_id(1, 8)), Some(8), back, &config),
+            None
+        );
+        tracker.follow_replicated(false);
+        assert_eq!(
+            tick(
+                &mut tracker,
+                Some(log_id(1, 8)),
+                Some(8),
+                back + config.live_after,
+                &config
+            ),
+            Some(EligibilityProposal::Promote)
+        );
+        // Once more, now that the monitor made it eligible itself.
+        tracker.follow_replicated(true);
+        tracker.follow_replicated(false);
+        assert_eq!(tracker.last_proposed, Some(EligibilityProposal::Demote));
     }
 }

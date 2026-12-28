@@ -54,9 +54,7 @@ async fn an_embedder_can_stand_up_a_raft_node_and_write_through_it() {
         .await
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    integration.serve_private(listener, app);
 
     // 3. Engine half: one bus, one nameservice, shared with the adapter,
     //    and a log of the node's own on the payload store.
@@ -269,9 +267,7 @@ async fn start_node_with(
         .await
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    integration.serve_private(listener, app);
     let ns: Arc<dyn NameServicePublisher> = integration.nameservice();
     let builder = FlureeBuilder::file(data_dir.to_string_lossy().as_ref())
         .with_event_bus(Arc::clone(&integration.event_bus))
@@ -2451,9 +2447,7 @@ async fn collection_waits_until_every_member_checks_its_writes() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    integration.serve_private(listener, app);
     integration
         .raft
         .add_learner(

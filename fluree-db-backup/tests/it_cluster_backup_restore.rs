@@ -80,9 +80,7 @@ impl Node {
             tokio::spawn(async move {
                 let _ = axum::serve(public, public_router).await;
             }),
-            tokio::spawn(async move {
-                let _ = axum::serve(admin, admin_router).await;
-            }),
+            integration.serve_private(admin, admin_router),
         ];
         Self {
             id,
