@@ -57,6 +57,7 @@ use fluree_db_query::ir::{
     Column, ForwardItem, HydrationSpec, NestedModifiers, NestedOrderKey, NestedSelectSpec, Root,
 };
 use fluree_db_query::QueryPolicyEnforcer;
+use fluree_db_query::{HomeLedger, LedgerOrder};
 use fluree_vocab::namespaces::{BLANK_NODE, JSON_LD, RDF};
 use fluree_vocab::rdf::{self, TYPE as RDF_TYPE_IRI};
 use futures::future::BoxFuture;
@@ -562,7 +563,7 @@ fn resolve_root_sid_from_binding(
         Some(b) if b.is_encoded() => {
             let materialized = super::materialize::materialize_binding(result, b)?;
             Ok(match materialized {
-                Binding::Sid { sid, .. } => Some(RootRef::local(sid)),
+                Binding::Sid { sid, home, .. } => Some(RootRef::local(sid, home)),
                 Binding::IriMatch {
                     primary_sid,
                     iri,
@@ -571,7 +572,7 @@ fn resolve_root_sid_from_binding(
                 _ => None,
             })
         }
-        Some(Binding::Sid { sid, .. }) => Ok(Some(RootRef::local(sid.clone()))),
+        Some(Binding::Sid { sid, home, .. }) => Ok(Some(RootRef::local(sid.clone(), *home))),
         Some(Binding::IriMatch {
             primary_sid,
             iri,
@@ -603,19 +604,22 @@ fn resolve_root_sid_from_binding(
 /// (`IriMatch`) roots, `iri` is the canonical IRI (used for the `@id` and to
 /// re-resolve the subject in its home ledger) and `ledger_alias` names that
 /// home ledger so the formatter can route expansion to the correct view
-/// (issue #1259). Single-ledger (`Sid`) roots carry neither.
+/// (issue #1259). A `Sid` root carries neither: `sid` is the primary ledger's
+/// code for it, and `home` names its ledger when that is another one.
 struct RootRef {
     sid: Sid,
     iri: Option<Arc<str>>,
     ledger_alias: Option<Arc<str>>,
+    home: Option<HomeLedger>,
 }
 
 impl RootRef {
-    fn local(sid: Sid) -> Self {
+    fn local(sid: Sid, home: Option<HomeLedger>) -> Self {
         Self {
             sid,
             iri: None,
             ledger_alias: None,
+            home,
         }
     }
 
@@ -624,6 +628,7 @@ impl RootRef {
             sid,
             iri: Some(iri),
             ledger_alias: Some(ledger_alias),
+            home: None,
         }
     }
 }
@@ -697,7 +702,7 @@ async fn format_hydration_column(
     // ledger so we route expansion to that view rather than decoding/scanning
     // a foreign SID against the primary view (issue #1259).
     let root = match &spec.root {
-        Root::Sid(sid) => RootRef::local(sid.clone()),
+        Root::Sid(sid) => RootRef::local(sid.clone(), None),
         Root::Var(var_id) => {
             let Some(resolved) =
                 resolve_root_sid_from_binding(result, batch.get(row_idx, *var_id))?
@@ -708,7 +713,7 @@ async fn format_hydration_column(
         }
     };
 
-    let formatter = set.pick(root.ledger_alias.as_ref());
+    let formatter = set.pick(&root);
     let mut visited = HashSet::new();
 
     // Multi-ledger: resolve the root across the default-graph union (same
@@ -720,11 +725,11 @@ async fn format_hydration_column(
     // Single-ledger: format directly in the one view (byte-identical).
     if formatter.dataset.is_some() {
         // Canonical IRI: an `IriMatch` root carries it; a bare-`Sid` root's SID
-        // is primary-dict-encoded, so decode it against the picked (primary)
-        // view to recover it.
+        // is primary-dict-encoded, so decode it against the primary view to
+        // recover it, whichever view was picked.
         let iri: Arc<str> = match &root.iri {
             Some(iri) => Arc::clone(iri),
-            None => Arc::from(formatter.compactor.decode_sid(&root.sid)?.as_str()),
+            None => Arc::from(set.primary().compactor.decode_sid(&root.sid)?.as_str()),
         };
         formatter
             .resolve_iri_across_union(
@@ -820,6 +825,7 @@ pub async fn format_async(
     let set = FormatterSet {
         formatters: vec![formatter],
         by_ledger: HashMap::new(),
+        ledgers: LedgerOrder::default(),
         primary: 0,
     };
     run_hydration_rows(&set, result).await
@@ -829,8 +835,8 @@ pub async fn format_async(
 ///
 /// Unlike [`format_async`], each ledger in the dataset gets its own
 /// `(GraphDbRef, IriCompactor, policy)` view, and a hydration column's root is
-/// routed to its **home** ledger (via the `IriMatch` provenance carried on the
-/// root binding) so the subject's properties and `@id` decode against the
+/// routed to its **home** ledger (via the provenance the root binding carries:
+/// an `IriMatch`'s ledger, or a `Sid`'s `home`) so the subject's properties and `@id` decode against the
 /// ledger that actually stores them — not the primary view's namespace dict
 /// (issue #1259).
 ///
@@ -865,6 +871,7 @@ pub async fn format_async_dataset(
     let set = FormatterSet {
         formatters,
         by_ledger: ctx.by_ledger.clone(),
+        ledgers: ctx.ledgers.clone(),
         primary: ctx.primary,
     };
     run_hydration_rows(&set, result).await
@@ -887,6 +894,8 @@ struct DatasetCtx<'a> {
     views: Vec<LedgerView<'a>>,
     /// `GraphDb::ledger_id` → index into `views` (matches `IriMatch.ledger_alias`).
     by_ledger: HashMap<Arc<str>, usize>,
+    /// The ledgers of the dataset, which a root's [`HomeLedger`] indexes.
+    ledgers: LedgerOrder,
     /// Indices of the default-graph views — the union scope for default-graph refs.
     default_indices: Vec<usize>,
     /// Primary view index (flat columns + unrouted-root fallback).
@@ -913,6 +922,7 @@ impl<'a> DatasetCtx<'a> {
 
         let mut views: Vec<LedgerView<'a>> = Vec::with_capacity(graph_views.len());
         let mut by_ledger: HashMap<Arc<str>, usize> = HashMap::new();
+        let mut ledgers = LedgerOrder::default();
         let mut default_indices: Vec<usize> = Vec::with_capacity(default_count);
         let mut unrestricted_default_graphs = HashSet::new();
         for (i, g) in graph_views.iter().enumerate() {
@@ -927,6 +937,7 @@ impl<'a> DatasetCtx<'a> {
             });
             // First occurrence wins (a ledger may appear as both default and named).
             by_ledger.entry(Arc::clone(&g.ledger_id)).or_insert(i);
+            ledgers.add(&g.ledger_id);
             // Repeating a dataset member does not introduce another graph or
             // another copy of its anonymous lists. Deduplicate unrestricted
             // views once, keeping different graphs/times and policy-filtered
@@ -951,6 +962,7 @@ impl<'a> DatasetCtx<'a> {
         DatasetCtx {
             views,
             by_ledger,
+            ledgers,
             default_indices,
             primary,
             typed: config.format == OutputFormat::TypedJson,
@@ -995,6 +1007,8 @@ struct FormatterSet<'a> {
     formatters: Vec<HydrationFormatter<'a>>,
     /// `GraphDb::ledger_id` → index into `formatters`.
     by_ledger: HashMap<Arc<str>, usize>,
+    /// As [`DatasetCtx::ledgers`].
+    ledgers: LedgerOrder,
     /// Index of the primary formatter (flat columns + unrouted-root fallback).
     primary: usize,
 }
@@ -1007,8 +1021,11 @@ impl<'a> FormatterSet<'a> {
     /// Select the formatter for a root's home ledger, falling back to the
     /// primary when there is no provenance (single-ledger `Sid` roots,
     /// constant-IRI roots) or the ledger isn't in the dataset.
-    fn pick(&self, ledger_alias: Option<&Arc<str>>) -> &HydrationFormatter<'a> {
-        ledger_alias
+    fn pick(&self, root: &RootRef) -> &HydrationFormatter<'a> {
+        let home = || self.ledgers.ledger(root.home?);
+        root.ledger_alias
+            .as_ref()
+            .or_else(home)
             .and_then(|a| self.by_ledger.get(a))
             .map(|&i| &self.formatters[i])
             .unwrap_or_else(|| self.primary())

@@ -103,8 +103,10 @@ pub struct PlanningContext {
     /// for a reader that runs over one graph: datalog rules.
     pub default_graph: DefaultGraphShape,
     /// Whether the query's dataset spans ledgers. Such a dataset reads every
-    /// graph through the range scan (the query path attaches no binary store),
-    /// so [`Self::reads_one_graph_index`] is false whatever its default graph.
+    /// scope over another ledger than the primary through the range scan, and
+    /// [`Self::reads_one_graph_index`] is false whatever its default graph:
+    /// the lane that asks (the geo search) has no fallback, and its rewrite
+    /// reaches `GRAPH` bodies.
     pub spans_ledgers: bool,
     /// What an unmatched OPTIONAL binds its optional-only variables to — the
     /// surface language's null semantics. Folded in from `Query` at the plan
@@ -242,8 +244,12 @@ impl PlanningContext {
     ///
     /// [`ExecutionContext::has_binary_store`]: crate::context::ExecutionContext::has_binary_store
     pub fn reads_one_graph_index(&self, has_store: bool) -> bool {
-        self.index_scope_kind
-            .reads_one_graph_index(has_store, self.spans_ledgers)
+        // A dataset that spans ledgers keeps the geo search off in every
+        // scope: its rewrite reaches `GRAPH` bodies over other ledgers.
+        self.index_scope_kind.reads_one_graph_index(
+            has_store,
+            crate::index_scope::ScopeTerms::of(!self.spans_ledgers),
+        )
     }
 
     /// Set the surface language's OPTIONAL null semantics (see
