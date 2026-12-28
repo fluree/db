@@ -156,7 +156,9 @@ fn covers_with_keys(
     }
     let mut mapped = d.patterns.clone();
     for p in &mut mapped {
-        p.substitute_var(local_product, product);
+        if !p.substitute_var(local_product, product) {
+            return false;
+        }
     }
     let Some(triples) = plain_triples(&mapped, VarId(u16::MAX)) else {
         return false;
@@ -608,7 +610,7 @@ mod tests {
                 }
                 21 => q.grouping = sq(&mut q, 0).grouping.clone(),
                 22 => {
-                    sq(&mut q, 1).substitute_var(VarId(1), VarId(12));
+                    assert!(sq(&mut q, 1).substitute_var(VarId(1), VarId(12)));
                 }
                 23 => q.output = QueryOutput::select_all(vec![VarId(u16::MAX)]),
                 24 => {

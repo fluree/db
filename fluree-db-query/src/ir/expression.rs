@@ -127,8 +127,18 @@ impl Expression {
     /// inside an `EXISTS` or pattern comprehension could not rewrite it, or it
     /// reaches a subquery scope (see [`Pattern::substitute_var`]). Callers that
     /// need the whole scope renamed must keep their original.
+    #[must_use]
     pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
-        self.substitute(old, new, VarScope::All)
+        self.substitute(old, new, VarScope::All, false)
+    }
+
+    /// Rename every occurrence of `old` to `new`, crossing subquery boundaries
+    /// and renaming member patterns that [`Self::substitute_var`] leaves alone
+    /// (see [`Pattern::substitute_var_fresh`]). Only safe when `new` is a fresh
+    /// variable that nothing in the query binds: the rename can then never
+    /// merge two variables.
+    pub fn substitute_var_fresh(&mut self, old: VarId, new: VarId) {
+        let _ = self.substitute(old, new, VarScope::All, true);
     }
 
     /// Rename `old` to `new` where this expression reads it from its row
@@ -138,10 +148,10 @@ impl Expression {
     ///
     /// A row read is renamed wherever it occurs, so this is always `true`.
     pub fn substitute_row_read(&mut self, old: VarId, new: VarId) -> bool {
-        self.substitute(old, new, VarScope::RowReads)
+        self.substitute(old, new, VarScope::RowReads, false)
     }
 
-    fn substitute(&mut self, old: VarId, new: VarId, scope: VarScope) -> bool {
+    fn substitute(&mut self, old: VarId, new: VarId, scope: VarScope, across: bool) -> bool {
         match self {
             Expression::Var(v) => {
                 if *v == old {
@@ -153,14 +163,14 @@ impl Expression {
             Expression::Call { args, .. } => {
                 let mut ok = true;
                 for arg in args {
-                    ok &= arg.substitute(old, new, scope);
+                    ok &= arg.substitute(old, new, scope, across);
                 }
                 ok
             }
             Expression::Map(entries) => {
                 let mut ok = true;
                 for (_, v) in entries {
-                    ok &= v.substitute(old, new, scope);
+                    ok &= v.substitute(old, new, scope, across);
                 }
                 ok
             }
@@ -172,13 +182,13 @@ impl Expression {
                 filter,
                 map,
             } => {
-                let mut ok = list.substitute(old, new, scope);
+                let mut ok = list.substitute(old, new, scope, across);
                 if *var != old {
                     if let Some(f) = filter {
-                        ok &= f.substitute(old, new, scope);
+                        ok &= f.substitute(old, new, scope, across);
                     }
                     if let Some(m) = map {
-                        ok &= m.substitute(old, new, scope);
+                        ok &= m.substitute(old, new, scope, across);
                     }
                 }
                 ok
@@ -190,10 +200,10 @@ impl Expression {
                 list,
                 body,
             } => {
-                let mut ok = init.substitute(old, new, scope);
-                ok &= list.substitute(old, new, scope);
+                let mut ok = init.substitute(old, new, scope, across);
+                ok &= list.substitute(old, new, scope, across);
                 if *acc != old && *var != old {
-                    ok &= body.substitute(old, new, scope);
+                    ok &= body.substitute(old, new, scope, across);
                 }
                 ok
             }
@@ -203,18 +213,18 @@ impl Expression {
                 predicate,
                 ..
             } => {
-                let mut ok = list.substitute(old, new, scope);
+                let mut ok = list.substitute(old, new, scope, across);
                 if *var != old {
-                    ok &= predicate.substitute(old, new, scope);
+                    ok &= predicate.substitute(old, new, scope, across);
                 }
                 ok
             }
-            Expression::Member { target, .. } => target.substitute(old, new, scope),
+            Expression::Member { target, .. } => target.substitute(old, new, scope, across),
             Expression::Exists { patterns, .. } => {
                 if scope == VarScope::All {
                     let mut ok = true;
                     for p in patterns {
-                        ok &= p.substitute_var(old, new);
+                        ok &= p.rename_var(old, new, across);
                     }
                     ok
                 } else {
@@ -228,9 +238,9 @@ impl Expression {
                 VarScope::All => {
                     let mut ok = true;
                     for p in patterns.iter_mut() {
-                        ok &= p.substitute_var(old, new);
+                        ok &= p.rename_var(old, new, across);
                     }
-                    ok &= projection.substitute(old, new, scope);
+                    ok &= projection.substitute(old, new, scope, across);
                     ok
                 }
                 // A projection variable the pattern also mentions is the
@@ -241,7 +251,7 @@ impl Expression {
                         .flat_map(Pattern::referenced_vars)
                         .any(|v| v == old)
                     {
-                        projection.substitute(old, new, scope)
+                        projection.substitute(old, new, scope, across)
                     } else {
                         true
                     }

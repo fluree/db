@@ -148,7 +148,20 @@ impl SubqueryPattern {
     /// Returns `false` when a pattern or expression inside could not rewrite
     /// `old` (see [`Pattern::substitute_var`]). Callers that need the whole
     /// scope renamed must keep their original.
+    #[must_use]
     pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
+        self.rename_var(old, new, false)
+    }
+
+    /// Rename every occurrence of `old` to `new` throughout the subquery,
+    /// including inside nested subqueries, property paths and search adapters.
+    /// Only safe when `new` is a fresh variable that nothing in the query
+    /// binds: the rename can then never merge two variables.
+    pub fn substitute_var_fresh(&mut self, old: VarId, new: VarId) {
+        let _ = self.rename_var(old, new, true);
+    }
+
+    fn rename_var(&mut self, old: VarId, new: VarId, across: bool) -> bool {
         let mut ok = true;
         for v in &mut self.select {
             if *v == old {
@@ -156,14 +169,19 @@ impl SubqueryPattern {
             }
         }
         for p in &mut self.patterns {
-            ok &= p.substitute_var(old, new);
+            ok &= p.rename_var(old, new, across);
         }
         let rename_order_bind: fn(&mut Expression, VarId, VarId) -> bool = self
             .grouping
             .as_ref()
             .map_or(Expression::substitute_var, |g| g.group_row_renamer(old));
         if let Some(g) = &mut self.grouping {
-            ok &= g.substitute_var(old, new);
+            ok &= if across {
+                g.substitute_var_fresh(old, new);
+                true
+            } else {
+                g.substitute_var(old, new)
+            };
         }
         for spec in &mut self.ordering {
             if spec.var == old {
@@ -174,7 +192,12 @@ impl SubqueryPattern {
             if *v == old {
                 *v = new;
             }
-            ok &= rename_order_bind(expr, old, new);
+            ok &= if across {
+                expr.substitute_var_fresh(old, new);
+                true
+            } else {
+                rename_order_bind(expr, old, new)
+            };
         }
         ok
     }
@@ -763,16 +786,34 @@ impl Pattern {
     ///
     /// Everything that can be renamed is still renamed when this returns
     /// `false`; only the answer is withheld.
+    #[must_use]
     pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
+        self.rename_var(old, new, false)
+    }
+
+    /// Rename every occurrence of `old` to `new` throughout this pattern,
+    /// including inside subqueries, property paths, shortest paths and search
+    /// adapters. Only safe when `new` is a fresh variable that nothing in the
+    /// query binds: the rename can then never merge two variables.
+    pub fn substitute_var_fresh(&mut self, old: VarId, new: VarId) {
+        let _ = self.rename_var(old, new, true);
+    }
+
+    pub(crate) fn rename_var(&mut self, old: VarId, new: VarId, across: bool) -> bool {
         let rename = |v: &mut VarId| {
             if *v == old {
                 *v = new;
             }
         };
+        let rename_ref = |r: &mut Ref| {
+            if matches!(r, Ref::Var(v) if *v == old) {
+                *r = Ref::Var(new);
+            }
+        };
         let rename_all = |patterns: &mut [Pattern]| {
             let mut ok = true;
             for p in patterns {
-                ok &= p.substitute_var(old, new);
+                ok &= p.rename_var(old, new, across);
             }
             ok
         };
@@ -785,14 +826,31 @@ impl Pattern {
                 lv.triple.substitute_var(old, new);
                 true
             }
-            Pattern::Filter(expr) => expr.substitute_var(old, new),
+            Pattern::Filter(expr) => {
+                if across {
+                    expr.substitute_var_fresh(old, new);
+                    true
+                } else {
+                    expr.substitute_var(old, new)
+                }
+            }
             Pattern::Bind { var, expr } => {
                 rename(var);
-                expr.substitute_var(old, new)
+                if across {
+                    expr.substitute_var_fresh(old, new);
+                    true
+                } else {
+                    expr.substitute_var(old, new)
+                }
             }
             Pattern::Unwind { var, list } => {
                 rename(var);
-                list.substitute_var(old, new)
+                if across {
+                    list.substitute_var_fresh(old, new);
+                    true
+                } else {
+                    list.substitute_var(old, new)
+                }
             }
             Pattern::Values { vars, .. } => {
                 vars.iter_mut().for_each(rename);
@@ -809,24 +867,47 @@ impl Pattern {
                 }
                 ok
             }
-            // A rename does not cross a subquery boundary: its unprojected
-            // variables are local although they share `VarId`s with this scope,
-            // so renaming into it could merge two variables.
-            Pattern::Subquery(sq) => !sq.referenced_vars().contains(&old),
+            // A scoped rename does not cross a subquery boundary: its
+            // unprojected variables are local although they share `VarId`s with
+            // this scope, so renaming into it could merge two variables. A
+            // fresh-variable rename (`across`) cannot merge anything and goes in.
+            Pattern::Subquery(sq) => {
+                if across {
+                    sq.substitute_var_fresh(old, new);
+                    true
+                } else {
+                    !sq.referenced_vars().contains(&old)
+                }
+            }
             Pattern::Graph { name, patterns } => {
                 if let GraphName::Var(v) = name {
                     rename(v);
                 }
                 rename_all(patterns)
             }
-            Pattern::Lookup(block) => block.substitute_var(old, new),
+            Pattern::Lookup(block) => {
+                if across {
+                    block.substitute_var_fresh(old, new);
+                    true
+                } else {
+                    block.substitute_var(old, new)
+                }
+            }
             Pattern::Service(sp) => {
                 if let ServiceEndpoint::Var(v) = &mut sp.endpoint {
                     rename(v);
                 }
                 rename_all(&mut sp.patterns)
             }
-            Pattern::PropertyPath(pp) => !pp.referenced_vars().contains(&old),
+            Pattern::PropertyPath(pp) => {
+                if across {
+                    rename_ref(&mut pp.subject);
+                    rename_ref(&mut pp.object);
+                    true
+                } else {
+                    !pp.referenced_vars().contains(&old)
+                }
+            }
             Pattern::TermComponents(tc) => {
                 for v in std::iter::once(&mut tc.term).chain(
                     [&mut tc.subject, &mut tc.predicate, &mut tc.object]
@@ -840,12 +921,112 @@ impl Pattern {
                 }
                 true
             }
-            Pattern::ShortestPath(sp) => !sp.referenced_vars().contains(&old),
-            Pattern::IndexSearch(p) => !p.referenced_vars().contains(&old),
-            Pattern::VectorSearch(p) => !p.referenced_vars().contains(&old),
-            Pattern::R2rml(p) => !p.referenced_vars().contains(&old),
-            Pattern::GeoSearch(p) => !p.referenced_vars().contains(&old),
-            Pattern::S2Search(p) => !p.referenced_vars().contains(&old),
+            Pattern::ShortestPath(sp) => {
+                if across {
+                    rename_ref(&mut sp.start);
+                    rename_ref(&mut sp.end);
+                    rename(&mut sp.path_var);
+                    if let Some(nf) = &mut sp.node_filter {
+                        rename(&mut nf.var);
+                        nf.predicate.substitute_var_fresh(old, new);
+                    }
+                    true
+                } else {
+                    !sp.referenced_vars().contains(&old)
+                }
+            }
+            Pattern::IndexSearch(p) => {
+                if across {
+                    if let super::adapters::IndexSearchTarget::Var(v) = &mut p.target {
+                        rename(v);
+                    }
+                    rename(&mut p.id_var);
+                    if let Some(v) = &mut p.score_var {
+                        rename(v);
+                    }
+                    if let Some(v) = &mut p.ledger_var {
+                        rename(v);
+                    }
+                    true
+                } else {
+                    !p.referenced_vars().contains(&old)
+                }
+            }
+            Pattern::VectorSearch(p) => {
+                if across {
+                    if let super::adapters::VectorSearchTarget::Var(v) = &mut p.target {
+                        rename(v);
+                    }
+                    rename(&mut p.id_var);
+                    if let Some(v) = &mut p.score_var {
+                        rename(v);
+                    }
+                    if let Some(v) = &mut p.ledger_var {
+                        rename(v);
+                    }
+                    true
+                } else {
+                    !p.referenced_vars().contains(&old)
+                }
+            }
+            Pattern::R2rml(p) => {
+                if across {
+                    for v in [
+                        &mut p.subject_var,
+                        &mut p.object_var,
+                        &mut p.predicate_var,
+                        &mut p.type_var,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        rename(v);
+                    }
+                    for (_, v) in &mut p.star_bindings {
+                        rename(v);
+                    }
+                    for sf in &mut p.scan_filters {
+                        rename(&mut sf.var);
+                    }
+                    if let Some(expr) = &mut p.consumed_filter {
+                        expr.substitute_var_fresh(old, new);
+                    }
+                    true
+                } else {
+                    !p.referenced_vars().contains(&old)
+                }
+            }
+            Pattern::GeoSearch(p) => {
+                if across {
+                    if let super::adapters::GeoSearchCenter::Var(v) = &mut p.center {
+                        rename(v);
+                    }
+                    rename(&mut p.subject_var);
+                    if let Some(v) = &mut p.distance_var {
+                        rename(v);
+                    }
+                    if let Some(v) = &mut p.location_var {
+                        rename(v);
+                    }
+                    true
+                } else {
+                    !p.referenced_vars().contains(&old)
+                }
+            }
+            Pattern::S2Search(p) => {
+                if across {
+                    if let super::adapters::S2QueryGeom::Var(v) = &mut p.query_geom {
+                        rename(v);
+                    }
+                    rename(&mut p.subject_var);
+                    if let Some(v) = &mut p.distance_var {
+                        rename(v);
+                    }
+                    true
+                } else {
+                    !p.referenced_vars().contains(&old)
+                }
+            }
             Pattern::EdgeAnnotation {
                 edge,
                 annotation,
@@ -1138,5 +1319,37 @@ mod tests {
         // A miss inside the subquery scope is reported as well.
         let mut sq = SubqueryPattern::new(vec![VarId(1)], vec![path_pattern(VarId(1))]);
         assert!(!sq.substitute_var(VarId(1), VarId(2)));
+    }
+
+    #[test]
+    fn fresh_rename_crosses_paths_and_subqueries() {
+        // A fresh-variable rename goes everywhere: a property path it could
+        // not scope-rename is rewritten, and so is a subquery body and its
+        // SELECT list. `read_as_unbound` relies on this for HAVING.
+        let mut path = path_pattern(VarId(1));
+        path.substitute_var_fresh(VarId(1), VarId(7));
+        assert_eq!(path.referenced_vars(), vec![VarId(7)]);
+
+        let mut outer = Pattern::Exists(vec![
+            path_pattern(VarId(1)),
+            Pattern::Subquery(SubqueryPattern::new(
+                vec![VarId(1)],
+                vec![Pattern::Triple(test_pattern())],
+            )),
+        ]);
+        outer.substitute_var_fresh(VarId(1), VarId(8));
+        let refs = outer.referenced_vars();
+        assert!(
+            refs.contains(&VarId(8)) && !refs.contains(&VarId(1)),
+            "{refs:?}"
+        );
+        let Pattern::Exists(inner) = &outer else {
+            unreachable!()
+        };
+        let Pattern::Subquery(sq) = &inner[1] else {
+            unreachable!()
+        };
+        assert_eq!(sq.select, vec![VarId(8)]);
+        assert_eq!(sq.patterns[0].referenced_vars(), vec![VarId(0), VarId(8)]);
     }
 }

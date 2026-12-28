@@ -590,6 +590,7 @@ impl PostValues {
     ///
     /// Returns `false` when a bind expression could not rewrite `old` (see
     /// [`Expression::substitute_var`]).
+    #[must_use]
     pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
         let mut ok = true;
         for var in &mut self.vars {

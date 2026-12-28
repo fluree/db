@@ -200,18 +200,25 @@ fn absorb_shortest_path_node_filters(patterns: &mut Vec<Pattern>) {
             };
             match matched {
                 Some((var, predicate)) => {
-                    combined = Some(match combined {
-                        None => PathNodeFilter { var, predicate },
+                    match combined.take() {
+                        None => combined = Some(PathNodeFilter { var, predicate }),
                         Some(mut acc) => {
                             let mut predicate = predicate;
-                            predicate.substitute_var(var, acc.var);
+                            if !predicate.substitute_var(var, acc.var) {
+                                // The predicate cannot be rewritten to the
+                                // first filter's iteration variable: leave the
+                                // filter where it is.
+                                combined = Some(acc);
+                                i += 1;
+                                continue;
+                            }
                             acc.predicate = Expression::Call {
                                 func: Function::And,
                                 args: vec![acc.predicate, predicate],
                             };
-                            acc
+                            combined = Some(acc);
                         }
-                    });
+                    }
                     patterns.remove(i);
                 }
                 None => i += 1,
