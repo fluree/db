@@ -1060,3 +1060,87 @@ async fn a_graph_reads_under_each_dataset_entrys_own_policy() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A FILTER on a literal of a custom datatype is pushed into the block's scan
+/// as a bound of that datatype, which each reader resolves in the index it
+/// reads. The join's lanes read another ledger's block through that ledger's
+/// index, and match the bound there, over stored facts and over novelty.
+#[tokio::test]
+async fn a_typed_filter_in_a_graph_block_matches_through_the_members_index() {
+    const OUTER: &str = "lanes-typed-outer:main";
+    const CODES: &str = "lanes-typed-codes:main";
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ctx = json!({"ex": EX});
+    let code = |i: usize| {
+        let value = if i.is_multiple_of(2) { "x" } else { "y" };
+        json!({"@id": format!("ex:c{i}"), "ex:code": {"@value": value, "@type": "ex:Code"}})
+    };
+    let insert = |id: &'static str, graph: Vec<JsonValue>| {
+        let (fluree, ctx) = (&fluree, &ctx);
+        async move {
+            let ledger = fluree.ledger(id).await.expect("ledger");
+            fluree
+                .insert(ledger, &json!({"@context": ctx, "@graph": graph}))
+                .await
+                .unwrap_or_else(|e| panic!("insert into {id}: {e}"));
+        }
+    };
+    for id in [OUTER, CODES] {
+        genesis_ledger(&fluree, id).await;
+    }
+    let kinds = |i: usize| json!({"@id": format!("ex:c{i}"), "ex:kind": i % 4});
+    insert(OUTER, (0..N).map(kinds).collect()).await;
+    insert(CODES, (0..N / 2).map(code).collect()).await;
+
+    let queries = [
+        sparql(
+            &format!("FROM <{OUTER}> FROM NAMED <{CODES}>"),
+            "?c ?v",
+            &format!(
+                "?c ex:kind 2 . GRAPH <{CODES}> {{ ?c ex:code ?v FILTER(?v = \"x\"^^ex:Code) }}"
+            ),
+            "",
+        ),
+        jsonld(
+            &json!({"from": OUTER, "fromNamed": [CODES]}),
+            json!({"select": ["?c", "?v"], "where": [
+                {"@id": "?c", "ex:kind": 2},
+                ["graph", CODES, {"@id": "?c", "ex:code": "?v"},
+                    ["filter", "(= ?v (str-dt \"x\" \"ex:Code\"))"]]
+            ]}),
+        ),
+    ];
+    let expected = |subjects: usize| -> BTreeMap<String, usize> {
+        (0..subjects)
+            .filter(|i| i % 4 == 2)
+            .map(|i| (row_key([("c", format!("{EX}c{i}")), ("v", "x".into())]), 1))
+            .collect()
+    };
+    let _switch = crate::support::FAST_PATH_SWITCH.read().await;
+    for (state, subjects) in [
+        ("unindexed", N / 2),
+        ("indexed", N / 2),
+        ("indexed, with novelty", N),
+    ] {
+        match state {
+            "indexed" => {
+                for id in [OUTER, CODES] {
+                    crate::support::build_and_publish_index(&fluree, id).await;
+                    fluree.disconnect_ledger(id).await;
+                }
+            }
+            "indexed, with novelty" => insert(CODES, (N / 2..N).map(code).collect()).await,
+            _ => {}
+        }
+        for query in &queries {
+            let (rows, report) = run(&fluree, query).await;
+            assert_eq!(rows, expected(subjects), "{state}: {query:?}");
+            let roots: Vec<&JsonValue> = report["roots"].as_array().into_iter().flatten().collect();
+            assert_eq!(
+                stamps_under(&roots).contains(&"nested-loop-batched=proceed".to_string()),
+                state != "unindexed",
+                "{state}: the join's lane reads the member's index: {report:#}"
+            );
+        }
+    }
+}

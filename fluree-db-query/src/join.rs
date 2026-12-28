@@ -1780,11 +1780,19 @@ impl Operator for NestedLoopJoinOperator {
         // Open left operator
         self.left.open(ctx).await?;
         self.norm = equality_norm(ctx);
-        if let Some(bounds) = self.object_bounds.as_mut() {
+        // A typed string bound keys as the index the lanes read stores it: in a
+        // neutral scope, the member's (see `next_batch`).
+        if let Some(bounds) = self
+            .object_bounds
+            .as_mut()
+            .filter(|bounds| bounds.string_datatype.is_some())
+        {
+            let member = ctx.neutral_member_ctx();
+            let reader = member.as_ref().unwrap_or(ctx);
             crate::binary_scan::resolve_bound_datatype(
                 bounds,
-                ctx,
-                ctx.binary_store().map(Arc::as_ref),
+                reader,
+                reader.binary_store().map(Arc::as_ref),
             );
         }
 
