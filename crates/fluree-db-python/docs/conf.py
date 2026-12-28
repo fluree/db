@@ -1,7 +1,7 @@
 """Sphinx configuration for the Python API reference.
 
 The reference is read from the package source, not imported, so building it
-needs no compiled engine: ``sphinx-build fluree-db-python/docs <out>``.
+needs no compiled engine: ``sphinx-build crates/fluree-db-python/docs <out>``.
 """
 
 from docutils import nodes

@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Walk the workspace Cargo.toml at `root` and collect the set of
-/// member crate paths.
+/// member crate paths. A `dir/*` member is every crate in `dir`.
 fn workspace_members(root: &Path) -> Vec<PathBuf> {
     let manifest_path = root.join("Cargo.toml");
     let raw = std::fs::read_to_string(&manifest_path)
@@ -55,7 +55,18 @@ fn workspace_members(root: &Path) -> Vec<PathBuf> {
     members
         .iter()
         .filter_map(|v| v.as_str())
-        .map(|s| root.join(s))
+        .flat_map(|member| match member.strip_suffix("/*") {
+            Some(dir) => crates_in(&root.join(dir)),
+            None => vec![root.join(member)],
+        })
+        .collect()
+}
+
+fn crates_in(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.join("Cargo.toml").is_file())
         .collect()
 }
 
@@ -100,11 +111,12 @@ fn load_budget(root: &Path) -> BudgetFile {
 
 /// Locate the workspace root by walking up from the test's manifest dir.
 fn workspace_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR points at fluree-bench-support; the workspace
-    // root is one level up.
+    // CARGO_MANIFEST_DIR points at crates/fluree-bench-support; the
+    // workspace root is two levels up.
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    here.parent()
-        .unwrap_or_else(|| panic!("CARGO_MANIFEST_DIR has no parent: {}", here.display()))
+    here.ancestors()
+        .nth(2)
+        .unwrap_or_else(|| panic!("no workspace root above {}", here.display()))
         .to_path_buf()
 }
 

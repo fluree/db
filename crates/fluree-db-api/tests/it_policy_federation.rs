@@ -242,7 +242,7 @@ async fn several_ledgers_doc_example() {
     }
 
     let example = support::doc_json_after(
-        include_str!("../../docs/security/policy-in-queries.md"),
+        include_str!("../../../docs/security/policy-in-queries.md"),
         "### Several ledgers",
     );
     let mut as_named = example.clone();

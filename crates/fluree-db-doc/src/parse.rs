@@ -485,7 +485,7 @@ mod tests {
     /// `DOC_PARSE_REV` can't serve an older engine's cached parse as current.
     #[test]
     fn every_pin_is_the_parse_cache_revision() {
-        let pins: Vec<&str> = include_str!("../../Cargo.toml")
+        let pins: Vec<&str> = include_str!("../../../Cargo.toml")
             .lines()
             .filter(|line| line.starts_with("fluree-doc-") && line.contains("fluree-doc-parse"))
             .map(|line| {

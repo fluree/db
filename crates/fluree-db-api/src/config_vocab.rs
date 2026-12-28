@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn the_repair_recipe_follows_every_config_edge() {
         use std::collections::BTreeSet;
-        let doc = include_str!("../../docs/ledger-config/writing-config.md");
+        let doc = include_str!("../../../docs/ledger-config/writing-config.md");
         let section = doc
             .split_once("## Repairing a config split across graphs")
             .expect("the repair section")

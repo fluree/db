@@ -226,7 +226,7 @@ mod tests {
     /// checkout does.
     #[test]
     fn allowlist_literals_exist_at_engine_callsites() {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let sites: &[(&str, &str)] = &[
             (
                 "r2rml.scan_table",
@@ -283,7 +283,7 @@ mod tests {
             );
         }
         for (name, file) in sites {
-            let path = workspace.join(file);
+            let path = crates.join(file);
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("reading engine source {}: {e}", path.display()));
             assert!(

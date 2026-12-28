@@ -1160,7 +1160,7 @@ fluree-db-erasure = { path = "../fluree-db-erasure", features = ["testing"] }
 moka = { workspace = true }
 # Permanent erasure: the redaction transform (to check a request against
 # what the prover will do) and the proof verifier.
-fluree-db-redaction = { path = "../fluree-db-redaction", default-features = false, features = ["host-sha", "c-zstd"] }
+fluree-db-redaction = { path = "../../fluree-db-redaction", default-features = false, features = ["host-sha", "c-zstd"] }
 fluree-db-erasure = { path = "../fluree-db-erasure" }
 fluree-db-transact = { path = "../fluree-db-transact", features = ["import"] }
 fluree-db-indexer = { path = "../fluree-db-indexer" }

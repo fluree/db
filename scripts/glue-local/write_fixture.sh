@@ -6,7 +6,7 @@
 set -euo pipefail
 export BUCKET=fluree-glue-it GLUE_DB=glue_it
 source "$(dirname "$0")/env.sh"
-DEST="$(cd "$HARNESS_DIR/../.." && pwd)/fluree-db-api/tests/fixtures/iceberg/glue"
+DEST="$(cd "$HARNESS_DIR/../.." && pwd)/crates/fluree-db-api/tests/fixtures/iceberg/glue"
 rm -rf "$DEST" && mkdir -p "$DEST"
 "$HARNESS_DIR/up.sh" --export-fixture "$DEST"
 "$HARNESS_DIR/down.sh"

@@ -22,7 +22,7 @@ use clap::CommandFactory;
 use fluree_db_cli::cli::Cli;
 
 fn docs_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")
 }
 
 /// Non-hidden top-level subcommands (hidden ones — deprecated shims,

@@ -18,8 +18,9 @@ use fluree_db_memory::MAX_CONTENT_LENGTH;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crate lives one level under the workspace root")
+        .ancestors()
+        .nth(2)
+        .expect("crate lives two levels under the workspace root")
         .to_path_buf()
 }
 

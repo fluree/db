@@ -5,7 +5,7 @@ import pathlib
 import re
 import sys
 
-verify = pathlib.Path(__file__).resolve().parent.parent / "fluree-db-erasure/src/verify.rs"
+verify = pathlib.Path(__file__).resolve().parent.parent / "crates/fluree-db-erasure/src/verify.rs"
 source = verify.read_text()
 start = source.index("REDACT_IMAGE_IDS")
 block = source[start : source.index("];", start)]

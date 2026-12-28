@@ -253,7 +253,7 @@ async fn txn_meta_under_class_grants() {
     // ex:ClassOnly: the class grant alone.
     // ex:OpenPolicy: the class grant plus an untargeted view allow.
     let commit_chain = support::doc_json_after(
-        include_str!("../../docs/security/policy-in-queries.md"),
+        include_str!("../../../docs/security/policy-in-queries.md"),
         "### Commit metadata (`#txn-meta`)",
     );
     assert_eq!(

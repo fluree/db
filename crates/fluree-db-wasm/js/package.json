@@ -6,7 +6,7 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/fluree/db",
-    "directory": "fluree-db-wasm/js"
+    "directory": "crates/fluree-db-wasm/js"
   },
   "type": "module",
   "main": "./dist/index.js",

@@ -20,7 +20,7 @@ RUST_MIN_STACK = "8388608"  # 8 MB
 
 # Oldest macOS the Apple silicon builds run on; rustc and the cc/cmake build
 # scripts of C and C++ dependencies read it (rustc's own default is 11.0).
-# maturin sets its own value over this table, so fluree-db-python/pyproject.toml
+# maturin sets its own value over this table, so crates/fluree-db-python/pyproject.toml
 # carries the same one for the wheel.
 MACOSX_DEPLOYMENT_TARGET = "14.0"
 

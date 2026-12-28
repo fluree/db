@@ -2483,12 +2483,12 @@ mod tests {
         let cases = [
             (
                 "customers_orders",
-                include_str!("../../scripts/glue-local/mappings/customers_orders.ttl"),
+                include_str!("../../../scripts/glue-local/mappings/customers_orders.ttl"),
                 "053f6aa4b39179daa92a30becff49db2ec187adf638384b60d720058d1f0bdcc",
             ),
             (
                 "customers_hinted",
-                include_str!("../../scripts/glue-local/mappings/customers_hinted.ttl"),
+                include_str!("../../../scripts/glue-local/mappings/customers_hinted.ttl"),
                 "27d95e201e53275f886b323f0ed5a0700a3c955b24fd895715c9d9cf54a2672a",
             ),
             (

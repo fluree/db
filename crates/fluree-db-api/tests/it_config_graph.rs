@@ -1885,7 +1885,7 @@ async fn transaction_is_guarded_on_its_result() {
 /// config graph holds none.
 #[cfg(feature = "shacl")]
 fn docs_repair_recipe(ledger_id: &str, which: usize) -> String {
-    let doc = include_str!("../../docs/ledger-config/writing-config.md");
+    let doc = include_str!("../../../docs/ledger-config/writing-config.md");
     let section = doc
         .split_once("## Repairing a config split across graphs")
         .expect("the repair section")

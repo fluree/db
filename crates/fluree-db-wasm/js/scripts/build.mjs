@@ -24,9 +24,9 @@ import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants as zc, gzipSync } from "node:zlib";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const pkgDir = resolve(here, "..");           // fluree-db-wasm/js
-const crateDir = resolve(pkgDir, "..");       // fluree-db-wasm
-const repoRoot = resolve(crateDir, "..");     // workspace root
+const pkgDir = resolve(here, "..");           // crates/fluree-db-wasm/js
+const crateDir = resolve(pkgDir, "..");       // crates/fluree-db-wasm
+const repoRoot = resolve(crateDir, "../..");  // workspace root
 const outDir = join(pkgDir, "pkg");
 const CRATE = "fluree-db-wasm";
 const ARTIFACT = "fluree_db_wasm";

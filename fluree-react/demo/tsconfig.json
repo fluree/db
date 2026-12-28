@@ -14,7 +14,7 @@
     "types": ["vite/client", "node"],
     "paths": {
       "@fluree/react": ["../src/index.ts"],
-      "@fluree/db-wasm": ["../../fluree-db-wasm/js/src/index.ts"]
+      "@fluree/db-wasm": ["../../crates/fluree-db-wasm/js/src/index.ts"]
     }
   },
   "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]

@@ -1004,7 +1004,7 @@ async fn owner_only_edits_doc_example() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
     let policies = support::doc_json_after(
-        include_str!("../../docs/security/policy-in-transactions.md"),
+        include_str!("../../../docs/security/policy-in-transactions.md"),
         "### Owner-only edits",
     );
     let (ledger, ctx) = owner_only_fixture(&fluree, "verbs_owner_only_doc", policies.clone()).await;
@@ -1125,7 +1125,7 @@ async fn create_condition_doc_example() {
     assert_index_defaults();
     let fluree = FlureeBuilder::memory().build_memory();
     let policy = support::doc_json_after(
-        include_str!("../../docs/security/policy-in-transactions.md"),
+        include_str!("../../../docs/security/policy-in-transactions.md"),
         "### Conditions on the subject being created",
     );
     assert_eq!(policy["f:queryState"], json!({"@id": "f:postState"}));

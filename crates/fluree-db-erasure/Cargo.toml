@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-fluree-db-redaction = { path = "../fluree-db-redaction", default-features = false, features = ["host-sha"] }
+fluree-db-redaction = { path = "../../fluree-db-redaction", default-features = false, features = ["host-sha"] }
 # The verifier only: no prover, no guest build, no RISC Zero toolchain.
 risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
 bincode = "1.3"

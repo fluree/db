@@ -26,8 +26,8 @@ import type {
   LiveSubscription,
   Peer,
   connect as wasmConnect,
-} from "../../fluree-db-wasm/js/src/index.js";
-import type { CycleOutcomeEvent, SubscribeRequest } from "../../fluree-db-wasm/js/src/protocol.js";
+} from "../../crates/fluree-db-wasm/js/src/index.js";
+import type { CycleOutcomeEvent, SubscribeRequest } from "../../crates/fluree-db-wasm/js/src/protocol.js";
 import type {
   PeerConnect,
   PeerCycle,

@@ -822,7 +822,7 @@ async fn a_sub_microsecond_datetime_of_a_new_predicate_survives_its_delete_and_u
 /// `upsert.md`'s update that replaces one language of a predicate, read
 /// from the doc: the SPARQL block under "Replacing One Language".
 fn replace_one_language() -> &'static str {
-    const DOC: &str = include_str!("../../docs/transactions/upsert.md");
+    const DOC: &str = include_str!("../../../docs/transactions/upsert.md");
     let section = DOC
         .split_once("### Replacing One Language")
         .expect("upsert.md has the section")

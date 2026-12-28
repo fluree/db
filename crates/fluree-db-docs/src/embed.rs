@@ -1,7 +1,7 @@
 //! Build-time embedding of the `docs/` mdBook, and the policy for what belongs
 //! in it.
 //!
-//! The corpus is included from `../docs` relative to this crate
+//! The corpus is included from `../../docs` relative to this crate
 //! (`CARGO_MANIFEST_DIR`). In release builds the bytes are baked into the
 //! binary — offline, no filesystem dependency, version-exact by construction.
 //!
@@ -27,7 +27,7 @@
 use rust_embed::RustEmbed;
 
 #[derive(RustEmbed)]
-#[folder = "../docs"]
+#[folder = "../../docs"]
 #[include = "*.md"]
 #[exclude = "book/*"]
 // Skip hidden directories (e.g. a `.llms-staging/` scratch tree) so they are
