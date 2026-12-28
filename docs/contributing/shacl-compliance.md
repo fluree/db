@@ -1,21 +1,21 @@
 # W3C SHACL Compliance Testing
 
-The `testsuite-shacl/` crate runs the official [W3C data-shapes test
+The `testsuites/shacl/` crate runs the official [W3C data-shapes test
 suite](https://github.com/w3c/data-shapes) (the `core` and `sparql`
 sections, as separate test fns `shacl_core_w3c_testsuite` /
 `shacl_sparql_w3c_testsuite`) against the SHACL engine, through the same
 `fluree_db_api::validate` core that powers `fluree validate` and the
 `/validate` HTTP endpoint.
 
-The crate is **excluded from the workspace** — `cd testsuite-shacl/` before
+The crate is **excluded from the workspace** — `cd testsuites/shacl/` before
 running any cargo or make commands. The W3C tests are vendored as a git
 submodule; on a fresh clone run:
 
 ```bash
-git submodule update --init testsuite-shacl/data-shapes
+git submodule update --init testsuites/shacl/data-shapes
 ```
 
-## Quick commands (from testsuite-shacl/)
+## Quick commands (from testsuites/shacl/)
 
 | Command | Purpose |
 |---------|---------|

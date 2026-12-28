@@ -1,10 +1,10 @@
-# testsuite-shacl/Makefile
+# testsuites/shacl/Makefile
 #
 # Developer targets for the W3C SHACL compliance test suite (core + sparql sections).
 # Run `make help` to see available targets.
 #
 # NOTE: this crate is excluded from the workspace — run make (or cargo)
-# from inside testsuite-shacl/.
+# from inside testsuites/shacl/.
 
 CARGO := cargo
 REPORT_JSON := report.json

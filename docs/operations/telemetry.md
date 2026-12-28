@@ -204,10 +204,10 @@ are set.
 
 ### Quick Start with Jaeger
 
-The repository includes a self-contained test harness in the `otel/` directory:
+The repository includes a self-contained test harness in the `tools/otel/` directory:
 
 ```bash
-cd otel/
+cd tools/otel/
 make all    # starts Jaeger, builds with --features otel, starts server, runs tests
 make ui     # opens Jaeger UI at http://localhost:16686
 ```
@@ -456,7 +456,7 @@ When tracked queries or transactions are executed (via the `/query` or `/update`
 - [Distributed Tracing Integration](distributed-tracing.md) -- How to correlate your application's traces with Fluree (library and HTTP)
 - [Performance Investigation with Distributed Tracing](../troubleshooting/performance-tracing.md) -- How to use tracing to find bottlenecks, including AWS deployment patterns (ECS, Lambda, X-Ray, Tempo)
 - [Adding Tracing Spans](../contributing/tracing-guide.md) -- How contributors should instrument new code
-- [otel/ README](../../otel/README.md) -- OTEL validation harness reference
+- [tools/otel/ README](../../tools/otel/README.md) -- OTEL validation harness reference
 
 ## Monitoring Integration
 

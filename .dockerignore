@@ -1,7 +1,7 @@
 target/
 .git/
 docs/
-testsuite-sparql/
+testsuites/sparql/
 benchmarks/
-otel/
+tools/otel/
 *.md

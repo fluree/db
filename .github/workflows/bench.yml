@@ -157,13 +157,13 @@ jobs:
       - name: Compare against committed baseline
         run: |
           cargo run -p fluree-bench-support --bin bench-baseline -- \
-            compare --baseline bench-baselines/guardrails-pre.json \
+            compare --baseline tools/bench-baselines/guardrails-pre.json \
             --allow-host-mismatch
 
   bench-capture:
     # On-demand CI-class baseline capture (review item 1c). Captures the cheap
     # subset on ci-cd-large with runner_class=ci-cd-large-8core and uploads the
-    # JSON as an artifact. Committing it to bench-baselines/ is a human follow-up
+    # JSON as an artifact. Committing it to tools/bench-baselines/ is a human follow-up
     # — once a ci-* baseline lands, time and memory comparisons enforce
     # automatically (runner classes match). workflow_dispatch only (not on the
     # nightly schedule) to avoid the extra cost every night.
@@ -210,7 +210,7 @@ jobs:
             echo "::error::capture_samples must be an integer from 1 to 10, got '$samples'"
             exit 1
           fi
-          rm -f bench-baselines/guardrails-pre-ci.json
+          rm -f tools/bench-baselines/guardrails-pre-ci.json
           for pass in $(seq 1 "$samples"); do
             echo "::group::capture pass $pass/$samples"
             rm -rf target/criterion target/fluree-bench-mem target/fluree-bench-meta
@@ -219,7 +219,7 @@ jobs:
                 --bench query_hot_negation_count --bench query_hot_limit_startup
             done
             cargo run -p fluree-bench-support --bin bench-baseline -- \
-              capture --label guardrails-pre-ci --out bench-baselines/guardrails-pre-ci.json \
+              capture --label guardrails-pre-ci --out tools/bench-baselines/guardrails-pre-ci.json \
               --accumulate
             echo "::endgroup::"
           done
@@ -228,7 +228,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: guardrails-pre-ci-baseline
-          path: bench-baselines/guardrails-pre-ci.json
+          path: tools/bench-baselines/guardrails-pre-ci.json
           # Default is `warn`, which lets the job go green having produced no
           # artifact — the exact silent success this job exists to avoid.
           if-no-files-found: error

@@ -10,13 +10,13 @@ publish = false
 [workspace]
 
 [dependencies]
-fluree-graph-json-ld = { path = "../crates/fluree-graph-json-ld" }
-fluree-graph-ir = { path = "../crates/fluree-graph-ir" }
-fluree-graph-turtle = { path = "../crates/fluree-graph-turtle" }
+fluree-graph-json-ld = { path = "../../crates/fluree-graph-json-ld" }
+fluree-graph-ir = { path = "../../crates/fluree-graph-ir" }
+fluree-graph-turtle = { path = "../../crates/fluree-graph-turtle" }
 
 anyhow = "1"
 serde_json = "1"
 
-# Mirrors the root workspace's [profile.dev]; see testsuite-sparql/Cargo.toml.
+# Mirrors the root workspace's [profile.dev]; see testsuites/sparql/Cargo.toml.
 [profile.dev]
 split-debuginfo = "unpacked"

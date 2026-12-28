@@ -195,7 +195,7 @@ To intentionally accept a regression (or tighten a budget), edit
 ## Baselines: capture & compare
 
 Committed performance reference points live in
-[`bench-baselines/`](bench-baselines/README.md) as one JSON file per phase
+[`tools/bench-baselines/`](tools/bench-baselines/README.md) as one JSON file per phase
 reference (`guardrails-pre.json`, …), captured and compared by the
 `bench-baseline` bin. (This supersedes the earlier single `bench-baselines.json`
 scheme — it is now a directory plus a bin.)
@@ -206,13 +206,13 @@ memory and meta sidecars into a git-stamped baseline:
 ```bash
 cargo bench -p fluree-db-api --bench query_overlay_matrix
 cargo run -p fluree-bench-support --bin bench-baseline -- \
-    capture --label guardrails-pre --out bench-baselines/guardrails-pre.json
+    capture --label guardrails-pre --out tools/bench-baselines/guardrails-pre.json
 ```
 
 The baseline records provenance: `git_sha`, `captured_at`, `profile`, `scale`,
 and a `host` block — os, arch, cpu model, physical/logical cores, and,
 load-bearing for the gate, `host.class`. The `"pre"` reference for a phase is
-captured at the branch's **merge-base** (see `bench-baselines/README.md`).
+captured at the branch's **merge-base** (see `tools/bench-baselines/README.md`).
 
 **Compare** — after a change, rerun the benches and compare:
 
@@ -221,7 +221,7 @@ captured at the branch's **merge-base** (see `bench-baselines/README.md`).
 # host_class=local; without it compare refuses (exit 2) rather than compare
 # absolute numbers across machines. Drop it once you have a same-class baseline.
 cargo run -p fluree-bench-support --bin bench-baseline -- \
-    compare --baseline bench-baselines/guardrails-pre.json --allow-host-mismatch \
+    compare --baseline tools/bench-baselines/guardrails-pre.json --allow-host-mismatch \
     [--only <substr>] [--share-drift-pp 5] [--advisory]
 ```
 
@@ -290,7 +290,7 @@ several independent runs instead:
 for i in 1 2 3 4 5; do
   cargo bench -p fluree-db-api --bench query_overlay_matrix
   cargo run -p fluree-bench-support --bin bench-baseline -- \
-      capture --label ci-pre --out bench-baselines/ci-pre.json --accumulate
+      capture --label ci-pre --out tools/bench-baselines/ci-pre.json --accumulate
 done
 ```
 
@@ -357,7 +357,7 @@ Two ways to reach phase 2:
    # 1. Run bench.yml's workflow_dispatch `bench-capture` job with
    #    capture_baseline: true and capture_samples: 5, and download the artifact.
    # 2. REPLACE the committed baseline — do not add it alongside:
-   mv guardrails-pre-ci.json bench-baselines/guardrails-pre.json
+   mv guardrails-pre-ci.json tools/bench-baselines/guardrails-pre.json
    # 3. Drop `--allow-host-mismatch` from bench.yml's compare step.
    ```
 
@@ -424,7 +424,7 @@ crates/fluree-bench-support/        # chassis (helpers, generators, templates, f
 crates/fluree-bench-alloc/          # tracking allocator behind the peak_mem metric
 <crate>/benches/<name>.rs    # one file per bench; criterion harness=false
 regression-budget.json       # per-bench, per-scale budgets at the workspace root
-bench-baselines/             # committed reference points (see its README)
+tools/bench-baselines/             # committed reference points (see its README)
 .github/workflows/ci.yml     # correctness checks (every PR and main push)
 .github/workflows/bench.yml  # smoke + compare (nightly/on demand), optional capture
 target/criterion/            # criterion estimates — what `capture` reads

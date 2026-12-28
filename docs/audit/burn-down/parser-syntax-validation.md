@@ -2,7 +2,7 @@
 
 **Cluster owner deliverable — pre-implementation deep audit.** No source was
 modified. Parent audit: `docs/audit/2026-07-sparql-testsuite-audit.md` (§4.2.3,
-§4.2.4, §4.2.6). Register: `testsuite-sparql/tests/registers/mod.rs`
+§4.2.4, §4.2.6). Register: `testsuites/sparql/tests/registers/mod.rs`
 (`SPARQL10_SYNTAX`, `SPARQL11_SYNTAX_QUERY`, plus the negative-syntax entries in
 `SPARQL11_AGGREGATES` / `SPARQL11_GROUPING`). Baseline rdf-tests submodule
 `efccbc6b8`. Every root cause below was reproduced against the live parser with
@@ -548,7 +548,7 @@ SPARQL-surface-only.
 | V5 | `validate/mod.rs`, `diag/mod.rs` | ~100 |
 | V6 | `validate/mod.rs`, `diag/mod.rs` | ~30 |
 
-Plus register edits (`testsuite-sparql/tests/registers/mod.rs`: remove the
+Plus register edits (`testsuites/sparql/tests/registers/mod.rs`: remove the
 62 entries as they go green, plus the P1 cross-cluster `list-1..4`/`constructlist`
 entries) and parity tests (§4).
 

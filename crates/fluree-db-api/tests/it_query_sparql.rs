@@ -4366,7 +4366,7 @@ async fn sparql_timezone_normalizes_source_offset_to_utc() {
     // the value sat in novelty — after a reindex the identical query returned
     // "PT0S". TIMEZONE now reports UTC on both lanes rather than changing under
     // a background reindex with no write behind it. See it_timezone_accessors
-    // and the register entry in testsuite-sparql/tests/registers/mod.rs.
+    // and the register entry in testsuites/sparql/tests/registers/mod.rs.
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = seed_builtin_fn_data(&fluree, "fn:timezone-pos").await;
 

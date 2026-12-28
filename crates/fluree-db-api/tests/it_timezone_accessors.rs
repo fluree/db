@@ -18,7 +18,7 @@
 //! **This is a deliberate deviation from SPARQL 1.1 §17.4.5.8-9**, which
 //! expects the source offset. The two W3C tests that pin that behaviour
 //! (`functions/tz-01`, `functions/timezone-01`) are registered as not-supported
-//! in `testsuite-sparql/tests/registers/mod.rs`, where the trade-off is
+//! in `testsuites/sparql/tests/registers/mod.rs`, where the trade-off is
 //! written up. Worth knowing: those tests only ever passed because that harness
 //! loads into a fresh in-memory ledger and never reindexes — on an indexed
 //! ledger they already failed 3 of 4 rows apiece.

@@ -2854,7 +2854,7 @@ mem:fact-01m1035wc0tnshq7vzjmdpbypt a mem:Fact ;
     mem:scope mem:repo ;
     mem:artifactRef "crates/fluree-db-shacl/src/compile.rs" ;
     mem:artifactRef "crates/fluree-db-shacl/src/sparql.rs" ;
-    mem:artifactRef "testsuite-shacl/tests/w3c_shacl.rs" ;
+    mem:artifactRef "testsuites/shacl/tests/w3c_shacl.rs" ;
     mem:branch "fix/no-op-apply-head-completion" ;
     mem:createdAt "2026-08-26T22:31:15.584644Z"^^xsd:dateTime .
 
@@ -3145,7 +3145,7 @@ mem:fact-01kz9zn33sjc3rh7r9s2zr825w a mem:Fact ;
     mem:createdAt "2026-08-05T22:10:40.377307Z"^^xsd:dateTime .
 
 mem:constraint-01kjte29y3cp8mae56xy6yfv2n a mem:Constraint ;
-    mem:content "SPARQL↔JSON-LD Parity: both compile to the same IR (crates/fluree-db-query/src/ir.rs) and share the entire execution engine. When adding SPARQL features: (1) shared IR changes already affect JSON-LD — verify JSON-LD tests pass, (2) if expressible in JSON-LD, add parallel tests, (3) execution path missing in JSON-LD lower → track follow-up. SPARQL tests live in it_query_sparql.rs (owned by the grp_query_sparql.rs target); JSON-LD tests in it_query_jsonld{,_basic,_compound}.rs (owned by grp_query.rs). Validate with `cd testsuite-sparql && make test` plus the owning grp targets." ;
+    mem:content "SPARQL↔JSON-LD Parity: both compile to the same IR (crates/fluree-db-query/src/ir.rs) and share the entire execution engine. When adding SPARQL features: (1) shared IR changes already affect JSON-LD — verify JSON-LD tests pass, (2) if expressible in JSON-LD, add parallel tests, (3) execution path missing in JSON-LD lower → track follow-up. SPARQL tests live in it_query_sparql.rs (owned by the grp_query_sparql.rs target); JSON-LD tests in it_query_jsonld{,_basic,_compound}.rs (owned by grp_query.rs). Validate with `cd testsuites/sparql && make test` plus the owning grp targets." ;
     mem:tag "compliance" ;
     mem:tag "constraint" ;
     mem:tag "jsonld" ;
@@ -3210,7 +3210,7 @@ mem:decision-01ksj0awgy3h55453a7p40tw30 a mem:Decision ;
     mem:alternatives "Keep schema exclusion in stage and add a matching filter to import; charge import on a per-flake basis without a per-chunk baseline." .
 
 mem:fact-01kjte0r70p5ppv4cjkfyyedpe a mem:Fact ;
-    mem:content "SPARQL Testsuite critical gotchas:\n- MUST `cd testsuite-sparql/` first — excluded from workspace, `cargo test -p testsuite-sparql` from root FAILS\n- Syntax tests run by default; eval tests need `--include-ignored`\n- Each test runs in subprocess with 5s/10s timeouts — panics show as \"Subprocess error\"\n- W3C data in git submodule `rdf-tests/`; URL→local: strip `https://w3c.github.io/rdf-tests/`, prepend `testsuite-sparql/rdf-tests/`\n- `make investigate` only searches syntax report — use `make investigate-eval` for eval failures\n- Key commands: `make count-eval`, `make test-eval-cat CAT=functions`, `make summary`, `make classify`" ;
+    mem:content "SPARQL Testsuite critical gotchas:\n- MUST `cd testsuites/sparql/` first — excluded from workspace, `cargo test -p testsuite-sparql` from root FAILS\n- Syntax tests run by default; eval tests need `--include-ignored`\n- Each test runs in subprocess with 5s/10s timeouts — panics show as \"Subprocess error\"\n- W3C data in git submodule `rdf-tests/`; URL→local: strip `https://w3c.github.io/rdf-tests/`, prepend `testsuites/sparql/rdf-tests/`\n- `make investigate` only searches syntax report — use `make investigate-eval` for eval failures\n- Key commands: `make count-eval`, `make test-eval-cat CAT=functions`, `make summary`, `make classify`" ;
     mem:tag "commands" ;
     mem:tag "compliance" ;
     mem:tag "gotchas" ;
@@ -3219,9 +3219,9 @@ mem:fact-01kjte0r70p5ppv4cjkfyyedpe a mem:Fact ;
     mem:tag "w3c" ;
     mem:scope mem:repo ;
     mem:artifactRef "Cargo.toml" ;
-    mem:artifactRef "testsuite-sparql/Cargo.toml" ;
-    mem:artifactRef "testsuite-sparql/Makefile" ;
-    mem:artifactRef "testsuite-sparql/tests/w3c_sparql.rs" ;
+    mem:artifactRef "testsuites/sparql/Cargo.toml" ;
+    mem:artifactRef "testsuites/sparql/Makefile" ;
+    mem:artifactRef "testsuites/sparql/tests/w3c_sparql.rs" ;
     mem:branch "main" ;
     mem:createdAt "2026-03-03T18:05:29.696388Z"^^xsd:dateTime .
 
@@ -3802,7 +3802,7 @@ mem:constraint-01kypsdq2jdgvba3ndpce6bb49 a mem:Constraint ;
     mem:scope mem:repo ;
     mem:severity "must" ;
     mem:artifactRef "crates/fluree-db-query/src/annotation_edge_probe.rs" ;
-    mem:artifactRef "testsuite-sparql/tests/registers/mod.rs" ;
+    mem:artifactRef "testsuites/sparql/tests/registers/mod.rs" ;
     mem:branch "perf/cypher-untyped-rel-scan" ;
     mem:createdAt "2026-07-29T11:16:13.010949Z"^^xsd:dateTime .
 

@@ -44,7 +44,7 @@ N-Quads files. As in RDF 1.2, only the annotation syntax asserts the triple;
 The `VERSION "1.2"` / `@version`
 directive and `--ltr` / `--rtl` base-direction language tags are accepted.
 The vendored W3C RDF 1.1 and RDF 1.2 Turtle, N-Triples, N-Quads, TriG and
-RDF/XML suites run in CI (`testsuite-sparql/tests/w3c_rdf.rs`), with known gaps in the
+RDF/XML suites run in CI (`testsuites/sparql/tests/w3c_rdf.rs`), with known gaps in the
 skip register.
 
 Not yet supported:
@@ -105,7 +105,7 @@ Deviations from the JSON-LD 1.1 expansion algorithm:
 - There is no JSON-LD 1.0 processing mode: every document is read as JSON-LD 1.1.
 - The `rdfDirection` option of JSON-LD's conversion to RDF is not offered: a `@direction` is kept in the language tag (see base-direction tags above).
 
-The W3C json-ld-api expand and toRdf suites run in CI. `testsuite-jsonld/tests/registers/mod.rs` lists each test Fluree fails, with its cause: one of the deviations above, or an open issue (see [the JSON-LD compliance suite](../contributing/jsonld-compliance.md)).
+The W3C json-ld-api expand and toRdf suites run in CI. `testsuites/jsonld/tests/registers/mod.rs` lists each test Fluree fails, with its cause: one of the deviations above, or an open issue (see [the JSON-LD compliance suite](../contributing/jsonld-compliance.md)).
 
 **Specification:** https://www.w3.org/TR/json-ld11/
 

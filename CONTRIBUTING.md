@@ -27,9 +27,9 @@ Landing a stack? A child folded into its parent takes its `Fixes #N` with it, si
 ## Gates
 
 CI is the source of truth; see `.github/workflows/ci.yml`. Worth knowing locally: CI runs **two**
-fmt/clippy pairs — one over the workspace, and a second with `working-directory: testsuite-sparql`,
+fmt/clippy pairs — one over the workspace, and a second with `working-directory: testsuites/sparql`,
 which is excluded from the workspace. A root `cargo fmt --all` does not reach it, so if you
-touched `testsuite-sparql/`, format it there separately or CI reddens on a file you never opened.
+touched `testsuites/sparql/`, format it there separately or CI reddens on a file you never opened.
 
 ## Triage labels
 

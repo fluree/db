@@ -17,7 +17,7 @@ Deep tracing is complementary to explain plans, not a replacement. Explain plans
 
 ## Quick Start: Local Investigation
 
-The `otel/` directory at the repository root provides a self-contained Makefile-driven harness for local trace investigation.
+The `tools/otel/` directory at the repository root provides a self-contained Makefile-driven harness for local trace investigation.
 
 ### Prerequisites
 
@@ -28,7 +28,7 @@ The `otel/` directory at the repository root provides a self-contained Makefile-
 ### One-liner setup
 
 ```bash
-cd otel/
+cd tools/otel/
 make all    # starts Jaeger, builds with --features otel, starts server, runs smoke tests
 make ui     # opens Jaeger UI in browser
 ```
@@ -65,13 +65,13 @@ make clean-all   # stops server, stops Jaeger, removes data
 
 ## Writing Custom Scenario Scripts
 
-The `otel/scripts/` directory contains scenario scripts you can use as templates. To investigate a specific performance issue:
+The `tools/otel/scripts/` directory contains scenario scripts you can use as templates. To investigate a specific performance issue:
 
 ### 1. Create a scenario script
 
 ```bash
 #!/usr/bin/env bash
-# otel/scripts/my-investigation.sh
+# tools/otel/scripts/my-investigation.sh
 set -euo pipefail
 
 PORT="${PORT:-8090}"
@@ -107,7 +107,7 @@ echo "=== Done. Check Jaeger for traces. ==="
 ### 2. Run it
 
 ```bash
-cd otel/
+cd tools/otel/
 make up build server          # ensure infrastructure is running
 bash scripts/my-investigation.sh
 make ui                        # inspect traces
@@ -116,7 +116,7 @@ make ui                        # inspect traces
 ### 3. Add a Makefile target (optional)
 
 ```makefile
-# In otel/Makefile
+# In tools/otel/Makefile
 my-investigation: _data/storage
 	bash scripts/my-investigation.sh
 ```
@@ -441,10 +441,10 @@ X-Ray works with OTEL traces exported via the AWS OTEL Collector. Key difference
 
 ## Using the otel/ Harness for Regression Testing
 
-The `otel/` directory is designed for reproducible trace validation. Use it to verify that tracing instrumentation works correctly after code changes:
+The `tools/otel/` directory is designed for reproducible trace validation. Use it to verify that tracing instrumentation works correctly after code changes:
 
 ```bash
-cd otel/
+cd tools/otel/
 
 # Clean slate
 make fresh
@@ -514,4 +514,4 @@ Key fields: `operationName` (span name), `duration` (microseconds), `tags` (span
 - [Telemetry and Logging](../operations/telemetry.md) -- OTEL configuration reference
 - [Adding Tracing Spans](../contributing/tracing-guide.md) -- How to instrument new code paths
 - [Debugging Queries](debugging-queries.md) -- Query-specific debugging (explain plans, etc.)
-- [otel/README.md](../../otel/README.md) -- Full otel/ harness reference
+- [tools/otel/README.md](../../tools/otel/README.md) -- Full tools/otel/ harness reference

@@ -1,4 +1,4 @@
-# testsuite-sparql/Makefile
+# testsuites/sparql/Makefile
 #
 # Developer targets for the W3C SPARQL compliance test suite.
 # Run `make help` to see available targets.

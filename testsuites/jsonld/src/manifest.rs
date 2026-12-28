@@ -71,7 +71,7 @@ pub fn load(file: &str) -> Result<Manifest> {
     let text = std::fs::read_to_string(&path).with_context(|| {
         format!(
             "reading {} (is the json-ld-api submodule checked out? \
-             run `git submodule update --init testsuite-jsonld/json-ld-api`)",
+             run `git submodule update --init testsuites/jsonld/json-ld-api`)",
             path.display()
         )
     })?;

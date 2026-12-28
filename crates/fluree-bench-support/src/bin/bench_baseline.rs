@@ -10,24 +10,24 @@
 //!
 //! # 2. Capture a labeled, git-stamped baseline:
 //! cargo run -p fluree-bench-support --bin bench-baseline -- \
-//!     capture --label phase-1-pre --out bench-baselines/phase-1-pre.json
+//!     capture --label phase-1-pre --out tools/bench-baselines/phase-1-pre.json
 //!
 //! # 2b. ...or accumulate repeat runs into one noise-aware baseline:
 //! for i in 1 2 3 4 5; do
 //!   cargo bench -p fluree-db-api --bench query_overlay_matrix
 //!   cargo run -p fluree-bench-support --bin bench-baseline -- \
-//!       capture --label phase-1-pre --out bench-baselines/phase-1-pre.json --accumulate
+//!       capture --label phase-1-pre --out tools/bench-baselines/phase-1-pre.json --accumulate
 //! done
 //!
 //! # 3. ...make changes, rerun the benches...
 //!
 //! # 4. Compare (exit 1 on a budget breach, 2 on a refusal to compare):
 //! cargo run -p fluree-bench-support --bin bench-baseline -- \
-//!     compare --baseline bench-baselines/phase-1-pre.json
+//!     compare --baseline tools/bench-baselines/phase-1-pre.json
 //!
 //! # PR-scoped subset (only scenarios whose ID contains the filter):
 //! cargo run -p fluree-bench-support --bin bench-baseline -- \
-//!     compare --baseline bench-baselines/phase-1-pre.json --only query_overlay_matrix
+//!     compare --baseline tools/bench-baselines/phase-1-pre.json --only query_overlay_matrix
 //! ```
 //!
 //! Argument parsing is hand-rolled (std only) to keep clap out of every

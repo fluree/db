@@ -3,7 +3,7 @@
 **Cluster owner deliverable — pre-implementation deep audit. No source was
 modified.** Parent audit: `docs/audit/2026-07-sparql-testsuite-audit.md`
 (§4.2.2, §6 — the perf section is binding here). Register:
-`testsuite-sparql/tests/registers/mod.rs` (`SPARQL10_QUERY_EVAL`,
+`testsuites/sparql/tests/registers/mod.rs` (`SPARQL10_QUERY_EVAL`,
 `SPARQL11_FUNCTIONS`, `SPARQL11_CSV_TSV`). Baseline rdf-tests submodule
 `efccbc6b8`. Spec references are to *SPARQL 1.1 Query Language*
 (https://www.w3.org/TR/sparql11-query/) and, for numeric promotion, *XPath 2.0
@@ -501,7 +501,7 @@ arm each) and low-radius. D6 is repo-wide (ingest + storage + serialization).
 Verified by running each; these fail for reasons outside this cluster and should
 move to the named owner so the register reflects the true root cause:
 
-- **Harness — `.rdf` DAWG result-set parser** (`testsuite-sparql/src/result_format.rs`
+- **Harness — `.rdf` DAWG result-set parser** (`testsuites/sparql/src/result_format.rs`
   `parse_rdf_result`): `dawg-sort-3/6/8`. The `.rdf` fixture for `sort-3` has 4
   solutions but the parser returns **1** (it drops solutions containing an
   unbound variable — `sort-3` has an `OPTIONAL` mbox). Fluree's sort output is

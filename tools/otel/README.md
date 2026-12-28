@@ -12,7 +12,7 @@ Validate that OpenTelemetry tracing spans appear correctly in Jaeger. Provides a
 ## Quick Start
 
 ```bash
-cd otel/
+cd tools/otel/
 
 # Full setup: start Jaeger, build binaries, init config, start server, run smoke tests
 make all
@@ -126,7 +126,7 @@ make stress STRESS_PRODUCTS=10000 STRESS_BATCH=200  # Smaller stress test
 ## Directory Layout
 
 ```
-otel/
+tools/otel/
 ├── Makefile                # All targets
 ├── README.md               # This file
 ├── docker-compose.yml      # Jaeger all-in-one

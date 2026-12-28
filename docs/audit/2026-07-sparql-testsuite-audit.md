@@ -2,7 +2,7 @@
 
 **Status:** audit complete; Phases A (harness completeness) and E (CI
 enforcement) are implemented on branch `test/sparql-testsuite-full-coverage`.
-`cargo test` in `testsuite-sparql/` runs all 36 suites green (~15 s wall,
+`cargo test` in `testsuites/sparql/` runs all 36 suites green (~15 s wall,
 parallel): 1,420 tests — 816 passing, 541 registered engine/feature gaps, 63
 registered not-applicable — with the register enforced in both directions in
 CI. Phases B/C/D burn the registers down from here. (Corrected 2026-07-06 by
@@ -45,7 +45,7 @@ Definition of done ("100% green light coverage"):
 ### 2.1 Harness (contract: intact)
 
 ```
-testsuite-sparql/            (excluded from workspace; own Cargo.lock)
+testsuites/sparql/            (excluded from workspace; own Cargo.lock)
 ├── src/manifest.rs          manifest.ttl → Test iterator (uses Fluree's own Turtle parser)
 ├── src/evaluator.rs         test-type IRI → handler dispatch
 ├── src/sparql_handlers.rs   handler registration
