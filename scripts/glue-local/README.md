@@ -11,7 +11,7 @@ It does two jobs:
 
 - `check.sh` grades a `fluree` binary end to end through the CLI (`fluree iceberg map` + `fluree query`).
 - `write_fixture.sh` regenerates the committed fixture behind the CI test
-  `fluree-db-api/tests/it_iceberg_glue_moto.rs`, which replays it into a moto server and runs the
+  `crates/fluree-db-api/tests/it_iceberg_glue_moto.rs`, which replays it into a moto server and runs the
   same checks through the Rust API (see [CI](#ci)).
 
 ## Setup (once)
@@ -51,7 +51,7 @@ to reproduce (no `--mode glue`, and direct mode failing on the missing `version-
 | `mappings/*.ttl` | R2RML mappings, one per check (typed `rr:TriplesMap`, explicit `rr:termType rr:IRI` on template object maps) |
 | `check.sh` | The check matrix, graded against the `baseline` or `target` profile |
 | `selftest.sh` | Proves the mappings and the target counts with any binary, independently of the Glue mode: it writes `version-hint.text` for every table (pointing at the file Glue marks current) and reads them in direct mode |
-| `write_fixture.sh` | Regenerates `fluree-db-api/tests/fixtures/iceberg/glue/` |
+| `write_fixture.sh` | Regenerates `crates/fluree-db-api/tests/fixtures/iceberg/glue/` |
 | `requirements.txt` | Pinned Python dependencies |
 
 ## Seeded tables (Glue database `demo`, bucket `lake`)
@@ -82,7 +82,7 @@ Never change an expected count to make a run pass: `selftest.sh` proves them wit
 
 ## CI
 
-`it_iceberg_glue_moto` replays `fluree-db-api/tests/fixtures/iceberg/glue/` (this harness's tables,
+`it_iceberg_glue_moto` replays `crates/fluree-db-api/tests/fixtures/iceberg/glue/` (this harness's tables,
 in bucket `fluree-glue-it` and Glue database `glue_it`, exported by `write_fixture.sh`) into a moto
 server through the AWS SDK, so CI needs no Python. It runs C3–C8, materialize scans, a time-pinned
 query, `/info`, catalog browse and table preview through the Rust API, and the same reads in

@@ -130,12 +130,12 @@ The protocol lives in the `fluree-db-bolt` crate — a pure, IO-free
 codec and session state machine (PackStream, chunked framing, handshake
 negotiation) with no Fluree dependencies, unit-tested against byte
 fixtures. The TCP listener and execution glue live in
-`fluree-db-server/src/bolt.rs` and reuse the HTTP routes' entry points:
+`crates/fluree-db-server/src/bolt.rs` and reuse the HTTP routes' entry points:
 `query_cypher_with_params` for reads, the consensus submit path for
-autocommit writes, and `fluree-db-api/src/cypher_txn.rs` for explicit
+autocommit writes, and `crates/fluree-db-api/src/cypher_txn.rs` for explicit
 transactions (its module docs describe the commit model in detail).
 Token verification goes through the same
 `verify_data_principal` pipeline as the HTTP bearer extractor.
-End-to-end tests: `fluree-db-server/tests/bolt_integration.rs` and
-`fluree-db-server/tests/bolt_auth_integration.rs`;
-official-driver smoke script: `fluree-db-server/tests/bolt_driver_smoke.py`.
+End-to-end tests: `crates/fluree-db-server/tests/bolt_integration.rs` and
+`crates/fluree-db-server/tests/bolt_auth_integration.rs`;
+official-driver smoke script: `crates/fluree-db-server/tests/bolt_driver_smoke.py`.

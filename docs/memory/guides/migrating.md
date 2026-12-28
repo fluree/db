@@ -43,12 +43,12 @@ fluree memory add --kind decision \
   --text "Use postcard for index encoding" \
   --rationale "no_std compatible, smaller than bincode" \
   --alternatives "bincode, CBOR, MessagePack" \
-  --refs fluree-db-indexer/ \
+  --refs crates/fluree-db-indexer/ \
   --tags indexer,encoding
 
 fluree memory add --kind fact \
   --text "Error pattern defined here" \
-  --refs fluree-db-core/src/error.rs \
+  --refs crates/fluree-db-core/src/error.rs \
   --tags errors
 ```
 

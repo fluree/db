@@ -26,7 +26,7 @@ Before the per-register detail, two register comments are **wrong** and should
 be fixed in the same PR that touches them:
 
 1. **`SPARQL12_VERSION` is not a VERSION-declaration gap.** `VERSION` is already
-   lexed (`fluree-db-sparql/src/lex/token.rs:790` → `KwVersion`) and parsed
+   lexed (`crates/fluree-db-sparql/src/lex/token.rs:790` → `KwVersion`) and parsed
    (`parse/query/mod.rs:240` `parse_version_decl`, "lex-and-accept, ignore the
    value"). Proof: version-03/04/06 — which all carry `VERSION "..."` — **pass
    today**; version-01/02/05 fail. The only difference is the WHERE body:
@@ -88,7 +88,7 @@ path** (queries are parsed once; not import-hot). Clean wave-1 green: all 6.
 | duplicated-values-variable | `SELECT * WHERE { VALUES (?a ?a) { (1 1) } }` | reject (duplicate var in VALUES list) | accepts |
 
 **Root cause.** Two missing checks in the validation pass
-(`fluree-db-sparql/src/validate/mod.rs`, `validate()` → diagnostics). Neither is
+(`crates/fluree-db-sparql/src/validate/mod.rs`, `validate()` → diagnostics). Neither is
 in the grammar; both are semantic constraints.
 
 **Fix.** In `validate_select`: (a) walk `SELECT`-expression aggregates and error
@@ -178,8 +178,8 @@ Root causes, decomposed:
 
 - **Base-direction langtag lexing.** Both lexers stop the langtag at `en`. The
   SPARQL grammar is `'@' [a-zA-Z]+ ('-' [a-zA-Z0-9]+)*`
-  (`fluree-db-sparql/src/lex/lexer.rs:840`, `parse_lang_tag`); the Turtle lexer
-  is identical (`fluree-graph-turtle/src/lex/token.rs`, LangTag). `@en--ltr`:
+  (`crates/fluree-db-sparql/src/lex/lexer.rs:840`, `parse_lang_tag`); the Turtle lexer
+  is identical (`crates/fluree-graph-turtle/src/lex/token.rs`, LangTag). `@en--ltr`:
   after `en`, the loop sees `-`, peeks the next char (`-`), it is not
   alphanumeric → stop. The residual `--ltr` then fails to lex. RDF 1.2 extends
   the production with an optional `'--' [a-zA-Z]+` base-direction suffix; both
@@ -213,7 +213,7 @@ Bucketing the 41 baseline errors: **40 fail while loading the `qt:data` file**
 TriG `GRAPH`). Exactly **one** (`expr-2`) fails at query parse
 (`unexpected character: 'i'` = `isTriple`). The Turtle lexer treats `<<` as the
 start of an IRI `<...>` and never finds the closing `>` — hence "unterminated
-IRI." Confirmed: `fluree-graph-turtle/src/lex/token.rs` has **zero** star tokens
+IRI." Confirmed: `crates/fluree-graph-turtle/src/lex/token.rs` has **zero** star tokens
 (no `<<`, `>>`, `<<(`, `)>>`, `{|`, `|}`, `~`); `fluree-graph-ir::Term`
 (`term.rs:228`) is `Iri | BlankNode | Literal` only.
 
@@ -240,21 +240,21 @@ rows (`<<( )>>`) do not — that is the D3 decision the wave-2 doc owns.
 **Key architectural fact:** Turtle ingest is NOT the JSON-LD path.
 `insert_turtle` (`testsuite-sparql/src/query_handler.rs:149`) calls
 `fluree_graph_turtle::parse(ttl, &mut sink)` — a **streaming sink** that emits
-IR triples to a `FlakeSink`/`ImportSink` (`fluree-db-transact/src/import.rs`).
+IR triples to a `FlakeSink`/`ImportSink` (`crates/fluree-db-transact/src/import.rs`).
 Only the JSON-LD path runs `edge_annotations::lower_edge_annotations`
 (`parse/jsonld.rs:144`). So "feed the same reifier pipeline" does **not** mean
 routing Turtle through `edge_annotations.rs` (that rewrites a `serde_json::Value`
 document; Turtle streams `Term`s). It means **producing byte-identical
 `f:reifies*` flakes**, and there is already one canonical encoder for that:
 
-> `EdgeKey::to_reifies_facts(&self, ann: &Sid, t, op)` — `fluree-db-core/src/edge.rs:139`
+> `EdgeKey::to_reifies_facts(&self, ann: &Sid, t, op)` — `crates/fluree-db-core/src/edge.rs:139`
 > (and `to_reifies_facts_jsonld_compatible` at `:250`, which omits the optional
 > `f:reifiesDatatype` flake exactly as the JSON-LD lowering does).
 
 `edge_annotations.rs` is documented as **mirroring** this builder in JSON. The
 Turtle path should call it **directly**. Recommended structure:
 
-1. **Lexer (`fluree-graph-turtle/src/lex`):** add tokens `TripleStart <<`,
+1. **Lexer (`crates/fluree-graph-turtle/src/lex`):** add tokens `TripleStart <<`,
    `TripleEnd >>`, `TripleTermStart <<(`, `TripleTermEnd )>>`,
    `AnnotationOpen {|`, `AnnotationClose |}`, `Tilde ~`. Mirror the SPARQL
    lexer, which already has all of these (`lexer.rs:878-899, 946`) — so the
@@ -362,7 +362,7 @@ the star PR.
 
 ### 2.6 Why the legacy `<< >>` query path does not cover the eval queries
 
-`fluree-db-sparql/src/lower/rdf_star.rs` handles `<< s p o >> f:t ?t ; f:op ?op`
+`crates/fluree-db-sparql/src/lower/rdf_star.rs` handles `<< s p o >> f:t ?t ; f:op ?op`
 — the **old Fluree metadata form** (extract `f:t`/`f:op` from a quoted-triple
 subject) — and explicitly **rejects** an RDF 1.2 annotation tail on a
 quoted-triple subject (`not_implemented`). The eval queries use `<<:s :p :o>>
@@ -425,7 +425,7 @@ the *reference* implementation and the new SPARQL/Turtle surfaces must match it.
   (text-form concerns with no JSON-LD analog) — record the decision; no JSON-LD
   work. The RDF11 / grouping / expression fixes are IR/engine-level → they fix
   all surfaces implicitly but still need JSON-LD regression tests
-  (`fluree-db-api/tests/it_query*.rs`).
+  (`crates/fluree-db-api/tests/it_query*.rs`).
 
 ---
 
@@ -434,7 +434,7 @@ the *reference* implementation and the new SPARQL/Turtle surfaces must match it.
 **The gap.** Nothing in the stack has room for base direction:
 `fluree-graph-ir::Term::Literal` (`term.rs:236`) has `value` / `datatype` /
 `language: Option<Arc<str>>` — **no direction**; `FlakeMeta.lang`
-(`fluree-db-core/src/flake.rs:34`) and `commit::Value::LangString { value, lang }`
+(`crates/fluree-db-core/src/flake.rs:34`) and `commit::Value::LangString { value, lang }`
 (`commit.rs:94`) likewise; JSON-LD has none. RDF 1.2 needs `ltr`/`rtl` on a
 language-tagged string and the `rdf:dirLangString` datatype.
 

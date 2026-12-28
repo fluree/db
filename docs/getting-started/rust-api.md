@@ -2606,7 +2606,7 @@ let query = json!({
 
 ## Examples
 
-See complete examples in `fluree-db-api/examples/`:
+See complete examples in `crates/fluree-db-api/examples/`:
 
 - `benchmark_aj_query_1.rs` - Basic query patterns
 - `benchmark_aj_query_2.rs` - Complex queries

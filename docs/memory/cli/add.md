@@ -44,12 +44,12 @@ fluree memory add --kind decision \
   --text "Use postcard for compact index encoding" \
   --rationale "no_std compatible, smaller output than bincode" \
   --alternatives "bincode, CBOR, MessagePack" \
-  --refs fluree-db-indexer/
+  --refs crates/fluree-db-indexer/
 
 # A fact pointing to a file (use --refs for artifact pointers)
 fluree memory add --kind fact \
   --text "Error pattern defined here" \
-  --refs fluree-db-core/src/error.rs \
+  --refs crates/fluree-db-core/src/error.rs \
   --tags errors
 
 # A personal convention, user-scoped

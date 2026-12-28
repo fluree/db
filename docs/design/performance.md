@@ -137,7 +137,7 @@ See [Index format](index-format.md) for the wire format. The properties relevant
 to performance are:
 
 **Four covering permutations:** `SPOT`, `PSOT`, `POST`, and `OPST`
-([`fluree-db-core/src/comparator.rs`](../../fluree-db-core/src/comparator.rs)).
+([`crates/fluree-db-core/src/comparator.rs`](../../crates/fluree-db-core/src/comparator.rs)).
 Every triple pattern shape except one resolves to a contiguous range scan on one
 of them (see [Limits](#limits-and-deliberate-trade-offs)). The pooled tree that
 small named graphs share keeps the same four with the graph compared last
@@ -216,7 +216,7 @@ identifies its content, cached blobs never need invalidation.
 
 `BinaryCursor` yields `ColumnBatch` values, which are leaflet-at-a-time columnar
 batches. A `ColumnProjection` / `ColumnSet`
-([`column_types.rs`](../../fluree-db-binary-index/src/read/column_types.rs))
+([`column_types.rs`](../../crates/fluree-db-binary-index/src/read/column_types.rs))
 declares which columns the consumer needs, and unrequested columns are not
 decoded.
 
@@ -251,7 +251,7 @@ graph's arenas.
 
 **Caching.** Decoded leaflet regions and dictionary leaves share one
 frequency-aware memory budget
-([`LeafletCache`](../../fluree-db-binary-index/src/read/leaflet_cache.rs)), keyed
+([`LeafletCache`](../../crates/fluree-db-binary-index/src/read/leaflet_cache.rs)), keyed
 by content-addressed leaf identity and leaflet index. Entries hold base columns
 only; overlay merging and time-travel replay run after the cache, so one entry
 serves every `t` and overlay. On encrypted storage, part of the budget is first
@@ -264,13 +264,13 @@ stays one pool), so cache hits on different cores do not contend on one shared
 structure. Each shard enforces its share at its own housekeeping pass, so between
 passes a burst of inserts can run the pool over budget by more as the shard count
 grows. Remote blobs are fetched through a single-flight disk cache
-([`disk_cache.rs`](../../fluree-db-core/src/disk_cache.rs)), so concurrent
+([`disk_cache.rs`](../../crates/fluree-db-core/src/disk_cache.rs)), so concurrent
 requests for the same blob share one fetch.
 
 **Caches of derived data.** A process cache of anything derived from ledger
 state (a query result, materialized reasoning, a GraphQL schema, class
 memberships, the planner's statistics view) keys on a
-[`ReadState`](../../fluree-db-core/src/read_state.rs) and adds only what is its
+[`ReadState`](../../crates/fluree-db-core/src/read_state.rs) and adds only what is its
 own, such as the query text or a rule set. A `ReadState` names one graph of a
 ledger in one index, through one overlay, as of one `t`. The index root is part
 of it because `t`, the index `t` and the overlay's content version do not tell a
@@ -284,9 +284,9 @@ built.
 ## Layer 3: The planner
 
 The entry point is `reorder_patterns_with_seed` in
-[`planner.rs`](../../fluree-db-query/src/planner.rs) (`reorder_patterns` wraps
+[`planner.rs`](../../crates/fluree-db-query/src/planner.rs) (`reorder_patterns` wraps
 it), called from `build_where_operators_seeded_with_needed` in
-[`execute/where_plan.rs`](../../fluree-db-query/src/execute/where_plan.rs).
+[`execute/where_plan.rs`](../../crates/fluree-db-query/src/execute/where_plan.rs).
 
 ### Placement algorithm
 
@@ -383,7 +383,7 @@ condition. All but the VALUES star seeds run before the patterns are reordered:
   duplicates, `UNDEF`, and multi-column correlations keep their meaning. The
   thresholds are defined in `where_plan.rs`.
 - **Algebraic aggregate rewrites.**
-  [`aggregate_complement_fold`](../../fluree-db-query/src/aggregate_complement_fold.rs)
+  [`aggregate_complement_fold`](../../crates/fluree-db-query/src/aggregate_complement_fold.rs)
   relies on `SUM` and `COUNT` distributing over set difference. An average over
   entities that lack a key, written as a universe filtered by
   `FILTER NOT EXISTS`, is computed as a universe total minus a per-key positive
@@ -426,7 +426,7 @@ In the pooled tree only the subject lane batches, and only where the indexed row
 are the whole answer; other shapes bind row by row.
 The planner selects a specialized operator when the shape warrants it.
 
-**`HashJoinOperator`** ([`hash_join.rs`](../../fluree-db-query/src/hash_join.rs))
+**`HashJoinOperator`** ([`hash_join.rs`](../../crates/fluree-db-query/src/hash_join.rs))
 addresses object-to-subject joins between a small selective side and a large
 predicate scan. Driving from the selective side turns the large pattern into a
 right scan with a bound object. The nested-loop join answers that from the
@@ -580,43 +580,43 @@ counts and the UNION-star count, are their own operators with the same fallback
 contract. Most decline on a cheap precondition check; a few, such as the
 POST-order `LIMIT` scan, decline only after a bounded amount of work.
 Decisions are emitted as structured tracing events
-([`fast_path_outcome.rs`](../../fluree-db-query/src/fast_path_outcome.rs)), so
+([`fast_path_outcome.rs`](../../crates/fluree-db-query/src/fast_path_outcome.rs)), so
 planned and executed paths can be compared without a lock on the hot path.
 
 ### Directory-only aggregates: `O(leaflets)`, not `O(rows)`
 
 | Operator | Shape | Mechanism |
 |---|---|---|
-| [`fast_min_max_string`](../../fluree-db-query/src/fast_min_max_string.rs) | `MIN(?o)` / `MAX(?o)` | POST leaflet boundary keys are the extremes when the leaflet is `o_type`-homogeneous; only leaflets spanning an `o_type` boundary are column-scanned |
-| [`fast_group_count_firsts`](../../fluree-db-query/src/fast_group_count_firsts.rs) | `GROUP BY ?o COUNT(?s) ORDER BY DESC LIMIT k`, and `COUNT` of `?s <p> <o>` | Uncompressed per-leaflet FIRST headers: `FIRST(i)==FIRST(i+1)` shows the leaflet is one `(p,o)` group, which is counted without decoding. A leaflet whose directory records one `o_type` skips the `OType` column |
-| [`fast_whole_graph_agg`](../../fluree-db-query/src/fast_whole_graph_agg.rs) | Cypher `MATCH (n) RETURN count(n), count(n.age), …` | Replaces the whole-graph distinct-subject scan with directory reads: `count(*) = N + count(P) − subj(P)`, each term computed from the directory |
+| [`fast_min_max_string`](../../crates/fluree-db-query/src/fast_min_max_string.rs) | `MIN(?o)` / `MAX(?o)` | POST leaflet boundary keys are the extremes when the leaflet is `o_type`-homogeneous; only leaflets spanning an `o_type` boundary are column-scanned |
+| [`fast_group_count_firsts`](../../crates/fluree-db-query/src/fast_group_count_firsts.rs) | `GROUP BY ?o COUNT(?s) ORDER BY DESC LIMIT k`, and `COUNT` of `?s <p> <o>` | Uncompressed per-leaflet FIRST headers: `FIRST(i)==FIRST(i+1)` shows the leaflet is one `(p,o)` group, which is counted without decoding. A leaflet whose directory records one `o_type` skips the `OType` column |
+| [`fast_whole_graph_agg`](../../crates/fluree-db-query/src/fast_whole_graph_agg.rs) | Cypher `MATCH (n) RETURN count(n), count(n.age), …` | Replaces the whole-graph distinct-subject scan with directory reads: `count(*) = N + count(P) − subj(P)`, each term computed from the directory |
 
 ### Order-exploiting scans
 
 | Operator | Shape | Mechanism |
 |---|---|---|
-| [`fast_post_order_limit`](../../fluree-db-query/src/fast_post_order_limit.rs) | `ORDER BY DESC(?o) LIMIT k`, optionally with `?s a <Class>` | POST is ordered `(p_id, o_type, o_key, o_i, s_id)`, so for an order-preserving `o_type` the end of the predicate range holds the top-k. Leaves are read backward, only surviving rows are decoded, and reading stops at `OFFSET+LIMIT`. Separate base and overlay-merging variants |
-| [`fast_string_fold`](../../fluree-db-query/src/fast_string_fold.rs) | `COUNT(*)` with `REGEX`/`CONTAINS`; `SUM(STRLEN(?o))` and variants | POST places equal strings adjacently, so the function is evaluated once per distinct value (`O(distinct)` rather than `O(rows)`), reading the dictionary in ascending ID order |
-| [`fast_string_prefix_count_all`](../../fluree-db-query/src/fast_string_prefix_count_all.rs) | `COUNT(*)` with `REGEX(?o,"^pfx")` / `STRSTARTS` | Where string IDs are in lexical order (a bulk-imported index, until it is first reindexed), a prefix maps to contiguous dictionary ID ranges: POST leaflets wholly inside them are counted from their directories, and only boundary leaflets and leaflets novelty touches are decoded, novelty reconciled by full fact identity. Elsewhere it declines |
-| [`fast_star_const_order_topk`](../../fluree-db-query/src/fast_star_const_order_topk.rs) | Constant-object star + numeric filter + label `ORDER BY … LIMIT` | Intersects the POST subject lists of each constant constraint, merging novelty into each read, applies the numeric filter to those subjects only, and fetches labels for the remaining rows |
+| [`fast_post_order_limit`](../../crates/fluree-db-query/src/fast_post_order_limit.rs) | `ORDER BY DESC(?o) LIMIT k`, optionally with `?s a <Class>` | POST is ordered `(p_id, o_type, o_key, o_i, s_id)`, so for an order-preserving `o_type` the end of the predicate range holds the top-k. Leaves are read backward, only surviving rows are decoded, and reading stops at `OFFSET+LIMIT`. Separate base and overlay-merging variants |
+| [`fast_string_fold`](../../crates/fluree-db-query/src/fast_string_fold.rs) | `COUNT(*)` with `REGEX`/`CONTAINS`; `SUM(STRLEN(?o))` and variants | POST places equal strings adjacently, so the function is evaluated once per distinct value (`O(distinct)` rather than `O(rows)`), reading the dictionary in ascending ID order |
+| [`fast_string_prefix_count_all`](../../crates/fluree-db-query/src/fast_string_prefix_count_all.rs) | `COUNT(*)` with `REGEX(?o,"^pfx")` / `STRSTARTS` | Where string IDs are in lexical order (a bulk-imported index, until it is first reindexed), a prefix maps to contiguous dictionary ID ranges: POST leaflets wholly inside them are counted from their directories, and only boundary leaflets and leaflets novelty touches are decoded, novelty reconciled by full fact identity. Elsewhere it declines |
+| [`fast_star_const_order_topk`](../../crates/fluree-db-query/src/fast_star_const_order_topk.rs) | Constant-object star + numeric filter + label `ORDER BY … LIMIT` | Intersects the POST subject lists of each constant constraint, merging novelty into each read, applies the numeric filter to those subjects only, and fetches labels for the remaining rows |
 
 ### Fused aggregates
 
 | Operator | Shape | Mechanism |
 |---|---|---|
-| [`fast_count`](../../fluree-db-query/src/fast_count.rs) | `COUNT` family | Consolidated count lanes |
-| [`fast_predicate_scalar_agg`](../../fluree-db-query/src/fast_predicate_scalar_agg.rs) | `SUM` / `AVG` / `COUNT(DISTINCT ?o)` | Folded from encoded `(o_type, o_key)` without materializing per-row bindings |
-| [`fast_exists_join_count_distinct_object`](../../fluree-db-query/src/fast_exists_join_count_distinct_object.rs) | `COUNT(DISTINCT ?o)` with an existence-only same-subject join | Builds a subject set from PSOT (SId column only) and streams sorted `(o_key, s_id)` from POST; no values are decoded |
-| [`fast_union_star_count_all`](../../fluree-db-query/src/fast_union_star_count_all.rs) | `COUNT(*)` over a UNION of triples with same-subject star constraints | Computed from per-subject multiplicity streams without materializing the union |
-| [`fast_sum_strlen_group_concat`](../../fluree-db-query/src/fast_sum_strlen_group_concat.rs) | `SUM(STRLEN(GROUP_CONCAT(…)))` | Reduces algebraically to `Σ strlen(o) + (N_rows − N_subjects)·strlen(sep)`, so group strings are not built |
-| [`fast_path_plus_count_all`](../../fluree-db-query/src/fast_path_plus_count_all.rs) | `COUNT(*)` over `+` property paths with a fixed endpoint | Builds adjacency once and counts reachable nodes without repeated range scans |
-| [`fast_label_regex_type`](../../fluree-db-query/src/fast_label_regex_type.rs) | Label scan + regex + `rdf:type` check | Scans the smaller label predicate and checks type only for regex matches, instead of a per-subject lookup for every member of a large class |
-| [`fast_vector_topk`](../../fluree-db-query/src/fast_vector_topk.rs) | Vector similarity `ORDER BY DESC(score) LIMIT k` | Scores the packed f32 arena directly with the same SIMD kernel as the general evaluation path, so results are bit-identical; parallelized across subject-range partitions |
+| [`fast_count`](../../crates/fluree-db-query/src/fast_count.rs) | `COUNT` family | Consolidated count lanes |
+| [`fast_predicate_scalar_agg`](../../crates/fluree-db-query/src/fast_predicate_scalar_agg.rs) | `SUM` / `AVG` / `COUNT(DISTINCT ?o)` | Folded from encoded `(o_type, o_key)` without materializing per-row bindings |
+| [`fast_exists_join_count_distinct_object`](../../crates/fluree-db-query/src/fast_exists_join_count_distinct_object.rs) | `COUNT(DISTINCT ?o)` with an existence-only same-subject join | Builds a subject set from PSOT (SId column only) and streams sorted `(o_key, s_id)` from POST; no values are decoded |
+| [`fast_union_star_count_all`](../../crates/fluree-db-query/src/fast_union_star_count_all.rs) | `COUNT(*)` over a UNION of triples with same-subject star constraints | Computed from per-subject multiplicity streams without materializing the union |
+| [`fast_sum_strlen_group_concat`](../../crates/fluree-db-query/src/fast_sum_strlen_group_concat.rs) | `SUM(STRLEN(GROUP_CONCAT(…)))` | Reduces algebraically to `Σ strlen(o) + (N_rows − N_subjects)·strlen(sep)`, so group strings are not built |
+| [`fast_path_plus_count_all`](../../crates/fluree-db-query/src/fast_path_plus_count_all.rs) | `COUNT(*)` over `+` property paths with a fixed endpoint | Builds adjacency once and counts reachable nodes without repeated range scans |
+| [`fast_label_regex_type`](../../crates/fluree-db-query/src/fast_label_regex_type.rs) | Label scan + regex + `rdf:type` check | Scans the smaller label predicate and checks type only for regex matches, instead of a per-subject lookup for every member of a large class |
+| [`fast_vector_topk`](../../crates/fluree-db-query/src/fast_vector_topk.rs) | Vector similarity `ORDER BY DESC(score) LIMIT k` | Scores the packed f32 arena directly with the same SIMD kernel as the general evaluation path, so results are bit-identical; parallelized across subject-range partitions |
 
 ### The count planner
 
-[`count_plan.rs`](../../fluree-db-query/src/count_plan.rs) and
-[`count_plan_exec.rs`](../../fluree-db-query/src/count_plan_exec.rs) generalize
+[`count_plan.rs`](../../crates/fluree-db-query/src/count_plan.rs) and
+[`count_plan_exec.rs`](../../crates/fluree-db-query/src/count_plan_exec.rs) generalize
 the per-shape `detect_*`/`fast_*` pairs into a single planner that analyzes the
 WHERE join graph and composes a count-only plan. Its IR gives each **output
 kind** (scalar, stream, key set) its own type, so a stream cannot be used where a
@@ -628,7 +628,7 @@ per-shape detectors.
 
 ## Layer 6: Graph traversal
 
-[`frontier.rs`](../../fluree-db-query/src/frontier.rs) provides the shared
+[`frontier.rs`](../../crates/fluree-db-query/src/frontier.rs) provides the shared
 raw-ID expansion path used by property paths and shortest path.
 
 Expanding a BFS level node by node costs one index descent, a full `Flake`
@@ -646,7 +646,7 @@ both. Only those nodes, plus subjects that exist only in novelty, use the slower
 overlay content version and store instance ID. If the overlay cannot be
 summarized, the raw-ID path is not used for that query.
 
-[`shortest_path.rs`](../../fluree-db-query/src/shortest_path.rs) runs
+[`shortest_path.rs`](../../crates/fluree-db-query/src/shortest_path.rs) runs
 **bidirectional** BFS for `shortestPath`, alternating between two frontiers and
 expanding the smaller one. This explores `O(b^(d/2))` nodes instead of `O(b^d)`,
 which is significant on high-fanout graphs such as social networks.
@@ -659,7 +659,7 @@ Parallelism is used where the work is large enough to benefit from it.
 the number of logical cores) is used through `parallel_map_pooled`, which
 preserves order so that results are deterministic. It is used by:
 
-- partitioned base scans in fast-path folds ([`fast_path_common.rs`](../../fluree-db-query/src/fast_path_common.rs))
+- partitioned base scans in fast-path folds ([`fast_path_common.rs`](../../crates/fluree-db-query/src/fast_path_common.rs))
 - the count planner's range partitions (`count_plan_exec.rs`)
 - vector top-k subject-range partitions (`fast_vector_topk.rs`)
 - cyclic BGP edge loading (`cyclic_bgp.rs`)
@@ -670,7 +670,7 @@ parallel aggregate is bit-identical to its serial equivalent.
 
 **Write and index side.** Dictionary building, the per-order index builds, and
 incremental branch merges are parallelized
-([`fluree-db-indexer`](../../fluree-db-indexer/)). Bulk import exceeds 2 M
+([`fluree-db-indexer`](../../crates/fluree-db-indexer/)). Bulk import exceeds 2 M
 facts per second.
 
 **Not parallelized:** the general operator tree. A query that does not use a
@@ -737,7 +737,7 @@ Concurrent queries use all cores.
 
 **`DistinctOperator` does not spill to disk.** It holds an unbounded in-memory
 hash set of distinct rows
-([`distinct.rs`](../../fluree-db-query/src/distinct.rs)), so a query that produces
+([`distinct.rs`](../../crates/fluree-db-query/src/distinct.rs)), so a query that produces
 a very large distinct set is bounded by available memory. This is one reason
 automatic distinct injection (Layer 4) is gated: it trades memory for speed only
 where correctness permits, and loosening the gate could make an aggregate query
@@ -806,18 +806,18 @@ The materials needed to reproduce these results are in
 
 | Concern | Crate / file |
 |---|---|
-| Index permutations, comparators | [`fluree-db-core/src/comparator.rs`](../../fluree-db-core/src/comparator.rs) |
-| Binary wire formats, cursors, decode, leaflet cache | [`fluree-db-binary-index`](../../fluree-db-binary-index/) |
-| Planner, estimation, reordering | [`fluree-db-query/src/planner.rs`](../../fluree-db-query/src/planner.rs) |
-| WHERE planning, operator tree build | [`fluree-db-query/src/execute/where_plan.rs`](../../fluree-db-query/src/execute/where_plan.rs) |
+| Index permutations, comparators | [`crates/fluree-db-core/src/comparator.rs`](../../crates/fluree-db-core/src/comparator.rs) |
+| Binary wire formats, cursors, decode, leaflet cache | [`fluree-db-binary-index`](../../crates/fluree-db-binary-index/) |
+| Planner, estimation, reordering | [`crates/fluree-db-query/src/planner.rs`](../../crates/fluree-db-query/src/planner.rs) |
+| WHERE planning, operator tree build | [`crates/fluree-db-query/src/execute/where_plan.rs`](../../crates/fluree-db-query/src/execute/where_plan.rs) |
 | Join operators | `join.rs`, `hash_join.rs`, `property_join.rs`, `semijoin.rs`, `cyclic_bgp.rs` |
 | Aggregate rewrites | `aggregate_complement_fold.rs` |
-| Fast paths | `fluree-db-query/src/fast_*.rs` |
+| Fast paths | `crates/fluree-db-query/src/fast_*.rs` |
 | Count planner | `count_plan.rs`, `count_plan_exec.rs` |
 | Traversal | `frontier.rs`, `property_path.rs`, `shortest_path.rs` |
-| Background indexing | [`fluree-db-indexer`](../../fluree-db-indexer/) |
-| Novelty overlay | [`fluree-db-novelty`](../../fluree-db-novelty/) |
-| Operator timing probe | [`fluree-db-api/examples/query_operator_probe.rs`](../../fluree-db-api/examples/query_operator_probe.rs) |
+| Background indexing | [`fluree-db-indexer`](../../crates/fluree-db-indexer/) |
+| Novelty overlay | [`fluree-db-novelty`](../../crates/fluree-db-novelty/) |
+| Operator timing probe | [`crates/fluree-db-api/examples/query_operator_probe.rs`](../../crates/fluree-db-api/examples/query_operator_probe.rs) |
 
 ## Related documentation
 

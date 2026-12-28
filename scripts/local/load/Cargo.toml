@@ -33,7 +33,7 @@ ulid = "1"
 # sample set in memory).
 hdrhistogram = "7"
 
-# Rendezvous-hash mirror of `fluree-db-consensus/src/raft/ownership.rs`
+# Rendezvous-hash mirror of `crates/fluree-db-consensus/src/raft/ownership.rs`
 # so the harness can compute who owns each (ledger, branch) locally,
 # without any cluster RPC.
 xxhash-rust = { version = "0.8", features = ["xxh64"] }

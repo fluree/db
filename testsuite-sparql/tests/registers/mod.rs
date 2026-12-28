@@ -123,7 +123,7 @@ pub const SPARQL11_FUNCTIONS: &[&str] = &[
     // item — see rule 2 of "Managing the Skip List".
     //
     // Every temporal value is canonicalized the moment it is parsed
-    // (fluree-db-core/src/temporal.rs): an xsd:dateTime becomes a UTC instant
+    // (crates/fluree-db-core/src/temporal.rs): an xsd:dateTime becomes a UTC instant
     // (the offset is applied) and an xsd:date/xsd:time drops its designator
     // (the offset is discarded, not applied). The source offset is retained
     // nowhere — not in novelty, not in the commit log, not in the index. So
@@ -155,8 +155,8 @@ pub const SPARQL11_FUNCTIONS: &[&str] = &[
     //       https://www.w3.org/TR/sparql11-query/#func-timezone (§17.4.5.8)
     //       https://www.w3.org/TR/sparql11-query/#func-tz       (§17.4.5.9)
     // Behaviour + rationale: docs/reference/compatibility.md
-    // Cross-lane pin: fluree-db-api/tests/it_timezone_accessors.rs,
-    //                 fluree-db-api/tests/it_temporal_lane_stability.rs
+    // Cross-lane pin: crates/fluree-db-api/tests/it_timezone_accessors.rs,
+    //                 crates/fluree-db-api/tests/it_temporal_lane_stability.rs
     // NEEDS: second reviewer per "Managing the Skip List" rule 4.
     "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#hours",
     "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/functions/manifest#timezone",
@@ -469,7 +469,7 @@ pub const SPARQL11_PROTOCOL: &[&str] = &[
 ];
 
 // Requires a running SPARQL server to introspect (audit §4.4). The server
-// serves the description; `fluree-db-server/tests/sparql_service_description.rs`
+// serves the description; `crates/fluree-db-server/tests/sparql_service_description.rs`
 // covers what these check (RDF returned, a matching `sd:endpoint`).
 pub const SPARQL11_SERVICE_DESCRIPTION: &[&str] = &[
     "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/service-description/manifest#conforms-to-schema",

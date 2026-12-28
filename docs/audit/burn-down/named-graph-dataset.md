@@ -15,8 +15,8 @@ binary driven by a hand-written `TestDescriptor`. Baseline: branch
 2026-07-06.
 
 Key code: the whole `GRAPH` cluster lives in one operator,
-`fluree-db-query/src/graph.rs` (`GraphOperator`); the dataset rejection is one
-guard, `fluree-db-api/src/view/query.rs:556` (`validate_sparql_for_view`).
+`crates/fluree-db-query/src/graph.rs` (`GraphOperator`); the dataset rejection is one
+guard, `crates/fluree-db-api/src/view/query.rs:556` (`validate_sparql_for_view`).
 
 ---
 
@@ -26,7 +26,7 @@ Finding (a) — "`GRAPH ?g` binds `?g` for default-graph triples too, and binds 
 as a plain string literal of the ledger alias" — is **two independent defects**
 in `GraphOperator`, plus a **third** that the audit did not name (the
 graph-variable join) and a **fourth/fifth** that surface only on the two
-SPARQL 1.1 tests. All are in `fluree-db-query/src/graph.rs`.
+SPARQL 1.1 tests. All are in `crates/fluree-db-query/src/graph.rs`.
 
 ### BUG-1 — `?g` is materialized as an `xsd:string` literal, not an IRI
 
@@ -46,7 +46,7 @@ if bind_graph_var == Some(*var) {
 ```
 
 This is **materialization-time**, not a formatter problem. `Binding::Lit{String}`
-renders as `{"type":"literal",…}` (`fluree-db-api/src/format/sparql.rs:333`),
+renders as `{"type":"literal",…}` (`crates/fluree-db-api/src/format/sparql.rs:333`),
 whereas `Binding::Iri` renders as `{"type":"uri",…}` (sparql.rs:332, 497). The
 harness therefore sees `Literal{value:"…data-g1.ttl"}` where the W3C `.ttl`
 result declares `Iri(…data-g1.ttl)` (dawg-graph-03 diff). The value string is
@@ -81,7 +81,7 @@ every "extra rows / `g: Literal{"w3c:test"}`" failure.
 accident. It was added by issue #1279 ("resolve ledger named graphs in single-db
 GRAPH patterns"). Two existing tests assert it:
 
-- `fluree-db-api/tests/it_query_dataset.rs:1591`
+- `crates/fluree-db-api/tests/it_query_dataset.rs:1591`
   `sparql_single_db_graph_variable_unbound` — asserts `GRAPH ?g` binds `?g` to
   the alias `"people:main"` (and, incidentally, as a JSON string, encoding
   BUG-1 too).
@@ -201,7 +201,7 @@ delicate semantics:
 
 ### How multi-ledger datasets work today (for reference)
 
-`query_connection_sparql` (`fluree-db-api/src/query/connection.rs:688`) →
+`query_connection_sparql` (`crates/fluree-db-api/src/query/connection.rs:688`) →
 `extract_sparql_dataset_spec` (query/helpers.rs:388) → `DatasetSpec`
 (dataset.rs:91). Each `FROM`/`FROM NAMED` IRI is run through
 `parse_ledger_id_time_travel` (dataset.rs:881) and **treated as a ledger
@@ -216,7 +216,7 @@ resolved as a **separate ledger**. There is no resolver from a `FROM NAMED` IRI
 to a `g_id` **inside** the current ledger.
 
 The within-ledger registry that Option A needs already exists end-to-end:
-`GraphRegistry` (`fluree-db-core/src/graph_registry.rs`), `FIRST_USER_GRAPH_ID=3`
+`GraphRegistry` (`crates/fluree-db-core/src/graph_registry.rs`), `FIRST_USER_GRAPH_ID=3`
 (graph_registry.rs:41), `graph_id_for_iri`/`iter_entries` (graph_registry.rs:315,
 327), surfaced as `ExecutionContext::single_db_user_graph_id` /
 `single_db_user_graph_iris` (context.rs:946, 960). Issue #1279 wired it for the
@@ -350,7 +350,7 @@ existing `dataset_query.rs` execution path.
 
 None of these touch `BinaryScanOperator`, the join inner loop, or filter
 evaluation. **Bench guards:** `query_hot_bsbm` and `query_hot_bsbm_bi`
-(`fluree-db-api/benches/`) use BSBM data with **no named graphs and no `GRAPH`/
+(`crates/fluree-db-api/benches/`) use BSBM data with **no named graphs and no `GRAPH`/
 `FROM`**, so `GraphOperator` and dataset construction are never instantiated on
 those paths — the fixes are off the guarded hot path by construction. Still run
 both per PR (per §6 of the audit) to confirm the shared `context.rs` helpers
@@ -375,7 +375,7 @@ so Cypher is **out of scope for this burn-down** and is not analyzed here.
   :1070). Therefore **BUG-1/2/3/5 are IR/engine-level fixes** (parity class 1):
   one change fixes both surfaces, but the W3C submodule only guards SPARQL, so
   each PR **must add FQL regression tests**. Author in
-  `fluree-db-api/tests/it_query_dataset.rs` (alongside the existing FQL graph
+  `crates/fluree-db-api/tests/it_query_dataset.rs` (alongside the existing FQL graph
   tests):
   1. `["graph","?g",{…}]` over a ledger with a user named graph → `?g` comes
      back as an **IRI** term (`@id`), and the ledger's default graph is **not**
@@ -397,12 +397,12 @@ JSON-LD regression test authored.
 
 ### Blast radius
 
-- `fluree-db-query/src/graph.rs` (`GraphOperator`) — BUG-1/2/3/5. Shared by
+- `crates/fluree-db-query/src/graph.rs` (`GraphOperator`) — BUG-1/2/3/5. Shared by
   SPARQL + FQL graph patterns. Existing behavior is pinned by
   `it_query_dataset.rs:1526-1765`; **two tests must be updated** (1591, 1752) —
   they encode the extension being removed.
 - Projection / SPARQL-JSON writer — BUG-4. Shared by all queries; keep surgical.
-- `fluree-db-api/src/view/query.rs` (`validate_sparql_for_view` + a new
+- `crates/fluree-db-api/src/view/query.rs` (`validate_sparql_for_view` + a new
   within-ledger dataset build) and `testsuite-sparql/src/query_handler.rs`
   (pre-load FROM-referenced files) — dataset (Option A).
 

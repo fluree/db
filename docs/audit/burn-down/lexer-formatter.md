@@ -17,7 +17,7 @@ rdf-tests submodule `efccbc6b8`.
 
 ### 1a. Turtle lexer — blank-node label immediately followed by `.`
 
-**Defect:** `fluree-graph-turtle/src/lex/lexer.rs:477-490` `parse_blank_node_name`
+**Defect:** `crates/fluree-graph-turtle/src/lex/lexer.rs:477-490` `parse_blank_node_name`
 greedily consumes a trailing `.` into the label, notices the label ends in `.`,
 and **returns a hard backtrack error** instead of leaving the dot as the
 statement terminator:
@@ -83,11 +83,11 @@ not this cluster.
 
 | site | code |
 |---|---|
-| `fluree-db-api/src/format/sparql.rs:413-425` `scalar_lexical` (SPARQL-JSON DOM) | `d.to_string()` |
-| `fluree-db-api/src/format/sparql.rs:547-559` `format_binding` (SPARQL-JSON) | `d.to_string()` |
-| `fluree-db-api/src/format/sparql_xml.rs:365-373` `write_double` (SPARQL-XML) | `d.to_string()` |
-| `fluree-db-api/src/format/delimited.rs:538-541` native CSV/TSV | `ryu::Buffer::format(d)` |
-| `fluree-graph-ir/src/term.rs:90-101` `LiteralValue::lexical()` | `d.to_string()` (→ Term `Display` term.rs:482, `rdf_xml.rs:169`) |
+| `crates/fluree-db-api/src/format/sparql.rs:413-425` `scalar_lexical` (SPARQL-JSON DOM) | `d.to_string()` |
+| `crates/fluree-db-api/src/format/sparql.rs:547-559` `format_binding` (SPARQL-JSON) | `d.to_string()` |
+| `crates/fluree-db-api/src/format/sparql_xml.rs:365-373` `write_double` (SPARQL-XML) | `d.to_string()` |
+| `crates/fluree-db-api/src/format/delimited.rs:538-541` native CSV/TSV | `ryu::Buffer::format(d)` |
+| `crates/fluree-graph-ir/src/term.rs:90-101` `LiteralValue::lexical()` | `d.to_string()` (→ Term `Display` term.rs:482, `rdf_xml.rs:169`) |
 
 Rust `Display` produces (probe-verified): `1000000.0 → "1000000"`,
 `0.001 → "0.001"`, `1e30 → "1000000000000000000000000000000"`,
@@ -151,7 +151,7 @@ fn parse_blank_node_name<'a>(input: &mut Input<'a>) -> ModalResult<&'a str> {
 ```
 
 **Exact loop/table touched:** only `parse_blank_node_name` (lexer.rs:477-490).
-The char-class predicates in `fluree-graph-turtle/src/lex/chars.rs`
+The char-class predicates in `crates/fluree-graph-turtle/src/lex/chars.rs`
 (`is_pn_chars`, `is_pn_chars_u`, `is_pn_chars_base`) are **untouched** — they
 are already branch-light `matches!` range tables; the fix reuses them verbatim.
 
@@ -171,7 +171,7 @@ are already branch-light `matches!` range tables; the fix reuses them verbatim.
   Behavior for every currently-valid input is byte-identical; only inputs that
   previously errored (`_:x.`) now lex.
 - **Bench guardrails (audit §6/§4.2.5):** blank nodes are frequent in bulk RDF
-  import, so run `insert_formats` and `import_bulk` (fluree-db-api/benches) under
+  import, so run `insert_formats` and `import_bulk` (crates/fluree-db-api/benches) under
   `regression-budget.json`. Expectation: flat or marginal improvement.
 
 **Known residual (out of scope, and pre-existing):** consecutive interior dots
@@ -267,10 +267,10 @@ query-surface feature. Tests:
 
 **Double fix** — the canonical lexical form is a serialization property of the
 RDF-oriented output formats. Tests:
-- SPARQL surface: `fluree-db-api/tests/it_query_sparql.rs` — SELECT a stored
+- SPARQL surface: `crates/fluree-db-api/tests/it_query_sparql.rs` — SELECT a stored
   `xsd:double` (e.g. `1.0E6`), assert SPARQL-JSON `value == "1.0E6"` and
   SPARQL-XML `<literal>1.0E6</literal>`; add a CSV assertion for `1.0E6`.
-- JSON-LD surface (parity, `fluree-db-api/tests/it_query.rs`): assert the SAME
+- JSON-LD surface (parity, `crates/fluree-db-api/tests/it_query.rs`): assert the SAME
   double comes back as a **native JSON number** `@value` (not the canonical
   string) — i.e. the JSON-LD contract is "same numeric value," and the fix must
   NOT regress it into a string. This test is the guardrail that keeps the

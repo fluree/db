@@ -337,7 +337,7 @@ constants.
 
 ### Leaflet directory entry
 
-Per leaflet (see `EncodedLeaflet` in `fluree-db-binary-index/src/format/leaflet.rs`):
+Per leaflet (see `EncodedLeaflet` in `crates/fluree-db-binary-index/src/format/leaflet.rs`):
 
 ```text
 row_count: u32
@@ -466,13 +466,13 @@ commit log:
   neighbouring segment would silently drop the fact from time-travel results. The writer
   buffers pushed history until the row's leaflet is known, so entries follow their row
   across a predicate/`o_type` segment boundary — see `LeafWriter::commit_all_pending` in
-  `fluree-db-binary-index/src/format/leaf.rs`.
+  `crates/fluree-db-binary-index/src/format/leaf.rs`.
 - Index-served history is **transition-grade**: it reports state changes, not every commit
   event.
 
 Authoritative semantics: the module docs of
-`fluree-db-binary-index/src/format/transitions.rs` and
-`fluree-db-binary-index/src/format/history_sidecar.rs`.
+`crates/fluree-db-binary-index/src/format/transitions.rs` and
+`crates/fluree-db-binary-index/src/format/history_sidecar.rs`.
 
 ## Dictionary artifacts
 
@@ -782,7 +782,7 @@ decoding the others.
   support retention-based cleanup of replaced artifacts.
 - A structure that keeps a copy of a value a commit states (an arena, a dictionary, a statistics
   table) has to be reachable by a [permanent erasure](../transactions/permanent-erasure.md)'s purge.
-  Register it as an `IndexStructure` in `fluree-db-api/src/retention/erasure/purge/structures.rs`,
+  Register it as an `IndexStructure` in `crates/fluree-db-api/src/retention/erasure/purge/structures.rs`,
   which says whether erasing leaf by leaf reaches it and how the purge's scan reads it. A new section
   of the root does not compile there until it is given a structure, and each structure needs a case in
   `purge/tests/everywhere.rs`. A graph source that keeps a copy of its ledger is classified the same

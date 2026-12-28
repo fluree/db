@@ -93,7 +93,7 @@ mounts exist.
 
 ### Nameservice: `CompositeNameService`
 
-`fluree-db-nameservice/src/mount.rs`. A composite over the local
+`crates/fluree-db-nameservice/src/mount.rs`. A composite over the local
 read-write nameservice and N read-only mounts (`RemoteMount` = prefix +
 `Arc<dyn NameServiceLookup>`):
 
@@ -111,7 +111,7 @@ read-write nameservice and N read-only mounts (`RemoteMount` = prefix +
 
 ### Storage: `StorageBackend::Routed`
 
-`fluree-db-core/src/storage.rs`. `StorageBackend::content_store(namespace)`
+`crates/fluree-db-core/src/storage.rs`. `StorageBackend::content_store(namespace)`
 is the single point where a ledger's namespace binds to a store. The
 `Routed` variant holds a default backend plus `(prefix, backend)` mounts and
 selects by the namespace's storage-root prefix at exactly that point — so `LedgerState::load`,

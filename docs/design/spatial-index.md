@@ -210,7 +210,7 @@ For v1, it is recommended to maintain a benchmark suite that measures:
 - Query latency for `within` / `contains` / `intersects` / `nearby` across a range of query sizes
 - Overlay-on vs overlay-off query performance (epoch caching effectiveness)
 
-The benchmark suite lives in `fluree-db-spatial/benches/spatial_bench.rs` and is runnable with:
+The benchmark suite lives in `crates/fluree-db-spatial/benches/spatial_bench.rs` and is runnable with:
 
 ```bash
 cargo bench -p fluree-db-spatial

@@ -12,13 +12,13 @@ publish = false
 
 [dependencies]
 # Fluree crates (for testing)
-fluree-db-api = { path = "../fluree-db-api", features = ["native"] }
-fluree-db-sparql = { path = "../fluree-db-sparql" }
-fluree-db-transact = { path = "../fluree-db-transact" }
-fluree-graph-turtle = { path = "../fluree-graph-turtle" }
-fluree-graph-ir = { path = "../fluree-graph-ir" }
-fluree-graph-format = { path = "../fluree-graph-format" }
-fluree-graph-rdfxml = { path = "../fluree-graph-rdfxml" }
+fluree-db-api = { path = "../crates/fluree-db-api", features = ["native"] }
+fluree-db-sparql = { path = "../crates/fluree-db-sparql" }
+fluree-db-transact = { path = "../crates/fluree-db-transact" }
+fluree-graph-turtle = { path = "../crates/fluree-graph-turtle" }
+fluree-graph-ir = { path = "../crates/fluree-graph-ir" }
+fluree-graph-format = { path = "../crates/fluree-graph-format" }
+fluree-graph-rdfxml = { path = "../crates/fluree-graph-rdfxml" }
 
 # Test infrastructure
 anyhow = "1"

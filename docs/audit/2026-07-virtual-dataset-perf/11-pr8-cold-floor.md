@@ -4,7 +4,7 @@
 **Branch:** `perf/r2rml-pr8-cold-floor` (off `perf/r2rml-pr6-rollup-fusedagg` HEAD `05d2f81aa`)
 **Status:** DESIGN **APPROVED with rulings** (lead, 2026-07-14) — now in the **measure-first** phase: sub-spans landed, running the cold decomposition, then implementing to the numbers. The three open questions are resolved below (see §2 header + §5). **The security ruling reshapes the persistence design: NO tokens and NO vended credentials on disk — in-memory only, unchanged.**
 **Companions:** `09-stacked-rebaseline.md` §5 (the cold-subset numbers this grounds in), `06-per-file-cost.md` (the H7 setup floor, separate from the per-file footer PR-2 fixed), `05-diagnosis.md` §H7, `ROADMAP.md` PR-8.
-**Code read at this HEAD:** `fluree-db-api/src/graph_source/{catalog_session.rs, cache.rs, r2rml.rs}`, `fluree-db-iceberg/src/catalog/rest.rs`, `fluree-db-query/src/r2rml/{operator.rs, fused_aggregate.rs}` (serialization audit, §5).
+**Code read at this HEAD:** `crates/fluree-db-api/src/graph_source/{catalog_session.rs, cache.rs, r2rml.rs}`, `crates/fluree-db-iceberg/src/catalog/rest.rs`, `crates/fluree-db-query/src/r2rml/{operator.rs, fused_aggregate.rs}` (serialization audit, §5).
 
 ## Lead rulings (2026-07-14) — the design contract
 
@@ -93,7 +93,7 @@ Concretely: `IcebergCatalogSession` (the per-query `load_tables` pin, `catalog_s
 
 ### 5.1 Sub-spans — LANDED (measurement-only, §6 slice 1)
 
-The floor is split by tracing sub-spans. Most already existed; **the two gaps are now closed** (commit in this branch, allowlisted in `fluree-bench-virtual/src/spans.rs` + its callsite-verification test):
+The floor is split by tracing sub-spans. Most already existed; **the two gaps are now closed** (commit in this branch, allowlisted in `crates/fluree-bench-virtual/src/spans.rs` + its callsite-verification test):
 
 | Component | Span | Status |
 |---|---|---|
@@ -179,7 +179,7 @@ The original §5.3 cold gate is **wrong for slice 1**, and the underpowered q008
 Persists the three SECRET-FREE, IMMUTABLE catalog layers to disk so a cold
 process with a warm catalog dir skips the S3 metadata + manifest reads (it still
 pays the one `loadTable` GET for fresh vended creds — ruling ii). New module
-`fluree-db-api/src/graph_source/disk_catalog_cache.rs`; wired at the three read
+`crates/fluree-db-api/src/graph_source/disk_catalog_cache.rs`; wired at the three read
 sites in `r2rml.rs` (in-memory miss → disk → S3), switch
 `FLUREE_ICEBERG_CATALOG_DISK_CACHE` (default on).
 
@@ -248,7 +248,7 @@ purpose-built record needed). Persistence is serde_json (no bincode in-tree).
 
 ## 9. Slice-3 (429 backoff + catalog-request semaphore) — implementation
 
-Greenfield hardening at the catalog transport (`fluree-db-iceberg/src/catalog/rest.rs`),
+Greenfield hardening at the catalog transport (`crates/fluree-db-iceberg/src/catalog/rest.rs`),
 so PR-2's raised scan concurrency, the slice-1 prefetch fan-out, and the wildcard
 crawl can't storm Snowflake Horizon. Behavioral, not a perf lever.
 

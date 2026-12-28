@@ -22,9 +22,9 @@ this exact featureset check is the gate.
 
 ## cargo fmt --check (my files) — CLEAN
 `rustfmt --edition 2021 --check <9 changed .rs>` → exit 0.
-Files: fluree-db-api/src/{format/mod.rs, graph_source/crawl.rs, view/stream_query.rs};
-fluree-db-query/src/{error.rs, graph.rs, r2rml/mod.rs, r2rml/rewrite.rs};
-fluree-db-server/src/error.rs; fluree-vocab/src/errors.rs.
+Files: crates/fluree-db-api/src/{format/mod.rs, graph_source/crawl.rs, view/stream_query.rs};
+crates/fluree-db-query/src/{error.rs, graph.rs, r2rml/mod.rs, r2rml/rewrite.rs};
+crates/fluree-db-server/src/error.rs; crates/fluree-vocab/src/errors.rs.
 
 ## clippy (--all-targets --no-deps; CI main has no -D warnings) — CLEAN for my files
 - `cargo clippy -p fluree-db-query --all-targets --no-deps` → no lints in my files, no errors.
@@ -97,7 +97,7 @@ by the selective scan. Sound: reordering two co-subject scans preserves the
 solution set; every driving subject has ≥1 triple so the budget never under-fills.
 
 ## Bench harness — JSON-LD select-map execution (new)
-`fluree-bench-virtual/src/exec.rs` now detects a JSON-LD body (first non-comment
+`crates/fluree-bench-virtual/src/exec.rs` now detects a JSON-LD body (first non-comment
 line begins with `{`) and runs it through `.jsonld()` (crawl expansion on virtual /
 native hydration on native) instead of `.sparql()`. The node-document array result
 is canonicalized by the existing `canon::canonicalize` bare-array branch
@@ -107,8 +107,8 @@ shapes be corpus members at all.
 
 ## cargo fmt --check (my files) — CLEAN
 `rustfmt --edition 2021 --check` (exit 0) on:
-fluree-db-api/src/graph_source/crawl.rs; fluree-db-query/src/{planner.rs,
-r2rml/mod.rs}; fluree-bench-virtual/src/{exec.rs, corpus.rs}.
+crates/fluree-db-api/src/graph_source/crawl.rs; crates/fluree-db-query/src/{planner.rs,
+r2rml/mod.rs}; crates/fluree-bench-virtual/src/{exec.rs, corpus.rs}.
 
 ## clippy (--all-targets --no-deps) — CLEAN for my files
 - `cargo clippy -p fluree-db-query --all-targets --no-deps` — 0 lints in my files.

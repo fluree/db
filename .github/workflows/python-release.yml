@@ -63,7 +63,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --locked --manifest-path fluree-db-python/Cargo.toml --out dist
+          args: --release --locked --manifest-path crates/fluree-db-python/Cargo.toml --out dist
           target: ${{ matrix.target }}
           manylinux: "2_28"
           rust-toolchain: "1.97.0"
@@ -97,7 +97,7 @@ jobs:
             rm -rf venv && "$py" -m venv venv
             bin=venv/bin; [ "$RUNNER_OS" = Windows ] && bin=venv/Scripts
             "$bin/python" -m pip install dist/*.whl pytest pandas polars
-            "$bin/python" -m pytest -q fluree-db-python/tests
+            "$bin/python" -m pytest -q crates/fluree-db-python/tests
           done
 
       - uses: actions/upload-artifact@v6

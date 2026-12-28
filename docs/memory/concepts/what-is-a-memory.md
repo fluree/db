@@ -21,8 +21,8 @@ Something that is objectively true about the project.
 
 > "The indexer uses postcard encoding for on-disk format."
 > "We run PostgreSQL 16 in production."
-> "The BM25 code lives in `fluree-db-indexer/src/bm25.rs`."
-> "Error pattern defined here -> `fluree-db-core/src/error.rs`"
+> "The BM25 code lives in `crates/fluree-db-indexer/src/bm25.rs`."
+> "Error pattern defined here -> `crates/fluree-db-core/src/error.rs`"
 
 Use facts liberally. They're the default and make up the bulk of a typical memory store. Use tags to categorize them (e.g. `architecture`, `dependency`, `configuration`). Facts can carry `--rationale` and `--alternatives` when you want to explain *why* something is the way it is.
 
@@ -39,7 +39,7 @@ fluree memory add --kind decision \
   --text "Use postcard for compact index encoding" \
   --rationale "no_std compatible, smaller output than bincode" \
   --alternatives "bincode, CBOR, MessagePack" \
-  --refs fluree-db-indexer/
+  --refs crates/fluree-db-indexer/
 ```
 
 ### `constraint`

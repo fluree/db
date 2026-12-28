@@ -47,14 +47,14 @@ by reading the actual `.ru` test files — not by trusting the register comments
 
 1. **The parser recognizes exactly four update operations and no request-level
    sequence.** `UpdateOperation` has only `InsertData | DeleteData | DeleteWhere |
-   Modify` (`fluree-db-sparql/src/ast/update.rs:22-32`). `parse_query_body`
+   Modify` (`crates/fluree-db-sparql/src/ast/update.rs:22-32`). `parse_query_body`
    dispatches update on `KwInsert | KwDelete | KwWith` only
-   (`fluree-db-sparql/src/parse/query/mod.rs:308`); `parse_update_operation` errors
-   on anything else (`fluree-db-sparql/src/parse/query/update.rs:78-80`). Every other
+   (`crates/fluree-db-sparql/src/parse/query/mod.rs:308`); `parse_update_operation` errors
+   on anything else (`crates/fluree-db-sparql/src/parse/query/update.rs:78-80`). Every other
    verb falls through to `"expected query form … or update (INSERT, DELETE)"`
    (`mod.rs:312-318`), surfaced as HTTP 400 by
-   `parse_and_lower_sparql_update` (`fluree-db-api/src/tx_builder.rs:42-48`). **All
-   the graph-management keywords are already lexed** (`fluree-db-sparql/src/lex/token.rs`:
+   `parse_and_lower_sparql_update` (`crates/fluree-db-api/src/tx_builder.rs:42-48`). **All
+   the graph-management keywords are already lexed** (`crates/fluree-db-sparql/src/lex/token.rs`:
    `KwLoad` 255, `KwInto` 256, `KwClear` 257, `KwDrop` 258, `KwCreate` 259, `KwAdd`
    260, `KwMove` 261, `KwCopy` 262, `KwTo` 263, `KwSilent` 130, `KwDefault` 253,
    `KwAll` 254, `KwNamed` 121, `Semicolon` 317; string map at 793-806) — the work is
@@ -66,7 +66,7 @@ by reading the actual `.ru` test files — not by trusting the register comments
    assertion (`mod.rs:40-74`). `parse_and_lower_sparql_update` calls `parse_sparql`
    exactly once and lowers the single `QueryBody::Update` to one `Txn`
    (`tx_builder.rs:41-53`, `lower_sparql_update_ast` at
-   `fluree-db-transact/src/lower_sparql_update.rs:620-632`). Therefore a request like
+   `crates/fluree-db-transact/src/lower_sparql_update.rs:620-632`). Therefore a request like
    `INSERT{…}WHERE{…} ; DELETE{…}WHERE{…}` **parses the INSERT, then silently
    discards `; DELETE{…}WHERE{…}`.** The harness confirms this: it feeds the whole
    request text to one `.sparql_update(&sparql).commit()`
@@ -132,7 +132,7 @@ operation is **optional**; a prologue-only or empty request is a valid no-op.
 - **test_36** (`syntax-update-36.ru`, `DELETE WHERE { GRAPH <G> { … } }`) is a
   *syntax* test; the parser accepts the GRAPH block (`update.rs:271-277`,
   `parse_quad_pattern_graph_block` 314-365) but `validate_delete_where` pushes an error
-  (`fluree-db-sparql/src/validate/mod.rs:154-165`) → `has_errors` → the positive test
+  (`crates/fluree-db-sparql/src/validate/mod.rs:154-165`) → `has_errors` → the positive test
   fails.
 - **dawg-delete-where-02/04/06** (eval) reach lowering, which hard-errors at
   `lower_sparql_update.rs:827-830` (`UnsupportedFeature { feature: "GRAPH blocks in
@@ -158,7 +158,7 @@ SPARQL 1.1 §4.1.2 forbids blank nodes in `DELETE`, `DELETE DATA`, and `DELETE W
 - **dawg-delete-using-02a** (`delete-using-02.ru`) and **dawg-delete-using-06a**
   (`delete-using-06.ru`): single `DELETE{…} USING <g3> WHERE { GRAPH <g2> {…} }`
   operations. USING default-graph scoping *is* wired
-  (`fluree-db-transact/src/stage.rs:1382-1399` selects the WHERE default graph from
+  (`crates/fluree-db-transact/src/stage.rs:1382-1399` selects the WHERE default graph from
   `sparql_where.using_default_graph_iris`, falling back to `with_graph_iri`), but the
   observed results ("Expected 5 got 3", "Expected 6 got 4") show the WHERE bindings /
   delete-target resolution are wrong when an explicit `GRAPH <g2>` block co-occurs with
@@ -192,15 +192,15 @@ work mirroring the existing `parse_using_clause` style.
 
 **Lowering + execution mapping onto Fluree's flake/g_id model.** Fluree models a named
 graph as a reserved `GraphId` (`u16`) in a per-ledger `GraphRegistry`
-(`fluree-db-core/src/graph_registry.rs`: reserved 0=default, 1=txn-meta, 2=config,
+(`crates/fluree-db-core/src/graph_registry.rs`: reserved 0=default, 1=txn-meta, 2=config,
 ≥3=user, lines 31-41); each flake is tagged with the *Sid of the graph IRI*
-(`fluree-db-core/src/flake.rs:120-124`), bridged to a `GraphId` via
+(`crates/fluree-db-core/src/flake.rs:120-124`), bridged to a `GraphId` via
 `build_reverse_graph` (`db.rs:446-465`) / `resolve_flake_g_id`
-(`fluree-db-novelty/src/lib.rs:547-556`). Mapping:
+(`crates/fluree-db-novelty/src/lib.rs:547-556`). Mapping:
 
 | Verb | Execution | Existing machinery | Gap |
 |---|---|---|---|
-| `CLEAR GRAPH <g>` / `CLEAR DEFAULT` | scan every flake in that g_id, emit retraction (`op=false`) flakes | g_id-scoped scan (`GraphDbRef`, `fluree-db-ledger/src/lib.rs:519`); per-g_id novelty (`fluree-db-novelty/src/fact_state.rs:33-38`); retract templates as in `lower_delete_data` | need a "retract-all-in-g_id" staging primitive (none today) |
+| `CLEAR GRAPH <g>` / `CLEAR DEFAULT` | scan every flake in that g_id, emit retraction (`op=false`) flakes | g_id-scoped scan (`GraphDbRef`, `crates/fluree-db-ledger/src/lib.rs:519`); per-g_id novelty (`crates/fluree-db-novelty/src/fact_state.rs:33-38`); retract templates as in `lower_delete_data` | need a "retract-all-in-g_id" staging primitive (none today) |
 | `CLEAR ALL` / `CLEAR NAMED` | iterate registry g_ids (≥3, plus default for ALL), clear each | `GraphRegistry::iter_entries` (`graph_registry.rs:327`) | same |
 | `DROP …` | **semantically = CLEAR** in Fluree's model (see empty-graph note) | same as CLEAR | true removal needs a registry-*remove* path; `graph_registry.rs` is additive-only (`apply_delta` 241, seed ctors — no `remove`/`drop`) |
 | `CREATE GRAPH <g>` | register an empty graph | — | no empty-graph registration path (user g_ids only enter the registry via templates that carry triples, `lower_sparql_update.rs:1032`); **and the harness cannot observe an empty graph** — treat as near-no-op |
@@ -326,14 +326,14 @@ SPARQL and JSON-LD update share the `Txn` IR and engine; Fluree owns both gramma
 the "SPARQL-possible ⇒ JSON-LD-possible" rule applies and each fix names its JSON-LD
 regression test. JSON-LD update has its own parser producing the same IR, including
 default- and named-graph WHERE scoping
-(`fluree-db-transact/src/parse/jsonld.rs:310-446`,
+(`crates/fluree-db-transact/src/parse/jsonld.rs:310-446`,
 `parse_update_where_{default_graph_iris,named_graphs}`).
 
 **Cypher is out of scope for this burn-down.** Cypher is openCypher — Fluree does not
 own the grammar and will not add custom syntax — so there is no support-matrix or
 syntax-parity work here. Cypher benefits implicitly from every IR/engine-level fix (D,
 F, and the execution half of A) because it lowers to the same `Txn`/engine
-(`fluree-db-transact/src/lower_cypher_update.rs`); no per-fix Cypher assessment is
+(`crates/fluree-db-transact/src/lower_cypher_update.rs`); no per-fix Cypher assessment is
 needed.
 
 | Class | Surface category (per `sparql-compliance.md` §Query Surface Parity) | JSON-LD action |
@@ -348,10 +348,10 @@ needed.
 
 **Exact regression-test files to add to** (per the compliance doc's "Where to add
 parity tests" table, cross-checked against the tree):
-- **SPARQL UPDATE** (D, F, and A execution): `fluree-db-api/tests/it_named_graphs.rs`
+- **SPARQL UPDATE** (D, F, and A execution): `crates/fluree-db-api/tests/it_named_graphs.rs`
   (already drives `sparql_update` on named graphs) — or a new `it_sparql_update.rs`.
 - **JSON-LD transactions** (D, E, F, and any A capability exposed): 
-  `fluree-db-api/tests/it_transact_update.rs` and `it_named_graphs.rs`.
+  `crates/fluree-db-api/tests/it_transact_update.rs` and `it_named_graphs.rs`.
 - A compliance fix is "done" only when the W3C register entry is removed **and** the
   corresponding JSON-LD test exists (compliance doc "Regression-test rule").
 
@@ -360,18 +360,18 @@ parity tests" table, cross-checked against the tree):
 ## 5. Blast radius, PR composition, risks, open questions
 
 **Files touched (by class):**
-- A: `fluree-db-sparql/src/ast/update.rs`, `.../parse/query/update.rs`,
+- A: `crates/fluree-db-sparql/src/ast/update.rs`, `.../parse/query/update.rs`,
   `.../parse/query/mod.rs`, `.../validate/mod.rs`;
-  `fluree-db-transact/src/lower_sparql_update.rs`, `.../ir.rs`, `.../stage.rs`,
-  `.../commit.rs`; `fluree-db-core/src/graph_registry.rs` (add a `remove` path only if
-  true DROP is pursued); `fluree-db-api/src/{tx_builder.rs, graph_transact_builder.rs}`
+  `crates/fluree-db-transact/src/lower_sparql_update.rs`, `.../ir.rs`, `.../stage.rs`,
+  `.../commit.rs`; `crates/fluree-db-core/src/graph_registry.rs` (add a `remove` path only if
+  true DROP is pursued); `crates/fluree-db-api/src/{tx_builder.rs, graph_transact_builder.rs}`
   (public API for the exposed capability).
-- B: `.../parse/query/mod.rs`, `ast` (request node), `fluree-db-api/src/tx_builder.rs`
-  + `fluree-db-transact/src/{stage.rs, commit.rs}` (sequential staging).
+- B: `.../parse/query/mod.rs`, `ast` (request node), `crates/fluree-db-api/src/tx_builder.rs`
+  + `crates/fluree-db-transact/src/{stage.rs, commit.rs}` (sequential staging).
 - C: `.../parse/query/mod.rs` (folds into B).
 - D: `.../validate/mod.rs`, `.../lower_sparql_update.rs`.
 - E: `.../validate/mod.rs`.
-- F: `fluree-db-transact/src/stage.rs` (+ possibly shared WHERE lowering).
+- F: `crates/fluree-db-transact/src/stage.rs` (+ possibly shared WHERE lowering).
 
 **LOC ballpark:** A ≈ 500–800 (grammar+AST ~250, exec mapping ~300–500); B ≈ 250–400
 (the sequential-staging design dominates); C ≈ 10 (or free with B); D ≈ 120; E ≈ 60;

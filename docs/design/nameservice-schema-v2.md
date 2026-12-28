@@ -864,7 +864,7 @@ Clients can subscribe to:
 
 The logical concerns (head/index/status/config) can be stored in different **physical layouts** depending on the backend.
 
-The file-backed and storage-backed implementations in this repo use the **`ns@v2` JSON-LD** format (see `fluree-db-nameservice/src/file.rs` and `fluree-db-nameservice/src/storage_ns.rs`):
+The file-backed and storage-backed implementations in this repo use the **`ns@v2` JSON-LD** format (see `crates/fluree-db-nameservice/src/file.rs` and `crates/fluree-db-nameservice/src/storage_ns.rs`):
 - Main record: `ns@v2/{name}/{branch}.json` (commit/head + status + config-ish fields)
 - Index record: `ns@v2/{name}/{branch}.index.json` (index head pointer only)
 

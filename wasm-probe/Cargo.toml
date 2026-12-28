@@ -10,7 +10,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-fluree-db-api = { path = "../fluree-db-api", default-features = false }
+fluree-db-api = { path = "../crates/fluree-db-api", default-features = false }
 serde_json = "1"
 
 [profile.release]

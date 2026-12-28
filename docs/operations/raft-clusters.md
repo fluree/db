@@ -66,7 +66,7 @@ two and starts the per-node tasks. The routers carry no path prefix, so the
 host nests them wherever it likes — `/raft/nameservice` beside other groups
 on one listener, say — and registers that prefix as the node's raft address
 in membership. Writes must go through `EmbeddedRaftNode::committer`, not the
-engine handle. `fluree-db-consensus/tests/it_embedded_node.rs` is a complete
+engine handle. `crates/fluree-db-consensus/tests/it_embedded_node.rs` is a complete
 worked example with no server dependency.
 
 **`cluster_admin_router()` carries no authentication.** It exposes

@@ -32,6 +32,6 @@ rust-zstd = ["dep:ruzstd"]
 c-zstd = ["dep:zstd-safe"]
 
 [dev-dependencies]
-fluree-db-core = { path = "../fluree-db-core", features = ["credential"] }
-fluree-db-credential = { path = "../fluree-db-credential" }
+fluree-db-core = { path = "../crates/fluree-db-core", features = ["credential"] }
+fluree-db-credential = { path = "../crates/fluree-db-credential" }
 sha2 = "0.10"

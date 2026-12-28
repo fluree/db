@@ -123,10 +123,10 @@ It works, and it is a genuinely different thing to show. But:
 
 ```sh
 # generated wasm glue
-cd fluree-db-wasm/js && npm install && node scripts/build.mjs
+cd crates/fluree-db-wasm/js && npm install && node scripts/build.mjs
 
 # a server with the storage tier on, plus a token — this script does all of it
-node fluree-db-wasm/js/scripts/fluree-server.mjs   # see createIdentity / mintStorageProxyToken
+node crates/fluree-db-wasm/js/scripts/fluree-server.mjs   # see createIdentity / mintStorageProxyToken
 ```
 
 The server needs `--storage-proxy-enabled` and

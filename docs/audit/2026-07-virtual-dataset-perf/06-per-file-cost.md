@@ -17,7 +17,7 @@ Candidates carried in from the diagnosis: (a) parquet footer fetch+parse, (b) Ar
 
 ## Method
 
-Four sub-spans were added inside `read_task_small_file` (`fluree-db-iceberg/src/io/send_parquet.rs`), each wrapping one stage of a single file's read, nested under the existing outer per-file `iceberg.parquet_read` span (`r2rml.rs:1276`):
+Four sub-spans were added inside `read_task_small_file` (`crates/fluree-db-iceberg/src/io/send_parquet.rs`), each wrapping one stage of a single file's read, nested under the existing outer per-file `iceberg.parquet_read` span (`r2rml.rs:1276`):
 
 | Sub-span | Wraps | Stage |
 |---|---|---|
@@ -26,7 +26,7 @@ Four sub-spans were added inside `read_task_small_file` (`fluree-db-iceberg/src/
 | `iceberg.fetch_bytes` | `read_file_for_task(...)` (`send_parquet.rs:579`) | column-chunk / whole-file byte fetch (disk cache ∨ S3) |
 | `iceberg.decode` | `decode_batches_arrow(...)` | Arrow decode from in-memory bytes |
 
-All four are allowlisted in `fluree-bench-virtual/src/spans.rs` so the sink records `{n, total_us, max_us}` per name; **mean per-file wall = `total_us / n`**, which is independent of rep count and of concurrency (each concurrent file gets its own span instances). The residual `parquet_read − Σ(children)` is the tokio::spawn + `buffer_unordered` scheduling cost (candidate c). Probes ran against live `virtual-sf01` (Snowflake-managed Iceberg via R2RML, SF=0.1), sequential and 2 s-paced, on a 16-core host, release `vbench`.
+All four are allowlisted in `crates/fluree-bench-virtual/src/spans.rs` so the sink records `{n, total_us, max_us}` per name; **mean per-file wall = `total_us / n`**, which is independent of rep count and of concurrency (each concurrent file gets its own span instances). The residual `parquet_read − Σ(children)` is the tokio::spawn + `buffer_unordered` scheduling cost (candidate c). Probes ran against live `virtual-sf01` (Snowflake-managed Iceberg via R2RML, SF=0.1), sequential and 2 s-paced, on a 16-core host, release `vbench`.
 
 Two cache regimes bracket the range:
 - **cold** — `exec-one --cold` clears the home-scoped disk artifact cache and runs a fresh process (empty footer cache, empty catalog/OAuth cache): every read hits S3.
@@ -59,7 +59,7 @@ The setup floor moves independently and is not per-file: cold `r2rml.scan_table`
 
 Two independent reasons, both in code:
 
-1. **The footer cache is far too small for a fact table.** `ParquetFooterCache` is built at `(metadata_capacity/2).max(32)` = **64 entries** (`fluree-db-api/src/graph_source/cache.rs:160-162`, default `metadata_capacity`=128). q011 touches 91 files and a fact table has 7,670 — the working set is 1.4×–120× the cache, so it thrashes (every footer is a miss on every rep). This is why warm `read_footer` (190 ms) ≈ cold (196 ms): the cache is effectively never hit at scan scale.
+1. **The footer cache is far too small for a fact table.** `ParquetFooterCache` is built at `(metadata_capacity/2).max(32)` = **64 entries** (`crates/fluree-db-api/src/graph_source/cache.rs:160-162`, default `metadata_capacity`=128). q011 touches 91 files and a fact table has 7,670 — the working set is 1.4×–120× the cache, so it thrashes (every footer is a miss on every rep). This is why warm `read_footer` (190 ms) ≈ cold (196 ms): the cache is effectively never hit at scan scale.
 
 2. **The footer read bypasses the disk cache entirely.** `read_metadata` range-reads the footer from **source S3** (`self.storage.read_range`, `send_parquet.rs:312`/`:332`) — it never consults `DiskArtifactCache`. So even when the whole 90 KB file is already sitting in the disk cache (warm `fetch_bytes` = 0.23 ms proves it is), the footer is still fetched fresh from S3 in two round-trips. The bytes are literally on local disk and we go back to S3 for them.
 
@@ -129,7 +129,7 @@ Per-span mean = `.counters.spans["<name>"].total_us / .n` from the run/exec-one 
 
 ## Uncommitted measurement diff (to revert or gate behind a flag before shipping)
 
-- `fluree-db-iceberg/src/io/send_parquet.rs` — 4 debug sub-spans in `read_task_small_file` + `use tracing::Instrument as _`.
-- `fluree-bench-virtual/src/spans.rs` — 4 names added to `SPAN_ALLOWLIST`.
+- `crates/fluree-db-iceberg/src/io/send_parquet.rs` — 4 debug sub-spans in `read_task_small_file` + `use tracing::Instrument as _`.
+- `crates/fluree-bench-virtual/src/spans.rs` — 4 names added to `SPAN_ALLOWLIST`.
 
 Both are additive and behavior-neutral. Keep them if PR-2 wants an on-going per-stage counter (small, stable), or drop them once the levers land — the levers themselves need no new spans.

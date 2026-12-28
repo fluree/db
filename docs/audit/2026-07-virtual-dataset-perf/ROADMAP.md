@@ -24,7 +24,7 @@ Two independent trust bugs from the first parity run. Ships first despite modest
 
 **0b. Bound-subject wildcard emits the `rdf:type` triple (F3).** `<iri> ?p ?o` on virtual emits the 7 POM predicates but **omits the `rr:class`-derived `rdf:type`** (q042: 21 vs native 24; solo UI subject inspector shows no `@type`). The `#1450` (`81b0ec601`) predicate/type-var binding covers the subject-VAR wildcard; the bound-subject prefix-prune path (`a5528e880`) skips class emission.
 - **Scope:** in the bound-subject wildcard materialization branch, emit `?s rdf:type <class>` for each matching TriplesMap's `rr:class`, honoring the same class semantics as the subject-var path.
-- **Anchors:** `fluree-db-query/src/r2rml/operator.rs` (bound-subject materialize path; `#1450`/`a5528e880`), `enterprise.ttl:85` (`rr:class`).
+- **Anchors:** `crates/fluree-db-query/src/r2rml/operator.rs` (bound-subject materialize path; `#1450`/`a5528e880`), `enterprise.ttl:85` (`rr:class`).
 - **Impact:** q042 21 → **24 (hash-parity with native)**; every virtual-dataset subject regains `@type`.
 - **Risk:** LOW, additive rows. Blast radius = bound-subject wildcard only. Guard behind a debug-assert that a matched wildcard emits exactly one type row per declared class.
 

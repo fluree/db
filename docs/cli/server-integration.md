@@ -684,10 +684,10 @@ standard envelope → sub-query opts merge then carries them into every alias.
 The Fluree reference server implements the gate via
 `fluree_db_api::identity_has_no_policies(snapshot, overlay, t, identity_iri)`,
 which wraps the three-state `IdentityLookupResult` enum and returns `true`
-only for `FoundNoPolicies`. Source: `fluree-db-api/src/policy_builder.rs`.
+only for `FoundNoPolicies`. Source: `crates/fluree-db-api/src/policy_builder.rs`.
 The route-level wiring (header merge, gate, force-override, audit log,
 PolicyContext construction) lives in
-`fluree-db-server/src/routes/policy_auth.rs` — useful as a concrete
+`crates/fluree-db-server/src/routes/policy_auth.rs` — useful as a concrete
 implementation reference if you're porting the contract to another server.
 
 ## Tracking Contract
@@ -780,11 +780,11 @@ across JSON-LD and SPARQL. Servers should accept either.
 ### Reference behavior
 
 The reference server's per-route wiring lives in
-`fluree-db-server/src/routes/query.rs` (see the `has_tracking()` branch
+`crates/fluree-db-server/src/routes/query.rs` (see the `has_tracking()` branch
 on the ledger-scoped and connection-scoped query handlers). The tracker
 implementation, micro-fuel internals (1 fuel = 1000 micro-fuel), and the
 `TrackedQueryResponse` / `PolicyStats` shapes are defined in
-`fluree-db-core/src/tracking.rs`. The full fuel cost ladder for queries
+`crates/fluree-db-core/src/tracking.rs`. The full fuel cost ladder for queries
 and transactions is in `docs/query/tracking-and-fuel.md`.
 
 ## Streaming Query Contract
@@ -860,10 +860,10 @@ points below are the CLI-specific obligations on top of it.
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP routes (`/stream/query`, `/stream/query/*ledger`) + heartbeat assembly | `fluree-db-server/src/routes/stream_query.rs` |
-| NDJSON producer (single-ledger + dataset) | `fluree-db-api/src/view/stream_query.rs` (`plan_stream_query` / `run_stream_query`) |
-| Record protocol | `fluree-db-api/src/format/ndjson_stream.rs` |
-| CLI client + consumer | `fluree-db-cli/src/remote_client.rs::stream_query_sparql` / `stream_query_jsonld`, `fluree-db-cli/src/commands/query_stream.rs` |
+| HTTP routes (`/stream/query`, `/stream/query/*ledger`) + heartbeat assembly | `crates/fluree-db-server/src/routes/stream_query.rs` |
+| NDJSON producer (single-ledger + dataset) | `crates/fluree-db-api/src/view/stream_query.rs` (`plan_stream_query` / `run_stream_query`) |
+| Record protocol | `crates/fluree-db-api/src/format/ndjson_stream.rs` |
+| CLI client + consumer | `crates/fluree-db-cli/src/remote_client.rs::stream_query_sparql` / `stream_query_jsonld`, `crates/fluree-db-cli/src/commands/query_stream.rs` |
 
 Validate compatibility by running
 `fluree query --remote your-remote --format ndjson --envelope -e 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5'`
@@ -975,7 +975,7 @@ These rules are not negotiable; the CLI and other clients depend on them:
    maxes are `5_000` for commits and `5_000` for conflict keys
    (constants `MERGE_PREVIEW_HARD_MAX_COMMITS` and
    `MERGE_PREVIEW_HARD_MAX_CONFLICT_KEYS` in
-   `fluree-db-server/src/routes/ledger.rs`). The CLI assumes the server
+   `crates/fluree-db-server/src/routes/ledger.rs`). The CLI assumes the server
    enforces a cap, and unbounded responses must not be reachable over
    HTTP regardless of what the client requests.
 
@@ -1160,11 +1160,11 @@ non-zero, so a clean export carries none of them.
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/ledger.rs::merge_preview` |
-| Orchestration | `fluree-db-api/src/merge_preview.rs::merge_preview_with` |
-| Per-commit summary | `fluree-db-core/src/commit.rs::commit_to_summary` |
-| Divergence by commit identity | `fluree-db-core/src/commit.rs::diff_branches` |
-| Delta-key computation | `fluree-db-novelty/src/delta.rs::delta_keys_of` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/ledger.rs::merge_preview` |
+| Orchestration | `crates/fluree-db-api/src/merge_preview.rs::merge_preview_with` |
+| Per-commit summary | `crates/fluree-db-core/src/commit.rs::commit_to_summary` |
+| Divergence by commit identity | `crates/fluree-db-core/src/commit.rs::diff_branches` |
+| Delta-key computation | `crates/fluree-db-novelty/src/delta.rs::delta_keys_of` |
 
 Validate compatibility by running `fluree branch diff dev --target feature
 --remote your-remote --json` against your server and diffing the response
@@ -1229,8 +1229,8 @@ non-retracted branches.
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/ledger.rs::list_branches` |
-| Response shape | `fluree-db-server/src/routes/ledger.rs::BranchInfo` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/ledger.rs::list_branches` |
+| Response shape | `crates/fluree-db-server/src/routes/ledger.rs::BranchInfo` |
 | Underlying API | `fluree_db_api::Fluree::list_branches` |
 
 ## Branch Create Contract
@@ -1261,7 +1261,7 @@ The body type mirrors `fluree-db-server::routes::ledger::CreateBranchRequest`.
 
 Admin-protected. Same middleware as `POST /create`, `POST /drop`,
 `POST /reindex`, and `POST /iceberg/map` — registered through
-`v1_admin_protected_routes` in `fluree-db-server/src/routes/mod.rs`.
+`v1_admin_protected_routes` in `crates/fluree-db-server/src/routes/mod.rs`.
 
 ### Response (`201 Created`)
 
@@ -1282,7 +1282,7 @@ Admin-protected. Same middleware as `POST /create`, `POST /drop`,
 | `t` | integer | Commit `t` at the branch point (inherited from the source's HEAD). |
 
 The CLI's pretty-printer (`print_branch_created` in
-`fluree-db-cli/src/commands/branch.rs`) reads `branch`, `source`, `t`, and
+`crates/fluree-db-cli/src/commands/branch.rs`) reads `branch`, `source`, `t`, and
 `ledger_id` from the response — keep all four populated.
 
 ### Error responses
@@ -1299,9 +1299,9 @@ The CLI's pretty-printer (`print_branch_created` in
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/ledger.rs::create_branch` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/ledger.rs::create_branch` |
 | Request / response shapes | `CreateBranchRequest`, `CreateBranchResponse` (same file) |
-| Underlying API | `fluree_db_api::Fluree::create_branch` (`fluree-db-api/src/ledger/loading.rs`) |
+| Underlying API | `fluree_db_api::Fluree::create_branch` (`crates/fluree-db-api/src/ledger/loading.rs`) |
 
 ## Branch Drop Contract
 
@@ -1382,9 +1382,9 @@ The CLI's `print_branch_dropped` reads `ledger_id`, `deferred`,
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/ledger.rs::drop_branch` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/ledger.rs::drop_branch` |
 | Request / response shapes | `DropBranchRequest`, `DropBranchResponse` (same file) |
-| Underlying API | `fluree_db_api::Fluree::drop_branch` (`fluree-db-api/src/admin.rs`) |
+| Underlying API | `fluree_db_api::Fluree::drop_branch` (`crates/fluree-db-api/src/admin.rs`) |
 | Report struct | `fluree_db_api::BranchDropReport` |
 
 ## Graph List Contract
@@ -1437,9 +1437,9 @@ A response that omits `named-graphs` is treated by the CLI as an outdated server
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route | `fluree-db-server/src/routes/ledger.rs::info_ledger_tail` |
-| Payload assembly | `fluree-db-api/src/ledger_info.rs::build_ledger_info` (populates `named-graphs`) |
-| CLI dispatcher | `fluree-db-cli/src/commands/graph.rs::run_list` |
+| HTTP route | `crates/fluree-db-server/src/routes/ledger.rs::info_ledger_tail` |
+| Payload assembly | `crates/fluree-db-api/src/ledger_info.rs::build_ledger_info` (populates `named-graphs`) |
+| CLI dispatcher | `crates/fluree-db-cli/src/commands/graph.rs::run_list` |
 | System-graph constants | `fluree_db_core::graph_registry::{DEFAULT_GRAPH_ID, TXN_META_GRAPH_ID, CONFIG_GRAPH_ID, txn_meta_graph_iri, config_graph_iri}` |
 
 ## Drop Named Graph Contract
@@ -1532,9 +1532,9 @@ The CLI's `fluree graph drop` printer (`commands/graph.rs`) reads
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/ledger.rs::drop_named_graph` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/ledger.rs::drop_named_graph` |
 | Request / response shapes | `DropNamedGraphRequest`, `DropNamedGraphResponse` (same file) |
-| Underlying API | `fluree_db_api::Fluree::drop_named_graph` (`fluree-db-api/src/admin.rs`) |
+| Underlying API | `fluree_db_api::Fluree::drop_named_graph` (`crates/fluree-db-api/src/admin.rs`) |
 | Absolute-IRI validator | `validate_absolute_iri` (same file) |
 | Report struct | `fluree_db_api::DropNamedGraphReport` |
 | Graph registry | `fluree_db_core::graph_registry` (system graph constants and IRI helpers) |
@@ -1614,7 +1614,7 @@ runs, so scripts consume either path identically.
 
 ### Reference implementation
 
-`fluree-db-server/src/routes/transact.rs` (`sync`, `sync_ledger`,
+`crates/fluree-db-server/src/routes/transact.rs` (`sync`, `sync_ledger`,
 `sync_local`) and `Fluree::sync_named_graph_with` in `fluree-db-api`.
 
 ## Rebase Contract
@@ -1707,9 +1707,9 @@ The CLI's `print_rebase_result` reads `fast_forward`, `branch`, `source_head_t`,
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/ledger.rs::rebase` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/ledger.rs::rebase` |
 | Request / response shapes | `RebaseBranchRequest`, `RebaseBranchResponse` (same file) |
-| Underlying API | `fluree_db_api::Fluree::rebase_branch` (`fluree-db-api/src/rebase.rs`) |
+| Underlying API | `fluree_db_api::Fluree::rebase_branch` (`crates/fluree-db-api/src/rebase.rs`) |
 | Report struct | `fluree_db_api::RebaseReport` |
 | Strategy enum | `fluree_db_api::ConflictStrategy` |
 
@@ -1805,9 +1805,9 @@ The CLI's `print_merge_result` reads `source`, `target`, `new_head_t`,
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/ledger.rs::merge` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/ledger.rs::merge` |
 | Request / response shapes | `MergeBranchRequest`, `MergeBranchResponse` (same file) |
-| Underlying API | `fluree_db_api::Fluree::merge_branch` (`fluree-db-api/src/merge.rs`) |
+| Underlying API | `fluree_db_api::Fluree::merge_branch` (`crates/fluree-db-api/src/merge.rs`) |
 | Report struct | `fluree_db_api::MergeReport` |
 | Strategy enum | `fluree_db_api::ConflictStrategy` |
 
@@ -1898,10 +1898,10 @@ The CLI reads `ledger_id`, `commits`, `txn_blobs`, and `index_artifacts` for its
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/import.rs::import_ledger_tail` |
-| Streaming restore + head finalization + rollback | `fluree-db-api/src/commit_transfer.rs::restore_ledger` |
-| CLI dispatch + streaming upload | `fluree-db-cli/src/commands/create.rs::run_remote_flpack_import`, `fluree-db-cli/src/remote_client.rs::import_ledger` |
-| Archive export (producing the body) | `fluree-db-api/src/lib.rs::archive_ledger` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/import.rs::import_ledger_tail` |
+| Streaming restore + head finalization + rollback | `crates/fluree-db-api/src/commit_transfer.rs::restore_ledger` |
+| CLI dispatch + streaming upload | `crates/fluree-db-cli/src/commands/create.rs::run_remote_flpack_import`, `crates/fluree-db-cli/src/remote_client.rs::import_ledger` |
+| Archive export (producing the body) | `crates/fluree-db-api/src/lib.rs::archive_ledger` |
 
 ## Negotiated Upload Import Contract
 
@@ -2008,10 +2008,10 @@ The Fluree server ships a reference backend (enable with `FLUREE_IMPORT_PRESIGN_
 
 | Concern | Canonical location |
 |---------|-------------------|
-| Discovery `import` block | `fluree-db-server/src/routes/admin.rs::discovery` |
-| Mint / blob / part / complete / status routes | `fluree-db-server/src/routes/import.rs` |
-| In-memory job registry (incl. `MultipartPlan`) | `fluree-db-server/src/import_jobs.rs` |
-| CLI negotiation + single/multipart upload + poll | `fluree-db-cli/src/commands/create.rs::run_remote_flpack_negotiated`, `fluree-db-cli/src/remote_client.rs` |
+| Discovery `import` block | `crates/fluree-db-server/src/routes/admin.rs::discovery` |
+| Mint / blob / part / complete / status routes | `crates/fluree-db-server/src/routes/import.rs` |
+| In-memory job registry (incl. `MultipartPlan`) | `crates/fluree-db-server/src/import_jobs.rs` |
+| CLI negotiation + single/multipart upload + poll | `crates/fluree-db-cli/src/commands/create.rs::run_remote_flpack_negotiated`, `crates/fluree-db-cli/src/remote_client.rs` |
 
 > A production server fronting real object storage persists job state externally (DB / object tags) rather than in process, and mints presigned URLs against its bucket. The contract above is what the CLI depends on; the staging mechanism is the server's choice.
 
@@ -2034,7 +2034,7 @@ A source upload may instead fill a new named graph of an existing ledger, which 
 - **Complete:** run `Fluree::import_into_graph(ledger, graph).import(path)` rather than `create`. On success, `result` is `{ kind: "graph-import", ledger_id, graph: { iri, g_id, base_t }, t, flake_count, commit_head_id, root_id, index_t, has_annotations }`, where the import's commits run from `base_t + 1` to `t`. A graph the ledger already has, or a source that names graphs of its own (TriG, N-Quads), fails the job with nothing written; a graph the ledger dropped is filled afresh. One failure leaves the import in the ledger: `ImportError::PublishedWithoutIndex`, an index publish that failed after the import's commits were published. Its message says so; report it as is, not as an import that wrote nothing.
 - No reindex follows an annotated graph: it would rebuild the whole ledger's index. `has_annotations: true` tells the client the ledger's annotation index waits for one.
 
-Canonical locations: conversion helpers `fluree-db-api/src/import_source.rs`; the `complete` branch `fluree-db-server/src/routes/import.rs::run_source_import`; CLI side `fluree-db-cli/src/commands/create.rs::upload_source_import`, called by `run_remote_source_import` and `fluree-db-cli/src/commands/graph.rs`.
+Canonical locations: conversion helpers `crates/fluree-db-api/src/import_source.rs`; the `complete` branch `crates/fluree-db-server/src/routes/import.rs::run_source_import`; CLI side `crates/fluree-db-cli/src/commands/create.rs::upload_source_import`, called by `run_remote_source_import` and `crates/fluree-db-cli/src/commands/graph.rs`.
 
 ## Storage Proxy Contract
 
@@ -2133,7 +2133,7 @@ Each `commits[i]` mirrors `fluree_db_core::CommitSummary`:
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/log.rs::log_ledger_tail` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/log.rs::log_ledger_tail` |
 | Underlying API | `fluree_db_api::Fluree::commit_log` |
 | Walk + summary | `fluree_db_core::commit::walk_commit_summaries` |
 
@@ -2173,7 +2173,7 @@ An empty body is accepted and treated as all-default (Turtle export at HEAD).
 
 **Admin-protected.** Same middleware as `/create`, `/drop`, `/reindex`,
 and the branch admin endpoints — registered through
-`v1_admin_protected_routes` in `fluree-db-server/src/routes/mod.rs`.
+`v1_admin_protected_routes` in `crates/fluree-db-server/src/routes/mod.rs`.
 
 Export today does **not** apply per-flake policy filtering: it reads
 straight from the binary index. Putting it in the data-read bracket
@@ -2244,7 +2244,7 @@ stream chunked bodies; clients MUST be prepared to read until EOF.
 
 | Concern | Canonical location |
 |---------|-------------------|
-| HTTP route + auth | `fluree-db-server/src/routes/export.rs::export_ledger_tail` |
+| HTTP route + auth | `crates/fluree-db-server/src/routes/export.rs::export_ledger_tail` |
 | Builder | `fluree_db_api::export_builder::ExportBuilder` |
 | Format encoders | `fluree_db_api::export` |
 

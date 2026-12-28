@@ -20,7 +20,7 @@ Performance benchmarks for the Fluree DB workspace. Use this doc to:
 For *adding* a new bench (or a new bench category), see
 [`docs/contributing/benches.md`](docs/contributing/benches.md). The
 chassis is documented in
-[`fluree-bench-support/README.md`](fluree-bench-support/README.md).
+[`crates/fluree-bench-support/README.md`](crates/fluree-bench-support/README.md).
 
 ## Running benches
 
@@ -387,7 +387,7 @@ baseline comparison: API breakage, panics, missing budgets.
 ## Architecture
 
 The bench chassis lives in
-[`fluree-bench-support`](fluree-bench-support/README.md):
+[`fluree-bench-support`](crates/fluree-bench-support/README.md):
 
 - `init_tracing_for_bench()` — opt-in tracing subscriber.
 - `next_ledger_alias(prefix)` — atomic unique-alias generation.
@@ -399,7 +399,7 @@ The bench chassis lives in
 - `budget::*` — regression-budget loader and `check()` helper.
 - `report::*` — opt-in human-readable end-of-run summary tables.
 
-Benches start from `fluree-bench-support/templates/BENCH_TEMPLATE.rs` and
+Benches start from `crates/fluree-bench-support/templates/BENCH_TEMPLATE.rs` and
 reuse these helpers rather than reimplementing them. See
 [`docs/contributing/benches.md`](docs/contributing/benches.md) for the
 six-step workflow to add one.
@@ -420,8 +420,8 @@ For tracing conventions inside the database itself (where to put
 ## Where benches live
 
 ```
-fluree-bench-support/        # chassis (helpers, generators, templates, fixtures)
-fluree-bench-alloc/          # tracking allocator behind the peak_mem metric
+crates/fluree-bench-support/        # chassis (helpers, generators, templates, fixtures)
+crates/fluree-bench-alloc/          # tracking allocator behind the peak_mem metric
 <crate>/benches/<name>.rs    # one file per bench; criterion harness=false
 regression-budget.json       # per-bench, per-scale budgets at the workspace root
 bench-baselines/             # committed reference points (see its README)

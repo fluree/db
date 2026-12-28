@@ -16,7 +16,7 @@ levers — an operator could not revert those from the doc.
 **Falsy convention (all boolean `FLUREE_*` switches below).** A switch is ON unless
 its value is one of `0`, `false`, `off`, `no` (case-insensitive, trimmed) — anything
 else, including empty, reads as ON. This is the shared `env_switch_enabled`
-(`fluree-db-query/src/r2rml/mod.rs`); the Iceberg booleans inline the same set. So
+(`crates/fluree-db-query/src/r2rml/mod.rs`); the Iceberg booleans inline the same set. So
 `FOO=off` and `FOO=0` both disable; `FOO=1`/`FOO=true`/unset all enable. Boolean
 switches are read **once** and cached for the process (`OnceLock`) — set them in the
 environment before launch, not mid-run. **The sole exceptions** are noted per row:

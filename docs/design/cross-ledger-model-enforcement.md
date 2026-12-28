@@ -191,7 +191,7 @@ are *ledger-local*. The IRI `<http://example.org/Person>` may be
 other. M's `t=10` and D's `t=3` are not comparable.
 
 Today's same-ledger schema bundle (`build_schema_bundle_flakes` in
-`fluree-db-query/src/schema_bundle.rs`) returns raw flakes and
+`crates/fluree-db-query/src/schema_bundle.rs`) returns raw flakes and
 relies on the data query's `to_t` for further filtering. That
 contract makes three implicit assumptions that all break
 cross-ledger:
@@ -517,7 +517,7 @@ mode can be added without rewriting the failure taxonomy.
   (`StagedShaclContext::origin_validated_replay`). Compiled
   shapes are reused across transactions while M's head `t` and
   D's shape-affecting epochs are unchanged (see
-  `CachedShapeSource` in `fluree-db-api/src/tx.rs`), so the
+  `CachedShapeSource` in `crates/fluree-db-api/src/tx.rs`), so the
   steady-state per-transaction cost is one nameservice head
   lookup.
 - Per-request memo + per-instance governance cache, both keyed

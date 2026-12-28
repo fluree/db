@@ -160,7 +160,7 @@ fetch.
 ### Implementations
 
 - **`MemoryContentStore`**: In-memory `HashMap<ContentId, Arc<[u8]>>` for testing.
-- **`StorageContentStore<S: Storage>`**: Adapter that wraps a `Storage` implementation, mapping ContentIds to physical storage addresses. (`fluree-db-core/src/storage.rs`)
+- **`StorageContentStore<S: Storage>`**: Adapter that wraps a `Storage` implementation, mapping ContentIds to physical storage addresses. (`crates/fluree-db-core/src/storage.rs`)
 - **Filesystem / S3 / IPFS**: Direct implementations that store objects keyed by CID.
 
 ### Layered composition
@@ -210,8 +210,8 @@ No address rewriting is needed because commits contain no storage addresses.
 
 ## Implementation status
 
-- `ContentId` type and `ContentKind` enum: `fluree-db-core/src/content_id.rs`
-- `ContentStore` trait + `MemoryContentStore` + bridge adapter: `fluree-db-core/src/storage.rs`
+- `ContentId` type and `ContentKind` enum: `crates/fluree-db-core/src/content_id.rs`
+- `ContentStore` trait + `MemoryContentStore` + bridge adapter: `crates/fluree-db-core/src/storage.rs`
 - `Commit` and `CommitRef` use `ContentId` for all references (index pointers are tracked exclusively via nameservice, not embedded in commits)
 - Nameservice records use `head_commit_id` / `index_head_id` as ContentId values
 - `IndexRoot` (FIR6) references all artifacts by ContentId

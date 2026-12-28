@@ -2,7 +2,7 @@
 
 **Branch:** to stack on `perf/r2rml-q031-refprune` (#1502) — or its own branch off it; lead's call.
 **Status:** SKETCH — **STOP for lead review**. No engine code until approved.
-**North-star slate item** (lead-approved next after F20). Closes the residual that F20 (q031) and PR-4d (#1501, q016) both bottom out on: the ~2–3 s per-process-per-table `loadTable` REST/OAuth cost, on top of the shared fact-scan/materialize floor. Substrate: PR-8 slice-2 disk cache (`disk_catalog_cache.rs`), the cross-query moka cache (`cache.rs`), `load_table_context` (`fluree-db-api/src/graph_source/r2rml.rs:1036`).
+**North-star slate item** (lead-approved next after F20). Closes the residual that F20 (q031) and PR-4d (#1501, q016) both bottom out on: the ~2–3 s per-process-per-table `loadTable` REST/OAuth cost, on top of the shared fact-scan/materialize floor. Substrate: PR-8 slice-2 disk cache (`disk_catalog_cache.rs`), the cross-query moka cache (`cache.rs`), `load_table_context` (`crates/fluree-db-api/src/graph_source/r2rml.rs:1036`).
 **AJ HARD CONSTRAINT (non-negotiable):** vended credentials are **NEVER persisted to disk**. Persist only the credential-free metadata response; creds are fetched in-memory, per-process, ONLY when an actual S3 byte-fetch is needed. A fully disk-cached query issues zero REST/OAuth/S3.
 
 ## (1) The seam (measured, code-anchored)
